@@ -188,7 +188,8 @@ impl CaptureJson {
     }
 
     /// Called with an already charged segment, outside carrier/offload locks.
-    pub(crate) async fn observe(&mut self, bytes: Bytes) {
+    pub(super) async fn observe(&mut self, segment: super::carrier::LeasedCaptureSegment) {
+        let bytes = segment.into_bytes();
         if let Some(budget) = self.pending_budget.take() {
             self.active = Self::start_active(&budget, || {});
             if self.active.is_none() {
@@ -268,6 +269,7 @@ impl CaptureJson {
 
 #[cfg(test)]
 mod tests {
+    use super::super::carrier::LeasedCaptureSegment;
     use super::*;
 
     fn leased(budget: &ProxyMemoryBudget, bytes: Bytes) -> Bytes {
@@ -297,7 +299,9 @@ mod tests {
             "no parser credit is taken ahead of ingress"
         );
         let wire = leased(&budget, Bytes::from_static(br#"{"input":"original"}"#));
-        parser.observe(wire.clone()).await;
+        parser
+            .observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
+            .await;
         parser
             .finish(wire.len() as u64, blake3::hash(&wire).to_hex().as_str())
             .await;
@@ -314,7 +318,9 @@ mod tests {
             let value = serde_json::json!({"input":"多字节".repeat(4096)});
             let wire = leased(&budget, Bytes::from(serde_json::to_vec(&value).unwrap()));
             let (mut parser, result) = CaptureJson::try_start(&budget).unwrap();
-            parser.observe(wire.clone()).await;
+            parser
+                .observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
+                .await;
             parser
                 .finish(wire.len() as u64, blake3::hash(&wire).to_hex().as_str())
                 .await;
@@ -352,12 +358,17 @@ mod tests {
         );
         let (mut a, ra) = CaptureJson::try_start(&budget).unwrap();
         let (mut b, rb) = CaptureJson::try_start(&budget).unwrap();
-        a.observe(wire.clone()).await;
-        b.observe(wire.clone()).await;
+        a.observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
+            .await;
+        b.observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
+            .await;
         let available = budget.snapshot().1 - budget.snapshot().0;
         let outside = budget.try_reserve_ingress_bytes(available).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(a.observe(wire.clone()), b.observe(wire.clone()));
+            tokio::join!(
+                a.observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone())),
+                b.observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
+            );
             a.finish(0, "").await;
             b.finish(0, "").await;
         })
@@ -383,7 +394,9 @@ mod tests {
         .unwrap();
         entry.await.unwrap();
         let task = tokio::spawn(async move {
-            parser.observe(wire).await;
+            parser
+                .observe(LeasedCaptureSegment::from_leased_test_bytes(wire))
+                .await;
         });
         // The task must have enqueued the paid segment before cancellation.
         while budget.snapshot().0 <= 2 * 64 * 1024 {
@@ -412,7 +425,9 @@ mod tests {
             let budget = ProxyMemoryBudget::new(1024 * 1024);
             let wire = leased(&budget, Bytes::copy_from_slice(bytes));
             let (mut parser, result) = CaptureJson::try_start(&budget).unwrap();
-            parser.observe(wire.clone()).await;
+            parser
+                .observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
+                .await;
             parser
                 .finish(wire.len() as u64, blake3::hash(&wire).to_hex().as_str())
                 .await;

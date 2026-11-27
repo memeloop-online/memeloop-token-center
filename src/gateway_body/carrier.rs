@@ -19,6 +19,22 @@ use crate::{
 
 pub(crate) type CarrierStream = Pin<Box<dyn Stream<Item = Result<Bytes, AppError>> + Send>>;
 
+/// Constructed only after this carrier has acquired the allocation lease, or
+/// verified that the original parent still owns it. Observers cannot wrap an
+/// uncharged transport frame through a production constructor.
+pub(super) struct LeasedCaptureSegment(Bytes);
+
+impl LeasedCaptureSegment {
+    pub(super) fn into_bytes(self) -> Bytes {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_leased_test_bytes(bytes: Bytes) -> Self {
+        Self(bytes)
+    }
+}
+
 pub(crate) struct CarrierCapture {
     memory: Arc<ProxyMemoryBudget>,
     workspace: Option<Arc<crate::api::proxy::persistence::Persistence>>,
@@ -484,7 +500,7 @@ impl BodyCarrier {
                 let part = remaining.split_to(remaining.len().min(64 * 1024));
                 if parent.as_ref().is_some_and(|parent| parent.owns_ram(&part)) {
                     if let Some(observer) = capture_json.as_mut() {
-                        observer.observe(part.clone()).await;
+                        observer.observe(LeasedCaptureSegment(part.clone())).await;
                     }
                     source.segments.push(Mutex::new(Segment::Ram(part)));
                     continue;
@@ -560,7 +576,7 @@ impl BodyCarrier {
                 };
                 let bytes = source.leased_bytes(Bytes::copy_from_slice(&part), lease, retained);
                 if let Some(observer) = capture_json.as_mut() {
-                    observer.observe(bytes.clone()).await;
+                    observer.observe(LeasedCaptureSegment(bytes.clone())).await;
                 }
                 source.segments.push(Mutex::new(Segment::Ram(bytes)));
             }
