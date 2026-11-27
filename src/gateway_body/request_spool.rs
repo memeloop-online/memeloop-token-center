@@ -452,13 +452,20 @@ impl RequestSpoolAdmission {
                     )
                     .expect("server-generated request staging identity")
                 });
-            let (observer, parsed) =
-                super::capture_json::CaptureJson::for_request(memory.shared_budget());
+            // Late archival recapture already has a paid parsed request. Do
+            // not build a second optional tree that can never be adopted.
+            let (observer, parsed) = if memory.request_json_reserved_bytes() == 0 {
+                let (observer, parsed) =
+                    super::capture_json::CaptureJson::for_request(memory.shared_budget());
+                (Some(observer), Some(parsed))
+            } else {
+                (None, None)
+            };
             let result = BodyCarrier::capture(
                 input,
                 CarrierCapture::new(memory.shared_budget(), archive, staging)
                     .with_background_spill(self.usage.upload_memory.clone())
-                    .with_capture_json(Some(observer)),
+                    .with_capture_json(observer),
             )
             .await;
             let carrier = match result {
@@ -468,7 +475,9 @@ impl RequestSpoolAdmission {
                     return Err(rejected.unwrap_or(RequestSpoolCaptureError::BodyReadRejected));
                 }
             };
-            parsed_json = parsed.await.ok();
+            if let Some(parsed) = parsed {
+                parsed_json = parsed.await.ok();
+            }
             (None, Some(carrier))
         } else {
             // Only callers without a production admission budget use this path.
