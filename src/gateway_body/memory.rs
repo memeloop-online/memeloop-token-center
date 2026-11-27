@@ -97,6 +97,7 @@ impl ProxyMemoryBudget {
             json_body_ceiling: AtomicUsize::new(0),
             json_node_ceiling: AtomicUsize::new(0),
             json_reserved_bytes: AtomicUsize::new(0),
+            admission_live: AtomicBool::new(true),
             route_workspace_borrowed: AtomicBool::new(false),
         })
     }
@@ -230,6 +231,7 @@ pub(crate) struct ProxyMemoryReservation {
     json_body_ceiling: AtomicUsize,
     json_node_ceiling: AtomicUsize,
     json_reserved_bytes: AtomicUsize,
+    admission_live: AtomicBool,
     route_workspace_borrowed: AtomicBool,
 }
 
@@ -924,6 +926,7 @@ impl ProxyMemoryReservation {
     /// admission cannot use the capacity.
     pub(crate) fn release_rejected_request(&self) {
         if let Ok(mut held) = self.held.lock() {
+            self.admission_live.store(false, Ordering::Release);
             *held = (0, None);
         }
         if let Ok(mut retained) = self.retained.lock() {
@@ -1070,6 +1073,79 @@ impl ProxyMemoryReservation {
             reservation: self.clone(),
             bytes: working,
         })
+    }
+
+    /// Only the capture-local owner grows this envelope. A miss never waits
+    /// while holding a partial JSON tree; its observer exits and falls back.
+    pub(crate) fn try_extend_capture_json(&self, bytes: usize, nodes: usize) -> bool {
+        let Some(required) = bytes
+            .checked_mul(3)
+            .and_then(|n| nodes.checked_mul(256).and_then(|m| n.checked_add(m)))
+        else {
+            return false;
+        };
+        let current = self.json_reserved_bytes.load(Ordering::Acquire);
+        if required < current || !self.try_grow(required - current, 1) {
+            return false;
+        }
+        self.json_reserved_bytes.store(required, Ordering::Release);
+        self.json_body_ceiling.store(bytes, Ordering::Release);
+        self.json_node_ceiling.store(nodes, Ordering::Release);
+        true
+    }
+
+    /// Move already paid JSON credit exactly once. The donor is private to a
+    /// completed parser; no blocking reader or scratch allocation remains.
+    pub(crate) fn adopt_capture_json(&self, donor: &Self) -> bool {
+        if !Arc::ptr_eq(&self.permits, &donor.permits) || std::ptr::eq(self, donor) {
+            return false;
+        }
+        let Ok(mut target) = self.held.lock() else {
+            return false;
+        };
+        if !self.admission_live.load(Ordering::Acquire)
+            || self.json_reserved_bytes.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        let Ok(mut source) = donor.held.lock() else {
+            return false;
+        };
+        if !donor.admission_live.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(total) = target.0.checked_add(source.0) else {
+            return false;
+        };
+        let Some(credit) = source.1.take() else {
+            return false;
+        };
+        match target.1.as_mut() {
+            Some(existing) => existing.merge(credit),
+            None => target.1 = Some(credit),
+        }
+        // Separate rounded owners can hold one extra quantum. Reconcile only
+        // that rounding excess, never release and reacquire the tree's credit.
+        let units = total.div_ceil(self.unit_bytes);
+        if let Some(credit) = target.1.as_mut() {
+            drop(credit.split(credit.num_permits().saturating_sub(units)));
+        }
+        target.0 = total;
+        source.0 = 0;
+        self.json_body_ceiling.store(
+            donor.json_body_ceiling.swap(0, Ordering::AcqRel),
+            Ordering::Release,
+        );
+        self.json_node_ceiling.store(
+            donor.json_node_ceiling.swap(0, Ordering::AcqRel),
+            Ordering::Release,
+        );
+        self.json_reserved_bytes.store(
+            donor.json_reserved_bytes.swap(0, Ordering::AcqRel),
+            Ordering::Release,
+        );
+        donor.admission_live.store(false, Ordering::Release);
+        true
     }
 
     pub(crate) fn try_reserve_json_shape(&self, bytes: usize, nodes: usize) -> bool {

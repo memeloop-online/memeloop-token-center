@@ -26,6 +26,7 @@ pub(crate) struct CarrierCapture {
     staging: ArchiveStagingKey,
     parent: Option<Arc<BodyCarrier>>,
     background_spill: Option<Arc<crate::api::proxy::persistence::Persistence>>,
+    capture_json: Option<super::capture_json::CaptureJson>,
 }
 
 impl CarrierCapture {
@@ -41,6 +42,7 @@ impl CarrierCapture {
             staging,
             parent: None,
             background_spill: None,
+            capture_json: None,
         }
     }
 
@@ -67,6 +69,14 @@ impl CarrierCapture {
         self
     }
 
+    pub(crate) fn with_capture_json(
+        mut self,
+        observer: Option<super::capture_json::CaptureJson>,
+    ) -> Self {
+        self.capture_json = observer;
+        self
+    }
+
     /// Only pointer ranges owned by this sealed source may share its allocation
     /// credit. Copied or transformed bytes still acquire their own real lease.
     pub(crate) fn derived_from(source: &Arc<BodyCarrier>, staging: ArchiveStagingKey) -> Self {
@@ -77,6 +87,7 @@ impl CarrierCapture {
             staging,
             parent: Some(source.clone()),
             background_spill: None,
+            capture_json: None,
         }
     }
 }
@@ -376,6 +387,7 @@ impl BodyCarrier {
         E: Display,
     {
         let background_spill = capture.background_spill;
+        let mut capture_json = capture.capture_json;
         let parent = capture.parent;
         let staging = match &capture.archive {
             Some(archive) => archive.select_staging_key(capture.staging)?,
@@ -471,6 +483,9 @@ impl BodyCarrier {
                 // an arbitrarily large input frame for the lifetime of a request.
                 let part = remaining.split_to(remaining.len().min(64 * 1024));
                 if parent.as_ref().is_some_and(|parent| parent.owns_ram(&part)) {
+                    if let Some(observer) = capture_json.as_mut() {
+                        observer.observe(part.clone()).await;
+                    }
                     source.segments.push(Mutex::new(Segment::Ram(part)));
                     continue;
                 }
@@ -480,6 +495,13 @@ impl BodyCarrier {
                         source.memory.try_reserve_carrier_ingress(part.len())
                     {
                         break (lease, Some(retained));
+                    }
+                    // Discard the optional partial tree before entering the
+                    // original resource wait; it cannot wait on its own credit.
+                    if let Some(observer) = capture_json.as_mut()
+                        && observer.fallback().await
+                    {
+                        continue;
                     }
                     if let Some(persistence) = &background_spill {
                         if pending_spill.is_none() {
@@ -537,11 +559,17 @@ impl BodyCarrier {
                     }
                 };
                 let bytes = source.leased_bytes(Bytes::copy_from_slice(&part), lease, retained);
+                if let Some(observer) = capture_json.as_mut() {
+                    observer.observe(bytes.clone()).await;
+                }
                 source.segments.push(Mutex::new(Segment::Ram(bytes)));
             }
         }
         spill_observation.completed = true;
         source.digest = hash.finalize().to_hex().to_string();
+        if let Some(observer) = capture_json {
+            observer.finish(source.length, &source.digest).await;
+        }
         source.sealed_reference = match source.segments.as_slice() {
             [segment] => match &*segment.lock().unwrap() {
                 Segment::Object(reference) => Some(reference.clone()),

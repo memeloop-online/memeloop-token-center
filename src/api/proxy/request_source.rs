@@ -56,6 +56,18 @@ pub(super) async fn parse_with_shape(
     required_bytes: usize,
     required_nodes: usize,
 ) -> Result<Value, AppError> {
+    if let Some(parsed) = source.take_captured_json(&memory, required_bytes, required_nodes) {
+        return parsed.map_err(|_| AppError::BadRequest("request body must be valid JSON".into()));
+    }
+    parse_replay_with_shape(source, memory, required_bytes, required_nodes).await
+}
+
+async fn parse_replay_with_shape(
+    source: Arc<RequestSpool>,
+    memory: Arc<ProxyMemoryReservation>,
+    required_bytes: usize,
+    required_nodes: usize,
+) -> Result<Value, AppError> {
     // The carrier keeps the complete source. Reclaim the legacy resident cache;
     // only offload the carrier if the JSON workspace cannot fit alongside it.
     source.release_local_retained();
@@ -164,9 +176,11 @@ mod tests {
     use super::*;
     use crate::gateway_body::{memory::ProxyMemoryBudget, request_spool::RequestSpoolAdmission};
 
-    #[tokio::test]
-    #[ignore = "requires isolated RustFS fixture"]
-    async fn first_parse_object_range_wait_and_short_source_fail_before_dispatch() {
+    async fn rustfs_archive() -> (
+        crate::recovery_object_proxy::RecoveryObjectProxy,
+        crate::config::Config,
+        crate::archive::ArchiveStore,
+    ) {
         use crate::recovery_object_proxy::RecoveryObjectProxy;
         let proxy = RecoveryObjectProxy::start(
             &std::env::var("MTC_RUSTFS_TEST_ENDPOINT").expect("isolated RustFS endpoint"),
@@ -182,6 +196,13 @@ mod tests {
         let archive = crate::archive::ArchiveStore::from_config(&config)
             .await
             .unwrap();
+        (proxy, config, archive)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated RustFS fixture"]
+    async fn first_parse_object_range_wait_and_short_source_fail_before_dispatch() {
+        let (proxy, config, archive) = rustfs_archive().await;
         let budget = ProxyMemoryBudget::new(4 * 1024 * 1024);
         let memory = budget.reservation();
         let value = serde_json::json!({"model":"test", "input":"x".repeat(96 * 1024)});
@@ -218,7 +239,12 @@ mod tests {
             target.object_locator
         );
         let gate = proxy.gate_get(&path);
-        let parsing = tokio::spawn(parse(source.clone(), memory.clone()));
+        let parsing = tokio::spawn(parse_replay_with_shape(
+            source.clone(),
+            memory.clone(),
+            0,
+            0,
+        ));
         tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered())
             .await
             .unwrap();
@@ -263,6 +289,64 @@ mod tests {
         }
         assert_eq!(restored, wire);
         assert_eq!(blake3::hash(&restored), blake3::hash(&wire));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated RustFS fixture"]
+    async fn captured_json_first_parse_uses_no_range_get_after_real_object_spill() {
+        let (proxy, config, archive) = rustfs_archive().await;
+        let budget = ProxyMemoryBudget::new(4 * 1024 * 1024);
+        let memory = budget.reservation();
+        let value = serde_json::json!({"model":"test", "input":"多字节".repeat(16 * 1024)});
+        let wire = Bytes::from(serde_json::to_vec(&value).unwrap());
+        let admission = RequestSpoolAdmission::new(std::env::temp_dir()).with_archive(archive);
+        let source = Arc::new(
+            admission
+                .capture_with_memory(
+                    axum::body::Body::from(wire.clone()),
+                    wire.len(),
+                    None,
+                    Some(&memory),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(source.upload_outcome().await);
+        source.carrier().unwrap().seal_to_objects().await.unwrap();
+        let objects = source.carrier().unwrap().object_segments_for_test();
+        assert!(!objects.is_empty());
+        let gate = proxy.gate_get(&format!(
+            "/{}/{}",
+            config.s3_bucket.unwrap(),
+            objects[0].object_locator
+        ));
+        let before = proxy.counts().get("range_get").copied().unwrap_or(0);
+        let parsed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            parse(source.clone(), memory.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed, value);
+        assert_eq!(
+            proxy.counts().get("range_get").copied().unwrap_or(0),
+            before,
+            "first parse never polls the blocked Object reader"
+        );
+        gate.release();
+        let mut replay = source.open_stream().await.unwrap().stream;
+        let mut restored = Vec::new();
+        while let Some(chunk) = replay.next().await {
+            restored.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(restored, wire);
+        assert_eq!(blake3::hash(&restored), blake3::hash(&wire));
+        drop(parsed);
+        drop(source);
+        drop(memory);
     }
 
     async fn captured(body: Bytes) -> (crate::archive::ArchiveStore, Arc<RequestSpool>) {
