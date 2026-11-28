@@ -6,6 +6,9 @@ use std::task::Poll;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+mod pressure;
+use pressure::AllocationPool;
+
 // Charge raw bytes, bounded JSON trees/clones and encrypted batch copies before
 // retaining input. This is a process-wide admission budget, not a metric.
 pub(crate) const REQUEST_MEMORY_WEIGHT: usize = 3;
@@ -46,7 +49,7 @@ impl JsonMemoryScanner {
 pub(crate) struct ProxyMemoryBudget {
     capacity: usize,
     unit_bytes: usize,
-    permits: Arc<Semaphore>,
+    permits: Arc<AllocationPool>,
     retained_requests: Arc<Semaphore>,
 }
 
@@ -79,7 +82,7 @@ impl ProxyMemoryBudget {
         Self {
             capacity,
             unit_bytes,
-            permits: Arc::new(Semaphore::new(units)),
+            permits: Arc::new(AllocationPool::new(units)),
             retained_requests: Arc::new(Semaphore::new(capacity / 4 / unit_bytes)),
         }
     }
@@ -166,7 +169,7 @@ impl ProxyMemoryBudget {
             .clone()
             .try_acquire_many_owned(units)
             .ok()?;
-        let allocation = self.permits.clone().try_acquire_many_owned(units).ok()?;
+        let allocation = self.permits.try_speculative(units).ok()?;
         Some((allocation, retained))
     }
 
@@ -190,7 +193,7 @@ impl ProxyMemoryBudget {
                 .acquire_many_owned(units)
                 .await
                 .map_err(|_| crate::error::AppError::internal("carrier_budget_closed"))?;
-            if let Ok(allocation) = self.permits.clone().try_acquire_many_owned(units) {
+            if let Ok(allocation) = self.permits.try_speculative(units) {
                 return Ok((allocation, retained));
             }
             drop(retained);
@@ -215,14 +218,14 @@ impl ProxyMemoryBudget {
 
     pub(crate) fn try_reserve_ingress_bytes(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
         let units = u32::try_from(bytes.div_ceil(self.unit_bytes)).ok()?;
-        self.permits.clone().try_acquire_many_owned(units).ok()
+        self.permits.try_speculative(units).ok()
     }
 }
 
 pub(crate) struct ProxyMemoryReservation {
     capacity: usize,
     unit_bytes: usize,
-    permits: Arc<Semaphore>,
+    permits: Arc<AllocationPool>,
     held: Mutex<(usize, Option<OwnedSemaphorePermit>)>,
     response_reserved: AtomicBool,
     response_bytes: AtomicUsize,
@@ -408,7 +411,7 @@ impl ProxyMemoryReservation {
     // Existing request-source ingress uses the same global allocation permits.
     pub(crate) fn try_reserve_ingress_bytes(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
         let units = u32::try_from(bytes.div_ceil(self.unit_bytes)).ok()?;
-        self.permits.clone().try_acquire_many_owned(units).ok()
+        self.permits.try_speculative(units).ok()
     }
 
     pub(crate) fn covers_json_shape(&self, bytes: usize, nodes: usize) -> bool {
@@ -481,8 +484,8 @@ impl ProxyMemoryReservation {
     /// Memory is only an accelerator. Try once and return `None` when the
     /// permits are not available right now. Callers must spill or fail; they
     /// must not queue.
-    fn acquire(semaphore: &Arc<Semaphore>, units: u32) -> Option<OwnedSemaphorePermit> {
-        semaphore.clone().try_acquire_many_owned(units).ok()
+    fn acquire(semaphore: &Arc<AllocationPool>, units: u32) -> Option<OwnedSemaphorePermit> {
+        semaphore.try_speculative(units).ok()
     }
 
     pub(crate) fn has_buffered_response(&self) -> bool {
@@ -503,7 +506,7 @@ impl ProxyMemoryReservation {
             };
             units
         };
-        let Some(permit) = Self::acquire(&self.retained_requests, units) else {
+        let Ok(permit) = self.retained_requests.clone().try_acquire_many_owned(units) else {
             return false;
         };
         let Ok(mut retained) = self.retained.lock() else {
@@ -733,8 +736,7 @@ impl ProxyMemoryReservation {
         )?;
         let permit = self
             .permits
-            .clone()
-            .try_acquire_many_owned(response_units.checked_add(projection_units)?)
+            .try_speculative(response_units.checked_add(projection_units)?)
             .ok()?;
         self.install_buffered_shape(permit, response_units, projection_units)
     }
@@ -1183,7 +1185,7 @@ impl ProxyMemoryReservation {
         ) else {
             return false;
         };
-        let Ok(permit) = self.permits.clone().try_acquire_many_owned(units) else {
+        let Ok(permit) = self.permits.try_speculative(units) else {
             return false;
         };
         match held.1.as_mut() {
