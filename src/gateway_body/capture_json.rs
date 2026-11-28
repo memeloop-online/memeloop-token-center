@@ -24,6 +24,23 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    fn matches(&self, length: usize, nodes: usize, digest: &[u8; 32]) -> bool {
+        let mut actual_length = 0usize;
+        let mut hash = blake3::Hasher::new();
+        let mut scanner = JsonMemoryScanner::default();
+        for page in &self.pages {
+            let Some(next) = actual_length.checked_add(page.bytes.len()) else {
+                return false;
+            };
+            actual_length = next;
+            hash.update(&page.bytes);
+            scanner.observe(&page.bytes);
+        }
+        actual_length == length
+            && scanner.observe(&[]) == nodes
+            && hash.finalize().as_bytes() == digest
+    }
+
     fn append(&mut self, mut bytes: &[u8], memory: &Arc<ProxyMemoryReservation>) -> bool {
         while !bytes.is_empty() {
             if self
@@ -284,19 +301,22 @@ impl CaptureJson {
                 credit,
             } = active;
             before_parse();
+            if !snapshot.matches(length, nodes, actual_digest.as_bytes()) {
+                return None;
+            }
             let value = super::unique_json::parse_unique_json_reader(io::BufReader::with_capacity(
                 PAGE_BYTES,
                 snapshot.into_reader(),
             ));
-            CapturedJson {
+            Some(CapturedJson {
                 value,
                 credit,
                 length,
                 nodes,
                 digest: *actual_digest.as_bytes(),
-            }
+            })
         });
-        if let Ok(parsed) = task.await {
+        if let Ok(Some(parsed)) = task.await {
             let _ = result.send(parsed);
         }
     }
