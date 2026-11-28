@@ -199,6 +199,90 @@ mod tests {
         (proxy, config, archive)
     }
 
+    #[test]
+    fn slow_capture_does_not_occupy_the_single_public_blocking_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let budget = Arc::new(ProxyMemoryBudget::new(4 * 1024 * 1024));
+            let admission = RequestSpoolAdmission::new(std::env::temp_dir());
+            let memory_a = budget.reservation();
+            let (polled, next_polled) = tokio::sync::oneshot::channel();
+            let (tail, pending_tail) = tokio::sync::oneshot::channel::<Bytes>();
+            let input = futures_util::stream::iter([Ok::<_, io::Error>(Bytes::from_static(
+                br#"{"model":"test","input":"first"#,
+            ))])
+            .chain(futures_util::stream::once(async move {
+                let _ = polled.send(());
+                Ok::<_, io::Error>(pending_tail.await.unwrap())
+            }));
+            let slow = tokio::spawn({
+                let admission = admission.clone();
+                let memory = memory_a.clone();
+                async move {
+                    admission
+                        .capture_with_memory(
+                            axum::body::Body::from_stream(input),
+                            usize::MAX,
+                            None,
+                            Some(&memory),
+                            0,
+                            None,
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), next_polled)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!slow.is_finished(), "A remains paused on external input");
+            let memory_b = budget.reservation();
+            let value = serde_json::json!({"model":"test", "input":"B is complete"});
+            let wire = Bytes::from(serde_json::to_vec(&value).unwrap());
+            let normal = async {
+                let source = Arc::new(
+                    admission
+                        .capture_with_memory(
+                            axum::body::Body::from(wire.clone()),
+                            wire.len(),
+                            None,
+                            Some(&memory_b),
+                            0,
+                            None,
+                        )
+                        .await
+                        .unwrap(),
+                );
+                let parsed = parse(source.clone(), memory_b.clone()).await.unwrap();
+                assert_eq!(parsed, value);
+                source
+            };
+            let unrelated = tokio::task::spawn_blocking(|| 42);
+            let source_b = tokio::time::timeout(std::time::Duration::from_secs(5), normal)
+                .await
+                .expect("B completes while A has not resumed");
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), unrelated)
+                    .await
+                    .expect("unrelated public blocking work completes")
+                    .unwrap(),
+                42
+            );
+            assert!(!slow.is_finished());
+            slow.abort();
+            assert!(matches!(slow.await, Err(error) if error.is_cancelled()));
+            drop(tail);
+            drop(source_b);
+            drop(memory_b);
+            drop(memory_a);
+            assert_eq!(budget.snapshot().0, 0);
+        });
+    }
+
     #[tokio::test]
     #[ignore = "requires isolated RustFS fixture"]
     async fn first_parse_object_range_wait_and_short_source_fail_before_dispatch() {

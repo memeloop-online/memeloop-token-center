@@ -1,32 +1,103 @@
-//! Optional first-parse observation of already leased request segments.
-//! A credit miss discards this optimization; it never waits on its own tree.
+//! Optional, explicitly charged RAM snapshot for the original first parser.
+//! No blocking task exists until every input byte has arrived.
 use std::{io, sync::Arc};
 
 use bytes::Bytes;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
-use super::memory::{JsonMemoryScanner, ProxyMemoryBudget, ProxyMemoryReservation};
+use super::memory::{
+    ArchiveOutputMemory, JsonMemoryScanner, ProxyMemoryBudget, ProxyMemoryReservation,
+};
 
-struct Segment {
-    bytes: Bytes,
-    consumed: Option<oneshot::Sender<()>>,
+const PAGE_BYTES: usize = 64 * 1024;
+
+struct Page {
+    bytes: Vec<u8>,
+    _credit: ArchiveOutputMemory,
 }
 
-impl Drop for Segment {
-    fn drop(&mut self) {
-        // The sender may poll the next input only after this leased segment
-        // leaves the reader. The carrier still owns the original allocation.
-        self.bytes = Bytes::new();
-        if let Some(consumed) = self.consumed.take() {
-            let _ = consumed.send(());
+#[derive(Default)]
+struct Snapshot {
+    pages: Vec<Page>,
+    index_credit: Option<ArchiveOutputMemory>,
+}
+
+impl Snapshot {
+    fn append(&mut self, mut bytes: &[u8], memory: &Arc<ProxyMemoryReservation>) -> bool {
+        while !bytes.is_empty() {
+            if self
+                .pages
+                .last()
+                .is_none_or(|page| page.bytes.len() == PAGE_BYTES)
+            {
+                if self.pages.len() == self.pages.capacity() {
+                    let Some(capacity) = self.pages.capacity().max(1).checked_mul(2) else {
+                        return false;
+                    };
+                    let Some(index_bytes) = capacity.checked_mul(std::mem::size_of::<Page>())
+                    else {
+                        return false;
+                    };
+                    let Some(index_credit) = memory.try_reserve_archive_output(index_bytes) else {
+                        return false;
+                    };
+                    // Charge both old and new index allocations during the move.
+                    let mut replacement = Vec::with_capacity(capacity);
+                    replacement.extend(std::mem::take(&mut self.pages));
+                    self.pages = replacement;
+                    self.index_credit = Some(index_credit);
+                }
+                let capacity = bytes.len().min(PAGE_BYTES);
+                let Some(credit) = memory.try_reserve_archive_output(capacity) else {
+                    return false;
+                };
+                self.pages.push(Page {
+                    bytes: Vec::with_capacity(capacity),
+                    _credit: credit,
+                });
+            }
+            let page = self.pages.last_mut().unwrap();
+            let count = bytes.len().min(PAGE_BYTES - page.bytes.len());
+            let required = page.bytes.len() + count;
+            if required > page.bytes.capacity() {
+                let capacity = required
+                    .max(page.bytes.capacity().saturating_mul(2))
+                    .min(PAGE_BYTES);
+                let Some(credit) = memory.try_reserve_archive_output(capacity) else {
+                    return false;
+                };
+                // Tiny frames grow one tail geometrically, rather than creating
+                // one allocation/index per frame. Old and new capacity overlap
+                // only while both explicit credits are held.
+                let mut replacement = Vec::with_capacity(capacity);
+                replacement.extend_from_slice(&page.bytes);
+                *page = Page {
+                    bytes: replacement,
+                    _credit: credit,
+                };
+            }
+            page.bytes.extend_from_slice(&bytes[..count]);
+            bytes = &bytes[count..];
+        }
+        true
+    }
+
+    fn into_reader(self) -> Reader {
+        Reader {
+            pages: self.pages.into_iter(),
+            pending: None,
+            offset: 0,
+            _index_credit: self.index_credit,
         }
     }
 }
 
 struct Reader {
-    input: mpsc::Receiver<Segment>,
-    pending: Option<Segment>,
+    pages: std::vec::IntoIter<Page>,
+    pending: Option<Page>,
+    offset: usize,
+    _index_credit: Option<ArchiveOutputMemory>,
 }
 
 impl io::Read for Reader {
@@ -34,31 +105,26 @@ impl io::Read for Reader {
         if output.is_empty() {
             return Ok(0);
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|part| part.bytes.is_empty())
-        {
-            self.pending.take();
-        }
         if self.pending.is_none() {
-            self.pending = self.input.blocking_recv();
+            self.pending = self.pages.next();
+            self.offset = 0;
         }
-        let Some(part) = self.pending.as_mut() else {
+        let Some(page) = self.pending.as_ref() else {
             return Ok(0);
         };
-        let count = output.len().min(part.bytes.len());
-        output[..count].copy_from_slice(&part.bytes[..count]);
-        part.bytes = part.bytes.slice(count..);
-        if part.bytes.is_empty() {
+        let count = output.len().min(page.bytes.len() - self.offset);
+        output[..count].copy_from_slice(&page.bytes[self.offset..self.offset + count]);
+        self.offset += count;
+        if self.offset == page.bytes.len() {
+            // Release each consumed page and its charge before the next page.
             self.pending.take();
+            self.offset = 0;
         }
         Ok(count)
     }
 }
 
-/// Value precedes credit in drop order: a cancelled receiver cannot return the
-/// allocation credit before dropping the parsed tree.
+/// Value precedes credit in drop order, including cancelled task outputs.
 pub(crate) struct CapturedJson {
     value: Result<Value, serde_json::Error>,
     credit: Arc<ProxyMemoryReservation>,
@@ -89,15 +155,8 @@ impl CapturedJson {
 }
 
 struct Active {
-    input: mpsc::Sender<Segment>,
-    task: tokio::task::JoinHandle<Parsed>,
-    // The worker owns another reference until its reader/tree exits. Drop of
-    // a cancelled capture therefore cannot invalidate the live allocation.
-    credit: Arc<ProxyMemoryReservation>,
-}
-
-struct Parsed {
-    value: Result<Value, serde_json::Error>,
+    snapshot: Snapshot,
+    _scratch: ArchiveOutputMemory,
     credit: Arc<ProxyMemoryReservation>,
 }
 
@@ -128,19 +187,19 @@ impl CaptureJson {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn try_start(
-        budget: &ProxyMemoryBudget,
-    ) -> Option<(Self, oneshot::Receiver<CapturedJson>)> {
-        Self::start(budget, || {})
+    fn start_active(budget: &ProxyMemoryBudget) -> Option<Active> {
+        let credit = budget.reservation();
+        let scratch = credit.try_reserve_source_json(0, 0)?;
+        Some(Active {
+            snapshot: Snapshot::default(),
+            _scratch: scratch,
+            credit,
+        })
     }
 
     #[cfg(test)]
-    fn start(
-        budget: &ProxyMemoryBudget,
-        before_read: impl FnOnce() + Send + 'static,
-    ) -> Option<(Self, oneshot::Receiver<CapturedJson>)> {
-        let active = Self::start_active(budget, before_read)?;
+    fn try_start(budget: &ProxyMemoryBudget) -> Option<(Self, oneshot::Receiver<CapturedJson>)> {
+        let active = Self::start_active(budget)?;
         let (result, output) = oneshot::channel();
         Some((
             Self {
@@ -155,48 +214,17 @@ impl CaptureJson {
         ))
     }
 
-    fn start_active(
-        budget: &ProxyMemoryBudget,
-        before_read: impl FnOnce() + Send + 'static,
-    ) -> Option<Active> {
-        let credit = budget.reservation();
-        // Only this BufReader allocates scratch. The channel holds a clone of
-        // the original leased source, not another payload allocation.
-        let scratch = credit.try_reserve_source_json(0, 0)?;
-        let (input, receiver) = mpsc::channel(1);
-        let worker_credit = credit.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            let _scratch = scratch;
-            before_read();
-            let value = super::unique_json::parse_unique_json_reader(io::BufReader::with_capacity(
-                64 * 1024,
-                Reader {
-                    input: receiver,
-                    pending: None,
-                },
-            ));
-            Parsed {
-                value,
-                credit: worker_credit,
-            }
-        });
-        Some(Active {
-            input,
-            task,
-            credit,
-        })
-    }
-
-    /// Called with an already charged segment, outside carrier/offload locks.
+    /// The source allocation is already charged. The snapshot is an explicit
+    /// separate allocation, so it does not pin that source's raw/retained lease.
     pub(super) async fn observe(&mut self, segment: super::carrier::LeasedCaptureSegment) {
         let bytes = segment.into_bytes();
         if let Some(budget) = self.pending_budget.take() {
-            self.active = Self::start_active(&budget, || {});
+            self.active = Self::start_active(&budget);
             if self.active.is_none() {
                 self.result.take();
             }
         }
-        let Some(active) = self.active.as_ref() else {
+        let Some(active) = self.active.as_mut() else {
             return;
         };
         let Some(length) = self.length.checked_add(bytes.len()) else {
@@ -204,65 +232,72 @@ impl CaptureJson {
             return;
         };
         let nodes = self.scanner.observe(&bytes);
-        if !active.credit.try_extend_capture_json(length, nodes) {
+        if !active.credit.try_extend_capture_json(length, nodes)
+            || !active.snapshot.append(&bytes, &active.credit)
+        {
             self.fallback().await;
             return;
         }
         self.length = length;
         self.hash.update(&bytes);
-        let (consumed, completion) = oneshot::channel();
-        if active
-            .input
-            .send(Segment {
-                bytes,
-                consumed: Some(consumed),
-            })
-            .await
-            .is_err()
-            || completion.await.is_err()
-        {
-            self.fallback().await;
-        }
     }
 
     pub(crate) async fn fallback(&mut self) -> bool {
         self.pending_budget.take();
-        let mut released = false;
-        if let Some(active) = self.active.take() {
-            released = true;
-            drop(active.input);
-            // No carrier/offload guard is held. EOF wakes the blocking reader;
-            // its partial tree is dropped before the independent credit owner.
-            drop(active.task.await);
-            drop(active.credit);
-        }
+        // No worker/tree exists before EOF. Drop copied pages before their
+        // envelope and immediately resume the original source's admission.
+        let released = self.active.take().is_some();
         self.result.take();
         released
     }
 
-    pub(crate) async fn finish(mut self, length: u64, digest: &str) {
+    pub(crate) async fn finish(self, length: u64, digest: &str) {
+        self.finish_with(length, digest, || {}).await;
+    }
+
+    async fn finish_with(
+        mut self,
+        length: u64,
+        digest: &str,
+        before_parse: impl FnOnce() + Send + 'static,
+    ) {
         let Some(active) = self.active.take() else {
-            return;
-        };
-        drop(active.input);
-        let Ok(parsed) = active.task.await else {
             return;
         };
         let actual_digest = self.hash.finalize();
         if u64::try_from(self.length).ok() != Some(length)
             || actual_digest.to_hex().as_str() != digest
         {
-            drop(parsed);
             return;
         }
-        if let Some(result) = self.result.take() {
-            let _ = result.send(CapturedJson {
-                value: parsed.value,
-                credit: parsed.credit,
-                length: self.length,
-                nodes: self.scanner.observe(&[]),
+        let Some(result) = self.result.take() else {
+            return;
+        };
+        let length = self.length;
+        let nodes = self.scanner.observe(&[]);
+        // All input is already present and paid. This CPU task cannot wait for
+        // network input, object reads, offload locks or another memory permit.
+        let task = tokio::task::spawn_blocking(move || {
+            let Active {
+                snapshot,
+                _scratch,
+                credit,
+            } = active;
+            before_parse();
+            let value = super::unique_json::parse_unique_json_reader(io::BufReader::with_capacity(
+                PAGE_BYTES,
+                snapshot.into_reader(),
+            ));
+            CapturedJson {
+                value,
+                credit,
+                length,
+                nodes,
                 digest: *actual_digest.as_bytes(),
-            });
+            }
+        });
+        if let Ok(parsed) = task.await {
+            let _ = result.send(parsed);
         }
     }
 }
@@ -350,7 +385,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn competing_partial_trees_fallback_without_waiting_on_their_credit() {
+    async fn competing_snapshots_fallback_without_waiting_on_their_credit() {
         let budget = ProxyMemoryBudget::new(1024 * 1024);
         let wire = leased(
             &budget,
@@ -373,7 +408,7 @@ mod tests {
             b.finish(0, "").await;
         })
         .await
-        .expect("partial trees never wait for a permit they own");
+        .expect("snapshots never wait for a permit they own");
         assert!(ra.await.is_err());
         assert!(rb.await.is_err());
         drop(outside);
@@ -382,32 +417,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_capture_keeps_tree_and_segment_credit_until_reader_exits() {
+    async fn cancelling_eof_cpu_task_keeps_snapshot_and_json_credit_until_it_exits() {
         let budget = Arc::new(ProxyMemoryBudget::new(1024 * 1024));
         let wire = leased(&budget, Bytes::from_static(br#"{"input":"original"}"#));
+        let (mut parser, result) = CaptureJson::try_start(&budget).unwrap();
+        parser
+            .observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
+            .await;
+        let length = wire.len() as u64;
+        let digest = blake3::hash(&wire).to_hex().to_string();
+        drop(wire);
         let (entered, entry) = oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
-        let (mut parser, result) = CaptureJson::start(&budget, move || {
-            let _ = entered.send(());
-            released.recv().unwrap();
-        })
-        .unwrap();
-        entry.await.unwrap();
         let task = tokio::spawn(async move {
             parser
-                .observe(LeasedCaptureSegment::from_leased_test_bytes(wire))
+                .finish_with(length, &digest, move || {
+                    let _ = entered.send(());
+                    released.recv().unwrap();
+                })
                 .await;
         });
-        // The task must have enqueued the paid segment before cancellation.
-        while budget.snapshot().0 <= 2 * 64 * 1024 {
-            tokio::task::yield_now().await;
-        }
+        entry.await.unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         drop(result);
         assert!(
             budget.snapshot().0 >= 2 * 64 * 1024,
-            "paused reader still owns scratch and raw bytes"
+            "CPU worker still owns snapshot, scratch and JSON credit"
         );
         release.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -417,6 +453,51 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_byte_frames_and_long_escapes_use_bounded_pages_and_account_peak_capacity() {
+        let budget = ProxyMemoryBudget::new(4 * 1024 * 1024);
+        let value = serde_json::json!({"input":"\n\\\"多字节".repeat(4096)});
+        let wire = leased(&budget, Bytes::from(serde_json::to_vec(&value).unwrap()));
+        let (mut parser, result) = CaptureJson::try_start(&budget).unwrap();
+        let mut peak = budget.snapshot().0;
+        for index in 0..wire.len() {
+            parser
+                .observe(LeasedCaptureSegment::from_leased_test_bytes(
+                    wire.slice(index..index + 1),
+                ))
+                .await;
+            peak = peak.max(budget.snapshot().0);
+            assert!(parser.active.is_some(), "fixture has enough real credit");
+        }
+        let active = parser.active.as_ref().unwrap();
+        assert_eq!(active.snapshot.pages.len(), wire.len().div_ceil(PAGE_BYTES));
+        let snapshot_capacity = active
+            .snapshot
+            .pages
+            .iter()
+            .map(|page| page.bytes.capacity())
+            .sum::<usize>()
+            + active.snapshot.pages.capacity() * std::mem::size_of::<Page>();
+        let minimum = active.credit.request_json_reserved_bytes() + snapshot_capacity + PAGE_BYTES;
+        assert!(budget.snapshot().0 >= minimum);
+        assert!(peak <= budget.snapshot().1);
+        parser
+            .finish(wire.len() as u64, blake3::hash(&wire).to_hex().as_str())
+            .await;
+        let parsed = result.await.unwrap();
+        let target = budget.reservation();
+        assert_eq!(
+            parsed
+                .into_value(&target, wire.len(), *blake3::hash(&wire).as_bytes(), 0, 0)
+                .unwrap()
+                .unwrap(),
+            value
+        );
+        drop(target);
+        drop(wire);
+        assert_eq!(budget.snapshot().0, 0);
     }
 
     #[tokio::test]
