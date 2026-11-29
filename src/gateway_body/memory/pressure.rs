@@ -1,5 +1,10 @@
 //! Revocation is part of the existing allocation semaphore, not a second queue.
-use std::sync::{Arc, Mutex, Weak};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::{Arc, Mutex, Weak},
+    task::Poll,
+};
 
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
@@ -13,12 +18,31 @@ pub(super) trait Revocable: Send + Sync {
 struct State {
     epoch: u64,
     waiters: usize,
-    entries: Vec<Weak<dyn Revocable>>,
+    entries: BTreeMap<u64, Weak<dyn Revocable>>,
+    next_id: u64,
 }
 
 pub(super) struct AllocationPool {
     semaphore: Arc<Semaphore>,
     state: Arc<Mutex<State>>,
+}
+
+#[cfg(test)]
+pub(super) struct Registration {
+    state: Arc<Mutex<State>>,
+    id: u64,
+    epoch: u64,
+}
+
+#[cfg(test)]
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entries
+            .remove(&self.id);
+    }
 }
 
 struct Waiter(Arc<Mutex<State>>);
@@ -43,14 +67,19 @@ impl AllocationPool {
     }
 
     #[cfg(test)]
-    pub(super) fn register(&self, entry: &Arc<dyn Revocable>) -> Option<u64> {
+    pub(super) fn register(&self, entry: &Arc<dyn Revocable>) -> Option<Registration> {
         let mut state = self.state.lock().ok()?;
         if state.waiters != 0 {
             return None;
         }
-        state.entries.retain(|entry| entry.strong_count() != 0);
-        state.entries.push(Arc::downgrade(entry));
-        Some(state.epoch)
+        let id = state.next_id;
+        state.next_id = id.checked_add(1)?;
+        state.entries.insert(id, Arc::downgrade(entry));
+        Some(Registration {
+            state: self.state.clone(),
+            id,
+            epoch: state.epoch,
+        })
     }
 
     #[cfg(test)]
@@ -65,14 +94,15 @@ impl AllocationPool {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.epoch = state.epoch.wrapping_add(1);
             state.waiters += 1;
-            let entries: Vec<_> = state.entries.iter().filter_map(Weak::upgrade).collect();
-            state.entries.retain(|entry| entry.strong_count() != 0);
+            let entries = std::mem::take(&mut state.entries);
             (Waiter(self.state.clone()), entries)
         };
         // Never run allocation destructors under the registry lock. A required
         // consumer remains registered throughout revocation and its FIFO wait.
-        for entry in entries {
-            entry.revoke();
+        for entry in entries.into_values() {
+            if let Some(entry) = entry.upgrade() {
+                entry.revoke();
+            }
         }
         waiter
     }
@@ -102,12 +132,22 @@ impl AllocationPool {
         self: Arc<Self>,
         units: u32,
     ) -> Result<OwnedSemaphorePermit, AcquireError> {
-        if let Ok(permit) = self.try_speculative(units) {
-            return Ok(permit);
-        }
-        let _waiter = self.pressure();
-        // One original semaphore future, never recreated on a revocation wake.
-        self.semaphore.clone().acquire_many_owned(units).await
+        let mut acquire = Box::pin(self.semaphore.clone().acquire_many_owned(units));
+        let mut waiter = None;
+        // Poll first: Pending means Tokio has actually installed this waiter in
+        // its original FIFO. Only then may revocation make permits available.
+        let result = std::future::poll_fn(|context| match acquire.as_mut().poll(context) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => {
+                if waiter.is_none() {
+                    waiter = Some(self.pressure());
+                }
+                Poll::Pending
+            }
+        })
+        .await;
+        drop(waiter);
+        result
     }
 }
 
@@ -135,6 +175,82 @@ mod tests {
         }
     }
 
+    struct ReentrantSnapshot {
+        payload: Mutex<Option<OwnedSemaphorePermit>>,
+        after_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Revocable for ReentrantSnapshot {
+        fn revoke(&self) {
+            let payload = self.payload.lock().unwrap().take();
+            drop(payload);
+            let callback = self.after_release.lock().unwrap().take();
+            if let Some(callback) = callback {
+                callback();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fifo_is_installed_before_reentrant_revoke_can_try_or_queue_a_newcomer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pool = Arc::new(AllocationPool::new(4));
+        let newcomer = Arc::new(Mutex::new(Box::pin(pool.clone().acquire_many_owned(1))));
+        let observed = Arc::new(AtomicBool::new(false));
+        let snapshot = Arc::new(ReentrantSnapshot {
+            payload: Mutex::new(Some(pool.try_speculative(4).unwrap())),
+            after_release: Mutex::new(Some(Box::new({
+                let pool = pool.clone();
+                let newcomer = newcomer.clone();
+                let observed = observed.clone();
+                move || {
+                    // Runs synchronously in the precise release-to-revoke gap.
+                    // A must already own its position before either B path.
+                    assert!(pool.try_speculative(1).is_err());
+                    let waker = futures_util::task::noop_waker();
+                    let mut context = Context::from_waker(&waker);
+                    assert!(matches!(
+                        newcomer.lock().unwrap().as_mut().poll(&mut context),
+                        Poll::Pending
+                    ));
+                    observed.store(true, Ordering::Release);
+                }
+            }))),
+        });
+        let erased: Arc<dyn Revocable> = snapshot.clone();
+        let _registration = pool.register(&erased).unwrap();
+        let first = pool.clone().acquire_many_owned(4).await.unwrap();
+        assert!(observed.load(Ordering::Acquire));
+        let waker = futures_util::task::noop_waker();
+        let mut context = Context::from_waker(&waker);
+        assert!(matches!(
+            newcomer.lock().unwrap().as_mut().poll(&mut context),
+            Poll::Pending
+        ));
+        // Cancellation removes B's original FIFO future and RAII pressure.
+        drop(newcomer);
+        drop(first);
+        assert_eq!(pool.available_permits(), 4);
+        assert_eq!(pool.state.lock().unwrap().waiters, 0);
+    }
+
+    #[tokio::test]
+    async fn registrations_do_not_accumulate_history_or_rescan_an_already_drained_epoch() {
+        let pool = Arc::new(AllocationPool::new(4));
+        let idle: Arc<dyn Revocable> = Arc::new(IdleSnapshot(Mutex::new(None)));
+        for _ in 0..1024 {
+            let registration = pool.register(&idle).unwrap();
+            drop(registration);
+        }
+        assert!(pool.state.lock().unwrap().entries.is_empty());
+        let _registration = pool.register(&idle).unwrap();
+        assert_eq!(pool.state.lock().unwrap().entries.len(), 1);
+        drop(pool.pressure());
+        assert!(pool.state.lock().unwrap().entries.is_empty());
+        drop(pool.pressure());
+        assert!(pool.state.lock().unwrap().entries.is_empty());
+    }
+
     #[tokio::test]
     async fn original_noncarrier_wait_reclaims_the_same_budget_without_polling_the_snapshot() {
         let budget = super::super::ProxyMemoryBudget::new(4 * 64 * 1024);
@@ -148,7 +264,7 @@ mod tests {
         let epoch = budget.permits.register(&erased).unwrap();
         let required = budget.temporary_wait(4 * 64 * 1024, 1).await.unwrap();
         assert!(snapshot.0.lock().unwrap().is_none());
-        assert!(!budget.permits.unpressured(epoch));
+        assert!(!budget.permits.unpressured(epoch.epoch));
         assert_eq!(budget.snapshot().0, 4 * 64 * 1024);
         drop(required);
         assert_eq!(budget.snapshot().0, 0);
@@ -165,7 +281,7 @@ mod tests {
         let epoch = budget.permits.register(&erased).unwrap();
         let retained = budget.try_reserve_carrier_retained(2 * 64 * 1024).unwrap();
         assert!(budget.try_reserve_carrier_ingress(64 * 1024).is_none());
-        assert!(budget.permits.unpressured(epoch));
+        assert!(budget.permits.unpressured(epoch.epoch));
         assert!(snapshot.0.lock().unwrap().is_some());
         assert_eq!(budget.snapshot().0, 64 * 1024);
         drop((snapshot, erased, retained));
@@ -180,11 +296,11 @@ mod tests {
         ))));
         let erased: Arc<dyn Revocable> = snapshot.clone();
         let epoch = pool.register(&erased).unwrap();
-        assert!(pool.unpressured(epoch));
+        assert!(pool.unpressured(epoch.epoch));
         let required = pool.clone().try_acquire_many_owned(4).unwrap();
         assert!(snapshot.0.lock().unwrap().is_none());
         assert!(
-            !pool.unpressured(epoch),
+            !pool.unpressured(epoch.epoch),
             "pressure preceding observation persists"
         );
         drop(required);
@@ -230,7 +346,7 @@ mod tests {
             pool.try_speculative(4).unwrap(),
         ))));
         let erased: Arc<dyn Revocable> = snapshot.clone();
-        pool.register(&erased).unwrap();
+        let _registration = pool.register(&erased).unwrap();
         let cpu_owner = snapshot.0.lock().unwrap().take().unwrap();
         let mut required = Box::pin(pool.clone().acquire_many_owned(4));
         let waker = futures_util::task::noop_waker();
