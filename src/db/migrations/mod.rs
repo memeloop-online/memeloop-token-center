@@ -2270,3 +2270,36 @@ mod tests {
         assert_eq!(value, "literal; value");
     }
 }
+
+#[cfg(test)]
+async fn remove_post153_fixture_schema(database: &Database) {
+    // These isolated fixtures replay migrations after deleting their ledger.
+    // Remove later schema in dependency order, preserving real migration DDL.
+    for statement in [
+        "DROP TABLE upstream_oauth_rejected_generations",
+        "DROP TABLE request_history_activation",
+        "DROP TABLE request_history_baseline_chunks",
+        "DROP TABLE request_history_baseline_runs",
+        "DROP INDEX request_records_started_pending",
+        "ALTER TABLE request_records DROP COLUMN started_event_pending",
+        "DROP INDEX request_records_orphan_settled_candidates",
+        "ALTER TABLE upstream_supplier_availability DROP COLUMN capacity_scope",
+        "ALTER TABLE upstream_quota_observations DROP COLUMN observed_at",
+        "ALTER TABLE upstream_quota_observations DROP COLUMN started_at",
+        "ALTER TABLE request_history_backfill DROP COLUMN after_created_at",
+        "ALTER TABLE request_history_backfill DROP COLUMN legacy_after_id",
+        "DROP TABLE request_history_delivery_control",
+        "DROP TABLE request_history_identities",
+        "DROP TABLE request_history_immutable_outbox",
+        "ALTER TABLE archive_staging_attempts DROP COLUMN backend_identity",
+        "DROP TABLE group_allocation_history_hours",
+        "DROP TABLE group_allocation_history_contributions",
+        "DROP TABLE group_allocation_history_receipts",
+        "DROP TABLE group_allocation_history_state",
+    ] {
+        sqlx::query(statement)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
+}
