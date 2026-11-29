@@ -767,7 +767,7 @@ impl Database {
                     WHERE projected_at IS NULL AND ({lane})
                       AND (lease_owner IS NULL OR lease_owner <> $1 OR lease_expires_at <= $3)
                       AND (terminal_lease_expires_at IS NULL OR terminal_lease_expires_at <= $3)
-                      AND ({primary} OR semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)
+                      AND ({primary} OR (lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)))
                     ORDER BY CASE WHEN lease_owner = 'session-body-rebuild' THEN observed_at
                         WHEN {primary} THEN COALESCE(terminal_lease_expires_at, lease_expires_at, observed_at)
                         ELSE COALESCE(terminal_lease_expires_at, observed_at) END,
