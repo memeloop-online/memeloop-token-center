@@ -19,6 +19,7 @@ struct State {
     epoch: u64,
     waiters: usize,
     entries: BTreeMap<u64, Weak<dyn Revocable>>,
+    #[cfg(test)]
     next_id: u64,
 }
 
