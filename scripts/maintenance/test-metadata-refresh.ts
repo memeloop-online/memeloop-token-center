@@ -104,22 +104,6 @@ test('catalog invalid JSON is bounded failed evidence while other accounts remai
   assert.equal(result.accounts[1]!.catalog_read, 'success');
 });
 
-test('valid JSON with invalid catalog shape fails before replacing latest', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'metadata-shape-'));
-  try {
-    const initial = snapshot();
-    m.publish(root, initial, m.render(initial, { records: [] }, { entries: [] }));
-    const original = readFileSync(join(root, 'latest.json'));
-    for (const body of ['{"models":null}', '[]', 'null']) {
-      await assert.rejects(async () => {
-        const collected = await m.collectMetadata(syntheticReader(body));
-        m.publish(root, collected, m.render(collected, { records: [] }, { entries: [] }));
-      });
-    }
-    assert.deepEqual(readFileSync(join(root, 'latest.json')), original);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
 test('known I/O failures preserve safe persisted error classifications', async () => {
   for (const [name, fetcher] of [
     ['HTTPError', async () => new Response('', { status: 503 })],
@@ -149,17 +133,30 @@ test('CLI help exits zero, argument mistakes exit two without credential output'
   }
 });
 
-test('invalid pagination shape or missing cursor never replaces latest', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'metadata-pagination-'));
+for (const scenario of [
+  {
+    name: 'valid JSON with invalid catalog shape fails before replacing latest',
+    inputs: ['{"models":null}', '[]', 'null'],
+    collect: async (input: unknown, _initial: ReturnType<typeof snapshot>) => m.collectMetadata(syntheticReader(String(input))),
+  },
+  {
+    name: 'invalid pagination shape or missing cursor never replaces latest',
+    inputs: [{ items: {} }, { items: { length: 0 } }, {}, null,
+      [{ created_at: 1 }], [{ id: 'synthetic-a' }], [null], [[]], ['not-a-row']],
+    collect: async (input: unknown, initial: ReturnType<typeof snapshot>) => {
+      const [accounts] = await m.readPages(async () => input, 'upstreams', m.ACCOUNT_FIELDS);
+      return { ...initial, accounts };
+    },
+  },
+]) test(scenario.name, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'metadata-rejection-'));
   try {
     const initial = snapshot();
     m.publish(root, initial, m.render(initial, { records: [] }, { entries: [] }));
     const original = readFileSync(join(root, 'latest.json'));
-    for (const response of [{ items: {} }, { items: { length: 0 } }, {}, null,
-      [{ created_at: 1 }], [{ id: 'synthetic-a' }], [null], [[]], ['not-a-row']]) {
+    for (const input of scenario.inputs) {
       await assert.rejects(async () => {
-        const [accounts] = await m.readPages(async () => response, 'upstreams', m.ACCOUNT_FIELDS);
-        const collected = { ...initial, accounts };
+        const collected = await scenario.collect(input, initial);
         m.publish(root, collected, m.render(collected, { records: [] }, { entries: [] }));
       });
       assert.deepEqual(readFileSync(join(root, 'latest.json')), original);
