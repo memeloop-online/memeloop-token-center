@@ -623,7 +623,6 @@ async fn supplier_overload_sse_after_http_200_has_safe_record_and_detail_without
             .unwrap();
         let delivered = String::from_utf8(body.to_vec()).unwrap();
         assert!(delivered.contains("server_is_overloaded"));
-        assert!(delivered.contains("server_is_overloaded"));
         assert!(delivered.contains("private-token-canary"));
         assert!(delivered.contains("private-body-canary"));
         for forbidden in ["private-debug-canary", "[DONE]", "response.completed"] {
@@ -730,5 +729,103 @@ fn exact_overload_evidence_requires_structured_code_not_message_or_alias() {
         json!({"response":{"error":{"code":"server_is_overloaded"}}}),
     ] {
         assert!(crate::supplier_error::exact_overload_code(&value));
+    }
+}
+
+#[tokio::test]
+async fn responses_overload_exact_diagnostic_preserves_authorized_standby_without_replay() {
+    use tracing::instrument::WithSubscriber;
+    for (label, code, expected_logs) in [
+        ("overload-exact", "server_is_overloaded", 1),
+        ("overload-alias", "slow_down", 0),
+    ] {
+        let capture = SupplierLogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(capture.clone())
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+        async {
+            let fixture = codex_route_fixture(label).await;
+            let upstream = MockServer::start().await;
+            let sse = format!(
+                "event: response.failed\ndata: {}\n\n",
+                json!({
+                    "type":"response.failed", "response": {
+                        "id":"overload-response", "object":"response", "status":"failed",
+                        "error":{"code":code,"message":"at capacity"}
+                    }
+                })
+            );
+            Mock::given(method("POST"))
+                .and(header_matcher("chatgpt-account-id", "account-123"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(sse.clone(), "text/event-stream"),
+                )
+                .expect(1)
+                .mount(&upstream)
+                .await;
+            Mock::given(method("POST"))
+                .and(header_matcher("chatgpt-account-id", "account-456"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(completed_codex_sse("must not replay"), "text/event-stream"),
+                )
+                .expect(0)
+                .mount(&upstream)
+                .await;
+            add_codex_standby_route(&fixture, &format!("codex-route-{label}"), "account-456").await;
+            let response = send_codex_route(
+                &fixture,
+                &upstream,
+                "/v1/responses",
+                json!({"model":fixture.model,"input":"overload diagnostic","stream":true}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains(code));
+            assert!(!String::from_utf8_lossy(&body).contains("must not replay"));
+            cancellation::assert_single_unknown_receipt(
+                &fixture,
+                502,
+                Some("server_is_overloaded"),
+            )
+            .await;
+            assert_eq!(
+                restored_rejection(
+                    &fixture,
+                    fixture
+                        .state
+                        .db
+                        .list_requests(fixture.key_id, 10)
+                        .await
+                        .unwrap()[0]
+                        .request_id
+                )
+                .await
+                .as_ref(),
+                sse.as_bytes()
+            );
+            upstream.verify().await;
+        }
+        .with_subscriber(dispatch)
+        .await;
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let evidence: Vec<_> = logs
+            .lines()
+            .filter(|line| {
+                line.contains("supplier declared stream overload; delivery semantics unchanged")
+            })
+            .collect();
+        assert_eq!(evidence.len(), expected_logs, "{logs}");
+        if let Some(line) = evidence.first() {
+            assert!(line.contains("error.code"));
+            assert!(line.contains("server_is_overloaded"));
+            assert!(line.contains("outer_status=200"));
+        }
     }
 }

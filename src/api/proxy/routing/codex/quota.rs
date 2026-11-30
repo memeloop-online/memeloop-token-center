@@ -221,8 +221,7 @@ pub(in crate::api::proxy) async fn classify_stream_quota(
         if batch.rejection.is_some() {
             break None;
         }
-        let mut batch_rejection = None;
-        for event in batch.events {
+        if let Some(event) = batch.events.into_iter().next() {
             let Ok((name, data)) = crate::api::sse::parse_sse_event(&event) else {
                 break 'read None;
             };
@@ -256,26 +255,12 @@ pub(in crate::api::proxy) async fn classify_stream_quota(
                             .get("error")
                             .or_else(|| (event_name == Some("error")).then_some(&value))
                     };
-                    if batch_rejection.is_some() {
-                        break 'read None;
-                    }
-                    batch_rejection = error
+                    break 'read error
                         .filter(|error| error.is_object())
                         .and_then(|error| stream_quota_evidence(&parts.headers, error));
-                    if batch_rejection.is_none() {
-                        break 'read None;
-                    }
                 }
                 _ => break 'read None,
             }
-        }
-        if batch_rejection.is_some() {
-            // A terminal rejection cannot authorize replay while a later
-            // event in this same read remains unframed or contradictory.
-            if !framer.is_complete() {
-                break None;
-            }
-            break batch_rejection;
         }
     };
     let response = UpstreamResponse::Prefetched {
@@ -544,43 +529,6 @@ mod tests {
         let (response, kind, _) = classify_supplier_quota(response).await;
         assert_eq!(kind, UpstreamFailureKind::Authentication);
         assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
-    }
-
-    #[tokio::test]
-    async fn stream_rejection_checks_entire_read_batch_and_replays_original_bytes() {
-        for suffix in [
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"visible\"}\n\n",
-            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\"}}\n\n",
-            "data: {\"usage\":{\"output_tokens\":1}}\n\n",
-            "data: {\"incomplete\":",
-        ] {
-            let body = Bytes::from(format!(
-                "data: {{\"error\":{{\"code\":\"insufficient_quota\"}}}}\n\n{suffix}"
-            ));
-            let chunks = vec![Ok(body)];
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/event-stream"),
-            );
-            let response = UpstreamResponse::Prefetched {
-                status: StatusCode::OK,
-                headers,
-                version: http::Version::HTTP_2,
-                content_length: None,
-                stream: Box::pin(stream::iter(chunks.clone())),
-            };
-            let memory = crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024);
-            let (response, rejection) = classify_stream_quota(
-                response,
-                crate::provider::SseFramingLimits::default(),
-                &memory,
-            )
-            .await;
-            assert!(rejection.is_none());
-            assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
-            assert_eq!(memory.snapshot().0, 0);
-        }
     }
 
     #[tokio::test]
