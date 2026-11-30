@@ -43,13 +43,13 @@ jobs:
       - name: Install Chromium for bounded browser contracts
         if: github.event_name == 'workflow_dispatch'
         run: npx playwright install --with-deps chromium
-      - name: Verify fixed session membership and tenant detail fences
+      - name: Verify fixed complete control-list consumer contracts
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "ba1a94d34af957aeba438f444cb93ac218af060d"
-          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-reporter=tap e2e/session-loading-browser-contract.test.ts 2>&1 | tee session-detail-contract.log
-          grep -Fx '# tests 9' session-detail-contract.log
-          grep -Fx '# pass 9' session-detail-contract.log
+          test "$(git rev-parse HEAD)" = "c49ed01c6899e7e36cc12911097ec231cfad48b1"
+          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-reporter=tap e2e/control-list-pages-contract.test.ts e2e/model-route-loading-contract.test.ts e2e/operator-overview-drilldown-browser-contract.test.ts e2e/typed-filter-builder-contract.test.ts e2e/operator-entry-client-key-contract.test.ts e2e/operator-login-cycle-browser-contract.test.ts e2e/operator-credential-workspace-contract.test.ts e2e/route-loading-contract.test.ts e2e/provider-model-catalog-browser-contract.test.ts 2>&1 | tee session-detail-contract.log
+          grep -Fx '# tests 45' session-detail-contract.log
+          grep -Fx '# pass 45' session-detail-contract.log
           grep -Fx '# fail 0' session-detail-contract.log
           grep -Fx '# skipped 0' session-detail-contract.log
       - name: Retain actual browser evidence
