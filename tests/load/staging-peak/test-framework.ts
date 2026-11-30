@@ -121,7 +121,7 @@ test("operator forwarding remains explicit in report inputs", () => {
   assert.equal(endpoints.forwarded, true);
 });
 
-import { reuseFixture } from "./fixture-setup.ts";
+import { reuseFixture, verifyExistingBearer } from "./fixture-setup.ts";
 test("existing isolated fixture is verified and copied without creating or rotating entities", async()=>{
   const tenant="staging-peak-run", model="staging-peak-run-normal";
   const upstream={id:"u",name:model,tenant_external_id:tenant,driver:"http-json",auth_kind:"none",status:"active",has_proxy:false,config:{base_url:"http://mock:18080/scenario/normal",network_scope:"private"}};
@@ -166,4 +166,32 @@ test("run-owned target binds same-run isolated services and independent mock rev
   assert.equal(endpoints.mock.href, "http://mtc-synthetic-run-mock:18080/");
   assert.equal(endpoints.expectedMockSource, "b".repeat(40));
   for (const delta of [{ POD_NAMESPACE: "memeloop-token-center-test" }, { MTC_PEAK_OPERATOR_FORWARD: "1" }, { MTC_PEAK_TARGET_PROFILE: "unknown" }, { MTC_TEST_GATEWAY_URL: "http://mtc-other-gateway:8080" }, { MTC_TEST_CONTROL_URL: "http://mtc-other-control:8080" }, { MTC_TEST_MOCK_URL: "http://mtc-other-mock:18080" }, { MTC_PEAK_MOCK_SOURCE_SHA: "unknown" }]) assert.throws(() => targetEndpoints({ ...env, ...delta }));
+});
+
+
+test("explicit existing fixture is read-only, exact and cannot fall through on missing scope", async()=>{
+  const fixture={tenant:"synthetic-tenant",principal:"synthetic-principal",alias:"synthetic-key",key_id:"k",model:"synthetic-model",route_id:"r",upstream_id:"u"};
+  let absent=false, wrongRoute=false;
+  const calls:string[]=[];
+  const request=(async(input:any,init:any)=>{
+    const path=new URL(input).pathname;calls.push(`${init?.method??"GET"} ${path}`);
+    assert.equal(init?.method??"GET","GET");
+    const data=path.endsWith("/upstreams")?(absent?[]:[{id:"u",name:"arbitrary-approved-name",tenant_external_id:fixture.tenant,driver:"http-json",auth_kind:"none",status:"active",has_proxy:false,config:{base_url:"http://mock:18080/scenario/normal",network_scope:"private"}}]):path.endsWith("/model-prices")?[{model:fixture.model,currency:"USD",input_per_million:"0.01",output_per_million:"0.02"}]:path.endsWith("/model-routes")?[{id:wrongRoute?"other":"r",public_model:fixture.model,tenant_external_id:fixture.tenant,enabled:true,protocol:"openai",upstream_model:fixture.model,upstream_account_id:"u",priority:0}]:path.endsWith("/routing")?{route_ids:["r"],effective_route_ids:["r"],route_group_ids:[]}:[{key_id:"k",alias:fixture.alias,tenant_external_id:fixture.tenant,currency:"USD",credential_copy_available:false,policy:{max_concurrency:8,requests_per_minute:600,tokens_per_minute:1_000_000_000,enforcement_mode:"metered_unlimited",daily_budget:null,weekly_budget:null,lifetime_budget:null}}];
+    return new Response(JSON.stringify(data));
+  }) as typeof fetch;
+  const verify=()=>reuseFixture("http://control","token",fixture.tenant,"run","http://mock:18080",["normal"],8,request,fixture,"synthetic-only-key");
+  assert.deepEqual(await verify(),{routes:{normal:"r"},key:"synthetic-only-key"});
+  wrongRoute=true;await assert.rejects(verify(),/identity mismatch/);wrongRoute=false;
+  absent=true;await assert.rejects(verify(),/absent/);
+  assert(calls.every(call=>call.startsWith("GET ")));
+  await assert.rejects(reuseFixture("http://control","token",fixture.tenant,"run","http://mock:18080",["tool-session"],8,request,fixture,"synthetic-only-key"),/scope/);
+});
+
+test("existing RAM bearer must resolve to the exact key and tenant",async()=>{
+  const fixture={tenant:"tenant",principal:"principal",alias:"alias",key_id:"k",model:"model",route_id:"r",upstream_id:"u"};
+  for(const value of [{key_id:"k",tenant_external_id:"tenant"},{key_id:"other",tenant_external_id:"tenant"},{key_id:"k",tenant_external_id:"other"}]){
+    const request=(async(input:any,init:any)=>{assert.equal(new URL(input).pathname,"/self/v1/key");assert.equal(init.method,undefined);return new Response(JSON.stringify(value));}) as typeof fetch;
+    if(value.key_id==="k"&&value.tenant_external_id==="tenant")await verifyExistingBearer("http://gateway",fixture,"synthetic-only",request);
+    else await assert.rejects(verifyExistingBearer("http://gateway",fixture,"synthetic-only",request),/mismatch/);
+  }
 });

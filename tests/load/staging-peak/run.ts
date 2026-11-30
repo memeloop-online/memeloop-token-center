@@ -1,4 +1,4 @@
-import { reuseFixture } from "./fixture-setup.ts";
+import { reuseFixture, verifyExistingBearer, type ExistingFixture } from "./fixture-setup.ts";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
@@ -63,8 +63,8 @@ export function targetEndpoints(env: NodeJS.ProcessEnv) {
   } else {
     for (const [url, host] of [[gateway,gatewayHost],[control,controlHost],[mock,mockHost]] as const) if (url.protocol !== "http:" || url.hostname !== host || url.port !== (staging && url === mock ? "18080" : "8080") || url.pathname !== "/" || url.username || url.password || url.search || url.hash) throw new Error("isolated service identity mismatch");
   }
-  const expectedMockSource = env.MTC_PEAK_MOCK_SOURCE_SHA ?? env.MTC_HARNESS_SOURCE_SHA;
-  if (runOwned && !/^[0-9a-f]{40}$/.test(expectedMockSource ?? "")) throw new Error("run-owned mock source identity required");
+  const expectedMockSource = runOwned ? env.MTC_PEAK_MOCK_SOURCE_SHA : env.MTC_PEAK_MOCK_SOURCE_SHA ?? env.MTC_HARNESS_SOURCE_SHA;
+  if (runOwned && (expectedMockSource?.length !== 40 || !/^[0-9a-f]{40}$/.test(expectedMockSource ?? ""))) throw new Error("run-owned mock source identity required");
   return { runId, gateway, control, mock, upstreamBase, forwarded, expectedMockSource };
 }
 
@@ -98,13 +98,21 @@ export async function run(plan: Plan, env = process.env): Promise<Record<string,
   if(!versionResponse.ok||version.revision!==actualCandidate.control.source_sha)throw new Error("actual control revision differs from observed candidate");
   const fixtureId=env.MTC_PEAK_FIXTURE_ID??runId;
   if(!/^[a-zA-Z0-9:_-]+$/.test(fixtureId))throw new Error("invalid isolated fixture identity");
-  const tenant = `staging-peak-${fixtureId}`;
+  const existingFixture: ExistingFixture | undefined = env.MTC_PEAK_EXISTING_FIXTURE_FILE ? JSON.parse(readFileSync(env.MTC_PEAK_EXISTING_FIXTURE_FILE,"utf8")) : undefined;
+  const tenant = existingFixture?.tenant ?? `staging-peak-${fixtureId}`;
+  const existingKey = env.MTC_PEAK_EXISTING_KEY;
+  if(existingFixture){
+    if(env.MTC_PEAK_TARGET_PROFILE!=="run-owned")throw new Error("existing fixture requires run-owned target");
+    if(!existingKey)throw new Error("existing fixture credential missing");
+    await verifyExistingBearer(gateway,existingFixture,existingKey);
+  } else if(existingKey)throw new Error("existing credential without fixture scope");
   enter("upstream_setup");
-  const reused = await reuseFixture(control, token, tenant, fixtureId, upstreamBase, [...new Set(plan.arrivals.map(row => row.scenario))], plan.arrivals.length);
+  const reused = await reuseFixture(control, token, tenant, fixtureId, upstreamBase, [...new Set(plan.arrivals.map(row => row.scenario))], plan.arrivals.length, fetch, existingFixture, existingKey);
+  if(existingFixture&&!reused)throw new Error("existing fixture verification required");
   const models: Record<string,string> = {}, routes: string[] = [];
   for (const scenario of new Set(plan.arrivals.map(row => row.scenario))) {
     setupScenario=scenario; setupIndex=(setupIndex ?? -1)+1;
-    const model = `staging-peak-${fixtureId}-${scenario}`;
+    const model = existingFixture?.model??`staging-peak-${fixtureId}-${scenario}`;
     if (reused) { const routeId=reused.routes[scenario]; if(!routeId)throw new Error("verified fixture route is missing"); models[scenario]=model; routes.push(routeId); continue; }
     const upstream = await call("upstream_setup", "/internal/v1/upstreams", { tenant_external_id:tenant, name:model, driver:"http-json", config:{ base_url:new URL(`/scenario/${scenario}`,upstreamBase).href, network_scope:"private" }, credential:{ type:"none" } });
     const route = await call("route_setup", "/internal/v1/model-routes", { tenant_external_id:tenant, public_model:model, upstream_account_id:upstream.id, upstream_model:model, protocol:"openai", priority:0, custom_model_confirmed:true });
