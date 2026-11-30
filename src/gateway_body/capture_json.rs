@@ -142,12 +142,17 @@ impl io::Read for Reader {
 }
 
 /// Value precedes credit in drop order, including cancelled task outputs.
-pub(crate) struct CapturedJson {
+struct ParsedJson {
     value: Result<Value, serde_json::Error>,
     credit: Arc<ProxyMemoryReservation>,
     length: usize,
     nodes: usize,
     digest: [u8; 32],
+}
+
+pub(crate) struct CapturedJson {
+    slot: Arc<super::memory::pressure::RevocableSlot<ParsedJson>>,
+    _registration: super::memory::pressure::Registration,
 }
 
 impl CapturedJson {
@@ -159,15 +164,16 @@ impl CapturedJson {
         required_bytes: usize,
         required_nodes: usize,
     ) -> Option<Result<Value, serde_json::Error>> {
-        if self.length != length
-            || self.digest != digest
-            || required_bytes > self.length
-            || required_nodes > self.nodes
-            || !target.adopt_capture_json(&self.credit)
+        let parsed = self.slot.take()?;
+        if parsed.length != length
+            || parsed.digest != digest
+            || required_bytes > parsed.length
+            || required_nodes > parsed.nodes
+            || !target.adopt_capture_json(&parsed.credit)
         {
             return None;
         }
-        Some(self.value)
+        Some(parsed.value)
     }
 }
 
@@ -178,7 +184,9 @@ struct Active {
 }
 
 pub(crate) struct CaptureJson {
-    active: Option<Active>,
+    active: Option<Arc<super::memory::pressure::RevocableSlot<Active>>>,
+    registration: Option<super::memory::pressure::Registration>,
+    budget: Arc<ProxyMemoryBudget>,
     pending_budget: Option<Arc<ProxyMemoryBudget>>,
     result: Option<oneshot::Sender<CapturedJson>>,
     scanner: JsonMemoryScanner,
@@ -194,6 +202,8 @@ impl CaptureJson {
         (
             Self {
                 active: None,
+                registration: None,
+                budget: budget.clone(),
                 pending_budget: Some(budget),
                 result: Some(result),
                 scanner: JsonMemoryScanner::default(),
@@ -220,7 +230,11 @@ impl CaptureJson {
         let (result, output) = oneshot::channel();
         Some((
             Self {
-                active: Some(active),
+                active: Some(Arc::new(super::memory::pressure::RevocableSlot::new(
+                    active,
+                ))),
+                registration: None,
+                budget: budget.reservation().shared_budget(),
                 pending_budget: None,
                 result: Some(result),
                 scanner: JsonMemoryScanner::default(),
@@ -236,15 +250,38 @@ impl CaptureJson {
     pub(super) async fn observe(&mut self, segment: super::carrier::LeasedCaptureSegment) {
         let bytes = segment.into_bytes();
         if let Some(budget) = self.pending_budget.take() {
-            self.active = Self::start_active(&budget);
+            self.active = Self::start_active(&budget)
+                .map(|active| Arc::new(super::memory::pressure::RevocableSlot::new(active)));
+            if let Some(slot) = &self.active {
+                let erased: Arc<dyn super::memory::pressure::Revocable> = slot.clone();
+                self.registration = budget.register_snapshot(&erased);
+                if self.registration.is_none() {
+                    self.active.take();
+                }
+            }
             if self.active.is_none() {
                 self.result.take();
             }
         }
-        let Some(active) = self.active.as_mut() else {
+        if self
+            .registration
+            .as_ref()
+            .is_some_and(|registration| !self.budget.snapshot_epoch_live(registration))
+        {
+            self.fallback().await;
+            return;
+        }
+        let Some(slot) = self.active.clone() else {
+            return;
+        };
+        let Some(mut state) = slot.lock() else {
+            return;
+        };
+        let Some(active) = state.as_mut() else {
             return;
         };
         let Some(length) = self.length.checked_add(bytes.len()) else {
+            drop(state);
             self.fallback().await;
             return;
         };
@@ -252,6 +289,7 @@ impl CaptureJson {
         if !active.credit.try_extend_capture_json(length, nodes)
             || !active.snapshot.append(&bytes, &active.credit)
         {
+            drop(state);
             self.fallback().await;
             return;
         }
@@ -278,7 +316,7 @@ impl CaptureJson {
         digest: &str,
         before_parse: impl FnOnce() + Send + 'static,
     ) {
-        let Some(active) = self.active.take() else {
+        let Some(active) = self.active.take().and_then(|slot| slot.take()) else {
             return;
         };
         let actual_digest = self.hash.finalize();
@@ -308,7 +346,7 @@ impl CaptureJson {
                 PAGE_BYTES,
                 snapshot.into_reader(),
             ));
-            Some(CapturedJson {
+            Some(ParsedJson {
                 value,
                 credit,
                 length,
@@ -317,7 +355,23 @@ impl CaptureJson {
             })
         });
         if let Ok(Some(parsed)) = task.await {
-            let _ = result.send(parsed);
+            if self
+                .registration
+                .as_ref()
+                .is_some_and(|registration| !self.budget.snapshot_epoch_live(registration))
+            {
+                return;
+            }
+            let slot = Arc::new(super::memory::pressure::RevocableSlot::new(parsed));
+            let erased: Arc<dyn super::memory::pressure::Revocable> = slot.clone();
+            if let Some(registration) = self.budget.register_snapshot(&erased) {
+                if self.budget.snapshot_epoch_live(&registration) {
+                    let _ = result.send(CapturedJson {
+                        slot,
+                        _registration: registration,
+                    });
+                }
+            }
         }
     }
 }
@@ -380,7 +434,7 @@ mod tests {
                 .finish(wire.len() as u64, blake3::hash(&wire).to_hex().as_str())
                 .await;
             let parsed = result.await.unwrap();
-            let donor = parsed.credit.clone();
+            let donor = parsed.slot.lock().unwrap().as_ref().unwrap().credit.clone();
             let target = budget.reservation();
             if rejected {
                 target.release_rejected_request();
@@ -491,7 +545,9 @@ mod tests {
             peak = peak.max(budget.snapshot().0);
             assert!(parser.active.is_some(), "fixture has enough real credit");
         }
-        let active = parser.active.as_ref().unwrap();
+        let slot = parser.active.as_ref().unwrap();
+        let state = slot.lock().unwrap();
+        let active = state.as_ref().unwrap();
         assert_eq!(active.snapshot.pages.len(), wire.len().div_ceil(PAGE_BYTES));
         let snapshot_capacity = active
             .snapshot
@@ -503,6 +559,7 @@ mod tests {
         let minimum = active.credit.request_json_reserved_bytes() + snapshot_capacity + PAGE_BYTES;
         assert!(budget.snapshot().0 >= minimum);
         assert!(peak <= budget.snapshot().1);
+        drop(state);
         parser
             .finish(wire.len() as u64, blake3::hash(&wire).to_hex().as_str())
             .await;

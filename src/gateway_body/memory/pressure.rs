@@ -10,7 +10,7 @@ use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, TryAcquireError
 
 /// Only an idle, independently charged snapshot/result may implement this.
 /// Implementations take their payload under a short lock and drop it afterwards.
-pub(super) trait Revocable: Send + Sync {
+pub(in crate::gateway_body) trait Revocable: Send + Sync {
     fn revoke(&self);
 }
 
@@ -22,15 +22,15 @@ struct State {
     next_id: u64,
 }
 
-pub(super) struct AllocationPool {
+pub(in crate::gateway_body) struct AllocationPool {
     semaphore: Arc<Semaphore>,
     state: Arc<Mutex<State>>,
 }
 
-pub(super) struct Registration {
+pub(in crate::gateway_body) struct Registration {
     state: Arc<Mutex<State>>,
     id: u64,
-    epoch: u64,
+    pub(in crate::gateway_body) epoch: u64,
 }
 
 impl Drop for Registration {
@@ -45,18 +45,22 @@ impl Drop for Registration {
 
 /// One independently owned idle payload. Taking it for CPU/adoption and
 /// revoking it use the same lock; allocation destructors always run outside it.
-pub(super) struct RevocableSlot<T: Send> {
+pub(in crate::gateway_body) struct RevocableSlot<T: Send> {
     payload: Mutex<Option<T>>,
 }
 
 impl<T: Send> RevocableSlot<T> {
-    pub(super) fn new(payload: T) -> Self {
+    pub(in crate::gateway_body) fn new(payload: T) -> Self {
         Self {
             payload: Mutex::new(Some(payload)),
         }
     }
 
-    pub(super) fn take(&self) -> Option<T> {
+    pub(in crate::gateway_body) fn lock(&self) -> Option<std::sync::MutexGuard<'_, Option<T>>> {
+        self.payload.lock().ok()
+    }
+
+    pub(in crate::gateway_body) fn take(&self) -> Option<T> {
         self.payload.lock().ok()?.take()
     }
 }
@@ -68,7 +72,7 @@ impl<T: Send> Revocable for RevocableSlot<T> {
     }
 }
 
-pub(super) struct Waiter(Arc<Mutex<State>>);
+pub(in crate::gateway_body) struct Waiter(Arc<Mutex<State>>);
 
 impl Drop for Waiter {
     fn drop(&mut self) {
@@ -78,18 +82,21 @@ impl Drop for Waiter {
 }
 
 impl AllocationPool {
-    pub(super) fn new(units: usize) -> Self {
+    pub(in crate::gateway_body) fn new(units: usize) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(units)),
             state: Arc::new(Mutex::new(State::default())),
         }
     }
 
-    pub(super) fn available_permits(&self) -> usize {
+    pub(in crate::gateway_body) fn available_permits(&self) -> usize {
         self.semaphore.available_permits()
     }
 
-    pub(super) fn register(&self, entry: &Arc<dyn Revocable>) -> Option<Registration> {
+    pub(in crate::gateway_body) fn register(
+        &self,
+        entry: &Arc<dyn Revocable>,
+    ) -> Option<Registration> {
         let mut state = self.state.lock().ok()?;
         if state.waiters != 0 {
             return None;
@@ -104,13 +111,13 @@ impl AllocationPool {
         })
     }
 
-    pub(super) fn unpressured(&self, epoch: u64) -> bool {
+    pub(in crate::gateway_body) fn unpressured(&self, epoch: u64) -> bool {
         self.state
             .lock()
             .is_ok_and(|state| state.waiters == 0 && state.epoch == epoch)
     }
 
-    pub(super) fn pressure(&self) -> Waiter {
+    pub(in crate::gateway_body) fn pressure(&self) -> Waiter {
         let (waiter, entries) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.epoch = state.epoch.wrapping_add(1);
@@ -128,7 +135,7 @@ impl AllocationPool {
         waiter
     }
 
-    pub(super) fn try_speculative(
+    pub(in crate::gateway_body) fn try_speculative(
         &self,
         units: u32,
     ) -> Result<OwnedSemaphorePermit, TryAcquireError> {
@@ -136,7 +143,7 @@ impl AllocationPool {
     }
 
     #[cfg(test)]
-    pub(super) fn try_acquire_many_owned(
+    pub(in crate::gateway_body) fn try_acquire_many_owned(
         self: Arc<Self>,
         units: u32,
     ) -> Result<OwnedSemaphorePermit, TryAcquireError> {
@@ -149,7 +156,7 @@ impl AllocationPool {
         }
     }
 
-    pub(super) async fn acquire_many_owned(
+    pub(in crate::gateway_body) async fn acquire_many_owned(
         self: Arc<Self>,
         units: u32,
     ) -> Result<OwnedSemaphorePermit, AcquireError> {

@@ -6,7 +6,7 @@ use std::task::Poll;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-mod pressure;
+pub(super) mod pressure;
 use pressure::AllocationPool;
 
 // Charge raw bytes, bounded JSON trees/clones and encrypted batch copies before
@@ -85,6 +85,17 @@ impl ProxyMemoryBudget {
             permits: Arc::new(AllocationPool::new(units)),
             retained_requests: Arc::new(Semaphore::new(capacity / 4 / unit_bytes)),
         }
+    }
+
+    pub(super) fn register_snapshot(
+        &self,
+        owner: &Arc<dyn pressure::Revocable>,
+    ) -> Option<pressure::Registration> {
+        self.permits.register(owner)
+    }
+
+    pub(super) fn snapshot_epoch_live(&self, registration: &pressure::Registration) -> bool {
+        self.permits.unpressured(registration.epoch)
     }
 
     pub(crate) fn reservation(&self) -> Arc<ProxyMemoryReservation> {
@@ -178,7 +189,14 @@ impl ProxyMemoryBudget {
             .clone()
             .try_acquire_many_owned(units)
             .ok()?;
-        let allocation = self.permits.try_speculative(units).ok()?;
+        let allocation = match self.permits.try_speculative(units) {
+            Ok(allocation) => allocation,
+            Err(_) => {
+                drop(retained);
+                let _pressure = self.permits.pressure();
+                return None;
+            }
+        };
         Some((allocation, retained))
     }
 

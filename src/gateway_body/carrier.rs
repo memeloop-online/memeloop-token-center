@@ -512,13 +512,6 @@ impl BodyCarrier {
                     {
                         break (lease, Some(retained));
                     }
-                    // Discard the optional partial tree before entering the
-                    // original resource wait; it cannot wait on its own credit.
-                    if let Some(observer) = capture_json.as_mut()
-                        && observer.fallback().await
-                    {
-                        continue;
-                    }
                     if let Some(persistence) = &background_spill {
                         if pending_spill.is_none() {
                             if spill_error.take().is_some() {
