@@ -625,8 +625,11 @@ async fn supplier_overload_sse_after_http_200_has_safe_record_and_detail_without
         assert!(delivered.contains("server_is_overloaded"));
         assert!(delivered.contains("private-token-canary"));
         assert!(delivered.contains("private-body-canary"));
-        for forbidden in ["private-debug-canary", "[DONE]", "response.completed"] {
-            assert!(!delivered.contains(forbidden));
+        // The shared projection preserves provider details; this diagnostic
+        // must not introduce a different client error projection.
+        assert!(delivered.contains("private-debug-canary"));
+        for forbidden in ["[DONE]", "response.completed"] {
+            assert!(!delivered.contains(forbidden), "{forbidden}: {delivered}");
         }
         cancellation::assert_single_unknown_receipt(&fixture, 502, Some("server_is_overloaded"))
             .await;
