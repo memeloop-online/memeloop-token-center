@@ -450,8 +450,15 @@ mod tests {
             let length = wire.len() as u64;
             let digest = blake3::hash(&wire).to_hex().to_string();
             drop(wire);
-            let finish = tokio::spawn(parser.finish(length, &digest));
-            tokio::task::yield_now().await;
+            let mut finish = Box::pin(parser.finish(length, &digest));
+            // Polling this exact future to Pending proves spawn_blocking has
+            // queued the work behind the occupied thread before pressure.
+            std::future::poll_fn(|context| {
+                use std::future::Future;
+                assert!(finish.as_mut().poll(context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
             let required = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 budget.temporary_wait(1024 * 1024, 1),
@@ -462,7 +469,7 @@ mod tests {
             assert_eq!(budget.snapshot().0, 1024 * 1024);
             release.send(()).unwrap();
             blocker.await.unwrap();
-            finish.await.unwrap();
+            finish.await;
             assert!(result.await.is_err());
             drop(required);
             assert_eq!(budget.snapshot().0, 0);
