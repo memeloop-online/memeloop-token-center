@@ -23,7 +23,7 @@ test('only the issued client-key shape is redirected to the portal guidance', ()
 });
 
 test('every candidate attempts tenant discovery and success still remembers the credential', () => {
-  const requestAt = scope.indexOf("api<TenantView[]>('/internal/v1/tenants'");
+  const requestAt = scope.indexOf("loadAllControlPages<TenantView>('/internal/v1/tenants'");
   const rememberAt = scope.indexOf("rememberCredential('operator', candidate)");
   const guidanceAt = scope.indexOf("t('operator.clientKeyRejected')");
   assert.ok(requestAt > -1 && rememberAt > -1 && guidanceAt > -1);

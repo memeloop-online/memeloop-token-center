@@ -8,11 +8,12 @@ declare global {
   interface Window {
     loginCycleFixture: {
       calls: number;
+      pageCalls: Array<{ cursor: string | null; token: string | null; signal: AbortSignal | null }>;
       holdNext: boolean;
       release: (status: number) => void;
       replaceStorage: () => void;
       invoke: (action: 'connect' | 'refresh' | 'revalidate' | 'replacement' | 'clear') => void;
-      state: { credential: string; validated: boolean; status: string; cycle?: string };
+      state: { credential: string; validated: boolean; status: string; cycle?: string; tenant: string; count: number };
     };
   }
 }
@@ -49,6 +50,39 @@ test('remembered login ownership fences delayed cross-tab events at request star
     })), { credential: 'synthetic-identity-B', cycle: 'synthetic-cycle-B', validated: false });
   }
   try {
+    for (const outcome of ['success', 'failure', 'cancel'] as const) {
+      const paged = await browser.newPage();
+      await paged.addInitScript(() => {
+        localStorage.setItem('mtc.operator.service-credential.v1', 'synthetic-identity-A');
+        localStorage.setItem('mtc.operator.login-cycle.v1', 'synthetic-cycle-A');
+        localStorage.setItem('mtc.operator.tenant.v1', 'tenant-100');
+      });
+      await paged.goto(`http://127.0.0.1:${fixturePort}/e2e/fixtures/operator-login-cycle.html?pages`);
+      await paged.waitForFunction(() => window.loginCycleFixture.calls === 2);
+      assert.deepEqual(await paged.evaluate(() => ({ count: window.loginCycleFixture.state.count, validated: window.loginCycleFixture.state.validated })), { count: 0, validated: false });
+      assert.deepEqual(await paged.evaluate(() => window.loginCycleFixture.pageCalls.map(call => ({ cursor: call.cursor, token: call.token }))), [
+        { cursor: null, token: 'Bearer synthetic-identity-A' }, { cursor: 'tenant-099', token: 'Bearer synthetic-identity-A' },
+      ]);
+      assert.equal(await paged.evaluate(() => window.loginCycleFixture.pageCalls[0].signal === window.loginCycleFixture.pageCalls[1].signal), true);
+      if (outcome === 'cancel') {
+        await paged.evaluate(() => window.loginCycleFixture.invoke('clear'));
+        await paged.waitForFunction(() => window.loginCycleFixture.state.status === 'disconnected');
+        assert.equal(await paged.evaluate(() => window.loginCycleFixture.pageCalls[1].signal?.aborted), true);
+      }
+      await paged.evaluate(status => window.loginCycleFixture.release(status), outcome === 'failure' ? 503 : 200);
+      if (outcome === 'success') {
+        await paged.waitForFunction(() => window.loginCycleFixture.state.status === 'ready');
+        assert.deepEqual(await paged.evaluate(() => ({ count: window.loginCycleFixture.state.count, tenant: window.loginCycleFixture.state.tenant })), { count: 101, tenant: 'tenant-100' });
+      } else if (outcome === 'failure') {
+        await paged.waitForFunction(() => window.loginCycleFixture.state.status === 'unavailable');
+        assert.deepEqual(await paged.evaluate(() => ({ count: window.loginCycleFixture.state.count, validated: window.loginCycleFixture.state.validated })), { count: 0, validated: false });
+        assert.equal(await paged.evaluate(() => localStorage.getItem('mtc.operator.service-credential.v1')), 'synthetic-identity-A');
+      } else {
+        await paged.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        assert.deepEqual(await paged.evaluate(() => ({ count: window.loginCycleFixture.state.count, status: window.loginCycleFixture.state.status })), { count: 0, status: 'disconnected' });
+      }
+      await paged.close();
+    }
     for (const action of ['refresh', 'revalidate', 'replacement', 'clear'] as const) {
       const page = await readyPage();
       const before = await page.evaluate(() => window.loginCycleFixture.calls);

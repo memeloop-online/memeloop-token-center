@@ -235,7 +235,7 @@ export function useOperatorScope() {
       const current = stateRef.current;
       if (current.validated && ownsRememberedIdentity(current)) return;
       scopeRead.current?.abort();
-    sequence.current += 1;
+      sequence.current += 1;
       dispatch({ type: 'clear' });
     }
     window.addEventListener('storage', revoked);
