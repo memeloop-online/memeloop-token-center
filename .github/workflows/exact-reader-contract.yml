@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: memeloop-online/memeloop-token-center-migration-tools
-          ref: 85f1b8e6e1aa098e359b08efa67e440683d0cd32
+          ref: 0bee152d541ea0151a0d253fb6164e27d34c116f
           path: .migration-tools
           persist-credentials: false
       - name: Start isolated RustFS migration target
@@ -84,14 +84,14 @@ jobs:
             sleep 2
           done
           exit 1
-      - name: Compile fixed product and tools and run four exact contracts
+      - name: Compile fixed product and tools and run three object prepare contracts
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "8d8b043dcc4906721fc0099d9a94401987fe2d33"
-          test "$(git -C .migration-tools rev-parse HEAD)" = "85f1b8e6e1aa098e359b08efa67e440683d0cd32"
+          test "$(git rev-parse HEAD)" = "a68be5b3abd3a2ba31cc09863d9f480c53981817"
+          test "$(git -C .migration-tools rev-parse HEAD)" = "0bee152d541ea0151a0d253fb6164e27d34c116f"
           mkdir -p "$RUNNER_TEMP/import-contract" src/bin/conversation-object-modules src/bin/conversation-object-tests
           cp .migration-tools/ops/object-migration-runtime/migrate-conversation-objects.rs src/bin/
-          for name in durable_roots locators spools payloads semantic_payload_refs semantic_reference_readback raw_request_refs reconstruction inventory exact_recovery exact_import_plan; do
+          for name in durable_roots locators spools payloads semantic_payload_refs semantic_reference_readback raw_request_refs reconstruction inventory exact_recovery exact_import_plan exact_import_prepare; do
             cp ".migration-tools/ops/object-migration-runtime/$name.rs" src/bin/conversation-object-modules/
           done
           cp .migration-tools/ops/object-migration-runtime/exact_recovery_legacy_contract.rs src/bin/conversation-object-tests/
@@ -103,16 +103,15 @@ jobs:
             cargo test --locked "$@" -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/import-contract/$name.log" || result=1
             grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/import-contract/$name.log" || result=1
           }
-          run_exact product --lib archive::semantic_publication::exact_read_tests::fixed_publication_checks_full_reference_before_manifest_get_and_never_discovers
-          run_exact scope --bin migrate-conversation-objects exact_import_plan::tests::exact_import_scope_preserves_order_and_rejects_duplicate_or_same_catalog
-          run_exact authority --bin migrate-conversation-objects exact_import_plan::tests::statistics_does_not_substitute_for_settlement_authority
-          run_exact two-catalogs --bin migrate-conversation-objects exact_import_plan::tests::two_catalogs_two_s3_buckets_plan_is_readonly_and_preserves_incomplete_source
+          run_exact authorization --bin migrate-conversation-objects exact_import_plan::object_prepare::tests::object_authorization_binds_plan_scope_budget_and_finite_window
+          run_exact zero-put --bin migrate-conversation-objects exact_import_plan::object_prepare::tests::target_overlaps_source_primary_with_training_rejects_before_any_http_put
+          run_exact prepare --bin migrate-conversation-objects exact_import_plan::tests::two_catalogs_two_s3_buckets_prepare_only_complete_raw_objects_without_publication
           exit "$result"
       - name: Retain fixed-source contract evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: exact-import-8d8b-85f1-contracts
+          name: exact-import-prepare-0bee-contracts
           path: ${{ runner.temp }}/import-contract/
           if-no-files-found: warn
           retention-days: 7
