@@ -1,5 +1,6 @@
 import { useEffect, useReducer, useRef } from 'react';
 import { ApiError, api, apiDiagnosticMessage } from '../../api';
+import { loadAllControlPages } from '../../controlListPages';
 import {
   clearRememberedCredential,
   clearOperatorLoginCycle,
@@ -112,6 +113,7 @@ export function useOperatorScope() {
   const [state, dispatch] = useReducer(reducer, undefined, initialState);
   const stateRef = useRef(state);
   const sequence = useRef(0);
+  const scopeRead = useRef<AbortController | null>(null);
   stateRef.current = state;
 
   // Safe surface evidence only: an HTTP status, a server-supplied message and
@@ -130,6 +132,7 @@ export function useOperatorScope() {
   }
 
   function clearLocalIdentity() {
+    scopeRead.current?.abort();
     sequence.current += 1;
     dispatch({ type: 'clear' });
   }
@@ -139,6 +142,9 @@ export function useOperatorScope() {
     if (!candidate) return;
     const before = stateRef.current;
     if (before.credential && !ownsRememberedIdentity(before)) { clearLocalIdentity(); return; }
+    scopeRead.current?.abort();
+    const controller = new AbortController();
+    scopeRead.current = controller;
     const request = ++sequence.current;
     const rememberedBefore = before.credential
       ? (before.remembered ? before.credential : '') : readRememberedCredential('operator');
@@ -148,7 +154,11 @@ export function useOperatorScope() {
       // Tenant discovery is the only authentication-phase request. Page data
       // stays unmounted until its route is selected, so a singleton credential
       // never performs an accidental all-tenant query.
-      const tenants = await api<TenantView[]>('/internal/v1/tenants', candidate);
+      const tenants = await loadAllControlPages<TenantView>('/internal/v1/tenants', controller.signal, (path, signal) => {
+        if (readRememberedCredential('operator') !== rememberedBefore || readOperatorLoginCycle() !== cycleBefore) { clearLocalIdentity(); }
+        signal.throwIfAborted();
+        return api<TenantView[]>(path, candidate, { signal });
+      }, t('common.connectionFailed'));
       if (request !== sequence.current) return;
       if (readRememberedCredential('operator') !== rememberedBefore || readOperatorLoginCycle() !== cycleBefore) { clearLocalIdentity(); return; }
       // Honor the tenant the user selected while this read was in flight;
@@ -224,14 +234,16 @@ export function useOperatorScope() {
       if (event.key !== null && event.key !== operatorLoginCycleStorageKey && event.key !== operatorCredentialStorageKey) return;
       const current = stateRef.current;
       if (current.validated && ownsRememberedIdentity(current)) return;
-      sequence.current += 1;
+      scopeRead.current?.abort();
+    sequence.current += 1;
       dispatch({ type: 'clear' });
     }
     window.addEventListener('storage', revoked);
-    return () => { sequence.current += 1; window.removeEventListener('storage', revoked); };
+    return () => { scopeRead.current?.abort(); sequence.current += 1; window.removeEventListener('storage', revoked); };
   }, []);
 
   function clearCredential() {
+    scopeRead.current?.abort();
     sequence.current += 1;
     const current = stateRef.current;
     if (current.credential && ownsRememberedIdentity(current)) clearRememberedCredential('operator');
@@ -243,10 +255,17 @@ export function useOperatorScope() {
     const credential = before.credential;
     if (!credential || !before.validated) return;
     if (!ownsRememberedIdentity(before)) { clearLocalIdentity(); return; }
+    scopeRead.current?.abort();
+    const controller = new AbortController();
+    scopeRead.current = controller;
     const request = ++sequence.current;
 
     try {
-      const tenants = await api<TenantView[]>('/internal/v1/tenants', credential);
+      const tenants = await loadAllControlPages<TenantView>('/internal/v1/tenants', controller.signal, (path, signal) => {
+        if (!ownsRememberedIdentity(before)) { clearLocalIdentity(); }
+        signal.throwIfAborted();
+        return api<TenantView[]>(path, credential, { signal });
+      }, t('common.connectionFailed'));
       if (request !== sequence.current || stateRef.current.credential !== credential) return;
       if (!ownsRememberedIdentity(before)) { clearLocalIdentity(); return; }
       const tenant = tenantForCredential(tenants, stateRef.current.tenant);
