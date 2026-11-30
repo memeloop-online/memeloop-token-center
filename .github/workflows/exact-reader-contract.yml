@@ -38,7 +38,17 @@ jobs:
     if: inputs.contract == 'metadata-refresh'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: token_center
+          POSTGRES_PASSWORD: token_center
+          POSTGRES_DB: memeloop_token_center_test
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
+      MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -46,14 +56,14 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 4886d84abc163abb58bbc3cce1191064115e2b21
+          ref: 3f4275069253dff15dec4dc9d15d7f29e698b8e1
           persist-credentials: false
       - name: Verify immutable source
         env:
           EXPECTED_SOURCE: ${{ inputs.source_revision }}
         run: |
           set -euo pipefail
-          test "$EXPECTED_SOURCE" = 4886d84abc163abb58bbc3cce1191064115e2b21
+          test "$EXPECTED_SOURCE" = 3f4275069253dff15dec4dc9d15d7f29e698b8e1
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
           git rev-parse HEAD
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
@@ -70,8 +80,8 @@ jobs:
           RUSTFS_SECRET_KEY: synthetic-test-only-secret-707
         run: |
           set -euo pipefail
-          mkdir -p /tmp/capture4886-evidence
-          trap 'docker logs rustfs-contract > /tmp/capture4886-evidence/rustfs.log 2>&1 || true' EXIT
+          mkdir -p /tmp/storage-d189-cf0a-evidence
+          trap 'docker logs rustfs-contract > /tmp/storage-d189-cf0a-evidence/rustfs.log 2>&1 || true' EXIT
           docker run --detach --name rustfs-contract --publish 127.0.0.1:19000:9000 \
             --memory 1g --cpus 2 --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY \
             --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false \
@@ -85,19 +95,19 @@ jobs:
           for attempt in $(seq 1 60); do
             code=$(curl -q --noproxy '*' --silent --show-error --connect-timeout 2 --max-time 3 \
               --aws-sigv4 'aws:amz:us-east-1:s3' --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" \
-              --output /tmp/capture4886-evidence/ready.xml --write-out '%{http_code}' http://127.0.0.1:19000/ || true)
-            printf 'signed readiness attempt=%s HTTP%s\n' "$attempt" "$code" | tee -a /tmp/capture4886-evidence/setup.log
+              --output /tmp/storage-d189-cf0a-evidence/ready.xml --write-out '%{http_code}' http://127.0.0.1:19000/ || true)
+            printf 'signed readiness attempt=%s HTTP%s\n' "$attempt" "$code" | tee -a /tmp/storage-d189-cf0a-evidence/setup.log
             if test "$code" = 200; then ready=true; break; fi
             sleep 2
           done
           test "$ready" = true
-          status=$(curl -q --noproxy '*' --silent --show-error --output /tmp/capture4886-evidence/bucket-create.xml --write-out '%{http_code}' \
+          status=$(curl -q --noproxy '*' --silent --show-error --output /tmp/storage-d189-cf0a-evidence/bucket-create.xml --write-out '%{http_code}' \
             --aws-sigv4 'aws:amz:us-east-1:s3' --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" \
             --request PUT "http://127.0.0.1:19000/$bucket")
-          printf 'new bucket create HTTP%s\n' "$status" | tee -a /tmp/capture4886-evidence/setup.log
+          printf 'new bucket create HTTP%s\n' "$status" | tee -a /tmp/storage-d189-cf0a-evidence/setup.log
           python3 - <<'XMLCODE'
           import pathlib,xml.etree.ElementTree as ET
-          p=pathlib.Path('/tmp/capture4886-evidence/bucket-create.xml')
+          p=pathlib.Path('/tmp/storage-d189-cf0a-evidence/bucket-create.xml')
           if p.stat().st_size:
               root=ET.fromstring(p.read_bytes())
               for node in root.iter():
@@ -105,30 +115,25 @@ jobs:
           XMLCODE
           test "$status" = 200
           printf 'Created new run-owned bucket HTTP%s\n' "$status"
-      - name: Verify three new pressure EOF and natural-spill contracts
+      - name: Verify exact historical coverage recovery scenario
         env:
           MTC_RUSTFS_TEST_ENDPOINT: http://127.0.0.1:19000
           MTC_RUSTFS_TEST_ACCESS_KEY: rustfs-test-fixture
           MTC_RUSTFS_TEST_SECRET_KEY: synthetic-test-only-secret-707
         run: |
           set -euo pipefail
-          result=0
-          run_exact() {
-            local name="$1"; shift
-            cargo test --locked --lib "$@" --exact --nocapture 2>&1 | tee "/tmp/capture4886-evidence/$name.log" || result=1
-            grep -F '1 passed; 0 failed; 0 ignored' "/tmp/capture4886-evidence/$name.log" || result=1
-          }
-          run_exact pressure gateway_body::memory::pressure::tests::completed_pressure_between_cpu_and_publication_cannot_upgrade_an_old_epoch --
-          run_exact eof gateway_body::capture_json::tests::queued_eof_parser_remains_revocable_until_its_blocking_closure_actually_runs --
-          run_exact natural-spill api::proxy::request_source::tests::captured_json_first_parse_uses_no_range_get_after_real_object_spill -- --ignored
-          exit "$result"
+          cargo test --locked --all-features --test cucumber -- --help > /tmp/storage-d189-cf0a-evidence/help.log 2>&1
+          grep -F -- '--name' /tmp/storage-d189-cf0a-evidence/help.log
+          cargo test --locked --all-features --test cucumber -- --name '^Blocked historical coverage recovery allows fresh HTTP response and body publication$' 2>&1 | tee /tmp/storage-d189-cf0a-evidence/scenario.log
+          sed -E 's/\x1B\[[0-9;]*[mK]//g' /tmp/storage-d189-cf0a-evidence/scenario.log > /tmp/storage-d189-cf0a-evidence/scenario-clean.log
+          grep -E '1 scenario(s)? \(1 passed\)' /tmp/storage-d189-cf0a-evidence/scenario-clean.log
       - name: Collect local fixture logs
         if: always()
-        run: docker logs rustfs-contract > /tmp/capture4886-evidence/rustfs.log 2>&1 || true
+        run: docker logs rustfs-contract > /tmp/storage-d189-cf0a-evidence/rustfs.log 2>&1 || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: capture4886-object-range-exact
-          path: /tmp/capture4886-evidence/
+          name: storage-d189-cf0a-object-range-exact
+          path: /tmp/storage-d189-cf0a-evidence/
           if-no-files-found: warn
           retention-days: 7
