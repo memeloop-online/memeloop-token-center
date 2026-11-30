@@ -156,3 +156,14 @@ test("staging manifests require verified isolated access metadata",()=>{
   assert.equal(bundle.items.filter(item=>item.kind==="Service").length,0);
   assert(JSON.stringify(bundle).includes("explicit-stage-only"));
 });
+
+
+test("run-owned target binds same-run isolated services and independent mock revision", () => {
+  const env = { POD_NAMESPACE: "memeloop-token-center-staging", MTC_PEAK_RUN_ID: "synthetic-run", MTC_PEAK_TARGET_PROFILE: "run-owned", MTC_HARNESS_SOURCE_SHA: "a".repeat(40), MTC_PEAK_MOCK_SOURCE_SHA: "b".repeat(40) };
+  const endpoints = targetEndpoints(env);
+  assert.equal(endpoints.gateway.href, "http://mtc-synthetic-run-gateway:8080/");
+  assert.equal(endpoints.control.href, "http://mtc-synthetic-run-control:8080/");
+  assert.equal(endpoints.mock.href, "http://mtc-synthetic-run-mock:18080/");
+  assert.equal(endpoints.expectedMockSource, "b".repeat(40));
+  for (const delta of [{ POD_NAMESPACE: "memeloop-token-center-test" }, { MTC_PEAK_OPERATOR_FORWARD: "1" }, { MTC_PEAK_TARGET_PROFILE: "unknown" }, { MTC_TEST_GATEWAY_URL: "http://mtc-other-gateway:8080" }, { MTC_TEST_CONTROL_URL: "http://mtc-other-control:8080" }, { MTC_TEST_MOCK_URL: "http://mtc-other-mock:18080" }, { MTC_PEAK_MOCK_SOURCE_SHA: "unknown" }]) assert.throws(() => targetEndpoints({ ...env, ...delta }));
+});
