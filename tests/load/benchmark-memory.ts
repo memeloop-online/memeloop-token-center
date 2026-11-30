@@ -331,7 +331,45 @@ function seedControlScale(databasePath: string, rowCount = 100_000): void {
   for (const table of ["tenants", "upstream_accounts", "model_routes", "service_principals"]) database.exec(`ANALYZE ${table}`); database.close();
 }
 
-async function runControlScale(controlUrl: string, token: string, pid: number, idle: number): Promise<Obj> { const paths = ["/internal/v1/tenants?limit=1000000", "/internal/v1/service-tokens?limit=1000000", "/internal/v1/upstreams?limit=1000000", "/internal/v1/model-routes?limit=1000000"]; const started = performance.now(); return withSampler({ control: pid }, async (sampler) => { const pages = await Promise.all([...paths, ...paths, ...paths, ...paths].map(async (path) => { const before = performance.now(); const response = await apiRequest(controlUrl, "GET", path, token, undefined, 60_000); let rows: unknown; try { rows = JSON.parse(response.body.toString("utf8")); } catch { throw new HarnessFailure(`control scale path returned invalid JSON: ${path}: ${boundedResponseBodySummary(response.body)}`); } if (response.status !== 200 || !Array.isArray(rows)) throw new HarnessFailure(`control scale path failed with HTTP ${response.status}: ${path}: ${boundedResponseBodySummary(response.body)}`); return { path, status: response.status, rows: rows.length, response_bytes: response.body.length, latency_ms: round(performance.now() - before) }; })); const peak = sampler.maxCurrentRss("control"); return { fixture_rows_per_resource: 100_000, concurrency: 16, pages, maximum_page_rows: Math.max(...pages.map((page) => page.rows)), maximum_response_bytes: Math.max(...pages.map((page) => page.response_bytes)), maximum_latency_ms: Math.max(...pages.map((page) => page.latency_ms)), duration_seconds: round((performance.now() - started) / 1000), control_peak_rss_mib: round(peak), control_delta_rss_mib: round(peak - idle), sample_count: sampler.samples.length }; }); }
+export async function readControlScalePages(path: string, read: (path: string) => Promise<{ status: number; body: Buffer }>, expectedRoutes?: number): Promise<{ rows: number; response_bytes: number; page_count: number; maximum_page_rows: number; maximum_response_bytes: number }> {
+  const tenantList = path.startsWith("/internal/v1/tenants?");
+  const serviceList = path.startsWith("/internal/v1/service-tokens?");
+  const seen = new Set<string>();
+  let next = path;
+  let count = 0;
+  let bytes = 0;
+  let pages = 0;
+  let maxRows = 0;
+  let maxBytes = 0;
+  for (;;) {
+    const response = await read(next);
+    let rows: Obj[];
+    try { rows = JSON.parse(response.body.toString("utf8")); }
+    catch { throw new HarnessFailure(`control scale path returned invalid JSON: ${next}`); }
+    if (response.status !== 200 || !Array.isArray(rows)) throw new HarnessFailure(`control scale path failed with HTTP ${response.status}: ${next}: ${boundedResponseBodySummary(response.body)}`);
+    if (rows.length > 100) throw new HarnessFailure("route response exceeded its 100-row page boundary");
+    maxRows = Math.max(maxRows, rows.length);
+    maxBytes = Math.max(maxBytes, response.body.length);
+    bytes += response.body.length;
+    pages += 1;
+    count += rows.length;
+    if (rows.length === 0) break;
+    for (const row of rows) {
+      const identity = tenantList ? row.external_id : serviceList ? row.service_id : row.id;
+      if (typeof identity !== "string" || (!tenantList && !Number.isSafeInteger(row.created_at)) || seen.has(identity)) throw new HarnessFailure("route pagination returned invalid or duplicate identity");
+      seen.add(identity);
+    }
+    const last = rows[rows.length - 1]!;
+    const cursor = tenantList
+      ? new URLSearchParams({ limit: "1000000", after_external_id: String(last.external_id) })
+      : new URLSearchParams({ limit: "1000000", before_created_at: String(last.created_at), before_id: String(serviceList ? last.service_id : last.id) });
+    next = `${path.split("?")[0]}?${cursor}`;
+  }
+  if (expectedRoutes !== undefined && count !== expectedRoutes) throw new HarnessFailure(`route pagination returned ${count} of ${expectedRoutes} fixture routes`);
+  return { rows: count, response_bytes: bytes, page_count: pages, maximum_page_rows: maxRows, maximum_response_bytes: maxBytes };
+}
+
+async function runControlScale(controlUrl: string, token: string, pid: number, idle: number, expectedCounts: Record<string, number>): Promise<Obj> { const paths = ["/internal/v1/tenants?limit=1000000", "/internal/v1/service-tokens?limit=1000000", "/internal/v1/upstreams?limit=1000000", "/internal/v1/model-routes?limit=1000000"]; const started = performance.now(); return withSampler({ control: pid }, async (sampler) => { const pages = await Promise.all([...paths, ...paths, ...paths, ...paths].map(async (path) => { const before = performance.now(); const result = await readControlScalePages(path, (next) => apiRequest(controlUrl, "GET", next, token, undefined, 60_000), expectedCounts[path.split("?")[0]!]); return { path, status: 200, ...result, latency_ms: round(performance.now() - before) }; })); const peak = sampler.maxCurrentRss("control"); return { fixture_rows_per_resource: 100_000, concurrency: 16, pages, maximum_page_rows: Math.max(...pages.map((page) => page.maximum_page_rows)), maximum_response_bytes: Math.max(...pages.map((page) => page.maximum_response_bytes)), maximum_latency_ms: Math.max(...pages.map((page) => page.latency_ms)), duration_seconds: round((performance.now() - started) / 1000), control_peak_rss_mib: round(peak), control_delta_rss_mib: round(peak - idle), sample_count: sampler.samples.length }; }); }
 
 interface ImageBenchmarkMode { name: "standard-openai-images" | "codex-responses-tool"; model: string; results: number; upstreamRequests: () => number }
 async function runSynchronousImages(url: string, key: string, pid: number, idle: number, mode: ImageBenchmarkMode): Promise<Obj> {
@@ -492,7 +530,12 @@ export async function execute(args: Arguments): Promise<[number, Obj]> {
     const metricsToken = String(metricsIdentity.token ?? "");
     if (!metricsToken) throw new HarnessFailure("scoped gateway metrics token missing");
     const idleEntries = await Promise.all(Object.entries(children).map(async ([role, child]) => [role, await memorySummary(child.pid!)] as const)); const idle = Object.fromEntries(idleEntries) as Obj; const idleGateway = idle.gateway.rss_mib_median as number; const idleWorker = idle.worker.rss_mib_median as number; const idleControl = idle.control.rss_mib_median as number;
-    seedControlScale(database); const controlScale = await runControlScale(urls.control!, serviceToken, children.control!.pid!, idleControl);
+    seedControlScale(database); const scaleDb = new DatabaseSync(database); const expectedRoutes = Number((scaleDb.prepare("SELECT COUNT(*) AS n FROM model_routes WHERE archived_at IS NULL").get() as Obj).n); const expectedCounts: Record<string, number> = {
+      "/internal/v1/model-routes": expectedRoutes,
+      "/internal/v1/tenants": Number((scaleDb.prepare("SELECT COUNT(*) AS n FROM tenants WHERE status='active'").get() as Obj).n),
+      "/internal/v1/service-tokens": Number((scaleDb.prepare("SELECT COUNT(*) AS n FROM service_principals p JOIN service_credentials c ON c.service_principal_id=p.id AND c.generation=p.credential_generation").get() as Obj).n),
+      "/internal/v1/upstreams": Number((scaleDb.prepare("SELECT COUNT(*) AS n FROM upstream_accounts a JOIN tenants t ON t.id=a.tenant_id").get() as Obj).n),
+    }; scaleDb.close(); if (expectedRoutes !== 100_004) throw new HarnessFailure(`control scale fixture has ${expectedRoutes} routes; expected 100004`); const controlScale = await runControlScale(urls.control!, serviceToken, children.control!.pid!, idleControl, expectedCounts);
     const streamBytes = values.stream_mib * MIB; const streamStarted = performance.now(); state.resetStreamPeak(); const streamStartBarrier = state.armStreamStartBarrier(values.concurrency, 30_000); const stream = await withSampler({ gateway: children.gateway!.pid! }, async (sampler) => { const received = await Promise.all(Array.from({ length: values.concurrency }, () => streamChat(urls.gateway!, key, streamBytes, 5))); const peak = sampler.maxCurrentRss("gateway"); return { concurrency: values.concurrency, bytes_per_response: streamBytes, bytes_received: received.reduce((a, b) => a + b, 0), observed_peak_concurrency: state.peakStreams, start_barrier: streamStartBarrier.evidence(), duration_seconds: round((performance.now() - streamStarted) / 1000), gateway_peak_rss_mib: round(peak), gateway_delta_rss_mib: round(peak - idleGateway), gateway_lifetime_high_water: sampler.lifetimeHighWaterEvidence("gateway"), sample_count: sampler.samples.length }; });
     const standardImage = await runSynchronousImages(urls.gateway!, key, children.gateway!.pid!, idleGateway, { name: "standard-openai-images", model: "benchmark-image", results: 10, upstreamRequests: () => state.standardImageRequests });
     await delay(2000); const responsesImageBaseline = await memorySummary(children.gateway!.pid!);

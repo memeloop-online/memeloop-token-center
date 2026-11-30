@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::super::{AppError, Database, parse_uuid};
 use crate::provider::ModelRouteView;
 
-const MAX_ROUTE_PAGE: usize = 100;
+const MAX_ROUTE_PAGE: usize = super::super::CONTROL_PAGE_LIMIT;
 
 // Keep this query static and use PostgreSQL-style placeholders: sqlx::Any does
 // not rewrite SQLite `?` placeholders for PostgreSQL. A fixed-size CTE keeps
@@ -119,7 +119,12 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<EnrichedModelRouteView>, AppError> {
         let routes = self
-            .list_model_routes_page(tenant_external_id, before_created_at, before_id, limit)
+            .list_model_routes_page(
+                tenant_external_id,
+                before_created_at,
+                before_id,
+                super::super::control_page_limit(limit),
+            )
             .await?;
         if routes.is_empty() {
             return Ok(Vec::new());
