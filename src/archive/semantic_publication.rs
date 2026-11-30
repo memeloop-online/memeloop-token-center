@@ -399,7 +399,11 @@ mod exact_read_tests {
             self.inner.put_multipart_opts(path, opts).await
         }
         async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
-            self.gets.lock().unwrap().push(path.to_string());
+            // ObjectStore::head also delegates to get_opts(head=true).
+            // Count payload GETs separately from metadata HEAD operations.
+            if !opts.head {
+                self.gets.lock().unwrap().push(path.to_string());
+            }
             self.inner.get_opts(path, opts).await
         }
         fn delete_stream(
