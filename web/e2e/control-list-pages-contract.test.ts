@@ -53,7 +53,7 @@ test('an exact multiple follows the final full page to an empty page for all fou
   }
 });
 
-test('each row must advance the cursor, including the first row after a page boundary', async () => {
+test('keysets reject repeated boundary rows, malformed rows and non-monotone UUID pages', async () => {
   for (const family of families) {
     const page = Array.from({ length: 100 }, (_, index) => ({
       [family.key]: String(family.ascending ? index : 100 - index).padStart(6, '0'),
@@ -63,7 +63,7 @@ test('each row must advance the cursor, including the first row after a page bou
     await assert.rejects(loadAllControlPages(`/internal/v1/${family.resource}`, new AbortController().signal,
       async () => ++calls === 1 ? page : [page.at(-1)!], 'incomplete'), /incomplete/);
     assert.equal(calls, 2);
-    await assert.rejects(loadAllControlPages(`/internal/v1/${family.resource}`, new AbortController().signal,
+    if (!family.ascending) await assert.rejects(loadAllControlPages(`/internal/v1/${family.resource}`, new AbortController().signal,
       async () => [page[1]!, page[0]!], 'incomplete'), /incomplete/);
     await assert.rejects(loadAllControlPages(`/internal/v1/${family.resource}`, new AbortController().signal,
       async () => [{}], 'incomplete'), /incomplete/);
@@ -98,4 +98,25 @@ test('a page visitor can stop at the first page without requesting a complete di
     break;
   }
   assert.equal(calls, 1);
+});
+
+
+test('tenant cursors preserve database locale order while rejecting any repeated identity or starting anchor', async () => {
+  const first = Array.from({ length: 100 }, (_, index) => ({ external_id: `a${String(index).padStart(3, '0')}` }));
+  const last = [{ external_id: 'B' }, { external_id: 'é' }, { external_id: 'Z' }];
+  let calls = 0;
+  const result = await loadAllControlPages('/internal/v1/tenants', new AbortController().signal, async path => {
+    calls += 1;
+    if (calls === 1) return first;
+    assert.equal(new URL(path, 'https://fixture.invalid').searchParams.get('after_external_id'), 'a099');
+    return last;
+  }, 'incomplete');
+  assert.deepEqual(result, [...first, ...last], 'valid server locale order is not JavaScript or UTF-8 order');
+  assert.equal(calls, 2);
+  calls = 0;
+  await assert.rejects(loadAllControlPages('/internal/v1/tenants', new AbortController().signal,
+    async () => ++calls === 1 ? first : [first[0]!], 'incomplete'), /incomplete/);
+  assert.equal(calls, 2, 'a cycle is rejected even when it repeats an earlier row rather than the last cursor');
+  await assert.rejects(loadAllControlPages('/internal/v1/tenants?after_external_id=seed', new AbortController().signal,
+    async () => [{ external_id: 'seed' }], 'incomplete'), /incomplete/);
 });

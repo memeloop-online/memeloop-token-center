@@ -29,7 +29,8 @@ export async function* controlListPages<T extends CursorRow>(
   const query = url.searchParams;
   query.set('limit', String(controlListPageSize));
   let previous: Cursor | undefined;
-  if (tenants && query.has('after_external_id')) previous = { id: query.get('after_external_id')! };
+  const tenantAnchors = new Set<string>();
+  if (tenants && query.has('after_external_id')) tenantAnchors.add(query.get('after_external_id')!);
   if (!tenants && (query.has('before_id') || query.has('before_created_at'))) {
     const id = query.get('before_id');
     const createdAt = Number(query.get('before_created_at'));
@@ -46,10 +47,12 @@ export async function* controlListPages<T extends CursorRow>(
       const id = tenants ? row.external_id : services ? row.service_id : row.id;
       const createdAt = tenants ? undefined : row.created_at;
       if (typeof id !== 'string' || !id || (!tenants && !Number.isSafeInteger(createdAt))) throw new Error(incompleteMessage);
-      if (previous && (tenants ? compareUtf8(id, previous.id) <= 0
-        : createdAt! > previous.createdAt! || (createdAt === previous.createdAt && compareUtf8(id, previous.id) >= 0))) {
+      // Tenant ordering follows the database locale; its text cursor is opaque.
+      if (tenants ? tenantAnchors.has(id) : previous && (createdAt! > previous.createdAt!
+        || (createdAt === previous.createdAt && compareUtf8(id, previous.id) >= 0))) {
         throw new Error(incompleteMessage);
       }
+      if (tenants) tenantAnchors.add(id);
       previous = { id, createdAt };
     }
     yield page;
