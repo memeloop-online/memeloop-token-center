@@ -561,7 +561,9 @@ async fn send_codex_attempt_once(
             );
             IndependentProbeTarget::dispatched(&route.route);
             let account_bearer = super::oauth_rejection::uses_account_bearer(request.headers(), &route.route.credential);
+            let send_observation = proxy_diagnostics::UpstreamSend::start(proxy_diagnostics::Context::for_request(context.request_id), context.outbound_attempt, transport_identity.connect_attempt);
             let response = client.execute(request).await?;
+            send_observation.headers_available(response.status().as_u16());
             super::oauth_rejection::observe(state, route.route.account_id, route.route.credential_generation, response.status(), account_bearer).await;
             IndependentProbeTarget::response(response.status());
             Ok::<_, reqwest::Error>(response)
