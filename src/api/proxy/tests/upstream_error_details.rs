@@ -726,12 +726,18 @@ fn exact_overload_evidence_requires_structured_code_not_message_or_alias() {
         json!({"error":{"code":"server_is_overloaded","message":"Quota exhausted"}}),
     ] {
         assert!(!crate::supplier_error::exact_overload_code(&value));
+        let projected =
+            json!({"response":{"error":crate::supplier_error::upstream_error_value(&value)}});
+        assert!(!crate::supplier_error::exact_overload_code(&projected));
     }
     for value in [
         json!({"error":{"code":"server_is_overloaded","message":"at capacity"}}),
         json!({"response":{"error":{"code":"server_is_overloaded"}}}),
     ] {
         assert!(crate::supplier_error::exact_overload_code(&value));
+        let projected =
+            json!({"response":{"error":crate::supplier_error::upstream_error_value(&value)}});
+        assert!(crate::supplier_error::exact_overload_code(&projected));
     }
 }
 
