@@ -1172,28 +1172,42 @@ impl ProxyMemoryReservation {
         let Some(weighted) = bytes.checked_mul(weight) else {
             return false;
         };
-        let Ok(mut held) = self.held.lock() else {
-            return false;
-        };
-        let Some(total) = held.0.checked_add(weighted) else {
-            return false;
-        };
-        let Ok(units) = u32::try_from(
-            total
-                .div_ceil(self.unit_bytes)
-                .saturating_sub(held.0.div_ceil(self.unit_bytes)),
-        ) else {
-            return false;
-        };
-        let Ok(permit) = self.permits.try_speculative(units) else {
-            return false;
-        };
-        match held.1.as_mut() {
-            Some(existing) => existing.merge(permit),
-            None => held.1 = Some(permit),
+        let mut pressure = None;
+        loop {
+            let Ok(mut held) = self.held.lock() else {
+                return false;
+            };
+            if !self.admission_live.load(Ordering::Acquire) {
+                return false;
+            }
+            // A revocation can release this owner's idle credits. Recompute
+            // both total and rounding from the current state on every retry.
+            let Some(total) = held.0.checked_add(weighted) else {
+                return false;
+            };
+            let Ok(units) = u32::try_from(
+                total
+                    .div_ceil(self.unit_bytes)
+                    .saturating_sub(held.0.div_ceil(self.unit_bytes)),
+            ) else {
+                return false;
+            };
+            if let Ok(permit) = self.permits.try_speculative(units) {
+                match held.1.as_mut() {
+                    Some(existing) => existing.merge(permit),
+                    None => held.1 = Some(permit),
+                }
+                held.0 = total;
+                return true;
+            }
+            drop(held);
+            if pressure.is_some() {
+                return false;
+            }
+            // Never invoke a revocable owner's destructor while holding this
+            // reservation lock. A synchronous try does not join the FIFO.
+            pressure = Some(self.permits.pressure());
         }
-        held.0 = total;
-        true
     }
 }
 

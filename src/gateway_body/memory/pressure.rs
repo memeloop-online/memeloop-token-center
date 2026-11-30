@@ -46,7 +46,7 @@ impl Drop for Registration {
     }
 }
 
-struct Waiter(Arc<Mutex<State>>);
+pub(super) struct Waiter(Arc<Mutex<State>>);
 
 impl Drop for Waiter {
     fn drop(&mut self) {
@@ -90,7 +90,7 @@ impl AllocationPool {
             .is_ok_and(|state| state.waiters == 0 && state.epoch == epoch)
     }
 
-    fn pressure(&self) -> Waiter {
+    pub(super) fn pressure(&self) -> Waiter {
         let (waiter, entries) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.epoch = state.epoch.wrapping_add(1);
