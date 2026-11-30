@@ -150,7 +150,6 @@ impl AllocationPool {
         self.semaphore.clone().try_acquire_many_owned(units)
     }
 
-    #[cfg(test)]
     pub(in crate::gateway_body) fn try_acquire_many_owned(
         self: Arc<Self>,
         units: u32,

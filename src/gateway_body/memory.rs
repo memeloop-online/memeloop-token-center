@@ -253,7 +253,7 @@ impl ProxyMemoryBudget {
 
     pub(crate) fn try_reserve_ingress_bytes(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
         let units = u32::try_from(bytes.div_ceil(self.unit_bytes)).ok()?;
-        self.permits.try_speculative(units).ok()
+        self.permits.clone().try_acquire_many_owned(units).ok()
     }
 }
 
@@ -447,7 +447,7 @@ impl ProxyMemoryReservation {
     // Existing request-source ingress uses the same global allocation permits.
     pub(crate) fn try_reserve_ingress_bytes(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
         let units = u32::try_from(bytes.div_ceil(self.unit_bytes)).ok()?;
-        self.permits.try_speculative(units).ok()
+        self.permits.clone().try_acquire_many_owned(units).ok()
     }
 
     pub(crate) fn covers_json_shape(&self, bytes: usize, nodes: usize) -> bool {
@@ -608,7 +608,62 @@ impl ProxyMemoryReservation {
         true
     }
 
+    fn required_try<T>(&self, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+        if let Some(value) = attempt() {
+            return Some(value);
+        }
+        if self.speculative {
+            return None;
+        }
+        let _pressure = self.permits.pressure();
+        if !self.admission_live.load(Ordering::Acquire) {
+            return None;
+        }
+        attempt()
+    }
+
     pub(crate) fn reserve_buffered_response(
+        &self,
+        maximum: usize,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        self.required_try(|| {
+            self.reserve_buffered_response_once(maximum, deadline)
+                .then_some(())
+        })
+        .is_some()
+    }
+
+    pub(crate) fn reserve_buffered_response_with_projection(
+        &self,
+        maximum: usize,
+        projection_bytes: usize,
+        projection_weight: usize,
+        deadline: tokio::time::Instant,
+    ) -> Option<ConversationProjectionPermit> {
+        self.required_try(|| {
+            self.reserve_buffered_response_with_projection_once(
+                maximum,
+                projection_bytes,
+                projection_weight,
+                deadline,
+            )
+        })
+    }
+
+    fn resize_buffered_response(&self, required: usize, shrink: bool) -> bool {
+        self.required_try(|| {
+            self.resize_buffered_response_once(required, shrink)
+                .then_some(())
+        })
+        .is_some()
+    }
+
+    pub(crate) fn own_response_bytes(&self, bytes: bytes::Bytes) -> Option<bytes::Bytes> {
+        self.required_try(|| self.own_response_bytes_once(bytes.clone()))
+    }
+
+    pub(crate) fn reserve_buffered_response_once(
         &self,
         maximum: usize,
         _deadline: tokio::time::Instant,
@@ -643,7 +698,7 @@ impl ProxyMemoryReservation {
     /// Admit a buffered response envelope and its terminal conversation
     /// projection as one try. A miss returns immediately so the caller can
     /// fail the already-executed response instead of queueing.
-    pub(crate) fn reserve_buffered_response_with_projection(
+    pub(crate) fn reserve_buffered_response_with_projection_once(
         &self,
         maximum: usize,
         projection_bytes: usize,
@@ -772,7 +827,8 @@ impl ProxyMemoryReservation {
         )?;
         let permit = self
             .permits
-            .try_speculative(response_units.checked_add(projection_units)?)
+            .clone()
+            .try_acquire_many_owned(response_units.checked_add(projection_units)?)
             .ok()?;
         self.install_buffered_shape(permit, response_units, projection_units)
     }
@@ -819,7 +875,7 @@ impl ProxyMemoryReservation {
         }
     }
 
-    fn resize_buffered_response(&self, required: usize, shrink: bool) -> bool {
+    fn resize_buffered_response_once(&self, required: usize, shrink: bool) -> bool {
         let Ok(mut held) = self.held.lock() else {
             return false;
         };
@@ -903,7 +959,7 @@ impl ProxyMemoryReservation {
         true
     }
 
-    pub(crate) fn own_response_bytes(&self, bytes: bytes::Bytes) -> Option<bytes::Bytes> {
+    pub(crate) fn own_response_bytes_once(&self, bytes: bytes::Bytes) -> Option<bytes::Bytes> {
         struct Payload {
             bytes: bytes::Bytes,
             _permit: OwnedSemaphorePermit,
@@ -1058,7 +1114,10 @@ impl ProxyMemoryReservation {
     ) -> Option<ConversationProjectionPermit> {
         let weighted = bytes.checked_mul(weight)?;
         let units = u32::try_from(weighted.div_ceil(self.unit_bytes)).ok()?;
-        Self::acquire(&self.permits, units)
+        self.permits
+            .clone()
+            .try_acquire_many_owned(units)
+            .ok()
             .map(|permit| ConversationProjectionPermit { _permit: permit })
     }
 
