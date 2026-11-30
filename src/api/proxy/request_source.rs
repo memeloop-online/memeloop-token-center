@@ -381,6 +381,9 @@ mod tests {
         let (proxy, config, archive) = rustfs_archive().await;
         let budget = ProxyMemoryBudget::new(4 * 1024 * 1024);
         let memory = budget.reservation();
+        // Another legitimate request owns retained credit, while global credit
+        // remains available. The target must spill before its input reaches EOF.
+        let neighbour = budget.try_reserve_carrier_ingress(896 * 1024).unwrap();
         let value = serde_json::json!({"model":"test", "input":"多字节".repeat(16 * 1024)});
         let wire = Bytes::from(serde_json::to_vec(&value).unwrap());
         let admission = RequestSpoolAdmission::new(std::env::temp_dir()).with_archive(archive);
@@ -398,7 +401,9 @@ mod tests {
                 .unwrap(),
         );
         assert!(source.upload_outcome().await);
-        source.carrier().unwrap().seal_to_objects().await.unwrap();
+        // No explicit seal_to_objects: these Object segments must be produced
+        // by normal capture's retained-window competition.
+        drop(neighbour);
         let objects = source.carrier().unwrap().object_segments_for_test();
         assert!(!objects.is_empty());
         let gate = proxy.gate_get(&format!(
