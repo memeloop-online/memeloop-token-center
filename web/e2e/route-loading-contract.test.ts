@@ -81,3 +81,30 @@ test('route credentials stay off the list critical path and load inside an opene
     await server.close();
   }
 });
+
+
+test('route account choices retain the scoped account beyond the first server page', { timeout: 30_000 }, async context => {
+  const executablePath = await localChromiumExecutable();
+  if (!executablePath) {
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required');
+    return context.skip('Chromium runtime required');
+  }
+  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address();
+  assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?paged-accounts`);
+    await page.getByText('fixture-public-model', { exact: true }).waitFor();
+    await page.locator('.route-list-source-name').filter({ hasText: 'Last page account' }).waitFor();
+    const reads = await page.evaluate(() => window.routeLoadingFixture.calls.filter(path => path.startsWith('/internal/v1/upstreams?')));
+    assert.equal(reads.length, 2);
+    const next = new URL(reads[1]!, 'https://fixture.invalid').searchParams;
+    assert.equal(next.get('tenant_external_id'), 'tenant-route-loading');
+    assert.equal(next.get('before_id'), 'account-002');
+    assert.equal(next.get('before_created_at'), '42');
+  } finally { await browser.close(); await server.close(); }
+});

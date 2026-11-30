@@ -56,6 +56,7 @@ declare global {
         body?: string;
       }>;
       releaseIssue: (token: string) => void;
+      releaseServicePage: (status: number) => void;
       releaseRoutingResponse: (status: number) => void;
       releaseCredentialScopeA: () => void;
       releaseCredentialCursor: () => void;
@@ -582,4 +583,49 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await browser.close();
     await server.close();
   }
+});
+
+
+test('service credential tenant filtering waits for complete pages and fences cancelled scope reads', { timeout: 60_000 }, async context => {
+  const executablePath = await localChromiumExecutable();
+  if (!executablePath) {
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required');
+    return context.skip('Chromium runtime required');
+  }
+  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address();
+  assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    for (const outcome of ['success', 'failure', 'cancel'] as const) {
+      const page = await browser.newPage();
+      await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+      await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-credential-workspace.html?scenario=service-scope-aba&paged-service-directory`);
+      await page.waitForFunction(() => window.credentialFixture.requests.filter(read => read.path.startsWith('/internal/v1/service-tokens?')).length === 2);
+      assert.equal(await page.getByText('Existing service credential', { exact: true }).count(), 0);
+      const reads = await page.evaluate(() => window.credentialFixture.requests.filter(read => read.path.startsWith('/internal/v1/service-tokens?')));
+      assert.equal(reads.every(read => read.hasSignal && read.method === 'GET'), true);
+      const next = new URL(reads[1]!.path, 'https://fixture.invalid').searchParams;
+      assert.equal(next.get('before_created_at'), '42');
+      assert.equal(next.get('before_id'), 'service-101');
+      assert.equal(next.has('tenant_external_id'), false, 'global service read permission remains server-owned');
+      if (outcome === 'cancel') {
+        await page.getByRole('button', { name: 'Switch tenant', exact: true }).click();
+        await page.waitForFunction(() => window.credentialFixture.requests.filter(read => read.path.startsWith('/internal/v1/service-tokens?')).length === 4);
+        await page.evaluate(() => { window.credentialFixture.releaseServicePage(200); window.credentialFixture.releaseServicePage(200); });
+        await page.getByText('Other tenant 200', { exact: true }).waitFor();
+        await nextPaint(page);
+        assert.equal(await page.getByText('Existing service credential', { exact: true }).count(), 0, 'late tenant-a read cannot replace tenant-b results');
+      } else {
+        await page.evaluate(status => window.credentialFixture.releaseServicePage(status), outcome === 'success' ? 200 : 503);
+        if (outcome === 'success') await page.getByText('Existing service credential', { exact: true }).waitFor();
+        else {
+          await page.getByRole('alert').filter({ hasText: 'Fixture later service page unavailable' }).waitFor();
+          assert.equal(await page.locator('.credential-compact-row').count(), 0, 'failed complete read cannot publish a partial directory');
+        }
+      }
+      await page.close();
+    }
+  } finally { await browser.close(); await server.close(); }
 });

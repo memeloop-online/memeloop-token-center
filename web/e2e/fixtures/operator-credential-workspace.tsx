@@ -26,6 +26,7 @@ interface FixtureState {
   calls: string[];
   requests: RecordedRequest[];
   releaseIssue: (token: string) => void;
+  releaseServicePage: (status: number) => void;
   releaseRoutingResponse: (status: number) => void;
   releaseCredentialScopeA: () => void;
   releaseCredentialCursor: () => void;
@@ -54,6 +55,7 @@ let serviceEditState = {
   created_at: 1_700_000_000_000,
 };
 
+const pendingServicePages: Array<(status: number) => void> = [];
 const pendingIssues: Array<(response: Response) => void> = [];
 const pendingRouting: Array<(response: Response) => void> = [];
 let clientCredentialValue = 'mtc_client_copied';
@@ -70,6 +72,11 @@ window.credentialFixture = {
     const resolve = pendingRouting.shift();
     if (!resolve) throw new Error('no pending routing fixture response');
     resolve(json(status === 200 ? routingResponse : { error: { message: 'late routing conflict must stay hidden' } }, status));
+  },
+  releaseServicePage(status) {
+    const resolve = pendingServicePages.shift();
+    if (!resolve) throw new Error('no pending service directory page');
+    resolve(status);
   },
   releaseIssue(token) {
     const resolve = pendingIssues.shift();
@@ -219,6 +226,14 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     };
     return json(serviceEditState);
   }
+  if (url.pathname === '/internal/v1/service-tokens' && parameters.has('paged-service-directory')) {
+    if (!url.searchParams.has('before_id')) return json(Array.from({ length: 100 }, (_, index) => ({
+      ...serviceEditState, service_id: `service-${String(200 - index).padStart(3, '0')}`,
+      name: `Other tenant ${200 - index}`, tenant_external_id: 'tenant-b', created_at: 42,
+    })));
+    return new Promise<Response>(resolve => pendingServicePages.push(status => resolve(status === 200
+      ? json([{ ...serviceEditState, created_at: 41 }]) : json({ error: { message: 'Fixture later service page unavailable' } }, status))));
+  }
   if (url.pathname === '/internal/v1/service-tokens') return json([{
     service_id: 'service-existing',
     name: scenario === 'service-edit' ? serviceEditState.name : 'Existing service credential',
@@ -254,7 +269,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     if (url.pathname === '/internal/v1/upstreams' && parameters.has('account-catalog-failure') && document.documentElement.dataset.accountCatalogAvailable !== 'true') return json({ error: { message: 'fixture catalog unavailable' } }, 503);
     if (url.pathname === '/internal/v1/keys/key-form/routing') return json({ ...routingResponse, route_ids: ['00000000-0000-4000-8000-000000000004'], effective_route_ids: ['00000000-0000-4000-8000-000000000004'] });
     if (url.pathname === '/internal/v1/provider-types') return json([{ id: 'kimi', display_name: 'Kimi' }]);
-    if (url.pathname === '/internal/v1/upstreams') return json([{ id: 'account-personal', name: 'Personal Kimi', driver: 'kimi', status: 'active' }, { id: 'account-team', name: 'Team Kimi', driver: 'kimi', status: 'active' }]);
+    if (url.pathname === '/internal/v1/upstreams') return json([{ id: 'account-personal', name: 'Personal Kimi', driver: 'kimi', status: 'active', created_at: 2 }, { id: 'account-team', name: 'Team Kimi', driver: 'kimi', status: 'active', created_at: 1 }]);
     if (url.pathname === '/internal/v1/route-groups') return json([{ id: '00000000-0000-4000-8000-000000000002', name: 'Research group', member_ids: ['00000000-0000-4000-8000-000000000001'], member_count: 1, created_at: 1, updated_at: 1 }]);
     if (url.pathname === '/internal/v1/model-routes' && parameters.has('paged-route-catalog')) {
       const pagedCatalog = [
