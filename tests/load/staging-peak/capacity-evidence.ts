@@ -14,8 +14,15 @@ export function capacityShards(plan: CapacityPlan, run: string, commonT0: string
   return Array.from({length:count},(_,shard_index)=>({format_version:1 as const,run_id:run,global_plan_sha256:hash,common_t0_utc:commonT0,shard_index,shard_count:count,total:frozen.arrivals.length,arrivals:frozen.arrivals.flatMap((arrival,global_index)=>global_index%count===shard_index?[{global_index,arrival_id:arrivalId(run,hash,global_index),arrival}]:[])}));
 }
 
-export function verifyCapacityShards(plan: CapacityPlan, run: string, t0: string, count: number, actual: readonly CapacityShard[]): CapacityShard[] {
+/** Loaded from a separately reviewed commitment, never derived from observed shards. */
+export type CapacityExpectation = { run_id:string; common_t0_utc:string; global_plan_sha256:string; total_requests:number; shard_count:number; per_shard_counts:readonly number[]; required_overlap_ms:number; max_clock_error_ms:number };
+export function verifyCapacityShards(plan: CapacityPlan, commitment: CapacityExpectation, actual: readonly CapacityShard[]): CapacityShard[] {
+  const {run_id:run,common_t0_utc:t0,shard_count:count}=commitment;
+  requireValue(Number.isSafeInteger(commitment.total_requests)&&commitment.total_requests>0&&Array.isArray(plan.arrivals)&&plan.arrivals.length===commitment.total_requests,"plan shorter than or different from reviewed target");
+  requireValue(Array.isArray(commitment.per_shard_counts)&&commitment.per_shard_counts.length===count&&commitment.per_shard_counts.every(n=>Number.isSafeInteger(n)&&n>=0)&&commitment.per_shard_counts.reduce((a,b)=>a+b,0)===commitment.total_requests,"reviewed shard allocation required");
   const expected=capacityShards(plan,run,t0,count);
+  requireValue(expected[0]!.global_plan_sha256===commitment.global_plan_sha256,"global plan commitment changed");
+  requireValue(expected.every((shard,index)=>shard.arrivals.length===commitment.per_shard_counts[index]),"plan differs from reviewed per-shard allocation");
   requireValue(actual.length===count,"missing shard");
   const seen=new Set<number>();
   for(const shard of actual){
@@ -49,11 +56,20 @@ export class CapacityProgress {
 
 export type CapacityCorrelation = { arrival_id: string; request_id: string };
 export type CapacityEvent = { run_id: string; producer_id: string; sequence: number; arrival_id: string; request_id: string; phase: "accepted"|"body_closed"; utc_ms: number };
-export type CapacityCollector = { source: "gateway"|"mock"; run_id: string; dropped_events: number; clocks: Record<string,{max_error_ms:number;valid_from_ms:number;valid_until_ms:number}>; events: CapacityEvent[] };
+export type CapacityCollector = { source: "gateway"|"mock"; run_id: string; dropped_events: number; events: CapacityEvent[] };
+/** Independent input. This first slice does not authenticate its provenance. */
+export type CapacityClockEvidence = { run_id:string; source:"gateway"|"mock"; producer_id:string; evidence_sha256:string; max_error_ms:number; valid_from_ms:number; valid_until_ms:number };
 
 /** Inputs must come from the real accepted/body-close boundaries, not client fetch counters. */
-export function capacityOverlap(plan: CapacityPlan, run: string, t0: string, shardCount: number, shards: readonly CapacityShard[], correlations: readonly CapacityCorrelation[], collectors: readonly CapacityCollector[], requiredMs: number, maxClockErrorMs: number) {
-  const verified=verifyCapacityShards(plan,run,t0,shardCount,shards);
+export function capacityOverlap(plan: CapacityPlan, commitment: CapacityExpectation, shards: readonly CapacityShard[], correlations: readonly CapacityCorrelation[], collectors: readonly CapacityCollector[], clockEvidence: readonly CapacityClockEvidence[]) {
+  const {run_id:run,common_t0_utc:t0,required_overlap_ms:requiredMs,max_clock_error_ms:maxClockErrorMs}=commitment;
+  const verified=verifyCapacityShards(plan,commitment,shards);
+  const clocks=new Map<string,CapacityClockEvidence>();
+  for(const proof of clockEvidence){
+    requireValue(proof.run_id===run&&["gateway","mock"].includes(proof.source)&&typeof proof.producer_id==="string"&&proof.producer_id.length>0&&/^[a-f0-9]{64}$/.test(proof.evidence_sha256),"independent clock identity required");
+    const key=`${proof.source}:${proof.producer_id}`;
+    requireValue(!clocks.has(key),"duplicate independent clock proof");clocks.set(key,proof);
+  }
   const ids=new Set(verified.flatMap(s=>s.arrivals.map(a=>a.arrival_id)));
   requireValue(correlations.length===ids.size,"missing request correlation");
   const requests=new Map<string,string>(), seenRequests=new Set<string>();
@@ -66,8 +82,8 @@ export function capacityOverlap(plan: CapacityPlan, run: string, t0: string, sha
     const pairs=new Map<string,{accepted?:number;closed?:number;producer?:string}>(), sequences=new Map<string,{sequence:number;utc:number}>();
     for(const event of collector.events){
       requireValue(event.run_id===run&&ids.has(event.arrival_id)&&requests.get(event.arrival_id)===event.request_id,"event request identity changed");
-      const clock=collector.clocks[event.producer_id];
-      requireValue(clock&&Number.isFinite(clock.max_error_ms)&&clock.max_error_ms>=0&&clock.max_error_ms<=maxClockErrorMs&&Number.isSafeInteger(clock.valid_from_ms)&&Number.isSafeInteger(clock.valid_until_ms)&&Number.isSafeInteger(event.utc_ms)&&event.utc_ms>=clock.valid_from_ms&&event.utc_ms<=clock.valid_until_ms,"missing or out-of-bound clock proof");
+      const clock=clocks.get(`${collector.source}:${event.producer_id}`);
+      requireValue(clock&&Number.isFinite(clock.max_error_ms)&&clock.max_error_ms>=0&&clock.max_error_ms<=maxClockErrorMs&&Number.isSafeInteger(clock.valid_from_ms)&&Number.isSafeInteger(clock.valid_until_ms)&&Number.isSafeInteger(event.utc_ms)&&event.utc_ms-clock.max_error_ms>=clock.valid_from_ms&&event.utc_ms+clock.max_error_ms<=clock.valid_until_ms,"missing or out-of-bound clock proof");
       requireValue(Number.isSafeInteger(event.sequence)&&event.sequence>=0,"event sequence required");
       const previous=sequences.get(event.producer_id);
       requireValue(!previous||event.sequence>previous.sequence&&event.utc_ms>=previous.utc,"duplicate or nonmonotonic producer event");sequences.set(event.producer_id,{sequence:event.sequence,utc:event.utc_ms});
@@ -81,5 +97,5 @@ export function capacityOverlap(plan: CapacityPlan, run: string, t0: string, sha
     for(const id of ids){const pair=pairs.get(id);requireValue(pair?.accepted!==undefined&&pair.closed!==undefined,"missing accepted/body-close event");requireValue(pair!.closed!>=pair!.accepted!,"invalid or uncertain request interval");first=Math.max(first,pair!.accepted!);last=Math.min(last,pair!.closed!);}
   }
   const overlapMs=Math.max(0,last-first);
-  return {run_id:run,global_plan_sha256:verified[0]!.global_plan_sha256,unique_requests:ids.size,overlap_from_utc_ms:first,overlap_until_utc_ms:last,conservative_overlap_ms:overlapMs,required_overlap_ms:requiredMs,meets_target:overlapMs>=requiredMs};
+  return {qualification:"OFFLINE_OVERLAP" as const,run_id:run,global_plan_sha256:verified[0]!.global_plan_sha256,reviewed_target_requests:commitment.total_requests,unique_requests:ids.size,overlap_from_utc_ms:first,overlap_until_utc_ms:last,conservative_overlap_ms:overlapMs,required_overlap_ms:requiredMs,pending_authority:"real producer identity and independent clock provenance verifier"};
 }
