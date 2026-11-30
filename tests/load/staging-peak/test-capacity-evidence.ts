@@ -59,7 +59,7 @@ test("clock violations event disorder and dropped evidence cannot qualify",()=>{
   {const e=evidence();e.clocks[0]!.max_error_ms=26;assert.throws(e.evaluate,/clock/);}
   {const e=evidence();e.clocks[0]!.valid_until_ms=start+1000;assert.throws(e.evaluate,/clock/);}
   {const e=evidence();e.collectors[0]!.events[1]!.sequence=0;assert.throws(e.evaluate,/duplicate/);}
-  {const e=evidence();e.collectors[0]!.events[1]!.utc_ms=start+999;assert.throws(e.evaluate,/invalid or uncertain/);}
+  {const e=evidence();e.collectors[0]!.events[4]!.utc_ms=start+999;assert.throws(e.evaluate,/invalid or uncertain/);}
   {const e=evidence();e.collectors[1]!.dropped_events=1;assert.throws(e.evaluate,/dropped/);}
   {const e=evidence();e.collectors[0]!.events[4]!.producer_id="other";e.clocks.push({...e.clocks[0]!,producer_id:"other"});assert.throws(e.evaluate,/producer/);}
 });
