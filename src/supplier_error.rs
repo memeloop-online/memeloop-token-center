@@ -130,6 +130,18 @@ pub fn supplier_error_from_inline_json(value: Option<&str>) -> Option<SupplierEr
 
 /// Classification supplements provider details; an unfamiliar code is still an
 /// observable upstream error, even when we have no recovery advice for it.
+pub(crate) fn exact_overload_code(value: &serde_json::Value) -> bool {
+    let error = value
+        .pointer("/response/error")
+        .filter(|error| !error.is_null())
+        .or_else(|| value.get("error"));
+    error
+        .and_then(|error| error.get("code"))
+        .and_then(serde_json::Value::as_str)
+        == Some("server_is_overloaded")
+        && reason_from_value(value) == Some(SafeReason::ServerOverloaded)
+}
+
 pub(crate) fn reason_from_value(value: &serde_json::Value) -> Option<SafeReason> {
     let error = value
         .pointer("/response/error")

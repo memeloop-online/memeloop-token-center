@@ -588,6 +588,86 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
     }
 }
 
+#[tokio::test]
+async fn supplier_overload_sse_after_http_200_has_safe_record_and_detail_without_replay_or_success()
+{
+    for (label, suffix) in [("overload-eof", ""), ("overload-done", "data: [DONE]\n\n")] {
+        let upstream = MockServer::start().await;
+        let event = json!({"error": {
+            "type": "server_error",
+            "code": "server_is_overloaded",
+            "message": "at capacity; Authorization: Bearer private-token-canary; private-body-canary",
+            "debug": "private-debug-canary"
+        }});
+        let sse = format!("data: {event}\n\n{suffix}");
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse.clone(), "text/event-stream"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let fixture = response_usage_fixture_with_uri(label, upstream.uri(), 0).await;
+        let response = send_chat_usage_request(
+            &fixture,
+            &json!({
+                "model": fixture.model,
+                "messages": [{"role": "user", "content": "private-body-canary"}],
+                "max_tokens": 64, "stream": true
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::RETRY_AFTER).is_none());
+        let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        let delivered = String::from_utf8(body.to_vec()).unwrap();
+        assert!(delivered.contains("server_is_overloaded"));
+        assert!(delivered.contains("server_is_overloaded"));
+        assert!(delivered.contains("private-token-canary"));
+        assert!(delivered.contains("private-body-canary"));
+        for forbidden in ["private-debug-canary", "[DONE]", "response.completed"] {
+            assert!(!delivered.contains(forbidden));
+        }
+        cancellation::assert_single_unknown_receipt(&fixture, 502, Some("server_is_overloaded"))
+            .await;
+        let records = fixture
+            .state
+            .db
+            .list_requests(fixture.key_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.status_code, Some(502));
+        assert_eq!(record.error_code.as_deref(), Some("server_is_overloaded"));
+        assert!(record.usage.tokens.is_none());
+        assert_eq!(record.billing.cost, None);
+        let supplier = record
+            .supplier_error
+            .as_ref()
+            .expect("safe supplier explanation");
+        assert_eq!(supplier.code, "server_is_overloaded");
+        assert_eq!(
+            supplier.message,
+            crate::supplier_error::SafeReason::ServerOverloaded.message()
+        );
+        let stored = restored_rejection(&fixture, record.request_id).await;
+        assert_eq!(stored.as_ref(), sse.as_bytes());
+        let refs = fixture
+            .state
+            .db
+            .request_archive_refs(fixture.key_id, record.request_id)
+            .await
+            .unwrap();
+        assert_eq!(refs.view.supplier_error, record.supplier_error);
+        let detail = crate::api::request_detail::request_detail(&fixture.state, refs).await;
+        assert_eq!(detail.view.supplier_error, record.supplier_error);
+        assert_eq!(detail.view.completed_at, None);
+        upstream.verify().await;
+    }
+}
+
 #[test]
 fn unknown_supplier_code_or_type_alone_does_not_invent_a_stream_rate_limit() {
     for code in [
@@ -632,4 +712,23 @@ fn supplier_tpm_is_business_failure_on_strict_chat_usage_contract() {
     assert!(!summary.protocol_invalid);
     assert!(!summary.observed_protocol_invalid);
     assert!(summary.usage.is_none());
+}
+
+#[test]
+fn exact_overload_evidence_requires_structured_code_not_message_or_alias() {
+    for value in [
+        json!({"error":{"message":"server_is_overloaded"}}),
+        json!({"error":{"type":"server_is_overloaded"}}),
+        json!({"error":{"code":"slow_down"}}),
+        json!({"error":{"code":"server_is_overloaded_suffix"}}),
+        json!({"error":{"code":"server_is_overloaded","message":"Quota exhausted"}}),
+    ] {
+        assert!(!crate::supplier_error::exact_overload_code(&value));
+    }
+    for value in [
+        json!({"error":{"code":"server_is_overloaded","message":"at capacity"}}),
+        json!({"response":{"error":{"code":"server_is_overloaded"}}}),
+    ] {
+        assert!(crate::supplier_error::exact_overload_code(&value));
+    }
 }

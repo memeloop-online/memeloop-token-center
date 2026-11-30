@@ -346,6 +346,15 @@ pub(super) async fn finalize_streaming_lifecycle(input: StreamingFinalizationInp
     } else {
         CodexRetryTerminal::Failed
     };
+    if sse_summary
+        .as_ref()
+        .is_some_and(|summary| summary.supplier_overload_code)
+    {
+        tracing::warn!(%request_id, stage = "upstream_response_body",
+            supplier_reason = "server_is_overloaded", evidence_source = "error.code",
+            outer_status = status_code, automatic_replay_authorized = false,
+            "supplier declared stream overload; delivery semantics unchanged");
+    }
     let routing_session_id = conversation
         .as_ref()
         .and_then(|conversation| conversation.hints.session_id.clone());
@@ -478,6 +487,7 @@ mod tests {
             outcome,
             supplier_rate_limited: false,
             supplier_reason: None,
+            supplier_overload_code: false,
             usage: None,
             usage_invalid: false,
             observed_protocol_invalid,

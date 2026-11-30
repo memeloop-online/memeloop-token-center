@@ -52,6 +52,7 @@ pub(super) struct ResponsesSseCapture {
     supplier_rate_limited: bool,
     supplier_failure: bool,
     supplier_reason: Option<crate::supplier_error::SafeReason>,
+    supplier_overload_code: bool,
     terminal_incomplete: bool,
     usage: Option<TokenUsage>,
     usage_invalid: bool,
@@ -94,6 +95,7 @@ pub(super) struct ResponsesSseSummary {
     pub(super) outcome: ResponsesSseOutcome,
     pub(super) supplier_rate_limited: bool,
     pub(super) supplier_reason: Option<crate::supplier_error::SafeReason>,
+    pub(super) supplier_overload_code: bool,
     pub(super) usage: Option<TokenUsage>,
     pub(super) usage_invalid: bool,
     pub(super) observed_protocol_invalid: bool,
@@ -344,6 +346,7 @@ impl ResponsesSseCapture {
             outcome,
             supplier_rate_limited: self.supplier_rate_limited,
             supplier_reason: self.supplier_reason,
+            supplier_overload_code: self.supplier_overload_code,
             usage: self.usage,
             usage_invalid: self.usage_invalid,
             observed_protocol_invalid: self.observed_protocol_invalid,
@@ -401,7 +404,7 @@ impl ResponsesSseCapture {
 
     fn delivery_event_bytes(&self, event: &crate::api::sse::BoundedSseEvent) -> Bytes {
         if let Ok((name, Some(data))) = crate::api::sse::parse_sse_event(event)
-            && let Some((_, body)) = Self::safe_supplier_failure(&data)
+            && let Some((_, body, _)) = Self::safe_supplier_failure(&data)
         {
             let prefix = name
                 .filter(|_| Self::strict_chat_safe_event_name(event).is_some())
@@ -423,7 +426,7 @@ impl ResponsesSseCapture {
 
     fn safe_supplier_failure(
         data: &[u8],
-    ) -> Option<(Option<crate::supplier_error::SafeReason>, Bytes)> {
+    ) -> Option<(Option<crate::supplier_error::SafeReason>, Bytes, bool)> {
         if data.len() > upstream_error::MAX_ERROR_BYTES {
             return None;
         }
@@ -433,7 +436,11 @@ impl ResponsesSseCapture {
         }
         let reason = crate::supplier_error::reason_from_value(&value);
         let body = upstream_error::safe_error_body(data);
-        Some((reason, body))
+        Some((
+            reason,
+            body,
+            crate::supplier_error::exact_overload_code(&value),
+        ))
     }
 
     fn strict_chat_named_control_bytes(event: &crate::api::sse::BoundedSseEvent) -> Bytes {
@@ -547,12 +554,13 @@ impl ResponsesSseCapture {
         // A supplier business error is a failed terminal even
         // on a Chat usage contract. Never feed it to the Chat chunk schema or
         // accept a later DONE as success. Parsing rejects duplicate JSON keys.
-        if let Some((reason, _)) = Self::safe_supplier_failure(&data) {
+        if let Some((reason, _, overload_code)) = Self::safe_supplier_failure(&data) {
             self.terminal_failure = true;
             self.supplier_failure = true;
             self.supplier_rate_limited =
                 reason == Some(crate::supplier_error::SafeReason::RateLimited);
             self.supplier_reason = reason;
+            self.supplier_overload_code |= overload_code;
             // Preserve the compatible failure frame's delivery attribution.
             return ChatSseDeliveryClass::Billable;
         }
@@ -615,6 +623,9 @@ impl ResponsesSseCapture {
             || value
                 .pointer("/response/error")
                 .is_some_and(|error| !error.is_null());
+        if reports_error && crate::supplier_error::exact_overload_code(&value) {
+            self.supplier_overload_code = true;
+        }
         if reports_error && self.supplier_reason.is_none() {
             self.supplier_reason = crate::supplier_error::reason_from_value(&value);
         }
