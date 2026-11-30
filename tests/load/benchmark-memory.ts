@@ -333,6 +333,8 @@ function seedControlScale(databasePath: string, rowCount = 100_000): void {
 
 export async function readControlScalePages(path: string, read: (path: string) => Promise<{ status: number; body: Buffer }>, expectedRoutes?: number): Promise<{ rows: number; response_bytes: number; page_count: number; maximum_page_rows: number; maximum_response_bytes: number }> {
   const routeList = path.startsWith("/internal/v1/model-routes?");
+  const tenantList = path.startsWith("/internal/v1/tenants?");
+  const serviceList = path.startsWith("/internal/v1/service-tokens?");
   const seen = new Set<string>();
   let next = path;
   let count = 0;
@@ -346,20 +348,23 @@ export async function readControlScalePages(path: string, read: (path: string) =
     try { rows = JSON.parse(response.body.toString("utf8")); }
     catch { throw new HarnessFailure(`control scale path returned invalid JSON: ${next}`); }
     if (response.status !== 200 || !Array.isArray(rows)) throw new HarnessFailure(`control scale path failed with HTTP ${response.status}: ${next}: ${boundedResponseBodySummary(response.body)}`);
-    if (routeList && rows.length > 100) throw new HarnessFailure("route response exceeded its 100-row page boundary");
+    if (rows.length > 100) throw new HarnessFailure("route response exceeded its 100-row page boundary");
     maxRows = Math.max(maxRows, rows.length);
     maxBytes = Math.max(maxBytes, response.body.length);
     bytes += response.body.length;
     pages += 1;
     count += rows.length;
-    if (!routeList || rows.length === 0) break;
+    if (rows.length === 0) break;
     for (const row of rows) {
-      if (typeof row.id !== "string" || !Number.isSafeInteger(row.created_at) || seen.has(row.id)) throw new HarnessFailure("route pagination returned invalid or duplicate identity");
-      seen.add(row.id);
+      const identity = tenantList ? row.external_id : serviceList ? row.service_id : row.id;
+      if (typeof identity !== "string" || (!tenantList && !Number.isSafeInteger(row.created_at)) || seen.has(identity)) throw new HarnessFailure("route pagination returned invalid or duplicate identity");
+      seen.add(identity);
     }
     const last = rows[rows.length - 1]!;
-    const cursor = new URLSearchParams({ limit: "1000000", before_created_at: String(last.created_at), before_id: String(last.id) });
-    next = `/internal/v1/model-routes?${cursor}`;
+    const cursor = tenantList
+      ? new URLSearchParams({ limit: "1000000", after_external_id: String(last.external_id) })
+      : new URLSearchParams({ limit: "1000000", before_created_at: String(last.created_at), before_id: String(serviceList ? last.service_id : last.id) });
+    next = `${path.split("?")[0]}?${cursor}`;
   }
   if (routeList && expectedRoutes !== undefined && count !== expectedRoutes) throw new HarnessFailure(`route pagination returned ${count} of ${expectedRoutes} fixture routes`);
   return { rows: count, response_bytes: bytes, page_count: pages, maximum_page_rows: maxRows, maximum_response_bytes: maxBytes };

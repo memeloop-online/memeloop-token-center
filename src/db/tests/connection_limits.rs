@@ -386,6 +386,50 @@ async fn two_connection_pool_keeps_all_control_pages_bounded_under_concurrent_re
             index / 4
         );
     }
+    let mut tenant_cursor = None;
+    let mut tenant_ids = std::collections::BTreeSet::new();
+    let mut sizes = Vec::new();
+    loop {
+        let page = database
+            .list_tenants_page(tenant_cursor.as_deref(), 1_000_000)
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        sizes.push(page.len());
+        for row in &page {
+            assert!(tenant_ids.insert(row.external_id.clone()));
+        }
+        tenant_cursor = Some(page.last().unwrap().external_id.clone());
+    }
+    assert_eq!(sizes, [100, 100, 56]);
+    assert_eq!(
+        tenant_ids,
+        (1..=256)
+            .map(|i| format!("control-page-tenant-{i:03}"))
+            .collect()
+    );
+    macro_rules! traverse {
+        ($identity:ident, $namespace:expr, $method:ident, $limit:expr $(, $scope:expr)?) => {{
+            let mut cursor = (None, None);
+            let mut ids = std::collections::BTreeSet::new();
+            let mut sizes = Vec::new();
+            loop {
+                let page = database.$method($($scope,)? cursor.0, cursor.1, $limit).await.unwrap();
+                if page.is_empty() { break; }
+                sizes.push(page.len());
+                for row in &page { assert!(ids.insert(row.$identity)); }
+                let last = page.last().unwrap();
+                cursor = (Some(last.created_at), Some(last.$identity));
+            }
+            assert_eq!(sizes, [100, 100, 56]);
+            assert_eq!(ids, (1..=256_u128).map(|i| uuid::Uuid::from_u128(($namespace << 64) | i)).collect());
+        }};
+    }
+    traverse!(service_id, 1_u128, list_service_tokens_page, 1_000_000);
+    traverse!(id, 3_u128, list_upstream_accounts_page, 1_000_000, None);
+    traverse!(id, 5_u128, list_model_routes_page, 100, None);
 }
 
 #[tokio::test]
