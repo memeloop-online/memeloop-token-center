@@ -219,3 +219,34 @@ test("soak recovery fails closed for an unrelated upstream error", async () => {
 test("large stream is counted incrementally without Undici or body aggregation", async () => {
   const server = createMockServer(new MockState()); await new Promise<void>((done) => server.listen(0, "127.0.0.1", done)); const originalFetch = globalThis.fetch; globalThis.fetch = () => { throw new Error("Undici fetch must not be used by stream chat"); }; try { const address = server.address(); assert.ok(address && typeof address !== "string"); assert.equal(await streamChat(`http://127.0.0.1:${address.port}`, "test-key", 4 * 1024 * 1024), 4 * 1024 * 1024); } finally { globalThis.fetch = originalFetch; await new Promise<void>((done) => server.close(() => done())); }
 });
+
+test("control scale route traversal keeps the full fixture and rejects duplicate or missing rows", async () => {
+  const { readControlScalePages } = await import("./benchmark-memory.ts");
+  const requests: string[] = [];
+  const result = await readControlScalePages("/internal/v1/model-routes?limit=1000000", async (path) => {
+    requests.push(path);
+    const rows = requests.length === 1 ? [{ id: "b", created_at: 7 }, { id: "a", created_at: 7 }] : requests.length === 2 ? [{ id: "c", created_at: 6 }] : [];
+    return { status: 200, body: Buffer.from(JSON.stringify(rows)) };
+  }, 3);
+  assert.equal(result.rows, 3);
+  assert.equal(result.page_count, 3);
+  assert.equal(result.maximum_page_rows, 2);
+  assert.ok(result.response_bytes > result.maximum_response_bytes);
+  assert.match(requests[1]!, /before_created_at=7&before_id=a/);
+  await assert.rejects(readControlScalePages("/internal/v1/model-routes?limit=1000000", async () => ({ status: 200, body: Buffer.from('[{"id":"a","created_at":7}]') }), 3), /duplicate identity/);
+  await assert.rejects(readControlScalePages("/internal/v1/model-routes?limit=1000000", async () => ({ status: 200, body: Buffer.from('[]') }), 3), /0 of 3/);
+});
+
+ test("control scale keeps cumulative coverage separate from HTTP page peaks", async () => {
+  const { readControlScalePages } = await import("./benchmark-memory.ts");
+  let calls = 0;
+  const result = await readControlScalePages("/internal/v1/model-routes?limit=1000000", async () => {
+    const start = calls++ * 100;
+    const rows = start >= 201 ? [] : Array.from({ length: Math.min(100, 201 - start) }, (_, i) => ({ id: String(start + i), created_at: 1000 - start - i }));
+    return { status: 200, body: Buffer.from(JSON.stringify(rows)) };
+  }, 201);
+  assert.equal(result.rows, 201);
+  assert.equal(result.maximum_page_rows, 100);
+  assert.ok(result.response_bytes > result.maximum_response_bytes);
+  await assert.rejects(readControlScalePages("/internal/v1/model-routes?limit=1000000", async () => ({ status: 200, body: Buffer.from(JSON.stringify(Array.from({ length: 101 }, (_, i) => ({ id: String(i), created_at: i })))) })), /100-row page boundary/);
+});

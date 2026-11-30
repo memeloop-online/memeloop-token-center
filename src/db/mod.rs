@@ -474,6 +474,13 @@ pub(crate) struct OAuthRefreshWritePhaseSeam {
     >,
 }
 
+/// Shared SQL page boundary for public control-plane lists.
+pub(crate) const CONTROL_PAGE_LIMIT: usize = 100;
+
+pub(crate) fn control_page_limit(limit: i64) -> i64 {
+    limit.clamp(1, CONTROL_PAGE_LIMIT as i64)
+}
+
 impl Database {
     pub fn with_terminal_projection_enabled(mut self, enabled: bool) -> Self {
         self.terminal_projection_enabled = enabled;
@@ -572,7 +579,7 @@ impl Database {
             "SELECT external_id FROM tenants WHERE status = 'active' AND external_id > $1 ORDER BY external_id ASC LIMIT $2",
         )
         .bind(after_external_id.unwrap_or_default())
-        .bind(limit)
+        .bind(control_page_limit(limit))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
