@@ -253,8 +253,8 @@ async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
                 body
             );
             socket.write_all(reply.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
             active.fetch_sub(1, Ordering::SeqCst);
+            socket.shutdown().await.unwrap();
         });
         tasks.0.push(exchange.abort_handle());
         gates.push((entered_rx, release_tx));
