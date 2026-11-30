@@ -34,7 +34,7 @@ interface FixtureState {
 }
 
 declare global {
-  interface Window { credentialFixture: FixtureState }
+  interface Window { credentialFixture: FixtureState; releaseServiceDirectoryPage: (status: number) => void }
 }
 
 const parameters = new URLSearchParams(location.search);
@@ -54,6 +54,7 @@ let serviceEditState = {
   created_at: 1_700_000_000_000,
 };
 
+const pendingServicePages: Array<(status: number) => void> = [];
 const pendingIssues: Array<(response: Response) => void> = [];
 const pendingRouting: Array<(response: Response) => void> = [];
 let clientCredentialValue = 'mtc_client_copied';
@@ -86,6 +87,12 @@ window.credentialFixture = {
     if (!resolve) throw new Error('no pending tenant-b credential cursor');
     resolve(json([credential('Scope B older client', 'tenant-b', 'scope-b-001')]));
   },
+};
+
+window.releaseServiceDirectoryPage = status => {
+  const resolve = pendingServicePages.shift();
+  if (!resolve) throw new Error('no pending service directory page');
+  resolve(status);
 };
 
 if (scenario === 'client-copy') {
@@ -219,6 +226,14 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     };
     return json(serviceEditState);
   }
+  if (url.pathname === '/internal/v1/service-tokens' && parameters.has('paged-service-directory')) {
+    if (!url.searchParams.has('before_id')) return json(Array.from({ length: 100 }, (_, index) => ({
+      ...serviceEditState, service_id: `service-${String(200 - index).padStart(3, '0')}`,
+      name: `Other tenant ${200 - index}`, tenant_external_id: 'tenant-b', created_at: 42,
+    })));
+    return new Promise<Response>(resolve => pendingServicePages.push(status => resolve(status === 200
+      ? json([{ ...serviceEditState, created_at: 41 }]) : json({ error: { message: 'Fixture later service page unavailable' } }, status))));
+  }
   if (url.pathname === '/internal/v1/service-tokens') return json([{
     service_id: 'service-existing',
     name: scenario === 'service-edit' ? serviceEditState.name : 'Existing service credential',
@@ -254,7 +269,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     if (url.pathname === '/internal/v1/upstreams' && parameters.has('account-catalog-failure') && document.documentElement.dataset.accountCatalogAvailable !== 'true') return json({ error: { message: 'fixture catalog unavailable' } }, 503);
     if (url.pathname === '/internal/v1/keys/key-form/routing') return json({ ...routingResponse, route_ids: ['00000000-0000-4000-8000-000000000004'], effective_route_ids: ['00000000-0000-4000-8000-000000000004'] });
     if (url.pathname === '/internal/v1/provider-types') return json([{ id: 'kimi', display_name: 'Kimi' }]);
-    if (url.pathname === '/internal/v1/upstreams') return json([{ id: 'account-personal', name: 'Personal Kimi', driver: 'kimi', status: 'active' }, { id: 'account-team', name: 'Team Kimi', driver: 'kimi', status: 'active' }]);
+    if (url.pathname === '/internal/v1/upstreams') return json([{ id: 'account-personal', name: 'Personal Kimi', driver: 'kimi', status: 'active', created_at: 2 }, { id: 'account-team', name: 'Team Kimi', driver: 'kimi', status: 'active', created_at: 1 }]);
     if (url.pathname === '/internal/v1/route-groups') return json([{ id: '00000000-0000-4000-8000-000000000002', name: 'Research group', member_ids: ['00000000-0000-4000-8000-000000000001'], member_count: 1, created_at: 1, updated_at: 1 }]);
     if (url.pathname === '/internal/v1/model-routes' && parameters.has('paged-route-catalog')) {
       const pagedCatalog = [
@@ -287,13 +302,13 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         { id: '00000000-0000-4000-8000-000000000004', public_model: 'Spark disabled', enabled: false, tenant_external_id: 'tenant-a', candidate_upstream_account_ids: [] },
         { id: '00000000-0000-4000-8000-000000000005', public_model: 'Empty route', enabled: true, tenant_external_id: 'tenant-a', candidate_upstream_account_ids: [] },
         ...Array.from({ length: 7 }, (_, index) => ({ id: `00000000-0000-4000-8000-00000000001${index}`, public_model: 'Research model', upstream_model: 'kimi-research', protocol: 'openai', enabled: false, tenant_external_id: 'tenant-a', candidate_upstream_account_ids: ['account-personal'] })),
-      ];
+      ].map((route, index) => ({ ...route, created_at: 800 - index }));
       if (!parameters.has('route-pages')) return json(olderRoutes);
       if (!url.searchParams.has('before_id')) return json(Array.from({ length: 100 }, (_, index) => ({
         ...olderRoutes[0], id: `new-route-${String(100 - index).padStart(3, '0')}`, public_model: `Recent model ${index}`, created_at: 2_000 - index,
       })));
       if (parameters.has('route-page-failure') && document.documentElement.dataset.routeCatalogAvailable !== 'true') return json({ error: { message: 'route catalog unavailable' } }, 503);
-      return json([...olderRoutes, { ...olderRoutes[0], id: '00000000-0000-4000-8000-000000000006', public_model: 'gpt-6-astra' }]);
+      return json([...olderRoutes, { ...olderRoutes[0], id: '00000000-0000-4000-8000-000000000006', public_model: 'gpt-6-astra', created_at: 700 }]);
     }
     if (url.pathname === '/internal/v1/keys' && method === 'POST') {
       if (parameters.has('duplicate-alias')) return json({ error: { message: 'fixture duplicate alias' } }, 409);

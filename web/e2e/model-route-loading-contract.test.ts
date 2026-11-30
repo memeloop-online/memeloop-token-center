@@ -64,3 +64,16 @@ test('ordinary route lists stay one page and focused navigation stops at its tar
   assert.equal(focused.at(-1)?.id, oldRoute.id);
   assert.equal(calls, 2);
 });
+
+test('an explicitly complete route catalog can cross the former ten-thousand-row ceiling', async () => {
+  let calls = 0;
+  const result = await loadModelRoutePages('tenant-a', new AbortController().signal, async () => {
+    const offset = calls++ * 100;
+    return Array.from({ length: Math.min(100, 10_001 - offset) }, (_, index) => ({
+      id: `route-${String(10_001 - offset - index).padStart(6, '0')}`, created_at: 42,
+    } as ModelRouteView));
+  }, 'incomplete');
+  assert.equal(calls, 101);
+  assert.equal(result.length, 10_001);
+  assert.equal(new Set(result.map(route => route.id)).size, 10_001);
+});

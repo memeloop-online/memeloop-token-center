@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, apiRead } from '../api';
+import { loadModelRoutePages } from './modelRouteLoading';
 import { Button, Disclosure, Input } from '../design-system';
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
@@ -8,8 +9,6 @@ import { findManagedRoute, inferManagedRouteProtocol, isUpstreamModelCatalog, ty
 
 const maximumDisabledModelsShown = 100;
 const maximumCatalogModelsShown = 50;
-const routePageSize = 100;
-const maximumRoutesLoaded = 10_000;
 
 export function ProviderModelCatalog({ accountId, tenant, token, disabled, onRouteAction, routeActionDisabled, routeCacheRevision = 0 }: {
   accountId: string; tenant: string; token: string; disabled?: boolean;
@@ -92,27 +91,7 @@ export function ProviderModelCatalog({ accountId, tenant, token, disabled, onRou
     setRoutesLoading(true); setRoutesError('');
     if (force) setRoutes(undefined);
     try {
-      const loaded: ModelRouteView[] = [];
-      let beforeCreatedAt: number | undefined;
-      let beforeId: string | undefined;
-      while (loaded.length < maximumRoutesLoaded) {
-        const routesQuery = new URLSearchParams({ tenant_external_id: tenant, limit: String(routePageSize) });
-        if (beforeCreatedAt !== undefined && beforeId) {
-          routesQuery.set('before_created_at', String(beforeCreatedAt));
-          routesQuery.set('before_id', beforeId);
-        }
-        const page = await apiRead<ModelRouteView[]>(`/internal/v1/model-routes?${routesQuery}`, token, { signal: read.signal });
-        if (read.signal.aborted) return;
-        loaded.push(...page);
-        if (page.length < routePageSize) break;
-        const last = page.at(-1);
-        if (!last || !Number.isSafeInteger(last.created_at) || !last.id
-          || (last.created_at === beforeCreatedAt && last.id === beforeId)) {
-          throw new Error(t('providerCatalog.routesIncomplete'));
-        }
-        beforeCreatedAt = last.created_at; beforeId = last.id;
-      }
-      if (loaded.length >= maximumRoutesLoaded) throw new Error(t('providerCatalog.routesIncomplete'));
+      const loaded = await loadModelRoutePages(tenant, read.signal, (path, signal) => apiRead<ModelRouteView[]>(path, token, { signal }), t('providerCatalog.routesIncomplete'));
       if (!read.signal.aborted) setRoutes(loaded);
     } catch (reason) {
       if (!read.signal.aborted) { setRoutes(undefined); setRoutesError(errorText(reason)); }
