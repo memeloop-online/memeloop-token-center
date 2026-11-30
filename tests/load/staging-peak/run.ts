@@ -116,7 +116,7 @@ export async function run(plan: Plan, env = process.env): Promise<Record<string,
     await verifyExistingBearer(gateway,existingFixture,existingKey);
   } else if(existingKey)throw new Error("existing credential without fixture scope");
   enter("upstream_setup");
-  const reused = await reuseFixture(control, token, tenant, fixtureId, upstreamBase, [...new Set(plan.arrivals.map(row => row.scenario))], plan.arrivals.length, fetch, existingFixture, existingKey);
+  const reused = await reuseFixture(control, token, tenant, fixtureId, upstreamBase, [...new Set(plan.arrivals.map(row => row.scenario))], plan.arrivals.length, fetch, existingFixture, existingKey, plan.arrivals.reduce((sum,row)=>sum+row.request_padding_bytes+row.response_fixture_bytes+4096,0));
   if(existingFixture&&!reused)throw new Error("existing fixture verification required");
   const models: Record<string,string> = {}, routes: string[] = [];
   for (const scenario of new Set(plan.arrivals.map(row => row.scenario))) {

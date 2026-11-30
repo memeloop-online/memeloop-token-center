@@ -181,6 +181,7 @@ test("explicit existing fixture is read-only, exact and cannot fall through on m
   }) as typeof fetch;
   const verify=()=>reuseFixture("http://control","token",fixture.tenant,"run","http://mock:18080",["normal"],8,request,fixture,"synthetic-only-key");
   assert.deepEqual(await verify(),{routes:{normal:"r"},key:"synthetic-only-key"});
+  await assert.rejects(reuseFixture("http://control","token",fixture.tenant,"run","http://mock:18080",["normal"],8,request,fixture,"synthetic-only-key",100001),/differs/);
   wrongRoute=true;await assert.rejects(verify(),/identity mismatch/);wrongRoute=false;
   absent=true;await assert.rejects(verify(),/absent/);
   assert(calls.every(call=>call.startsWith("GET ")));
