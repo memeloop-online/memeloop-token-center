@@ -88,7 +88,16 @@ impl ProxyMemoryBudget {
     }
 
     pub(crate) fn reservation(&self) -> Arc<ProxyMemoryReservation> {
+        self.reservation_with_kind(false)
+    }
+
+    pub(crate) fn speculative_reservation(&self) -> Arc<ProxyMemoryReservation> {
+        self.reservation_with_kind(true)
+    }
+
+    fn reservation_with_kind(&self, speculative: bool) -> Arc<ProxyMemoryReservation> {
         Arc::new(ProxyMemoryReservation {
+            speculative,
             permits: self.permits.clone(),
             capacity: self.capacity,
             unit_bytes: self.unit_bytes,
@@ -223,6 +232,7 @@ impl ProxyMemoryBudget {
 }
 
 pub(crate) struct ProxyMemoryReservation {
+    speculative: bool,
     capacity: usize,
     unit_bytes: usize,
     permits: Arc<AllocationPool>,
@@ -1201,7 +1211,7 @@ impl ProxyMemoryReservation {
                 return true;
             }
             drop(held);
-            if pressure.is_some() {
+            if self.speculative || pressure.is_some() {
                 return false;
             }
             // Never invoke a revocable owner's destructor while holding this

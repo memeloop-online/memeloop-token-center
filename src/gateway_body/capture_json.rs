@@ -205,7 +205,7 @@ impl CaptureJson {
     }
 
     fn start_active(budget: &ProxyMemoryBudget) -> Option<Active> {
-        let credit = budget.reservation();
+        let credit = budget.speculative_reservation();
         let scratch = credit.try_reserve_source_json(0, 0)?;
         Some(Active {
             snapshot: Snapshot::default(),
