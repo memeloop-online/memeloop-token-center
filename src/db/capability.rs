@@ -152,6 +152,7 @@ pub fn manifest() -> CapabilityManifest {
                     ("upstream_credential_generation", "bigint", true),
                     ("upstream_transport_revision", "bigint", true),
                     ("upstream_model", "text", true),
+                    ("key_endpoint", "text", true),
                 ]
                 .into_iter()
                 .map(|(name, postgres_type, nullable)| ColumnContract {

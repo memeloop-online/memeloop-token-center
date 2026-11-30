@@ -20,6 +20,7 @@ async fn sixty_five_production_recovery_waiters_reach_the_database_without_count
             &fixture.model,
             Protocol::OpenAiResponses.name(),
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: Uuid::now_v7(),

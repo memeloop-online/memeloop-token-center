@@ -263,6 +263,7 @@ impl Database {
         allow_empty_fallback: bool,
     ) -> Result<Vec<AuthorizedUpstreamCandidate>, AppError> {
         let RouteSelectionOptions {
+            request_endpoint,
             upstream_account_hint,
             avoid_route_account,
             selection_seed,
@@ -312,6 +313,7 @@ impl Database {
         .bind(key_id.to_string())
         .bind(PROXY_ROUTING_POLICY.candidate_query_limit())
         .bind(unix_millis())
+        .bind(request_endpoint)
         .fetch_all(&self.pool)
         .await?;
         let rows = if rows.is_empty() && allow_empty_fallback {
@@ -324,8 +326,14 @@ impl Database {
                 %key_id,
                 "authorized candidate set was empty; selecting a configured upstream"
             );
-            self.fallback_dispatch_candidates(tenant_id, key_id, public_model, protocol)
-                .await?
+            self.fallback_dispatch_candidates(
+                tenant_id,
+                key_id,
+                public_model,
+                protocol,
+                request_endpoint,
+            )
+            .await?
         } else {
             rows
         };
@@ -392,6 +400,7 @@ impl Database {
         key_id: Uuid,
         public_model: &str,
         protocol: &str,
+        request_endpoint: Option<&'static str>,
     ) -> Result<Vec<AnyRow>, AppError> {
         let limit = PROXY_ROUTING_POLICY.candidate_query_limit();
         let configured = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -450,6 +459,7 @@ impl Database {
         .bind(limit)
         .bind(key_id.to_string())
         .bind(unix_millis())
+        .bind(request_endpoint)
         .fetch_all(&self.pool)
         .await?;
         if !configured.is_empty() {
@@ -504,6 +514,7 @@ impl Database {
         .bind(limit)
         .bind(key_id.to_string())
         .bind(unix_millis())
+        .bind(request_endpoint)
         .fetch_all(&self.pool)
         .await
         .map_err(AppError::from)
@@ -860,6 +871,7 @@ fn order_authorized_candidates(
                 && candidates[*other].priority == candidates[index].priority
                 && candidates[*other].probe_rank == candidates[index].probe_rank
                 && hint_rank(hint, &candidates[*other]) == hint_rank(hint, &candidates[index])
+                && avoid_rank(avoid, &candidates[*other]) == avoid_rank(avoid, &candidates[index])
         }) {
             candidates.swap(index, replacement);
         }
@@ -869,7 +881,7 @@ fn order_authorized_candidates(
 
 fn key_pair_rank_sql(enabled: bool, key_parameter: u8, actual_model: &str) -> String {
     if !enabled {
-        return "0".into();
+        return "CASE WHEN CAST($7 AS TEXT) IS NULL THEN 0 ELSE 0 END".into();
     }
     format!(
         "COALESCE((SELECT CASE WHEN signal.key_pair_signal='overload' THEN 1 ELSE 0 END
@@ -878,7 +890,7 @@ fn key_pair_rank_sql(enabled: bool, key_parameter: u8, actual_model: &str) -> St
          AND signal_key.principal_id=signal.principal_id
          AND signal_key.credential_generation=signal.key_credential_generation
         WHERE signal.tenant_id=r.tenant_id AND signal.key_id=${key_parameter}
-          AND signal.model=$2 AND signal.protocol=$3
+          AND signal.model=$2 AND signal.protocol=$3 AND signal.key_endpoint=$7
           AND signal.model_route_id=r.id AND signal.upstream_account_id=a.id
           AND signal.upstream_credential_generation=a.credential_generation
           AND signal.upstream_transport_revision=a.updated_at
@@ -950,6 +962,23 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn key_overload_preserves_the_existing_session_avoid_rank() {
+        let mut overloaded = candidate(Uuid::from_u128(1));
+        overloaded.key_pair_rank = 1;
+        let session_avoided = candidate(Uuid::from_u128(2));
+        let mut rows = vec![overloaded, session_avoided];
+        order_authorized_candidates(
+            &mut rows,
+            Uuid::nil(),
+            Uuid::nil(),
+            None,
+            Some((Uuid::from_u128(1), Uuid::from_u128(2))),
+        );
+        assert_eq!(rows[0].account_id, Uuid::from_u128(1));
+        assert_eq!(rows[1].account_id, Uuid::from_u128(2));
     }
 
     #[test]
@@ -1318,6 +1347,7 @@ mod tests {
             .await
             .unwrap();
         let selection = RouteSelectionOptions {
+            request_endpoint: None,
             upstream_account_hint: None,
             avoid_route_account: None,
             selection_seed: Uuid::now_v7(),

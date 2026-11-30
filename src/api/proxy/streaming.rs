@@ -901,6 +901,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                         error_code: classification.error_code, route_id, account_id,
                         account_generation, transport_revision, signal, observed_at,
                         upstream_model: &upstream_model,
+                        endpoint: protocol.path(),
                     }).await
                 });
             }

@@ -40,6 +40,7 @@ pub(crate) struct KeyPairTerminalInput<'a> {
     pub account_generation: i64,
     pub transport_revision: i64,
     pub signal: KeyPairSignal,
+    pub endpoint: &'static str,
     pub upstream_model: &'a str,
     pub observed_at: i64,
 }
@@ -61,14 +62,14 @@ impl Database {
             tenant_id,principal_id,key_id,explicit_session_id,model,protocol,request_id,
             observed_at,status_code,error_code,model_route_id,upstream_account_id,expires_at,
             has_explicit_session,key_pair_signal,key_credential_generation,
-            upstream_credential_generation,upstream_transport_revision,upstream_model
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+            upstream_credential_generation,upstream_transport_revision,upstream_model,key_endpoint
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
         ON CONFLICT(request_id) DO UPDATE SET
             key_pair_signal=excluded.key_pair_signal,
             key_credential_generation=excluded.key_credential_generation,
             upstream_credential_generation=excluded.upstream_credential_generation,
             upstream_transport_revision=excluded.upstream_transport_revision,
-            upstream_model=excluded.upstream_model
+            upstream_model=excluded.upstream_model,key_endpoint=excluded.key_endpoint
         WHERE session_routing_terminals.key_pair_signal IS NULL",
         )
         .bind(input.key.tenant_id.to_string())
@@ -97,6 +98,7 @@ impl Database {
         .bind(input.account_generation)
         .bind(input.transport_revision)
         .bind(input.upstream_model)
+        .bind(input.endpoint)
         .execute(&self.pool)
         .await?;
         Ok(())

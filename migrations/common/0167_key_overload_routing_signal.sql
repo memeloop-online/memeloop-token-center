@@ -7,8 +7,9 @@ ALTER TABLE session_routing_terminals ADD COLUMN key_credential_generation BIGIN
 ALTER TABLE session_routing_terminals ADD COLUMN upstream_credential_generation BIGINT;
 ALTER TABLE session_routing_terminals ADD COLUMN upstream_transport_revision BIGINT;
 ALTER TABLE session_routing_terminals ADD COLUMN upstream_model TEXT;
+ALTER TABLE session_routing_terminals ADD COLUMN key_endpoint TEXT;
 CREATE INDEX session_routing_terminals_key_pair_idx ON session_routing_terminals (
-    tenant_id, principal_id, key_id, key_credential_generation, model, protocol,
+    tenant_id, principal_id, key_id, key_credential_generation, model, protocol, key_endpoint,
     model_route_id, upstream_account_id, upstream_credential_generation,
     upstream_transport_revision, upstream_model, observed_at DESC, request_id DESC
 ) WHERE key_pair_signal IS NOT NULL;
