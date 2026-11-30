@@ -171,28 +171,29 @@ test("run-owned target binds same-run isolated services and independent mock rev
 
 test("explicit existing fixture is read-only, exact and cannot fall through on missing scope", async()=>{
   const fixture={tenant:"synthetic-tenant",principal:"synthetic-principal",alias:"synthetic-key",key_id:"k",model:"synthetic-model",route_id:"r",upstream_id:"u",policy:{max_concurrency:8,requests_per_minute:8,tokens_per_minute:100000,enforcement_mode:"metered_unlimited",daily_budget:"100",weekly_budget:null,lifetime_budget:null}};
-  let absent=false, wrongRoute=false;
+  let absent=false, wrongRoute=false, wrongKeyTenant=false;
   const calls:string[]=[];
   const request=(async(input:any,init:any)=>{
     const path=new URL(input).pathname;calls.push(`${init?.method??"GET"} ${path}`);
     assert.equal(init?.method??"GET","GET");
-    const data=path.endsWith("/upstreams")?(absent?[]:[{id:"u",name:"arbitrary-approved-name",tenant_external_id:fixture.tenant,driver:"http-json",auth_kind:"none",status:"active",has_proxy:false,config:{base_url:"http://mock:18080/scenario/normal",network_scope:"private"}}]):path.endsWith("/model-prices")?[{model:fixture.model,currency:"USD",input_per_million:"0.01",output_per_million:"0.02"}]:path.endsWith("/model-routes")?[{id:wrongRoute?"other":"r",public_model:fixture.model,tenant_external_id:fixture.tenant,enabled:true,protocol:"openai",upstream_model:fixture.model,upstream_account_id:"u",priority:0}]:path.endsWith("/routing")?{route_ids:["r"],effective_route_ids:["r"],route_group_ids:[]}:[{key_id:"k",alias:fixture.alias,tenant_external_id:fixture.tenant,currency:"USD",credential_copy_available:false,policy:fixture.policy}];
+    const data=path.endsWith("/upstreams")?(absent?[]:[{id:"u",name:"arbitrary-approved-name",tenant_external_id:fixture.tenant,driver:"http-json",auth_kind:"none",status:"active",has_proxy:false,config:{base_url:"http://mock:18080/scenario/normal",network_scope:"private"}}]):path.endsWith("/model-prices")?[{model:fixture.model,currency:"USD",input_per_million:"0.01",output_per_million:"0.02"}]:path.endsWith("/model-routes")?[{id:wrongRoute?"other":"r",public_model:fixture.model,tenant_external_id:fixture.tenant,enabled:true,protocol:"openai",upstream_model:fixture.model,upstream_account_id:"u",priority:0}]:path.endsWith("/routing")?{route_ids:["r"],effective_route_ids:["r"],route_group_ids:[]}:[{key_id:"k",alias:fixture.alias,tenant_external_id:wrongKeyTenant?"other-tenant":fixture.tenant,currency:"USD",credential_copy_available:false,policy:fixture.policy}];
     return new Response(JSON.stringify(data));
   }) as typeof fetch;
   const verify=()=>reuseFixture("http://control","token",fixture.tenant,"run","http://mock:18080",["normal"],8,request,fixture,"synthetic-only-key");
   assert.deepEqual(await verify(),{routes:{normal:"r"},key:"synthetic-only-key"});
   await assert.rejects(reuseFixture("http://control","token",fixture.tenant,"run","http://mock:18080",["normal"],8,request,fixture,"synthetic-only-key",100001),/differs/);
   wrongRoute=true;await assert.rejects(verify(),/identity mismatch/);wrongRoute=false;
+  wrongKeyTenant=true;await assert.rejects(verify(),/differs/);wrongKeyTenant=false;
   absent=true;await assert.rejects(verify(),/absent/);
   assert(calls.every(call=>call.startsWith("GET ")));
   await assert.rejects(reuseFixture("http://control","token",fixture.tenant,"run","http://mock:18080",["tool-session"],8,request,fixture,"synthetic-only-key"),/scope/);
 });
 
-test("existing RAM bearer must resolve to the exact key and tenant",async()=>{
+test("existing RAM bearer resolves to the exact public KeyView id; control binds its tenant",async()=>{
   const fixture={tenant:"tenant",principal:"principal",alias:"alias",key_id:"k",model:"model",route_id:"r",upstream_id:"u",policy:{max_concurrency:8,requests_per_minute:8,tokens_per_minute:100000,enforcement_mode:"metered_unlimited",daily_budget:"100",weekly_budget:null,lifetime_budget:null}};
-  for(const value of [{key_id:"k",tenant_external_id:"tenant"},{key_id:"other",tenant_external_id:"tenant"},{key_id:"k",tenant_external_id:"other"}]){
+  for(const value of [{key_id:"k",alias:"alias",currency:"USD",credential_generation:1,created_at:0,policy:fixture.policy,available_balance:"100"},{key_id:"other"},{}]){
     const request=(async(input:any,init:any)=>{assert.equal(new URL(input).pathname,"/self/v1/key");assert.equal(init.method,undefined);return new Response(JSON.stringify(value));}) as typeof fetch;
-    if(value.key_id==="k"&&value.tenant_external_id==="tenant")await verifyExistingBearer("http://gateway",fixture,"synthetic-only",request);
+    if(value.key_id==="k")await verifyExistingBearer("http://gateway",fixture,"synthetic-only",request);
     else await assert.rejects(verifyExistingBearer("http://gateway",fixture,"synthetic-only",request),/mismatch/);
   }
 });

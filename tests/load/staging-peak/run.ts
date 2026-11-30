@@ -7,7 +7,7 @@ import { artifactHash, candidateIdentity, type Candidate } from "./identity.ts";
 import { FixtureVerifier } from "./fixture.ts";
 import { validateBaseline, baselineIdentity } from "./baseline.ts";
 
-type Phase = "plan_read" | "plan_validate" | "environment" | "mock_identity" | "candidate_identity" | "control_version" | "upstream_setup" | "route_setup" | "price_setup" | "key_setup" | "load" | "report_write";
+type Phase = "plan_read" | "plan_validate" | "environment" | "mock_identity" | "candidate_identity" | "control_version" | "existing_bearer_identity" | "upstream_setup" | "route_setup" | "price_setup" | "key_setup" | "load" | "report_write";
 let phase: Phase = "plan_read";
 let httpStatus: number | undefined;
 let setupIndex: number | undefined;
@@ -113,6 +113,7 @@ export async function run(plan: Plan, env = process.env): Promise<Record<string,
   if(existingFixture){
     if(env.MTC_PEAK_TARGET_PROFILE!=="run-owned")throw new Error("existing fixture requires run-owned target");
     if(!existingKey)throw new Error("existing fixture credential missing");
+    enter("existing_bearer_identity");
     await verifyExistingBearer(gateway,existingFixture,existingKey);
   } else if(existingKey)throw new Error("existing credential without fixture scope");
   enter("upstream_setup");

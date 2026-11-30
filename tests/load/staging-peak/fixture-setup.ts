@@ -51,5 +51,7 @@ export async function verifyExistingBearer(gateway: URL|string, fixture: Existin
   const response=await request(new URL("/self/v1/key",gateway),{headers:{authorization:`Bearer ${credential}`},signal:AbortSignal.timeout(10_000)});
   if(!response.ok)throw new Error("existing bearer identity unavailable");
   const actual=await response.json() as any;
-  if(actual.key_id!==fixture.key_id||actual.tenant_external_id!==fixture.tenant)throw new Error("existing bearer identity mismatch");
+  // The public KeyView exposes the globally unique key id, not its tenant.
+  // reuseFixture independently binds this exact id to the approved tenant.
+  if(actual.key_id!==fixture.key_id)throw new Error("existing bearer identity mismatch");
 }
