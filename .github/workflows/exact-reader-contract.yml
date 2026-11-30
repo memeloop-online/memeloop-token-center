@@ -59,44 +59,25 @@ jobs:
         with:
           shared-key: memory-release
       - uses: ./.github/actions/checkout-plugin-examples
-      - name: Verify reviewed aggregation and original credit contracts
+      - name: Verify active primary leases and the exact Full-context scenario
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "6c2b292a953b63d5dc44ef0b382f34db5b1b9aac"
-          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "3afe9959523bec0262027d14c6eb95b2ef138fa4"
           mkdir -p "$RUNNER_TEMP/pr1041-writer-evidence"
-          cargo test --locked --lib response_archive_spool::producer::tests::offered_fragments_preserve_bytes_at_size_boundaries_and_partial_eof -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/contract-1.log"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/pr1041-writer-evidence/contract-1.log"
-          cargo test --locked --lib response_archive_spool::producer::tests::coalescing_requires_full_copy_credit_but_falls_back_to_original_fragments -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/contract-2.log"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/pr1041-writer-evidence/contract-2.log"
-          cargo test --locked --lib response_archive_spool::producer::tests::a_full_coalesced_block_is_queued_without_another_offer_or_eof -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/contract-3.log"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/pr1041-writer-evidence/contract-3.log"
-          cargo test --locked --lib response_archive_spool::producer::tests::large_offers_transfer_the_original_allocation_without_copying -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/contract-4.log"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/pr1041-writer-evidence/contract-4.log"
-          cargo test --locked --lib response_archive_spool::producer::tests::native_chunks_keep_original_credit_and_fall_back_without_copy_headroom -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/contract-5.log"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/pr1041-writer-evidence/contract-5.log"
-          cargo test --locked --lib response_archive_spool::producer::tests::native_chunks_coalesce_to_the_bound_and_partial_cancel_returns_credit -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/contract-6.log"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/pr1041-writer-evidence/contract-6.log"
-      - name: Build the same-source optimized memory service
-        env:
-          MTC_BUILD_GIT_SHA: ${{ inputs.source_revision }}
-        run: cargo build --locked --release --bin memeloop-token-center
-      - name: Run the original complete durable archive RSS gate
-        timeout-minutes: 6
-        run: |
-          set -euo pipefail
-          node tests/load/benchmark-durable-archive-memory.ts target/release/memeloop-token-center "$RUNNER_TEMP/pr1041-writer-evidence/durable-archive-rss-6c2b292a.json" 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/durable-harness.log"
-      - name: Run the unchanged fifteen-minute acceptance after the quick gate
-        timeout-minutes: 30
-        run: |
-          set -euo pipefail
-          node tests/load/benchmark-memory.ts --profile acceptance --binary target/release/memeloop-token-center --gateway-limit-mib 256 --gateway-headroom-mib 32 --output "$RUNNER_TEMP/pr1041-writer-evidence/memory-6c2b292a.json" 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/memory-harness.log"
+          cargo test --locked --all-features --lib db::requests::conversations::archive_readiness_tests::active_primary_lease_tests::sqlite_active_primary_snapshot_cannot_be_claimed_as_terminal -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/sqlite.log"
+          grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/sqlite.log"
+          cargo test --locked --all-features --lib db::requests::conversations::archive_readiness_tests::active_primary_lease_tests::postgres_active_primary_snapshot_cannot_be_claimed_as_terminal -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/postgres.log"
+          grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/postgres.log"
+          cargo test --locked --all-features --test cucumber -- --help > "$RUNNER_TEMP/pr1041-writer-evidence/cucumber-help.log" 2>&1
+          grep -F -- '--name' "$RUNNER_TEMP/pr1041-writer-evidence/cucumber-help.log"
+          cargo test --locked --all-features --test cucumber -- --name '^Full-context agent requests share a logical conversation$' 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/cucumber.log"
+          sed -E 's/\x1B\[[0-9;]*[mK]//g' "$RUNNER_TEMP/pr1041-writer-evidence/cucumber.log" > "$RUNNER_TEMP/pr1041-writer-evidence/cucumber-clean.log"
+          grep -E '1 scenario(s)? \(1 passed\)' "$RUNNER_TEMP/pr1041-writer-evidence/cucumber-clean.log"
       - name: Retain exact-source writer and memory evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pr1041-writer-memory-6c2b292a
+          name: cucumber-active-primary-3afe9959
           path: ${{ runner.temp }}/pr1041-writer-evidence/
           if-no-files-found: warn
           retention-days: 7
-
