@@ -230,7 +230,23 @@ test("control scale route traversal keeps the full fixture and rejects duplicate
   }, 3);
   assert.equal(result.rows, 3);
   assert.equal(result.page_count, 3);
+  assert.equal(result.maximum_page_rows, 2);
+  assert.ok(result.response_bytes > result.maximum_response_bytes);
   assert.match(requests[1]!, /before_created_at=7&before_id=a/);
   await assert.rejects(readControlScalePages("/internal/v1/model-routes?limit=1000000", async () => ({ status: 200, body: Buffer.from('[{"id":"a","created_at":7}]') }), 3), /duplicate identity/);
   await assert.rejects(readControlScalePages("/internal/v1/model-routes?limit=1000000", async () => ({ status: 200, body: Buffer.from('[]') }), 3), /0 of 3/);
+});
+
+ test("control scale keeps cumulative coverage separate from HTTP page peaks", async () => {
+  const { readControlScalePages } = await import("./benchmark-memory.ts");
+  let calls = 0;
+  const result = await readControlScalePages("/internal/v1/model-routes?limit=1000000", async () => {
+    const start = calls++ * 100;
+    const rows = start >= 201 ? [] : Array.from({ length: Math.min(100, 201 - start) }, (_, i) => ({ id: String(start + i), created_at: 1000 - start - i }));
+    return { status: 200, body: Buffer.from(JSON.stringify(rows)) };
+  }, 201);
+  assert.equal(result.rows, 201);
+  assert.equal(result.maximum_page_rows, 100);
+  assert.ok(result.response_bytes > result.maximum_response_bytes);
+  await assert.rejects(readControlScalePages("/internal/v1/model-routes?limit=1000000", async () => ({ status: 200, body: Buffer.from(JSON.stringify(Array.from({ length: 101 }, (_, i) => ({ id: String(i), created_at: i })))) })), /100-row page boundary/);
 });
