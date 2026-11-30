@@ -154,11 +154,28 @@ impl Database {
                     })?;
                 if column.try_get::<String, _>("type")?.to_lowercase() != expected.postgres_type
                     || (column.try_get::<i64, _>("notnull")? == 0) != expected.nullable
+                    || (expected.name == "has_explicit_session"
+                        && column
+                            .try_get::<Option<String>, _>("dflt_value")?
+                            .as_deref()
+                            != Some("1"))
                 {
                     return Err(sqlx::Error::Protocol(
                         "SQLite key pair signal column differs".into(),
                     ));
                 }
+            }
+        }
+        if last == Some(167) {
+            let actual: Option<String> = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='index' AND name='session_routing_terminals_key_pair_idx' AND tbl_name='session_routing_terminals'").fetch_optional(&mut *tx).await?;
+            let expected =
+                include_str!("../../../migrations/common/0167_key_overload_routing_signal.sql")
+                    .split_once("CREATE INDEX")
+                    .map(|(_, tail)| format!("CREATE INDEX{tail}"));
+            if actual.as_deref().map(normalize) != expected.as_deref().map(normalize) {
+                return Err(sqlx::Error::Protocol(
+                    "SQLite key pair index differs".into(),
+                ));
             }
         }
         tx.commit().await?;

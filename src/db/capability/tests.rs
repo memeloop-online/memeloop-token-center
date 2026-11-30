@@ -49,7 +49,7 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
         tx.rollback().await.unwrap();
     }
 
-    sqlx::raw_sql("DROP INDEX session_routing_terminals_key_pair_idx; ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session,DROP COLUMN key_pair_signal,DROP COLUMN key_credential_generation,DROP COLUMN upstream_credential_generation,DROP COLUMN upstream_transport_revision; DELETE FROM schema_migrations WHERE version=167; DROP TABLE upstream_oauth_rejected_generations; DELETE FROM schema_migrations WHERE version=166; ALTER TABLE request_history_baseline_runs DROP COLUMN read_model_version,DROP COLUMN activation_epoch,DROP COLUMN chunk_count,DROP COLUMN manifest_hash,DROP COLUMN sources_complete,DROP COLUMN parity_json,DROP COLUMN target_identity; DELETE FROM schema_migrations WHERE version=165;")
+    sqlx::raw_sql("DROP INDEX session_routing_terminals_key_pair_idx; ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session,DROP COLUMN key_pair_signal,DROP COLUMN key_credential_generation,DROP COLUMN upstream_credential_generation,DROP COLUMN upstream_transport_revision,DROP COLUMN upstream_model; DELETE FROM schema_migrations WHERE version=167; DROP TABLE upstream_oauth_rejected_generations; DELETE FROM schema_migrations WHERE version=166; ALTER TABLE request_history_baseline_runs DROP COLUMN read_model_version,DROP COLUMN activation_epoch,DROP COLUMN chunk_count,DROP COLUMN manifest_hash,DROP COLUMN sources_complete,DROP COLUMN parity_json,DROP COLUMN target_identity; DELETE FROM schema_migrations WHERE version=165;")
         .execute(&db.pool).await.unwrap();
     let db = Database::connect_with_max(isolated.url(), 6).await.unwrap();
     assert_eq!(
@@ -184,7 +184,7 @@ async fn postgres_capability_reader_permissions_do_not_authorize_gateway_writes(
         .execute(&db.pool)
         .await
         .unwrap();
-        let requirements = super::permissions::requirements_at(capability_role, 166);
+        let requirements = super::permissions::requirements_at(capability_role, 167);
         for requirement in &requirements {
             let operations = requirement.operations.join(",");
             sqlx::query(sqlx::AssertSqlSafe(format!(

@@ -115,6 +115,37 @@ pub(in crate::db) async fn inspect(
     if last >= 164 {
         crate::db::migrations::validate_started_capability(c).await?;
     }
+    if last >= 167 {
+        let default: Option<String> = sqlx::query_scalar("SELECT pg_get_expr(d.adbin,d.adrelid) FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=to_regclass('session_routing_terminals') AND a.attname='has_explicit_session' AND NOT a.attisdropped").fetch_optional(&mut *c).await?;
+        if default.as_deref() != Some("1") {
+            return Err(drift("key pair scope default differs"));
+        }
+        let index = sqlx::query("SELECT i.indisvalid,i.indisready,i.indnkeyatts::bigint AS keys,i.indnatts::bigint AS attrs,pg_get_indexdef(i.indexrelid) AS definition,pg_get_expr(i.indpred,i.indrelid) AS predicate FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE i.indrelid=to_regclass('session_routing_terminals') AND c.relname='session_routing_terminals_key_pair_idx'").fetch_optional(&mut *c).await?.ok_or_else(||drift("key pair index missing"))?;
+        let source =
+            include_str!("../../../migrations/common/0167_key_overload_routing_signal.sql");
+        let columns = source
+            .split("ON session_routing_terminals ")
+            .nth(1)
+            .and_then(|tail| tail.split(" WHERE ").next())
+            .ok_or_else(|| drift("owned key pair index declaration"))?;
+        let normalize = |text: &str| {
+            text.chars()
+                .filter(|c| !c.is_whitespace() && *c != ';')
+                .collect::<String>()
+                .to_lowercase()
+        };
+        let keys = columns.split(',').count() as i64;
+        if !index.try_get::<bool, _>("indisvalid")?
+            || !index.try_get::<bool, _>("indisready")?
+            || index.try_get::<i64, _>("keys")? != keys
+            || index.try_get::<i64, _>("attrs")? != keys
+            || !normalize(&index.try_get::<String, _>("definition")?).contains(&normalize(columns))
+            || normalize(&index.try_get::<String, _>("predicate")?).trim_matches(['(', ')'])
+                != "key_pair_signalisnotnull"
+        {
+            return Err(drift("key pair index signature differs"));
+        }
+    }
     let identity:String=sqlx::query_scalar("SELECT current_database()||':'||(SELECT oid::text FROM pg_database WHERE datname=current_database())||':'||current_schema()").fetch_one(&mut *c).await?;
     Ok(Some(CapabilityReport {
         manifest_digest: manifest
