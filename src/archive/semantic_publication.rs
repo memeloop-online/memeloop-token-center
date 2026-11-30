@@ -362,7 +362,8 @@ mod exact_read_tests {
     use futures_util::stream::BoxStream;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory,
+        path::Path,
     };
     use std::sync::{
         Arc, Mutex,
