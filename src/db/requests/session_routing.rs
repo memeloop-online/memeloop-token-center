@@ -20,10 +20,88 @@ pub(crate) struct SessionRoutingTerminalInput<'a> {
     pub observed_at: i64,
 }
 
+/// Independent key-wide observation; never inferred from a public error code.
+#[derive(Clone, Copy)]
+pub(crate) enum KeyPairSignal {
+    Overload,
+    Recovered,
+}
+
+pub(crate) struct KeyPairTerminalInput<'a> {
+    pub key: &'a AuthenticatedKey,
+    pub request_id: Uuid,
+    pub explicit_session_id: Option<&'a str>,
+    pub model: &'a str,
+    pub protocol: &'a str,
+    pub status_code: i64,
+    pub error_code: Option<&'a str>,
+    pub route_id: Uuid,
+    pub account_id: Uuid,
+    pub account_generation: i64,
+    pub transport_revision: i64,
+    pub signal: KeyPairSignal,
+    pub upstream_model: &'a str,
+    pub observed_at: i64,
+}
+
 impl Database {
+    pub(crate) fn key_pair_signals_enabled(&self) -> bool {
+        self.schema_track.get() == Some(&super::super::capability::SchemaTrack::Linear167)
+    }
+
     /// Makes a streaming terminal visible to every gateway replica before the
     /// downstream body is closed. This records routing evidence only; it never
     /// settles, replays, or otherwise changes the current request.
+    pub(crate) async fn record_key_pair_terminal(
+        &self,
+        input: KeyPairTerminalInput<'_>,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO session_routing_terminals (
+            tenant_id,principal_id,key_id,explicit_session_id,model,protocol,request_id,
+            observed_at,status_code,error_code,model_route_id,upstream_account_id,expires_at,
+            has_explicit_session,key_pair_signal,key_credential_generation,
+            upstream_credential_generation,upstream_transport_revision,upstream_model
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+        ON CONFLICT(request_id) DO UPDATE SET
+            key_pair_signal=excluded.key_pair_signal,
+            key_credential_generation=excluded.key_credential_generation,
+            upstream_credential_generation=excluded.upstream_credential_generation,
+            upstream_transport_revision=excluded.upstream_transport_revision,
+            upstream_model=excluded.upstream_model
+        WHERE session_routing_terminals.key_pair_signal IS NULL",
+        )
+        .bind(input.key.tenant_id.to_string())
+        .bind(input.key.principal_id.to_string())
+        .bind(input.key.key_id.to_string())
+        .bind(input.explicit_session_id.unwrap_or(""))
+        .bind(input.model)
+        .bind(input.protocol)
+        .bind(input.request_id.to_string())
+        .bind(input.observed_at)
+        .bind(input.status_code)
+        .bind(input.error_code)
+        .bind(input.route_id.to_string())
+        .bind(input.account_id.to_string())
+        .bind(
+            input
+                .observed_at
+                .saturating_add(SESSION_ROUTING_TERMINAL_TTL_MS),
+        )
+        .bind(i64::from(input.explicit_session_id.is_some()))
+        .bind(match input.signal {
+            KeyPairSignal::Overload => "overload",
+            KeyPairSignal::Recovered => "recovered",
+        })
+        .bind(input.key.credential_generation)
+        .bind(input.account_generation)
+        .bind(input.transport_revision)
+        .bind(input.upstream_model)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn record_session_routing_terminal(
         &self,
         input: SessionRoutingTerminalInput<'_>,
@@ -61,19 +139,25 @@ impl Database {
         model: &str,
         protocol: &str,
     ) -> Result<Option<(Uuid, Uuid)>, AppError> {
-        let row = sqlx::query(
+        let session_scope = if self.key_pair_signals_enabled() {
+            "AND has_explicit_session = 1"
+        } else {
+            ""
+        };
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT status_code, error_code, model_route_id, upstream_account_id
              FROM session_routing_terminals
              WHERE tenant_id = $1
                AND principal_id = $2
                AND key_id = $3
                AND explicit_session_id = $4
+               {session_scope}
                AND model = $5
                AND protocol = $6
                AND expires_at > $7
              ORDER BY observed_at DESC, request_id DESC
-             LIMIT 1",
-        )
+             LIMIT 1"
+        )))
         .bind(identity.0.to_string())
         .bind(identity.1.to_string())
         .bind(identity.2.to_string())

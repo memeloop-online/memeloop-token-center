@@ -28,7 +28,7 @@ pub(in crate::db) async fn inspect(
         return Ok(None);
     }
     let last = *versions.last().unwrap();
-    if ![163, 164, 165, 166].contains(&last) {
+    if ![163, 164, 165, 166, 167].contains(&last) {
         return Err(drift("unsupported migration sequence"));
     }
     let expected: Vec<_> = POSTGRES_MIGRATIONS
@@ -49,7 +49,8 @@ pub(in crate::db) async fn inspect(
         163 => SchemaTrack::Legacy163,
         164 => SchemaTrack::Linear164,
         165 => SchemaTrack::Linear165,
-        _ => SchemaTrack::Linear166,
+        166 => SchemaTrack::Linear166,
+        _ => SchemaTrack::Linear167,
     };
     let mut signatures = Vec::new();
     for requirement in permissions::requirements_at(role, last) {
@@ -92,6 +93,7 @@ pub(in crate::db) async fn inspect(
                     "proxy.started_pending.v1" => 164,
                     "history.baseline_receipt.v1" => 165,
                     "oauth.rejected_generation.v1" => 166,
+                    "routing.key_pair_signal.v1" => 167,
                     _ => return Err(drift("unknown capability node")),
                 };
             if required {
@@ -132,6 +134,9 @@ pub(in crate::db) async fn inspect(
             }
             if last >= 166 {
                 ids.push("oauth.rejected_generation.v1".to_owned());
+            }
+            if last >= 167 {
+                ids.push("routing.key_pair_signal.v1".to_owned());
             }
             ids
         },

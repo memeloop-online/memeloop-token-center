@@ -781,6 +781,10 @@ impl UpstreamAttemptGuard {
         (self.route_id, self.upstream_account_id)
     }
 
+    pub(crate) const fn route_epoch(&self) -> (i64, i64) {
+        (self.credential_generation, self.transport_revision)
+    }
+
     /// Call only after a protocol-validated billable frame is durably recorded
     /// and enqueued downstream. Headers, comments and usage-only frames do not
     /// establish recovery. This is not request completion or usage settlement.

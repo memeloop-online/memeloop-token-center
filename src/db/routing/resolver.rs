@@ -273,7 +273,7 @@ impl Database {
             "SELECT r.id AS route_id, r.priority, candidates.scheduling_weight, candidates.upstream_model,
                      a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                      a.credential_generation,
-                     {availability_rank} AS probe_rank
+                     {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
              FROM model_routes r
              JOIN model_route_eligible_upstream_accounts candidates
                ON candidates.tenant_id = r.tenant_id AND candidates.model_route_id = r.id
@@ -304,6 +304,7 @@ impl Database {
              ORDER BY r.priority ASC, r.id ASC, a.id ASC
              LIMIT $5",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
+            key_pair_rank = key_pair_rank_sql(self.key_pair_signals_enabled(), 4, "candidates.upstream_model"),
         )))
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -397,7 +398,7 @@ impl Database {
             "SELECT r.id AS route_id, r.priority, link.scheduling_weight, r.upstream_model,
                     a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                     a.credential_generation,
-                    {availability_rank} AS probe_rank
+                    {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
              FROM model_routes r
              JOIN (
                SELECT direct.tenant_id, direct.model_route_id, direct.upstream_account_id,
@@ -441,6 +442,7 @@ impl Database {
              ORDER BY probe_rank ASC, r.priority ASC, r.id ASC, a.id ASC
              LIMIT $4",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
+            key_pair_rank = key_pair_rank_sql(self.key_pair_signals_enabled(), 5, "r.upstream_model"),
         )))
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -462,7 +464,7 @@ impl Database {
             "SELECT r.id AS route_id, r.priority, 100 AS scheduling_weight, r.upstream_model,
                     a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                     a.credential_generation,
-                    {availability_rank} AS probe_rank
+                    {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
              FROM model_routes r
              JOIN upstream_accounts a
                ON a.id = r.upstream_account_id
@@ -494,6 +496,7 @@ impl Database {
              ORDER BY probe_rank ASC, a.id ASC
              LIMIT $4",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
+            key_pair_rank = key_pair_rank_sql(self.key_pair_signals_enabled(), 5, "r.upstream_model"),
         )))
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -762,6 +765,7 @@ struct RoutingCandidate {
     priority: i64,
     scheduling_weight: i64,
     probe_rank: u8,
+    key_pair_rank: u8,
 }
 
 impl RoutingCandidate {
@@ -784,6 +788,8 @@ impl RoutingCandidate {
             priority: row.try_get("priority")?,
             scheduling_weight,
             probe_rank: u8::try_from(probe_rank)
+                .map_err(|_| AppError::internal("resolver_from_row_1"))?,
+            key_pair_rank: u8::try_from(row.try_get::<i64, _>("key_pair_rank")?)
                 .map_err(|_| AppError::internal("resolver_from_row_1"))?,
         })
     }
@@ -842,7 +848,45 @@ fn order_authorized_candidates(
             .then_with(|| left.route_id.cmp(&right.route_id))
             .then_with(|| left.account_id.cmp(&right.account_id))
     });
+    // Keep route, health, priority and explicit-hint slots intact. Only swap
+    // same-route equally eligible siblings within their existing slots.
+    for index in 0..candidates.len() {
+        if candidates[index].key_pair_rank == 0 || candidates[index].probe_rank != 0 {
+            continue;
+        }
+        if let Some(replacement) = (index + 1..candidates.len()).find(|other| {
+            candidates[*other].key_pair_rank == 0
+                && candidates[*other].route_id == candidates[index].route_id
+                && candidates[*other].priority == candidates[index].priority
+                && candidates[*other].probe_rank == candidates[index].probe_rank
+                && hint_rank(hint, &candidates[*other]) == hint_rank(hint, &candidates[index])
+        }) {
+            candidates.swap(index, replacement);
+        }
+    }
     disposition
+}
+
+fn key_pair_rank_sql(enabled: bool, key_parameter: u8, actual_model: &str) -> String {
+    if !enabled {
+        return "0".into();
+    }
+    format!(
+        "COALESCE((SELECT CASE WHEN signal.key_pair_signal='overload' THEN 1 ELSE 0 END
+        FROM session_routing_terminals signal JOIN key_records signal_key
+          ON signal_key.id=signal.key_id AND signal_key.tenant_id=signal.tenant_id
+         AND signal_key.principal_id=signal.principal_id
+         AND signal_key.credential_generation=signal.key_credential_generation
+        WHERE signal.tenant_id=r.tenant_id AND signal.key_id=${key_parameter}
+          AND signal.model=$2 AND signal.protocol=$3
+          AND signal.model_route_id=r.id AND signal.upstream_account_id=a.id
+          AND signal.upstream_credential_generation=a.credential_generation
+          AND signal.upstream_transport_revision=a.updated_at
+          AND signal.upstream_model={actual_model}
+          AND signal.key_pair_signal IS NOT NULL
+          AND signal.observed_at <= $6 AND signal.observed_at > $6-21600000
+        ORDER BY signal.observed_at DESC,signal.request_id DESC LIMIT 1),0)"
+    )
 }
 
 fn avoid_rank(avoid: Option<(Uuid, Uuid)>, candidate: &RoutingCandidate) -> u8 {
@@ -890,6 +934,7 @@ mod tests {
             priority: 0,
             scheduling_weight: 100,
             probe_rank: 0,
+            key_pair_rank: 0,
         }
     }
 
@@ -905,6 +950,38 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn key_overload_only_swaps_equal_eligible_siblings_in_existing_route_slots() {
+        let mut affected = candidate(Uuid::from_u128(1));
+        affected.key_pair_rank = 1;
+        let mut other_route = candidate(Uuid::from_u128(2));
+        other_route.route_id = Uuid::from_u128(2);
+        let healthy = candidate(Uuid::from_u128(3));
+        let mut rows = vec![affected, other_route, healthy];
+        // Seed-independent comparison: the soft policy cannot move the other
+        // route's pre-existing slot or change an explicit preference.
+        order_authorized_candidates(
+            &mut rows,
+            Uuid::nil(),
+            Uuid::nil(),
+            Some(Uuid::from_u128(1)),
+            None,
+        );
+        assert_eq!(rows[0].account_id, Uuid::from_u128(1));
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.account_id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            3
+        );
+        let single = rows
+            .iter()
+            .find(|r| r.account_id == Uuid::from_u128(1))
+            .unwrap();
+        assert_eq!(single.key_pair_rank, 1);
     }
 
     #[test]

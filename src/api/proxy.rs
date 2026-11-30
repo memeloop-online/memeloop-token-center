@@ -2314,6 +2314,7 @@ async fn proxy_with_cancellation_guard(
         upstream_activity,
         request_id,
         public_model: model.clone(),
+        upstream_model: active_route.route.upstream_model.clone(),
         upstream_account_id: active_route.route.account_id,
         credential_generation: active_route.route.credential_generation,
         sse_framing_limits,
