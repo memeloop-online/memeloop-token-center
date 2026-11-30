@@ -204,3 +204,27 @@ test("run-owned missing/null descriptor or missing credential cannot enter setup
   for(const value of ["null","[]"])assert.throws(()=>existingFixtureInput(env,()=>value));
   assert.equal(targetEndpoints({POD_NAMESPACE:"memeloop-token-center-staging",MTC_PEAK_RUN_ID:"unit",MTC_HARNESS_SOURCE_SHA:"a".repeat(40),MTC_PEAK_MOCK_SOURCE_SHA:"b".repeat(40)}).expectedMockSource,"a".repeat(40));
 });
+
+
+test("direct and ConfigMap-style symlink entry execute main and preserve failure diagnostics", async () => {
+  const { mkdtempSync, symlinkSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const { spawnSync } = await import("node:child_process");
+  const directory=mkdtempSync(join(tmpdir(),"staging-main-contract-"));
+  const actual=fileURLToPath(new URL("./run.ts",import.meta.url));
+  const link=join(directory,"run.ts");
+  symlinkSync(actual,link);
+  try {
+    for(const entry of [actual,link]) {
+      const result=spawnSync(process.execPath,[entry],{encoding:"utf8",timeout:10000,env:{...process.env,MTC_PEAK_PLAN_FILE:join(directory,"absent-plan.json")}});
+      assert.equal(result.error,undefined);
+      assert.equal(result.status,3,result.stderr);
+      assert.equal(result.stdout,"");
+      const diagnostic=JSON.parse(result.stderr.trim());
+      assert.equal(diagnostic.event,"staging_peak_failed");
+      assert.equal(diagnostic.phase,"plan_read");
+    }
+  } finally { rmSync(directory,{recursive:true,force:true}); }
+});
