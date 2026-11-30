@@ -63,9 +63,18 @@ export function targetEndpoints(env: NodeJS.ProcessEnv) {
   } else {
     for (const [url, host] of [[gateway,gatewayHost],[control,controlHost],[mock,mockHost]] as const) if (url.protocol !== "http:" || url.hostname !== host || url.port !== (staging && url === mock ? "18080" : "8080") || url.pathname !== "/" || url.username || url.password || url.search || url.hash) throw new Error("isolated service identity mismatch");
   }
-  const expectedMockSource = runOwned ? env.MTC_PEAK_MOCK_SOURCE_SHA : env.MTC_PEAK_MOCK_SOURCE_SHA ?? env.MTC_HARNESS_SOURCE_SHA;
+  const expectedMockSource = runOwned ? env.MTC_PEAK_MOCK_SOURCE_SHA : env.MTC_HARNESS_SOURCE_SHA;
   if (runOwned && (expectedMockSource?.length !== 40 || !/^[0-9a-f]{40}$/.test(expectedMockSource ?? ""))) throw new Error("run-owned mock source identity required");
   return { runId, gateway, control, mock, upstreamBase, forwarded, expectedMockSource };
+}
+
+export function existingFixtureInput(env: NodeJS.ProcessEnv, read: (path:string)=>string = path=>readFileSync(path,"utf8")) {
+  const runOwned=env.MTC_PEAK_TARGET_PROFILE==="run-owned";
+  if(runOwned&&(!env.MTC_PEAK_EXISTING_FIXTURE_FILE||!env.MTC_PEAK_EXISTING_KEY))throw new Error("run-owned existing fixture and credential required");
+  const fixture:ExistingFixture|undefined=env.MTC_PEAK_EXISTING_FIXTURE_FILE?JSON.parse(read(env.MTC_PEAK_EXISTING_FIXTURE_FILE)):undefined;
+  if(runOwned&&(!fixture||typeof fixture!=="object"||Array.isArray(fixture)))throw new Error("run-owned existing fixture object required");
+  if(!runOwned&&(fixture||env.MTC_PEAK_EXISTING_KEY))throw new Error("existing fixture requires run-owned target");
+  return fixture;
 }
 
 export async function run(plan: Plan, env = process.env): Promise<Record<string, unknown>> {
@@ -73,6 +82,7 @@ export async function run(plan: Plan, env = process.env): Promise<Record<string,
   validatePlan(plan);
   enter("environment");
   const { runId, gateway, control, mock, upstreamBase, forwarded, expectedMockSource } = targetEndpoints(env);
+  const existingFixture=existingFixtureInput(env);
   enter("mock_identity");
   const identityResponse=await fetch(new URL("/identity",mock),{signal:AbortSignal.timeout(10_000)});
   httpStatus=identityResponse.status;
@@ -98,7 +108,6 @@ export async function run(plan: Plan, env = process.env): Promise<Record<string,
   if(!versionResponse.ok||version.revision!==actualCandidate.control.source_sha)throw new Error("actual control revision differs from observed candidate");
   const fixtureId=env.MTC_PEAK_FIXTURE_ID??runId;
   if(!/^[a-zA-Z0-9:_-]+$/.test(fixtureId))throw new Error("invalid isolated fixture identity");
-  const existingFixture: ExistingFixture | undefined = env.MTC_PEAK_EXISTING_FIXTURE_FILE ? JSON.parse(readFileSync(env.MTC_PEAK_EXISTING_FIXTURE_FILE,"utf8")) : undefined;
   const tenant = existingFixture?.tenant ?? `staging-peak-${fixtureId}`;
   const existingKey = env.MTC_PEAK_EXISTING_KEY;
   if(existingFixture){
