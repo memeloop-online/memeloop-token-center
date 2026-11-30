@@ -44,6 +44,7 @@ async function waitForInitialServiceCredential(page: Page, scenario: 'service-pl
 
 declare global {
   interface Window {
+    releaseServiceDirectoryPage: (status: number) => void;
     credentialFixture: {
       calls: string[];
       requests: Array<{
@@ -56,7 +57,6 @@ declare global {
         body?: string;
       }>;
       releaseIssue: (token: string) => void;
-      releaseServicePage: (status: number) => void;
       releaseRoutingResponse: (status: number) => void;
       releaseCredentialScopeA: () => void;
       releaseCredentialCursor: () => void;
@@ -613,12 +613,12 @@ test('service credential tenant filtering waits for complete pages and fences ca
       if (outcome === 'cancel') {
         await page.getByRole('button', { name: 'Switch tenant', exact: true }).click();
         await page.waitForFunction(() => window.credentialFixture.requests.filter(read => read.path.startsWith('/internal/v1/service-tokens?')).length === 4);
-        await page.evaluate(() => { window.credentialFixture.releaseServicePage(200); window.credentialFixture.releaseServicePage(200); });
+        await page.evaluate(() => { window.releaseServiceDirectoryPage(200); window.releaseServiceDirectoryPage(200); });
         await page.getByText('Other tenant 200', { exact: true }).waitFor();
         await nextPaint(page);
         assert.equal(await page.getByText('Existing service credential', { exact: true }).count(), 0, 'late tenant-a read cannot replace tenant-b results');
       } else {
-        await page.evaluate(status => window.credentialFixture.releaseServicePage(status), outcome === 'success' ? 200 : 503);
+        await page.evaluate(status => window.releaseServiceDirectoryPage(status), outcome === 'success' ? 200 : 503);
         if (outcome === 'success') await page.getByText('Existing service credential', { exact: true }).waitFor();
         else {
           await page.getByRole('alert').filter({ hasText: 'Fixture later service page unavailable' }).waitFor();

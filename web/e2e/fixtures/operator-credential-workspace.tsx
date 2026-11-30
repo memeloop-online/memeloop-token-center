@@ -26,7 +26,6 @@ interface FixtureState {
   calls: string[];
   requests: RecordedRequest[];
   releaseIssue: (token: string) => void;
-  releaseServicePage: (status: number) => void;
   releaseRoutingResponse: (status: number) => void;
   releaseCredentialScopeA: () => void;
   releaseCredentialCursor: () => void;
@@ -35,7 +34,7 @@ interface FixtureState {
 }
 
 declare global {
-  interface Window { credentialFixture: FixtureState }
+  interface Window { credentialFixture: FixtureState; releaseServiceDirectoryPage: (status: number) => void }
 }
 
 const parameters = new URLSearchParams(location.search);
@@ -73,11 +72,6 @@ window.credentialFixture = {
     if (!resolve) throw new Error('no pending routing fixture response');
     resolve(json(status === 200 ? routingResponse : { error: { message: 'late routing conflict must stay hidden' } }, status));
   },
-  releaseServicePage(status) {
-    const resolve = pendingServicePages.shift();
-    if (!resolve) throw new Error('no pending service directory page');
-    resolve(status);
-  },
   releaseIssue(token) {
     const resolve = pendingIssues.shift();
     if (!resolve) throw new Error('no pending service credential issuance');
@@ -93,6 +87,12 @@ window.credentialFixture = {
     if (!resolve) throw new Error('no pending tenant-b credential cursor');
     resolve(json([credential('Scope B older client', 'tenant-b', 'scope-b-001')]));
   },
+};
+
+window.releaseServiceDirectoryPage = status => {
+  const resolve = pendingServicePages.shift();
+  if (!resolve) throw new Error('no pending service directory page');
+  resolve(status);
 };
 
 if (scenario === 'client-copy') {
