@@ -1,4 +1,3 @@
-import "./test-cli-preflight.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { validateBaseline, baselineIdentity } from "./baseline.ts";
