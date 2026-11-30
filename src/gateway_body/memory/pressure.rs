@@ -271,6 +271,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completed_pressure_between_cpu_and_publication_cannot_upgrade_an_old_epoch() {
+        let pool = AllocationPool::new(4);
+        let idle: Arc<dyn Revocable> = Arc::new(IdleSnapshot(Mutex::new(None)));
+        let original = pool.register(&idle).unwrap();
+        let epoch = original.epoch;
+        drop(pool.pressure());
+        assert_eq!(pool.state.lock().unwrap().waiters, 0);
+        assert!(pool.register_if_epoch(&idle, Some(epoch)).is_none());
+        assert!(
+            pool.register(&idle).is_some(),
+            "only genuinely new captures may enter the new epoch"
+        );
+    }
+
+    #[tokio::test]
     async fn registrations_do_not_accumulate_history_or_rescan_an_already_drained_epoch() {
         let pool = Arc::new(AllocationPool::new(4));
         let idle: Arc<dyn Revocable> = Arc::new(IdleSnapshot(Mutex::new(None)));

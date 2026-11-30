@@ -426,6 +426,49 @@ mod tests {
         assert_eq!(budget.snapshot().0, 0);
     }
 
+    #[test]
+    fn queued_eof_parser_remains_revocable_until_its_blocking_closure_actually_runs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let budget = Arc::new(ProxyMemoryBudget::new(1024 * 1024));
+            let (occupied, entered) = oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                occupied.send(()).unwrap();
+                released.recv().unwrap();
+            });
+            entered.await.unwrap();
+            let wire = leased(&budget, Bytes::from_static(br#"{"input":"queued"}"#));
+            let (mut parser, result) = CaptureJson::for_request(budget.clone());
+            parser
+                .observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
+                .await;
+            let length = wire.len() as u64;
+            let digest = blake3::hash(&wire).to_hex().to_string();
+            drop(wire);
+            let finish = tokio::spawn(parser.finish(length, &digest));
+            tokio::task::yield_now().await;
+            let required = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                budget.temporary_wait(1024 * 1024, 1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(budget.snapshot().0, 1024 * 1024);
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            finish.await.unwrap();
+            assert!(result.await.is_err());
+            drop(required);
+            assert_eq!(budget.snapshot().0, 0);
+        });
+    }
+
     #[tokio::test]
     async fn actual_shape_credit_moves_once_and_rejects_a_released_request() {
         for rejected in [false, true] {
