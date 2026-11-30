@@ -377,11 +377,15 @@ async fn two_connection_pool_keeps_all_control_pages_bounded_under_concurrent_re
         .collect::<Vec<_>>();
     let pages = futures_util::future::try_join_all(tasks).await.unwrap();
     assert_eq!(pages.len(), 16);
-    assert!(
-        pages
-            .into_iter()
-            .all(|page| page.expect("control page read succeeds") == 100)
-    );
+    for (index, page) in pages.into_iter().enumerate() {
+        let family = ["tenants", "service_tokens", "upstreams", "model_routes"][index % 4];
+        assert_eq!(
+            page.expect("control page read succeeds"),
+            100,
+            "{family} page in concurrent round {}",
+            index / 4
+        );
+    }
 }
 
 #[tokio::test]
