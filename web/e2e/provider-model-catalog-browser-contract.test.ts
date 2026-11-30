@@ -179,7 +179,9 @@ test('catalog route lookup finds an existing route beyond the first control page
     await page.route('**/internal/v1/**', async route => {
       const url = new URL(route.request().url());
       if (url.pathname === '/internal/v1/upstreams/catalog-account/models') {
-        return route.fulfill({ json: { status: 'ready', models: [{ id: 'older-model', protocol: 'openai' }] } });
+        return route.fulfill({ json: { account_id: 'catalog-account', status: 'ready', credential_generation: 1,
+          last_attempt_at: null, last_success_at: null, expires_at: null, error_code: null, disabled_models: [],
+          models: [{ id: 'older-model', protocol: 'openai', context_window: null, reservation_token_bound: null, reservation_bound_source: null }] } });
       }
       if (url.pathname === '/internal/v1/model-routes') {
         reads.push(url);
