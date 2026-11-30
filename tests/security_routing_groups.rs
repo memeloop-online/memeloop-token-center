@@ -617,6 +617,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             "secure-route-model",
             "openai",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: seed,
@@ -635,6 +636,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             "secure-generation-model",
             "generation",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: seed,
@@ -653,6 +655,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             "secure-bridge-fallback-model",
             "openai",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: seed,
@@ -701,6 +704,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
                 "secure-route-model",
                 "openai",
                 RouteSelectionOptions {
+                    request_endpoint: None,
                     upstream_account_hint: None,
                     avoid_route_account: None,
                     selection_seed: seed
@@ -806,6 +810,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             "secure-route-model",
             "openai",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: seed,
@@ -825,6 +830,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             "secure-generation-model",
             "generation",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: seed,
@@ -844,6 +850,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             "secure-bridge-fallback-model",
             "openai",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: seed,
@@ -867,6 +874,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
                 "secure-route-model",
                 "openai",
                 RouteSelectionOptions {
+                    request_endpoint: None,
                     upstream_account_hint: None,
                     avoid_route_account: None,
                     selection_seed: seed
@@ -887,6 +895,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
                 "secure-generation-model",
                 "generation",
                 RouteSelectionOptions {
+                    request_endpoint: None,
                     upstream_account_hint: None,
                     avoid_route_account: None,
                     selection_seed: seed
@@ -978,6 +987,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             "secure-route-model",
             "openai",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: seed,
@@ -997,6 +1007,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             "secure-generation-model",
             "generation",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: seed,
@@ -1022,6 +1033,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             "secure-bridge-fallback-model",
             "openai",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: seed,
@@ -1107,6 +1119,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
                 "secure-route-model",
                 "openai",
                 RouteSelectionOptions {
+                    request_endpoint: None,
                     upstream_account_hint: None,
                     avoid_route_account: None,
                     selection_seed: seed
@@ -1125,6 +1138,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             "secure-route-model",
             "openai",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: seed,
@@ -1144,6 +1158,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             "secure-generation-model",
             "generation",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: seed,
@@ -1169,6 +1184,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             "secure-bridge-fallback-model",
             "openai",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: seed,

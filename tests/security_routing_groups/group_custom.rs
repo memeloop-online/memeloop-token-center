@@ -201,6 +201,7 @@ async fn exercise(database_url: String) {
                 &input.public_model,
                 "openai",
                 RouteSelectionOptions {
+                    request_endpoint: None,
                     upstream_account_hint: None,
                     avoid_route_account: None,
                     selection_seed: Uuid::now_v7(),
@@ -390,6 +391,7 @@ async fn exercise(database_url: String) {
             &input.public_model,
             "openai",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: Uuid::now_v7(),
