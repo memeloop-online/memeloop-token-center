@@ -538,6 +538,9 @@ enum CaptureOfferError {
     Closed,
 }
 
+// Bound response tap aggregation independently of database encryption chunks.
+const CAPTURE_COALESCE_BYTES: usize = 256 * 1024;
+
 struct CarrierCaptureInput {
     budget: Arc<crate::gateway_body::memory::ProxyMemoryBudget>,
     source: Option<tokio::sync::mpsc::UnboundedSender<CaptureChunk>>,
@@ -593,7 +596,7 @@ impl CarrierCaptureInput {
     fn flush_offer(&mut self) -> Result<(), CaptureOfferError> {
         if let Some(offered) = self.pending.take() {
             if let OfferedCaptureBytes::Coalesced(bytes) = &offered.bytes {
-                self.block_bytes = (bytes.capacity() * 2).min(super::CHUNK_BYTES);
+                self.block_bytes = (bytes.capacity() * 2).min(CAPTURE_COALESCE_BYTES);
             }
             self.send_offer(offered)?;
         }
@@ -617,13 +620,13 @@ impl CarrierCaptureInput {
         }
         if let Some(pending) = self.pending.as_ref()
             && matches!(pending.bytes, OfferedCaptureBytes::Original(_))
-            && bytes.len() < super::CHUNK_BYTES
-            && pending.len() + bytes.len() <= super::CHUNK_BYTES
+            && bytes.len() < CAPTURE_COALESCE_BYTES
+            && pending.len() + bytes.len() <= CAPTURE_COALESCE_BYTES
         {
             let capacity = self
                 .block_bytes
                 .max((pending.len() + bytes.len()).next_power_of_two())
-                .min(super::CHUNK_BYTES);
+                .min(CAPTURE_COALESCE_BYTES);
             // Copying can keep old and new allocations alive simultaneously.
             // Acquire the entire new block before allocating; the original
             // credit remains held until both copies have completed.
@@ -652,7 +655,7 @@ impl CarrierCaptureInput {
             bytes: OfferedCaptureBytes::Original(bytes),
             credit,
         };
-        if offered.len() >= super::CHUNK_BYTES {
+        if offered.len() >= CAPTURE_COALESCE_BYTES {
             self.send_offer(offered)
         } else {
             self.pending = Some(offered);
@@ -1744,7 +1747,7 @@ mod tests {
 
     #[tokio::test]
     async fn offered_fragments_preserve_bytes_at_size_boundaries_and_partial_eof() {
-        let expected = (0..super::super::CHUNK_BYTES * 2 + 73)
+        let expected = (0..super::CAPTURE_COALESCE_BYTES * 2 + 73)
             .map(|index| (index % 251) as u8)
             .collect::<Vec<_>>();
         for distribution in [
@@ -1752,6 +1755,8 @@ mod tests {
             vec![1, 17, 1024, 8193],
             vec![super::super::CHUNK_BYTES - 1, 1],
             vec![super::super::CHUNK_BYTES, 1],
+            vec![super::CAPTURE_COALESCE_BYTES - 1, 1],
+            vec![super::CAPTURE_COALESCE_BYTES, 1],
         ] {
             let (mut input, mut receiver) = offered_input(2 * 1024 * 1024);
             let mut offset = 0;
@@ -1820,9 +1825,9 @@ mod tests {
 
     #[tokio::test]
     async fn large_offers_transfer_the_original_allocation_without_copying() {
-        let bytes = Bytes::from(vec![b'x'; super::super::CHUNK_BYTES]);
+        let bytes = Bytes::from(vec![b'x'; super::CAPTURE_COALESCE_BYTES]);
         let address = bytes.as_ptr();
-        let (mut input, mut receiver) = offered_input(2 * super::super::CHUNK_BYTES);
+        let (mut input, mut receiver) = offered_input(2 * super::CAPTURE_COALESCE_BYTES);
         input.offer(bytes).unwrap();
         assert!(input.pending.is_none());
         let chunk = receiver.recv().await.unwrap();
@@ -1830,6 +1835,55 @@ mod tests {
         assert!(input.budget.snapshot().0 > 0);
         drop(chunk);
         assert_eq!(input.budget.snapshot().0, 0);
+    }
+
+    #[test]
+    fn native_chunks_keep_original_credit_and_fall_back_without_copy_headroom() {
+        let a = Bytes::from(vec![b'a'; super::super::CHUNK_BYTES]);
+        let b = Bytes::from(vec![b'b'; super::super::CHUNK_BYTES]);
+        let addresses = (a.as_ptr(), b.as_ptr());
+        let charged = super::super::CHUNK_BYTES + 256;
+        let (mut input, mut receiver) = offered_input(2 * charged);
+        input.offer(a).unwrap();
+        assert_eq!(input.budget.snapshot().0, charged);
+        assert!(receiver.try_recv().is_err());
+        input.offer(b).unwrap();
+        input.flush_offer().unwrap();
+        let a = receiver.try_recv().unwrap();
+        let b = receiver.try_recv().unwrap();
+        assert_eq!((a.bytes.as_ptr(), b.bytes.as_ptr()), addresses);
+        assert_eq!(input.budget.snapshot().0, 2 * charged);
+        drop((a, b));
+        assert_eq!(input.budget.snapshot().0, 0);
+    }
+
+    #[test]
+    fn native_chunks_coalesce_to_the_bound_and_partial_cancel_returns_credit() {
+        let (mut input, mut receiver) = offered_input(1024 * 1024);
+        let chunk = super::super::CHUNK_BYTES;
+        for index in 0..8 {
+            input.offer(Bytes::from(vec![index as u8; chunk])).unwrap();
+        }
+        input.flush_offer().unwrap();
+        let mut actual = Vec::new();
+        let mut count = 0;
+        while let Ok(offered) = receiver.try_recv() {
+            assert!(offered.bytes.len() <= super::CAPTURE_COALESCE_BYTES);
+            actual.extend_from_slice(&offered.bytes);
+            count += 1;
+        }
+        assert_eq!(count, 3);
+        let expected = (0..8)
+            .flat_map(|index| vec![index as u8; chunk])
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert_eq!(input.budget.snapshot().0, 0);
+        input.offer(Bytes::from(vec![b'x'; chunk])).unwrap();
+        input.offer(Bytes::from(vec![b'y'; chunk / 2])).unwrap();
+        let budget = input.budget.clone();
+        assert_eq!(budget.snapshot().0, 128 * 1024 + 256);
+        drop(input);
+        assert_eq!(budget.snapshot().0, 0);
     }
 
     #[tokio::test(start_paused = true)]
