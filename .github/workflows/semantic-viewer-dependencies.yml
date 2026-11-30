@@ -46,7 +46,7 @@ jobs:
       - name: Verify fixed complete control-list consumer contracts
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "c49ed01c6899e7e36cc12911097ec231cfad48b1"
+          test "$(git rev-parse HEAD)" = "806f780b0c2b5b480ee1a62ed7a1390340096d23"
           MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-reporter=tap e2e/control-list-pages-contract.test.ts e2e/model-route-loading-contract.test.ts e2e/operator-overview-drilldown-browser-contract.test.ts e2e/typed-filter-builder-contract.test.ts e2e/operator-entry-client-key-contract.test.ts e2e/operator-login-cycle-browser-contract.test.ts e2e/operator-credential-workspace-contract.test.ts e2e/route-loading-contract.test.ts e2e/provider-model-catalog-browser-contract.test.ts 2>&1 | tee session-detail-contract.log
           grep -Fx '# tests 45' session-detail-contract.log
           grep -Fx '# pass 45' session-detail-contract.log
