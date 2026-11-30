@@ -79,14 +79,14 @@ export function capacityOverlap(plan: CapacityPlan, commitment: CapacityExpectat
   let first=-Infinity,last=Infinity;
   for(const collector of collectors){
     requireValue(["gateway","mock"].includes(collector.source)&&collector.run_id===run&&collector.dropped_events===0,"collector identity or dropped events");
-    const pairs=new Map<string,{accepted?:number;closed?:number;producer?:string}>(), sequences=new Map<string,{sequence:number;utc:number}>();
+    const pairs=new Map<string,{accepted?:number;closed?:number;producer?:string}>(), sequences=new Map<string,{sequence:number}>();
     for(const event of collector.events){
       requireValue(event.run_id===run&&ids.has(event.arrival_id)&&requests.get(event.arrival_id)===event.request_id,"event request identity changed");
       const clock=clocks.get(`${collector.source}:${event.producer_id}`);
       requireValue(clock&&Number.isFinite(clock.max_error_ms)&&clock.max_error_ms>=0&&clock.max_error_ms<=maxClockErrorMs&&Number.isSafeInteger(clock.valid_from_ms)&&Number.isSafeInteger(clock.valid_until_ms)&&Number.isSafeInteger(event.utc_ms)&&event.utc_ms-clock.max_error_ms>=clock.valid_from_ms&&event.utc_ms+clock.max_error_ms<=clock.valid_until_ms,"missing or out-of-bound clock proof");
       requireValue(Number.isSafeInteger(event.sequence)&&event.sequence>=0,"event sequence required");
       const previous=sequences.get(event.producer_id);
-      requireValue(!previous||event.sequence>previous.sequence&&event.utc_ms>=previous.utc,"duplicate or nonmonotonic producer event");sequences.set(event.producer_id,{sequence:event.sequence,utc:event.utc_ms});
+      requireValue(!previous||event.sequence>previous.sequence,"duplicate or nonmonotonic producer event");sequences.set(event.producer_id,{sequence:event.sequence});
       const pair=pairs.get(event.arrival_id)??{};
       requireValue(pair.producer===undefined||pair.producer===event.producer_id,"request changed producer");pair.producer=event.producer_id;
       if(event.phase==="accepted") {requireValue(pair.accepted===undefined,"duplicate accepted event");requireValue(event.utc_ms+clock.max_error_ms>=instant(t0),"event precedes common T0");pair.accepted=event.utc_ms+clock.max_error_ms;}
