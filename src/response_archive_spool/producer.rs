@@ -1881,7 +1881,7 @@ mod tests {
         input.offer(Bytes::from(vec![b'x'; chunk])).unwrap();
         input.offer(Bytes::from(vec![b'y'; chunk / 2])).unwrap();
         let budget = input.budget.clone();
-        assert_eq!(budget.snapshot().0, 128 * 1024 + 256);
+        assert_eq!(budget.snapshot().0, super::CAPTURE_COALESCE_BYTES + 256);
         drop(input);
         assert_eq!(budget.snapshot().0, 0);
     }
