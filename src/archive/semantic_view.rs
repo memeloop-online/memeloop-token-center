@@ -24,6 +24,18 @@ impl ArchiveStore {
         request: Uuid,
         revision: u64,
     ) -> Result<SemanticManifestV2, AppError> {
+        self.semantic_publication_manifest(tenant, request, revision, None)
+            .await
+            .map(|(_, manifest)| manifest)
+    }
+
+    pub(super) async fn semantic_publication_manifest(
+        &self,
+        tenant: Uuid,
+        request: Uuid,
+        revision: u64,
+        expected: Option<&SemanticPublication>,
+    ) -> Result<(SemanticPublication, SemanticManifestV2), AppError> {
         let key = format!("tenants/{tenant}/semantic/v2/requests/{request}/{revision}.json");
         let bytes = self.get_bounded(&key, 4096).await?;
         let publication: SemanticPublication = serde_json::from_slice(&bytes)
@@ -32,6 +44,7 @@ impl ArchiveStore {
             || publication.tenant_id != tenant
             || publication.request_id != request
             || publication.revision != revision
+            || expected.is_some_and(|expected| expected != &publication)
         {
             return Err(AppError::storage("semantic_publication_identity_mismatch"));
         }
@@ -44,7 +57,7 @@ impl ArchiveStore {
         {
             return Err(AppError::storage("semantic_publication_identity_mismatch"));
         }
-        Ok(manifest)
+        Ok((publication, manifest))
     }
 
     pub(crate) async fn published_semantic_revision(
