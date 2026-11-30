@@ -18,7 +18,7 @@ test("ConfigMap-layout CLI reaches load after exact read-only preflight in the b
   const revision="..2026_01_01_00_00_00.000000001";
   const actual=join(runner,revision);
   mkdirSync(actual,{recursive:true});mkdirSync(input);mkdirSync(evidence);chmodSync(root,0o755);chmodSync(runner,0o755);chmodSync(actual,0o755);chmodSync(input,0o755);chmodSync(evidence,0o777);
-  for(const file of ["run.ts","fixture-setup.ts","identity.ts","fixture.ts","baseline.ts"]){
+  for(const file of ["run.ts","fixture-setup.ts","identity.ts","fixture.ts","baseline.ts","capacity-evidence.ts"]){
     copyFileSync(fileURLToPath(new URL(`./${file}`,import.meta.url)),join(actual,file));
     chmodSync(join(actual,file),0o444);symlinkSync(`..data/${file}`,join(runner,file));
   }
