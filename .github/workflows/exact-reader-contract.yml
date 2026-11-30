@@ -12,10 +12,10 @@ on:
 permissions:
   contents: read
 jobs:
-  stage162-node-contract:
+  stage-capacity-contract:
     if: inputs.contract == 'metadata-refresh'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -24,22 +24,34 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Install trusted BLAKE3 utility
-        run: sudo apt-get update && sudo apt-get install -y b3sum
-      - name: Verify fixed historical identity and shared image contracts
+      - name: Require reviewed source and install script typecheck dependencies
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "305b65cd6277250c65ea5bfac87bcf554c7af904"
-          mkdir -p "$RUNNER_TEMP/stage162-node-evidence"
-          node --test --test-reporter=tap tests/ops/stage162-upgrade/contract.test.ts tests/ops/image-e2e/image-contract.test.ts 2>&1 | tee "$RUNNER_TEMP/stage162-node-evidence/contracts.log"
-          grep -Fx '# tests 8' "$RUNNER_TEMP/stage162-node-evidence/contracts.log"
-          grep -Fx '# pass 8' "$RUNNER_TEMP/stage162-node-evidence/contracts.log"
-          grep -Fx '# fail 0' "$RUNNER_TEMP/stage162-node-evidence/contracts.log"
-          grep -Fx '# skipped 0' "$RUNNER_TEMP/stage162-node-evidence/contracts.log"
+          test "$(git rev-parse HEAD)" = "4cfa44cf4d3524b95be4ac02206c9d561eab2d6d"
+          npm ci --ignore-scripts --no-audit
+      - name: Typecheck repository scripts
+        run: npm run typecheck
+      - name: Verify eighteen load framework contracts
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "4cfa44cf4d3524b95be4ac02206c9d561eab2d6d"
+          mkdir -p "$RUNNER_TEMP/stage-capacity-evidence"
+          node --test --test-reporter=tap tests/load/staging-peak/test-framework.ts 2>&1 | tee "$RUNNER_TEMP/stage-capacity-evidence/contracts.log"
+          grep -Fx '# tests 18' "$RUNNER_TEMP/stage-capacity-evidence/contracts.log"
+          grep -Fx '# pass 18' "$RUNNER_TEMP/stage-capacity-evidence/contracts.log"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/stage-capacity-evidence/contracts.log"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/stage-capacity-evidence/contracts.log"
+      - name: Seal same-source load scripts without environment data
+        run: |
+          set -euo pipefail
+          git archive --format=tar HEAD tests/load > "$RUNNER_TEMP/stage-capacity-evidence/load-source.tar"
+          sha256sum "$RUNNER_TEMP/stage-capacity-evidence/load-source.tar" > "$RUNNER_TEMP/stage-capacity-evidence/load-source.sha256"
+          git rev-parse HEAD > "$RUNNER_TEMP/stage-capacity-evidence/source-revision.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: stage162-node305b-contracts
-          path: ${{ runner.temp }}/stage162-node-evidence/
+          name: stage-capacity-4cfa-contracts
+          path: ${{ runner.temp }}/stage-capacity-evidence/
           if-no-files-found: warn
           retention-days: 7
