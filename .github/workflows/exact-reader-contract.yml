@@ -27,7 +27,7 @@ jobs:
       - name: Require reviewed source and install script typecheck dependencies
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "b4fcec7435c2f4db37c24c6a6742ff1663922a10"
+          test "$(git rev-parse HEAD)" = "3fe271e1e610036a3be12a32f1fec66748277b50"
           npm ci --ignore-scripts --no-audit
       - name: Typecheck repository scripts
         run: npm run typecheck
@@ -35,7 +35,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "b4fcec7435c2f4db37c24c6a6742ff1663922a10"
+          test "$(git rev-parse HEAD)" = "3fe271e1e610036a3be12a32f1fec66748277b50"
           mkdir -p "$RUNNER_TEMP/stage-capacity-evidence"
           node --test --test-reporter=tap tests/load/staging-peak/test-framework.ts 2>&1 | tee "$RUNNER_TEMP/stage-capacity-evidence/contracts.log"
           grep -Fx '# tests 19' "$RUNNER_TEMP/stage-capacity-evidence/contracts.log"
@@ -51,7 +51,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: stage-entry-b4fc-contracts
+          name: stage-identity-3fe-contracts
           path: ${{ runner.temp }}/stage-capacity-evidence/
           if-no-files-found: warn
           retention-days: 7
