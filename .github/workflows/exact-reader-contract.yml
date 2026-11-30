@@ -46,14 +46,14 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 0c1acb9eb7ce1a773430bdf6c7ebdc33e6194fd4
+          ref: 4886d84abc163abb58bbc3cce1191064115e2b21
           persist-credentials: false
       - name: Verify immutable source
         env:
           EXPECTED_SOURCE: ${{ inputs.source_revision }}
         run: |
           set -euo pipefail
-          test "$EXPECTED_SOURCE" = 0c1acb9eb7ce1a773430bdf6c7ebdc33e6194fd4
+          test "$EXPECTED_SOURCE" = 4886d84abc163abb58bbc3cce1191064115e2b21
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
           git rev-parse HEAD
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
@@ -70,8 +70,8 @@ jobs:
           RUSTFS_SECRET_KEY: synthetic-test-only-secret-707
         run: |
           set -euo pipefail
-          mkdir -p /tmp/capture0c1-evidence
-          trap 'docker logs rustfs-contract > /tmp/capture0c1-evidence/rustfs.log 2>&1 || true' EXIT
+          mkdir -p /tmp/capture4886-evidence
+          trap 'docker logs rustfs-contract > /tmp/capture4886-evidence/rustfs.log 2>&1 || true' EXIT
           docker run --detach --name rustfs-contract --publish 127.0.0.1:19000:9000 \
             --memory 1g --cpus 2 --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY \
             --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false \
@@ -85,19 +85,19 @@ jobs:
           for attempt in $(seq 1 60); do
             code=$(curl -q --noproxy '*' --silent --show-error --connect-timeout 2 --max-time 3 \
               --aws-sigv4 'aws:amz:us-east-1:s3' --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" \
-              --output /tmp/capture0c1-evidence/ready.xml --write-out '%{http_code}' http://127.0.0.1:19000/ || true)
-            printf 'signed readiness attempt=%s HTTP%s\n' "$attempt" "$code" | tee -a /tmp/capture0c1-evidence/setup.log
+              --output /tmp/capture4886-evidence/ready.xml --write-out '%{http_code}' http://127.0.0.1:19000/ || true)
+            printf 'signed readiness attempt=%s HTTP%s\n' "$attempt" "$code" | tee -a /tmp/capture4886-evidence/setup.log
             if test "$code" = 200; then ready=true; break; fi
             sleep 2
           done
           test "$ready" = true
-          status=$(curl -q --noproxy '*' --silent --show-error --output /tmp/capture0c1-evidence/bucket-create.xml --write-out '%{http_code}' \
+          status=$(curl -q --noproxy '*' --silent --show-error --output /tmp/capture4886-evidence/bucket-create.xml --write-out '%{http_code}' \
             --aws-sigv4 'aws:amz:us-east-1:s3' --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" \
             --request PUT "http://127.0.0.1:19000/$bucket")
-          printf 'new bucket create HTTP%s\n' "$status" | tee -a /tmp/capture0c1-evidence/setup.log
+          printf 'new bucket create HTTP%s\n' "$status" | tee -a /tmp/capture4886-evidence/setup.log
           python3 - <<'XMLCODE'
           import pathlib,xml.etree.ElementTree as ET
-          p=pathlib.Path('/tmp/capture0c1-evidence/bucket-create.xml')
+          p=pathlib.Path('/tmp/capture4886-evidence/bucket-create.xml')
           if p.stat().st_size:
               root=ET.fromstring(p.read_bytes())
               for node in root.iter():
@@ -115,8 +115,8 @@ jobs:
           result=0
           run_exact() {
             local name="$1"; shift
-            cargo test --locked --lib "$@" --exact --nocapture 2>&1 | tee "/tmp/capture0c1-evidence/$name.log" || result=1
-            grep -F '1 passed; 0 failed; 0 ignored' "/tmp/capture0c1-evidence/$name.log" || result=1
+            cargo test --locked --lib "$@" --exact --nocapture 2>&1 | tee "/tmp/capture4886-evidence/$name.log" || result=1
+            grep -F '1 passed; 0 failed; 0 ignored' "/tmp/capture4886-evidence/$name.log" || result=1
           }
           run_exact pressure gateway_body::memory::pressure::tests::completed_pressure_between_cpu_and_publication_cannot_upgrade_an_old_epoch --
           run_exact eof gateway_body::capture_json::tests::queued_eof_parser_remains_revocable_until_its_blocking_closure_actually_runs --
@@ -124,11 +124,11 @@ jobs:
           exit "$result"
       - name: Collect local fixture logs
         if: always()
-        run: docker logs rustfs-contract > /tmp/capture0c1-evidence/rustfs.log 2>&1 || true
+        run: docker logs rustfs-contract > /tmp/capture4886-evidence/rustfs.log 2>&1 || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: capture0c1-object-range-exact
-          path: /tmp/capture0c1-evidence/
+          name: capture4886-object-range-exact
+          path: /tmp/capture4886-evidence/
           if-no-files-found: warn
           retention-days: 7
