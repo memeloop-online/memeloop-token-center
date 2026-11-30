@@ -475,8 +475,10 @@ pub(crate) struct OAuthRefreshWritePhaseSeam {
 }
 
 /// Shared SQL page boundary for public control-plane lists.
+pub(crate) const CONTROL_PAGE_LIMIT: usize = 100;
+
 pub(crate) fn control_page_limit(limit: i64) -> i64 {
-    limit.clamp(1, 100)
+    limit.clamp(1, CONTROL_PAGE_LIMIT as i64)
 }
 
 impl Database {

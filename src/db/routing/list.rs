@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::super::{AppError, Database, parse_uuid};
 use crate::provider::ModelRouteView;
 
-const MAX_ROUTE_PAGE: usize = 100;
+const MAX_ROUTE_PAGE: usize = super::super::CONTROL_PAGE_LIMIT;
 
 // Keep this query static and use PostgreSQL-style placeholders: sqlx::Any does
 // not rewrite SQLite `?` placeholders for PostgreSQL. A fixed-size CTE keeps
