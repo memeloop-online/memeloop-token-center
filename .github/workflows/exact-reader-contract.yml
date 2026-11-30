@@ -59,25 +59,20 @@ jobs:
         with:
           shared-key: memory-release
       - uses: ./.github/actions/checkout-plugin-examples
-      - name: Verify active primary leases and the exact Full-context scenario
+      - name: Verify bounded owned OAuth renewal contracts
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "3afe9959523bec0262027d14c6eb95b2ef138fa4"
+          test "$(git rev-parse HEAD)" = "54b6bacf90e6a92f815a29518363ce90642244dd"
           mkdir -p "$RUNNER_TEMP/pr1041-writer-evidence"
-          cargo test --locked --all-features --lib db::requests::conversations::archive_readiness_tests::active_primary_lease_tests::sqlite_active_primary_snapshot_cannot_be_claimed_as_terminal -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/sqlite.log"
-          grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/sqlite.log"
-          cargo test --locked --all-features --lib db::requests::conversations::archive_readiness_tests::active_primary_lease_tests::postgres_active_primary_snapshot_cannot_be_claimed_as_terminal -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/postgres.log"
+          cargo test --locked --all-features --lib worker::oauth_pool_tests::postgres_oauth_batch_slow_exchange_does_not_block_next_account -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/postgres.log"
           grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/postgres.log"
-          cargo test --locked --all-features --test cucumber -- --help > "$RUNNER_TEMP/pr1041-writer-evidence/cucumber-help.log" 2>&1
-          grep -F -- '--name' "$RUNNER_TEMP/pr1041-writer-evidence/cucumber-help.log"
-          cargo test --locked --all-features --test cucumber -- --name '^Full-context agent requests share a logical conversation$' 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/cucumber.log"
-          sed -E 's/\x1B\[[0-9;]*[mK]//g' "$RUNNER_TEMP/pr1041-writer-evidence/cucumber.log" > "$RUNNER_TEMP/pr1041-writer-evidence/cucumber-clean.log"
-          grep -E '1 scenario(s)? \(1 passed\)' "$RUNNER_TEMP/pr1041-writer-evidence/cucumber-clean.log"
+          cargo test --locked --all-features --lib worker::oauth_pool_tests::codex_and_kimi_share_due_generation_and_unknown_claim_fences -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/shared.log"
+          grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/shared.log"
       - name: Retain exact-source writer and memory evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: cucumber-active-primary-3afe9959
+          name: oauth-bounded-owned-54b6bacf
           path: ${{ runner.temp }}/pr1041-writer-evidence/
           if-no-files-found: warn
           retention-days: 7
