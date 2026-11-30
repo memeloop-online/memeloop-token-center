@@ -1214,7 +1214,7 @@ async fn refresh_managed_upstream_oauth_impl(
     };
     if let Some(blocking) = blocking {
         // The credential is already durable. Catalog and public price-source
-        // work must yield the serial renewal lane even when a price semaphore
+        // work must yield renewal capacity even when a price semaphore
         // or a remote catalog never completes. This deadline never wraps the
         // OAuth exchange, and blocking plugin work remains worker-owned.
         if tokio::time::timeout(

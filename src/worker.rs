@@ -341,7 +341,7 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         "conversation_receipts"
     });
 
-    // No spawn-per-tick: generation remains single-flight and OAuth remains serial.
+    // No spawn-per-tick: generation is single-flight; OAuth owns a bounded batch.
     let quota_state = state.clone();
     let quota_shutdown = role_shutdown.clone();
     roles.spawn(async move {
