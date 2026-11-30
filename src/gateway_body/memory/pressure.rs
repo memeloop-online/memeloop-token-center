@@ -19,7 +19,6 @@ struct State {
     epoch: u64,
     waiters: usize,
     entries: BTreeMap<u64, Weak<dyn Revocable>>,
-    #[cfg(test)]
     next_id: u64,
 }
 
@@ -28,14 +27,12 @@ pub(super) struct AllocationPool {
     state: Arc<Mutex<State>>,
 }
 
-#[cfg(test)]
 pub(super) struct Registration {
     state: Arc<Mutex<State>>,
     id: u64,
     epoch: u64,
 }
 
-#[cfg(test)]
 impl Drop for Registration {
     fn drop(&mut self) {
         self.state
@@ -43,6 +40,31 @@ impl Drop for Registration {
             .unwrap_or_else(|error| error.into_inner())
             .entries
             .remove(&self.id);
+    }
+}
+
+/// One independently owned idle payload. Taking it for CPU/adoption and
+/// revoking it use the same lock; allocation destructors always run outside it.
+pub(super) struct RevocableSlot<T: Send> {
+    payload: Mutex<Option<T>>,
+}
+
+impl<T: Send> RevocableSlot<T> {
+    pub(super) fn new(payload: T) -> Self {
+        Self {
+            payload: Mutex::new(Some(payload)),
+        }
+    }
+
+    pub(super) fn take(&self) -> Option<T> {
+        self.payload.lock().ok()?.take()
+    }
+}
+
+impl<T: Send> Revocable for RevocableSlot<T> {
+    fn revoke(&self) {
+        let payload = self.take();
+        drop(payload);
     }
 }
 
@@ -67,7 +89,6 @@ impl AllocationPool {
         self.semaphore.available_permits()
     }
 
-    #[cfg(test)]
     pub(super) fn register(&self, entry: &Arc<dyn Revocable>) -> Option<Registration> {
         let mut state = self.state.lock().ok()?;
         if state.waiters != 0 {
@@ -83,7 +104,6 @@ impl AllocationPool {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn unpressured(&self, epoch: u64) -> bool {
         self.state
             .lock()
