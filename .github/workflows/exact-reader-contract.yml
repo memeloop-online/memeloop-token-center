@@ -42,18 +42,18 @@ jobs:
         with:
           shared-key: memory-release
       - uses: ./.github/actions/checkout-plugin-examples
-      - name: Verify seven same-pool pressure component contracts
+      - name: Verify one fixed publication payload GET and zero LIST contract
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "e19be75a4a23106c36866d88ea12bec87603e84a"
+          test "$(git rev-parse HEAD)" = "a68be5b3abd3a2ba31cc09863d9f480c53981817"
           mkdir -p "$RUNNER_TEMP/pr1041-writer-evidence"
-          cargo test --locked --lib gateway_body::memory::pressure::tests -- --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/pressure.log"
-          grep -F '7 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/pressure.log"
+          cargo test --locked --lib archive::semantic_publication::exact_read_tests::fixed_publication_checks_full_reference_before_manifest_get_and_never_discovers -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/pressure.log"
+          grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/pressure.log"
       - name: Retain exact-source writer and memory evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: same-pool-pressure-e19
+          name: fixed-publication-a68be-one
           path: ${{ runner.temp }}/pr1041-writer-evidence/
           if-no-files-found: warn
           retention-days: 7
