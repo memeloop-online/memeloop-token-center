@@ -69,8 +69,9 @@ export function bothSidesRetired(record: Value): boolean {
 }
 export const keyPolicy = { requests_per_minute: 60, tokens_per_minute: 100000, max_concurrency: 1, enforcement_mode: 'metered_unlimited', daily_budget: null, weekly_budget: null, lifetime_budget: null };
 
-export async function runImageContract(options: { messages?: (nonce: string) => Value[]; linkedSession?: boolean; captured?: (requestId: string) => void } = {}) {
-  const requireRetired = process.env.E2E_REQUIRE_RETIRED; assert(requireRetired === undefined || requireRetired === 'both');
+export async function runImageContract(options: { messages?: (nonce: string) => Value[]; linkedSession?: boolean; captured?: (requestId: string) => void; contract?: 'strict-live-raw' } = {}) {
+  const requireRetired = process.env.E2E_REQUIRE_RETIRED;
+  assert(options.contract !== 'strict-live-raw' || requireRetired === undefined, 'strict live raw cannot request retirement'); assert(requireRetired === undefined || requireRetired === 'both');
   const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
   const http = client('http://127.0.0.1:18080', service);
   const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`, session = `${tenant}-session`;
@@ -114,7 +115,7 @@ export async function runImageContract(options: { messages?: (nonce: string) => 
     try { result = await http.request(`/self/v1/requests/${requestId}/archive/${side}`, 'GET', undefined, key); }
     catch (error) {
       if (error instanceof HttpFailure) evidence({ phase: 'archive_get_failed', request_id: requestId, side, status: error.status, error_code: error.code, reason: error.reason, observed_at: new Date().toISOString() });
-      if (error instanceof HttpFailure && error.status === 409 && error.code === 'archive_content_unavailable' && error.reason === 'raw_retired_semantic_archive') { retired.push(side); continue; }
+      if (options.contract !== 'strict-live-raw' && error instanceof HttpFailure && error.status === 409 && error.code === 'archive_content_unavailable' && error.reason === 'raw_retired_semantic_archive') { retired.push(side); continue; }
       throw error;
     }
     assert.equal(result.status, 200); assert(result.raw.length); archives[side] = result.raw;
@@ -157,5 +158,5 @@ export async function runImageContract(options: { messages?: (nonce: string) => 
     evidence({ phase: 'retired_archive_verified', request_id: requestId, sides: retired, revision, dual_source_receipts: true, formal_content_exact: true, upstream_count: 1, ledger_count: 1 });
   }
   evidence({ request_id: requestId, session_status: sessionStatus, usage: record.usage, archive_complete: true });
-  return { http, nonce, key, requestId, sessionId: matched[0]! };
+  return { http, nonce, key, requestId, sessionId: matched[0]!, archives };
 }
