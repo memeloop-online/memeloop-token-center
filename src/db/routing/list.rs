@@ -119,7 +119,12 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<EnrichedModelRouteView>, AppError> {
         let routes = self
-            .list_model_routes_page(tenant_external_id, before_created_at, before_id, limit)
+            .list_model_routes_page(
+                tenant_external_id,
+                before_created_at,
+                before_id,
+                limit.clamp(1, MAX_ROUTE_PAGE as i64),
+            )
             .await?;
         if routes.is_empty() {
             return Ok(Vec::new());
