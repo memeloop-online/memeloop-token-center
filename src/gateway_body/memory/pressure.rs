@@ -97,8 +97,16 @@ impl AllocationPool {
         &self,
         entry: &Arc<dyn Revocable>,
     ) -> Option<Registration> {
+        self.register_if_epoch(entry, None)
+    }
+
+    pub(in crate::gateway_body) fn register_if_epoch(
+        &self,
+        entry: &Arc<dyn Revocable>,
+        expected: Option<u64>,
+    ) -> Option<Registration> {
         let mut state = self.state.lock().ok()?;
-        if state.waiters != 0 {
+        if state.waiters != 0 || expected.is_some_and(|epoch| epoch != state.epoch) {
             return None;
         }
         let id = state.next_id;

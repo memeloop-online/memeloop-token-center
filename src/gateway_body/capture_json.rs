@@ -316,7 +316,7 @@ impl CaptureJson {
         digest: &str,
         before_parse: impl FnOnce() + Send + 'static,
     ) {
-        let Some(active) = self.active.take().and_then(|slot| slot.take()) else {
+        let Some(active_slot) = self.active.take() else {
             return;
         };
         let actual_digest = self.hash.finalize();
@@ -332,7 +332,11 @@ impl CaptureJson {
         let nodes = self.scanner.observe(&[]);
         // All input is already present and paid. This CPU task cannot wait for
         // network input, object reads, offload locks or another memory permit.
+        let registration = self.registration.take();
         let task = tokio::task::spawn_blocking(move || {
+            // Queued blocking work keeps the original slot registered. Only
+            // actual CPU execution removes the payload from revocation.
+            let active = active_slot.take()?;
             let Active {
                 snapshot,
                 _scratch,
@@ -346,25 +350,27 @@ impl CaptureJson {
                 PAGE_BYTES,
                 snapshot.into_reader(),
             ));
-            Some(ParsedJson {
-                value,
-                credit,
-                length,
-                nodes,
-                digest: *actual_digest.as_bytes(),
-            })
+            Some((
+                ParsedJson {
+                    value,
+                    credit,
+                    length,
+                    nodes,
+                    digest: *actual_digest.as_bytes(),
+                },
+                registration,
+            ))
         });
-        if let Ok(Some(parsed)) = task.await {
-            if self
-                .registration
-                .as_ref()
-                .is_some_and(|registration| !self.budget.snapshot_epoch_live(registration))
-            {
-                return;
-            }
+        if let Ok(Some((parsed, previous))) = task.await {
             let slot = Arc::new(super::memory::pressure::RevocableSlot::new(parsed));
             let erased: Arc<dyn super::memory::pressure::Revocable> = slot.clone();
-            if let Some(registration) = self.budget.register_snapshot(&erased) {
+            let registration = match previous.as_ref() {
+                Some(previous) => self
+                    .budget
+                    .register_snapshot_at_epoch(&erased, previous.epoch),
+                None => self.budget.register_snapshot(&erased),
+            };
+            if let Some(registration) = registration {
                 if self.budget.snapshot_epoch_live(&registration) {
                     let _ = result.send(CapturedJson {
                         slot,

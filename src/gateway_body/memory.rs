@@ -94,6 +94,14 @@ impl ProxyMemoryBudget {
         self.permits.register(owner)
     }
 
+    pub(super) fn register_snapshot_at_epoch(
+        &self,
+        owner: &Arc<dyn pressure::Revocable>,
+        epoch: u64,
+    ) -> Option<pressure::Registration> {
+        self.permits.register_if_epoch(owner, Some(epoch))
+    }
+
     pub(super) fn snapshot_epoch_live(&self, registration: &pressure::Registration) -> bool {
         self.permits.unpressured(registration.epoch)
     }
