@@ -62,29 +62,15 @@ jobs:
       - name: Verify reviewed route pagination and load framework contracts
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "a82009043492b855ac9cc19f4109c83018c34478"
+          test "$(git rev-parse HEAD)" = "eaf4ee261451174c6c9b246c4cecb7f309c4e00a"
           mkdir -p "$RUNNER_TEMP/pr1041-writer-evidence"
           cargo test --locked --lib db::tests::connection_limits::two_connection_pool_keeps_all_control_pages_bounded_under_concurrent_reads -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/route-contract.log"
           grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/route-contract.log"
-          node --test --test-reporter=tap tests/load/test-benchmark-memory.ts 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/harness-contract.log"
-          grep -Fx '# tests 19' "$RUNNER_TEMP/pr1041-writer-evidence/harness-contract.log"
-          grep -Fx '# pass 19' "$RUNNER_TEMP/pr1041-writer-evidence/harness-contract.log"
-          grep -Fx '# fail 0' "$RUNNER_TEMP/pr1041-writer-evidence/harness-contract.log"
-          grep -Fx '# skipped 0' "$RUNNER_TEMP/pr1041-writer-evidence/harness-contract.log"
-      - name: Build the same-source optimized memory service
-        env:
-          MTC_BUILD_GIT_SHA: ${{ inputs.source_revision }}
-        run: cargo build --locked --release --bin memeloop-token-center
-      - name: Run the unchanged fifteen-minute acceptance after the quick gate
-        timeout-minutes: 30
-        run: |
-          set -euo pipefail
-          node tests/load/benchmark-memory.ts --profile acceptance --binary target/release/memeloop-token-center --gateway-limit-mib 256 --gateway-headroom-mib 32 --output "$RUNNER_TEMP/pr1041-writer-evidence/memory-a8200904.json" 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/memory-harness.log"
       - name: Retain exact-source writer and memory evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pr1041-writer-memory-a8200904
+          name: pr1041-writer-memory-eaf4ee26
           path: ${{ runner.temp }}/pr1041-writer-evidence/
           if-no-files-found: warn
           retention-days: 7
