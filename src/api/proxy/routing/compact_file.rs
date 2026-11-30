@@ -331,6 +331,7 @@ impl ValidatedCompact {
             },
             supplier_rate_limited: false,
             supplier_reason: None,
+            supplier_overload_code: false,
             usage: self.usage.clone(),
             usage_invalid: self.usage_invalid,
             observed_protocol_invalid: false,

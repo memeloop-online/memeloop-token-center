@@ -130,6 +130,32 @@ pub fn supplier_error_from_inline_json(value: Option<&str>) -> Option<SupplierEr
 
 /// Classification supplements provider details; an unfamiliar code is still an
 /// observable upstream error, even when we have no recovery advice for it.
+pub(crate) fn exact_overload_code(value: &serde_json::Value) -> bool {
+    fn error(value: &serde_json::Value) -> Option<&serde_json::Value> {
+        value
+            .pointer("/response/error")
+            .filter(|error| !error.is_null())
+            .or_else(|| value.get("error"))
+    }
+    let Some(projected_error) = error(value) else {
+        return false;
+    };
+    let exact = |error: &serde_json::Value| {
+        error.get("code").and_then(serde_json::Value::as_str) == Some("server_is_overloaded")
+    };
+    // The Responses sanitizer projects aliases and message classifications to
+    // canonical codes. Its preserved provider envelope, when present, must
+    // independently carry the exact code: the projected code is not evidence.
+    exact(projected_error)
+        && projected_error
+            .get("mtc_provider_details")
+            .is_none_or(|original| {
+                error(original).is_some_and(exact)
+                    && reason_from_value(original) == Some(SafeReason::ServerOverloaded)
+            })
+        && reason_from_value(value) == Some(SafeReason::ServerOverloaded)
+}
+
 pub(crate) fn reason_from_value(value: &serde_json::Value) -> Option<SafeReason> {
     let error = value
         .pointer("/response/error")

@@ -1,4 +1,5 @@
 use super::*;
+use tracing::instrument::WithSubscriber;
 
 mod delivery;
 #[cfg(test)]
@@ -1033,7 +1034,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
         }
         drop(_dispatch_permit);
         stream_owner.finish("returned", Some(status.as_u16()), None);
-    });
+    }.with_current_subscriber());
     let mut response = Response::builder()
         .status(status)
         .header(REQUEST_ID_HEADER, request_id.to_string());
