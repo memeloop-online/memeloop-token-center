@@ -16,7 +16,22 @@ jobs:
     if: inputs.contract == 'pg-executor-959'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: conversation_objects_test
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: fixture
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U fixture -d conversation_objects_test"
+          --health-interval 5s --health-timeout 3s --health-retries 20
     env:
+      MTC_TEST_POSTGRES_URL: postgres://fixture:fixture@127.0.0.1:5432/conversation_objects_test
+      MTC_RUSTFS_TEST_ENDPOINT: http://127.0.0.1:19000
+      MTC_RUSTFS_TEST_ACCESS_KEY: rustfs-migration-fixture
+      MTC_RUSTFS_TEST_SECRET_KEY: synthetic-test-only-secret-49
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -45,14 +60,35 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: memeloop-online/memeloop-token-center-migration-tools
-          ref: d349ceb0d2ed839cfb15a8e8647dc1ac01a4f1cf
+          ref: 85f1b8e6e1aa098e359b08efa67e440683d0cd32
           path: .migration-tools
           persist-credentials: false
-      - name: Compile fixed product and tools and run three exact contracts
+      - name: Start isolated RustFS migration target
+        env:
+          RUSTFS_ACCESS_KEY: rustfs-migration-fixture
+          RUSTFS_SECRET_KEY: synthetic-test-only-secret-49
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "47487087415c6f9f0c2c994f56456708d4e61a6f"
-          test "$(git -C .migration-tools rev-parse HEAD)" = "d349ceb0d2ed839cfb15a8e8647dc1ac01a4f1cf"
+          docker run --detach --name rustfs-migration --publish 127.0.0.1:19000:9000 \
+            --memory 1g --cpus 2 --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY \
+            --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false \
+            --env RUSTFS_OBS_LOG_DIRECTORY= --env RUSTFS_OBS_LOGGER_LEVEL=warn \
+            --entrypoint /usr/bin/rustfs \
+            rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2 /data
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent --aws-sigv4 'aws:amz:us-east-1:s3' \
+              --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" \
+              --request PUT http://127.0.0.1:19000/migration-contract-test; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Compile fixed product and tools and run four exact contracts
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "8d8b043dcc4906721fc0099d9a94401987fe2d33"
+          test "$(git -C .migration-tools rev-parse HEAD)" = "85f1b8e6e1aa098e359b08efa67e440683d0cd32"
           mkdir -p "$RUNNER_TEMP/import-contract" src/bin/conversation-object-modules src/bin/conversation-object-tests
           cp .migration-tools/ops/object-migration-runtime/migrate-conversation-objects.rs src/bin/
           for name in durable_roots locators spools payloads semantic_payload_refs semantic_reference_readback raw_request_refs reconstruction inventory exact_recovery exact_import_plan; do
@@ -70,12 +106,13 @@ jobs:
           run_exact product --lib archive::semantic_publication::exact_read_tests::fixed_publication_checks_full_reference_before_manifest_get_and_never_discovers
           run_exact scope --bin migrate-conversation-objects exact_import_plan::tests::exact_import_scope_preserves_order_and_rejects_duplicate_or_same_catalog
           run_exact authority --bin migrate-conversation-objects exact_import_plan::tests::statistics_does_not_substitute_for_settlement_authority
+          run_exact two-catalogs --bin migrate-conversation-objects exact_import_plan::tests::two_catalogs_two_s3_buckets_plan_is_readonly_and_preserves_incomplete_source
           exit "$result"
       - name: Retain fixed-source contract evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: exact-import-474-d349-component-contracts
+          name: exact-import-8d8b-85f1-contracts
           path: ${{ runner.temp }}/import-contract/
           if-no-files-found: warn
           retention-days: 7
