@@ -274,22 +274,23 @@ impl CaptureJson {
         let Some(slot) = self.active.clone() else {
             return;
         };
-        let Some(mut state) = slot.lock() else {
-            return;
-        };
-        let Some(active) = state.as_mut() else {
-            return;
-        };
         let Some(length) = self.length.checked_add(bytes.len()) else {
-            drop(state);
             self.fallback().await;
             return;
         };
         let nodes = self.scanner.observe(&bytes);
-        if !active.credit.try_extend_capture_json(length, nodes)
-            || !active.snapshot.append(&bytes, &active.credit)
-        {
-            drop(state);
+        // Keep the entire slot critical section in a synchronous scope. Even
+        // error paths cannot carry its non-Send guard into fallback's future.
+        let accepted = (|| {
+            let mut state = slot.lock()?;
+            let active = state.as_mut()?;
+            Some(
+                active.credit.try_extend_capture_json(length, nodes)
+                    && active.snapshot.append(&bytes, &active.credit),
+            )
+        })()
+        .unwrap_or(false);
+        if !accepted {
             self.fallback().await;
             return;
         }
