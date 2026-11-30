@@ -164,3 +164,40 @@ test('removed models stay out of catalog options while manual entry records expl
     await server.close();
   }
 });
+
+
+test('catalog route lookup finds an existing route beyond the first control page', { timeout: 45_000 }, async () => {
+  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address();
+  assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    const reads: URL[] = [];
+    await page.route('**/internal/v1/**', async route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/internal/v1/upstreams/catalog-account/models') {
+        return route.fulfill({ json: { status: 'ready', models: [{ id: 'older-model', protocol: 'openai' }] } });
+      }
+      if (url.pathname === '/internal/v1/model-routes') {
+        reads.push(url);
+        const rows = url.searchParams.has('before_id')
+          ? [{ id: 'older-route', created_at: 800, upstream_model: 'older-model', protocol: 'openai', candidate_upstream_account_ids: ['catalog-account'] }]
+          : Array.from({ length: 100 }, (_, index) => ({ id: `route-${index}`, created_at: 1000 - index, upstream_model: `other-${index}`, protocol: 'openai', candidate_upstream_account_ids: ['catalog-account'] }));
+        return route.fulfill({ json: rows });
+      }
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/provider-model-catalog.html?route-lookup`);
+    await page.getByRole('button', { name: 'Browse catalog (1)', exact: true }).click();
+    const model = page.locator('li').filter({ hasText: 'older-model' });
+    await model.getByRole('button', { name: 'View route', exact: true }).waitFor();
+    assert.equal(await model.getByRole('button', { name: 'Add route', exact: true }).count(), 0);
+    assert.equal(reads.length, 2);
+    assert.equal(reads[1]!.searchParams.get('tenant_external_id'), 'fixture');
+    assert.equal(reads[1]!.searchParams.get('before_created_at'), '901');
+    assert.equal(reads[1]!.searchParams.get('before_id'), 'route-99');
+  } finally { await browser.close(); await server.close(); }
+});
