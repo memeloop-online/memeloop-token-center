@@ -486,15 +486,22 @@ mod exact_read_tests {
             manifest: reference.clone(),
         };
         let key = format!("tenants/{tenant}/semantic/v2/requests/{request}/1.json");
-        archive
-            .put(&key, Bytes::from(serde_json::to_vec(&publication).unwrap()))
+        store
+            .inner
+            .put(
+                &Path::from(key.clone()),
+                Bytes::from(serde_json::to_vec(&publication).unwrap()).into(),
+            )
             .await
             .unwrap();
         // A discovery scan would follow this sibling; exact reads must not touch it.
-        archive
+        store
+            .inner
             .put(
-                &format!("tenants/{tenant}/semantic/v2/requests/{request}/2.json"),
-                Bytes::from_static(b"invalid sibling must not be read"),
+                &Path::from(format!(
+                    "tenants/{tenant}/semantic/v2/requests/{request}/2.json"
+                )),
+                Bytes::from_static(b"invalid sibling must not be read").into(),
             )
             .await
             .unwrap();
