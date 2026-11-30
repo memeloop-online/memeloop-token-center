@@ -73,6 +73,7 @@ async fn refresh_expiring_oauth(
     generation: i64,
     blocking: &BlockingTasks,
 ) -> Result<(), AppError> {
+    tracing::info!(stage = "oauth_pin_start", %account_id, generation, "OAuth renewal phase");
     let mut background = crate::upstream_quota::oauth_recovery::background_state(state);
     #[cfg(feature = "experimental-plugin-revisions")]
     if let Some(authority) = &background.application_plugins {
@@ -81,12 +82,14 @@ async fn refresh_expiring_oauth(
         }
         background.application_plugins_pinned = true;
     }
+    tracing::info!(stage = "oauth_pin_complete", %account_id, generation, "OAuth renewal phase");
     let state = &background;
     let recovery_key = state
         .db
         .upstream_oauth_refresh_recovery_key(account_id, generation)
         .await?
         .unwrap_or_else(|| format!("oauth-worker-{account_id}-generation-{generation}"));
+    tracing::info!(stage = "oauth_claim_entry", %account_id, generation, "OAuth renewal phase");
     let result = api::refresh_managed_upstream_oauth_for_worker(
         state,
         account_id,
@@ -123,19 +126,34 @@ async fn refresh_oauth_batch(
     shutdown: &watch::Receiver<bool>,
     blocking: &BlockingTasks,
 ) -> Result<(), AppError> {
+    tracing::info!(stage = "oauth_scan_start", "OAuth renewal phase");
     let refresh_before = crate::db::unix_millis().saturating_add(OAUTH_REFRESH_AHEAD_MILLIS);
     let accounts = state
         .routing_persistence_db
         .list_managed_oauth_refresh_candidates(refresh_before, 20)
         .await?;
+    tracing::info!(
+        stage = "oauth_scan_complete",
+        candidates = accounts.len(),
+        "OAuth renewal phase"
+    );
+    // The existing due query bounds this collection. Keep ownership in the
+    // same worker batch and drain started exchanges, including during shutdown.
+    // No per-account task, second refresher, timeout or retry is introduced.
+    let mut candidates = futures_util::stream::FuturesUnordered::new();
     for (account_id, generation) in accounts {
-        if *shutdown.borrow() {
-            break;
-        }
-        if let Err(error) = refresh_expiring_oauth(state, account_id, generation, blocking).await {
-            tracing::warn!(%error, %account_id, "worker failed to refresh managed OAuth credential");
-        }
+        candidates.push(async move {
+            if *shutdown.borrow() {
+                return;
+            }
+            tracing::info!(stage = "oauth_selected", %account_id, generation, "OAuth renewal phase");
+            match refresh_expiring_oauth(state, account_id, generation, blocking).await {
+                Ok(()) => tracing::info!(stage = "oauth_complete", %account_id, generation, "OAuth renewal phase"),
+                Err(error) => tracing::warn!(stage = "oauth_failed", %account_id, generation, %error, "worker failed to refresh managed OAuth credential"),
+            }
+        });
     }
+    while candidates.next().await.is_some() {}
     Ok(())
 }
 

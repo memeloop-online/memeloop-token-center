@@ -195,3 +195,265 @@ async fn postgres_oauth_auto_recovery_uses_existing_pool_while_primary_is_exhaus
     state.routing_persistence_db.close().await;
     isolated.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated CI PostgreSQL service"]
+async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let server = MockServer::start().await;
+    let mut config = Config::for_test(isolated.url().into());
+    config.pricing_models_dev_url = format!("{}/prices", server.uri());
+    config.pricing_litellm_url = config.pricing_models_dev_url.clone();
+    config.pricing_openrouter_url = config.pricing_models_dev_url.clone();
+    let state = Box::pin(AppState::initialize_for_maintenance(config))
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_url = format!("http://{}/refresh", listener.local_addr().unwrap());
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    // Abort owned fixture tasks on panic as well as on success.
+    struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            for handle in &self.0 {
+                handle.abort();
+            }
+        }
+    }
+    let mut tasks = AbortOnDrop(Vec::new());
+    let slow = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert_ne!(n, 0);
+            request.extend_from_slice(&chunk[..n]);
+            assert!(request.len() < 16384);
+        }
+        entered_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        let body = r#"{"accessToken":"slow-fresh"}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    tasks.0.push(slow.abort_handle());
+    Mock::given(method("POST"))
+        .and(path("/fast"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"accessToken":"fast-fresh"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut ids = Vec::new();
+    for (name, expiry, endpoint) in [
+        ("slow", 1, slow_url),
+        ("fast", 2, format!("{}/fast", server.uri())),
+    ] {
+        let account = state
+            .db
+            .create_upstream_account(
+                CreateUpstreamAccountInput {
+                    tenant_external_id: "oauth-fairness".into(),
+                    name: name.into(),
+                    driver: "http-json".into(),
+                    config: json!({"base_url":server.uri()}),
+                    credential: UpstreamCredential::OAuth {
+                        access_token: "synthetic-old".into(),
+                        refresh_token: Some("synthetic-refresh".into()),
+                        expires_at: Some(expiry),
+                        header: "authorization".into(),
+                        prefix: "Bearer ".into(),
+                        adapter_state: None,
+                        proxy_url: None,
+                        proxy_network_scope: None,
+                    },
+                    oauth_session_id: Some(Uuid::now_v7()),
+                    oauth_driver: Some("cursor".into()),
+                    oauth_refresh_url: Some(endpoint),
+                },
+                state.config.key_pepper.as_bytes(),
+            )
+            .await
+            .unwrap();
+        ids.push(account.id);
+    }
+    let worker = state.clone();
+    let batch = tokio::spawn(Box::pin(async move {
+        let (_stop, shutdown) = watch::channel(false);
+        refresh_oauth_batch(&worker, &shutdown, &BlockingTasks::new()).await
+    }));
+    tasks.0.push(batch.abort_handle());
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let account = state
+                .routing_persistence_db
+                .upstream_account_with_credential(ids[1], state.config.key_pepper.as_bytes())
+                .await
+                .unwrap()
+                .0;
+            if account.credential_generation == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("later account must finish while first supplier response remains blocked");
+    let slow_generation = state
+        .routing_persistence_db
+        .upstream_account_with_credential(ids[0], state.config.key_pepper.as_bytes())
+        .await
+        .unwrap()
+        .0
+        .credential_generation;
+    assert_eq!(slow_generation, 1);
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), batch)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    slow.await.unwrap();
+    for id in ids {
+        assert_eq!(
+            state
+                .routing_persistence_db
+                .upstream_account_with_credential(id, state.config.key_pepper.as_bytes())
+                .await
+                .unwrap()
+                .0
+                .credential_generation,
+            2
+        );
+    }
+    server.verify().await;
+    drop(tasks);
+    drop(state);
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
+async fn codex_and_kimi_share_due_generation_and_unknown_claim_fences() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let mut config = Config::for_test(format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("driver-claims.db").display()
+    ));
+    config.pricing_models_dev_url = format!("{}/prices", server.uri());
+    config.pricing_litellm_url = config.pricing_models_dev_url.clone();
+    config.pricing_openrouter_url = config.pricing_models_dev_url.clone();
+    let state = Box::pin(AppState::initialize_for_maintenance(config))
+        .await
+        .unwrap();
+    for (driver, endpoint) in [
+        (
+            crate::oauth::codex_device::OAUTH_DRIVER,
+            crate::oauth::codex_device::TOKEN_ENDPOINT,
+        ),
+        (
+            crate::oauth::managed::kimi::PROVIDER_DRIVER,
+            crate::oauth::managed::kimi::TOKEN_ENDPOINT,
+        ),
+    ] {
+        let account = state
+            .db
+            .create_upstream_account(
+                CreateUpstreamAccountInput {
+                    tenant_external_id: "driver-claims".into(),
+                    name: driver.into(),
+                    driver: "http-json".into(),
+                    config: json!({"base_url":server.uri()}),
+                    credential: UpstreamCredential::OAuth {
+                        access_token: "synthetic-old".into(),
+                        refresh_token: Some("synthetic-refresh".into()),
+                        expires_at: Some(1),
+                        header: "authorization".into(),
+                        prefix: "Bearer ".into(),
+                        adapter_state: None,
+                        proxy_url: None,
+                        proxy_network_scope: None,
+                    },
+                    oauth_session_id: Some(Uuid::now_v7()),
+                    oauth_driver: Some(driver.into()),
+                    oauth_refresh_url: Some(endpoint.into()),
+                },
+                state.config.key_pepper.as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            state
+                .db
+                .list_managed_oauth_refresh_candidates(crate::db::unix_millis(), 20)
+                .await
+                .unwrap()
+                .contains(&(account.id, 1))
+        );
+        let key = format!("oauth-worker-{}-generation-1", account.id);
+        let claim = state
+            .db
+            .claim_upstream_oauth_refresh_for_generation(
+                account.id,
+                &key,
+                Some(1),
+                state.config.key_pepper.as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            claim,
+            crate::db::ClaimUpstreamOAuthRefreshResult::Claimed(_)
+        ));
+        assert!(matches!(
+            state
+                .db
+                .claim_upstream_oauth_refresh_for_generation(
+                    account.id,
+                    &key,
+                    Some(2),
+                    state.config.key_pepper.as_bytes()
+                )
+                .await,
+            Err(AppError::Conflict(_))
+        ));
+        state
+            .db
+            .mark_upstream_oauth_refresh_request_started(account.id, &key)
+            .await
+            .unwrap();
+        // We mark dispatch solely to test the durable unknown fence; no supplier
+        // is contacted and neither official endpoint is passed to an HTTP client.
+        assert!(
+            !state
+                .db
+                .list_managed_oauth_refresh_candidates(crate::db::unix_millis(), 20)
+                .await
+                .unwrap()
+                .contains(&(account.id, 1))
+        );
+        assert!(
+            matches!(state.db.claim_upstream_oauth_refresh_for_generation(account.id,&key,Some(1),state.config.key_pepper.as_bytes()).await,Err(AppError::Conflict(message)) if message.contains("outcome is unknown"))
+        );
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.url.path() == "/prices")
+    );
+}

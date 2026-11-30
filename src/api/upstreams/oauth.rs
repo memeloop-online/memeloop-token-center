@@ -981,6 +981,7 @@ async fn refresh_managed_upstream_oauth_impl(
 ) -> Result<crate::provider::UpstreamAccountView, AppError> {
     let pinned = state.clone().pin_application_plugins().await?;
     let state = &pinned;
+    tracing::info!(stage = "oauth_claim_start", %account_id, expected_generation, "OAuth renewal phase");
     let claim = match state
         .db
         .claim_upstream_oauth_refresh_for_generation(
@@ -1000,6 +1001,7 @@ async fn refresh_managed_upstream_oauth_impl(
         driver,
         refresh_url,
     } = claim;
+    tracing::info!(stage = "oauth_claim_complete", %account_id, generation = credential_generation, "OAuth renewal phase");
     let request_guard = crate::oauth::DurableOAuthRefreshRequestGuard::new(
         &state.db,
         account_id,
