@@ -16,28 +16,11 @@ jobs:
     if: inputs.contract == 'pg-executor-959'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    services:
-      clickhouse:
-        image: clickhouse/clickhouse-server:25.8
-        env:
-          CLICKHOUSE_SKIP_USER_SETUP: "1"
-        ports: ["8123:8123"]
-        options: --health-cmd "clickhouse-client --query 'SELECT 1'" --health-interval 5s --health-timeout 3s --health-retries 20
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: token_center
-          POSTGRES_PASSWORD: token_center
-          POSTGRES_DB: memeloop_token_center_test
-        ports: ['5432:5432']
-        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      MTC_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
-      MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
     steps:
       - name: Require an exact source commit
         env:
@@ -59,20 +42,18 @@ jobs:
         with:
           shared-key: memory-release
       - uses: ./.github/actions/checkout-plugin-examples
-      - name: Verify bounded owned OAuth renewal contracts
+      - name: Verify seven same-pool pressure component contracts
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "54b6bacf90e6a92f815a29518363ce90642244dd"
+          test "$(git rev-parse HEAD)" = "e19be75a4a23106c36866d88ea12bec87603e84a"
           mkdir -p "$RUNNER_TEMP/pr1041-writer-evidence"
-          cargo test --locked --all-features --lib worker::oauth_pool_tests::postgres_oauth_batch_slow_exchange_does_not_block_next_account -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/postgres.log"
-          grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/postgres.log"
-          cargo test --locked --all-features --lib worker::oauth_pool_tests::codex_and_kimi_share_due_generation_and_unknown_claim_fences -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/shared.log"
-          grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/shared.log"
+          cargo test --locked --lib gateway_body::memory::pressure::tests -- --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/pressure.log"
+          grep -F '7 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/pressure.log"
       - name: Retain exact-source writer and memory evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: oauth-bounded-owned-54b6bacf
+          name: same-pool-pressure-e19
           path: ${{ runner.temp }}/pr1041-writer-evidence/
           if-no-files-found: warn
           retention-days: 7
