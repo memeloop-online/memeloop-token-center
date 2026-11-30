@@ -14,21 +14,21 @@ export function createStagingMock(capacity?:MockCapacityProducer) {
   const counters = { requests: 0, injected_errors: 0, injected_disconnects: 0, accepted_active:0, accepted_total:0, completed:0, emitted_bytes:0, emitted_chunks:0, backpressure_events:0, drain_wait_ms:0 };
   const streams:Record<string,any>[]=[];
   const timeline:Record<string,unknown>[]=[];
-  const sample=()=>timeline.push({utc:new Date().toISOString(),accepted_active:counters.accepted_active,accepted_total:counters.accepted_total,completed:counters.completed,active_streams:state.activeStreams,emitted_bytes:counters.emitted_bytes,emitted_chunks:counters.emitted_chunks,backpressure_events:counters.backpressure_events,drain_wait_ms:counters.drain_wait_ms});
+  const sample=()=>{if(capacity)return;timeline.push({utc:new Date().toISOString(),accepted_active:counters.accepted_active,accepted_total:counters.accepted_total,completed:counters.completed,active_streams:state.activeStreams,emitted_bytes:counters.emitted_bytes,emitted_chunks:counters.emitted_chunks,backpressure_events:counters.backpressure_events,drain_wait_ms:counters.drain_wait_ms});};
   const sampler=setInterval(sample,1000);sampler.unref();server.once("close",()=>clearInterval(sampler));
   server.on("request", (request, response) => {
-    const trace=capacity?.capture();
+    const trace=capacity?.capture(request.method??"",request.url??"");
     response.once("finish",()=>trace?.end("completed"));
     response.once("close",()=>trace?.end(response.writableFinished?"completed":"cancelled"));
     request.once("aborted",()=>trace?.end("aborted"));
     const execute = async () => {
       if (request.url === "/healthz") { response.writeHead(200); response.end("ok"); return; }
       if (request.url === "/identity") { response.setHeader("content-type", "application/json"); response.end(JSON.stringify({run_id:process.env.MTC_PEAK_RUN_ID??"contract",source_sha:process.env.MTC_HARNESS_SOURCE_SHA??null})); return; }
-      if (request.url === "/evidence") { response.setHeader("content-type", "application/json"); response.end(JSON.stringify({ ...counters, timeline, streams, capacity:capacity?.snapshot(), active_streams: state.activeStreams, peak_streams: state.peakStreams })); return; }
+      if (request.url === "/evidence") { response.setHeader("content-type", "application/json"); response.end(JSON.stringify({ ...counters, timeline:capacity?undefined:timeline, streams:capacity?undefined:streams, capacity:capacity?.snapshot(), active_streams: state.activeStreams, peak_streams: state.peakStreams })); return; }
       counters.requests++;
       const match = /^\/scenario\/(normal|slow-read|upstream-error|disconnect|tool-session)(\/.*)$/.exec(request.url ?? "");
       if (!match) { response.writeHead(404); response.end(); return; }
-      const progress:Record<string,any>={ordinal:counters.accepted_total,scenario:match[1],accepted_at:new Date().toISOString(),emitted_bytes:0,emitted_chunks:0};streams.push(progress);
+      const progress:Record<string,any>={ordinal:counters.accepted_total,scenario:match[1],accepted_at:new Date().toISOString(),emitted_bytes:0,emitted_chunks:0};if(!capacity)streams.push(progress);
       const originalWrite=response.write.bind(response);
       response.write=((...args:any[])=>{const chunk=args[0];counters.emitted_bytes+=Buffer.isBuffer(chunk)?chunk.length:Buffer.byteLength(String(chunk),typeof args[1]==="string"?args[1] as BufferEncoding:undefined);counters.emitted_chunks++;progress.emitted_bytes+=Buffer.isBuffer(chunk)?chunk.length:Buffer.byteLength(String(chunk));progress.emitted_chunks++;progress.first_write_at??=new Date().toISOString();progress.last_write_at=new Date().toISOString();const ok=(originalWrite as any)(...args);if(!ok){counters.backpressure_events++;const began=performance.now();let done=false;const finish=()=>{if(done)return;done=true;counters.drain_wait_ms+=performance.now()-began;response.off("drain",finish);response.off("close",finish);};response.once("drain",finish);response.once("close",finish);}return ok;}) as typeof response.write;
       counters.accepted_total++;counters.accepted_active++;
@@ -91,5 +91,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const capacity=scopePath?new MockCapacityProducer(JSON.parse(readFileSync(scopePath,"utf8")) as MockCapacityScope,capacityStdoutSink):undefined;
   const { server } = createStagingMock(capacity);
   server.listen(port, "0.0.0.0");
-  for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => { server.closeAllConnections(); server.close(() => {void (capacity?.flush(2000)??Promise.resolve(undefined)).then(snapshot=>{if(snapshot)process.stderr.write(JSON.stringify({capacity_final:snapshot})+"\n");process.exit(snapshot&&!snapshot.complete?2:0);});}); });
+  for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => { server.close();void (capacity?.seal(2000)??Promise.resolve(undefined)).then(snapshot=>{server.closeAllConnections();if(snapshot)process.stderr.write(JSON.stringify({capacity_final:snapshot})+"\n",()=>process.exit(snapshot.complete?0:2));else process.exit(0);}); });
 }
