@@ -608,18 +608,34 @@ impl ProxyMemoryReservation {
         true
     }
 
-    fn required_try<T>(&self, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
-        if let Some(value) = attempt() {
+    fn acquire_required_attempt(
+        &self,
+        units: u32,
+        miss: &mut bool,
+    ) -> Option<OwnedSemaphorePermit> {
+        match self.permits.try_speculative(units) {
+            Ok(permit) => Some(permit),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                *miss = units != 0;
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn required_try<T>(&self, mut attempt: impl FnMut(&mut bool) -> Option<T>) -> Option<T> {
+        let mut missed_global = false;
+        if let Some(value) = attempt(&mut missed_global) {
             return Some(value);
         }
-        if self.speculative {
+        if self.speculative || !missed_global {
             return None;
         }
         let _pressure = self.permits.pressure();
         if !self.admission_live.load(Ordering::Acquire) {
             return None;
         }
-        attempt()
+        attempt(&mut false)
     }
 
     pub(crate) fn reserve_buffered_response(
@@ -627,8 +643,8 @@ impl ProxyMemoryReservation {
         maximum: usize,
         deadline: tokio::time::Instant,
     ) -> bool {
-        self.required_try(|| {
-            self.reserve_buffered_response_once(maximum, deadline)
+        self.required_try(|miss| {
+            self.reserve_buffered_response_once(maximum, deadline, miss)
                 .then_some(())
         })
         .is_some()
@@ -641,32 +657,34 @@ impl ProxyMemoryReservation {
         projection_weight: usize,
         deadline: tokio::time::Instant,
     ) -> Option<ConversationProjectionPermit> {
-        self.required_try(|| {
+        self.required_try(|miss| {
             self.reserve_buffered_response_with_projection_once(
                 maximum,
                 projection_bytes,
                 projection_weight,
                 deadline,
+                miss,
             )
         })
     }
 
     fn resize_buffered_response(&self, required: usize, shrink: bool) -> bool {
-        self.required_try(|| {
-            self.resize_buffered_response_once(required, shrink)
+        self.required_try(|miss| {
+            self.resize_buffered_response_once(required, shrink, miss)
                 .then_some(())
         })
         .is_some()
     }
 
     pub(crate) fn own_response_bytes(&self, bytes: bytes::Bytes) -> Option<bytes::Bytes> {
-        self.required_try(|| self.own_response_bytes_once(bytes.clone()))
+        self.required_try(|miss| self.own_response_bytes_once(bytes.clone(), miss))
     }
 
     pub(crate) fn reserve_buffered_response_once(
         &self,
         maximum: usize,
         _deadline: tokio::time::Instant,
+        miss: &mut bool,
     ) -> bool {
         if maximum > MAX_BUFFERED_RESPONSE_BYTES {
             return false;
@@ -681,7 +699,7 @@ impl ProxyMemoryReservation {
             .saturating_mul(CAPTURE_MEMORY_WEIGHT)
             .max(self.unit_bytes);
         let units = bytes.div_ceil(self.unit_bytes) as u32;
-        let Some(permit) = Self::acquire(&self.permits, units) else {
+        let Some(permit) = self.acquire_required_attempt(units, miss) else {
             return false;
         };
         held.0 += units as usize * self.unit_bytes;
@@ -704,6 +722,7 @@ impl ProxyMemoryReservation {
         projection_bytes: usize,
         projection_weight: usize,
         _deadline: tokio::time::Instant,
+        miss: &mut bool,
     ) -> Option<ConversationProjectionPermit> {
         let Ok(mut held) = self.held.lock() else {
             return None;
@@ -718,7 +737,7 @@ impl ProxyMemoryReservation {
         let projection_bytes = projection_bytes.checked_mul(projection_weight)?;
         let projection_units = u32::try_from(projection_bytes.div_ceil(self.unit_bytes)).ok()?;
         let total_units = response_units.checked_add(projection_units)?;
-        let mut permit = Self::acquire(&self.permits, total_units)?;
+        let mut permit = self.acquire_required_attempt(total_units, miss)?;
         let projection = permit.split(projection_units as usize)?;
         held.0 = held
             .0
@@ -875,7 +894,12 @@ impl ProxyMemoryReservation {
         }
     }
 
-    fn resize_buffered_response_once(&self, required: usize, shrink: bool) -> bool {
+    fn resize_buffered_response_once(
+        &self,
+        required: usize,
+        shrink: bool,
+        miss: &mut bool,
+    ) -> bool {
         let Ok(mut held) = self.held.lock() else {
             return false;
         };
@@ -898,7 +922,7 @@ impl ProxyMemoryReservation {
             let Ok(units) = u32::try_from(extra / self.unit_bytes) else {
                 return false;
             };
-            let Some(permit) = Self::acquire(&self.permits, units) else {
+            let Some(permit) = self.acquire_required_attempt(units, miss) else {
                 return false;
             };
             match held.1.as_mut() {
@@ -959,7 +983,11 @@ impl ProxyMemoryReservation {
         true
     }
 
-    pub(crate) fn own_response_bytes_once(&self, bytes: bytes::Bytes) -> Option<bytes::Bytes> {
+    pub(crate) fn own_response_bytes_once(
+        &self,
+        bytes: bytes::Bytes,
+        miss: &mut bool,
+    ) -> Option<bytes::Bytes> {
         struct Payload {
             bytes: bytes::Bytes,
             _permit: OwnedSemaphorePermit,
@@ -979,7 +1007,7 @@ impl ProxyMemoryReservation {
         } else if units as usize <= previous_units {
             held.1.as_mut()?.split(units as usize)?
         } else {
-            let mut permit = Self::acquire(&self.permits, units - previous_units as u32)?;
+            let mut permit = self.acquire_required_attempt(units - previous_units as u32, miss)?;
             if previous_units > 0 {
                 permit.merge(held.1.as_mut()?.split(previous_units)?);
             }
