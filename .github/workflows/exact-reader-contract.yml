@@ -42,18 +42,40 @@ jobs:
         with:
           shared-key: memory-release
       - uses: ./.github/actions/checkout-plugin-examples
-      - name: Verify seven same-pool pressure component contracts
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: memeloop-online/memeloop-token-center-migration-tools
+          ref: d349ceb0d2ed839cfb15a8e8647dc1ac01a4f1cf
+          path: .migration-tools
+          persist-credentials: false
+      - name: Compile fixed product and tools and run three exact contracts
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "e19be75a4a23106c36866d88ea12bec87603e84a"
-          mkdir -p "$RUNNER_TEMP/pr1041-writer-evidence"
-          cargo test --locked --lib gateway_body::memory::pressure::tests -- --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/pressure.log"
-          grep -F '7 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/pressure.log"
-      - name: Retain exact-source writer and memory evidence
+          test "$(git rev-parse HEAD)" = "47487087415c6f9f0c2c994f56456708d4e61a6f"
+          test "$(git -C .migration-tools rev-parse HEAD)" = "d349ceb0d2ed839cfb15a8e8647dc1ac01a4f1cf"
+          mkdir -p "$RUNNER_TEMP/import-contract" src/bin/conversation-object-modules src/bin/conversation-object-tests
+          cp .migration-tools/ops/object-migration-runtime/migrate-conversation-objects.rs src/bin/
+          for name in durable_roots locators spools payloads semantic_payload_refs semantic_reference_readback raw_request_refs reconstruction inventory exact_recovery exact_import_plan; do
+            cp ".migration-tools/ops/object-migration-runtime/$name.rs" src/bin/conversation-object-modules/
+          done
+          cp .migration-tools/ops/object-migration-runtime/exact_recovery_legacy_contract.rs src/bin/conversation-object-tests/
+          cp .migration-tools/ops/object-migration-runtime/conversation_object_migration_tests.rs src/bin/conversation-object-tests/
+          sed -i 's|path = "conversation_object_migration_tests.rs"|path = "conversation-object-tests/conversation_object_migration_tests.rs"|' src/bin/migrate-conversation-objects.rs
+          result=0
+          run_exact() {
+            local name="$1"; shift
+            cargo test --locked "$@" -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/import-contract/$name.log" || result=1
+            grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/import-contract/$name.log" || result=1
+          }
+          run_exact product --lib archive::semantic_publication::exact_read_tests::fixed_publication_checks_full_reference_before_manifest_get_and_never_discovers
+          run_exact scope --bin migrate-conversation-objects exact_import_plan::tests::exact_import_scope_preserves_order_and_rejects_duplicate_or_same_catalog
+          run_exact authority --bin migrate-conversation-objects exact_import_plan::tests::statistics_does_not_substitute_for_settlement_authority
+          exit "$result"
+      - name: Retain fixed-source contract evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: same-pool-pressure-e19
-          path: ${{ runner.temp }}/pr1041-writer-evidence/
+          name: exact-import-474-d349-component-contracts
+          path: ${{ runner.temp }}/import-contract/
           if-no-files-found: warn
           retention-days: 7
