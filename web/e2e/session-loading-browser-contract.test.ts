@@ -12,6 +12,8 @@ declare global {
     sessionListAborts: number;
     sessionReadTrace: Array<{ kind: 'list' | 'summary'; scope: Record<string, string | null> }>;
     unlinkedNavigations: Array<{ sessionId: string; keyId?: string }>;
+    tenantDetailReads: Array<{ tenant: string; keyId: string; sessionId: string; aborted: boolean; completed: boolean }>;
+    releaseTenantADetail: () => void;
     resolveSessionList: (status: boolean | number) => void;
     resolveSessionDetail: (status: boolean | number) => void;
   }
@@ -411,5 +413,63 @@ test('a new confirmed start reads active-page membership once and keeps exact re
     await settleRenderedRefresh(page, expected + 4);
     assert.deepEqual(await page.evaluate(() => window.sessionReadTrace), [{ kind: 'summary', scope: { ...scope, model: 'unrelated-model' } }]);
     assert.equal(await page.getByRole('button', { name: 'Open New active session', exact: true }).count(), 0);
+  } finally { await browser.close(); await server.close(); }
+});
+
+
+test('a late session detail cannot cross an authorized fixture tenant switch', { timeout: 45_000 }, async context => {
+  if (!hasDefaultChromium(context)) return;
+  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address();
+  assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/session-loading.html?tenant-scope=1`);
+    await page.waitForFunction(() => window.sessionListReads === 1);
+    await page.evaluate(() => window.resolveSessionList(true));
+    await page.getByRole('button', { name: 'Open Tenant A session', exact: true }).waitFor();
+    await page.waitForFunction(() => window.tenantDetailReads.length === 1);
+    assert.deepEqual(await page.evaluate(() => window.tenantDetailReads), [
+      { tenant: 'tenant-a', keyId: 'fixture-key', sessionId: 'fixture-session', aborted: false, completed: false },
+    ]);
+
+    // Both synthetic tenants allow the same key/session IDs, so identity-only
+    // fencing cannot conceal a tenant-scope mistake.
+    await page.getByRole('combobox', { name: 'Fixture tenant', exact: true }).selectOption('tenant-b');
+    await page.waitForFunction(() => window.sessionListReads === 2);
+    assert.equal(await page.locator('.session-detail').count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Open Tenant A session', exact: true }).count(), 0);
+    await page.evaluate(() => window.resolveSessionList(true));
+    await page.getByRole('button', { name: 'Open Tenant B session', exact: true }).waitFor();
+    await page.locator('.session-detail').getByRole('heading', { name: 'Tenant B session', exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Agent and request timing', exact: true }).click();
+    await page.locator('.session-detail').getByText('tenant-b-model', { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.tenantDetailReads), [
+      { tenant: 'tenant-a', keyId: 'fixture-key', sessionId: 'fixture-session', aborted: true, completed: false },
+      { tenant: 'tenant-b', keyId: 'fixture-key', sessionId: 'fixture-session', aborted: false, completed: true },
+    ]);
+    assert.deepEqual(await page.evaluate(() => window.sessionReadTrace.map(read => read.scope.tenant_external_id)), ['tenant-a', 'tenant-b']);
+
+    const denied = await page.evaluate(async () => {
+      const path = '/internal/v1/sessions/fixture-session';
+      return Promise.all([
+        fetch(`${path}?tenant_external_id=tenant-c&key_id=fixture-key`).then(response => response.status),
+        fetch(`${path}?tenant_external_id=tenant-b&key_id=other-key`).then(response => response.status),
+      ]);
+    });
+    assert.deepEqual(denied, [403, 403], 'the synthetic reader rejects tenants and keys outside its declared scope');
+
+    await page.evaluate(() => window.releaseTenantADetail());
+    await page.waitForFunction(() => window.tenantDetailReads.every(read => read.completed));
+    await settleRenderedRefresh(page, 2);
+    assert.equal(await page.locator('.session-detail').count(), 1);
+    assert.equal(await page.locator('.session-detail').getByRole('heading', { name: 'Tenant B session', exact: true }).count(), 1);
+    assert.equal(await page.locator('.session-detail .session-event-model').innerText(), 'tenant-b-model');
+    assert.equal(await page.getByText('tenant-a-model', { exact: true }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Open Tenant A session', exact: true }).count(), 0);
+    assert.equal(await page.evaluate(() => window.sessionDetailReads), 2, 'late completion cannot reopen or refetch the previous tenant detail');
   } finally { await browser.close(); await server.close(); }
 });

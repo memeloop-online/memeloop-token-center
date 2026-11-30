@@ -17,6 +17,8 @@ declare global {
     sessionListAborts: number;
     sessionReadTrace: Array<{ kind: 'list' | 'summary'; scope: Record<string, string | null> }>;
     unlinkedNavigations: Array<{ sessionId: string; keyId?: string }>;
+    tenantDetailReads: Array<{ tenant: string; keyId: string; sessionId: string; aborted: boolean; completed: boolean }>;
+    releaseTenantADetail: () => void;
     resolveSessionList: (status: boolean | number) => void;
     resolveSessionDetail: (status: boolean | number) => void;
   }
@@ -26,6 +28,8 @@ window.sessionListAborts = 0;
 window.sessionReadTrace = [];
 window.sessionDetailReads = 0;
 window.unlinkedNavigations = [];
+window.tenantDetailReads = [];
+const tenantMode = new URLSearchParams(location.search).has('tenant-scope');
 const membershipMode = new URLSearchParams(location.search).has('membership');
 let membershipPhase: 'empty' | 'active' | 'terminal' = 'empty';
 const controlledDetail = new URLSearchParams(location.search).has('controlled-detail');
@@ -105,6 +109,12 @@ window.fetch = async (input, init) => {
   }
   if (url.includes('/keys?')) return new Response(JSON.stringify([]));
   const summaryBatch = url.includes('/sessions/summaries');
+  const requestedTenant = requestUrl.searchParams.get('tenant_external_id');
+  if (tenantMode && url.includes('/sessions')
+    && (requestedTenant !== 'tenant-a' && requestedTenant !== 'tenant-b'
+      || (!summaryBatch && url.includes('/sessions/') && requestUrl.searchParams.get('key_id') !== session.key_id))) {
+    return new Response(JSON.stringify({ error: { message: 'Fixture scope denied' } }), { status: 403 });
+  }
   if (summaryBatch && init?.method !== 'POST') {
     return new Response(JSON.stringify({ error: { message: 'Fixture summary batches require POST' } }), { status: 405 });
   }
@@ -127,7 +137,7 @@ window.fetch = async (input, init) => {
         const identities = summaryBatch
           ? (JSON.parse(String(init?.body ?? '{}')) as { identities?: Array<{ key_id: string; session_id: string }> }).identities ?? []
           : undefined;
-        const candidates = membershipMode ? (membershipPhase === 'empty' ? [] : [{
+        const candidates = tenantMode ? [{ ...session, session_name: requestedTenant === 'tenant-a' ? 'Tenant A session' : 'Tenant B session' }] : membershipMode ? (membershipPhase === 'empty' ? [] : [{
           ...session, session_id: 'new-active-session', session_name: 'New active session',
           active_requests: membershipPhase === 'active' ? 1 : 0,
           last_status: membershipPhase === 'active' ? 'active' : 'success',
@@ -151,9 +161,23 @@ window.fetch = async (input, init) => {
     const status = typeof result === 'number' ? result : result ? 200 : 503;
     return new Response(JSON.stringify(status >= 200 && status < 300 ? {
     session_id: detailSession, cluster_id: null, unlinked: detailSession.startsWith('unlinked:'),
-    requests: sessionRequests[detailSession] ?? [], edges: [], has_more: false, next_cursor: null, edges_truncated: false,
+    requests: tenantMode ? (sessionRequests[detailSession] ?? []).map(request => ({ ...request,
+      request_id: `${requestedTenant}-request`, model: `${requestedTenant}-model`,
+    })) : sessionRequests[detailSession] ?? [], edges: [], has_more: false, next_cursor: null, edges_truncated: false,
     } : { error: { message: 'Fixture detail unavailable' } }), { status });
   };
+  if (tenantMode && url.includes('/sessions/')) {
+    const trace = { tenant: requestedTenant!, keyId: requestUrl.searchParams.get('key_id')!, sessionId: detailSession, aborted: false, completed: false };
+    window.tenantDetailReads.push(trace);
+    if (requestedTenant === 'tenant-a') {
+      // Deliberately deliver after cancellation: scope fencing must also reject
+      // a response already arriving when the tenant changes.
+      init?.signal?.addEventListener('abort', () => { trace.aborted = true; }, { once: true });
+      await new Promise<void>(resolve => { window.releaseTenantADetail = resolve; });
+    }
+    trace.completed = true;
+    return detailResponse(true);
+  }
   if (controlledDetail && url.includes('/sessions/')) {
     return new Promise<Response>((resolve, reject) => {
       const signal = init?.signal;
@@ -169,6 +193,7 @@ window.fetch = async (input, init) => {
 };
 function Fixture() {
   const [revision, setRevision] = useState(0);
+  const [tenant, setTenant] = useState(tenantMode ? 'tenant-a' : 'default');
   const [refreshInterval, setRefreshInterval] = useState(0);
   const [backgroundPaused, setBackgroundPaused] = useState(false);
   const keys = useRef(new Set<string>());
@@ -190,6 +215,9 @@ function Fixture() {
     setRevision((value) => value + 1);
   };
   return <I18nProvider><MtcFluentProvider><main className="main">
+    {tenantMode && <label>Fixture tenant<select value={tenant} onChange={event => setTenant(event.target.value)}>
+      <option value="tenant-a">Tenant A</option><option value="tenant-b">Tenant B</option>
+    </select></label>}
     {membershipMode && <>
       <button onClick={() => { membershipPhase = 'active'; emit('fixture-key', 'new-active-session', 'new-active-request', 'started'); }}>Start new active session</button>
       <button onClick={() => { membershipPhase = 'terminal'; emit('fixture-key', 'new-active-session', 'new-active-request', 'finished'); }}>Finish new active session</button>
@@ -203,7 +231,7 @@ function Fixture() {
     <button onClick={() => { overflowed.current = true; emit('other-key', 'other-session', 'overflow-retained-event'); }}>Simulate session event overflow</button>
     <button onClick={() => setBackgroundPaused(true)}>Pause shared refresh</button>
     <button onClick={() => setBackgroundPaused(false)}>Resume shared refresh</button>
-    <SessionMonitor token="fixture-only" tenant="default" revision={revision} eventKeyIds={keys} eventOverflowed={overflowed} streamState="live"
+    <SessionMonitor token="fixture-only" tenant={tenant} revision={revision} eventKeyIds={keys} eventOverflowed={overflowed} streamState="live"
       onOpenUnlinkedRequests={(sessionId, keyId) => window.unlinkedNavigations.push({ sessionId, keyId })}
       refreshCadence={{ intervalMs: refreshInterval, paused: backgroundPaused, onIntervalChange: setRefreshInterval }} onSelectRequest={async () => {}} />
   </main></MtcFluentProvider></I18nProvider>;
