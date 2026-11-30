@@ -137,12 +137,11 @@ async fn refresh_oauth_batch(
         candidates = accounts.len(),
         "OAuth renewal phase"
     );
-    // The existing due query bounds this collection. Keep ownership in the
-    // same worker batch and drain started exchanges, including during shutdown.
-    // No per-account task, second refresher, timeout or retry is introduced.
-    let mut candidates = futures_util::stream::FuturesUnordered::new();
-    for (account_id, generation) in accounts {
-        candidates.push(async move {
+    // A selection page is not an exchange budget. Reuse the existing auxiliary
+    // pool capacity with at most two owned account operations per worker.
+    let concurrency = state.config.database_aux_pool_max_connections.clamp(1, 2) as usize;
+    let mut candidates = stream::iter(accounts)
+        .map(|(account_id, generation)| async move {
             if *shutdown.borrow() {
                 return;
             }
@@ -151,8 +150,8 @@ async fn refresh_oauth_batch(
                 Ok(()) => tracing::info!(stage = "oauth_complete", %account_id, generation, "OAuth renewal phase"),
                 Err(error) => tracing::warn!(stage = "oauth_failed", %account_id, generation, %error, "worker failed to refresh managed OAuth credential"),
             }
-        });
-    }
+        })
+        .buffer_unordered(concurrency);
     while candidates.next().await.is_some() {}
     Ok(())
 }

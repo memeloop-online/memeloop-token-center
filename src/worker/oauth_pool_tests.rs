@@ -210,11 +210,9 @@ async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
     let state = Box::pin(AppState::initialize_for_maintenance(config))
         .await
         .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let slow_url = format!("http://{}/refresh", listener.local_addr().unwrap());
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    // Abort owned fixture tasks on panic as well as on success.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
     struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
     impl Drop for AbortOnDrop {
         fn drop(&mut self) {
@@ -224,38 +222,62 @@ async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
         }
     }
     let mut tasks = AbortOnDrop(Vec::new());
-    let slow = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut chunk = [0; 1024];
-        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = socket.read(&mut chunk).await.unwrap();
-            assert_ne!(n, 0);
-            request.extend_from_slice(&chunk[..n]);
-            assert!(request.len() < 16384);
-        }
-        entered_tx.send(()).unwrap();
-        release_rx.await.unwrap();
-        let body = r#"{"accessToken":"slow-fresh"}"#;
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        socket.write_all(reply.as_bytes()).await.unwrap();
-        socket.shutdown().await.unwrap();
-    });
-    tasks.0.push(slow.abort_handle());
+    let mut gates = Vec::new();
+    let mut endpoints = Vec::new();
+    let mut exchanges = Vec::new();
+    for _ in 0..2 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        endpoints.push(format!("http://{}/refresh", listener.local_addr().unwrap()));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let active = active.clone();
+        let peak = peak.clone();
+        let exchange = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&chunk[..n]);
+                assert!(request.len() < 16384);
+            }
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            entered_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            let body = r#"{"accessToken":"synthetic-fresh"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
+        tasks.0.push(exchange.abort_handle());
+        gates.push((entered_rx, release_tx));
+        exchanges.push(exchange);
+    }
+    let counted_active = active.clone();
+    let counted_peak = peak.clone();
     Mock::given(method("POST"))
         .and(path("/fast"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"accessToken":"fast-fresh"})))
+        .respond_with(move |_: &wiremock::Request| {
+            let now = counted_active.fetch_add(1, Ordering::SeqCst) + 1;
+            counted_peak.fetch_max(now, Ordering::SeqCst);
+            counted_active.fetch_sub(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({"accessToken":"fast-fresh"}))
+        })
         .expect(1)
         .mount(&server)
         .await;
     let mut ids = Vec::new();
     for (name, expiry, endpoint) in [
-        ("slow", 1, slow_url),
-        ("fast", 2, format!("{}/fast", server.uri())),
+        ("slow", 1, endpoints[0].clone()),
+        ("second", 2, endpoints[1].clone()),
+        ("replacement", 3, format!("{}/fast", server.uri())),
     ] {
         let account = state
             .db
@@ -291,15 +313,35 @@ async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
         refresh_oauth_batch(&worker, &shutdown, &BlockingTasks::new()).await
     }));
     tasks.0.push(batch.abort_handle());
-    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+    let (second_entered, second_release) = gates.pop().unwrap();
+    let (first_entered, first_release) = gates.pop().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), first_entered)
         .await
         .unwrap()
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), second_entered)
+        .await
+        .unwrap()
+        .unwrap();
+    // Both slots are held by real supplier responses. A third request must not
+    // start until a slot is released; the old page-sized execution fails here.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path() == "/fast")
+    );
+    assert_eq!(active.load(Ordering::SeqCst), 2);
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+    second_release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let account = state
                 .routing_persistence_db
-                .upstream_account_with_credential(ids[1], state.config.key_pepper.as_bytes())
+                .upstream_account_with_credential(ids[2], state.config.key_pepper.as_bytes())
                 .await
                 .unwrap()
                 .0;
@@ -319,13 +361,16 @@ async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
         .0
         .credential_generation;
     assert_eq!(slow_generation, 1);
-    release_tx.send(()).unwrap();
+    first_release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), batch)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    slow.await.unwrap();
+    for exchange in exchanges {
+        exchange.await.unwrap();
+    }
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
     for id in ids {
         assert_eq!(
             state
@@ -403,6 +448,26 @@ async fn codex_and_kimi_share_due_generation_and_unknown_claim_fences() {
                 .contains(&(account.id, 1))
         );
         let key = format!("oauth-worker-{}-generation-1", account.id);
+        assert!(matches!(
+            state
+                .db
+                .claim_upstream_oauth_refresh_for_generation(
+                    account.id,
+                    &format!("fresh-stale-{driver}"),
+                    Some(2),
+                    state.config.key_pepper.as_bytes()
+                )
+                .await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(
+            state
+                .db
+                .upstream_oauth_refresh_recovery_key(account.id, 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let claim = state
             .db
             .claim_upstream_oauth_refresh_for_generation(
