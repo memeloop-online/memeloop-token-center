@@ -477,12 +477,20 @@ mod tests {
         let plugin = directory.path().join("plugin.json");
         std::fs::write(plugin, manifest).unwrap();
         std::fs::write(directory.path().join("image-wire.json"), image_wire).unwrap();
+        crate::plugin::validate_plugin_package(directory.path()).expect("valid image package");
         let database_url = format!(
             "sqlite://{}?mode=rwc",
             directory.path().join("native-image.db").display()
         );
         let mut config = Config::for_test(database_url.clone());
         config.plugin_dir = Some(directory.path().to_string_lossy().into_owned());
+        let fixture_db = crate::db::Database::connect(&database_url).await.unwrap();
+        let fixture_runtime =
+            crate::plugin::PluginRuntime::load(config.plugin_dir.as_deref(), fixture_db)
+                .expect("load exact image package");
+        crate::provider::ProviderCatalog::builtins()
+            .extend(fixture_runtime.provider_types())
+            .expect("register image provider alongside built-ins");
         let state = AppState::initialize(config).await.unwrap();
         let tenant = "native-image-fixture";
         let upstream_account = state.db.create_upstream_account(CreateUpstreamAccountInput {
