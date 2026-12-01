@@ -95,7 +95,7 @@ fn write_policy(root: &Path, id: &str, body: &str) {
 }
 
 fn write_policy_with_memory(root: &Path, id: &str, body: &str, large_memory: bool) {
-    let source = include_str!("../.plugin-examples/examples/plugins/policy-rewrite/plugin.wat");
+    let source = include_str!("fixtures/host-policy-abi.wat");
     let (prefix, tail) = source.split_once(";; BEGIN POST-AUTH BODY").unwrap();
     let (_, suffix) = tail.split_once(";; END POST-AUTH BODY").unwrap();
     let source = format!("{prefix}{body}{suffix}");

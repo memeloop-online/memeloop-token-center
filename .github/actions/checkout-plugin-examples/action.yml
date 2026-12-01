@@ -9,7 +9,8 @@ runs:
         ref: 21489f4fee6266de99fe7e258349468ce77af8bd
         path: .plugin-examples
         sparse-checkout: |
-          /examples/plugins/policy-rewrite/
+          /examples/plugins/policy-rewrite/plugin.json
+          /examples/plugins/policy-rewrite/plugin.wasm
           /plugins/google-antigravity/
         sparse-checkout-cone-mode: false
         persist-credentials: false

@@ -75,7 +75,7 @@ fn component_from_core_wat(source: &str) -> Vec<u8> {
 }
 
 fn core_wat_with_post_auth(body: &str) -> String {
-    let source = include_str!("../.plugin-examples/examples/plugins/policy-rewrite/plugin.wat");
+    let source = include_str!("fixtures/host-policy-abi.wat");
     let (_, after_start) = source
         .split_once(";; BEGIN POST-AUTH BODY")
         .expect("example start marker");
@@ -90,7 +90,7 @@ fn core_wat_with_post_auth(body: &str) -> String {
 }
 
 fn core_wat_with_body(marker: &str, body: &str) -> String {
-    let source = include_str!("../.plugin-examples/examples/plugins/policy-rewrite/plugin.wat");
+    let source = include_str!("fixtures/host-policy-abi.wat");
     let start = format!(";; BEGIN {marker} BODY");
     let end = format!(";; END {marker} BODY");
     let (prefix, after_start) = source.split_once(&start).expect("function start marker");
@@ -173,6 +173,47 @@ fn write_component_provider_package(root: &Path, id: &str, wat: &str, maximum: u
     .expect("write component provider manifest");
     fs::write(package.join("plugin.wasm"), component_from_core_wat(wat))
         .expect("write component provider Wasm");
+}
+
+#[tokio::test]
+#[ignore = "requires MTC_MODEL_GUARD_PACKAGE supplied to CI"]
+async fn signed_model_guard_denies_only_configured_models() {
+    let source = std::env::var_os("MTC_MODEL_GUARD_PACKAGE").expect("signed package required");
+    let source = Path::new(&source);
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("plugins");
+    let package = root.join("mtc-model-guard");
+    fs::create_dir_all(&package).unwrap();
+    for name in ["plugin.json", "plugin.wasm"] {
+        fs::copy(source.join(name), package.join(name)).unwrap();
+    }
+    let runtime = PluginRuntime::load(root.to_str(), database(directory.path()).await).unwrap();
+    assert_eq!(runtime.manifests().len(), 1);
+    assert!(runtime.provider_types().is_empty());
+    let config = BTreeMap::from([(
+        "mtc-model-guard".into(),
+        json!({"blocked_models":["requested-model"]}),
+    )]);
+    let mut ctx = context();
+    for size in [64 * 1024, 1024 * 1024] {
+        let input = "x".repeat(size);
+        let denied = runtime
+            .apply_traffic_with_config(
+                ctx.clone(),
+                &json!({"model":ctx.model,"input":input}),
+                &config,
+            )
+            .unwrap();
+        assert!(!denied.allow);
+        assert!(format!("{denied:?}").contains("mtc-model-guard"));
+    }
+    ctx.model = "allowed-model".into();
+    let allowed = runtime
+        .apply_traffic_with_config(ctx.clone(), &json!({"model":ctx.model}), &config)
+        .unwrap();
+    assert!(allowed.allow);
+    assert!(allowed.model.is_none());
+    assert!(allowed.request_json.is_none());
 }
 
 #[tokio::test]
@@ -772,9 +813,8 @@ async fn component_streaming_normalize_trap_and_oversize_boundaries_fail_closed(
     let directory = tempfile::tempdir().unwrap();
     let plugins = directory.path().join("plugins");
     fs::create_dir(&plugins).unwrap();
-    let streaming_wat =
-        include_str!("../.plugin-examples/examples/plugins/policy-rewrite/plugin.wat")
-            .replace("\\22streaming\\22:false}", "\\22streaming\\22:true }");
+    let streaming_wat = include_str!("fixtures/host-policy-abi.wat")
+        .replace("\\22streaming\\22:false}", "\\22streaming\\22:true }");
     write_component_provider_package(&plugins, "streaming", &streaming_wat, 1024);
     let runtime = PluginRuntime::load(plugins.to_str(), database(directory.path()).await.clone())
         .expect("load streaming fixture");
@@ -827,7 +867,7 @@ async fn component_streaming_normalize_trap_and_oversize_boundaries_fail_closed(
     write_component_provider_package(
         &plugins,
         "oversize",
-        include_str!("../.plugin-examples/examples/plugins/policy-rewrite/plugin.wat"),
+        include_str!("fixtures/host-policy-abi.wat"),
         8,
     );
     let runtime = PluginRuntime::load(plugins.to_str(), database(directory.path()).await)

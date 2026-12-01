@@ -330,21 +330,49 @@ jobs:
           path: ${{ runner.temp }}/claude-wire-evidence/
           if-no-files-found: warn
           retention-days: 14
-      - uses: oras-project/setup-oras@ccb71166b124a8452d1b72c4476398a909ed4d63
-        with:
-          version: 1.3.0
-      - name: Pull the immutable plugin packages for host contract tests
+      - name: Install verified immutable plugin packages for host contract tests
+        env:
+          INSTALLER: ghcr.io/memeloop-online/memeloop-token-center@sha256:7f04c3c5e65225bc4ea64243e52c51a37020927ff0fae00a66adabb552b141ed
+          EXAMPLES_WORKFLOW: https://github.com/memeloop-online/memeloop-token-center-example-plugins/.github/workflows
         run: |
-          # Preferred-account and soonest-reset match the guest sources at the old fixture pin.
-          # The published Codex planner matches the previously tested guest source.
-          oras pull ghcr.io/memeloop-online/memeloop-token-center-example-preferred-account@sha256:02d1787dda6662f81329bcc578c354b57e2809b696aba3141a6a0683d6cef174 --output "$RUNNER_TEMP/preferred-package"
-          oras pull ghcr.io/memeloop-online/mtc-soonest-reset@sha256:377104de49200d38af6fa4a42fd94167f9aa10ef1d52db147534a1658a63a7a5 --output "$RUNNER_TEMP/soonest-reset-package"
-          oras pull ghcr.io/memeloop-online/mtc-codex-expiring-reset@sha256:75dbff2b7b00eff1af5c4c825f4b4b819ff2f115fc04bc5de8b09212ccf7fca9 --output "$RUNNER_TEMP/codex-reset-package"
+          docker pull "$INSTALLER"
+          install_fixture() {
+            local source=$1 digest=$2 workflow=$3
+            docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+              --mount "type=bind,src=$RUNNER_TEMP/host-plugin-fixtures,dst=/plugins" \
+              --entrypoint /usr/local/bin/install-plugin-oci "$INSTALLER" \
+              "$source@$digest" --plugin-dir /plugins --allowed-source "$source" \
+              --cosign-certificate-identity "$EXAMPLES_WORKFLOW/$workflow@refs/heads/master" \
+              --cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com
+          }
+          mkdir -p "$RUNNER_TEMP/host-plugin-fixtures"
+          install_fixture ghcr.io/memeloop-online/memeloop-token-center-example-preferred-account sha256:02d1787dda6662f81329bcc578c354b57e2809b696aba3141a6a0683d6cef174 publish-examples.yml
+          install_fixture ghcr.io/memeloop-online/mtc-soonest-reset sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d publish-examples.yml
+          install_fixture ghcr.io/memeloop-online/mtc-codex-expiring-reset sha256:75dbff2b7b00eff1af5c4c825f4b4b819ff2f115fc04bc5de8b09212ccf7fca9 publish-codex-expiring-reset.yml
+          install_fixture ghcr.io/memeloop-online/memeloop-token-center-example-model-guard sha256:de0e26f0a6fdb963e7d4a7573ed93f7dce91869b430c3ea409643d224bb24bdd publish-examples.yml
+      - name: Verify that the installed Codex planner has no imports and exports its planner interface
+        run: |
+          curl --fail --location --retry 3 --max-time 120 \
+            https://github.com/bytecodealliance/wasm-tools/releases/download/v1.252.0/wasm-tools-1.252.0-x86_64-linux.tar.gz \
+            --output "$RUNNER_TEMP/wasm-tools.tar.gz"
+          echo '097b1181d5b2bc3f2ebc44b4e72edf18308902023f1f1483a1a7dc1268ea988d  '"$RUNNER_TEMP/wasm-tools.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/component-tools"
+          tar -xzf "$RUNNER_TEMP/wasm-tools.tar.gz" -C "$RUNNER_TEMP/component-tools" --strip-components=1
+          planner="$RUNNER_TEMP/host-plugin-fixtures/mtc-codex-expiring-reset/plugin.wasm"
+          "$RUNNER_TEMP/component-tools/wasm-tools" validate --features component-model "$planner"
+          "$RUNNER_TEMP/component-tools/wasm-tools" component wit "$planner" > "$RUNNER_TEMP/planner.wit"
+          if grep -Eq '^[[:space:]]*import ' "$RUNNER_TEMP/planner.wit"; then exit 1; fi
+          grep -E '^[[:space:]]*export memeloop:background-actions/planner@0[.]1[.]0;' "$RUNNER_TEMP/planner.wit"
+      - name: Run the signed model-guard through the real host
+        env:
+          MTC_MODEL_GUARD_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-model-guard
+        run: cargo test --locked --all-features --test plugin_product signed_model_guard_denies_only_configured_models -- --ignored
       - name: Verify default plugin loader compatibility without revision feature
         run: cargo test --locked --no-default-features --test plugin_product loader_feature_boundary
       - name: Verify reset-credit worker, authorization and durable recovery on both databases
         env:
-          MTC_CODEX_EXPIRING_RESET_PACKAGE: ${{ runner.temp }}/codex-reset-package
+          MTC_CODEX_EXPIRING_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-codex-expiring-reset
           MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
         run: |
           cargo test --locked --all-features --lib background_action_recovery_and_authority_fences -- --nocapture
@@ -365,7 +393,7 @@ jobs:
           cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_projection::semantic_retry::postgres_semantic_projection_retries_only_confirmed_statement_rollback
       - name: Verify preferred-account guest through the real host and gateway
         env:
-          MTC_PREFERRED_ACCOUNT_PACKAGE: ${{ runner.temp }}/preferred-package
+          MTC_PREFERRED_ACCOUNT_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-preferred-account
         run: |
           cargo test --locked --all-features --test first_party_preferred_account -- --ignored
           cargo test --locked --all-features --lib preferred_account_real_gateway -- --ignored
@@ -373,21 +401,22 @@ jobs:
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: preferred-account-component-${{ github.sha }}
-          path: ${{ runner.temp }}/preferred-package/
+          path: ${{ runner.temp }}/host-plugin-fixtures/mtc-preferred-account/
           if-no-files-found: error
           retention-days: 14
 
       - name: Verify soonest-reset guest through the real host and gateway
         env:
-          MTC_SOONEST_RESET_PACKAGE: ${{ runner.temp }}/soonest-reset-package
+          MTC_SOONEST_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset
         run: |
           cargo test --locked --all-features --test first_party_soonest_reset -- --ignored
           cargo test --locked --all-features --lib soonest_reset_real_gateway -- --ignored
+          cargo test --locked --all-features --lib remaining_quota_real_gateway -- --ignored
       - name: Retain the tested soonest-reset component
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: soonest-reset-component-${{ github.sha }}
-          path: ${{ runner.temp }}/soonest-reset-package/
+          path: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset/
           if-no-files-found: error
           retention-days: 14
 
