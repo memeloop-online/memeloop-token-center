@@ -61,6 +61,25 @@ async fn postgres_history_off_locked_export_does_not_stop_independent_sse_commit
         previous = Some(cursor);
     }
     gate.rollback().await.unwrap();
+    let moved = draft(now);
+    let moved_id = moved.request_id.clone();
+    let mut old_tx = db.pool.begin().await.unwrap();
+    let moved = moved.prepare(&mut old_tx).await.unwrap();
+    old_tx.commit().await.unwrap();
+    sqlx::query("UPDATE request_history_state SET mode='shadow' WHERE id=1")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut new_tx = db.pool.begin().await.unwrap();
+    assert!(
+        PreparedEventCapture::publish(&mut new_tx, Some(moved), now)
+            .await
+            .is_err()
+    );
+    new_tx.commit().await.unwrap();
+    let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM request_events WHERE request_id=$1),(SELECT COUNT(*) FROM request_event_locators WHERE request_id=$1)")
+        .bind(moved_id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(counts, (0, 0));
     db.close().await;
     isolated.cleanup().await;
 }
