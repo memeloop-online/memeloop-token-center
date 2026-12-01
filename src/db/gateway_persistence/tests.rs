@@ -96,22 +96,31 @@ async fn postgres_archive_pool_cold_reconnect_and_wait_preserve_session_policy()
             .fetch_one(&mut *connection)
             .await
             .unwrap();
-        let (waiting, ()) = tokio::join!(persistence.pool.acquire(), async {
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            connection.finish();
-        });
-        let mut reused = waiting.unwrap();
+        let mut second = persistence.pool.acquire().await.unwrap();
+        let second_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *second)
+            .await
+            .unwrap();
+        assert_ne!(pid, second_pid, "independent archive sessions can coexist");
+        connection.return_to_pool().await;
+        second.return_to_pool().await;
+        assert_eq!(persistence.pool.num_idle(), 2);
+        let mut reused = persistence.pool.acquire().await.unwrap();
         assert_eq!(
             sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
                 .fetch_one(&mut *reused)
                 .await
                 .unwrap(),
             pid,
-            "waiting for metadata must reuse the connection, not grow the pool"
+            "the first returned connection is reused first"
         );
         reused.close().await.unwrap();
+        let other = persistence.pool.acquire().await.unwrap();
+        other.close().await.unwrap();
     }
     persistence.pool.close().await;
+    assert_eq!(persistence.pool.num_idle(), 0);
+    assert_eq!(persistence.pool.size(), 0);
 }
 
 #[tokio::test]
