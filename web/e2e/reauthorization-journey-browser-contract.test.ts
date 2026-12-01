@@ -158,7 +158,7 @@ test('reauthorization saves its proxy in place, copies device codes, polls autom
       await page.clock.install();
       await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
       await page.addInitScript(value => localStorage.setItem('mtc-locale', value), locale);
-      let account = { id: 'reauthorization-fixture', name: 'reauthorize@example.org', tenant_external_id: 'fixture-a', driver: 'openai-codex', auth_kind: 'oauth', connection_method: 'oauth', status: 'active', credential_generation: 2, credential_expires_at: null, updated_at: 3, route_count: 0, config: { base_url: 'https://provider.example.invalid' }, can_reauthorize: true, can_update_transport_proxy: true, has_proxy: true, proxy_scheme: 'socks5h', proxy_remote_dns: true };
+      let account = { id: 'reauthorization-fixture', name: 'reauthorize@example.org', tenant_external_id: 'fixture-a', driver: 'openai-codex', auth_kind: 'oauth', connection_method: 'oauth', status: 'active', credential_generation: 2, credential_expires_at: null, created_at: 1, updated_at: 3, route_count: 0, config: { base_url: 'https://provider.example.invalid' }, can_reauthorize: true, can_update_transport_proxy: true, has_proxy: true, proxy_scheme: 'socks5h', proxy_remote_dns: true };
       let proxy = 'socks5h://10.0.0.8:1080';
       let selectionVersion = 0;
       let proxyId = 'exit-8';

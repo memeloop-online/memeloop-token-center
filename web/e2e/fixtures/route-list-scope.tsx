@@ -8,10 +8,10 @@ import '../../src/operator/operator.css';
 
 declare global { interface Window { routeListWrites: number } }
 window.routeListWrites = 0;
-const accounts = ['personal', 'team'].map(id => ({ id, tenant_external_id: 'fixture', name: id === 'personal' ? 'Kimi personal account' : 'Kimi team account', driver: 'kimi-oauth', status: 'active', config: {}, credential_generation: 1, created_at: 1, updated_at: 1 }));
+const accounts = ['personal', 'team'].map((id, index) => ({ id, tenant_external_id: 'fixture', name: id === 'personal' ? 'Kimi personal account' : 'Kimi team account', driver: 'kimi-oauth', status: 'active', config: {}, credential_generation: 1, created_at: 4 - index, updated_at: 4 }));
 accounts.push(
-  { ...accounts[0], id: '11111111-1111-4111-8111-111111111111', name: 'Shared subscription', config: { base_url: 'https://kimi.example.invalid' } },
-  { ...accounts[0], id: '22222222-2222-4222-8222-222222222222', name: 'Shared subscription', driver: 'http-json', config: { base_url: 'https://provider.example.invalid' } },
+  { ...accounts[0], id: '11111111-1111-4111-8111-111111111111', created_at: 2, name: 'Shared subscription', config: { base_url: 'https://kimi.example.invalid' } },
+  { ...accounts[0], id: '22222222-2222-4222-8222-222222222222', created_at: 1, name: 'Shared subscription', driver: 'http-json', config: { base_url: 'https://provider.example.invalid' } },
 );
 const groups = [
   { id: 'kimi-group', tenant_external_id: 'fixture', name: 'Kimi 模型组', member_ids: ['personal', 'team'], member_count: 2, created_at: 1, updated_at: 1 },
@@ -27,7 +27,7 @@ const routes = [
   { ...common, id: 'duplicate-kimi', public_model: 'terra-model-7770', upstream_account_ids: ['11111111-1111-4111-8111-111111111111'], candidate_upstream_account_ids: ['11111111-1111-4111-8111-111111111111'] },
   { ...common, id: 'duplicate-other', public_model: 'terra-model-other', upstream_account_ids: ['22222222-2222-4222-8222-222222222222'], candidate_upstream_account_ids: ['22222222-2222-4222-8222-222222222222'] },
   { ...common, id: 'missing-source', public_model: 'Missing source', upstream_account_ids: ['33333333-3333-4333-8333-333333333333'], candidate_upstream_account_ids: ['33333333-3333-4333-8333-333333333333'] },
-];
+].map((route, index, rows) => ({ ...route, created_at: rows.length - index, updated_at: rows.length }));
 window.fetch = async (input, init) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, location.origin);
   const method = init?.method ?? (input instanceof Request ? input.method : 'GET');

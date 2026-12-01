@@ -101,6 +101,7 @@ impl Drop for ResponseReadMemory<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn read_bounded_upstream(
     response: UpstreamResponse,
     maximum: usize,
