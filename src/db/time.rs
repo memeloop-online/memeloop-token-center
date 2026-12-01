@@ -14,7 +14,15 @@ pub fn unix_millis() -> i64 {
 }
 
 pub(crate) fn parse_rfc3339_millis(value: &str) -> Option<i64> {
-    parse_millis(value, &::time::format_description::well_known::Rfc3339)
+    let format = ::time::format_description::well_known::Rfc3339;
+    // The old parser represented second 60 as second 59 plus an extra
+    // second, retaining fractions. time clamps it to the preceding nanosecond.
+    if value.as_bytes().get(17..19) == Some(b"60") {
+        let mut normalized = value.to_owned();
+        normalized.replace_range(17..19, "59");
+        return parse_millis(&normalized, &format)?.checked_add(1_000);
+    }
+    parse_millis(value, &format)
 }
 
 pub(crate) fn parse_rfc2822_millis(value: &str) -> Option<i64> {
@@ -88,6 +96,20 @@ pub(crate) fn format_legacy_stats_day(epoch_day: i64) -> Option<String> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn rfc3339_millis_preserves_legacy_leap_second_fraction() {
+        for (input, expected) in [
+            ("2016-12-31T23:59:60Z", 1_483_228_800_000),
+            ("2016-12-31T23:59:60.500Z", 1_483_228_800_500),
+            ("2017-01-01T00:59:60.123456789+01:00", 1_483_228_800_123),
+            ("2016-12-31T18:59:60.999999999-05:00", 1_483_228_800_999),
+        ] {
+            assert_eq!(parse_rfc3339_millis(input), Some(expected), "{input}");
+        }
+        assert_eq!(parse_rfc3339_millis("2016-12-31T23:59:61Z"), None);
+        assert_eq!(parse_rfc3339_millis("2016-12-31T23:59:60.5"), None);
+    }
 
     #[test]
     fn utc_days_preserve_negative_epoch_midnight_and_leap_boundaries() {
