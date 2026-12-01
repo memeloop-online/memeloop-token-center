@@ -401,6 +401,7 @@ impl Database {
         crate::archive::CasArchiveObject,
         crate::archive::RawPublicationSettlement,
     ) {
+        let mut failures = 0;
         loop {
             let persisted: Result<_, AppError> = async {
                 let archive = self.body_archive()?;
@@ -452,8 +453,12 @@ impl Database {
             if let Ok(publication) = persisted {
                 return publication;
             }
-            tracing::warn!(request_id = %identity.request_id, "request object publication retained for retry");
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            let delay = crate::gateway_body::request_spool::source_retry_delay(
+                identity.request_id,
+                &mut failures,
+            );
+            tracing::warn!(request_id = %identity.request_id, failures, retry_ms = delay.as_millis() as u64, "request object publication retained for retry");
+            tokio::time::sleep(delay).await;
         }
     }
 

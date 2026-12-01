@@ -66,6 +66,15 @@ pub(crate) fn source_request_id(locator: &str) -> Option<uuid::Uuid> {
     request_body_staging_key(locator).map(|key| key.owner.id())
 }
 
+pub(crate) fn source_retry_delay(id: uuid::Uuid, failures: &mut u32) -> std::time::Duration {
+    *failures = failures.saturating_add(1);
+    // Keep the spread at the ceiling too: clamping the entire delay would
+    // make every long-running retry wake at exactly the same interval.
+    let delay = crate::archive_staging::cleanup_backoff_with_jitter(id, *failures);
+    let ceiling = 24_000 + (id.as_u128() % 6_001) as i64;
+    std::time::Duration::from_millis(delay.min(ceiling) as u64)
+}
+
 #[derive(Clone)]
 enum DurableRequestBodies {
     Archive(crate::archive::ArchiveStore),
@@ -531,6 +540,7 @@ impl RequestSpoolAdmission {
                 background_upload: !captured.durable_settled,
                 archive_ready: tokio::sync::Notify::new(),
                 source_dropped: AtomicBool::new(false),
+                stop_upload_retry: tokio::sync::Notify::new(),
             }),
             #[cfg(test)]
             read_count: self.read_count.clone(),
@@ -637,6 +647,7 @@ struct SharedBody {
     background_upload: bool,
     archive_ready: tokio::sync::Notify,
     source_dropped: AtomicBool,
+    stop_upload_retry: tokio::sync::Notify,
 }
 
 pub(crate) struct RequestSpool {
@@ -957,6 +968,7 @@ impl Drop for RequestSpool {
         if self.shared.archived.load(Ordering::Acquire) {
             return;
         }
+        self.shared.stop_upload_retry.notify_one();
         // Detach the writer. Aborting it lets a late PutObject land after the
         // delete and leave a body no request still owns.
         drop(
@@ -1113,6 +1125,8 @@ fn publish_durable(shared: &Arc<SharedBody>) {
         let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
         let upload = async {
             let retry_upload = async {
+                let id = source_request_id(&key).unwrap_or_else(uuid::Uuid::now_v7);
+                let mut failures = 0;
                 loop {
                     let result = match (&bytes, &carrier) {
                         (Some(bytes), _) => store.put(&key, bytes.clone()).await,
@@ -1129,7 +1143,11 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                     {
                         break false;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    tokio::select! {
+                        biased;
+                        _ = source.stop_upload_retry.notified() => break false,
+                        _ = tokio::time::sleep(source_retry_delay(id, &mut failures)) => {}
+                    }
                 }
             };
             let wrote = tokio::select! {
@@ -1214,18 +1232,12 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                                 match handoff_verified_request_source(&source, &database, &object) {
                                     Ok(()) => break,
                                     Err(error) => {
-                                        attempt = attempt.saturating_add(1);
                                         tracing::error!(request_id = %identity.request_id,
                                             error_category = error.diagnostic_category(),
                                             "request source durable handoff retains original owner");
-                                        let delay =
-                                            crate::archive_staging::cleanup_backoff_with_jitter(
-                                                identity.request_id,
-                                                attempt,
-                                            )
-                                            .min(30_000);
-                                        tokio::time::sleep(std::time::Duration::from_millis(
-                                            delay as u64,
+                                        tokio::time::sleep(source_retry_delay(
+                                            identity.request_id,
+                                            &mut attempt,
                                         ))
                                         .await;
                                     }
@@ -1327,6 +1339,20 @@ mod tests {
     use futures_util::stream;
 
     use super::*;
+
+    #[test]
+    fn source_retry_grows_and_stays_staggered_at_the_ceiling() {
+        let id = uuid::Uuid::from_u128(1);
+        let mut failures = 0;
+        let first = source_retry_delay(id, &mut failures);
+        let second = source_retry_delay(id, &mut failures);
+        assert!(first < second);
+        let mut failures = u32::MAX;
+        let capped = source_retry_delay(id, &mut failures);
+        assert!(second < capped && capped <= std::time::Duration::from_secs(30));
+        assert_ne!(capped, source_retry_delay(uuid::Uuid::nil(), &mut failures));
+        assert_eq!(failures, u32::MAX);
+    }
 
     fn file_count(directory: &Path) -> usize {
         std::fs::read_dir(directory).map_or(0, |entries| entries.count())
