@@ -254,6 +254,35 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+        let mut stale = pool.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *stale)
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1 FROM exact_import_receipts")
+            .fetch_all(&mut *stale)
+            .await
+            .unwrap();
+        assert!(
+            matches!(reserve_pending_import(&mut stale, Uuid::now_v7(), &authority, 2).await,
+            Err(AppError::Conflict(message)) if message == "exact import identity requires read committed")
+        );
+        stale.rollback().await.unwrap();
+        let mut stale = pool.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *stale)
+            .await
+            .unwrap();
+        let error = sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
+            .bind(Uuid::now_v7().to_string())
+            .execute(&mut *stale)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("25000")
+        );
+        stale.rollback().await.unwrap();
         let pending: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM exact_import_receipts WHERE state='pending'")
                 .fetch_one(&pool)
@@ -375,34 +404,6 @@ mod tests {
                 .is_err()
         );
         tx.rollback().await.unwrap();
-        let mut stale = pool.begin().await.unwrap();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *stale)
-            .await
-            .unwrap();
-        sqlx::query("SELECT 1 FROM exact_import_receipts")
-            .fetch_all(&mut *stale)
-            .await
-            .unwrap();
-        assert!(
-            reserve_pending_import(&mut stale, Uuid::now_v7(), &authority, 2)
-                .await
-                .is_err()
-        );
-        stale.rollback().await.unwrap();
-        let mut stale = pool.begin().await.unwrap();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *stale)
-            .await
-            .unwrap();
-        assert!(
-            sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
-                .bind(Uuid::now_v7().to_string())
-                .execute(&mut *stale)
-                .await
-                .is_err()
-        );
-        stale.rollback().await.unwrap();
         let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM exact_import_receipts WHERE state='pending' AND activated_at IS NULL")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(pending, 1);
