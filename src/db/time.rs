@@ -13,7 +13,6 @@ pub fn unix_millis() -> i64 {
     system_time_to_millis(SystemTime::now()).expect("system clock milliseconds fit i64")
 }
 
-/// A UTC calendar day; never a database driver date parameter.
 pub(crate) fn parse_rfc3339_millis(value: &str) -> Option<i64> {
     parse_millis(value, &::time::format_description::well_known::Rfc3339)
 }
@@ -28,12 +27,22 @@ fn parse_millis(value: &str, format: &impl ::time::parsing::Parsable) -> Option<
 }
 
 pub(crate) fn format_rfc3339_millis(value: i64) -> Option<String> {
-    ::time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(value) * 1_000_000)
-        .ok()?
-        .format(&::time::format_description::well_known::Rfc3339)
-        .ok()
+    let at =
+        ::time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(value) * 1_000_000).ok()?;
+    let prefix = at
+        .format(::time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second]"
+        ))
+        .ok()?;
+    let millis = at.millisecond();
+    Some(if millis == 0 {
+        format!("{prefix}+00:00")
+    } else {
+        format!("{prefix}.{millis:03}+00:00")
+    })
 }
 
+/// A UTC calendar day; never a database driver date parameter.
 pub type UtcDay = ::time::Date;
 
 pub(crate) fn utc_day_from_millis(millis: i64) -> Option<UtcDay> {
