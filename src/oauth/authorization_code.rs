@@ -160,6 +160,7 @@ struct RefreshState {
 pub struct LegacyCredentialMapping {
     pub schema: String,
     pub oauth_driver: String,
+    pub provider_driver: String,
     pub identity_pointer: String,
     pub original_client: ClientConfig,
     pub original_refresh_url: String,
@@ -1323,6 +1324,7 @@ mod tests {
     fn legacy_mapping_requires_exact_original_client_and_endpoint() {
         use crate::provider::{AuthorizationCodeContribution, OAuthPublicClient};
         let mut setup = input("https://provider.example/token".into());
+        setup.client.client_secret = None;
         setup.adapter.authorization_code = Some(AuthorizationCodeContribution {
             client_default: Some(OAuthPublicClient {
                 client_id: setup.client.client_id.clone(),
@@ -1351,6 +1353,7 @@ mod tests {
         let mut mapping = LegacyCredentialMapping {
             schema: "legacy-fixture-v1".into(),
             oauth_driver: "legacy-fixture".into(),
+            provider_driver: "legacy-fixture-provider".into(),
             identity_pointer: "/account_id".into(),
             original_client: setup.client.clone(),
             original_refresh_url: setup.adapter.refresh_url.clone(),

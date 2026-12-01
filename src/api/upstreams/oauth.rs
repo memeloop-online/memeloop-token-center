@@ -1064,7 +1064,10 @@ async fn refresh_managed_upstream_oauth_impl(
                         && let Some(settings) = &adapter.authorization_code
                     {
                         for mapping in &settings.legacy_credentials {
-                            if mapping.oauth_driver == driver {
+                            if mapping.oauth_driver == driver
+                                && mapping.provider_driver == account.driver
+                                && mapping.original_refresh_url == refresh_url
+                            {
                                 candidates.push((adapter, mapping));
                             }
                         }
