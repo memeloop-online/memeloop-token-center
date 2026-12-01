@@ -548,9 +548,10 @@ async fn registry_fetch_through_socks(authenticated: bool, accepted: bool) {
 #[tokio::test]
 async fn pulls_from_mock_registry_and_atomically_installs() {
     let (_server, _temporary, artifact) = mock_artifact("plugin.json", &plugin_json()).await;
-    let installed = install_plugin_oci_with_verifier(&artifact.options, &AcceptSignature, true)
-        .await
-        .expect("install plugin");
+    let (installed, verified_artifact) =
+        install_plugin_oci_with_verified_result(&artifact.options, &AcceptSignature, true)
+            .await
+            .expect("install plugin");
     assert_eq!(
         (installed.id.as_str(), installed.version.as_str()),
         ("oci-test", "1.0.0")
@@ -570,7 +571,7 @@ async fn pulls_from_mock_registry_and_atomically_installs() {
     assert_eq!(receipt["digest"], installed.digest);
     assert_eq!(receipt.as_object().unwrap().len(), 4);
     assert!(
-        installed.verified_artifact.is_none(),
+        verified_artifact.is_none(),
         "a v1 receipt is not keyless evidence"
     );
     assert!(
