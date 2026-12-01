@@ -1058,14 +1058,58 @@ async fn refresh_managed_upstream_oauth_impl(
                 .await?
             }
             crate::oauth::claude::OAUTH_DRIVER => {
-                crate::oauth::claude::refresh_claude_credential(
-                    &state.http,
-                    &credential,
-                    unix_millis(),
-                    state.config.allow_oauth_loopback,
-                    &request_guard,
-                )
-                .await?
+                let mut candidates = Vec::new();
+                for provider in state.providers.list() {
+                    if let Some(adapter) = &provider.oauth_adapter
+                        && let Some(settings) = &adapter.authorization_code
+                    {
+                        for mapping in &settings.legacy_credentials {
+                            if mapping.oauth_driver == driver {
+                                candidates.push((adapter, mapping));
+                            }
+                        }
+                    }
+                }
+                if candidates.len() > 1 {
+                    return Err(AppError::Conflict(
+                        "Multiple plugin legacy OAuth claims; reconnect this account".into(),
+                    ));
+                }
+                if let Some((adapter, mapping)) = candidates.first() {
+                    let adopted =
+                        if crate::oauth::authorization_code::validate_installed_contribution(
+                            &credential,
+                            adapter,
+                        )
+                        .is_ok()
+                        {
+                            credential.clone()
+                        } else {
+                            crate::oauth::authorization_code::adopt_legacy_credential(
+                                &credential,
+                                adapter,
+                                mapping,
+                            )?
+                        };
+                    crate::oauth::authorization_code::refresh(
+                        &state.http,
+                        &adopted,
+                        adapter,
+                        unix_millis(),
+                        state.config.allow_oauth_loopback,
+                        &request_guard,
+                    )
+                    .await?
+                } else {
+                    crate::oauth::claude::refresh_claude_credential(
+                        &state.http,
+                        &credential,
+                        unix_millis(),
+                        state.config.allow_oauth_loopback,
+                        &request_guard,
+                    )
+                    .await?
+                }
             }
             crate::oauth::copilot::OAUTH_DRIVER => {
                 crate::oauth::copilot::refresh_copilot_credential(
