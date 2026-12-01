@@ -56,6 +56,10 @@ test('GitHub release assets contain raw binaries, runnable archives, checksums, 
     mkdirSync(join(input, 'third-party-licenses'));
     writeFileSync(join(input, 'third-party-licenses/cosign-LICENSE'), 'Apache-2.0\n');
     writeFileSync(join(input, 'third-party-licenses/rust_decimal-LICENSE'), 'MIT\n');
+    writeFileSync(join(input, 'third-party-licenses/object_store-LICENSE'), 'object_store-LICENSE');
+    writeFileSync(join(input, 'third-party-licenses/object_store-NOTICE'), 'object_store-NOTICE');
+    writeFileSync(join(input, 'third-party-licenses/humantime-duration-LICENSE-APACHE'), 'humantime-duration-LICENSE-APACHE');
+    writeFileSync(join(input, 'third-party-licenses/humantime-duration-LICENSE-MIT'), 'humantime-duration-LICENSE-MIT');
     writeFileSync(join(input, 'release-service-input.json'), JSON.stringify({ schema_version: 2, revision }));
 
     for (const scope of ['service', 'plugin-installer']) {
@@ -79,6 +83,12 @@ test('GitHub release assets contain raw binaries, runnable archives, checksums, 
     assert.match(serviceListing, /bin\/memeloop-token-center$/m);
     assert.match(serviceListing, /share\/web\/index\.html$/m);
     assert.match(serviceListing, /third-party-licenses\/cosign-LICENSE$/m);
+    const installerListing = run('tar', ['-tzf', join(output, `install-plugin-oci-${releaseVersion}-linux-amd64.tar.gz`)]);
+    for (const name of ['object_store-LICENSE', 'object_store-NOTICE', 'humantime-duration-LICENSE-APACHE', 'humantime-duration-LICENSE-MIT']) {
+      for (const listing of [serviceListing, installerListing]) {
+        assert.ok(listing.split('\n').some((entry) => entry.endsWith(`/third-party-licenses/${name}`)), name);
+      }
+    }
     const sums = readFileSync(join(output, 'SHA256SUMS'), 'utf8');
     assert.match(sums, /memeloop-token-center-linux-amd64$/m);
     assert.doesNotMatch(sums, /SHA256SUMS|RELEASE\.md/);

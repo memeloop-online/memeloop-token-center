@@ -265,6 +265,17 @@ jobs:
       - name: Verify durable archive RSS harness contract
         run: node --test tests/load/test-durable-archive-memory.ts
       - run: cargo fmt --all -- --check
+      - name: Verify object-store SigV4 and presigning against upstream golden vectors
+        run: |
+          # Path dependencies do not resolve their own dev dependencies in the
+          # product lock. Exercise the upstream tests in a standalone copy.
+          cp -R vendor/object_store "$RUNNER_TEMP/object-store-vectors"
+          manifest="$RUNNER_TEMP/object-store-vectors/Cargo.toml"
+          cargo generate-lockfile --manifest-path "$manifest"
+          cargo test --locked --manifest-path "$manifest" --features aws --lib aws::credential::tests::test_sign_with_
+          cargo test --locked --manifest-path "$manifest" --features aws --lib aws::credential::tests::signed_get_url
+      - name: Verify historical receipt hashing and timestamp precision
+        run: cargo test --locked --all-features --lib receipt_version_retains_historical_utc_timestamp_bytes
       - name: Verify request history capture, replay, migration and isolated ClickHouse reads
         env:
           MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
@@ -929,10 +940,25 @@ jobs:
           context: .
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64
-          outputs: type=cacheonly
+          load: true
+          tags: release-license-contract:${{ matrix.cache_scope }}
           build-contexts: |
             release-input=${{ runner.temp }}/release-service-input
           cache-from: type=gha,scope=${{ matrix.cache_scope }}
+
+      - name: Verify licenses in the final image filesystem
+        env:
+          IMAGE: release-license-contract:${{ matrix.cache_scope }}
+        run: |
+          set -euo pipefail
+          container=$(docker create "$IMAGE")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir "$RUNNER_TEMP/final-licenses"
+          docker cp "$container:/usr/share/licenses/memeloop-token-center/third-party/." "$RUNNER_TEMP/final-licenses"
+          for name in object_store-LICENSE object_store-NOTICE humantime-duration-LICENSE-APACHE humantime-duration-LICENSE-MIT; do
+            test -s "$RUNNER_TEMP/final-licenses/$name"
+            cmp "$RUNNER_TEMP/release-service-input/third-party-licenses/$name" "$RUNNER_TEMP/final-licenses/$name"
+          done
 
   publish-ghcr:
     if: >-

@@ -37,11 +37,7 @@ fn plugin_id() -> &'static str {
 }
 
 fn credits(now: i64, ahead: i64, count: i64) -> Value {
-    let timestamp = |time| {
-        chrono::DateTime::from_timestamp_millis(time)
-            .unwrap()
-            .to_rfc3339()
-    };
+    let timestamp = |time| crate::db::format_rfc3339_millis(time).unwrap();
     let mut entries = vec![
         json!({"id":"target-credit","reset_type":"codex_rate_limits","status":"available","granted_at":timestamp(now-3_600_000),"expires_at":timestamp(now+ahead)}),
     ];
