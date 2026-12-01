@@ -880,7 +880,11 @@ impl RequestSpool {
                 .load(Ordering::Acquire);
         if publish {
             publish_durable(&self.shared, None);
-            if let Ok(lease) = self.shared.lease.lock()
+            // The eviction queue can only evict SharedBody::body. Production
+            // carriers store their allocations separately; enqueuing a Weak
+            // here only pins the backing Arc allocation after the last owner.
+            if self.shared.carrier.is_none()
+                && let Ok(lease) = self.shared.lease.lock()
                 && let Ok(mut residents) = lease.usage.residents.lock()
             {
                 residents.push_back(Arc::downgrade(&self.shared));
@@ -1833,6 +1837,27 @@ mod tests {
         assert_eq!(spool.read_all().await.unwrap(), body);
         assert_eq!(store.reads.load(Ordering::Acquire), 1);
         assert_eq!(file_count(directory.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn carrier_uploads_never_accumulate_unreclaimable_resident_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let admission = RequestSpoolAdmission::new(directory.path().to_owned())
+            .with_memory_store(MemoryObjectStore::new());
+        let budget = crate::gateway_body::memory::ProxyMemoryBudget::new(512 * 1024);
+        for _ in 0..64 {
+            let memory = budget.reservation();
+            let source = admission
+                .capture_with_memory(Body::from("small"), 5, Some(5), Some(&memory), 0, None)
+                .await
+                .unwrap();
+            assert!(source.carrier().is_some());
+            assert_eq!(source.read_all().await.unwrap().as_ref(), b"small");
+            assert!(source.upload_outcome().await);
+            drop(source);
+        }
+        admission.drain_uploads().await;
+        assert!(admission.usage.residents.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
