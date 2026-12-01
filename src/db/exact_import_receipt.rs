@@ -77,6 +77,14 @@ pub(crate) async fn lock_request_identity(
     request_id: &str,
 ) -> Result<(), AppError> {
     if tx.as_mut().backend_name() == "PostgreSQL" {
+        let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
+            .fetch_one(&mut **tx)
+            .await?;
+        if isolation != "read committed" {
+            return Err(AppError::Conflict(
+                "exact import identity requires read committed".into(),
+            ));
+        }
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 473193862749))")
             .bind(request_id)
             .execute(&mut **tx)
@@ -182,12 +190,34 @@ mod tests {
                 .execute(&p)
                 .await
         });
+        let p = pool.clone();
+        let rid = authority.request_id.to_string();
+        let mut unlinked = tokio::spawn(async move {
+            sqlx::query(
+                "INSERT INTO session_archive_unlinked_requests(archive_request_id) VALUES($1)",
+            )
+            .bind(rid)
+            .execute(&p)
+            .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut unlinked)
+                .await
+                .is_err()
+        );
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), &mut b)
                 .await
                 .is_err()
         );
         a.commit().await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), unlinked)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(3), b)
                 .await
@@ -308,6 +338,29 @@ mod tests {
                 .is_err()
         );
         tx.rollback().await.unwrap();
+        assert!(
+            sqlx::query(
+                "INSERT INTO session_archive_unlinked_requests(archive_request_id) VALUES($1)"
+            )
+            .bind(authority.request_id.to_string())
+            .execute(&pool)
+            .await
+            .is_err()
+        );
+        sqlx::query(
+            "INSERT INTO session_archive_unlinked_requests(archive_request_id) VALUES('different')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(sqlx::query("UPDATE session_archive_unlinked_requests SET archive_request_id=$1 WHERE archive_request_id='different'")
+            .bind(authority.request_id.to_string()).execute(&pool).await.is_err());
+        sqlx::query(
+            "DELETE FROM session_archive_unlinked_requests WHERE archive_request_id='different'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let mut native_first = authority.clone();
         native_first.request_id = Uuid::now_v7();
         sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
@@ -322,6 +375,34 @@ mod tests {
                 .is_err()
         );
         tx.rollback().await.unwrap();
+        let mut stale = pool.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *stale)
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1 FROM exact_import_receipts")
+            .fetch_all(&mut *stale)
+            .await
+            .unwrap();
+        assert!(
+            reserve_pending_import(&mut stale, Uuid::now_v7(), &authority, 2)
+                .await
+                .is_err()
+        );
+        stale.rollback().await.unwrap();
+        let mut stale = pool.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *stale)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
+                .bind(Uuid::now_v7().to_string())
+                .execute(&mut *stale)
+                .await
+                .is_err()
+        );
+        stale.rollback().await.unwrap();
         let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM exact_import_receipts WHERE state='pending' AND activated_at IS NULL")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(pending, 1);

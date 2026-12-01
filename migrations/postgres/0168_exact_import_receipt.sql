@@ -15,6 +15,9 @@ CREATE TABLE exact_import_receipts (
 -- The native locator and imported identity share one serialization domain.
 CREATE FUNCTION guard_native_exact_import_identity() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'exact import identity requires read committed' USING ERRCODE = '25000';
+    END IF;
     PERFORM pg_advisory_xact_lock(hashtextextended(NEW.id, 473193862749));
     IF EXISTS (SELECT 1 FROM exact_import_receipts WHERE request_id = NEW.id) THEN
         RAISE EXCEPTION 'request identity is reserved for archive import' USING ERRCODE = '23505';
@@ -25,3 +28,22 @@ $$;
 CREATE TRIGGER request_locator_exact_import_guard
 BEFORE INSERT ON request_record_locators
 FOR EACH ROW EXECUTE FUNCTION guard_native_exact_import_identity();
+
+CREATE FUNCTION guard_unlinked_exact_import_identity() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'exact import identity requires read committed' USING ERRCODE = '25000';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended(NEW.archive_request_id, 473193862749));
+    IF EXISTS (SELECT 1 FROM exact_import_receipts WHERE request_id = NEW.archive_request_id) THEN
+        RAISE EXCEPTION 'request identity is reserved for archive import' USING ERRCODE = '23505';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER unlinked_exact_import_insert_guard
+BEFORE INSERT ON session_archive_unlinked_requests
+FOR EACH ROW EXECUTE FUNCTION guard_unlinked_exact_import_identity();
+CREATE TRIGGER unlinked_exact_import_update_guard
+BEFORE UPDATE OF archive_request_id ON session_archive_unlinked_requests
+FOR EACH ROW EXECUTE FUNCTION guard_unlinked_exact_import_identity();

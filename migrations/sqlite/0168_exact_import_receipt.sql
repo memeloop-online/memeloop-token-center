@@ -18,3 +18,16 @@ WHEN EXISTS (SELECT 1 FROM exact_import_receipts WHERE request_id = NEW.id)
 BEGIN
     SELECT RAISE(ABORT, 'request identity is reserved for archive import');
 END;
+
+CREATE TRIGGER unlinked_exact_import_insert_guard
+BEFORE INSERT ON session_archive_unlinked_requests
+WHEN EXISTS (SELECT 1 FROM exact_import_receipts WHERE request_id = NEW.archive_request_id)
+BEGIN
+    SELECT RAISE(ABORT, 'request identity is reserved for archive import');
+END;
+CREATE TRIGGER unlinked_exact_import_update_guard
+BEFORE UPDATE OF archive_request_id ON session_archive_unlinked_requests
+WHEN EXISTS (SELECT 1 FROM exact_import_receipts WHERE request_id = NEW.archive_request_id)
+BEGIN
+    SELECT RAISE(ABORT, 'request identity is reserved for archive import');
+END;
