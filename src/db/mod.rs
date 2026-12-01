@@ -110,6 +110,7 @@ pub use routing::egress;
 mod object_bodies;
 mod rows;
 mod session_analytics;
+mod session_archive_anchor;
 mod session_reading;
 mod session_reading_lifecycle;
 pub(crate) use session_reading_lifecycle::merge_session_reading_in_transaction;
