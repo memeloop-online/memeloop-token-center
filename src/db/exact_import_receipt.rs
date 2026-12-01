@@ -295,7 +295,12 @@ mod tests {
     #[tokio::test]
     async fn sqlite_pending_import_and_native_identity_exclude_each_other() {
         sqlx::any::install_default_drivers();
-        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("exact-import.db").display()
+        );
+        let db = Database::connect(&url).await.unwrap();
         db.migrate().await.unwrap();
         let pool = db.pool.clone();
         let mut catalog = pool.acquire().await.unwrap();
