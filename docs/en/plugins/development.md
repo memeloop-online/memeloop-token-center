@@ -1,6 +1,6 @@
 # Plugin development
 
-The [plugin repository](https://github.com/memeloop-online/memeloop-token-center-example-plugins) owns example sources, builds, packaging, and signing. Host CI runs compatibility tests on prebuilt packages pinned by OCI digest in `.github/workflows/ci.yml`. It checks out only fixtures listed in `.github/actions/checkout-plugin-examples/action.yml` at the revision recorded there. The policy WAT is a template for synthetic host ABI tests; plugin CI verifies and publishes the real component.
+The [plugin repository](https://github.com/memeloop-online/memeloop-token-center-example-plugins) owns example sources, builds, packaging, and signing. Host CI runs compatibility tests on prebuilt packages pinned by OCI digest in `.github/workflows/ci.yml`. It checks out only fixtures listed in `.github/actions/checkout-plugin-examples/action.yml` at the revision recorded there. The host keeps its synthetic ABI template in `tests/fixtures/host-policy-abi.wat`. Plugin CI verifies and publishes the real component.
 
 This page covers the minimum end-to-end loop for an MTC plugin: implement WIT exports → write `plugin.json` → package and sign as OCI → submit it to the deployment's release process. The authoritative interface is [token-center.wit](https://github.com/memeloop-online/memeloop-token-center/blob/master/wit/token-center.wit) (current package version `memeloop:token-center@0.2.0`) and the [manifest schema](https://github.com/memeloop-online/memeloop-token-center/blob/master/schemas/plugin-manifest.schema.json).
 
