@@ -43,15 +43,20 @@ jobs:
       - name: Install Chromium for bounded browser contracts
         if: github.event_name == 'workflow_dispatch'
         run: npx playwright install --with-deps chromium
-      - name: Verify fixed complete control-list consumer contracts
+      - name: Verify affected paged fixture contracts only
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "806f780b0c2b5b480ee1a62ed7a1390340096d23"
-          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-reporter=tap e2e/control-list-pages-contract.test.ts e2e/model-route-loading-contract.test.ts e2e/operator-overview-drilldown-browser-contract.test.ts e2e/typed-filter-builder-contract.test.ts e2e/operator-entry-client-key-contract.test.ts e2e/operator-login-cycle-browser-contract.test.ts e2e/operator-credential-workspace-contract.test.ts e2e/route-loading-contract.test.ts e2e/provider-model-catalog-browser-contract.test.ts 2>&1 | tee session-detail-contract.log
-          grep -Fx '# tests 45' session-detail-contract.log
-          grep -Fx '# pass 45' session-detail-contract.log
-          grep -Fx '# fail 0' session-detail-contract.log
-          grep -Fx '# skipped 0' session-detail-contract.log
+          test "$(git rev-parse HEAD)" = "624d7da67144d87dec7ca3bbfb65886f351754e5"
+          mkdir -p fixture-contract-logs
+          result=0
+          for file in e2e/form-journey-browser-contract.test.ts e2e/form-mobile-navigation-browser-contract.test.ts e2e/form-workspace-lifecycle-browser-contract.test.ts e2e/kimi-account-workspace-browser-contract.test.ts e2e/kimi-device-browser-contract.test.ts e2e/managed-model-sync-browser-contract.test.ts e2e/native-oauth-proxy-browser-contract.test.ts e2e/operator-routing-contract.test.ts e2e/provider-edit-real-shapes-browser-contract.test.ts e2e/provider-proxy-draft-browser-contract.test.ts e2e/reauthorization-journey-browser-contract.test.ts e2e/route-delete-browser-contract.test.ts e2e/route-form-scope-browser-contract.test.ts e2e/route-list-scope-browser-contract.test.ts e2e/route-model-entry-browser-contract.test.ts e2e/shared-controls-browser-contract.test.ts e2e/transport-proxy-groups-browser-contract.test.ts e2e/upstream-notes-browser-contract.test.ts; do
+            name=$(basename "$file" .test.ts)
+            MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-reporter=tap "$file" 2>&1 | tee "fixture-contract-logs/$name.log" || result=1
+            grep -Ex '# tests [1-9][0-9]*' "fixture-contract-logs/$name.log" || result=1
+            grep -Fx '# fail 0' "fixture-contract-logs/$name.log" || result=1
+            grep -Fx '# skipped 0' "fixture-contract-logs/$name.log" || result=1
+          done
+          exit "$result"
       - name: Retain actual browser evidence
         if: always() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
@@ -59,6 +64,6 @@ jobs:
           name: operator-ui-${{ inputs.contract }}-${{ inputs.source_revision }}
           path: |
             web/e2e-artifacts/
-            web/session-detail-contract.log
+            web/fixture-contract-logs/
           retention-days: 7
           if-no-files-found: warn
