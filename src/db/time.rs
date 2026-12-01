@@ -79,7 +79,7 @@ pub(crate) fn format_utc_day(day: UtcDay, compact: bool) -> Option<String> {
     } else {
         "[year sign:automatic]-[month]-[day]"
     };
-    let description = ::time::format_description::parse(pattern).ok()?;
+    let description = ::time::format_description::parse_borrowed::<1>(pattern).ok()?;
     day.format(&description).ok()
 }
 
