@@ -46,13 +46,14 @@ jobs:
       - name: Verify affected paged fixture contracts only
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "624d7da67144d87dec7ca3bbfb65886f351754e5"
+          test "$(git rev-parse HEAD)" = "94589f8268681962300cbeea20c1cc0e5c2eaf68"
           mkdir -p fixture-contract-logs
           result=0
-          for file in e2e/form-journey-browser-contract.test.ts e2e/form-mobile-navigation-browser-contract.test.ts e2e/form-workspace-lifecycle-browser-contract.test.ts e2e/kimi-account-workspace-browser-contract.test.ts e2e/kimi-device-browser-contract.test.ts e2e/managed-model-sync-browser-contract.test.ts e2e/native-oauth-proxy-browser-contract.test.ts e2e/operator-routing-contract.test.ts e2e/provider-edit-real-shapes-browser-contract.test.ts e2e/provider-proxy-draft-browser-contract.test.ts e2e/reauthorization-journey-browser-contract.test.ts e2e/route-delete-browser-contract.test.ts e2e/route-form-scope-browser-contract.test.ts e2e/route-list-scope-browser-contract.test.ts e2e/route-model-entry-browser-contract.test.ts e2e/shared-controls-browser-contract.test.ts e2e/transport-proxy-groups-browser-contract.test.ts e2e/upstream-notes-browser-contract.test.ts; do
+          for file in e2e/provider-proxy-draft-browser-contract.test.ts; do
             name=$(basename "$file" .test.ts)
             MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-reporter=tap "$file" 2>&1 | tee "fixture-contract-logs/$name.log" || result=1
-            grep -Ex '# tests [1-9][0-9]*' "fixture-contract-logs/$name.log" || result=1
+            grep -Fx '# tests 6' "fixture-contract-logs/$name.log" || result=1
+            grep -Fx '# pass 6' "fixture-contract-logs/$name.log" || result=1
             grep -Fx '# fail 0' "fixture-contract-logs/$name.log" || result=1
             grep -Fx '# skipped 0' "fixture-contract-logs/$name.log" || result=1
           done
