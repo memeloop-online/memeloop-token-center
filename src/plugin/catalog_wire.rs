@@ -260,3 +260,49 @@ fn external_package_same_parser() {
     changed.push(b' ');
     assert!(Declaration::parse(&changed, digest).is_err());
 }
+
+#[test]
+fn generic_boundaries_and_order() {
+    let declaration = load(&fixture("/catalog", "/models", "image")).unwrap();
+    let parse = |v: Value| declaration.project(&serde_json::to_vec(&v).unwrap());
+    assert_eq!(
+        parse(json!({"models":{"image𐀀":{},"image\u{e000}":{}}})).unwrap(),
+        vec![
+            json!({"id":"image\u{e000}","protocol":"generation"}),
+            json!({"id":"image𐀀","protocol":"generation"})
+        ]
+    );
+    let mut models = serde_json::Map::new();
+    for i in 0..4096 {
+        models.insert(format!("text{i}"), Value::Null);
+    }
+    assert!(parse(json!({"models":models})).unwrap().is_empty());
+    models.insert("extra".into(), Value::Null);
+    assert!(parse(json!({"models":models})).is_err());
+    let mut models = serde_json::Map::new();
+    models.insert(format!("image{}", "a".repeat(195)), Value::Null);
+    models.insert(format!("image{}", "a".repeat(196)), Value::Null);
+    models.insert(format!("image{}", "😀".repeat(49)), Value::Null);
+    assert_eq!(parse(json!({"models":models})).unwrap().len(), 1);
+    let prefix = "{\"models\":{\"image\":{}},\"padding\":\"";
+    let mut bytes = format!("{prefix}{}\"}}", "x".repeat(1048576 - prefix.len() - 2)).into_bytes();
+    assert_eq!(declaration.project(&bytes).unwrap().len(), 1);
+    bytes.push(b' ');
+    assert!(declaration.project(&bytes).is_err());
+    let mut other = fixture("/other", "/entries", "render");
+    other["response"]["max_bytes"] = json!(100);
+    other["response"]["max_entries_before_filter"] = json!(1);
+    other["response"]["max_id_utf8_bytes"] = json!(10);
+    other["response"]["protocol"] = json!("responses");
+    let other = load(&other).unwrap();
+    assert_eq!(
+        other.project(br#"{"entries":{"render":{}}}"#).unwrap(),
+        vec![json!({"id":"render","protocol":"responses"})]
+    );
+    assert!(
+        other
+            .project(br#"{"entries":{"render":{},"text":{}}}"#)
+            .is_err()
+    );
+    assert!(other.project(&vec![b' '; 101]).is_err());
+}
