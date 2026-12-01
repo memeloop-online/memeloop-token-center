@@ -2,6 +2,62 @@ use super::*;
 use futures_util::StreamExt;
 
 #[tokio::test]
+async fn discarded_response_does_not_advance_stage_while_standby_headers_are_pending() {
+    let primary = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(429))
+        .expect(1)
+        .mount(&primary)
+        .await;
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let standby = axum::Router::new().route("/v1/chat/completions",axum::routing::post({
+        let entered = entered.clone();
+        let release = release.clone();
+        move || async move {
+            entered.notify_one();
+            release.notified().await;
+            axum::Json(json!({"id":"standby","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, standby).await.unwrap() });
+    let fixture = resilient_route_fixture("stage-failover", &[(primary.uri(), 0), (uri, 10)]).await;
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            send_resilient_chat(&fixture, Some("stage-failover"), false),
+            async {
+                entered.notified().await;
+                fixture.state.routing_persistence.drain_for_test().await;
+                let rows = fixture
+                    .state
+                    .db
+                    .list_requests(fixture.key_id, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].in_flight_stage.as_deref(),
+                    Some("upstream_response_headers")
+                );
+                assert!(rows[0].completed_at.is_none());
+                release.notify_one();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    primary.verify().await;
+    server.abort();
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn blocked_stage_write_does_not_delay_headers_first_chunk_or_eof() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("PostgreSQL required");
