@@ -772,7 +772,7 @@ struct OriginalAdmission {
     target: CaptureTarget,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CaptureTarget {
     Response,
     DiscardedAttempt(crate::archive::RawResponseAttempt),
@@ -842,7 +842,7 @@ impl CaptureTarget {
             }
         }
     }
-    async fn publish(
+    pub(crate) async fn publish(
         self,
         archive: &crate::archive::ArchiveStore,
         identity: ArchiveSpoolIdentity,
@@ -1034,7 +1034,7 @@ impl ResponseArchiveProducer {
                 )
                 .await
                 {
-                    Ok(WriterOutcome::Sealed) => Ok(()),
+                    Ok(WriterOutcome::Sealed | WriterOutcome::Transferred) => Ok(()),
                     // The writer owns cancellation even when begin commits
                     // after its producer disappears. A successful gap fence
                     // is not a failed database operation.
@@ -1382,6 +1382,7 @@ impl ResponseArchiveWriter {
 #[derive(Debug, PartialEq, Eq)]
 enum WriterOutcome {
     Sealed,
+    Transferred,
     Abandoned,
 }
 
@@ -1440,7 +1441,7 @@ async fn stage_captured_response(
     let locator = format!(
         "{}/carrier-{}",
         staging.canonical_prefix(),
-        uuid::Uuid::now_v7()
+        staging.attempt_id
     );
     let owner = crate::archive::CarrierObjectOwner::from_identity(
         staging,
@@ -1548,36 +1549,77 @@ async fn run_response_archive_writer(
     let source = captured.source;
     let publication_started = std::time::Instant::now();
     let mut publication_attempt = 0_u64;
-    let reconcile_or_back_off = |attempt: u64| {
-        let archive = &state.archive;
-        let database = &state.db;
-        let source = &source;
-        async move {
-            let delay = crate::archive_staging::cleanup_backoff_with_jitter(
-                identity.request_id,
-                attempt.min(u32::MAX as u64) as u32,
-            )
-            .min(30_000);
-            let delay = std::time::Duration::from_millis(delay as u64);
-            if !database.is_source_shutdown_requested() {
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => return None,
-                    _ = database.source_shutdown_requested() => {}
+    let reconcile_or_back_off =
+        |attempt: u64, candidate: Option<crate::archive::CasArchiveObject>| {
+            let archive = &state.archive;
+            let database = &state.db;
+            let source = &source;
+            async move {
+                let delay = crate::archive_staging::cleanup_backoff_with_jitter(
+                    identity.request_id,
+                    attempt.min(u32::MAX as u64) as u32,
+                )
+                .min(30_000);
+                let delay = std::time::Duration::from_millis(delay as u64);
+                if !database.is_source_shutdown_requested() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => return None,
+                        _ = database.source_shutdown_requested() => {}
+                    }
                 }
+                let mut acknowledged = None;
+                if let Ok(Some(object)) = target
+                    .confirmed_original(archive, identity, source.len(), source.digest())
+                    .await
+                {
+                    acknowledged = Some(object);
+                }
+                if acknowledged.is_none()
+                    && let Some(object) = candidate
+                    && object.size_bytes == source.len()
+                    && object.blake3_digest == source.digest()
+                {
+                    let receipt = crate::archive::request_source_recovery::SourceReceipt {
+                        version: 1,
+                        tenant_id: identity.tenant_id,
+                        request_id: identity.request_id,
+                        reservation_id: identity.reservation_id,
+                        response: Some(target),
+                        object: object.clone(),
+                        staged_locator: String::new(),
+                        cleanup_attempt: None,
+                    };
+                    if archive.acknowledge_source_receipt(&receipt).await.is_ok() {
+                        acknowledged = Some(object);
+                    }
+                }
+                if let Some(object) = acknowledged {
+                    if source.sealed_staged_reference().is_none() {
+                        let key = captured.staging;
+                        let owner = crate::archive::CarrierObjectOwner::from_identity(
+                            key,
+                            format!("{}/carrier-{}", key.canonical_prefix(), key.attempt_id),
+                            source.len(),
+                            source.digest().to_owned(),
+                        );
+                        if let Ok(owner) = owner
+                            && archive.release_carrier_object(&owner).await.is_err()
+                        {
+                            tokio::time::sleep(delay).await;
+                            return None;
+                        }
+                    }
+                    if source
+                        .handoff_verified_publication(archive.clone(), object.clone())
+                        .is_ok()
+                    {
+                        return Some(object);
+                    }
+                }
+                tokio::time::sleep(delay).await;
+                None
             }
-            if let Ok(Some(object)) = target
-                .confirmed_original(archive, identity, source.len(), source.digest())
-                .await
-                && source
-                    .handoff_verified_publication(archive.clone(), object.clone())
-                    .is_ok()
-            {
-                return Some(object);
-            }
-            tokio::time::sleep(delay).await;
-            None
-        }
-    };
+        };
     let (staged, staging_owner) = loop {
         let staged_attempt = async {
             let _upload_memory = if memory._archive_permit.is_none() {
@@ -1608,8 +1650,20 @@ async fn run_response_archive_writer(
                     attempt = publication_attempt,
                     elapsed_ms = publication_started.elapsed().as_millis() as u64,
                     "complete carrier source awaits object storage publication");
-                if reconcile_or_back_off(publication_attempt).await.is_some() {
-                    return Ok(WriterOutcome::Sealed);
+                let expected = crate::archive::StagedArchiveObject {
+                    object_locator: format!("{}/body.json", captured.staging.canonical_prefix()),
+                    size_bytes: source.len(),
+                    blake3_digest: source.digest().to_owned(),
+                };
+                let candidate = state
+                    .archive
+                    .staged_cas_reference(identity.tenant_id, &expected)
+                    .ok();
+                if reconcile_or_back_off(publication_attempt, candidate)
+                    .await
+                    .is_some()
+                {
+                    return Ok(WriterOutcome::Transferred);
                 }
             }
             Err(error) => return Err(error),
@@ -1632,8 +1686,15 @@ async fn run_response_archive_writer(
                     stage = "cas_promote", error_kind = kind, attempt = publication_attempt,
                     elapsed_ms = publication_started.elapsed().as_millis() as u64,
                     "sealed original awaits immutable CAS promotion");
-                if let Some(confirmed) = reconcile_or_back_off(publication_attempt).await {
-                    break confirmed;
+                let candidate = state
+                    .archive
+                    .staged_cas_reference(identity.tenant_id, &staged)
+                    .ok();
+                if reconcile_or_back_off(publication_attempt, candidate)
+                    .await
+                    .is_some()
+                {
+                    return Ok(WriterOutcome::Transferred);
                 }
             }
             Err(error) => return Err(error),
@@ -1652,15 +1713,13 @@ async fn run_response_archive_writer(
                     stage = "root_publish", error_kind = kind, attempt = publication_attempt,
                     elapsed_ms = publication_started.elapsed().as_millis() as u64,
                     "immutable original awaits durable root publication");
-                if reconcile_or_back_off(publication_attempt).await.is_some() {
-                    // The verified root is independently discoverable. Do not
-                    // fabricate a SQL binding ACK (retirement can race us).
-                    if let Some(owner) = &staging_owner
-                        && let Err(error) = state.archive.release_carrier_object(owner).await
-                    {
-                        tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "response staging cleanup deferred");
-                    }
-                    return Ok(WriterOutcome::Sealed);
+                if reconcile_or_back_off(publication_attempt, Some(object.clone()))
+                    .await
+                    .is_some()
+                {
+                    // Either the target itself or its replay receipt is durable.
+                    // Do not fabricate a publication or SQL binding ACK.
+                    return Ok(WriterOutcome::Transferred);
                 }
             }
             Err(error) => return Err(error),

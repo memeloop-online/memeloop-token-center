@@ -1155,6 +1155,7 @@ async fn recover_fenced_source(
                 staged_locator: key.to_owned(),
                 object: object.clone(),
                 cleanup_attempt: temporary_owner.as_ref().map(|_| attempt_id),
+                response: None,
             };
             archive.acknowledge_source_receipt(&receipt).await?;
             handoff_verified_request_source(source, database, &object)?;

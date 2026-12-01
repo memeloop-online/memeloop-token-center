@@ -1,6 +1,79 @@
 use super::*;
 
 #[tokio::test]
+async fn response_receipt_replays_only_the_named_attempt_after_reopen() {
+    use crate::response_archive_spool::CaptureTarget;
+    let fixture = codex_route_fixture("response-handoff-reopen").await;
+    let archive = &fixture.state.archive;
+    let tenant = Uuid::now_v7();
+    let request = Uuid::now_v7();
+    let object = archive
+        .put_tenant_content(tenant, bytes::Bytes::from_static(b"exact"))
+        .await
+        .unwrap();
+    let attempt = crate::archive::RawResponseAttempt {
+        outbound_attempt: 2,
+        subattempt: 1,
+        upstream_account_id: Uuid::now_v7(),
+        model_route_id: Uuid::now_v7(),
+        status_code: 502,
+    };
+    let mut receipt = crate::archive::request_source_recovery::SourceReceipt {
+        version: 1,
+        tenant_id: tenant,
+        request_id: request,
+        reservation_id: Uuid::now_v7(),
+        object: object.clone(),
+        staged_locator: String::new(),
+        cleanup_attempt: None,
+        response: Some(CaptureTarget::Response),
+    };
+    let canonical = receipt.location().unwrap();
+    archive.acknowledge_source_receipt(&receipt).await.unwrap();
+    receipt.response = Some(CaptureTarget::DiscardedAttempt(attempt));
+    let discarded = receipt.location().unwrap();
+    assert_ne!(canonical, discarded);
+    archive.acknowledge_source_receipt(&receipt).await.unwrap();
+    let archive = crate::archive::ArchiveStore::from_config(&fixture.state.config)
+        .await
+        .unwrap();
+    let db = crate::db::Database::connect(&fixture.database_url)
+        .await
+        .unwrap()
+        .with_archive(archive.clone());
+    assert!(
+        archive
+            .response_subattempt(tenant, request, 2, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db.replay_source_receipt(&discarded).await.unwrap();
+    assert_eq!(
+        archive
+            .response_subattempt(tenant, request, 2, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .attempt,
+        attempt
+    );
+    assert_eq!(
+        archive.source_recovery_keys().await.unwrap(),
+        vec![canonical.clone()]
+    );
+    db.replay_source_receipt(&canonical).await.unwrap();
+    assert!(archive.source_recovery_keys().await.unwrap().is_empty());
+    assert_eq!(
+        archive
+            .verified_published_raw_capture(tenant, request, "response", &object)
+            .await
+            .unwrap(),
+        Some(object)
+    );
+}
+
+#[tokio::test]
 async fn request_recovery_releases_temporary_owner_only_after_metadata_ack() {
     let fixture = codex_route_fixture("shutdown-request-recovery-ack").await;
     let state = &fixture.state;
@@ -26,6 +99,7 @@ async fn request_recovery_releases_temporary_owner_only_after_metadata_ack() {
         staged_locator: locator.clone(),
         object: object.clone(),
         cleanup_attempt: None,
+        response: None,
     };
     state
         .archive

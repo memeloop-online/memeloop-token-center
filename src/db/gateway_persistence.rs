@@ -654,6 +654,7 @@ impl Database {
                             staged_locator: locator.to_owned(),
                             object: object.clone(),
                             cleanup_attempt: None,
+                            response: None,
                         },
                     )
                     .await?;
@@ -697,6 +698,17 @@ impl Database {
     pub(crate) async fn replay_source_receipt(&self, key: &str) -> Result<(), AppError> {
         let archive = self.body_archive()?;
         let receipt = archive.read_source_recovery(key).await?;
+        if let Some(target) = receipt.response {
+            let id = ArchiveSpoolIdentity {
+                request_id: receipt.request_id,
+                tenant_id: receipt.tenant_id,
+                reservation_id: receipt.reservation_id,
+            };
+            target.publish(archive, id, &receipt.object).await?;
+            // The canonical root feeds the existing relational projection;
+            // discarded attempts own their exact attempt root and no SQL row.
+            return archive.clear_source_recovery(&receipt).await;
+        }
         // Source CAS integrity is already verified. Retire only the private
         // scratch copy, even when canonical settlement below stays in conflict.
         if let Some(owner) = receipt.cleanup_owner()? {

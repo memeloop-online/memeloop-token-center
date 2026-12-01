@@ -28,10 +28,31 @@ pub(crate) struct SourceReceipt {
     pub(crate) object: CasArchiveObject,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cleanup_attempt: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) response: Option<crate::response_archive_spool::CaptureTarget>,
 }
 
 impl SourceReceipt {
     pub(crate) fn location(&self) -> Result<String, AppError> {
+        if let Some(target) = self.response {
+            if self.version != 1
+                || !self.staged_locator.is_empty()
+                || self.cleanup_attempt.is_some()
+            {
+                return Err(AppError::storage("response_source_recovery_identity"));
+            }
+            self.object.validate_tenant(self.tenant_id)?;
+            let target = serde_json::to_vec(&target)
+                .map_err(|_| AppError::storage("response_source_recovery_identity"))?;
+            return Ok(format!(
+                "{INBOX}/{}/{}/{}/response-{}/{}.json",
+                self.tenant_id,
+                self.request_id,
+                self.reservation_id,
+                blake3::hash(&target).to_hex(),
+                self.object.blake3_digest
+            ));
+        }
         if self.version != 1
             || crate::gateway_body::request_spool::source_request_id(&self.staged_locator)
                 != Some(self.request_id)
@@ -177,6 +198,7 @@ mod tests {
             .unwrap(),
             object: exact.clone(),
             cleanup_attempt: None,
+            response: None,
         };
         store.acknowledge_source_receipt(&receipt).await.unwrap();
         store.acknowledge_source_receipt(&receipt).await.unwrap();
