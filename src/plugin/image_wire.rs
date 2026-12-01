@@ -15,6 +15,12 @@ use super::{
 };
 use crate::error::AppError;
 
+pub(super) fn asset_digest(provider: &crate::provider::ProviderType) -> Option<&Value> {
+    provider
+        .config_schema
+        .pointer("/$defs/image-wire-asset/const")
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ImageWire {
@@ -60,8 +66,16 @@ pub(super) fn load_contributions(
         serde_json::from_str(include_str!("../../schemas/plugin-image-wire.schema.json"))
             .expect("valid built-in image mapping schema")
     });
+    let providers: BTreeMap<_, _> = manifest
+        .contributions
+        .providers
+        .iter()
+        .filter_map(|provider| asset_digest(provider).map(|digest| (provider.id.as_str(), digest)))
+        .collect();
     match fs::symlink_metadata(directory.join(ASSET)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && providers.is_empty() => {
+            return Ok(());
+        }
         Err(_) => {
             return Err(AppError::BadRequest(
                 "image mapping asset is unavailable".into(),
@@ -71,12 +85,30 @@ pub(super) fn load_contributions(
     }
     let bytes = read_identity_bytes(&safe_child(directory, ASSET)?, 64 * 1024)?;
     use sha2::{Digest as _, Sha256};
-    manifest.image_wire_sha256 = Some(format!("sha256:{:x}", Sha256::digest(&bytes)));
+    let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+    if providers.is_empty()
+        || providers
+            .values()
+            .any(|value| value.as_str() != Some(&digest))
+    {
+        return Err(AppError::BadRequest(
+            "image mapping asset digest does not match its provider".into(),
+        ));
+    }
     let value = serde_json::from_slice(&bytes)
         .map_err(|_| AppError::BadRequest("image mapping asset is invalid JSON".into()))?;
     crate::schema::validate_instance(&SCHEMA, &value)?;
     manifest.contributions.image_wire = serde_json::from_value(value)
         .map_err(|_| AppError::BadRequest("image mapping asset is invalid".into()))?;
+    if !providers
+        .keys()
+        .copied()
+        .eq(manifest.contributions.image_wire.keys().map(String::as_str))
+    {
+        return Err(AppError::BadRequest(
+            "image mappings must match the declaring providers".into(),
+        ));
+    }
     validate_contributions(manifest)
 }
 
@@ -242,6 +274,33 @@ impl ImageWire {
             target.insert(field.to_owned(), size.clone());
         }
         Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_manifest_projection_stays_stable_and_detects_asset_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest_bytes = include_bytes!("../../tests/fixtures/projected-image-plugin.json");
+        let asset_bytes = include_bytes!("../../tests/fixtures/projected-image-wire.json");
+        fs::write(directory.path().join("plugin.json"), manifest_bytes).unwrap();
+        let asset = directory.path().join("image-wire.json");
+        assert!(super::super::validate_plugin_package(directory.path()).is_err());
+        fs::write(&asset, asset_bytes).unwrap();
+        let legacy: PluginManifest = serde_json::from_slice(manifest_bytes).unwrap();
+        let loaded = super::super::validate_plugin_package(directory.path()).unwrap();
+        assert_eq!(loaded.contributions.image_wire.len(), 1);
+        assert_eq!(
+            serde_json::to_vec(&legacy).unwrap(),
+            serde_json::to_vec(&loaded).unwrap()
+        );
+        let mut changed = asset_bytes.to_vec();
+        changed.push(b' ');
+        fs::write(&asset, changed).unwrap();
+        assert!(super::super::validate_plugin_package(directory.path()).is_err());
     }
 }
 

@@ -32,6 +32,11 @@
               "type": "object",
               "writeOnly": true
             }
+          },
+          "$defs": {
+            "image-wire-asset": {
+              "const": "sha256:78b1f22cb92b0db74ffd1ed8c64463621e0c1a20c5bca59d85d2315bceaacd9d"
+            }
           }
         },
         "credential_schema": {

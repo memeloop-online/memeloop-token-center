@@ -78,8 +78,7 @@ impl ApplicationPlugins {
                 && !contributions.request_rewrite
                 && contributions.wire_shim.is_none()
                 && !contributions.providers.iter().any(|provider| {
-                    provider.protocols.iter().any(|protocol| protocol == "generation")
-                        && provider.modalities.iter().any(|modality| modality == "image")
+                    super::super::image_wire::asset_digest(provider).is_some()
                 })
                 // Provider selection remains explicit, but baseline providers
                 // must never silently replace an installed provider override.

@@ -138,9 +138,6 @@ pub struct PluginManifest {
     pub capabilities: Vec<PluginCapability>,
     #[serde(default)]
     pub contributions: PluginContributions,
-    /// Host-calculated digest of an optional runtime asset. Never source-controlled manifest input.
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
-    pub(crate) image_wire_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -3681,7 +3678,6 @@ mod tests {
             wit_version: "0.2.0".to_owned(),
             wasm: Some("plugin.wasm".to_owned()),
             capabilities: Vec::new(),
-            image_wire_sha256: None,
             contributions: PluginContributions {
                 traffic_policy: true,
                 configuration: Some(PluginConfigurationContribution { schema, default }),
@@ -3844,7 +3840,6 @@ mod tests {
                 allowed_origins: vec!["https://example.com/oauth/token".to_owned()],
             }],
             contributions: PluginContributions::default(),
-            image_wire_sha256: None,
         };
 
         assert!(validate_manifest(&manifest).is_err());
@@ -3861,7 +3856,6 @@ mod tests {
                 allowed_origins: vec!["http://metadata.internal".to_owned()],
             }],
             contributions: PluginContributions::default(),
-            image_wire_sha256: None,
         };
 
         assert!(validate_manifest(&manifest).is_err());
