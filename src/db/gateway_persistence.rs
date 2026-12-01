@@ -649,6 +649,7 @@ impl Database {
                             reservation_id: identity.reservation_id,
                             staged_locator: locator.to_owned(),
                             object: object.clone(),
+                            cleanup_attempt: None,
                         },
                     )
                     .await?;
@@ -692,6 +693,11 @@ impl Database {
     pub(crate) async fn replay_source_receipt(&self, key: &str) -> Result<(), AppError> {
         let archive = self.body_archive()?;
         let receipt = archive.read_source_recovery(key).await?;
+        // Source CAS integrity is already verified. Retire only the private
+        // scratch copy, even when canonical settlement below stays in conflict.
+        if let Some(owner) = receipt.cleanup_owner()? {
+            archive.release_carrier_object(&owner).await?;
+        }
         let identity = ArchiveSpoolIdentity {
             request_id: receipt.request_id,
             tenant_id: receipt.tenant_id,

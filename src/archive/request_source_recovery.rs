@@ -13,6 +13,7 @@ pub(super) fn is_receipt_location(location: &str) -> bool {
     matches!(
         location.split('/').collect::<Vec<_>>().as_slice(),
         ["request-source-recovery", "v1", _, _, _, _]
+            | ["request-source-recovery", "v1", _, _, _, _, _]
     )
 }
 
@@ -25,6 +26,8 @@ pub(crate) struct SourceReceipt {
     pub(crate) reservation_id: Uuid,
     pub(crate) staged_locator: String,
     pub(crate) object: CasArchiveObject,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cleanup_attempt: Option<Uuid>,
 }
 
 impl SourceReceipt {
@@ -36,10 +39,41 @@ impl SourceReceipt {
             return Err(AppError::storage("request_source_recovery_identity"));
         }
         self.object.validate_tenant(self.tenant_id)?;
-        Ok(format!(
-            "{INBOX}/{}/{}/{}/{}.json",
-            self.tenant_id, self.request_id, self.reservation_id, self.object.blake3_digest
-        ))
+        let prefix = format!(
+            "{INBOX}/{}/{}/{}",
+            self.tenant_id, self.request_id, self.reservation_id
+        );
+        if let Some(attempt) = self.cleanup_attempt {
+            if attempt == self.request_id || attempt.is_nil() {
+                return Err(AppError::storage(
+                    "request_source_recovery_cleanup_identity",
+                ));
+            }
+            Ok(format!(
+                "{prefix}/{attempt}/{}.json",
+                self.object.blake3_digest
+            ))
+        } else {
+            Ok(format!("{prefix}/{}.json", self.object.blake3_digest))
+        }
+    }
+
+    pub(crate) fn cleanup_owner(&self) -> Result<Option<super::CarrierObjectOwner>, AppError> {
+        let Some(attempt) = self.cleanup_attempt else {
+            return Ok(None);
+        };
+        self.location()?;
+        let mut key =
+            crate::gateway_body::request_spool::request_body_staging_key(&self.staged_locator)
+                .ok_or_else(|| AppError::storage("request_source_recovery_identity"))?;
+        key.attempt_id = attempt;
+        super::CarrierObjectOwner::from_identity(
+            key,
+            format!("{}/carrier-{attempt}", key.canonical_prefix()),
+            self.object.size_bytes,
+            self.object.blake3_digest.clone(),
+        )
+        .map(Some)
     }
 
     pub(super) fn decode(location: &str, bytes: &[u8]) -> Result<Self, AppError> {
@@ -142,6 +176,7 @@ mod tests {
             )
             .unwrap(),
             object: exact.clone(),
+            cleanup_attempt: None,
         };
         store.acknowledge_source_receipt(&receipt).await.unwrap();
         store.acknowledge_source_receipt(&receipt).await.unwrap();

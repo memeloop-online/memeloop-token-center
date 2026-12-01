@@ -1160,6 +1160,7 @@ async fn recover_fenced_source(
                 reservation_id: identity.reservation_id,
                 staged_locator: key.to_owned(),
                 object: object.clone(),
+                cleanup_attempt: temporary_owner.as_ref().map(|_| attempt_id),
             };
             archive.acknowledge_source_receipt(&receipt).await?;
             handoff_verified_request_source(source, database, &object)?;
@@ -1169,16 +1170,6 @@ async fn recover_fenced_source(
                 .durable_settled
                 .store(true, Ordering::Release);
             source.residency.release_if_idle();
-            if let Some(owner) = temporary_owner {
-                // The new receipt owns the bytes now. Cleanup is independent
-                // from response delivery; its existing reaper handles retries.
-                if let Err(error) = archive.release_carrier_object(&owner).await {
-                    tracing::warn!(
-                        error_category = error.diagnostic_category(),
-                        "recovery carrier cleanup deferred"
-                    );
-                }
-            }
             Ok::<_, crate::error::AppError>(())
         }
         .await;

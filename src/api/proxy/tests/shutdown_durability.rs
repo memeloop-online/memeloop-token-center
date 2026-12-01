@@ -25,6 +25,7 @@ async fn request_recovery_releases_temporary_owner_only_after_metadata_ack() {
         reservation_id: id.reservation_id,
         staged_locator: locator.clone(),
         object: object.clone(),
+        cleanup_attempt: None,
     };
     state
         .archive
@@ -173,6 +174,33 @@ async fn conflicting_request_original_exits_via_durable_receipt_and_replays_afte
     let pending = archive.source_recovery_keys().await.unwrap();
     assert_eq!(pending.len(), 1);
     let receipt = archive.read_source_recovery(&pending[0]).await.unwrap();
+    let attempt = receipt
+        .cleanup_attempt
+        .expect("fenced carrier cleanup is durable");
+    let mut temporary =
+        crate::gateway_body::request_spool::request_body_staging_key(&locator).unwrap();
+    temporary.attempt_id = attempt;
+    let scratch = format!("{}/carrier-{attempt}", temporary.canonical_prefix());
+    assert!(archive.source_object_exists(&scratch).await.unwrap());
+    // Make the first release marker PUT fail on the actual filesystem backend.
+    let blocked = fixture.archive_path.join("carrier-releases");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&blocked)
+        .unwrap();
+    assert!(reopened.replay_source_receipt(&pending[0]).await.is_err());
+    assert!(archive.source_object_exists(&scratch).await.unwrap());
+    assert_eq!(archive.source_recovery_keys().await.unwrap(), pending);
+    std::fs::remove_file(blocked).unwrap();
+    drop(reopened);
+    let archive = crate::archive::ArchiveStore::from_config(&state.config)
+        .await
+        .unwrap();
+    let reopened = crate::db::Database::connect(&fixture.database_url)
+        .await
+        .unwrap()
+        .with_archive(archive.clone());
     assert_eq!(
         archive
             .get_tenant_content(id.tenant_id, &receipt.object, body.len())
@@ -181,6 +209,7 @@ async fn conflicting_request_original_exits_via_durable_receipt_and_replays_afte
         body
     );
     assert!(reopened.replay_source_receipt(&pending[0]).await.is_err());
+    assert!(!archive.source_object_exists(&scratch).await.unwrap());
     assert_eq!(archive.source_recovery_keys().await.unwrap(), pending);
     assert_eq!(
         archive
