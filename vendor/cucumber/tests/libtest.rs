@@ -17,9 +17,7 @@ async fn output() {
     let mut file = NamedTempFile::new().unwrap();
     drop(
         World::cucumber()
-            .with_writer(
-                writer::Libtest::new(file.reopen().unwrap()).normalized(),
-            )
+            .with_writer(writer::Libtest::new(file.reopen().unwrap()).normalized())
             .fail_on_skipped()
             .with_default_cli()
             .run("tests/features/wait")
@@ -54,9 +52,7 @@ async fn output_report_time() {
     let mut file = NamedTempFile::new().unwrap();
     drop(
         World::cucumber()
-            .with_writer(
-                writer::Libtest::new(file.reopen().unwrap()).normalized(),
-            )
+            .with_writer(writer::Libtest::new(file.reopen().unwrap()).normalized())
             .fail_on_skipped()
             .with_cli(cli)
             .run("tests/features/wait")
@@ -78,8 +74,7 @@ async fn output_report_time() {
     assert_eq!(
         non_deterministic.replace_all(&buffer, ""),
         non_deterministic.replace_all(
-            &fs::read_to_string("tests/libtest/correct-report-time.stdout")
-                .unwrap(),
+            &fs::read_to_string("tests/libtest/correct-report-time.stdout").unwrap(),
             "",
         ),
     );

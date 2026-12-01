@@ -85,28 +85,17 @@ impl<W: World + Debug, Out: io::Write> Writer<W> for Json<Out> {
                 let feature = Feature::example_expansion_err(&e);
                 self.features.push(feature);
             }
-            Ok((
-                Cucumber::Feature(f, event::Feature::Scenario(sc, ev)),
-                meta,
-            )) => {
+            Ok((Cucumber::Feature(f, event::Feature::Scenario(sc, ev)), meta)) => {
                 self.handle_scenario_event(&f, None, &sc, ev.event, meta);
             }
-            Ok((
-                Cucumber::Feature(
-                    f,
-                    event::Feature::Rule(r, Rule::Scenario(sc, ev)),
-                ),
-                meta,
-            )) => {
+            Ok((Cucumber::Feature(f, event::Feature::Rule(r, Rule::Scenario(sc, ev))), meta)) => {
                 self.handle_scenario_event(&f, Some(&r), &sc, ev.event, meta);
             }
             Ok((Cucumber::Finished, _)) => {
                 self.output
                     .write_all(
                         serde_json::to_string(&self.features)
-                            .unwrap_or_else(|e| {
-                                panic!("Failed to serialize JSON: {e}")
-                            })
+                            .unwrap_or_else(|e| panic!("Failed to serialize JSON: {e}"))
                             .as_bytes(),
                     )
                     .unwrap_or_else(|e| panic!("Failed to write JSON: {e}"));
@@ -139,7 +128,9 @@ impl<Out: io::Write> Json<Out> {
     /// [2]: crate::event::Cucumber
     #[must_use]
     pub fn for_tee(output: Out) -> discard::Arbitrary<discard::Stats<Self>> {
-        Self::raw(output).discard_stats_writes().discard_arbitrary_writes()
+        Self::raw(output)
+            .discard_stats_writes()
+            .discard_arbitrary_writes()
     }
 
     /// Creates a new raw and non-[`Normalized`] [`Json`] [`Writer`] outputting
@@ -154,7 +145,12 @@ impl<Out: io::Write> Json<Out> {
     /// [2]: crate::event::Cucumber
     #[must_use]
     pub const fn raw(output: Out) -> Self {
-        Self { output, features: vec![], started: None, logs: vec![] }
+        Self {
+            output,
+            features: vec![],
+            started: None,
+            logs: vec![],
+        }
     }
 
     /// Handles the given [`event::Scenario`].
@@ -174,20 +170,10 @@ impl<Out: io::Write> Json<Out> {
                 self.handle_hook_event(feature, rule, scenario, ty, ev, meta);
             }
             Scenario::Background(st, ev) => {
-                self.handle_step_event(
-                    feature,
-                    rule,
-                    scenario,
-                    "background",
-                    &st,
-                    ev,
-                    meta,
-                );
+                self.handle_step_event(feature, rule, scenario, "background", &st, ev, meta);
             }
             Scenario::Step(st, ev) => {
-                self.handle_step_event(
-                    feature, rule, scenario, "scenario", &st, ev, meta,
-                );
+                self.handle_step_event(feature, rule, scenario, "scenario", &st, ev, meta);
             }
             Scenario::Log(msg) => {
                 self.logs.push(msg);
@@ -211,9 +197,10 @@ impl<Out: io::Write> Json<Out> {
         use event::{Hook, HookType};
 
         let mut duration = || {
-            let started = self.started.take().unwrap_or_else(|| {
-                panic!("no `Started` event for `{hook_ty} Hook`")
-            });
+            let started = self
+                .started
+                .take()
+                .unwrap_or_else(|| panic!("no `Started` event for `{hook_ty} Hook`"));
             meta.at
                 .duration_since(started)
                 .unwrap_or_else(|e| {
@@ -255,8 +242,7 @@ impl<Out: io::Write> Json<Out> {
             },
         };
 
-        let el =
-            self.mut_or_insert_element(feature, rule, scenario, "scenario");
+        let el = self.mut_or_insert_element(feature, rule, scenario, "scenario");
         match hook_ty {
             HookType::Before => el.before.push(res),
             HookType::After => el.after.push(res),
@@ -277,9 +263,10 @@ impl<Out: io::Write> Json<Out> {
         meta: event::Metadata,
     ) {
         let mut duration = || {
-            let started = self.started.take().unwrap_or_else(|| {
-                panic!("no `Started` event for `Step` '{}'", step.value)
-            });
+            let started = self
+                .started
+                .take()
+                .unwrap_or_else(|| panic!("no `Started` event for `Step` '{}'", step.value));
             meta.at
                 .duration_since(started)
                 .unwrap_or_else(|e| {
@@ -314,11 +301,8 @@ impl<Out: io::Write> Json<Out> {
                     duration: duration(),
                     error_message: Some(format!(
                         "{}{err}",
-                        loc.map(|l| format!(
-                            "Matched: {}:{}:{}\n",
-                            l.path, l.line, l.column,
-                        ))
-                        .unwrap_or_default(),
+                        loc.map(|l| format!("Matched: {}:{}:{}\n", l.path, l.line, l.column,))
+                            .unwrap_or_default(),
                     )),
                 }
             }
@@ -353,14 +337,18 @@ impl<Out: io::Write> Json<Out> {
         scenario: &gherkin::Scenario,
         ty: &'static str,
     ) -> &mut Element {
-        let f_pos =
-            self.features.iter().position(|f| f == feature).unwrap_or_else(
-                || {
-                    self.features.push(Feature::new(feature));
-                    self.features.len() - 1
-                },
-            );
-        let f = self.features.get_mut(f_pos).unwrap_or_else(|| unreachable!());
+        let f_pos = self
+            .features
+            .iter()
+            .position(|f| f == feature)
+            .unwrap_or_else(|| {
+                self.features.push(Feature::new(feature));
+                self.features.len() - 1
+            });
+        let f = self
+            .features
+            .get_mut(f_pos)
+            .unwrap_or_else(|| unreachable!());
 
         let el_pos = f
             .elements
@@ -369,8 +357,7 @@ impl<Out: io::Write> Json<Out> {
                 el.name
                     == format!(
                         "{}{}",
-                        rule.map(|r| format!("{} ", r.name))
-                            .unwrap_or_default(),
+                        rule.map(|r| format!("{} ", r.name)).unwrap_or_default(),
                         scenario.name,
                     )
                     && el.line == scenario.position.line
@@ -391,8 +378,7 @@ pub struct Base64(String);
 
 impl Base64 {
     /// Used [`base64::engine`].
-    const ENGINE: base64::engine::GeneralPurpose =
-        base64::engine::general_purpose::STANDARD;
+    const ENGINE: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
     /// Encodes `bytes` as [`base64`].
     #[must_use]
@@ -646,7 +632,10 @@ impl Element {
             tags: scenario
                 .tags
                 .iter()
-                .map(|t| Tag { name: t.clone(), line: scenario.position.line })
+                .map(|t| Tag {
+                    name: t.clone(),
+                    line: scenario.position.line,
+                })
                 .collect(),
             steps: vec![],
         }
@@ -757,10 +746,7 @@ impl Feature {
                 before: vec![],
                 keyword: String::new(),
                 r#type: "scenario",
-                id: format!(
-                    "failed-to-parse{}",
-                    path.as_deref().unwrap_or_default(),
-                ),
+                id: format!("failed-to-parse{}", path.as_deref().unwrap_or_default(),),
                 line: 0,
                 name: String::new(),
                 tags: vec![],

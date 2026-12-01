@@ -25,22 +25,15 @@ async fn output() {
     let mut file = NamedTempFile::new().unwrap();
     drop(
         World::cucumber()
-            .before(|_, _, _, _| {
-                async { tracing::info!("before") }.boxed_local()
-            })
-            .after(|_, _, _, _, _| {
-                async { tracing::info!("after") }.boxed_local()
-            })
+            .before(|_, _, _, _| async { tracing::info!("before") }.boxed_local())
+            .after(|_, _, _, _, _| async { tracing::info!("after") }.boxed_local())
             .with_writer(writer::JUnit::new(file.reopen().unwrap(), 1))
             .fail_on_skipped()
             .with_default_cli()
             .configure_and_init_tracing(
                 DefaultFields::new(),
                 Format::default().with_ansi(false).without_time(),
-                |layer| {
-                    tracing_subscriber::registry()
-                        .with(LevelFilter::INFO.and_then(layer))
-                },
+                |layer| tracing_subscriber::registry().with(LevelFilter::INFO.and_then(layer)),
             )
             .run("tests/features/wait")
             .await,
@@ -63,10 +56,7 @@ async fn output() {
 
     assert_eq!(
         non_deterministic.replace_all(&buffer, ""),
-        non_deterministic.replace_all(
-            &fs::read_to_string("tests/junit/correct.xml").unwrap(),
-            "",
-        ),
+        non_deterministic.replace_all(&fs::read_to_string("tests/junit/correct.xml").unwrap(), "",),
     );
 }
 

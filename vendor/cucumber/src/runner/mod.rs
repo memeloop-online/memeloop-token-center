@@ -77,9 +77,7 @@ pub trait Runner<World> {
     type Cli: clap::Args;
 
     /// Output events [`Stream`].
-    type EventStream: Stream<
-        Item = parser::Result<Event<event::Cucumber<World>>>,
-    >;
+    type EventStream: Stream<Item = parser::Result<Event<event::Cucumber<World>>>>;
 
     /// Executes the given [`Stream`] of [`Feature`]s transforming it into
     /// a [`Stream`] of executed [`Cucumber`] events.

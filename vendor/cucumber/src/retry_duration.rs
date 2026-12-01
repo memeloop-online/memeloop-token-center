@@ -75,7 +75,10 @@ impl fmt::Display for Error {
                     unit
                 )
             }
-            Error::NumberOverflow => write!(f, "number is too large or cannot be represented without a lack of precision (values below 1ns are not supported)"),
+            Error::NumberOverflow => write!(
+                f,
+                "number is too large or cannot be represented without a lack of precision (values below 1ns are not supported)"
+            ),
             Error::Empty => write!(f, "value was empty"),
         }
     }

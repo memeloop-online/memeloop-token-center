@@ -34,8 +34,10 @@ async fn main() {
         .with_cli(cli)
         .run_and_exit("tests/features/wait");
 
-    let err =
-        AssertUnwindSafe(res).catch_unwind().await.expect_err("should err");
+    let err = AssertUnwindSafe(res)
+        .catch_unwind()
+        .await
+        .expect_err("should err");
     let err = err.downcast_ref::<String>().unwrap();
 
     assert_eq!(err, "4 steps failed, 1 parsing error");

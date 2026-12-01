@@ -29,10 +29,7 @@ async fn main() {
         .with_writer(
             writer::Basic::raw(&mut out, Coloring::Never, 0)
                 .discard_stats_writes()
-                .tee::<World, _>(
-                    writer::Basic::raw(io::stdout(), Coloring::Never, 0)
-                        .summarized(),
-                )
+                .tee::<World, _>(writer::Basic::raw(io::stdout(), Coloring::Never, 0).summarized())
                 .normalized(),
         )
         .fail_on_skipped()
@@ -40,10 +37,7 @@ async fn main() {
         .configure_and_init_tracing(
             DefaultFields::new(),
             Format::default().with_ansi(false).without_time(),
-            |layer| {
-                tracing_subscriber::registry()
-                    .with(LevelFilter::INFO.and_then(layer))
-            },
+            |layer| tracing_subscriber::registry().with(LevelFilter::INFO.and_then(layer)),
         )
         .run_and_exit("tests/features/tracing");
 
@@ -58,11 +52,9 @@ async fn main() {
     .unwrap();
 
     assert_eq!(
-        non_deterministic
-            .replace_all(String::from_utf8_lossy(&out).as_ref(), ""),
+        non_deterministic.replace_all(String::from_utf8_lossy(&out).as_ref(), ""),
         non_deterministic.replace_all(
-            &fs::read_to_string("tests/features/tracing/correct.stdout")
-                .unwrap(),
+            &fs::read_to_string("tests/features/tracing/correct.stdout").unwrap(),
             "",
         ),
     );

@@ -27,9 +27,7 @@ use std::{
     sync::Arc,
 };
 
-use derive_more::with_trait::{
-    AsRef, Debug, Deref, DerefMut, Display, Error, From, Into,
-};
+use derive_more::with_trait::{AsRef, Debug, Deref, DerefMut, Display, Error, From, Into};
 use ref_cast::RefCast;
 
 use crate::{step, writer::basic::coerce_error};
@@ -146,9 +144,10 @@ impl Retries {
     /// otherwise.
     #[must_use]
     pub fn next_try(self) -> Option<Self> {
-        self.left
-            .checked_sub(1)
-            .map(|left| Self { left, current: self.current + 1 })
+        self.left.checked_sub(1).map(|left| Self {
+            left,
+            current: self.current + 1,
+        })
     }
 }
 
@@ -511,9 +510,7 @@ impl<World> Clone for Scenario<World> {
         match self {
             Self::Started => Self::Started,
             Self::Hook(ty, ev) => Self::Hook(*ty, ev.clone()),
-            Self::Background(bg, ev) => {
-                Self::Background(bg.clone(), ev.clone())
-            }
+            Self::Background(bg, ev) => Self::Background(bg.clone(), ev.clone()),
             Self::Step(st, ev) => Self::Step(st.clone(), ev.clone()),
             Self::Log(msg) => Self::Log(msg.clone()),
             Self::Finished => Self::Finished,
@@ -542,11 +539,7 @@ impl<World> Scenario<World> {
     ///
     /// [`Scenario`]: gherkin::Scenario
     #[must_use]
-    pub fn hook_failed(
-        which: HookType,
-        world: Option<Arc<World>>,
-        info: Info,
-    ) -> Self {
+    pub fn hook_failed(which: HookType, world: Option<Arc<World>>, info: Info) -> Self {
         Self::Hook(which, Hook::Failed(world, info))
     }
 
@@ -563,9 +556,7 @@ impl<World> Scenario<World> {
     /// [`Background`]: gherkin::Background
     /// [`Step`]: gherkin::Step
     #[must_use]
-    pub fn background_step_started(
-        step: impl Into<Source<gherkin::Step>>,
-    ) -> Self {
+    pub fn background_step_started(step: impl Into<Source<gherkin::Step>>) -> Self {
         Self::Background(step.into(), Step::Started)
     }
 
@@ -606,9 +597,7 @@ impl<World> Scenario<World> {
     /// [`Background`]: gherkin::Background
     /// [`Step`]: gherkin::Step
     #[must_use]
-    pub fn background_step_skipped(
-        step: impl Into<Source<gherkin::Step>>,
-    ) -> Self {
+    pub fn background_step_skipped(step: impl Into<Source<gherkin::Step>>) -> Self {
         Self::Background(step.into(), Step::Skipped)
     }
 
@@ -638,19 +627,16 @@ impl<World> Scenario<World> {
         world: Option<Arc<World>>,
         info: impl Into<StepError>,
     ) -> Self {
-        Self::Background(
-            step.into(),
-            Step::Failed(captures, loc, world, info.into()),
-        )
+        Self::Background(step.into(), Step::Failed(captures, loc, world, info.into()))
     }
 
     /// Transforms this [`Scenario`] event into a [`RetryableScenario`] event.
     #[must_use]
-    pub const fn with_retries(
-        self,
-        retries: Option<Retries>,
-    ) -> RetryableScenario<World> {
-        RetryableScenario { event: self, retries }
+    pub const fn with_retries(self, retries: Option<Retries>) -> RetryableScenario<World> {
+        RetryableScenario {
+            event: self,
+            retries,
+        }
     }
 }
 
@@ -670,7 +656,10 @@ pub struct RetryableScenario<World> {
 // bound imposed by `#[derive(Clone)]`.
 impl<World> Clone for RetryableScenario<World> {
     fn clone(&self) -> Self {
-        Self { event: self.event.clone(), retries: self.retries }
+        Self {
+            event: self.event.clone(),
+            retries: self.retries,
+        }
     }
 }
 
