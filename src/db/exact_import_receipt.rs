@@ -15,6 +15,12 @@ pub(crate) struct ImportAuthority {
     pub created_at: i64,
     pub source_revision: i64,
     pub source_manifest_sha256: String,
+    pub request_sha256: String,
+    pub request_blake3: String,
+    pub request_decoded_len: i64,
+    pub response_sha256: String,
+    pub response_blake3: String,
+    pub response_decoded_len: i64,
     pub source_leaf: String,
     pub source_cluster_id: Uuid,
     pub source_observation_sha256: String,
@@ -28,6 +34,10 @@ impl ImportAuthority {
     fn frozen(&self) -> Result<(String, String), AppError> {
         let digests = [
             &self.source_manifest_sha256,
+            &self.request_sha256,
+            &self.request_blake3,
+            &self.response_sha256,
+            &self.response_blake3,
             &self.source_leaf,
             &self.source_observation_sha256,
             &self.target_manifest_sha256,
@@ -38,6 +48,8 @@ impl ImportAuthority {
             || self.target_catalog.is_empty()
             || self.source_catalog == self.target_catalog
             || self.created_at < 0
+            || self.request_decoded_len < 0
+            || self.response_decoded_len < 0
             || self.source_revision <= 0
             || self.target_revision != self.source_revision
             || digests.iter().any(|s| {
@@ -142,6 +154,12 @@ mod tests {
             created_at: 1,
             source_revision: 1,
             source_manifest_sha256: "a".repeat(64),
+            request_sha256: "1".repeat(64),
+            request_blake3: "2".repeat(64),
+            request_decoded_len: 1,
+            response_sha256: "3".repeat(64),
+            response_blake3: "4".repeat(64),
+            response_decoded_len: 2,
             source_leaf: "b".repeat(64),
             source_cluster_id: Uuid::now_v7(),
             source_observation_sha256: "c".repeat(64),
@@ -246,6 +264,12 @@ mod tests {
             created_at: 1,
             source_revision: 1,
             source_manifest_sha256: "a".repeat(64),
+            request_sha256: "1".repeat(64),
+            request_blake3: "2".repeat(64),
+            request_decoded_len: 1,
+            response_sha256: "3".repeat(64),
+            response_blake3: "4".repeat(64),
+            response_decoded_len: 2,
             source_leaf: "b".repeat(64),
             source_cluster_id: Uuid::now_v7(),
             source_observation_sha256: "c".repeat(64),
