@@ -81,6 +81,10 @@ COPY --from=web-builder /build/web/dist /release-input/web
 COPY LICENSE THIRD_PARTY_NOTICES.md /release-input/
 COPY vendor/rust_decimal/LICENSE /release-input/third-party-licenses/rust_decimal-LICENSE
 COPY vendor/oci-client/LICENSE /release-input/third-party-licenses/oci-client-LICENSE
+COPY vendor/object_store/LICENSE.txt /release-input/third-party-licenses/object_store-LICENSE
+COPY vendor/object_store/NOTICE.txt /release-input/third-party-licenses/object_store-NOTICE
+COPY vendor/object_store/duration-LICENSE-APACHE /release-input/third-party-licenses/humantime-duration-LICENSE-APACHE
+COPY vendor/object_store/duration-LICENSE-MIT /release-input/third-party-licenses/humantime-duration-LICENSE-MIT
 COPY vendor/wreq-util/LICENSE /release-input/third-party-licenses/wreq-util-LICENSE
 
 FROM ${RUNTIME_IMAGE} AS release-input-smoke

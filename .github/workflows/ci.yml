@@ -265,6 +265,12 @@ jobs:
       - name: Verify durable archive RSS harness contract
         run: node --test tests/load/test-durable-archive-memory.ts
       - run: cargo fmt --all -- --check
+      - name: Verify object-store SigV4 and presigning against upstream golden vectors
+        run: |
+          cargo test --locked -p object_store --features aws --lib aws::credential::tests::test_sign_with_
+          cargo test --locked -p object_store --features aws --lib aws::credential::tests::signed_get_url
+      - name: Verify historical receipt hashing and timestamp precision
+        run: cargo test --locked --all-features --lib receipt_version_retains_historical_utc_timestamp_bytes
       - name: Verify request history capture, replay, migration and isolated ClickHouse reads
         env:
           MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
