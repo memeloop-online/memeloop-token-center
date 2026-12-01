@@ -65,6 +65,7 @@ pub(super) fn prepare(
     Prepared::new(pre).map(Some).map_err(invalid)
 }
 
+#[cfg(test)]
 impl PluginRuntime {
     pub(crate) fn decode_model_catalog(
         &self,

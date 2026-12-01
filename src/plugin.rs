@@ -413,6 +413,8 @@ struct LoadedPlugin {
     background_action_component:
         Option<background_actions::bindings::BackgroundActionsPluginPre<HostState>>,
     wire_shim_component: Option<wire_shim_component::WireShimPluginPre<HostState>>,
+    // Retained for component acceptance until signed activation is available.
+    #[cfg_attr(not(test), allow(dead_code))]
     upstream_read_component: Option<upstream_read::Prepared>,
     ui_modules: BTreeMap<String, Arc<[u8]>>,
     configuration_validator: Option<crate::schema::CompiledSchema>,
