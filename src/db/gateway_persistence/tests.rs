@@ -118,7 +118,17 @@ async fn postgres_archive_pool_cold_reconnect_and_wait_preserve_session_policy()
         let other = persistence.pool.acquire().await.unwrap();
         other.close().await.unwrap();
     }
-    persistence.pool.close().await;
+    let mut held = persistence.pool.acquire().await.unwrap();
+    let mut idle = persistence.pool.acquire().await.unwrap();
+    idle.return_to_pool().await;
+    assert_eq!(persistence.pool.num_idle(), 1);
+    let close = persistence.pool.close();
+    tokio::pin!(close);
+    assert!(futures_util::poll!(&mut close).is_pending());
+    held.return_to_pool().await;
+    tokio::time::timeout(Duration::from_secs(10), close)
+        .await
+        .expect("closing drains both the idle and the last borrowed session");
     assert_eq!(persistence.pool.num_idle(), 0);
     assert_eq!(persistence.pool.size(), 0);
 }
