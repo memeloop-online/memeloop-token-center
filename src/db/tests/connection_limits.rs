@@ -377,10 +377,82 @@ async fn two_connection_pool_keeps_all_control_pages_bounded_under_concurrent_re
         .collect::<Vec<_>>();
     let pages = futures_util::future::try_join_all(tasks).await.unwrap();
     assert_eq!(pages.len(), 16);
-    assert!(
-        pages
-            .into_iter()
-            .all(|page| page.expect("control page read succeeds") == 100)
+    for (index, page) in pages.into_iter().enumerate() {
+        let family = ["tenants", "service_tokens", "upstreams", "model_routes"][index % 4];
+        assert_eq!(
+            page.expect("control page read succeeds"),
+            100,
+            "{family} page in concurrent round {}",
+            index / 4
+        );
+    }
+    let mut tenant_cursor = None;
+    let mut tenant_ids = std::collections::BTreeSet::new();
+    let mut sizes = Vec::new();
+    loop {
+        let page = database
+            .list_tenants_page(tenant_cursor.as_deref(), 1_000_000)
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        sizes.push(page.len());
+        for row in &page {
+            assert!(tenant_ids.insert(row.external_id.clone()));
+        }
+        tenant_cursor = Some(page.last().unwrap().external_id.clone());
+    }
+    assert_eq!(sizes, [100, 100, 56]);
+    assert_eq!(
+        tenant_ids,
+        (1..=256)
+            .map(|i| format!("control-page-tenant-{i:03}"))
+            .collect()
+    );
+    macro_rules! traverse {
+        ($identity:ident, $namespace:expr, $method:ident, $limit:expr $(, $scope:expr)?) => {{
+            let mut cursor = (None, None);
+            let mut ids = std::collections::BTreeSet::new();
+            let mut sizes = Vec::new();
+            loop {
+                let page = database.$method($($scope,)? cursor.0, cursor.1, $limit).await.unwrap();
+                if page.is_empty() { break; }
+                sizes.push(page.len());
+                for row in &page { assert!(ids.insert(row.$identity)); }
+                let last = page.last().unwrap();
+                cursor = (Some(last.created_at), Some(last.$identity));
+            }
+            assert_eq!(sizes, [100, 100, 56]);
+            assert_eq!(ids, (1..=256_u128).map(|i| uuid::Uuid::from_u128(($namespace << 64) | i)).collect());
+        }};
+    }
+    traverse!(service_id, 1_u128, list_service_tokens_page, 1_000_000);
+    traverse!(id, 3_u128, list_upstream_accounts_page, 1_000_000, None);
+    let mut cursor = (None, None);
+    let mut ids = std::collections::BTreeSet::new();
+    let mut sizes = Vec::new();
+    loop {
+        let page = database
+            .list_enriched_model_routes_page(None, cursor.0, cursor.1, 1_000_000)
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        sizes.push(page.len());
+        for row in &page {
+            assert!(ids.insert(row.route.id));
+        }
+        let last = &page.last().unwrap().route;
+        cursor = (Some(last.created_at), Some(last.id));
+    }
+    assert_eq!(sizes, [100, 100, 56]);
+    assert_eq!(
+        ids,
+        (1..=256_u128)
+            .map(|i| uuid::Uuid::from_u128((5_u128 << 64) | i))
+            .collect()
     );
 }
 

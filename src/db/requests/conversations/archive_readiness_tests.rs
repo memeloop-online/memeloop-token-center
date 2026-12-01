@@ -3393,3 +3393,6 @@ async fn postgres_identity_projection_busy_yields_and_preserves_page_cursor() {
     fixture.state.db.pool.close().await;
     isolated.cleanup().await;
 }
+
+#[path = "active_primary_lease_tests.rs"]
+mod active_primary_lease_tests;

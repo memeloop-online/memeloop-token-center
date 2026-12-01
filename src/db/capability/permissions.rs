@@ -69,5 +69,18 @@ pub fn requirements_at(role: CapabilityRole, version: i64) -> Vec<RelationOperat
             operations: &["SELECT", "INSERT", "UPDATE"],
         });
     }
+    if version >= 167 {
+        match role {
+            CapabilityRole::Gateway => rows.push(RelationOperations {
+                table: "session_routing_terminals",
+                operations: &["SELECT", "INSERT", "UPDATE"],
+            }),
+            CapabilityRole::Worker => rows.push(RelationOperations {
+                table: "session_routing_terminals",
+                operations: &["SELECT", "DELETE"],
+            }),
+            _ => {}
+        }
+    }
     rows
 }

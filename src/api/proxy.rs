@@ -61,7 +61,9 @@ use crate::{
     metrics::{UpstreamHealthEvent, UpstreamHealthReason},
     provider::AuthorizedUpstreamCandidate,
 };
-use buffered_upstream::{read_bounded_upstream, upstream_error_health_terminal};
+#[cfg(test)]
+use buffered_upstream::read_bounded_upstream;
+use buffered_upstream::upstream_error_health_terminal;
 use chat_sse_usage::ChatSseUsageContract;
 pub(in crate::api) use conversation_hints::safe_conversation_hint as safe_response_id;
 use conversation_hints::{client_name, conversation_hints};
@@ -1095,6 +1097,7 @@ async fn proxy_with_cancellation_guard(
     let candidate_query =
         proxy_diagnostics::Phase::new(diagnostic_context, "authorized_candidate_query");
     let route_selection = RouteSelectionOptions {
+        request_endpoint: Some(protocol.path()),
         upstream_account_hint: applied.upstream_account_hint,
         avoid_route_account,
         // Native weighted rendezvous balances requests, including within
@@ -2314,6 +2317,7 @@ async fn proxy_with_cancellation_guard(
         upstream_activity,
         request_id,
         public_model: model.clone(),
+        upstream_model: active_route.route.upstream_model.clone(),
         upstream_account_id: active_route.route.account_id,
         credential_generation: active_route.route.credential_generation,
         sse_framing_limits,

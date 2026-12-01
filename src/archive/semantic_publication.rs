@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::{ArchiveStore, CasArchiveObject, SemanticInstancePage, SemanticManifestV2};
 use crate::error::AppError;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticPublication {
     pub format_version: u32,
@@ -44,39 +44,43 @@ impl ArchiveStore {
         else {
             return Ok(None);
         };
-        let bytes = self
-            .get_bounded(
-                &format!("tenants/{tenant}/semantic/v2/requests/{request}/{revision}.json"),
-                4096,
+        let (publication, manifest) = self
+            .semantic_publication_manifest(tenant, request, revision, None)
+            .await?;
+        Ok(Some(authority_for_leaf(publication, &manifest, leaf)?))
+    }
+
+    /// Verify only the explicitly authorized publication. This does not discover
+    /// or assert that it is the current preferred revision. No sibling is read.
+    pub async fn semantic_archive_authority_at_publication(
+        &self,
+        expected: &SemanticPublication,
+        leaf: &str,
+    ) -> Result<(SemanticArchiveAuthority, SemanticManifestV2), AppError> {
+        if expected.format_version != 2
+            || expected.revision == 0
+            || expected.projection_version == 0
+            || leaf.len() != 64
+            || !leaf
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(AppError::storage("semantic_publication_identity_mismatch"));
+        }
+        // Validate caller-authorized tenant and configured backend before even
+        // reading the fixed publication metadata, never after following its ref.
+        expected.manifest.validate_tenant(expected.tenant_id)?;
+        self.resolve(&expected.manifest.object_locator)?;
+        let (publication, manifest) = self
+            .semantic_publication_manifest(
+                expected.tenant_id,
+                expected.request_id,
+                expected.revision,
+                Some(expected),
             )
             .await?;
-        let publication: SemanticPublication = serde_json::from_slice(&bytes)
-            .map_err(|_| AppError::storage("semantic_publication_invalid"))?;
-        if publication.format_version != 2
-            || publication.tenant_id != tenant
-            || publication.request_id != request
-            || publication.revision != revision
-        {
-            return Err(AppError::storage("semantic_publication_identity_mismatch"));
-        }
-        let manifest = self
-            .get_semantic_manifest_streamed(tenant, &publication.manifest)
-            .await?;
-        let head = manifest
-            .semantic_head
-            .ok_or_else(|| AppError::storage("semantic_head_missing"))?;
-        if head.node_hash != leaf
-            || manifest.request_id != request
-            || manifest.revision != revision
-            || manifest.projection_version != publication.projection_version
-        {
-            return Err(AppError::storage("semantic_publication_identity_mismatch"));
-        }
-        Ok(Some(SemanticArchiveAuthority {
-            publication,
-            semantic_head: head,
-            coverage: manifest.coverage,
-        }))
+        let authority = authority_for_leaf(publication, &manifest, leaf)?;
+        Ok((authority, manifest))
     }
 
     /// Store exactly the existing relational prefix identity as recoverable
@@ -326,5 +330,233 @@ impl ArchiveStore {
             ),
         )
         .await
+    }
+}
+
+fn authority_for_leaf(
+    publication: SemanticPublication,
+    manifest: &SemanticManifestV2,
+    leaf: &str,
+) -> Result<SemanticArchiveAuthority, AppError> {
+    let head = manifest
+        .semantic_head
+        .clone()
+        .ok_or_else(|| AppError::storage("semantic_head_missing"))?;
+    if head.node_hash != leaf
+        || manifest.request_id != publication.request_id
+        || manifest.revision != publication.revision
+        || manifest.projection_version != publication.projection_version
+    {
+        return Err(AppError::storage("semantic_publication_identity_mismatch"));
+    }
+    Ok(SemanticArchiveAuthority {
+        publication,
+        semantic_head: head,
+        coverage: manifest.coverage.clone(),
+    })
+}
+
+#[cfg(test)]
+mod exact_read_tests {
+    use super::*;
+    use futures_util::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory,
+        path::Path,
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Debug, Default)]
+    struct ObservedStore {
+        inner: InMemory,
+        gets: Mutex<Vec<String>>,
+        lists: AtomicUsize,
+    }
+    impl std::fmt::Display for ObservedStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("exact-publication-synthetic-store")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for ObservedStore {
+        async fn put_opts(
+            &self,
+            path: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(path, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(path, opts).await
+        }
+        async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
+            // ObjectStore::head also delegates to get_opts(head=true).
+            // Count payload GETs separately from metadata HEAD operations.
+            if !opts.head {
+                self.gets.lock().unwrap().push(path.to_string());
+            }
+            self.inner.get_opts(path, opts).await
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_publication_checks_full_reference_before_manifest_get_and_never_discovers() {
+        let store = Arc::new(ObservedStore::default());
+        let mut archive = super::super::tests::memory_store();
+        archive.inner = store.clone();
+        let tenant = Uuid::now_v7();
+        let request = Uuid::now_v7();
+        let leaf = "a".repeat(64);
+        let raw = archive
+            .put_tenant_content(
+                tenant,
+                Bytes::from_static(b"synthetic original, not authorized by this metadata read"),
+            )
+            .await
+            .unwrap();
+        let manifest = SemanticManifestV2 {
+            format_version: 2,
+            projection_version: 2,
+            tenant_id: tenant,
+            session_id: "synthetic".into(),
+            branch_id: "synthetic".into(),
+            parent_branch_id: None,
+            parent_turn_id: None,
+            request_id: request,
+            revision: 1,
+            backend_identity: None,
+            semantic_head: Some(super::super::SemanticHead {
+                node_hash: leaf.clone(),
+                depth: 1,
+            }),
+            instances_head: None,
+            coverage: super::super::SemanticCoverage {
+                observed_terminal: true,
+                projection_state: super::super::SemanticProjectionState::Complete,
+                omissions: vec![],
+                gaps: vec![],
+            },
+            raw_sources: Some(super::super::semantic_manifest::SemanticRawSources {
+                request: raw.clone(),
+                response: None,
+            }),
+        };
+        let reference = archive
+            .put_tenant_content(tenant, Bytes::from(serde_json::to_vec(&manifest).unwrap()))
+            .await
+            .unwrap();
+        let publication = SemanticPublication {
+            format_version: 2,
+            tenant_id: tenant,
+            request_id: request,
+            projection_version: 2,
+            revision: 1,
+            manifest: reference.clone(),
+        };
+        let key = format!("tenants/{tenant}/semantic/v2/requests/{request}/1.json");
+        store
+            .inner
+            .put(
+                &Path::from(key.clone()),
+                Bytes::from(serde_json::to_vec(&publication).unwrap()).into(),
+            )
+            .await
+            .unwrap();
+        // A discovery scan would follow this sibling; exact reads must not touch it.
+        store
+            .inner
+            .put(
+                &Path::from(format!(
+                    "tenants/{tenant}/semantic/v2/requests/{request}/2.json"
+                )),
+                Bytes::from_static(b"invalid sibling must not be read").into(),
+            )
+            .await
+            .unwrap();
+        store.gets.lock().unwrap().clear();
+        let (authority, read) = archive
+            .semantic_archive_authority_at_publication(&publication, &leaf)
+            .await
+            .unwrap();
+        assert_eq!(authority.publication, publication);
+        assert_eq!(read.revision, 1);
+        let gets = store.gets.lock().unwrap().clone();
+        assert!(gets.contains(&key));
+        assert!(gets.contains(&reference.object_locator));
+        assert!(!gets.contains(&raw.object_locator));
+        assert!(!gets.iter().any(|path| path.ends_with("/2.json")));
+        assert_eq!(store.lists.load(Ordering::SeqCst), 0);
+        for changed in [
+            SemanticPublication {
+                manifest: CasArchiveObject {
+                    size_bytes: reference.size_bytes + 1,
+                    ..reference.clone()
+                },
+                ..publication.clone()
+            },
+            SemanticPublication {
+                projection_version: 3,
+                ..publication.clone()
+            },
+        ] {
+            store.gets.lock().unwrap().clear();
+            assert!(
+                archive
+                    .semantic_archive_authority_at_publication(&changed, &leaf)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(*store.gets.lock().unwrap(), vec![key.clone()]);
+        }
+        let other = SemanticPublication {
+            tenant_id: Uuid::now_v7(),
+            ..publication.clone()
+        };
+        store.gets.lock().unwrap().clear();
+        assert!(
+            archive
+                .semantic_archive_authority_at_publication(&other, &leaf)
+                .await
+                .is_err()
+        );
+        assert!(store.gets.lock().unwrap().is_empty());
+        assert_eq!(store.lists.load(Ordering::SeqCst), 0);
     }
 }

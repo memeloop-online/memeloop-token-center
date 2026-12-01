@@ -40,7 +40,7 @@ test('sessions are a first-class operator route and all page keys are explicit',
 });
 
 test('credential authentication discovers only tenants before a page mounts', () => {
-  assert.match(scope, /api<TenantView\[]>\('\/internal\/v1\/tenants'/);
+  assert.match(scope, /loadAllControlPages<TenantView>\('\/internal\/v1\/tenants', controller\.signal/);
   assert.doesNotMatch(scope, /provider-types|plugins|upstreams|requests|schemas/);
 });
 

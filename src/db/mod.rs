@@ -268,12 +268,12 @@ pub(crate) use requests::{
     FILTERED_ACTIVITY_SOURCE_ROLLUPS,
 };
 pub(crate) use requests::{
-    MAX_STATS_RANGE_MILLIS, ProxyRequestUpstreamAttribution, RequestEventCursor,
-    SessionRoutingTerminalInput, SwitchProxyCandidateInput, allocate_request_event_cursor,
-    is_session_avoid_terminal, normalize_proxy_usage_with_output_limit, price_token_usage,
-    record_request_finished_in_transaction, record_request_started_in_transaction,
-    reserve_usage_in_transaction, search_prefix, settle_token_usage_in_transaction,
-    validate_numeric_range,
+    KeyPairSignal, KeyPairTerminalInput, MAX_STATS_RANGE_MILLIS, ProxyRequestUpstreamAttribution,
+    RequestEventCursor, SessionRoutingTerminalInput, SwitchProxyCandidateInput,
+    allocate_request_event_cursor, is_session_avoid_terminal,
+    normalize_proxy_usage_with_output_limit, price_token_usage,
+    record_request_finished_in_transaction, reserve_usage_in_transaction, search_prefix,
+    settle_token_usage_in_transaction, validate_numeric_range,
 };
 #[cfg(test)]
 pub(crate) use requests::{claim_request_event_locator, claim_request_record_locator};
@@ -474,6 +474,13 @@ pub(crate) struct OAuthRefreshWritePhaseSeam {
     >,
 }
 
+/// Shared SQL page boundary for public control-plane lists.
+pub(crate) const CONTROL_PAGE_LIMIT: usize = 100;
+
+pub(crate) fn control_page_limit(limit: i64) -> i64 {
+    limit.clamp(1, CONTROL_PAGE_LIMIT as i64)
+}
+
 impl Database {
     pub fn with_terminal_projection_enabled(mut self, enabled: bool) -> Self {
         self.terminal_projection_enabled = enabled;
@@ -572,7 +579,7 @@ impl Database {
             "SELECT external_id FROM tenants WHERE status = 'active' AND external_id > $1 ORDER BY external_id ASC LIMIT $2",
         )
         .bind(after_external_id.unwrap_or_default())
-        .bind(limit)
+        .bind(control_page_limit(limit))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()

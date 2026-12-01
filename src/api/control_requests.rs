@@ -576,6 +576,7 @@ pub(super) async fn assistant_execution_context(
             &model,
             &protocol,
             crate::db::RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: Uuid::now_v7(),

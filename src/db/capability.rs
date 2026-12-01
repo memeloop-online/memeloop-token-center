@@ -24,6 +24,7 @@ pub enum SchemaTrack {
     Linear164,
     Linear165,
     Linear166,
+    Linear167,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ColumnContract {
@@ -78,7 +79,7 @@ pub fn manifest() -> CapabilityManifest {
             CapabilityRole::Maintenance,
         ]
         .into_iter()
-        .map(|role| (role, permissions::requirements_at(role, 166)))
+        .map(|role| (role, permissions::requirements_at(role, 167)))
         .collect(),
         nodes: vec![
             CapabilityNode {
@@ -129,6 +130,33 @@ pub fn manifest() -> CapabilityManifest {
                 .into_iter()
                 .map(|(name, postgres_type, nullable)| ColumnContract {
                     table: "upstream_oauth_rejected_generations",
+                    name,
+                    postgres_type,
+                    nullable,
+                })
+                .collect(),
+            },
+            CapabilityNode {
+                id: "routing.key_pair_signal.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["schema.legacy163.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0167_key_overload_routing_signal.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: [
+                    ("has_explicit_session", "bigint", false),
+                    ("key_pair_signal", "text", true),
+                    ("key_credential_generation", "bigint", true),
+                    ("upstream_credential_generation", "bigint", true),
+                    ("upstream_transport_revision", "bigint", true),
+                    ("upstream_model", "text", true),
+                    ("key_endpoint", "text", true),
+                ]
+                .into_iter()
+                .map(|(name, postgres_type, nullable)| ColumnContract {
+                    table: "session_routing_terminals",
                     name,
                     postgres_type,
                     nullable,

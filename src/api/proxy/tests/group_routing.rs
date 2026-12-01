@@ -894,6 +894,7 @@ async fn stale_refresh_enters_group_policy_with_current_snapshot_and_one_budget(
         .unwrap();
     let request_id = Uuid::now_v7();
     let selection = RouteSelectionOptions {
+        request_endpoint: None,
         upstream_account_hint: None,
         avoid_route_account: None,
         selection_seed: request_id,

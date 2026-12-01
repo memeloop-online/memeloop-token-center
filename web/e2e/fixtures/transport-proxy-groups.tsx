@@ -18,7 +18,7 @@ declare global {
 const account = {
   id: 'account-native', tenant_external_id: 'fixture', name: '研发订阅', driver: 'openai-codex', auth_kind: 'oauth', connection_method: 'oauth',
   status: 'active', config: { base_url: 'https://chatgpt.com/backend-api/codex' }, has_proxy: true, proxy_scheme: 'socks5h',
-  proxy_remote_dns: true, can_update_transport_proxy: true, credential_generation: 7, route_count: 0, updated_at: 100,
+  proxy_remote_dns: true, can_update_transport_proxy: true, credential_generation: 7, route_count: 0, created_at: 1, updated_at: 100,
 };
 const slowAccess = new URL(location.href).searchParams.get('access') === 'slow';
 

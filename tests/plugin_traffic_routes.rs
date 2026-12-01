@@ -792,6 +792,7 @@ async fn unauthorized_traffic_hint_cannot_expand_the_granted_candidate_set() {
             &fixture.model,
             "openai",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: Some(fixture.unauthorized_account_id),
                 avoid_route_account: None,
                 selection_seed: uuid::Uuid::now_v7(),

@@ -21,7 +21,7 @@ function route(id: string, createdAt: number, publicModel = `model-${id.slice(-3
 }
 
 const accounts = [
-  { id: 'browse-account', tenant_external_id: 'fixture-a', name: 'Browse account', driver: 'fixture-provider', status: 'active', connection_method: 'api_key', config: {}, credential_generation: 1, created_at: 1, updated_at: 1 },
+  { id: 'browse-account', tenant_external_id: 'fixture-a', name: 'Browse account', driver: 'fixture-provider', status: 'active', connection_method: 'api_key', config: {}, credential_generation: 1, created_at: 2, updated_at: 2 },
   { id: 'foreign-account', tenant_external_id: 'fixture-b', name: 'Foreign account', driver: 'fixture-provider', status: 'active', connection_method: 'api_key', config: {}, credential_generation: 1, created_at: 1, updated_at: 1 },
 ];
 
