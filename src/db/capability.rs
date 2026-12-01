@@ -2,6 +2,7 @@
 //! authorization tokens or substitutes for migration ledger entries.
 use serde::{Deserialize, Serialize};
 pub(super) mod catalog;
+pub(super) mod exact_import;
 mod history;
 pub mod permissions;
 mod sqlite;
@@ -25,6 +26,7 @@ pub enum SchemaTrack {
     Linear165,
     Linear166,
     Linear167,
+    Linear168,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ColumnContract {
@@ -79,7 +81,7 @@ pub fn manifest() -> CapabilityManifest {
             CapabilityRole::Maintenance,
         ]
         .into_iter()
-        .map(|role| (role, permissions::requirements_at(role, 167)))
+        .map(|role| (role, permissions::requirements_at(role, 168)))
         .collect(),
         nodes: vec![
             CapabilityNode {
@@ -110,6 +112,7 @@ pub fn manifest() -> CapabilityManifest {
                 }],
             },
             history::baseline_receipt(),
+            exact_import::receipt(),
             CapabilityNode {
                 id: "oauth.rejected_generation.v1",
                 semantic_version: "1.0.0",

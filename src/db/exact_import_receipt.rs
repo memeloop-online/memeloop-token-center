@@ -139,19 +139,14 @@ mod tests {
     async fn postgres_native_and_pending_import_share_identity_serialization() {
         let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("PostgreSQL required");
         let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
-        let pool = sqlx::any::AnyPoolOptions::new()
-            .max_connections(4)
-            .connect(isolated.url())
+        let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
+        db.migrate().await.unwrap();
+        let pool = db.pool.clone();
+        let mut catalog = pool.acquire().await.unwrap();
+        crate::db::capability::exact_import::verify_postgres(&mut catalog)
             .await
             .unwrap();
-        sqlx::raw_sql("CREATE TABLE request_record_locators(id TEXT PRIMARY KEY); CREATE TABLE session_archive_unlinked_requests(archive_request_id TEXT UNIQUE);")
-            .execute(&pool).await.unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../migrations/postgres/0168_exact_import_receipt.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
+        drop(catalog);
         let authority = ImportAuthority {
             source_catalog: "source".into(),
             target_catalog: "target".into(),
@@ -185,7 +180,7 @@ mod tests {
         let p = pool.clone();
         let rid = authority.request_id.to_string();
         let mut b = tokio::spawn(async move {
-            sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
+            sqlx::query("INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES($1,1,'synthetic-tenant','synthetic-key')")
                 .bind(rid)
                 .execute(&p)
                 .await
@@ -194,7 +189,7 @@ mod tests {
         let rid = authority.request_id.to_string();
         let mut unlinked = tokio::spawn(async move {
             sqlx::query(
-                "INSERT INTO session_archive_unlinked_requests(archive_request_id) VALUES($1)",
+                "INSERT INTO session_archive_unlinked_requests(archive_request_id,tenant_id,source,external_request_id,key_id,principal_id,source_started_at,protocol,model,imported_at) VALUES($1,'tenant','fixture',$1,'key','principal',1,'openai','fixture',1)",
             )
             .bind(rid)
             .execute(&p)
@@ -229,7 +224,7 @@ mod tests {
         let mut second = authority.clone();
         second.request_id = Uuid::now_v7();
         let mut a = pool.begin().await.unwrap();
-        sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
+        sqlx::query("INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES($1,1,'synthetic-tenant','synthetic-key')")
             .bind(second.request_id.to_string())
             .execute(&mut *a)
             .await
@@ -273,7 +268,7 @@ mod tests {
             .execute(&mut *stale)
             .await
             .unwrap();
-        let error = sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
+        let error = sqlx::query("INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES($1,1,'synthetic-tenant','synthetic-key')")
             .bind(Uuid::now_v7().to_string())
             .execute(&mut *stale)
             .await
@@ -300,19 +295,14 @@ mod tests {
     #[tokio::test]
     async fn sqlite_pending_import_and_native_identity_exclude_each_other() {
         sqlx::any::install_default_drivers();
-        let pool = sqlx::any::AnyPoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let pool = db.pool.clone();
+        let mut catalog = pool.acquire().await.unwrap();
+        crate::db::capability::exact_import::verify_sqlite(&mut catalog)
             .await
             .unwrap();
-        sqlx::raw_sql("CREATE TABLE request_record_locators(id TEXT PRIMARY KEY); CREATE TABLE session_archive_unlinked_requests(archive_request_id TEXT UNIQUE);")
-            .execute(&pool).await.unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../migrations/sqlite/0168_exact_import_receipt.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
+        drop(catalog);
         let authority = ImportAuthority {
             source_catalog: "source-catalog".into(),
             target_catalog: "target-catalog".into(),
@@ -345,7 +335,7 @@ mod tests {
                 .unwrap()
         );
         tx.commit().await.unwrap();
-        let native = sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
+        let native = sqlx::query("INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES($1,1,'synthetic-tenant','synthetic-key')")
             .bind(authority.request_id.to_string())
             .execute(&pool)
             .await;
@@ -369,7 +359,7 @@ mod tests {
         tx.rollback().await.unwrap();
         assert!(
             sqlx::query(
-                "INSERT INTO session_archive_unlinked_requests(archive_request_id) VALUES($1)"
+                "INSERT INTO session_archive_unlinked_requests(archive_request_id,tenant_id,source,external_request_id,key_id,principal_id,source_started_at,protocol,model,imported_at) VALUES($1,'tenant','fixture',$1,'key','principal',1,'openai','fixture',1)"
             )
             .bind(authority.request_id.to_string())
             .execute(&pool)
@@ -377,7 +367,7 @@ mod tests {
             .is_err()
         );
         sqlx::query(
-            "INSERT INTO session_archive_unlinked_requests(archive_request_id) VALUES('different')",
+            "INSERT INTO session_archive_unlinked_requests(archive_request_id,tenant_id,source,external_request_id,key_id,principal_id,source_started_at,protocol,model,imported_at) VALUES('different','tenant','fixture','different','key','principal',1,'openai','fixture',1)",
         )
         .execute(&pool)
         .await
@@ -392,7 +382,7 @@ mod tests {
         .unwrap();
         let mut native_first = authority.clone();
         native_first.request_id = Uuid::now_v7();
-        sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
+        sqlx::query("INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES($1,1,'synthetic-tenant','synthetic-key')")
             .bind(native_first.request_id.to_string())
             .execute(&pool)
             .await

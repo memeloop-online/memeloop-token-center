@@ -82,5 +82,15 @@ pub fn requirements_at(role: CapabilityRole, version: i64) -> Vec<RelationOperat
             _ => {}
         }
     }
+    if version >= 168 {
+        rows.push(RelationOperations {
+            table: "exact_import_receipts",
+            operations: if matches!(role, CapabilityRole::Maintenance) {
+                &["SELECT", "INSERT"]
+            } else {
+                &["SELECT"]
+            },
+        });
+    }
     rows
 }
