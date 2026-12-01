@@ -37,12 +37,32 @@ fn receipt_version(entry: &object_store::ObjectMeta) -> Option<[u8; 32]> {
         *blake3::hash(
             format!(
                 "{:?}:{:?}:{}:{}",
-                entry.e_tag, entry.version, entry.last_modified, entry.size
+                entry.e_tag,
+                entry.version,
+                receipt_timestamp(entry.last_modified),
+                entry.size
             )
             .as_bytes(),
         )
         .as_bytes()
     })
+}
+
+// Keep receipt identities byte-compatible with the previous UTC timestamp Display.
+fn receipt_timestamp(at: time::OffsetDateTime) -> String {
+    let at = at.to_offset(time::UtcOffset::UTC);
+    let date_time = at
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second]"
+        ))
+        .expect("object metadata UTC timestamp must format");
+    let nanos = at.nanosecond();
+    match nanos {
+        0 => format!("{date_time} UTC"),
+        n if n % 1_000_000 == 0 => format!("{date_time}.{:03} UTC", n / 1_000_000),
+        n if n % 1_000 == 0 => format!("{date_time}.{:06} UTC", n / 1_000),
+        n => format!("{date_time}.{n:09} UTC"),
+    }
 }
 
 #[cfg(test)]
