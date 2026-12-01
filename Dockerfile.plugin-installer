@@ -68,5 +68,6 @@ ENV LD_LIBRARY_PATH=/usr/local/lib
 COPY --from=cosign-builder /tmp/cosign /usr/local/bin/cosign
 COPY --from=builder /tmp/libgcc_s.so.1 /usr/local/lib/libgcc_s.so.1
 COPY --from=builder /tmp/install-plugin-oci /usr/local/bin/install-plugin-oci
+COPY vendor/oci-client/LICENSE /usr/share/licenses/memeloop-token-center/third-party/oci-client-LICENSE
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/install-plugin-oci"]

@@ -14,6 +14,9 @@ components:
   as `third-party-licenses/cosign-LICENSE`.
 - The source-vendored `rust_decimal` crate. Its MIT license is included as
   `third-party-licenses/rust_decimal-LICENSE`.
+- The source-vendored `oci-client` 0.17.0 crate includes the upstream timestamp
+  migration described in `vendor/oci-client/MEMELOOP-FORK.md`. Its Apache-2.0
+  license is included as `third-party-licenses/oci-client-LICENSE`.
 
 - The source-vendored `wreq-util` 3.0.0-rc.14 crate, with only its zstd
   dependency constraint updated. Its Apache-2.0 license is included as
