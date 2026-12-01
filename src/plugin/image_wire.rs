@@ -134,6 +134,16 @@ fn validate_contributions(manifest: &PluginManifest) -> Result<(), AppError> {
                     || provider.oauth_adapter.as_ref().is_none_or(|oauth| {
                         oauth.flow_kind != crate::provider::OAuthFlowKind::AuthorizationCodePkce
                     })))
+            || !wire.size_pointer.strip_prefix('/').is_some_and(|path| {
+                path.split('/').count() <= 8
+                    && path.split('/').all(|part| {
+                        !part.is_empty()
+                            && part.len() <= 64
+                            && part
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                    })
+            })
             || wire.request.pointer(&wire.size_pointer) != Some(&Value::Null)
             || !wire
                 .size_pointer

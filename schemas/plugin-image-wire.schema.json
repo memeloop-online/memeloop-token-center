@@ -46,7 +46,8 @@
       },
       "size_pointer": {
         "type": "string",
-        "pattern": "^(/[A-Za-z0-9_-]{1,64}){1,8}$"
+        "minLength": 2,
+        "maxLength": 520
       },
       "sizes": {
         "type": "object",
