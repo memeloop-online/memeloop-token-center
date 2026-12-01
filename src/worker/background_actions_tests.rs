@@ -37,11 +37,7 @@ fn plugin_id() -> &'static str {
 }
 
 fn credits(now: i64, ahead: i64, count: i64) -> Value {
-    let timestamp = |time| {
-        chrono::DateTime::from_timestamp_millis(time)
-            .unwrap()
-            .to_rfc3339()
-    };
+    let timestamp = |time| crate::db::format_rfc3339_millis(time).unwrap();
     let mut entries = vec![
         json!({"id":"target-credit","reset_type":"codex_rate_limits","status":"available","granted_at":timestamp(now-3_600_000),"expires_at":timestamp(now+ahead)}),
     ];
@@ -447,7 +443,7 @@ async fn contract(database_url: String, directory: &tempfile::TempDir) {
 }
 
 #[tokio::test]
-#[ignore = "requires MTC_CODEX_EXPIRING_RESET_PACKAGE built in CI"]
+#[ignore = "requires MTC_CODEX_EXPIRING_RESET_PACKAGE supplied to CI"]
 async fn sqlite_codex_background_action_real_component_worker_contract() {
     let directory = tempfile::tempdir().unwrap();
     contract(

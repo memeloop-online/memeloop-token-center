@@ -121,9 +121,7 @@ fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
     }
-    let at = chrono::DateTime::parse_from_rfc2822(value)
-        .ok()?
-        .timestamp_millis();
+    let at = crate::db::parse_rfc2822_millis(value)?;
     Some(Duration::from_millis(
         at.saturating_sub(unix_millis()).max(0) as u64,
     ))
