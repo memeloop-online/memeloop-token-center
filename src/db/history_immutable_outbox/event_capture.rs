@@ -1,5 +1,16 @@
 use super::*;
 
+async fn locked_capture_mode(tx: &mut Transaction<'_, Any>) -> Result<String, AppError> {
+    let sql = if tx.as_mut().backend_name() == "PostgreSQL" {
+        "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE"
+    } else {
+        "SELECT mode FROM request_history_state WHERE id=1"
+    };
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(&mut **tx)
+        .await?)
+}
+
 /// The exact event row prepared before taking the global commit-order cursor.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EventDraft {
@@ -55,14 +66,7 @@ impl EventDraft {
         self,
         tx: &mut Transaction<'_, Any>,
     ) -> Result<PreparedEventCapture, AppError> {
-        let mode_sql = if tx.as_mut().backend_name() == "PostgreSQL" {
-            "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE"
-        } else {
-            "SELECT mode FROM request_history_state WHERE id=1"
-        };
-        let mode: String = sqlx::query_scalar(sqlx::AssertSqlSafe(mode_sql))
-            .fetch_one(&mut **tx)
-            .await?;
+        let mode = locked_capture_mode(tx).await?;
         if mode == "off" {
             return Ok(PreparedEventCapture {
                 draft: self,
@@ -98,6 +102,11 @@ impl PreparedEventCapture {
         let Some(prepared) = prepared else {
             return Ok(0);
         };
+        // A prepared draft may have outlived its original transaction. Freeze
+        // off again in the publishing transaction, before taking the global cursor.
+        if prepared.capture.is_none() && locked_capture_mode(tx).await? != "off" {
+            return Err(AppError::storage("history_event_capture_mode_changed"));
+        }
         let cursor = crate::db::allocate_request_event_cursor(
             tx,
             now,
@@ -109,7 +118,7 @@ impl PreparedEventCapture {
         prepared.insert(tx, &cursor).await?;
         Ok(1)
     }
-    pub async fn insert(
+    async fn insert(
         mut self,
         tx: &mut Transaction<'_, Any>,
         cursor: &super::super::RequestEventCursor,
