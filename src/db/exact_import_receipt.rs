@@ -307,6 +307,54 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(leaked, 0);
+        // Block the first receipt read, which happens only after the identity
+        // INSERT completed. Observe that exact lock wait before cancelling.
+        let mut cancelled_authority = authority.clone();
+        cancelled_authority.request_id = Uuid::now_v7();
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE exact_import_receipts IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let mut outer = pool.begin().await.unwrap();
+        let pid: i64 = sqlx::query_scalar("SELECT pg_backend_pid()::bigint")
+            .fetch_one(&mut *outer)
+            .await
+            .unwrap();
+        {
+            let mut registration = Box::pin(reserve_pending_import(
+                &mut outer,
+                Uuid::now_v7(),
+                &cancelled_authority,
+                3,
+            ));
+            let observe_wait = async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=$1 AND locktype='relation' AND relation='exact_import_receipts'::regclass AND NOT granted)")
+                        .bind(pid).fetch_one(&pool).await.unwrap();
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                result = &mut registration => panic!("registration passed the receipt gate: {result:?}"),
+                observed = tokio::time::timeout(std::time::Duration::from_secs(3), observe_wait) => observed.expect("claim-before-receipt gate was not reached"),
+            }
+            // Drop the in-progress future, exercising the nested Transaction
+            // destructor rather than its normal explicit error rollback.
+        }
+        blocker.rollback().await.unwrap();
+        outer.commit().await.unwrap();
+        let remaining: i64 = sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM request_identity_claims WHERE request_id=$1)+(SELECT COUNT(*) FROM exact_import_receipts WHERE request_id=$1)")
+            .bind(cancelled_authority.request_id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            remaining, 0,
+            "cancellation must not commit either obligation"
+        );
+        sqlx::query("INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES($1,1,'tenant','key')")
+            .bind(cancelled_authority.request_id.to_string()).execute(&pool).await.unwrap();
         let mut stale = pool.begin().await.unwrap();
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *stale)
