@@ -1,5 +1,5 @@
 name: Check out reviewed plugin examples
-description: Immutable external fixtures and guest sources for host acceptance
+description: Immutable plugin fixtures for host acceptance
 runs:
   using: composite
   steps:
@@ -8,4 +8,8 @@ runs:
         repository: memeloop-online/memeloop-token-center-example-plugins
         ref: 21489f4fee6266de99fe7e258349468ce77af8bd
         path: .plugin-examples
+        sparse-checkout: |
+          /examples/plugins/policy-rewrite/
+          /plugins/google-antigravity/
+        sparse-checkout-cone-mode: false
         persist-credentials: false

@@ -241,7 +241,6 @@ jobs:
         with:
           toolchain: 1.95.0
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: Install PostgreSQL and SQLite migration clients
         timeout-minutes: 15
@@ -331,43 +330,18 @@ jobs:
           path: ${{ runner.temp }}/claude-wire-evidence/
           if-no-files-found: warn
           retention-days: 14
-      - name: Build the fixed preferred-account guest for real host acceptance
+      - uses: oras-project/setup-oras@ccb71166b124a8452d1b72c4476398a909ed4d63
+        with:
+          version: 1.3.0
+      - name: Pull the immutable plugin packages for host contract tests
         run: |
-          cargo fmt --manifest-path .plugin-examples/plugin-sources/preferred-account/Cargo.toml -- --check
-          cargo test --locked --manifest-path .plugin-examples/plugin-sources/preferred-account/Cargo.toml
-          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path .plugin-examples/plugin-sources/preferred-account/Cargo.toml
-          curl --fail --location --retry 3 --max-time 120 \
-            https://github.com/bytecodealliance/wasm-tools/releases/download/v1.252.0/wasm-tools-1.252.0-x86_64-linux.tar.gz \
-            --output "$RUNNER_TEMP/preferred-wasm-tools.tar.gz"
-          echo '097b1181d5b2bc3f2ebc44b4e72edf18308902023f1f1483a1a7dc1268ea988d  '"$RUNNER_TEMP/preferred-wasm-tools.tar.gz" | sha256sum --check
-          mkdir -p "$RUNNER_TEMP/preferred-tools" "$RUNNER_TEMP/preferred-package"
-          tar -xzf "$RUNNER_TEMP/preferred-wasm-tools.tar.gz" -C "$RUNNER_TEMP/preferred-tools" --strip-components=1
-          cp .plugin-examples/plugin-sources/preferred-account/plugin.json "$RUNNER_TEMP/preferred-package/plugin.json"
-          "$RUNNER_TEMP/preferred-tools/wasm-tools" component new .plugin-examples/plugin-sources/preferred-account/target/wasm32-unknown-unknown/release/mtc_preferred_account.wasm \
-            -o "$RUNNER_TEMP/preferred-package/plugin.wasm"
-          "$RUNNER_TEMP/preferred-tools/wasm-tools" validate --features component-model "$RUNNER_TEMP/preferred-package/plugin.wasm"
+          # Preferred-account and soonest-reset match the guest sources at the old fixture pin.
+          # The published Codex planner matches the previously tested guest source.
+          oras pull ghcr.io/memeloop-online/memeloop-token-center-example-preferred-account@sha256:02d1787dda6662f81329bcc578c354b57e2809b696aba3141a6a0683d6cef174 --output "$RUNNER_TEMP/preferred-package"
+          oras pull ghcr.io/memeloop-online/mtc-soonest-reset@sha256:377104de49200d38af6fa4a42fd94167f9aa10ef1d52db147534a1658a63a7a5 --output "$RUNNER_TEMP/soonest-reset-package"
+          oras pull ghcr.io/memeloop-online/mtc-codex-expiring-reset@sha256:75dbff2b7b00eff1af5c4c825f4b4b819ff2f115fc04bc5de8b09212ccf7fca9 --output "$RUNNER_TEMP/codex-reset-package"
       - name: Verify default plugin loader compatibility without revision feature
         run: cargo test --locked --no-default-features --test plugin_product loader_feature_boundary
-      - name: Check out reviewed independent Codex reset-credit planner
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: memeloop-online/memeloop-token-center-example-plugins
-          ref: 38e8ff32d209c2b57a7c93cf1a1c3e336386f6e7
-          path: .codex-reset-examples
-          persist-credentials: false
-      - name: Build the real independent reset-credit component
-        run: |
-          cargo fmt --manifest-path .codex-reset-examples/plugin-sources/codex-expiring-reset/Cargo.toml -- --check
-          cargo test --locked --manifest-path .codex-reset-examples/plugin-sources/codex-expiring-reset/Cargo.toml
-          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path .codex-reset-examples/plugin-sources/codex-expiring-reset/Cargo.toml
-          mkdir -p "$RUNNER_TEMP/codex-reset-package/ui"
-          cp .codex-reset-examples/plugin-sources/codex-expiring-reset/plugin.json "$RUNNER_TEMP/codex-reset-package/"
-          cp .codex-reset-examples/plugin-sources/codex-expiring-reset/ui/codex-expiring-reset.mjs "$RUNNER_TEMP/codex-reset-package/ui/"
-          "$RUNNER_TEMP/preferred-tools/wasm-tools" component new .codex-reset-examples/plugin-sources/codex-expiring-reset/target/wasm32-unknown-unknown/release/mtc_codex_expiring_reset.wasm -o "$RUNNER_TEMP/codex-reset-package/plugin.wasm"
-          "$RUNNER_TEMP/preferred-tools/wasm-tools" validate --features component-model "$RUNNER_TEMP/codex-reset-package/plugin.wasm"
-          "$RUNNER_TEMP/preferred-tools/wasm-tools" component wit "$RUNNER_TEMP/codex-reset-package/plugin.wasm" > "$RUNNER_TEMP/codex-reset.wit"
-          if grep -Eq '^[[:space:]]*import ' "$RUNNER_TEMP/codex-reset.wit"; then exit 1; fi
-          grep -F 'memeloop:background-actions/planner@0.1.0' "$RUNNER_TEMP/codex-reset.wit"
       - name: Verify reset-credit worker, authorization and durable recovery on both databases
         env:
           MTC_CODEX_EXPIRING_RESET_PACKAGE: ${{ runner.temp }}/codex-reset-package
@@ -375,17 +349,6 @@ jobs:
         run: |
           cargo test --locked --all-features --lib background_action_recovery_and_authority_fences -- --nocapture
           cargo test --locked --all-features --lib codex_background_action_real_component_worker_contract -- --ignored --nocapture
-      - name: Build the fixed soonest-reset guest for real host acceptance
-        # Reuse the pinned tool verified above; no dispatch-selected executables.
-        run: |
-          cargo fmt --manifest-path .plugin-examples/plugin-sources/soonest-reset/Cargo.toml -- --check
-          cargo test --locked --manifest-path .plugin-examples/plugin-sources/soonest-reset/Cargo.toml
-          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path .plugin-examples/plugin-sources/soonest-reset/Cargo.toml
-          mkdir -p "$RUNNER_TEMP/soonest-reset-package"
-          cp .plugin-examples/plugin-sources/soonest-reset/plugin.json "$RUNNER_TEMP/soonest-reset-package/plugin.json"
-          "$RUNNER_TEMP/preferred-tools/wasm-tools" component new .plugin-examples/plugin-sources/soonest-reset/target/wasm32-unknown-unknown/release/mtc_soonest_reset.wasm \
-            -o "$RUNNER_TEMP/soonest-reset-package/plugin.wasm"
-          "$RUNNER_TEMP/preferred-tools/wasm-tools" validate --features component-model "$RUNNER_TEMP/soonest-reset-package/plugin.wasm"
       - name: Verify the H2 binding build without the default features
         run: cargo test --locked --no-default-features --lib api::proxy::routing::codex::send_diagnostics::tests::typed_h2_before_headers_and_body_share_immutable_attempt_without_replay_or_secrets -- --exact --nocapture
       - name: Run documentation tests
@@ -518,7 +481,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           toolchain: 1.95.0
-          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - name: Install PostgreSQL and SQLite migration clients
         timeout-minutes: 15

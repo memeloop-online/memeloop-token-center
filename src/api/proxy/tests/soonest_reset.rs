@@ -1,4 +1,4 @@
-//! Real CI-built guest, persisted read-only quota evidence and mock-only upstreams.
+//! Real prebuilt guest, persisted read-only quota evidence and mock-only upstreams.
 use super::*;
 use crate::{
     db::{
@@ -36,7 +36,7 @@ fn quota_plugin(fixture: &ResilientRouteFixture) -> PluginRuntime {
 }
 
 #[tokio::test]
-#[ignore = "requires MTC_SOONEST_RESET_PACKAGE built in CI"]
+#[ignore = "requires MTC_SOONEST_RESET_PACKAGE supplied to CI"]
 async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_health() {
     let native = MockServer::start().await;
     let preferred = MockServer::start().await;
@@ -264,7 +264,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
 }
 
 #[tokio::test]
-#[ignore = "requires MTC_SOONEST_RESET_PACKAGE with remaining_balance built in CI"]
+#[ignore = "requires MTC_SOONEST_RESET_PACKAGE with remaining_balance supplied to CI"]
 async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()

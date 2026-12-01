@@ -7,8 +7,6 @@ use axum::{
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
-use wit_parser::Resolve;
 
 use crate::plugin::application::{PublishApplicationPlugin, RegisterEmptyInventory, installation};
 use crate::{
@@ -113,21 +111,11 @@ async fn register_nonempty(state: &AppState, directory: &Path) -> PathBuf {
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    let mut module = wat::parse_str(include_str!(
-        "../../../../.plugin-examples/examples/plugins/policy-rewrite/plugin.wat"
-    ))
+    std::fs::write(
+        package.join("plugin.wasm"),
+        include_bytes!("../../../../.plugin-examples/examples/plugins/policy-rewrite/plugin.wasm"),
+    )
     .unwrap();
-    let mut resolve = Resolve::default();
-    let (package_id, _) = resolve.push_path("wit/token-center.wit").unwrap();
-    let world = resolve.select_world(&[package_id], Some("plugin")).unwrap();
-    embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8).unwrap();
-    let component = ComponentEncoder::default()
-        .module(&module)
-        .unwrap()
-        .validate(true)
-        .encode()
-        .unwrap();
-    std::fs::write(package.join("plugin.wasm"), component).unwrap();
     std::fs::write(
         package.join(".mtc-oci-install.json"),
         serde_json::to_vec(&json!({

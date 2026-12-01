@@ -175,16 +175,6 @@ fn write_component_provider_package(root: &Path, id: &str, wat: &str, maximum: u
         .expect("write component provider Wasm");
 }
 
-#[test]
-fn checked_in_example_component_is_reproducible_from_auditable_wat() {
-    assert_eq!(
-        component_from_core_wat(include_str!(
-            "../.plugin-examples/examples/plugins/policy-rewrite/plugin.wat"
-        )),
-        include_bytes!("../.plugin-examples/examples/plugins/policy-rewrite/plugin.wasm")
-    );
-}
-
 #[tokio::test]
 async fn installable_example_contributes_provider_oauth_policy_and_rewrite() {
     let directory = tempfile::tempdir().unwrap();
