@@ -68,11 +68,16 @@ impl Database {
         session: Option<Uuid>,
         now: i64,
     ) -> Result<Option<(String, u64)>, AppError> {
-        let row = sqlx::query(
+        let scope = if self.key_pair_signals_enabled() {
+            "AND has_explicit_session=1"
+        } else {
+            ""
+        };
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH actual AS (
                 SELECT upstream_account_id AS account_id,CAST(-1 AS BIGINT) AS generation
                 FROM session_routing_terminals
-                WHERE tenant_id=$1 AND principal_id=$2 AND key_id=$3 AND explicit_session_id=$4 AND model=$5 AND protocol=$6 AND expires_at>$7 AND status_code>=200 AND status_code<400 AND COALESCE(error_code,'')='' AND upstream_account_id IS NOT NULL
+                WHERE tenant_id=$1 AND principal_id=$2 AND key_id=$3 AND explicit_session_id=$4 {scope} AND model=$5 AND protocol=$6 AND expires_at>$7 AND status_code>=200 AND status_code<400 AND COALESCE(error_code,'')='' AND upstream_account_id IS NOT NULL
                 ORDER BY observed_at DESC,request_id DESC LIMIT 1
             ), binding AS (
                 SELECT CASE WHEN t.status_code>=200 AND t.status_code<400 AND COALESCE(t.error_code,'')='' THEN COALESCE(t.upstream_account_id,s.account_id) ELSE s.account_id END AS account_id,
@@ -84,7 +89,7 @@ impl Database {
                 SELECT account_id,generation,0 AS priority FROM actual
                 UNION ALL SELECT account_id,generation,1 AS priority FROM binding
             ) AS preferences ORDER BY priority LIMIT 1"
-        )
+        )))
             .bind(identity.key.tenant_id.to_string())
             .bind(identity.key.principal_id.to_string())
             .bind(identity.key.key_id.to_string())

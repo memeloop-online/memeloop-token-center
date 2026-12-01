@@ -16,6 +16,8 @@ use crate::{
 #[cfg(test)]
 mod background_actions_tests;
 #[cfg(test)]
+mod oauth_pool_tests;
+#[cfg(test)]
 mod oauth_refresh_cas_tests;
 #[cfg(test)]
 mod oauth_role_tests;
@@ -73,11 +75,23 @@ async fn refresh_expiring_oauth(
     generation: i64,
     blocking: &BlockingTasks,
 ) -> Result<(), AppError> {
+    tracing::info!(stage = "oauth_pin_start", %account_id, generation, "OAuth renewal phase");
+    let mut background = crate::upstream_quota::oauth_recovery::background_state(state);
+    #[cfg(feature = "experimental-plugin-revisions")]
+    if let Some(authority) = &background.application_plugins {
+        if let Some(snapshot) = authority.pin_for_oauth(&background.db).await? {
+            background = background.with_pinned_application_plugins(snapshot);
+        }
+        background.application_plugins_pinned = true;
+    }
+    tracing::info!(stage = "oauth_pin_complete", %account_id, generation, "OAuth renewal phase");
+    let state = &background;
     let recovery_key = state
         .db
         .upstream_oauth_refresh_recovery_key(account_id, generation)
         .await?
         .unwrap_or_else(|| format!("oauth-worker-{account_id}-generation-{generation}"));
+    tracing::info!(stage = "oauth_claim_entry", %account_id, generation, "OAuth renewal phase");
     let result = api::refresh_managed_upstream_oauth_for_worker(
         state,
         account_id,
@@ -107,6 +121,49 @@ async fn refresh_expiring_oauth(
         }
         result => result.map(|_| ()),
     }
+}
+
+async fn refresh_oauth_batch(
+    state: &AppState,
+    shutdown: &watch::Receiver<bool>,
+    blocking: &BlockingTasks,
+) -> Result<(), AppError> {
+    tracing::info!(stage = "oauth_scan_start", "OAuth renewal phase");
+    let refresh_before = crate::db::unix_millis().saturating_add(OAUTH_REFRESH_AHEAD_MILLIS);
+    let accounts = state
+        .routing_persistence_db
+        .list_managed_oauth_refresh_candidates(refresh_before, 20)
+        .await?;
+    tracing::info!(
+        stage = "oauth_scan_complete",
+        candidates = accounts.len(),
+        "OAuth renewal phase"
+    );
+    // A selection page is not an exchange budget. Reuse the existing auxiliary
+    // pool capacity with at most two owned account operations per worker.
+    let concurrency = state.config.database_aux_pool_max_connections.clamp(1, 2) as usize;
+    let mut candidates = stream::iter(accounts)
+        .map(|(account_id, generation)| async move {
+            if *shutdown.borrow() {
+                return;
+            }
+            tracing::info!(stage = "oauth_selected", %account_id, generation, "OAuth renewal phase");
+            match refresh_expiring_oauth(state, account_id, generation, blocking).await {
+                Ok(()) => tracing::info!(stage = "oauth_complete", %account_id, generation, "OAuth renewal phase"),
+                Err(error) => tracing::warn!(stage = "oauth_failed", %account_id, generation, %error, "worker failed to refresh managed OAuth credential"),
+            }
+        })
+        .buffer_unordered(concurrency);
+    while candidates.next().await.is_some() {}
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn run_oauth_batch_for_test(state: &AppState) {
+    let (_sender, shutdown) = watch::channel(false);
+    refresh_oauth_batch(state, &shutdown, &BlockingTasks::new())
+        .await
+        .unwrap();
 }
 
 pub async fn run(state: AppState) {
@@ -286,7 +343,7 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         "conversation_receipts"
     });
 
-    // No spawn-per-tick: generation remains single-flight and OAuth remains serial.
+    // No spawn-per-tick: generation is single-flight; OAuth owns a bounded batch.
     let quota_state = state.clone();
     let quota_shutdown = role_shutdown.clone();
     roles.spawn(async move {
@@ -424,7 +481,10 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
             let mut deleted_total = 0_u64;
             loop {
                 let mut scan = conversation_retention_scan.lock().unwrap().clone();
-                let result = state.db.delete_projected_conversation_outbox_page(2_000, &mut scan).await;
+                let result = state
+                    .db
+                    .delete_projected_conversation_outbox_page(2_000, &mut scan)
+                    .await;
                 *conversation_retention_scan.lock().unwrap() = scan;
                 match result {
                     Ok(deleted) => {
@@ -662,29 +722,8 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         "oauth_refresh",
         OAUTH_REFRESH_INTERVAL,
         async |state: &AppState, shutdown: &watch::Receiver<bool>| {
-            let refresh_before =
-                crate::db::unix_millis().saturating_add(OAUTH_REFRESH_AHEAD_MILLIS);
-            match state
-                .db
-                .list_managed_oauth_refresh_candidates(refresh_before, 20)
-                .await
-            {
-                Ok(accounts) => {
-                    for (account_id, generation) in accounts {
-                        if *shutdown.borrow() {
-                            break;
-                        }
-                        if let Err(error) =
-                            refresh_expiring_oauth(state, account_id, generation, &oauth_blocking)
-                                .await
-                        {
-                            tracing::warn!(%error, %account_id, "worker failed to refresh managed OAuth credential");
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::error!(%error, "worker failed to list expiring managed OAuth credentials");
-                }
+            if let Err(error) = refresh_oauth_batch(state, shutdown, &oauth_blocking).await {
+                tracing::error!(%error, "worker failed to list expiring managed OAuth credentials");
             }
         }
     );

@@ -42,7 +42,7 @@ test('Kimi display-name editing saves metadata alone and keeps unknown identity 
       const chinese = locale === 'zh-CN';
       const text = providerConnectionCopy(locale);
       const config = { base_url: 'https://api.kimi.com/coding/', _transport_proxy_binding: { revision: 42 } };
-      let account = { id: 'synthetic-kimi-rename', tenant_id: 'synthetic-tenant-a', tenant_external_id: 'fixture-a', driver: 'kimi-oauth', name: 'My Kimi', auth_kind: 'oauth', connection_method: 'oauth', status: 'active', credential_generation: 3, credential_expires_at: 1, updated_at: 4, route_count: 2, config, can_reauthorize: true, can_refresh: true, can_rotate: false, can_update_transport_proxy: true, has_proxy: true, proxy_scheme: 'socks5h', proxy_remote_dns: true };
+      let account = { id: 'synthetic-kimi-rename', tenant_id: 'synthetic-tenant-a', tenant_external_id: 'fixture-a', driver: 'kimi-oauth', name: 'My Kimi', auth_kind: 'oauth', connection_method: 'oauth', status: 'active', credential_generation: 3, credential_expires_at: 1, created_at: 1, updated_at: 4, route_count: 2, config, can_reauthorize: true, can_refresh: true, can_rotate: false, can_update_transport_proxy: true, has_proxy: true, proxy_scheme: 'socks5h', proxy_remote_dns: true };
       const provider = { id: 'kimi-oauth', display_name: 'Kimi', source: 'builtin', protocols: ['anthropic'], modalities: ['text'], config_schema: {
         type: 'object', additionalProperties: false, required: ['base_url', 'network_scope', 'reservation_token_bounds'], properties: {
           base_url: { const: config.base_url, readOnly: true }, network_scope: { const: 'public', readOnly: true },
@@ -201,7 +201,7 @@ test('Kimi device login is explicit, respects poll intervals and expiry, and pre
   await server.listen(); const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
   const url = `http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html?full-page&scope-controls`;
   const browser = await chromium.launch({ headless: true });
-  const account = { id: 'original-kimi', tenant_external_id: 'fixture-a', driver: 'kimi-oauth', name: 'My Kimi', auth_kind: 'oauth', connection_method: 'oauth', status: 'active', credential_generation: 3, credential_expires_at: null, updated_at: 4, route_count: 2, config: {}, can_reauthorize: true, has_proxy: false };
+  const account = { id: 'original-kimi', tenant_external_id: 'fixture-a', driver: 'kimi-oauth', name: 'My Kimi', auth_kind: 'oauth', connection_method: 'oauth', status: 'active', credential_generation: 3, credential_expires_at: null, created_at: 1, updated_at: 4, route_count: 2, config: {}, can_reauthorize: true, has_proxy: false };
   const provider = { id: 'kimi-oauth', display_name: 'Kimi', source: 'builtin', protocols: ['anthropic'], modalities: ['text'], config_schema: { type: 'object' }, credential_schema: { type: 'object', properties: { type: { const: 'oauth' } } }, oauth_adapter: { flow_kind: 'kimi_device' } };
   const initialTime = new Date('2026-09-14T12:00:00Z');
   async function open(options: { reauthorize?: boolean; locale?: keyof typeof copy; omitExpiry?: boolean; manageOnly?: boolean; expiredAuthorization?: boolean } = {}) {

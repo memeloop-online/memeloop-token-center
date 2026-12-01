@@ -142,6 +142,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
             &fixture.model,
             "openai",
             crate::db::RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: Uuid::from_u128(7),

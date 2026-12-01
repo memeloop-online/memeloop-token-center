@@ -5,6 +5,7 @@ import RjsfForm, { type FormProps } from '@rjsf/core/lib/components/Form.js';
 import type { RJSFSchema } from '@rjsf/utils';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { ApiError, api, apiRead } from '../../api';
+import { loadAllControlPages } from '../../controlListPages';
 import { CopyButton } from '../../CopyButton';
 import { formatCurrency, formatNumber, formatPercent } from '../../format';
 import { localizeSchema, useI18n } from '../../i18n';
@@ -2050,6 +2051,7 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
   const [writeDenied, setWriteDenied] = useState('');
   const [listDenied, setListDenied] = useState('');
   const loadSequence = useRef(0);
+  const listRequest = useRef<AbortController | undefined>(undefined);
   const secretRequest = useRef<AbortController | undefined>(undefined);
   const secretOperation = useRef<symbol | undefined>(undefined);
   const visibleSecret = secret?.scopeGeneration === renderScope.current.generation ? secret : undefined;
@@ -2063,15 +2065,19 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
     && scopeRef.current.tenant === operationTenant
     && scopeRef.current.writeTenant === operationWriteTenant;
   const load = async () => {
+    listRequest.current?.abort();
+    const controller = new AbortController();
+    listRequest.current = controller;
     const sequence = ++loadSequence.current;
     const loadToken = token; const loadTenant = tenant;
     if (!loadToken) { setValues([]); return; }
     try {
-      const all = await api<ServiceTokenView[]>('/internal/v1/service-tokens', loadToken);
-      if (sequence !== loadSequence.current || scopeRef.current.token !== loadToken || scopeRef.current.tenant !== loadTenant) return;
+      const all = await loadAllControlPages('/internal/v1/service-tokens', controller.signal,
+        (path, signal) => api<ServiceTokenView[]>(path, loadToken, { signal }), t('common.requestFailed'));
+      if (controller.signal.aborted || sequence !== loadSequence.current || scopeRef.current.token !== loadToken || scopeRef.current.tenant !== loadTenant) return;
       setValues(loadTenant ? all.filter((value) => !value.tenant_external_id || value.tenant_external_id === loadTenant) : all); setError(''); setListDenied('');
     } catch (reason) {
-      if (sequence !== loadSequence.current || scopeRef.current.token !== loadToken || scopeRef.current.tenant !== loadTenant) return;
+      if (controller.signal.aborted || sequence !== loadSequence.current || scopeRef.current.token !== loadToken || scopeRef.current.tenant !== loadTenant) return;
       if (reason instanceof ApiError && reason.status === 403) { setValues([]); setListDenied(`${t('services.listPermission')} ${messageOf(reason, '')}`.trim()); return; }
       setError(messageOf(reason, t('common.requestFailed')));
     }
@@ -2080,7 +2086,7 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
     secretRequest.current?.abort(); secretRequest.current = undefined; secretOperation.current = undefined; secretRef.current = undefined;
     loadSequence.current += 1; setValues([]); setSecret(undefined); setBusy(''); setMessage(''); setError('');
     setCreateName(''); setCreateScopes([]); setCreateAttempted(false); setCreateOpen(false); setEditing(undefined); setEditNotice(''); setWriteDenied(''); setListDenied(''); void load();
-    return () => { secretRequest.current?.abort(); };
+    return () => { listRequest.current?.abort(); secretRequest.current?.abort(); };
   }, [token, tenant, writeTenant]);
   const statusFilter = useResourceListStatusFilter('service-credentials', tenant, values, (value) => (value.status ?? 'active') === 'active');
   const canManage = (value: ServiceTokenView) => Boolean(writeTenant) && !writeDenied && (!value.tenant_external_id || value.tenant_external_id === writeTenant);
@@ -2295,7 +2301,8 @@ export function ProvidersPage({ renderResetSettings, token, tenant, writeTenant,
       try {
         const [providers, values] = await Promise.all([
           api<ProviderType[]>('/internal/v1/provider-types', token, { signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) }),
-          api<UpstreamAccount[]>(`/internal/v1/upstreams${queryForTenant(tenant)}`, token, { signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) }),
+          loadAllControlPages(`/internal/v1/upstreams${queryForTenant(tenant)}`, signal,
+            (path, pageSignal) => api<UpstreamAccount[]>(path, token, { signal: AbortSignal.any([pageSignal, AbortSignal.timeout(10_000)]) }), t('common.requestFailed')),
         ]);
         return { providers, values };
       } catch (reason) { read.failed = true; throw reason; }
@@ -2363,10 +2370,11 @@ export function RoutesPage({ token, tenant, writeTenant, renderModelRouteActions
   const { t } = useI18n();
   const resource = useOperatorResource(
     Boolean(token), `${token}\0${tenant}`,
-    async () => {
+    async (signal) => {
       const [providers, upstreams] = await Promise.all([
-        api<ProviderType[]>('/internal/v1/provider-types', token),
-        api<UpstreamAccount[]>(`/internal/v1/upstreams${queryForTenant(tenant)}`, token),
+        api<ProviderType[]>('/internal/v1/provider-types', token, { signal }),
+        loadAllControlPages(`/internal/v1/upstreams${queryForTenant(tenant)}`, signal,
+          (path, pageSignal) => api<UpstreamAccount[]>(path, token, { signal: pageSignal }), t('common.requestFailed')),
       ]);
       return { providers, upstreams };
     },

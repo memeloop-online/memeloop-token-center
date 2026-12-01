@@ -121,7 +121,6 @@ fn empty_semantic_snapshot(item: &ConversationSemanticSnapshot) -> bool {
     item.leaf.is_none() && item.atom_hashes.is_empty() && item.payload_digest.is_none()
 }
 
-const CONVERSATION_PROJECTION_BATCH_LIMIT: i64 = 32;
 // 已投影行保留 7 天便于排查，超期即回收。每行携带请求/语义快照（可达数 MB），
 // 没有回收路径时该表会无限增长并把存储 IO 打满。
 const CONVERSATION_PROJECTION_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
@@ -692,7 +691,8 @@ impl Database {
     /// 用 `request_id` 子查询 + `LIMIT` 分批，避免一次性大事务放大 WAL 与 IO。
     pub async fn delete_projected_conversation_outbox(&self, limit: i64) -> Result<u64, AppError> {
         let cutoff = unix_millis().saturating_sub(CONVERSATION_PROJECTION_RETENTION_MS);
-        self.delete_durably_retired_conversation_outbox(limit, cutoff).await
+        self.delete_durably_retired_conversation_outbox(limit, cutoff)
+            .await
     }
 
     /// Claims a bounded batch of terminal conversation observations for one
@@ -715,7 +715,6 @@ impl Database {
     ) -> Result<Vec<ConversationProjectionTask>, AppError> {
         let now = unix_millis();
         let expires_at = now.saturating_add(CONVERSATION_PROJECTION_LEASE_MILLIS);
-        let limit = limit;
         let mut transaction = self.begin_write_transaction().await?;
         let lock = match self.backend {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
@@ -767,7 +766,7 @@ impl Database {
                     WHERE projected_at IS NULL AND ({lane})
                       AND (lease_owner IS NULL OR lease_owner <> $1 OR lease_expires_at <= $3)
                       AND (terminal_lease_expires_at IS NULL OR terminal_lease_expires_at <= $3)
-                      AND ({primary} OR semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)
+                      AND ({primary} OR (lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)))
                     ORDER BY CASE WHEN lease_owner = 'session-body-rebuild' THEN observed_at
                         WHEN {primary} THEN COALESCE(terminal_lease_expires_at, lease_expires_at, observed_at)
                         ELSE COALESCE(terminal_lease_expires_at, observed_at) END,
@@ -1865,7 +1864,7 @@ impl Database {
             let candidate_branch: Option<String> = row.try_get("branch_id")?;
             let candidate_client: Option<String> = row.try_get("client_name")?;
             let candidate_leaf: Option<String> = row.try_get("leaf_node_hash")?;
-            let previous_hashes = prefix_storage::candidate_hashes(&row, &graph)?;
+            let previous_hashes = prefix_storage::candidate_hashes(&row, graph)?;
             let has_previous_semantic_atoms = !previous_hashes.is_empty();
             let is_prefix = candidate_leaf.as_deref().is_some_and(|candidate| {
                 if snapshot.is_some() {
@@ -2002,7 +2001,7 @@ impl Database {
                 candidate_selection = Some(ConversationSelection {
                     observation_id: row.try_get("id")?,
                     relation: RelationKind::Candidate,
-                    confidence: confidence,
+                    confidence,
                     direct_parent: false,
                     same_turn: false,
                     semantic_prefix: false,
@@ -2354,7 +2353,7 @@ impl Database {
             .collect();
         requests.reverse();
 
-        let edge_limit = (limit * 2);
+        let edge_limit = limit * 2;
         let edge_rows = if page_request_ids.is_empty() {
             Vec::new()
         } else {

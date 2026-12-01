@@ -161,7 +161,6 @@ async fn assert_event_cursor(database: &Database) {
 
 #[tokio::test]
 async fn sqlite_selected_source_page_does_not_wait_for_events() {
-    use crate::request_history::HistorySource;
     let directory = tempfile::tempdir().unwrap();
     let database = Database::connect(&format!(
         "sqlite://{}?mode=rwc",

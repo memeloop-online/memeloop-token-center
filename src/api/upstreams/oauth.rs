@@ -1003,6 +1003,7 @@ async fn refresh_managed_upstream_oauth_impl(
 ) -> Result<crate::provider::UpstreamAccountView, AppError> {
     let pinned = state.clone().pin_application_plugins().await?;
     let state = &pinned;
+    tracing::info!(stage = "oauth_claim_start", %account_id, expected_generation, "OAuth renewal phase");
     let claim = match state
         .db
         .claim_upstream_oauth_refresh_for_generation(
@@ -1022,6 +1023,7 @@ async fn refresh_managed_upstream_oauth_impl(
         driver,
         refresh_url,
     } = claim;
+    tracing::info!(stage = "oauth_claim_complete", %account_id, generation = credential_generation, "OAuth renewal phase");
     let request_guard = crate::oauth::DurableOAuthRefreshRequestGuard::new(
         &state.db,
         account_id,
@@ -1234,7 +1236,7 @@ async fn refresh_managed_upstream_oauth_impl(
     };
     if let Some(blocking) = blocking {
         // The credential is already durable. Catalog and public price-source
-        // work must yield the serial renewal lane even when a price semaphore
+        // work must yield renewal capacity even when a price semaphore
         // or a remote catalog never completes. This deadline never wraps the
         // OAuth exchange, and blocking plugin work remains worker-owned.
         if tokio::time::timeout(

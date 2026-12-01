@@ -205,15 +205,15 @@ async fn fresh_request_progresses(world: &mut TokenCenterWorld) {
         loop {
             let state = world.state.as_ref().unwrap();
             let pool = AnyPool::connect(&state.config.database_url).await.unwrap();
-            let projected: Option<i64> = sqlx::query_scalar(
+            let projected: Option<Option<i64>> = sqlx::query_scalar(
                 "SELECT projected_at FROM conversation_projection_outbox WHERE request_id=$1",
             )
             .bind(fresh.to_string())
-            .fetch_one(&pool)
+            .fetch_optional(&pool)
             .await
             .unwrap();
             pool.close().await;
-            if projected.is_some() {
+            if projected.flatten().is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

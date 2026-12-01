@@ -230,7 +230,7 @@ async fn concurrent_reset(relevant_usage: bool) {
         assert_eq!(state.db.supplier_quota_probe_deadline(account.id, "exact").await.unwrap(), (!relevant_usage).then_some(deadline));
         let recovery = state.db.supplier_quota_recovery_models(account.id).await.unwrap();
         assert_eq!(recovery, if relevant_usage { vec!["exact".to_owned(), "unrelated".to_owned()] } else { vec![] });
-        let selection = RouteSelectionOptions { upstream_account_hint: Some(account.id), avoid_route_account: None, selection_seed: Uuid::now_v7() };
+        let selection = RouteSelectionOptions { request_endpoint: None, upstream_account_hint: Some(account.id), avoid_route_account: None, selection_seed: Uuid::now_v7() };
         assert!(state.db.list_authorized_upstream_candidates_with_hint(key.key_id, key.tenant_id, "exact", "openai", selection).await.unwrap().is_empty());
         state.db.recover_supplier_quota_from_probe(account.id, &json!({
             "status":"healthy","upstream_status":200,"actual_model":"exact",

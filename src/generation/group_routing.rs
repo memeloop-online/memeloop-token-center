@@ -48,6 +48,7 @@ pub(crate) async fn prepare_route_for_protocol(
             model,
             protocol,
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: hint,
                 avoid_route_account: None,
                 selection_seed: seed,

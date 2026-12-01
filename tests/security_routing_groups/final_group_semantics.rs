@@ -88,6 +88,7 @@ async fn assert_rotation_preserves_route(
             "secure-filtered-model",
             "openai",
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: Uuid::from_u128(0x9876),
@@ -281,6 +282,7 @@ async fn exercise_final_group_semantics(database_url: String, backend: &str) {
                 "secure-filtered-model",
                 "openai",
                 RouteSelectionOptions {
+                    request_endpoint: None,
                     upstream_account_hint: None,
                     avoid_route_account: None,
                     selection_seed: Uuid::from_u128(0x9876),

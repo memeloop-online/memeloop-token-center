@@ -270,6 +270,7 @@ async fn assert_quota_failover_and_real_probe_recovery(
         vec!["upstream-0"]
     );
     let selection = crate::db::RouteSelectionOptions {
+        request_endpoint: None,
         upstream_account_hint: Some(account),
         avoid_route_account: None,
         selection_seed: Uuid::now_v7(),
