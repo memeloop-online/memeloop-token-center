@@ -199,11 +199,12 @@ impl ProxyMemoryBudget {
             .ok()?;
         let allocation = match self.permits.try_speculative(units) {
             Ok(allocation) => allocation,
-            Err(_) => {
+            Err(tokio::sync::TryAcquireError::NoPermits) if units > 0 => {
                 drop(retained);
                 let _pressure = self.permits.pressure();
                 return None;
             }
+            Err(_) => return None,
         };
         Some((allocation, retained))
     }
@@ -692,6 +693,9 @@ impl ProxyMemoryReservation {
         let Ok(mut held) = self.held.lock() else {
             return false;
         };
+        if !self.admission_live.load(Ordering::Acquire) {
+            return false;
+        }
         if self.has_buffered_response() {
             return true;
         }
@@ -727,6 +731,9 @@ impl ProxyMemoryReservation {
         let Ok(mut held) = self.held.lock() else {
             return None;
         };
+        if !self.admission_live.load(Ordering::Acquire) {
+            return None;
+        }
         if self.has_buffered_response() || maximum > MAX_BUFFERED_RESPONSE_BYTES {
             return None;
         }
@@ -814,6 +821,9 @@ impl ProxyMemoryReservation {
     ) -> Option<ConversationProjectionPermit> {
         let projection = permit.split(projection_units as usize)?;
         let mut held = self.held.lock().ok()?;
+        if !self.admission_live.load(Ordering::Acquire) {
+            return None;
+        }
         held.0 = held
             .0
             .checked_add(response_units as usize * self.unit_bytes)?;
@@ -903,6 +913,9 @@ impl ProxyMemoryReservation {
         let Ok(mut held) = self.held.lock() else {
             return false;
         };
+        if !self.admission_live.load(Ordering::Acquire) {
+            return false;
+        }
         if !self.has_buffered_response() {
             return false;
         }
@@ -999,6 +1012,9 @@ impl ProxyMemoryReservation {
         }
         let required = bytes.len().checked_mul(CAPTURE_MEMORY_WEIGHT)?;
         let mut held = self.held.lock().ok()?;
+        if !self.admission_live.load(Ordering::Acquire) {
+            return None;
+        }
         let previous = self.response_bytes.load(Ordering::Acquire);
         let units = u32::try_from(required.div_ceil(self.unit_bytes)).ok()?;
         let previous_units = previous / self.unit_bytes;
@@ -1315,13 +1331,17 @@ impl ProxyMemoryReservation {
             ) else {
                 return false;
             };
-            if let Ok(permit) = self.permits.try_speculative(units) {
-                match held.1.as_mut() {
-                    Some(existing) => existing.merge(permit),
-                    None => held.1 = Some(permit),
+            match self.permits.try_speculative(units) {
+                Ok(permit) => {
+                    match held.1.as_mut() {
+                        Some(existing) => existing.merge(permit),
+                        None => held.1 = Some(permit),
+                    }
+                    held.0 = total;
+                    return true;
                 }
-                held.0 = total;
-                return true;
+                Err(tokio::sync::TryAcquireError::NoPermits) if units > 0 => {}
+                Err(_) => return false,
             }
             drop(held);
             if self.speculative || pressure.is_some() {

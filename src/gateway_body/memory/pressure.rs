@@ -155,7 +155,7 @@ impl AllocationPool {
         units: u32,
     ) -> Result<OwnedSemaphorePermit, TryAcquireError> {
         match self.try_speculative(units) {
-            Err(TryAcquireError::NoPermits) => {
+            Err(TryAcquireError::NoPermits) if units > 0 => {
                 let _waiter = self.pressure();
                 self.try_speculative(units)
             }
@@ -337,6 +337,23 @@ mod tests {
             drop(optional);
             assert_eq!(budget.snapshot().0, 0, "{kind} returns every permit");
         }
+        let budget = super::super::ProxyMemoryBudget::new(8 * 64 * 1024);
+        let optional = budget.speculative_reservation();
+        let snapshot = Arc::new(IdleReservation(Mutex::new(Some(
+            optional.try_reserve_archive_output(7 * 64 * 1024).unwrap(),
+        ))));
+        let erased: Arc<dyn Revocable> = snapshot.clone();
+        let registration = budget.permits.register(&erased).unwrap();
+        let required = budget.reservation();
+        drop(required.try_reserve_ingress_bytes(0).unwrap());
+        assert!(budget.permits.unpressured(registration.epoch));
+        required.release_rejected_request();
+        assert!(!required.reserve_buffered_response(64 * 1024, tokio::time::Instant::now()));
+        assert!(snapshot.0.lock().unwrap().is_some());
+        budget.permits.semaphore.close();
+        assert!(required.try_reserve_ingress_bytes(64 * 1024).is_none());
+        assert!(budget.permits.unpressured(registration.epoch));
+        assert!(snapshot.0.lock().unwrap().is_some());
     }
 
     #[tokio::test]
