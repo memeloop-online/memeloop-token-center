@@ -302,6 +302,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mandatory_response_json_and_ingress_reclaim_idle_snapshot_credit() {
+        for kind in ["response", "json", "ingress", "projection"] {
+            let budget = super::super::ProxyMemoryBudget::new(8 * 64 * 1024);
+            let optional = budget.speculative_reservation();
+            let snapshot = Arc::new(IdleReservation(Mutex::new(Some(
+                optional.try_reserve_archive_output(7 * 64 * 1024).unwrap(),
+            ))));
+            let erased: Arc<dyn Revocable> = snapshot.clone();
+            let _registration = budget.permits.register(&erased).unwrap();
+            let required = budget.reservation();
+            match kind {
+                "response" => assert!(
+                    required.reserve_buffered_response(64 * 1024, tokio::time::Instant::now())
+                ),
+                "json" => assert!(required.try_reserve_json_shape(64 * 1024, 1)),
+                "ingress" => {
+                    let permit = required.try_reserve_ingress_bytes(2 * 64 * 1024).unwrap();
+                    drop(permit);
+                }
+                "projection" => {
+                    let permit = required
+                        .reserve_conversation_projection(2 * 64 * 1024, 1)
+                        .unwrap();
+                    drop(permit);
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                snapshot.0.lock().unwrap().is_none(),
+                "{kind} must reclaim before its original fallback"
+            );
+            drop(required);
+            drop(optional);
+            assert_eq!(budget.snapshot().0, 0, "{kind} returns every permit");
+        }
+    }
+
+    #[tokio::test]
     async fn original_noncarrier_wait_reclaims_the_same_budget_without_polling_the_snapshot() {
         let budget = super::super::ProxyMemoryBudget::new(4 * 64 * 1024);
         let reservation = budget.reservation();
