@@ -1687,3 +1687,6 @@ impl AsyncWrite for BoundedFile {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "linux", feature = "experimental-plugin-revisions"))]
+mod proof_channel_tests;
