@@ -168,7 +168,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
         .metrics
         .active_stream(crate::metrics::ActiveStreamKind::ProxyResponse);
     let (body_sender, body_receiver) = tokio::sync::mpsc::channel(PROXY_BODY_CHANNEL_CAPACITY);
-    note_in_flight_stage(&buffered_request, "response_delivery").await;
+    note_in_flight_stage(&buffered_request, "response_delivery");
     let background_state = state.clone();
     let pending_terminals = state.pending_terminals.clone();
     let status_code = i64::from(status.as_u16());

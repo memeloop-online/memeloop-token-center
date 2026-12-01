@@ -1327,7 +1327,7 @@ impl Database {
             ));
         }
         sqlx::query(
-            "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR in_flight_stage <> $1)",
+            "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR (in_flight_stage = 'upstream_response_headers' AND $1 IN ('upstream_response_body','response_delivery')) OR (in_flight_stage = 'upstream_response_body' AND $1 = 'response_delivery'))",
         )
         .bind(stage)
         .bind(request_id.to_string())

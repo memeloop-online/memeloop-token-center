@@ -94,25 +94,7 @@ impl CancellationGuard {
         // Each candidate's in-flight claim starts without delivery evidence.
         // Cancellation during its send must retain financial uncertainty.
         owner.pending.register_claim(claim);
-        let request_id = owner.context.request_id;
-        if let Err(error) = owner
-            .database
-            .record_proxy_in_flight_stage(
-                request_id,
-                owner.tenant_id,
-                owner.reservation.key_id,
-                owner.reservation.id,
-                owner.stage,
-            )
-            .await
-        {
-            tracing::warn!(
-                %request_id,
-                stage = owner.stage,
-                error_category = error.diagnostic_category(),
-                "in-flight request stage was not stored"
-            );
-        }
+        crate::api::proxy::note_in_flight_stage(request, owner.stage);
         Ok(())
     }
 
