@@ -14,6 +14,9 @@ const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
     about = "Verify and atomically install a digest-pinned Token Center OCI plugin"
 )]
 struct Arguments {
+    #[cfg(all(unix, feature = "installer-proof-harness"))]
+    #[arg(long, hide = true, conflicts_with = "egress_proxy_credentials_stdin")]
+    private_proof_harness: bool,
     #[arg(long)]
     egress_proxy: Option<String>,
     /// Internal bounded anonymous-pipe credentials, never argv or disk.
@@ -216,6 +219,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "{}",
             serde_json::json!({"descriptor_digest":receipt.descriptor_digest,"inventories":receipt.verified.len()})
         );
+        return Ok(());
+    }
+    #[cfg(all(unix, feature = "installer-proof-harness"))]
+    if arguments.private_proof_harness {
+        memeloop_token_center::plugin_distribution::proof_adapter::install_from_parent(
+            &installation,
+        )
+        .await?;
         return Ok(());
     }
     let installed = install_plugin_oci(&installation)

@@ -30,6 +30,8 @@ harness = false
 experimental-plugin-revisions = []
 default = []
 plugin-distribution = ["dep:oci-client"]
+# Opt-in adapter acceptance harness; never enabled by default.
+installer-proof-harness = ["plugin-distribution"]
 
 [dependencies]
 percent-encoding = "2"

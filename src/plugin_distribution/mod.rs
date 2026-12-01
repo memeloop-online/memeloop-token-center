@@ -27,6 +27,8 @@ use uuid::Uuid;
 use crate::plugin::{PluginManifest, validate_plugin_package};
 
 mod egress;
+#[cfg(all(unix, feature = "installer-proof-harness"))]
+pub mod proof_adapter;
 pub use egress::InstallProxyCredentials;
 
 pub use crate::plugin_runtime_companions::{COSIGN_VERIFIER_FILENAME, COSIGN_VERIFIER_VERSION};
@@ -101,6 +103,7 @@ pub(crate) struct VerifiedArtifact {
     digest: String,
     issuer: String,
     identity: String,
+    signed_tree: Option<std::collections::BTreeMap<PathBuf, Vec<u8>>>,
 }
 
 struct CosignKeylessSignatureVerifier<'a> {
@@ -168,6 +171,7 @@ impl SignatureVerifier for CosignKeylessSignatureVerifier<'_> {
                 digest: expected_digest.to_owned(),
                 issuer: self.identity.issuer.clone(),
                 identity: self.identity.identity.clone(),
+                signed_tree: None,
             }))
         } else {
             Err(PluginDistributionError::SignatureVerification)
@@ -802,7 +806,7 @@ async fn install_plugin_oci_with_verified_result(
         .parse()
         .map_err(|_| PluginDistributionError::DigestPinRequired)?;
 
-    let verified_artifact = verifier
+    let mut verified_artifact = verifier
         .verify(&verified_reference, expected_digest, &options.credentials)
         .await?;
 
@@ -861,6 +865,9 @@ async fn install_plugin_oci_with_verified_result(
     )
     .await?;
     sync_directory(&staging_path).await?;
+    if let Some(evidence) = verified_artifact.as_mut() {
+        evidence.signed_tree = Some(package_fingerprint(&staging_path)?);
+    }
 
     let target = options.plugin_root.join(&package.id);
     let publication_root = options.plugin_root.clone();
