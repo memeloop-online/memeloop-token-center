@@ -4094,6 +4094,41 @@ mod tests {
     }
 
     #[test]
+    fn legacy_oauth_mapping_schema_rejects_malformed_contracts() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../schemas/plugin-manifest.schema.json")).unwrap();
+        let mapping = serde_json::json!({
+            "schema":"legacy-v1", "provider_driver":"native-provider", "oauth_driver":"native-oauth",
+            "identity_pointer":"/account_id", "original_refresh_url":"https://provider.example/token",
+            "original_client":{"client_id":"public-client", "redirect_uri":"https://provider.example/callback", "scopes":["profile"], "client_secret":null}
+        });
+        let mapping_schema = serde_json::json!({"$ref":"#/$defs/legacyOAuthCredentialMapping", "$defs":schema["$defs"]});
+        crate::schema::validate_instance(&mapping_schema, &mapping).unwrap();
+        for (pointer, value) in [
+            ("/provider_driver", serde_json::json!("")),
+            ("/identity_pointer", serde_json::json!("account_id")),
+            ("/original_client/scopes", serde_json::json!([])),
+            (
+                "/original_client/client_secret",
+                serde_json::json!("forbidden-secret"),
+            ),
+        ] {
+            let mut invalid = mapping.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                crate::schema::validate_instance(&mapping_schema, &invalid).is_err(),
+                "{pointer}"
+            );
+        }
+        let mut invalid = mapping.clone();
+        invalid["unknown"] = serde_json::json!(true);
+        assert!(crate::schema::validate_instance(&mapping_schema, &invalid).is_err());
+        let mut invalid = mapping;
+        invalid.as_object_mut().unwrap().remove("oauth_driver");
+        assert!(crate::schema::validate_instance(&mapping_schema, &invalid).is_err());
+    }
+
+    #[test]
     fn signed_oauth_extensions_reject_credentials_and_header_smuggling() {
         let candidate = serde_json::json!({
             "id":"fixture-oauth","version":"1.0.0","wit_version":"0.2.0","wasm":null,
