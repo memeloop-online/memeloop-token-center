@@ -77,8 +77,9 @@ jobs:
       - name: Exercise actual old and new host processes
         run: python3 scripts/ci/antigravity-mixed/runner.py
       - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
-        if: always()
+        if: success()
         with:
           name: antigravity-mixed-process-${{ github.sha }}
           path: ${{ github.workspace }}/.mixed-state/proof.json
-          if-no-files-found: warn
+          include-hidden-files: true
+          if-no-files-found: error
