@@ -29,7 +29,7 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(modern.track, SchemaTrack::Linear167);
+    assert_eq!(modern.track, SchemaTrack::Linear168);
     for mutation in [
         "ALTER TABLE request_records ALTER COLUMN started_event_pending SET DEFAULT 2",
         "DROP INDEX request_records_started_pending",
@@ -49,7 +49,7 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
         tx.rollback().await.unwrap();
     }
 
-    sqlx::raw_sql("DROP INDEX session_routing_terminals_key_pair_idx; ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session,DROP COLUMN key_pair_signal,DROP COLUMN key_credential_generation,DROP COLUMN upstream_credential_generation,DROP COLUMN upstream_transport_revision,DROP COLUMN upstream_model,DROP COLUMN key_endpoint; DELETE FROM schema_migrations WHERE version=167; DROP TABLE upstream_oauth_rejected_generations; DELETE FROM schema_migrations WHERE version=166; ALTER TABLE request_history_baseline_runs DROP COLUMN read_model_version,DROP COLUMN activation_epoch,DROP COLUMN chunk_count,DROP COLUMN manifest_hash,DROP COLUMN sources_complete,DROP COLUMN parity_json,DROP COLUMN target_identity; DELETE FROM schema_migrations WHERE version=165;")
+    sqlx::raw_sql("DROP TRIGGER request_locator_exact_import_guard ON request_record_locators; DROP TRIGGER unlinked_exact_import_insert_guard ON session_archive_unlinked_requests; DROP TRIGGER unlinked_exact_import_update_guard ON session_archive_unlinked_requests; DROP FUNCTION guard_native_exact_import_identity(); DROP FUNCTION guard_unlinked_exact_import_identity(); DROP TABLE exact_import_receipts; DELETE FROM schema_migrations WHERE version=168; DROP INDEX session_routing_terminals_key_pair_idx; ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session,DROP COLUMN key_pair_signal,DROP COLUMN key_credential_generation,DROP COLUMN upstream_credential_generation,DROP COLUMN upstream_transport_revision,DROP COLUMN upstream_model,DROP COLUMN key_endpoint; DELETE FROM schema_migrations WHERE version=167; DROP TABLE upstream_oauth_rejected_generations; DELETE FROM schema_migrations WHERE version=166; ALTER TABLE request_history_baseline_runs DROP COLUMN read_model_version,DROP COLUMN activation_epoch,DROP COLUMN chunk_count,DROP COLUMN manifest_hash,DROP COLUMN sources_complete,DROP COLUMN parity_json,DROP COLUMN target_identity; DELETE FROM schema_migrations WHERE version=165;")
         .execute(&db.pool).await.unwrap();
     let db = Database::connect_with_max(isolated.url(), 6).await.unwrap();
     assert_eq!(
@@ -128,7 +128,7 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
             .unwrap()
             .unwrap()
             .track,
-        SchemaTrack::Linear167
+        SchemaTrack::Linear168
     );
 }
 
@@ -184,7 +184,7 @@ async fn postgres_capability_reader_permissions_do_not_authorize_gateway_writes(
         .execute(&db.pool)
         .await
         .unwrap();
-        let requirements = super::permissions::requirements_at(capability_role, 167);
+        let requirements = super::permissions::requirements_at(capability_role, 168);
         for requirement in &requirements {
             let operations = requirement.operations.join(",");
             sqlx::query(sqlx::AssertSqlSafe(format!(
