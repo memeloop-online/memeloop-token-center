@@ -37,6 +37,8 @@ pub enum OAuthTokenEncoding {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizationCodeContribution {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_credentials: Vec<crate::oauth::authorization_code::LegacyCredentialMapping>,
     #[serde(default)]
     pub token_encoding: OAuthTokenEncoding,
     #[serde(default)]

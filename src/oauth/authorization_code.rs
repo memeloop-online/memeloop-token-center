@@ -124,7 +124,7 @@ pub fn deployment_client_default(provider: &str) -> Result<ClientConfig, AppErro
     Ok(client)
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     pub client_id: String,
@@ -150,6 +150,67 @@ struct RefreshState {
     identity: Option<GoogleIdentity>,
     #[serde(default)]
     provider_identity: Option<ProviderIdentity>,
+}
+
+/// Explicit migration declaration supplied by a verified provider manifest.
+/// Callers must bind the declaration to the old driver and perform credential
+/// generation CAS before publishing the returned credential.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyCredentialMapping {
+    pub schema: String,
+    pub oauth_driver: String,
+    pub identity_pointer: String,
+    pub original_client: ClientConfig,
+    pub original_refresh_url: String,
+}
+
+pub(crate) fn adopt_legacy_credential(
+    current: &UpstreamCredential,
+    adapter: &OAuthAdapterContribution,
+    mapping: &LegacyCredentialMapping,
+) -> Result<UpstreamCredential, AppError> {
+    validate_contribution(adapter)?;
+    validate_client(&mapping.original_client)?;
+    let fail = || {
+        AppError::Conflict(
+            "Legacy OAuth identity or client cannot be proven; reconnect this account".into(),
+        )
+    };
+    let old = current.adapter_state().ok_or_else(fail)?;
+    if mapping.schema.is_empty()
+        || old.get("schema").and_then(Value::as_str) != Some(mapping.schema.as_str())
+        || mapping.original_refresh_url != adapter.refresh_url
+        || !mapping.identity_pointer.starts_with('/')
+    {
+        return Err(fail());
+    }
+    let identity = old
+        .pointer(&mapping.identity_pointer)
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(fail)?;
+    let declaration = adapter.identity.as_ref().ok_or_else(fail)?;
+    let client = default_client("", adapter)?;
+    if client != mapping.original_client {
+        return Err(fail());
+    }
+    let mut next = current.clone();
+    let UpstreamCredential::OAuth { adapter_state, .. } = &mut next else {
+        return Err(fail());
+    };
+    *adapter_state = Some(json!({"authorization_code": RefreshState {
+        adapter: Some(adapter.clone()),
+        client_id: client.client_id.clone(),
+        client_secret: client.client_secret.clone(),
+        refresh_url: adapter.refresh_url.clone(),
+        network_scope: OutboundScope::Public,
+        login_client: Some(client),
+        identity: None,
+        provider_identity: Some(ProviderIdentity { url: declaration.url.clone(), id: identity.to_owned() }),
+    }}));
+    validate_installed_contribution(&next, adapter)?;
+    Ok(next)
 }
 
 /// Account id bound through the signed provider contribution's declared
@@ -1259,6 +1320,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_mapping_requires_exact_original_client_and_endpoint() {
+        use crate::provider::{AuthorizationCodeContribution, OAuthPublicClient};
+        let mut setup = input("https://provider.example/token".into());
+        setup.adapter.authorization_code = Some(AuthorizationCodeContribution {
+            client_default: Some(OAuthPublicClient {
+                client_id: setup.client.client_id.clone(),
+                redirect_uri: setup.client.redirect_uri.clone(),
+                scopes: setup.client.scopes.clone(),
+            }),
+            ..Default::default()
+        });
+        setup.adapter.identity = Some(OAuthIdentityContribution {
+            url: "https://provider.example/profile".into(),
+            id_pointer: "/account/id".into(),
+            headers: Default::default(),
+        });
+        let mut original = credential_with_state(
+            TokenResponse {
+                access_token: "fixture-access".into(),
+                refresh_token: Some("fixture-refresh".into()),
+                expires_in: 3600,
+                token_type: None,
+            },
+            json!({"schema":"legacy-fixture-v1", "account_id":"fixed-account"}),
+            1000,
+            None,
+        )
+        .unwrap();
+        let mut mapping = LegacyCredentialMapping {
+            schema: "legacy-fixture-v1".into(),
+            oauth_driver: "legacy-fixture".into(),
+            identity_pointer: "/account_id".into(),
+            original_client: setup.client.clone(),
+            original_refresh_url: setup.adapter.refresh_url.clone(),
+        };
+        let adopted = adopt_legacy_credential(&original, &setup.adapter, &mapping).unwrap();
+        assert!(supports_reauthorization(&adopted));
+        mapping.original_client.client_id = "different-client".into();
+        assert!(adopt_legacy_credential(&original, &setup.adapter, &mapping).is_err());
+        mapping.original_client = setup.client;
+        mapping.original_refresh_url = "https://different.example/token".into();
+        assert!(adopt_legacy_credential(&original, &setup.adapter, &mapping).is_err());
+        if let UpstreamCredential::OAuth { adapter_state, .. } = &mut original {
+            *adapter_state = None;
+        }
+        assert!(adopt_legacy_credential(&original, &setup.adapter, &mapping).is_err());
+    }
+
+    #[test]
     fn fragment_manual_code_requires_exact_code_hash_state() {
         let code = fragment_manual_code("the-code#the-state", "the-state").unwrap();
         assert_eq!(code, "the-code");
@@ -2264,6 +2374,7 @@ mod tests {
         input.client.redirect_uri = "https://provider.example/callback".into();
         input.adapter.response_mode = Some(OAuthResponseMode::FragmentManual);
         input.adapter.authorization_code = Some(AuthorizationCodeContribution {
+            legacy_credentials: Vec::new(),
             token_encoding: OAuthTokenEncoding::Json,
             include_state: true,
             client_default: None,
