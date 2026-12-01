@@ -26,9 +26,9 @@ jobs:
     env:
       MTC_OLD_SHA: b33a83db65035a196157958d30c81e62b8985493
       MTC_NEW_SHA: d6e7d177954f8226f6ad7a17c2ef1fb4b2c4eac4
-      MTC_OLD_HOST: ${{ runner.temp }}/old-host
-      MTC_NEW_HOST: ${{ runner.temp }}/new-host
-      MTC_MIXED_STATE: ${{ runner.temp }}/mixed-state
+      MTC_OLD_HOST: ${{ github.workspace }}/.mixed-old-host
+      MTC_NEW_HOST: ${{ github.workspace }}/.mixed-new-host
+      MTC_MIXED_STATE: ${{ github.workspace }}/.mixed-state
       CARGO_BUILD_JOBS: 2
       CARGO_PROFILE_TEST_DEBUG: 0
       MTC_DUAL_HOST_DATABASE_URL: postgres://contract:local-contract@localhost:5432/antigravity_contract
@@ -80,5 +80,5 @@ jobs:
         if: always()
         with:
           name: antigravity-mixed-process-${{ github.sha }}
-          path: ${{ runner.temp }}/mixed-state/proof.json
+          path: ${{ github.workspace }}/.mixed-state/proof.json
           if-no-files-found: warn
