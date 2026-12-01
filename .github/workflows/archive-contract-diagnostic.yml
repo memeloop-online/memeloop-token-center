@@ -1,0 +1,97 @@
+name: archive-contract-diagnostic
+
+on:
+  push:
+    branches: [diagnostic/archive-contract-1155]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-contract-diagnostic-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  archive-contract:
+    name: archive-contract (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: master-base
+            revision: a3167cfdd41defcd4d16594978279760a7f301b2
+          - label: candidate-1155
+            revision: 28b57a79fabba5f258f2a5de10c89b48a2b18c4c
+    runs-on: ubuntu-24.04
+    timeout-minutes: 225
+    env:
+      MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: token_center
+          POSTGRES_PASSWORD: token_center
+          POSTGRES_DB: memeloop_token_center_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          sparse-checkout: .github/workflows/archive-contract-diagnostic.rb
+          sparse-checkout-cone-mode: false
+          path: diagnostic
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: ./.github/actions/checkout-plugin-examples
+      - name: Start isolated RustFS TEST fixture
+        env:
+          RUSTFS_ACCESS_KEY: rustfs-test-fixture
+          RUSTFS_SECRET_KEY: synthetic-test-only-secret-707
+        run: |
+          docker run --detach --name rustfs-contract --publish 127.0.0.1:19000:9000 \
+            --memory 1g --cpus 2 \
+            --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY \
+            --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false \
+            --env RUSTFS_OBS_LOG_DIRECTORY= --env RUSTFS_OBS_LOGGER_LEVEL=warn \
+            --entrypoint /usr/bin/rustfs \
+            rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2 /data
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent --aws-sigv4 'aws:amz:us-east-1:s3' \
+              --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" \
+              --request PUT http://127.0.0.1:19000/conversation-contract-test; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Compile both original test targets
+        timeout-minutes: 40
+        env:
+          EXPECTED_REVISION: ${{ matrix.revision }}
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          cargo test --locked --lib --test proxy_atomic_postgres --no-run
+      - name: Run bounded archive contract diagnosis
+        timeout-minutes: 180
+        run: ruby diagnostic/.github/workflows/archive-contract-diagnostic.rb
+      - name: RustFS fixture diagnostics
+        if: always()
+        run: |
+          docker inspect rustfs-contract --format 'OOMKilled={{.State.OOMKilled}}'
+          docker stats --no-stream rustfs-contract
+          docker logs --tail 100 rustfs-contract
