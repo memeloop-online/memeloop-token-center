@@ -27,7 +27,8 @@ use crate::{
 pub mod application;
 pub(crate) mod background_actions;
 mod configuration;
-pub mod catalog_wire;
+#[cfg(test)]
+mod catalog_wire;
 /// Experimental lifecycle primitives; application integration is separately
 /// host-opted-in through `application` and never enabled by the production binary.
 #[cfg(feature = "experimental-plugin-revisions")]
