@@ -32,6 +32,20 @@ pub(super) fn receipt() -> CapabilityNode {
             postgres_type,
             nullable,
         })
+        .chain([
+            ColumnContract {
+                table: "request_identity_claims",
+                name: "request_id",
+                postgres_type: "text",
+                nullable: false,
+            },
+            ColumnContract {
+                table: "request_identity_claims",
+                name: "kind",
+                postgres_type: "text",
+                nullable: false,
+            },
+        ])
         .collect(),
     }
 }
@@ -93,10 +107,13 @@ pub(in crate::db) async fn verify_postgres(c: &mut sqlx::AnyConnection) -> Resul
 
 pub(in crate::db) async fn verify_sqlite(c: &mut sqlx::AnyConnection) -> Result<(), sqlx::Error> {
     use sqlx::Row;
-    let columns = sqlx::query("PRAGMA table_info(exact_import_receipts)")
-        .fetch_all(&mut *c)
-        .await?;
     for expected in receipt().columns {
+        let statement = match expected.table {
+            "exact_import_receipts" => "PRAGMA table_info(exact_import_receipts)",
+            "request_identity_claims" => "PRAGMA table_info(request_identity_claims)",
+            _ => return Err(sqlx::Error::Protocol("unknown exact import table".into())),
+        };
+        let columns = sqlx::query(statement).fetch_all(&mut *c).await?;
         let row = columns
             .iter()
             .find(|row| {

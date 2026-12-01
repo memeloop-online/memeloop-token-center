@@ -67,8 +67,14 @@ impl GatewayPersistence {
             .try_with(|timeout| *timeout)
             .unwrap_or(acquire_timeout);
         let application_name = super::postgres_application_name("mtc-gateway-archive");
+        // SQLite still has a single writer. PostgreSQL must not queue archive
+        // work behind one session; this pool adds no connection ceiling.
+        let max_connections = match backend {
+            DatabaseBackend::Sqlite => 1,
+            DatabaseBackend::PostgreSql => u32::MAX,
+        };
         let pool = AnyPoolOptions::new()
-            .max_connections(1)
+            .max_connections(max_connections)
             .test_before_acquire(matches!(backend, DatabaseBackend::Sqlite))
             .min_connections(0)
             .acquire_timeout(acquire_timeout)
@@ -515,7 +521,7 @@ impl Database {
         let deadline = tokio::time::Instant::now() + timeout;
         // SQLx acquisition and the session statement/lock timeouts bound DB
         // work. Do not cancel the entire background transaction after two
-        // seconds (including time queued for this single connection): that
+        // seconds (including time queued for a connection): that
         // discards useful progress and races rollback/COMMIT acknowledgements.
         // The task-local deadline only bounds SQLite's busy-BEGIN retry.
         let result = ARCHIVE_DEADLINE

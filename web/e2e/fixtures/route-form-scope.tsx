@@ -11,7 +11,7 @@ window.routeScopePayloads = [];
 window.routeScopeDeletes = [];
 const parameters = new URLSearchParams(location.search);
 const driver = parameters.get('driver') || 'technical-driver';
-const accounts = ['personal', 'team'].map(id => ({ id, tenant_external_id: 'fixture', name: id === 'personal' ? '个人账号' : '团队账号', driver, status: 'active', connection_method: 'oauth', config: {}, credential_generation: 1, created_at: 1, updated_at: 1 }));
+const accounts = ['personal', 'team'].map((id, index) => ({ id, tenant_external_id: 'fixture', name: id === 'personal' ? '个人账号' : '团队账号', driver, status: 'active', connection_method: 'oauth', config: {}, credential_generation: 1, created_at: 2 - index, updated_at: 2 }));
 const exactId = '00000000-0000-4000-8000-000000000042';
 const credential = { key_id: exactId, tenant_external_id: 'fixture', alias: '精确查找凭据', status: 'active', currency: 'USD', created_at: 1 };
 const routes: Array<Record<string, unknown>> = parameters.has('existing') ? [{

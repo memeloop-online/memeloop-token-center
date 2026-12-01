@@ -121,7 +121,6 @@ fn empty_semantic_snapshot(item: &ConversationSemanticSnapshot) -> bool {
     item.leaf.is_none() && item.atom_hashes.is_empty() && item.payload_digest.is_none()
 }
 
-const CONVERSATION_PROJECTION_BATCH_LIMIT: i64 = 32;
 // 已投影行保留 7 天便于排查，超期即回收。每行携带请求/语义快照（可达数 MB），
 // 没有回收路径时该表会无限增长并把存储 IO 打满。
 const CONVERSATION_PROJECTION_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
@@ -2354,7 +2353,7 @@ impl Database {
             .collect();
         requests.reverse();
 
-        let edge_limit = (limit * 2);
+        let edge_limit = limit * 2;
         let edge_rows = if page_request_ids.is_empty() {
             Vec::new()
         } else {
