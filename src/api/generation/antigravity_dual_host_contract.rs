@@ -1,4 +1,5 @@
-// Two independent candidate hosts share PostgreSQL; no mixed-binary claim.
+// Two independent candidate hosts share PostgreSQL and one declared package.
+// Test startup loading only: no production inventory activation or mixed-binary claim.
 use super::*;
 
 #[tokio::test]
@@ -84,14 +85,30 @@ async fn antigravity_two_hosts_share_one_paid_submission() {
     tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
         .await
         .unwrap();
-    let overlapping = post_openai_image(&second, &granted.key, "dual-host-key", "draw a fox").await;
+    let overlapping = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        post_openai_image(&second, &granted.key, "dual-host-key", "draw a fox"),
+    )
+    .await;
+    // Always release and drain A before asserting B. A duplicate upstream call
+    // receives its own permit so a regression fails promptly with its count.
+    release.notify_one();
+    release.notify_one();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(20), request)
+        .await
+        .expect("host A did not drain after upstream release")
+        .unwrap();
+    let overlapping = overlapping.unwrap_or_else(|_| {
+        panic!(
+            "host B timed out while A was in flight; upstream dispatches={}",
+            dispatches.load(std::sync::atomic::Ordering::SeqCst)
+        )
+    });
     assert_eq!(overlapping.status(), StatusCode::CONFLICT);
     let body = axum::body::to_bytes(overlapping.into_body(), 65536)
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("still in progress"));
-    release.notify_one();
-    let response = request.await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), 65536)
         .await
@@ -109,6 +126,19 @@ async fn antigravity_two_hosts_share_one_paid_submission() {
         serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
         "image_result_not_retained"
     );
+    let mismatch = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        post_openai_image(
+            &second,
+            &granted.key,
+            "dual-host-key",
+            "draw a different fox",
+        ),
+    )
+    .await
+    .expect("different-body replay timed out");
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    // Counts and balance below include both replay attempts.
     let paid: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM request_records WHERE submission_started_at IS NOT NULL",
     )

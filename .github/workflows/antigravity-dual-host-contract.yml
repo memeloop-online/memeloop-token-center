@@ -5,6 +5,8 @@ on:
     paths:
       - src/api/generation/antigravity_dual_host_contract.rs
       - src/api/generation/synchronous_entry.rs
+      - src/api/generation/synchronous_image.rs
+      - src/db/generation/synchronous/**
       - .github/workflows/antigravity-dual-host-contract.yml
 permissions:
   contents: read
