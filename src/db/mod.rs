@@ -2,6 +2,9 @@ pub mod capability;
 use std::time::Duration;
 
 mod allocation_history;
+// Pending import infrastructure is not enabled before its schema track is installed.
+#[cfg(test)]
+mod exact_import_receipt;
 mod history_immutable_outbox;
 mod quota_observations;
 

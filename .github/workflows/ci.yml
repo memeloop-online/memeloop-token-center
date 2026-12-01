@@ -687,7 +687,22 @@ jobs:
             # Restore the schema-159 activation fixture by undoing all known later
             # changes, on an empty smoke database. Keep the boundary fixed so the
             # upgrade still exercises history activation as migrations advance.
-            sql 'BEGIN;
+            if [ "$backend" = postgres ]; then
+              import168_undo='DROP TRIGGER request_locator_exact_import_guard ON request_record_locators;
+                DROP TRIGGER unlinked_exact_import_insert_guard ON session_archive_unlinked_requests;
+                DROP TRIGGER unlinked_exact_import_update_guard ON session_archive_unlinked_requests;
+                DROP FUNCTION guard_native_exact_import_identity();
+                DROP FUNCTION guard_unlinked_exact_import_identity();
+                DROP TABLE exact_import_receipts;
+                DROP TABLE request_identity_claims;'
+            else
+              import168_undo='DROP TRIGGER request_locator_exact_import_guard;
+                DROP TRIGGER unlinked_exact_import_insert_guard;
+                DROP TRIGGER unlinked_exact_import_update_guard;
+                DROP TABLE exact_import_receipts;
+                DROP TABLE request_identity_claims;'
+            fi
+            sql "BEGIN; $import168_undo"'
               DROP INDEX session_routing_terminals_key_pair_idx;
               ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session;
               ALTER TABLE session_routing_terminals DROP COLUMN key_pair_signal;
