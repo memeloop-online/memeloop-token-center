@@ -58,7 +58,23 @@ jobs:
           cp Cargo.lock "$RUNNER_TEMP/oci-lock/Cargo.lock"
           cargo tree --locked --features plugin-distribution -p memeloop-token-center -e normal,build,features --target x86_64-unknown-linux-gnu > "$RUNNER_TEMP/oci-lock/product-tree.txt" 2> "$RUNNER_TEMP/oci-lock/tree-stderr.txt"
           cargo tree --locked --features plugin-distribution -p memeloop-token-center --prefix none -e normal,build --target x86_64-unknown-linux-gnu > "$RUNNER_TEMP/oci-lock/product-normal.txt" 2> "$RUNNER_TEMP/oci-lock/normal-stderr.txt"
-          cargo tree --locked -p oci-client -e normal,build,features --target x86_64-unknown-linux-gnu > "$RUNNER_TEMP/oci-lock/oci-tree.txt" 2> "$RUNNER_TEMP/oci-lock/oci-stderr.txt"
+          cargo tree --locked --features plugin-distribution -p memeloop-token-center --prefix depth -e normal,build --target x86_64-unknown-linux-gnu > "$RUNNER_TEMP/oci-lock/depth-tree.txt" 2> "$RUNNER_TEMP/oci-lock/oci-stderr.txt"
+          python3 - <<'SUBTREE'
+          import os,pathlib,re
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'oci-lock'
+          lines=(root/'depth-tree.txt').read_text().splitlines();out=[];start=None
+          for line in lines:
+              m=re.match(r'^(\d+)(.*)$',line)
+              if not m:raise SystemExit('invalid depth tree')
+              depth=int(m[1]);body=m[2]
+              if start is not None and depth<=start:break
+              if start is None and body.startswith('oci-client v0.17.0'):
+                  start=depth
+                  if '(*)' in body:raise SystemExit('OCI subtree collapsed')
+              if start is not None:out.append(line)
+          if start is None:raise SystemExit('active OCI subtree missing')
+          (root/'oci-tree.txt').write_text('\n'.join(out)+'\n')
+          SUBTREE
           ! grep -E 'chrono v' "$RUNNER_TEMP/oci-lock/oci-tree.txt"
           grep -F 'jiff v' "$RUNNER_TEMP/oci-lock/oci-tree.txt"
           grep -F 'oci-client v0.17.0' "$RUNNER_TEMP/oci-lock/product-normal.txt"
