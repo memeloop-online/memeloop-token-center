@@ -70,9 +70,9 @@ impl ImportAuthority {
     }
 }
 
-/// Both native creation and import registration take this lock before examining
-/// either namespace. SQLite's write transaction already supplies serialization.
-pub(crate) async fn lock_request_identity(
+/// Unique-index arbitration uses ordinary row locks, not one advisory shared
+/// memory lock per request. Tombstones are retained; IDs are never reclassified.
+async fn claim_import_identity(
     tx: &mut Transaction<'_, Any>,
     request_id: &str,
 ) -> Result<(), AppError> {
@@ -85,10 +85,16 @@ pub(crate) async fn lock_request_identity(
                 "exact import identity requires read committed".into(),
             ));
         }
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 473193862749))")
+    }
+    sqlx::query("INSERT INTO request_identity_claims(request_id,kind) VALUES($1,'exact_import') ON CONFLICT DO NOTHING")
+        .bind(request_id).execute(&mut **tx).await?;
+    let kind: String =
+        sqlx::query_scalar("SELECT kind FROM request_identity_claims WHERE request_id=$1")
             .bind(request_id)
-            .execute(&mut **tx)
+            .fetch_one(&mut **tx)
             .await?;
+    if kind != "exact_import" {
+        return Err(AppError::Conflict("request identity already exists".into()));
     }
     Ok(())
 }
@@ -102,10 +108,31 @@ pub(crate) async fn reserve_pending_import(
     authority: &ImportAuthority,
     now: i64,
 ) -> Result<bool, AppError> {
+    sqlx::query("SAVEPOINT exact_import_registration")
+        .execute(&mut **tx)
+        .await?;
+    let result = reserve_pending_import_inner(tx, intent_id, authority, now).await;
+    if result.is_err() {
+        sqlx::query("ROLLBACK TO SAVEPOINT exact_import_registration")
+            .execute(&mut **tx)
+            .await?;
+    }
+    sqlx::query("RELEASE SAVEPOINT exact_import_registration")
+        .execute(&mut **tx)
+        .await?;
+    result
+}
+
+async fn reserve_pending_import_inner(
+    tx: &mut Transaction<'_, Any>,
+    intent_id: Uuid,
+    authority: &ImportAuthority,
+    now: i64,
+) -> Result<bool, AppError> {
     let (authority_json, authority_sha256) = authority.frozen()?;
     let request_id = authority.request_id.to_string();
     let intent_id = intent_id.to_string();
-    lock_request_identity(tx, &request_id).await?;
+    claim_import_identity(tx, &request_id).await?;
     let existing = sqlx::query("SELECT intent_id,authority_json,authority_sha256 FROM exact_import_receipts WHERE request_id=$1")
         .bind(&request_id).fetch_optional(&mut **tx).await?;
     if let Some(existing) = existing {
@@ -249,6 +276,38 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+        // Ordinary native and archive-only indexes may legitimately share ID.
+        sqlx::query("INSERT INTO session_archive_unlinked_requests(archive_request_id,tenant_id,source,external_request_id,key_id,principal_id,source_started_at,protocol,model,imported_at) SELECT id,'tenant','fixture',id,'key','principal',1,'openai','fixture',1 FROM request_record_locators")
+            .execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM session_archive_unlinked_requests")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Simulate an existing pre168 locator (not backfilled). Even if a
+        // caller catches Conflict and commits, no exact-import tombstone leaks.
+        let legacy_id = Uuid::now_v7();
+        sqlx::query("INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES($1,1,'tenant','key')")
+            .bind(legacy_id.to_string()).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM request_identity_claims WHERE request_id=$1")
+            .bind(legacy_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut legacy = authority.clone();
+        legacy.request_id = legacy_id;
+        let mut caught = pool.begin().await.unwrap();
+        assert!(matches!(
+            reserve_pending_import(&mut caught, Uuid::now_v7(), &legacy, 2).await,
+            Err(AppError::Conflict(_))
+        ));
+        caught.commit().await.unwrap();
+        let leaked: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM request_identity_claims WHERE request_id=$1")
+                .bind(legacy_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(leaked, 0);
         let mut stale = pool.begin().await.unwrap();
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *stale)

@@ -12,22 +12,24 @@ CREATE TABLE exact_import_receipts (
         OR (state = 'active' AND activated_at IS NOT NULL))
 );
 
-CREATE TRIGGER request_locator_exact_import_guard
-BEFORE INSERT ON request_record_locators
-WHEN EXISTS (SELECT 1 FROM exact_import_receipts WHERE request_id = NEW.id)
+-- Permanent identity tombstones: no UPDATE/DELETE is granted to service roles.
+-- One ordinary row per new request ID; legacy rows are not backfilled.
+CREATE TABLE request_identity_claims (
+    request_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('ordinary', 'exact_import'))
+);
+CREATE TRIGGER request_locator_exact_import_guard BEFORE INSERT ON request_record_locators
 BEGIN
-    SELECT RAISE(ABORT, 'request identity is reserved for archive import');
+    INSERT INTO request_identity_claims(request_id,kind) VALUES(NEW.id,'ordinary') ON CONFLICT DO NOTHING;
+    SELECT CASE WHEN (SELECT kind FROM request_identity_claims WHERE request_id=NEW.id) <> 'ordinary' THEN RAISE(ABORT, 'request identity is reserved for archive import') END;
 END;
-
-CREATE TRIGGER unlinked_exact_import_insert_guard
-BEFORE INSERT ON session_archive_unlinked_requests
-WHEN EXISTS (SELECT 1 FROM exact_import_receipts WHERE request_id = NEW.archive_request_id)
+CREATE TRIGGER unlinked_exact_import_insert_guard BEFORE INSERT ON session_archive_unlinked_requests
 BEGIN
-    SELECT RAISE(ABORT, 'request identity is reserved for archive import');
+    INSERT INTO request_identity_claims(request_id,kind) VALUES(NEW.archive_request_id,'ordinary') ON CONFLICT DO NOTHING;
+    SELECT CASE WHEN (SELECT kind FROM request_identity_claims WHERE request_id=NEW.archive_request_id) <> 'ordinary' THEN RAISE(ABORT, 'request identity is reserved for archive import') END;
 END;
-CREATE TRIGGER unlinked_exact_import_update_guard
-BEFORE UPDATE OF archive_request_id ON session_archive_unlinked_requests
-WHEN EXISTS (SELECT 1 FROM exact_import_receipts WHERE request_id = NEW.archive_request_id)
+CREATE TRIGGER unlinked_exact_import_update_guard BEFORE UPDATE OF archive_request_id ON session_archive_unlinked_requests
 BEGIN
-    SELECT RAISE(ABORT, 'request identity is reserved for archive import');
+    INSERT INTO request_identity_claims(request_id,kind) VALUES(NEW.archive_request_id,'ordinary') ON CONFLICT DO NOTHING;
+    SELECT CASE WHEN (SELECT kind FROM request_identity_claims WHERE request_id=NEW.archive_request_id) <> 'ordinary' THEN RAISE(ABORT, 'request identity is reserved for archive import') END;
 END;

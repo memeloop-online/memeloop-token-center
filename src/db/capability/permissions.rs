@@ -84,6 +84,14 @@ pub fn requirements_at(role: CapabilityRole, version: i64) -> Vec<RelationOperat
     }
     if version >= 168 {
         rows.push(RelationOperations {
+            table: "request_identity_claims",
+            operations: if matches!(role, CapabilityRole::HistoryReader) {
+                &["SELECT"]
+            } else {
+                &["SELECT", "INSERT"]
+            },
+        });
+        rows.push(RelationOperations {
             table: "exact_import_receipts",
             operations: if matches!(role, CapabilityRole::Maintenance) {
                 &["SELECT", "INSERT"]

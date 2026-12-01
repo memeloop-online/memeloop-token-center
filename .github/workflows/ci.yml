@@ -693,12 +693,14 @@ jobs:
                 DROP TRIGGER unlinked_exact_import_update_guard ON session_archive_unlinked_requests;
                 DROP FUNCTION guard_native_exact_import_identity();
                 DROP FUNCTION guard_unlinked_exact_import_identity();
-                DROP TABLE exact_import_receipts;'
+                DROP TABLE exact_import_receipts;
+                DROP TABLE request_identity_claims;'
             else
               import168_undo='DROP TRIGGER request_locator_exact_import_guard;
                 DROP TRIGGER unlinked_exact_import_insert_guard;
                 DROP TRIGGER unlinked_exact_import_update_guard;
-                DROP TABLE exact_import_receipts;'
+                DROP TABLE exact_import_receipts;
+                DROP TABLE request_identity_claims;'
             fi
             sql "BEGIN; $import168_undo"'
               DROP INDEX session_routing_terminals_key_pair_idx;
