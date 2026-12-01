@@ -31,15 +31,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gh run view 46747225037 --repo memeloop-online/memeloop-token-center-example-plugins --json headSha,conclusion > "$RUNNER_TEMP/claude-candidate-run.json"
-          jq -e '.headSha == "3ce8593db7d75b2b0961f69fe45444a8b7946160" and .conclusion == "success"' "$RUNNER_TEMP/claude-candidate-run.json"
-          gh run download 46747225037 --repo memeloop-online/memeloop-token-center-example-plugins --name claude-code-wire-review-3ce8593db7d75b2b0961f69fe45444a8b7946160 --dir "$RUNNER_TEMP/claude-external-candidate"
+          gh run view 46757542517 --repo memeloop-online/memeloop-token-center-example-plugins --json headSha,conclusion > "$RUNNER_TEMP/claude-candidate-run.json"
+          jq -e '.headSha == "dc08046be763722eec0fa60bc6a05f2282730afc" and .conclusion == "success"' "$RUNNER_TEMP/claude-candidate-run.json"
+          gh api repos/memeloop-online/memeloop-token-center-example-plugins/actions/artifacts/15546729532 > "$RUNNER_TEMP/claude-artifact.json"
+          jq -e '.digest == "sha256:ed6b79ca2fb6c6a41f1ee5fa6862c250222440c9d8f25d8ffb851522f433a529" and .workflow_run.id == 46757542517 and .workflow_run.head_sha == "dc08046be763722eec0fa60bc6a05f2282730afc"' "$RUNNER_TEMP/claude-artifact.json"
+          gh api repos/memeloop-online/memeloop-token-center-example-plugins/actions/artifacts/15546729532/zip > "$RUNNER_TEMP/claude-candidate.zip"
+          printf '%s\n' 'ed6b79ca2fb6c6a41f1ee5fa6862c250222440c9d8f25d8ffb851522f433a529  claude-candidate.zip' | (cd "$RUNNER_TEMP" && sha256sum --check --strict)
+          mkdir -p "$RUNNER_TEMP/claude-external-candidate"
+          unzip -q "$RUNNER_TEMP/claude-candidate.zip" -d "$RUNNER_TEMP/claude-external-candidate"
       - name: Sign and verify disposable externally built package
         shell: bash
         run: |
           set -euo pipefail
           package="$RUNNER_TEMP/claude-external-candidate"
-          (cd "$package" && sha256sum --check SHA256SUMS && sha256sum plugin.json plugin.wasm > "$RUNNER_TEMP/claude-candidate.sha256")
+          (cd "$package" && sha256sum --check SHA256SUMS && printf '%s\n' 'f1f1fe209561d6cbf6e1ee104368f4700ffb8c09a86625b24e9e9215ae22e952  plugin.json' | sha256sum --check --strict)
+          (cd "$package" && sha256sum plugin.json plugin.wasm > "$RUNNER_TEMP/claude-candidate.sha256")
           openssl genpkey -algorithm ED25519 -out "$RUNNER_TEMP/claude-fixture.key"
           openssl pkey -in "$RUNNER_TEMP/claude-fixture.key" -pubout -out "$RUNNER_TEMP/claude-fixture.pub"
           openssl pkeyutl -sign -inkey "$RUNNER_TEMP/claude-fixture.key" -rawin -in "$RUNNER_TEMP/claude-candidate.sha256" -out "$RUNNER_TEMP/claude-candidate.sig"
