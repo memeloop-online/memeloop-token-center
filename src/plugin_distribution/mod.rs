@@ -93,6 +93,16 @@ pub struct InstallPluginOptions {
 
 pub use crate::plugin::CosignKeylessIdentity;
 
+/// In-process evidence minted only after the pinned keyless verifier succeeds.
+/// Never deserialize this type from an installer process or package sidecar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedArtifact {
+    source: String,
+    digest: String,
+    issuer: String,
+    identity: String,
+}
+
 struct CosignKeylessSignatureVerifier<'a> {
     identity: &'a CosignKeylessIdentity,
     runner: &'a dyn CosignRunner,
@@ -105,14 +115,14 @@ impl SignatureVerifier for CosignKeylessSignatureVerifier<'_> {
         reference: &str,
         expected_digest: &str,
         credentials: &RegistryCredentials,
-    ) -> Result<(), PluginDistributionError> {
+    ) -> Result<Option<VerifiedArtifact>, PluginDistributionError> {
         if !self.identity.valid() {
             return Err(PluginDistributionError::SignatureVerification);
         }
         let image: Reference = reference
             .parse()
             .map_err(|_| PluginDistributionError::SignatureVerification)?;
-        if image.digest() != Some(expected_digest) {
+        if !valid_sha256_digest(expected_digest) || image.digest() != Some(expected_digest) {
             return Err(PluginDistributionError::SignatureVerification);
         }
         let workspace = CosignWorkspace::new(image.registry(), credentials, &[])
@@ -153,7 +163,12 @@ impl SignatureVerifier for CosignKeylessSignatureVerifier<'_> {
             .await
             .map_err(|_| PluginDistributionError::SignatureVerification)?;
         if outcome.success {
-            Ok(())
+            Ok(Some(VerifiedArtifact {
+                source: format!("{}/{}", image.registry(), image.repository()),
+                digest: expected_digest.to_owned(),
+                issuer: self.identity.issuer.clone(),
+                identity: self.identity.identity.clone(),
+            }))
         } else {
             Err(PluginDistributionError::SignatureVerification)
         }
@@ -167,6 +182,10 @@ pub struct InstalledPlugin {
     pub digest: String,
     pub source: String,
     pub path: PathBuf,
+    // Reserved for a trusted host checkpoint handoff; never serialized over CLI IPC.
+    #[allow(dead_code)]
+    #[serde(skip)]
+    pub(crate) verified_artifact: Option<VerifiedArtifact>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -214,7 +233,7 @@ trait SignatureVerifier: Send + Sync {
         reference: &str,
         expected_digest: &str,
         credentials: &RegistryCredentials,
-    ) -> Result<(), PluginDistributionError>;
+    ) -> Result<Option<VerifiedArtifact>, PluginDistributionError>;
 }
 
 struct CosignPublicKeySignatureVerifier<'a> {
@@ -229,7 +248,7 @@ impl SignatureVerifier for CosignPublicKeySignatureVerifier<'_> {
         reference: &str,
         expected_digest: &str,
         credentials: &RegistryCredentials,
-    ) -> Result<(), PluginDistributionError> {
+    ) -> Result<Option<VerifiedArtifact>, PluginDistributionError> {
         if self.keys.is_empty() || self.keys.len() > MAX_PUBLIC_KEYS {
             return Err(PluginDistributionError::SignatureVerification);
         }
@@ -276,7 +295,7 @@ impl SignatureVerifier for CosignPublicKeySignatureVerifier<'_> {
                 .await
                 .map_err(|_| PluginDistributionError::SignatureVerification)?;
             if outcome.success {
-                return Ok(());
+                return Ok(None);
             }
         }
         Err(PluginDistributionError::SignatureVerification)
@@ -767,7 +786,7 @@ async fn install_plugin_oci_with_verifier(
         .parse()
         .map_err(|_| PluginDistributionError::DigestPinRequired)?;
 
-    verifier
+    let verified_artifact = verifier
         .verify(&verified_reference, expected_digest, &options.credentials)
         .await?;
 
@@ -870,6 +889,7 @@ async fn install_plugin_oci_with_verifier(
         digest: expected_digest.to_owned(),
         source,
         path: target,
+        verified_artifact,
     })
 }
 

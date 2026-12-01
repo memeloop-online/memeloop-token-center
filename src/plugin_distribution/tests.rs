@@ -154,8 +154,8 @@ impl SignatureVerifier for AcceptSignature {
         _reference: &str,
         _expected_digest: &str,
         _credentials: &RegistryCredentials,
-    ) -> Result<(), PluginDistributionError> {
-        Ok(())
+    ) -> Result<Option<VerifiedArtifact>, PluginDistributionError> {
+        Ok(None)
     }
 }
 
@@ -168,7 +168,7 @@ impl SignatureVerifier for RejectSignature {
         _reference: &str,
         _expected_digest: &str,
         _credentials: &RegistryCredentials,
-    ) -> Result<(), PluginDistributionError> {
+    ) -> Result<Option<VerifiedArtifact>, PluginDistributionError> {
         Err(PluginDistributionError::SignatureVerification)
     }
 }
@@ -568,6 +568,17 @@ async fn pulls_from_mock_registry_and_atomically_installs() {
     )
     .expect("receipt JSON");
     assert_eq!(receipt["digest"], installed.digest);
+    assert_eq!(receipt.as_object().unwrap().len(), 4);
+    assert!(
+        installed.verified_artifact.is_none(),
+        "a v1 receipt is not keyless evidence"
+    );
+    assert!(
+        serde_json::to_value(&installed)
+            .unwrap()
+            .get("verified_artifact")
+            .is_none()
+    );
     let replay = install_plugin_oci_with_verifier(&artifact.options, &AcceptSignature, true)
         .await
         .expect("verified exact install replay");
@@ -943,10 +954,15 @@ async fn keyless_verifier_pins_identity_and_keeps_transparency_checks() {
         identity: &identity,
         runner: &runner,
     };
-    verifier
+    let proof = verifier
         .verify(&reference, &digest, &RegistryCredentials::Anonymous)
         .await
-        .unwrap();
+        .unwrap()
+        .expect("actual keyless success mints evidence");
+    assert_eq!(proof.source, "ghcr.io/memeloop-online/mtc-model-guard");
+    assert_eq!(proof.digest, digest);
+    assert_eq!(proof.issuer, identity.issuer);
+    assert_eq!(proof.identity, identity.identity);
     {
         // End the synchronous guard's lexical scope before the next verifier
         // await; explicit drop alone is not recognized by the Clippy gate.
@@ -970,6 +986,22 @@ async fn keyless_verifier_pins_identity_and_keeps_transparency_checks() {
                 .any(|(key, _)| key.to_string_lossy().starts_with("COSIGN_"))
         );
         assert!(calls[1].key_path.is_none());
+    }
+    // A moved reference or malformed immutable digest cannot mint evidence.
+    for rejected_digest in [
+        format!("sha256:{}", "b".repeat(64)),
+        "sha256:invalid".into(),
+    ] {
+        assert!(
+            verifier
+                .verify(
+                    &reference,
+                    &rejected_digest,
+                    &RegistryCredentials::Anonymous
+                )
+                .await
+                .is_err()
+        );
     }
     let wrong_version = PolicyCosignRunner::new(&[], reference.clone()).with_version("v3.1.3");
     assert!(
