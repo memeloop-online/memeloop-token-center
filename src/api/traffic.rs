@@ -396,7 +396,7 @@ async fn apply_traffic_policy_inner(
             requested_model,
         ));
     }
-    let applied = apply_traffic_plugin_with_runtime(
+    let applied = apply_traffic_plugin(
         plugins,
         state,
         key,
@@ -421,7 +421,7 @@ pub(super) async fn apply_traffic_plugin_for_existing_idempotency(
     original_request_json: Value,
 ) -> Result<AppliedTraffic, AppError> {
     let requested_model = requested_traffic_model(&original_request_json)?;
-    apply_traffic_plugin_with_runtime(
+    apply_traffic_plugin(
         state.plugins.clone(),
         state,
         key,
@@ -477,28 +477,7 @@ fn requested_traffic_model(request_json: &Value) -> Result<String, AppError> {
         .ok_or_else(|| AppError::BadRequest("model is required".into()))
 }
 
-#[cfg(test)]
 async fn apply_traffic_plugin(
-    state: &AppState,
-    key: &AuthenticatedKey,
-    client_protocol: &str,
-    original_request_json: Value,
-    requested_model: String,
-    memory: Option<std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>>,
-) -> Result<AppliedTraffic, AppError> {
-    apply_traffic_plugin_with_runtime(
-        state.plugins.clone(),
-        state,
-        key,
-        client_protocol,
-        original_request_json,
-        requested_model,
-        memory,
-    )
-    .await
-}
-
-async fn apply_traffic_plugin_with_runtime(
     plugins: crate::plugin::PluginRuntime,
     state: &AppState,
     key: &AuthenticatedKey,
