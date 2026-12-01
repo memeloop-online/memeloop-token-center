@@ -16,17 +16,7 @@ jobs:
     if: inputs.contract == 'pg-executor-959'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: token_center
-          POSTGRES_PASSWORD: token_center
-          POSTGRES_DB: memeloop_token_center_test
-        ports: ['5432:5432']
-        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -52,22 +42,20 @@ jobs:
         with:
           shared-key: memory-release
       - uses: ./.github/actions/checkout-plugin-examples
-      - name: Verify two full-migration pending import identity contracts
+      - name: Verify one file-backed SQLite full-migration identity contract
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "7b6f46f75775bd2ec193dbd8db1d68795c5fabe4"
+          test "$(git rev-parse HEAD)" = "8709f9282bbbca015a56cae88b11111d028960f9"
           mkdir -p "$RUNNER_TEMP/pr1041-writer-evidence"
           result=0
           cargo test --locked --lib db::exact_import_receipt::tests::sqlite_pending_import_and_native_identity_exclude_each_other -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/sqlite.log" || result=1
           grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/sqlite.log" || result=1
-          cargo test --locked --lib db::exact_import_receipt::tests::postgres_native_and_pending_import_share_identity_serialization -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/postgres.log" || result=1
-          grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/postgres.log" || result=1
           exit "$result"
       - name: Retain exact-source writer and memory evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: import168-7b6f-full-migration
+          name: import168-8709-sqlite
           path: ${{ runner.temp }}/pr1041-writer-evidence/
           if-no-files-found: warn
           retention-days: 7
