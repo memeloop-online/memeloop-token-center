@@ -1694,7 +1694,6 @@ async fn proxy_with_cancellation_guard(
             .await;
         if result.is_ok() {
             cancellation.response_headers_received();
-            note_in_flight_stage(&buffered_request, "upstream_response_body");
         }
         let (result, rate_limit) = match result {
             Ok(mut result)
@@ -1998,6 +1997,9 @@ async fn proxy_with_cancellation_guard(
             }
         }
     };
+    // This is request-level progress. A discarded candidate's body is not
+    // evidence that the response selected for this client has arrived.
+    note_in_flight_stage(&buffered_request, "upstream_response_body");
     let strict_openai_chat_usage = requires_strict_openai_chat_usage(
         protocol,
         &active_route.route.driver,
