@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires mixed-host runner and isolated PostgreSQL"]
 async fn antigravity_mixed_process_adapter() {
-    let phase = std::env::var("MTC_MIXED_PHASE").unwrap();
+    let phase = std::env::var("MTC_MIXED_ROLE").unwrap();
     let control = std::env::var("MTC_MIXED_CONTROL").unwrap();
     let root = std::path::PathBuf::from(std::env::var("MTC_MIXED_STATE").unwrap());
     let database_url = std::env::var("MTC_DUAL_HOST_DATABASE_URL").unwrap();
@@ -14,7 +14,7 @@ async fn antigravity_mixed_process_adapter() {
         .timeout(std::time::Duration::from_secs(120))
         .build()
         .unwrap();
-    let key = if phase == "old" {
+    let key = if phase == "submitter" {
         let uri = control.clone();
         let driver = "google-antigravity";
         let upstream_model = "fixture-google-image";
@@ -80,7 +80,7 @@ async fn antigravity_mixed_process_adapter() {
             .unwrap();
         std::fs::read_to_string(root.join("key")).unwrap()
     };
-    if phase == "old" {
+    if phase == "submitter" {
         let response = post_openai_image(&state, &key, "mixed-process-key", "draw a fox").await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), 65536)
@@ -91,7 +91,7 @@ async fn antigravity_mixed_process_adapter() {
             "bW9jay1wbmc="
         );
         client
-            .get(format!("{control}/old-done"))
+            .get(format!("{control}/submitter-done"))
             .send()
             .await
             .unwrap()
@@ -117,7 +117,7 @@ async fn antigravity_mixed_process_adapter() {
             .unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("still in progress"));
         client
-            .get(format!("{control}/wait-old-done"))
+            .get(format!("{control}/wait-submitter-done"))
             .send()
             .await
             .unwrap()
