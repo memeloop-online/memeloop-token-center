@@ -136,6 +136,36 @@ impl ArchiveStore {
         let manifest = self
             .semantic_view_manifest(tenant, request, revision)
             .await?;
+        self.page_in_verified_manifest(manifest, requested).await
+    }
+
+    /// Internal only: the caller must bind both arguments to the same authorized
+    /// active receipt. A prepared manifest alone never grants API visibility.
+    pub(crate) async fn read_semantic_page_at_receipt(
+        &self,
+        publication: &SemanticPublication,
+        leaf: &str,
+        requested: Option<&CasArchiveObject>,
+    ) -> Result<SemanticViewPage, AppError> {
+        let manifest = self
+            .semantic_manifest_at_verified_reference(publication)
+            .await?;
+        if !manifest
+            .semantic_head
+            .as_ref()
+            .is_some_and(|head| head.node_hash == leaf)
+        {
+            return Err(AppError::storage("semantic_publication_identity_mismatch"));
+        }
+        self.page_in_verified_manifest(manifest, requested).await
+    }
+
+    async fn page_in_verified_manifest(
+        &self,
+        manifest: SemanticManifestV2,
+        requested: Option<&CasArchiveObject>,
+    ) -> Result<SemanticViewPage, AppError> {
+        let revision = manifest.revision;
         let mut cursor = manifest.instances_head.clone();
         let mut expected_end = manifest.semantic_head.as_ref().map(|head| head.depth);
         while let Some(reference) = cursor {

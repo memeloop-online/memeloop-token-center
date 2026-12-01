@@ -555,6 +555,20 @@ mod exact_read_tests {
             .await
             .unwrap();
         assert_eq!(fixed.revision, manifest.revision);
+        let exact_page = archive
+            .read_semantic_page_at_receipt(&prepared, &leaf, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            exact_page.instances[0].instance_id,
+            page.instances[0].instance_id
+        );
+        assert!(
+            archive
+                .read_semantic_page_at_receipt(&prepared, "wrong-leaf", None)
+                .await
+                .is_err()
+        );
         let mut wrong = prepared.clone();
         wrong.request_id = Uuid::now_v7();
         assert!(
