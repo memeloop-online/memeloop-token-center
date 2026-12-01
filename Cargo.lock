@@ -943,6 +943,7 @@ dependencies = [
  "inventory",
  "itertools 0.14.0",
  "linked-hash-map",
+ "mtc-duration-compat",
  "pin-project",
  "ref-cast",
  "regex",
@@ -2462,6 +2463,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mtc-duration-compat"
+version = "0.1.0"
+
+[[package]]
 name = "multer"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2678,6 +2683,7 @@ dependencies = [
  "hyper",
  "itertools 0.15.0",
  "md-5",
+ "mtc-duration-compat",
  "nix 0.31.3",
  "parking_lot",
  "percent-encoding",

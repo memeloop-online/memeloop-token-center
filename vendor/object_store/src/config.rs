@@ -18,7 +18,7 @@ use std::fmt::{Debug, Display, Formatter};
 use std::str::FromStr;
 use std::time::Duration;
 
-use crate::config_duration::{format_duration, parse_duration};
+use mtc_duration_compat::{format_duration, parse_duration};
 use http::header::HeaderValue;
 
 use crate::{Error, Result};

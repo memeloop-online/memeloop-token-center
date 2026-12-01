@@ -8,10 +8,6 @@ Crates.io archive SHA-256:
 Use the maintained time 0.3.55 API for object metadata, conditional headers,
 credential lifetimes and signing dates. RFC 3339 credential payloads retain
 their string representation; HTTP and signing formats remain explicit UTC.
-Use the exact standard-library duration parser and formatter from
-humantime 2.4.0's duration module (archive SHA-256
-`15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15`)
-under the corresponding duration-LICENSE files to preserve accepted
-configuration grammar and output while retiring the unmaintained crate edge.
+Use the shared parser and formatter documented in [duration-compat](../duration-compat/README.md).
 Upstream issue tracking for duration config: apache/arrow-rs-object-store#908.
 Remove the fork when upstream provides equivalent maintained date and duration APIs.

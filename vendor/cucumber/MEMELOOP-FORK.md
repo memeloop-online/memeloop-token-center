@@ -6,11 +6,6 @@ Source: crates.io cucumber 0.23.0, upstream git commit
 The licensed crate code, tests and normalized Cargo manifest are kept here.
 The test runner remains a development dependency.
 
-Replace the unmaintained humantime crate edge (RUSTSEC-2026-0542) with
-its audited, standard-library-only duration parser so retry delay arguments
-and scenario tags retain their exact grammar. No timestamp or formatting
-code is copied. Parser source: crates.io humantime 2.4.0 src/duration.rs,
-crate archive SHA-256
-`15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15`.
-The parser's MIT and Apache-2.0 terms are in retry-duration-LICENSE-*.
+The retry CLI and tags use only the parser from the shared
+[duration-compat](../duration-compat/README.md) library.
 Remove this fork when upstream replaces the dependency in a tagged release.

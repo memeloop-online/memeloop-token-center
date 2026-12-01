@@ -124,6 +124,9 @@ path = "src/lib.rs"
 [dependencies.async-trait]
 version = "0.1.53"
 
+[dependencies.mtc-duration-compat]
+path = "../duration-compat"
+
 [dependencies.aws-lc-rs]
 version = "1.15"
 optional = true

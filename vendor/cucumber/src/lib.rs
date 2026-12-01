@@ -170,7 +170,9 @@ pub(crate) mod future;
 pub mod parser;
 /// Parse the retry delay accepted by Cucumber CLI and scenario tags.
 #[doc(hidden)]
-pub mod retry_duration;
+pub mod retry_duration {
+    pub use mtc_duration_compat::{Error, parse_duration};
+}
 pub mod runner;
 pub mod step;
 pub mod tag;
