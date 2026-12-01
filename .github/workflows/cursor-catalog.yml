@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: memeloop-online/memeloop-token-center-example-plugins
-          ref: 63ea850fd7a3c6eb93736c59ff3bec4449e02ce5
+          ref: f102bda385963b6320219d60cd9805321dbea4c3
           path: .cursor-guest
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
