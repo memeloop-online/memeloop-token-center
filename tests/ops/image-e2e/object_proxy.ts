@@ -16,7 +16,10 @@ function forwardedHeaders(message: IncomingMessage, response = false): string[] 
   if (response) { excluded.add('server'); excluded.add('date'); }
   const result: string[] = [];
   for (let index = 0; index < message.rawHeaders.length; index += 2) {
-    if (!excluded.has(message.rawHeaders[index].toLowerCase())) result.push(message.rawHeaders[index], message.rawHeaders[index + 1]);
+    const name = message.rawHeaders[index];
+    const value = message.rawHeaders[index + 1];
+    if (name === undefined || value === undefined) throw new Error('incomplete HTTP header pair');
+    if (!excluded.has(name.toLowerCase())) result.push(name, value);
   }
   return result;
 }
