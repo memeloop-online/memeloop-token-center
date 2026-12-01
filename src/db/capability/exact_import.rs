@@ -75,7 +75,7 @@ pub(in crate::db) async fn verify_postgres(c: &mut sqlx::AnyConnection) -> Resul
         let row=sqlx::query("SELECT t.tgenabled::text AS enabled,t.tgtype::bigint AS bits,
                 t.tgqual IS NULL AS unconditional,
                 t.tgfoid=(SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=current_schema() AND p.proname=$3 AND p.pronargs=0) AS function_matches,
-                CASE WHEN $4=19 THEN t.tgattr::text=(SELECT a.attnum::text FROM pg_attribute a WHERE a.attrelid=t.tgrelid AND a.attname='archive_request_id' AND NOT a.attisdropped) ELSE t.tgattr::text='' END AS columns_match
+                CASE WHEN $4::bigint=19 THEN t.tgattr::text=(SELECT a.attnum::text FROM pg_attribute a WHERE a.attrelid=t.tgrelid AND a.attname='archive_request_id' AND NOT a.attisdropped) ELSE t.tgattr::text='' END AS columns_match
                 FROM pg_trigger t WHERE t.tgrelid=to_regclass($1) AND t.tgname=$2 AND NOT t.tgisinternal")
             .bind(table).bind(name).bind(function).bind(bits).fetch_optional(&mut *c).await?
             .ok_or_else(|| sqlx::Error::Protocol("exact import guard missing".into()))?;
