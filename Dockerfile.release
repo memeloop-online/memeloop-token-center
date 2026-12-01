@@ -14,10 +14,6 @@ COPY --from=release-input /web /usr/share/memeloop-token-center/web
 COPY --from=release-input /LICENSE /usr/share/licenses/memeloop-token-center/LICENSE
 COPY --from=release-input /THIRD_PARTY_NOTICES.md /usr/share/licenses/memeloop-token-center/THIRD_PARTY_NOTICES.md
 COPY --from=release-input /third-party-licenses /usr/share/licenses/memeloop-token-center/third-party
-RUN test -s /usr/share/licenses/memeloop-token-center/third-party/object_store-LICENSE \
-    && test -s /usr/share/licenses/memeloop-token-center/third-party/object_store-NOTICE \
-    && test -s /usr/share/licenses/memeloop-token-center/third-party/humantime-duration-LICENSE-APACHE \
-    && test -s /usr/share/licenses/memeloop-token-center/third-party/humantime-duration-LICENSE-MIT
 RUN ["/usr/local/bin/memeloop-token-center", "--help"]
 RUN ["/usr/local/bin/memeloop-token-center", "verify-plugin-runtime"]
 RUN ["/usr/local/bin/install-plugin-oci", "--help"]

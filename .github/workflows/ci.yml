@@ -940,10 +940,25 @@ jobs:
           context: .
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64
-          outputs: type=cacheonly
+          load: true
+          tags: release-license-contract:${{ matrix.cache_scope }}
           build-contexts: |
             release-input=${{ runner.temp }}/release-service-input
           cache-from: type=gha,scope=${{ matrix.cache_scope }}
+
+      - name: Verify licenses in the final image filesystem
+        env:
+          IMAGE: release-license-contract:${{ matrix.cache_scope }}
+        run: |
+          set -euo pipefail
+          container=$(docker create "$IMAGE")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir "$RUNNER_TEMP/final-licenses"
+          docker cp "$container:/usr/share/licenses/memeloop-token-center/third-party/." "$RUNNER_TEMP/final-licenses"
+          for name in object_store-LICENSE object_store-NOTICE humantime-duration-LICENSE-APACHE humantime-duration-LICENSE-MIT; do
+            test -s "$RUNNER_TEMP/final-licenses/$name"
+            cmp "$RUNNER_TEMP/release-service-input/third-party-licenses/$name" "$RUNNER_TEMP/final-licenses/$name"
+          done
 
   publish-ghcr:
     if: >-
