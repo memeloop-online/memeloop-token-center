@@ -19,9 +19,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - uses: ./.github/actions/checkout-plugin-examples
       - name: Record exact source
         run: git rev-parse HEAD
       - name: Run exact legacy refresh and rollback fixture
         run: cargo test --locked --lib oauth::authorization_code::tests::legacy_claude_manifest_refresh_cas_and_inventory_rollback -- --exact --nocapture
+      - name: Check out exact external manifest candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: memeloop-online/memeloop-token-center-example-plugins
+          ref: 3ce8593db7d75b2b0961f69fe45444a8b7946160
+          path: .claude-external-candidate
+          persist-credentials: false
+      - name: Build, sign and verify disposable external package
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="$GITHUB_WORKSPACE/.claude-external-candidate/plugin-sources/claude-code-wire"
+          (cd "$package" && ./build.sh && sha256sum plugin.json plugin.wasm > "$RUNNER_TEMP/claude-candidate.sha256")
+          openssl genpkey -algorithm ED25519 -out "$RUNNER_TEMP/claude-fixture.key"
+          openssl pkey -in "$RUNNER_TEMP/claude-fixture.key" -pubout -out "$RUNNER_TEMP/claude-fixture.pub"
+          openssl pkeyutl -sign -inkey "$RUNNER_TEMP/claude-fixture.key" -rawin -in "$RUNNER_TEMP/claude-candidate.sha256" -out "$RUNNER_TEMP/claude-candidate.sig"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/claude-fixture.pub" -rawin -in "$RUNNER_TEMP/claude-candidate.sha256" -sigfile "$RUNNER_TEMP/claude-candidate.sig"
+          (cd "$package" && sha256sum --check "$RUNNER_TEMP/claude-candidate.sha256")
+          rm "$RUNNER_TEMP/claude-fixture.key"
+          echo "MTC_CLAUDE_LEGACY_PACKAGE=$package" >> "$GITHUB_ENV"
+      - name: Load verified external package through authoritative validator
+        run: cargo test --locked --lib plugin::tests::claude_legacy_external_candidate_package_loader -- --ignored --exact --nocapture

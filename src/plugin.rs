@@ -3466,6 +3466,26 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "GHA supplies a temporary-key verified exact external candidate"]
+    fn claude_legacy_external_candidate_package_loader() {
+        let directory =
+            std::env::var("MTC_CLAUDE_LEGACY_PACKAGE").expect("verified candidate directory");
+        let manifest = super::validate_plugin_package(std::path::Path::new(&directory)).unwrap();
+        let provider = &manifest.contributions.providers[0];
+        assert_eq!(provider.id, "claude-code-subscription");
+        let adapter = provider.oauth_adapter.as_ref().unwrap();
+        let mapping = &adapter
+            .authorization_code
+            .as_ref()
+            .unwrap()
+            .legacy_credentials[0];
+        assert_eq!(mapping.provider_driver, "anthropic-claude");
+        assert_eq!(mapping.oauth_driver, "anthropic_claude_manual_pkce");
+        assert_eq!(mapping.original_refresh_url, adapter.refresh_url);
+        assert_eq!(mapping.schema, "anthropic-claude-oauth-v1");
+    }
+
+    #[test]
     #[ignore = "GHA supplies the signed public WASM with the exact 1.1.0 release hash"]
     fn privacy_wire_shim_release_component_subscription_package_validation() {
         use sha2::{Digest, Sha256};
