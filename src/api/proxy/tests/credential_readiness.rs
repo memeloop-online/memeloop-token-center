@@ -87,6 +87,7 @@ async fn credential_expiring_after_resolution_skips_to_prepared_standby() {
             &fixture.model,
             Protocol::OpenAiResponses.name(),
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: request_id,
@@ -112,6 +113,7 @@ async fn credential_expiring_after_resolution_skips_to_prepared_standby() {
         original_body_length: serde_json::to_vec(&request).unwrap().len(),
         candidates,
         selection: RouteSelectionOptions {
+            request_endpoint: None,
             upstream_account_hint: None,
             avoid_route_account: None,
             selection_seed: request_id,
@@ -195,6 +197,7 @@ async fn local_codex_chat_protocol_keeps_priority_over_native_candidate() {
             &fixture.model,
             Protocol::OpenAiChat.name(),
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: request_id,
@@ -223,6 +226,7 @@ async fn local_codex_chat_protocol_keeps_priority_over_native_candidate() {
         original_body_length: serde_json::to_vec(&request).unwrap().len(),
         candidates,
         selection: RouteSelectionOptions {
+            request_endpoint: None,
             upstream_account_hint: None,
             avoid_route_account: None,
             selection_seed: request_id,
@@ -256,6 +260,7 @@ async fn changed_transport_revision_invalidates_the_prepared_snapshot() {
             &fixture.model,
             Protocol::OpenAiResponses.name(),
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: request_id,
@@ -379,6 +384,7 @@ async fn unavailable_snapshot_reasons_preserve_fail_closed_materialization() {
             &fixture.model,
             Protocol::OpenAiResponses.name(),
             RouteSelectionOptions {
+                request_endpoint: None,
                 upstream_account_hint: None,
                 avoid_route_account: None,
                 selection_seed: Uuid::now_v7(),
@@ -463,6 +469,7 @@ async fn stale_snapshot_refresh_is_request_bounded_and_does_not_restore_revoked_
         .unwrap();
     let request_id = Uuid::now_v7();
     let selection = RouteSelectionOptions {
+        request_endpoint: None,
         upstream_account_hint: None,
         avoid_route_account: None,
         selection_seed: request_id,
@@ -550,6 +557,7 @@ async fn stale_snapshot_refresh_rechecks_revoked_grants() {
         .unwrap();
     let request_id = Uuid::now_v7();
     let selection = RouteSelectionOptions {
+        request_endpoint: None,
         upstream_account_hint: None,
         avoid_route_account: None,
         selection_seed: request_id,
@@ -613,6 +621,7 @@ async fn stale_snapshot_refresh_does_not_admit_real_quota_exhaustion() {
         .unwrap();
     let request_id = Uuid::now_v7();
     let selection = RouteSelectionOptions {
+        request_endpoint: None,
         upstream_account_hint: None,
         avoid_route_account: None,
         selection_seed: request_id,

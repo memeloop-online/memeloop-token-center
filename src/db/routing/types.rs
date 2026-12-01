@@ -15,6 +15,8 @@ pub struct GrantedModelCapabilitySource {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RouteSelectionOptions {
+    /// Exact business endpoint; None preserves the original candidate order.
+    pub request_endpoint: Option<&'static str>,
     pub upstream_account_hint: Option<Uuid>,
     /// Exact route/account pair used by the latest completed request for this
     /// model and protocol in the same explicit session when that request ended

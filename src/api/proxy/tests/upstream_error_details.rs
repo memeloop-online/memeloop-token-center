@@ -838,3 +838,425 @@ async fn responses_overload_exact_diagnostic_preserves_authorized_standby_withou
         }
     }
 }
+
+async fn send_seeded_overload_responses(fixture: &ResilientRouteFixture, seed: Uuid) -> Response {
+    let body = Bytes::from(
+        serde_json::to_vec(
+            &json!({"model":fixture.model,"input":"overload recovery","stream":true}),
+        )
+        .unwrap(),
+    );
+    let memory = fixture.state.proxy_memory_budget.reservation();
+    assert!(memory.try_grow(
+        body.len(),
+        crate::gateway_body::memory::CAPTURE_MEMORY_WEIGHT
+    ));
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", fixture.key).parse().unwrap(),
+    );
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    proxy_diagnostics::CONTEXT
+        .scope(
+            proxy_diagnostics::Context::with_started_for_test(seed, Instant::now()),
+            proxy(
+                fixture.state.clone(),
+                headers,
+                body,
+                Protocol::OpenAiResponses,
+                memory,
+            ),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn key_overload_pair_is_scoped_expires_and_recovers_without_changing_authorization() {
+    let upstreams = [MockServer::start().await, MockServer::start().await];
+    let fixture = resilient_route_fixture(
+        "key-overload-pair",
+        &[(upstreams[0].uri(), 0), (upstreams[1].uri(), 0)],
+    )
+    .await;
+    let key = fixture
+        .state
+        .db
+        .authenticate_key(&fixture.key, fixture.state.config.key_pepper.as_bytes())
+        .await
+        .unwrap();
+    let tenant = "resilient-key-overload-pair";
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query("UPDATE model_routes SET enabled=0 WHERE tenant_id=$1")
+        .bind(key.tenant_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (route, _) = fixture
+        .state
+        .db
+        .create_routed_model_route(crate::db::CreateRoutedModelRouteInput {
+            tenant_external_id: tenant.into(),
+            public_model: fixture.model.clone(),
+            upstream_model: "upstream-0".into(),
+            protocol: "openai".into(),
+            priority: 0,
+            enabled: true,
+            upstream_account_ids: fixture.accounts.clone(),
+            included_provider_group_ids: vec![],
+            excluded_provider_group_ids: vec![],
+            route_group_ids: vec![],
+            route_group_names: vec![],
+            granted_credential_ids: vec![fixture.key_id],
+            custom_model_confirmed: true,
+        })
+        .await
+        .unwrap();
+    let selection = crate::db::RouteSelectionOptions {
+        request_endpoint: Some("/v1/responses"),
+        upstream_account_hint: None,
+        avoid_route_account: None,
+        selection_seed: Uuid::nil(),
+    };
+    let baseline = fixture
+        .state
+        .db
+        .list_upstream_candidates_for_dispatch(
+            key.key_id,
+            key.tenant_id,
+            &fixture.model,
+            "openai",
+            selection,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(baseline.len(), 2);
+    let affected = &baseline[0];
+    let other = &baseline[1];
+    let second_key = fixture
+        .state
+        .db
+        .create_key_with_routing(
+            CreateKeyInput {
+                tenant_external_id: tenant.into(),
+                principal_external_id: "independent".into(),
+                alias: "independent".into(),
+                currency: "USD".into(),
+                policy: KeyPolicy {
+                    allowed_models: vec![fixture.model.clone()],
+                    ..KeyPolicy::default()
+                },
+                initial_balance: Decimal::from(100),
+                idempotency_key: None,
+            },
+            &[route.id],
+            &[],
+            fixture.state.config.key_pepper.as_bytes(),
+        )
+        .await
+        .unwrap();
+    let second_before = fixture
+        .state
+        .db
+        .list_upstream_candidates_for_dispatch(
+            second_key.key_id,
+            key.tenant_id,
+            &fixture.model,
+            "openai",
+            selection,
+            false,
+        )
+        .await
+        .unwrap();
+    // Freeze a second request id whose ordinary rendezvous order would also
+    // choose A. Neither request uses a traffic hint or explicit session.
+    let mut next_seed = None;
+    for value in 1..100 {
+        let seed = Uuid::from_u128(value);
+        let rows = fixture
+            .state
+            .db
+            .list_upstream_candidates_for_dispatch(
+                key.key_id,
+                key.tenant_id,
+                &fixture.model,
+                "openai",
+                crate::db::RouteSelectionOptions {
+                    selection_seed: seed,
+                    ..selection
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        if rows[0].account_id == affected.account_id {
+            next_seed = Some(seed);
+            break;
+        }
+    }
+    let next_seed = next_seed.expect("a second ordinary seed chooses affected account");
+    let rejected = format!(
+        "event: response.failed\ndata: {}\n\n",
+        json!({"type":"response.failed","response":{"id":"first-overload","status":"failed","error":{"code":"server_is_overloaded","message":"at capacity"}}})
+    );
+    for (index, upstream) in upstreams.iter().enumerate() {
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(rejected.clone(), "text/event-stream"),
+            )
+            .expect(if fixture.accounts[index] == affected.account_id {
+                1
+            } else {
+                0
+            })
+            .mount(upstream)
+            .await;
+    }
+    let first = send_seeded_overload_responses(&fixture, Uuid::nil()).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body = to_bytes(first.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&first_body).contains("server_is_overloaded"));
+    for upstream in &upstreams {
+        upstream.verify().await;
+        upstream.reset().await;
+    }
+    // This wait exists only in the acceptance test. The product publishes on
+    // the original bounded routing queue without waiting for this database.
+    tokio::time::timeout(Duration::from_secs(5),async {
+        loop {
+            fixture.state.routing_persistence.drain_for_test().await;
+            let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM session_routing_terminals WHERE request_id=$1 AND key_pair_signal='overload' AND has_explicit_session=0").bind(Uuid::nil().to_string()).fetch_one(&pool).await.unwrap();
+            if count==1 {break;}
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("raw exact failure must reach the existing terminal queue");
+    let candidates = fixture
+        .state
+        .db
+        .list_upstream_candidates_for_dispatch(
+            key.key_id,
+            key.tenant_id,
+            &fixture.model,
+            "openai",
+            selection,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(candidates[0].account_id, other.account_id);
+    assert_eq!(candidates[1].account_id, affected.account_id);
+    for endpoint in [
+        None,
+        Some("/v1/chat/completions"),
+        Some("/v1/responses/compact"),
+    ] {
+        let isolated = fixture
+            .state
+            .db
+            .list_upstream_candidates_for_dispatch(
+                key.key_id,
+                key.tenant_id,
+                &fixture.model,
+                "openai",
+                crate::db::RouteSelectionOptions {
+                    request_endpoint: endpoint,
+                    ..selection
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(isolated, baseline);
+    }
+
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate.route_id == route.id)
+    );
+    let second_after = fixture
+        .state
+        .db
+        .list_upstream_candidates_for_dispatch(
+            second_key.key_id,
+            key.tenant_id,
+            &fixture.model,
+            "openai",
+            selection,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_after, second_before);
+    // Exercise the real gateway with both candidates authorized. Only the
+    // healthy sibling receives a POST; the failed pair is not retried.
+    for (index, upstream) in upstreams.iter().enumerate() {
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                completed_codex_sse("healthy alternate"),
+                "text/event-stream",
+            ))
+            .expect(if fixture.accounts[index] == other.account_id {
+                1
+            } else {
+                0
+            })
+            .mount(upstream)
+            .await;
+    }
+    let response = send_seeded_overload_responses(&fixture, next_seed).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    for upstream in &upstreams {
+        upstream.verify().await;
+    }
+    fixture.state.routing_persistence.drain_for_test().await;
+    sqlx::query("UPDATE upstream_accounts SET status='inactive' WHERE id=$1")
+        .bind(other.account_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let sole = fixture
+        .state
+        .db
+        .list_upstream_candidates_for_dispatch(
+            key.key_id,
+            key.tenant_id,
+            &fixture.model,
+            "openai",
+            selection,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sole.len(), 1);
+    assert_eq!(sole[0].account_id, affected.account_id);
+    sqlx::query("UPDATE upstream_accounts SET status='active' WHERE id=$1")
+        .bind(other.account_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let scoped: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_routing_terminals WHERE key_id=$1 AND has_explicit_session=0 AND key_pair_signal IS NOT NULL").bind(key.key_id.to_string()).fetch_one(&pool).await.unwrap();
+    assert_eq!(scoped, 2);
+    // Expiry is read from the same terminal evidence, not a synthetic probe.
+    sqlx::query(
+        "UPDATE session_routing_terminals SET observed_at=observed_at-21600001 WHERE key_id=$1",
+    )
+    .bind(key.key_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let expired = fixture
+        .state
+        .db
+        .list_upstream_candidates_for_dispatch(
+            key.key_id,
+            key.tenant_id,
+            &fixture.model,
+            "openai",
+            selection,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(expired, baseline);
+    // A new same-pair success supersedes the failure, preserving both rows.
+    for signal in [
+        crate::db::KeyPairSignal::Overload,
+        crate::db::KeyPairSignal::Recovered,
+    ] {
+        fixture
+            .state
+            .db
+            .record_key_pair_terminal(crate::db::KeyPairTerminalInput {
+                key: &key,
+                request_id: Uuid::now_v7(),
+                explicit_session_id: None,
+                model: &fixture.model,
+                protocol: "openai",
+                status_code: if matches!(signal, crate::db::KeyPairSignal::Overload) {
+                    502
+                } else {
+                    200
+                },
+                error_code: if matches!(signal, crate::db::KeyPairSignal::Overload) {
+                    Some("server_is_overloaded")
+                } else {
+                    None
+                },
+                route_id: route.id,
+                account_id: affected.account_id,
+                account_generation: affected.credential_generation,
+                transport_revision: affected.transport_revision,
+                signal,
+                observed_at: crate::db::unix_millis(),
+                upstream_model: &affected.upstream_model,
+                endpoint: "/v1/responses",
+            })
+            .await
+            .unwrap();
+    }
+    let recovered = fixture
+        .state
+        .db
+        .list_upstream_candidates_for_dispatch(
+            key.key_id,
+            key.tenant_id,
+            &fixture.model,
+            "openai",
+            selection,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered, baseline);
+    // An alias follows the same response path but cannot create negative
+    // key evidence after the canonical error projection.
+    for upstream in &upstreams {
+        upstream.reset().await;
+    }
+    let alias_seed = Uuid::from_u128(1000);
+    let ordinary = fixture
+        .state
+        .db
+        .list_upstream_candidates_for_dispatch(
+            key.key_id,
+            key.tenant_id,
+            &fixture.model,
+            "openai",
+            crate::db::RouteSelectionOptions {
+                selection_seed: alias_seed,
+                ..selection
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    for (index, upstream) in upstreams.iter().enumerate() {
+        Mock::given(method("POST")).and(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"alias-overload\",\"status\":\"failed\",\"error\":{\"code\":\"slow_down\",\"message\":\"at capacity\"}}}\n\n","text/event-stream"))
+            .expect(if fixture.accounts[index]==ordinary[0].account_id {1}else{0}).mount(upstream).await;
+    }
+    let alias = send_seeded_overload_responses(&fixture, alias_seed).await;
+    let _ = to_bytes(alias.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    fixture.state.routing_persistence.drain_for_test().await;
+    let negative:i64=sqlx::query_scalar("SELECT COUNT(*) FROM session_routing_terminals WHERE request_id=$1 AND key_pair_signal='overload'").bind(alias_seed.to_string()).fetch_one(&pool).await.unwrap();
+    assert_eq!(negative, 0);
+    for upstream in &upstreams {
+        upstream.verify().await;
+    }
+    pool.close().await;
+}

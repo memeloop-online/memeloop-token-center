@@ -507,6 +507,7 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         .unwrap()
         .tenant_id;
     let selection = RouteSelectionOptions {
+        request_endpoint: None,
         upstream_account_hint: None,
         avoid_route_account: None,
         selection_seed: Uuid::now_v7(),

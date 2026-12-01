@@ -121,6 +121,7 @@ pub(super) struct StreamingResponse<'a> {
     pub(super) upstream_activity: crate::metrics::ActivityGuard,
     pub(super) request_id: Uuid,
     pub(super) public_model: String,
+    pub(super) upstream_model: String,
     /// Stable operator-only correlation metadata. This is intentionally an
     /// account UUID rather than any provider response field so protocol
     /// rejections can be diagnosed without retaining or logging upstream
@@ -154,6 +155,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
         upstream_activity,
         request_id,
         public_model,
+        upstream_model,
         upstream_account_id,
         credential_generation,
         sse_framing_limits,
@@ -864,6 +866,45 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             // before routing publication or request settlement can block on
             // database work.
             drop(_sse_streaming_memory.take());
+            // This observation never waits on persistence or replays this stream.
+            // A success must belong to this same account and validated terminal;
+            // another candidate's success cannot erase its overload observation.
+            let key_pair_signal = if classification.status_code == 502
+                && classification.error_code == Some("server_is_overloaded")
+                && sse_summary.as_ref().is_some_and(|summary| summary.supplier_overload_code)
+            {
+                Some(crate::db::KeyPairSignal::Overload)
+            } else if transport_error.is_none() && classification.error_code.is_none()
+                && sse_summary.as_ref().is_some_and(|summary|
+                    matches!(summary.outcome, ResponsesSseOutcome::Completed { .. })
+                    && !summary.protocol_invalid && !summary.observed_protocol_invalid
+                    && !summary.usage_invalid)
+            {
+                Some(crate::db::KeyPairSignal::Recovered)
+            } else { None };
+            if background_state.db.key_pair_signals_enabled()
+                && let Some(signal) = key_pair_signal
+                && let Some(conversation) = conversation.as_ref()
+            {
+                let key = conversation.key.clone();
+                let session = conversation.hints.session_id.clone();
+                let model = public_model.clone();
+                let upstream_model = upstream_model.clone();
+                let (route_id, account_id) = upstream_attempt.route_assignment();
+                let (account_generation, transport_revision) = upstream_attempt.route_epoch();
+                let database = background_state.routing_persistence_db.clone();
+                let observed_at = crate::db::unix_millis();
+                background_state.routing_persistence.submit(8192, async move {
+                    database.record_key_pair_terminal(crate::db::KeyPairTerminalInput {
+                        key: &key, request_id, explicit_session_id: session.as_deref(),
+                        model: &model, protocol: protocol.name(), status_code: classification.status_code,
+                        error_code: classification.error_code, route_id, account_id,
+                        account_generation, transport_revision, signal, observed_at,
+                        upstream_model: &upstream_model,
+                        endpoint: protocol.path(),
+                    }).await
+                });
+            }
             let routing_terminal_observed_at = conversation
                 .as_ref()
                 .and_then(|conversation| conversation.hints.session_id.as_ref())

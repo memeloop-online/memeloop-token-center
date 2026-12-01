@@ -43,7 +43,9 @@ pub use queries::RequestListFilter;
 pub(crate) use queries::{
     request_detail_accounting_projection, request_usage_basis_from_row, search_prefix,
 };
-pub(crate) use session_routing::{SessionRoutingTerminalInput, is_session_avoid_terminal};
+pub(crate) use session_routing::{
+    KeyPairSignal, KeyPairTerminalInput, SessionRoutingTerminalInput, is_session_avoid_terminal,
+};
 pub use settlement::normalize_proxy_usage;
 pub(crate) use settlement::{
     OrphanReservationScan, normalize_proxy_usage_with_output_limit, price_token_usage,

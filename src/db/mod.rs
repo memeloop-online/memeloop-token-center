@@ -268,9 +268,10 @@ pub(crate) use requests::{
     FILTERED_ACTIVITY_SOURCE_ROLLUPS,
 };
 pub(crate) use requests::{
-    MAX_STATS_RANGE_MILLIS, ProxyRequestUpstreamAttribution, RequestEventCursor,
-    SessionRoutingTerminalInput, SwitchProxyCandidateInput, allocate_request_event_cursor,
-    is_session_avoid_terminal, normalize_proxy_usage_with_output_limit, price_token_usage,
+    KeyPairSignal, KeyPairTerminalInput, MAX_STATS_RANGE_MILLIS, ProxyRequestUpstreamAttribution,
+    RequestEventCursor, SessionRoutingTerminalInput, SwitchProxyCandidateInput,
+    allocate_request_event_cursor, is_session_avoid_terminal,
+    normalize_proxy_usage_with_output_limit, price_token_usage,
     record_request_finished_in_transaction, record_request_started_in_transaction,
     reserve_usage_in_transaction, search_prefix, settle_token_usage_in_transaction,
     validate_numeric_range,

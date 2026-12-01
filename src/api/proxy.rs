@@ -1095,6 +1095,7 @@ async fn proxy_with_cancellation_guard(
     let candidate_query =
         proxy_diagnostics::Phase::new(diagnostic_context, "authorized_candidate_query");
     let route_selection = RouteSelectionOptions {
+        request_endpoint: Some(protocol.path()),
         upstream_account_hint: applied.upstream_account_hint,
         avoid_route_account,
         // Native weighted rendezvous balances requests, including within
@@ -2314,6 +2315,7 @@ async fn proxy_with_cancellation_guard(
         upstream_activity,
         request_id,
         public_model: model.clone(),
+        upstream_model: active_route.route.upstream_model.clone(),
         upstream_account_id: active_route.route.account_id,
         credential_generation: active_route.route.credential_generation,
         sse_framing_limits,

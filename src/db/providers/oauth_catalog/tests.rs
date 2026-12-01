@@ -187,6 +187,7 @@ async fn verify_interleaving(url: &str) {
                 "known-model",
                 "openai",
                 crate::db::RouteSelectionOptions {
+                    request_endpoint: None,
                     upstream_account_hint: None,
                     avoid_route_account: None,
                     selection_seed: Uuid::now_v7(),
@@ -456,6 +457,7 @@ async fn verify_transport_edits(database: &Database, account_id: Uuid, tenant: &
                 "known-model",
                 "openai",
                 crate::db::RouteSelectionOptions {
+                    request_endpoint: None,
                     upstream_account_hint: None,
                     avoid_route_account: None,
                     selection_seed: Uuid::now_v7(),
@@ -565,6 +567,7 @@ async fn verify_transport_edits(database: &Database, account_id: Uuid, tenant: &
                     model,
                     "openai",
                     crate::db::RouteSelectionOptions {
+                        request_endpoint: None,
                         upstream_account_hint: None,
                         avoid_route_account: None,
                         selection_seed: Uuid::now_v7(),
@@ -582,6 +585,7 @@ async fn verify_transport_edits(database: &Database, account_id: Uuid, tenant: &
                     "unknown-model",
                     "openai",
                     crate::db::RouteSelectionOptions {
+                        request_endpoint: None,
                         upstream_account_hint: None,
                         avoid_route_account: None,
                         selection_seed: Uuid::now_v7()

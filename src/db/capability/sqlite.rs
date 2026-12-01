@@ -27,12 +27,16 @@ impl Database {
         if last.is_none_or(|v| v < 166) {
             return Ok(false);
         }
-        if rows.len() != SQLITE_MIGRATIONS.len() {
+        let migrations: Vec<_> = SQLITE_MIGRATIONS
+            .iter()
+            .filter(|migration| Some(migration.version) <= last)
+            .collect();
+        if rows.len() != migrations.len() {
             return Err(sqlx::Error::Protocol(
                 "SQLite runtime migration ledger differs".into(),
             ));
         }
-        for (row, migration) in rows.iter().zip(SQLITE_MIGRATIONS) {
+        for (row, migration) in rows.iter().zip(migrations) {
             if row.try_get::<i64, _>("version")? != migration.version
                 || row.try_get::<String, _>("name")? != migration.name
             {
@@ -129,8 +133,57 @@ impl Database {
                 ));
             }
         }
+        if last == Some(167) {
+            let columns = sqlx::query("PRAGMA table_info(session_routing_terminals)")
+                .fetch_all(&mut *tx)
+                .await?;
+            let node = super::manifest()
+                .nodes
+                .into_iter()
+                .find(|node| node.id == "routing.key_pair_signal.v1")
+                .expect("owned capability");
+            for expected in node.columns {
+                let column = columns
+                    .iter()
+                    .find(|row| {
+                        row.try_get::<String, _>("name")
+                            .is_ok_and(|name| name == expected.name)
+                    })
+                    .ok_or_else(|| {
+                        sqlx::Error::Protocol("SQLite key pair signal column missing".into())
+                    })?;
+                if column.try_get::<String, _>("type")?.to_lowercase() != expected.postgres_type
+                    || (column.try_get::<i64, _>("notnull")? == 0) != expected.nullable
+                    || (expected.name == "has_explicit_session"
+                        && column
+                            .try_get::<Option<String>, _>("dflt_value")?
+                            .as_deref()
+                            != Some("1"))
+                {
+                    return Err(sqlx::Error::Protocol(
+                        "SQLite key pair signal column differs".into(),
+                    ));
+                }
+            }
+        }
+        if last == Some(167) {
+            let actual: Option<String> = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='index' AND name='session_routing_terminals_key_pair_idx' AND tbl_name='session_routing_terminals'").fetch_optional(&mut *tx).await?;
+            let expected =
+                include_str!("../../../migrations/common/0167_key_overload_routing_signal.sql")
+                    .split_once("CREATE INDEX")
+                    .map(|(_, tail)| format!("CREATE INDEX{tail}"));
+            if actual.as_deref().map(normalize) != expected.as_deref().map(normalize) {
+                return Err(sqlx::Error::Protocol(
+                    "SQLite key pair index differs".into(),
+                ));
+            }
+        }
         tx.commit().await?;
-        self.install_schema_track(super::SchemaTrack::Linear166)?;
+        self.install_schema_track(if last == Some(166) {
+            super::SchemaTrack::Linear166
+        } else {
+            super::SchemaTrack::Linear167
+        })?;
         Ok(true)
     }
 }

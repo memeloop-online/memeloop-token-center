@@ -887,6 +887,11 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         name: "oauth_rejected_generation",
         sql: include_str!("../../../migrations/common/0166_oauth_rejected_generation.sql"),
     },
+    Migration {
+        version: 167,
+        name: "key_overload_routing_signal",
+        sql: include_str!("../../../migrations/common/0167_key_overload_routing_signal.sql"),
+    },
 ];
 
 pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
@@ -1740,6 +1745,11 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         name: "oauth_rejected_generation",
         sql: include_str!("../../../migrations/common/0166_oauth_rejected_generation.sql"),
     },
+    Migration {
+        version: 167,
+        name: "key_overload_routing_signal",
+        sql: include_str!("../../../migrations/common/0167_key_overload_routing_signal.sql"),
+    },
 ];
 
 pub(super) async fn validate_started_capability(
@@ -1916,7 +1926,7 @@ impl Database {
                 ));
             }
         } else {
-            self.install_schema_track(super::capability::SchemaTrack::Linear166)?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear167)?;
         }
         Ok(())
     }

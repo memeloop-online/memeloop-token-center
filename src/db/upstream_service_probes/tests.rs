@@ -190,6 +190,7 @@ async fn direct_and_group_probe_grants_require_exact_model_and_account() {
 
 fn selection(hint: Option<Uuid>) -> RouteSelectionOptions {
     RouteSelectionOptions {
+        request_endpoint: None,
         upstream_account_hint: hint,
         avoid_route_account: None,
         selection_seed: Uuid::now_v7(),

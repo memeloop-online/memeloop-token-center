@@ -111,6 +111,7 @@ async fn stream_fixture(
         strict_openai_chat_usage: false,
         upstream_activity: fixture.state.metrics.active_upstream("http-json", "proxy"),
         request_id,
+        upstream_model: "fixture-model".to_owned(),
         public_model: fixture.model.clone(),
         upstream_account_id: fixture.upstream_account_id,
         credential_generation: 1,
