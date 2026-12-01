@@ -35,6 +35,7 @@ pub struct ArchiveReaper {
     database: Database,
     archive: Arc<dyn ArchiveStagingObjectStore>,
     owner: ArchiveStagingLeaseOwner,
+    source_cursor: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl ArchiveReaper {
@@ -53,6 +54,7 @@ impl ArchiveReaper {
             database,
             archive,
             owner,
+            source_cursor: Arc::default(),
         }
     }
 
@@ -98,7 +100,48 @@ impl ArchiveReaper {
                 "semantic raw retirement remains pending"
             );
         }
+        if let Err(error) = self.replay_source_batch().await {
+            tracing::warn!(
+                error_category = error.diagnostic_category(),
+                "request original recovery inbox deferred"
+            );
+        }
         Ok(pass)
+    }
+
+    async fn replay_source_batch(&self) -> Result<(), AppError> {
+        let after = self
+            .source_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let batch = self
+            .database
+            .body_archive()?
+            .source_recovery_batch(after.as_deref())
+            .await?;
+        if batch.is_empty() {
+            *self.source_cursor.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        for key in batch {
+            *self.source_cursor.lock().unwrap_or_else(|e| e.into_inner()) = Some(key.clone());
+            match tokio::time::timeout(
+                ARCHIVE_REAPER_OPERATION_TIMEOUT,
+                self.database.replay_source_receipt(&key),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    error_category = error.diagnostic_category(),
+                    "request original retained for recovery"
+                ),
+                Err(_) => {
+                    tracing::warn!("request original recovery attempt timed out; inbox retained")
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Runs independently from generation processing until shutdown is

@@ -179,8 +179,20 @@ impl AppState {
         self.persistence.drain().await;
         self.pending_terminals.drain().await;
         self.early_requests.drain().await;
-        self.responses_request_spool.drain_uploads().await;
-        self.db.drain_gateway_persistence().await;
+        let ordinary = async {
+            self.responses_request_spool.drain_uploads().await;
+            self.db.drain_gateway_persistence().await;
+        };
+        tokio::pin!(ordinary);
+        tokio::select! {
+            biased;
+            _ = &mut ordinary => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+        }
+        // The grace interval only starts a durable transfer. It never
+        // cancels an unacknowledged original or bounds waiting for its ACK.
+        self.db.begin_source_shutdown();
+        ordinary.await;
     }
 
     pub async fn initialize(config: Config) -> Result<Self, InitializationError> {

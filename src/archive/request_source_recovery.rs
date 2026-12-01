@@ -3,7 +3,11 @@
 use super::{ArchiveStore, CasArchiveObject};
 use crate::error::AppError;
 use bytes::Bytes;
+use futures_util::StreamExt;
+use object_store::{ObjectStoreExt, PutMode, PutOptions, PutPayload, path::Path};
 use uuid::Uuid;
+
+const INBOX: &str = "request-source-recovery-inbox/v1";
 
 pub(super) fn is_receipt_location(location: &str) -> bool {
     matches!(
@@ -49,6 +53,13 @@ impl SourceReceipt {
 }
 
 impl ArchiveStore {
+    fn source_inbox_key(receipt: &SourceReceipt) -> Result<String, AppError> {
+        Ok(format!(
+            "{INBOX}/{}.json",
+            blake3::hash(receipt.location()?.as_bytes()).to_hex()
+        ))
+    }
+
     pub(crate) async fn acknowledge_source_receipt(
         &self,
         receipt: &SourceReceipt,
@@ -66,7 +77,72 @@ impl ArchiveStore {
         {
             return Err(AppError::storage("request_source_recovery_ack_mismatch"));
         }
+        let key = Self::source_inbox_key(receipt)?;
+        let path = Path::from(key.as_str());
+        match self
+            .inner
+            .put_opts(
+                &path,
+                PutPayload::from_bytes(bytes.clone()),
+                PutOptions {
+                    mode: PutMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        if self.get_bounded(&key, bytes.len()).await? != bytes {
+            return Err(AppError::storage("request_source_recovery_inbox_mismatch"));
+        }
         Ok(())
+    }
+
+    pub(crate) async fn source_recovery_batch(
+        &self,
+        after: Option<&str>,
+    ) -> Result<Vec<String>, AppError> {
+        let prefix = Path::from(INBOX);
+        let offset = after.map(Path::from);
+        let mut listing = match offset.as_ref() {
+            None => self.inner.list(Some(&prefix)),
+            Some(offset) => self.inner.list_with_offset(Some(&prefix), offset),
+        };
+        let mut batch = Vec::new();
+        while let Some(entry) = listing.next().await {
+            batch.push(entry?.location.to_string());
+            if batch.len() == 4 {
+                break;
+            }
+        }
+        Ok(batch)
+    }
+
+    pub(crate) async fn read_source_recovery(&self, key: &str) -> Result<SourceReceipt, AppError> {
+        let bytes = self.get_bounded(key, 4096).await?;
+        let receipt: SourceReceipt = serde_json::from_slice(&bytes)
+            .map_err(|_| AppError::storage("request_source_recovery_receipt_invalid"))?;
+        if Self::source_inbox_key(&receipt)? != key
+            || self.get_bounded(&receipt.location()?, 4096).await? != bytes
+        {
+            return Err(AppError::storage("request_source_recovery_inbox_mismatch"));
+        }
+        self.verify_tenant_content(receipt.tenant_id, &receipt.object)
+            .await?;
+        Ok(receipt)
+    }
+
+    pub(crate) async fn clear_source_recovery(
+        &self,
+        receipt: &SourceReceipt,
+    ) -> Result<(), AppError> {
+        let key = Path::from(Self::source_inbox_key(receipt)?.as_str());
+        match self.inner.delete(&key).await {
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 

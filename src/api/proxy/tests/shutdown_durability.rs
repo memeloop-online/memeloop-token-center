@@ -1,5 +1,75 @@
 use super::*;
 
+#[tokio::test]
+async fn conflicting_request_original_exits_via_durable_receipt_and_replays_after_restart() {
+    let fixture = codex_route_fixture("shutdown-conflicting-request").await;
+    let state = &fixture.state;
+    let id = crate::db::ArchiveSpoolIdentity {
+        tenant_id: Uuid::now_v7(),
+        request_id: Uuid::now_v7(),
+        reservation_id: Uuid::now_v7(),
+    };
+    let canonical = state
+        .archive
+        .put_tenant_content(id.tenant_id, bytes::Bytes::from_static(b"canonical"))
+        .await
+        .unwrap();
+    state
+        .archive
+        .publish_raw_capture(id.tenant_id, id.request_id, "request", &canonical)
+        .await
+        .unwrap();
+    let body = bytes::Bytes::from_static(br#"{"original":"conflicting"}"#);
+    let memory = state.proxy_memory_budget.reservation();
+    let source = std::sync::Arc::new(
+        state
+            .responses_request_spool
+            .capture_with_memory(
+                Body::from(body.clone()),
+                body.len(),
+                Some(body.len()),
+                Some(&memory),
+                0,
+                Some(&id.request_id.to_string()),
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(source.upload_outcome().await);
+    source.retain_for_archive(state.db.clone(), id);
+    drop(source);
+    drop(memory);
+    tokio::time::timeout(Duration::from_secs(15), state.drain_proxy_tasks())
+        .await
+        .expect("production drain transfers the conflicting original before returning");
+    let archive = crate::archive::ArchiveStore::from_config(&state.config)
+        .await
+        .unwrap();
+    let reopened = crate::db::Database::connect(&fixture.database_url)
+        .await
+        .unwrap()
+        .with_archive(archive.clone());
+    let pending = archive.source_recovery_batch(None).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let receipt = archive.read_source_recovery(&pending[0]).await.unwrap();
+    assert_eq!(
+        archive
+            .get_tenant_content(id.tenant_id, &receipt.object, body.len())
+            .await
+            .unwrap(),
+        body
+    );
+    assert!(reopened.replay_source_receipt(&pending[0]).await.is_err());
+    assert_eq!(archive.source_recovery_batch(None).await.unwrap(), pending);
+    assert_eq!(
+        archive
+            .raw_capture_reference(id.tenant_id, id.request_id, "request")
+            .await
+            .unwrap(),
+        Some(canonical)
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn buffered_http_200_sigterm_waits_for_durable_capture_before_exit() {

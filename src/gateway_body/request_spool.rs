@@ -1218,14 +1218,19 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                             }
                         };
                         let settlement = if success {
-                            let (object, settlement) = database
-                                .publish_request_source(
+                            let (object, settlement) = tokio::select! {
+                                biased;
+                                publication = database.publish_request_source(
                                     identity,
                                     &key,
                                     source.length,
                                     source.digest,
-                                )
-                                .await;
+                                ) => (publication.0, Some(publication.1)),
+                                _ = database.source_shutdown_requested() => {
+                                    let object = database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, None).await;
+                                    (object, None)
+                                }
+                            };
                             // The publication owns these exact bytes before resident
                             // credit can move to lightweight completion metadata.
                             let mut attempt = 0_u32;
@@ -1247,35 +1252,62 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                             release_resident_memory(&source);
                             residency.durable_settled.store(true, Ordering::Release);
                             residency.release_if_idle();
-                            Some(settlement)
+                            if settlement.is_none() {
+                                return (None, None);
+                            }
+                            Some((settlement.unwrap(), object))
                         } else {
                             None
                         };
-                        let permit = if matches!(
-                            settlement.as_ref(),
-                            Some(crate::archive::RawPublicationSettlement::Retired { .. })
-                        ) {
-                            Some(database.request_source_completion().await)
-                        } else if success {
-                            database.try_request_source_completion()
+                        let acquire_permit = async {
+                            if matches!(
+                                settlement.as_ref().map(|(settlement, _)| settlement),
+                                Some(crate::archive::RawPublicationSettlement::Retired { .. })
+                            ) {
+                                Some(database.request_source_completion().await)
+                            } else if success {
+                                database.try_request_source_completion()
+                            } else {
+                                Some(database.request_source_completion().await)
+                            }
+                        };
+                        let permit = if let Some((_, object)) = &settlement {
+                            tokio::select! {
+                                biased;
+                                permit = acquire_permit => permit,
+                                _ = database.source_shutdown_requested() => {
+                                    database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, Some(object)).await;
+                                    return (None, None);
+                                }
+                            }
                         } else {
-                            Some(database.request_source_completion().await)
+                            acquire_permit.await
                         };
                         (permit, settlement)
                     };
                     let (wrote, (permit, settlement)) = tokio::join!(lease, handoff);
                     if let (Some(permit), Some(wrote)) = (permit, wrote) {
                         debug_assert_eq!(wrote, settlement.is_some());
-                        database
-                            .finish_request_source_metadata(
-                                identity,
-                                &key,
-                                source.length,
-                                source.digest,
-                                settlement,
-                                permit,
-                            )
-                            .await;
+                        let (settlement, object) = settlement.unzip();
+                        let finish = database.finish_request_source_metadata(
+                            identity,
+                            &key,
+                            source.length,
+                            source.digest,
+                            settlement,
+                            permit,
+                        );
+                        if let Some(object) = object {
+                            tokio::select! {
+                                biased;
+                                _ = finish => {},
+                                _ = database.source_shutdown_requested() => {
+                                    database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, Some(&object)).await;
+                                }
+                            }
+                        } else {
+                            finish.await;
+                        }
                     }
                     break;
                 }

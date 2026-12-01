@@ -45,6 +45,7 @@ pub(super) struct GatewayPersistence {
     pub(super) pool: AnyPool,
     slots: Arc<Semaphore>,
     source_completions: Arc<crate::proxy_lifecycle::ProxyLifecycleCounter>,
+    source_shutdown: tokio::sync::watch::Sender<bool>,
     bytes: Arc<Semaphore>,
     #[cfg(test)]
     writer: Arc<Semaphore>,
@@ -113,6 +114,7 @@ impl GatewayPersistence {
             pool,
             slots: Arc::new(Semaphore::new(TASK_LIMIT)),
             source_completions: Arc::default(),
+            source_shutdown: tokio::sync::watch::channel(false).0,
             bytes: Arc::new(Semaphore::new(BYTE_LIMIT)),
             #[cfg(test)]
             writer: Arc::new(Semaphore::new(1)),
@@ -605,6 +607,70 @@ impl Database {
             .expect("gateway persistence admission remains open during shutdown");
     }
 
+    pub(crate) fn begin_source_shutdown(&self) {
+        self.gateway_persistence.source_shutdown.send_replace(true);
+    }
+
+    pub(crate) async fn source_shutdown_requested(&self) {
+        let mut signal = self.gateway_persistence.source_shutdown.subscribe();
+        let _ = signal.wait_for(|stopping| *stopping).await;
+    }
+
+    pub(crate) async fn hand_off_source_on_shutdown(
+        &self,
+        identity: ArchiveSpoolIdentity,
+        locator: &str,
+        length: usize,
+        digest: [u8; 32],
+        verified: Option<&crate::archive::CasArchiveObject>,
+    ) -> crate::archive::CasArchiveObject {
+        let mut failures = 0;
+        loop {
+            let attempt = async {
+                let archive = self.body_archive()?;
+                let staged = crate::archive::StagedArchiveObject {
+                    object_locator: locator.to_owned(),
+                    size_bytes: length as u64,
+                    blake3_digest: blake3::Hash::from_bytes(digest).to_hex().to_string(),
+                };
+                let object = match verified {
+                    Some(object)
+                        if object.size_bytes == staged.size_bytes
+                            && object.blake3_digest == staged.blake3_digest =>
+                    {
+                        object.clone()
+                    }
+                    _ => {
+                        archive
+                            .promote_staged_text_to_cas(identity.tenant_id, &staged)
+                            .await?
+                    }
+                };
+                archive
+                    .acknowledge_source_receipt(
+                        &crate::archive::request_source_recovery::SourceReceipt {
+                            version: 1,
+                            tenant_id: identity.tenant_id,
+                            request_id: identity.request_id,
+                            reservation_id: identity.reservation_id,
+                            staged_locator: locator.to_owned(),
+                            object: object.clone(),
+                        },
+                    )
+                    .await?;
+                Ok::<_, AppError>(object)
+            }
+            .await;
+            match attempt {
+                Ok(object) => return object,
+                Err(error) => {
+                    tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "shutdown retains request original pending durable recovery ACK")
+                }
+            }
+            tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
+        }
+    }
+
     pub(crate) async fn request_source_completion(&self) -> OwnedSemaphorePermit {
         self.gateway_persistence
             .slots
@@ -667,6 +733,65 @@ impl Database {
     ) -> Result<(), AppError> {
         self.record_request_source_state(identity, locator, length, digest, Some(success), true)
             .await?;
+        Ok(())
+    }
+
+    /// One cancellable recovery attempt, never a sleeping retry loop. A
+    /// conflicting canonical root leaves both exact originals untouched.
+    pub(crate) async fn replay_source_receipt(&self, key: &str) -> Result<(), AppError> {
+        let archive = self.body_archive()?;
+        let receipt = archive.read_source_recovery(key).await?;
+        let identity = ArchiveSpoolIdentity {
+            request_id: receipt.request_id,
+            tenant_id: receipt.tenant_id,
+            reservation_id: receipt.reservation_id,
+        };
+        let length = usize::try_from(receipt.object.size_bytes)
+            .map_err(|_| AppError::storage("request_source_recovery_length"))?;
+        let digest = *blake3::Hash::from_hex(&receipt.object.blake3_digest)
+            .map_err(|_| AppError::storage("request_source_recovery_digest"))?
+            .as_bytes();
+        let settlement = archive
+            .settle_raw_capture(
+                identity.tenant_id,
+                identity.request_id,
+                "request",
+                &receipt.object,
+            )
+            .await?;
+        let Some(_permit) = self.try_request_source_completion() else {
+            return Ok(());
+        };
+        let mut database = self.clone();
+        database.pool = self.gateway_persistence.pool.clone();
+        database.pool_role = "gateway_archive";
+        let completed = match settlement {
+            crate::archive::RawPublicationSettlement::Published => {
+                database
+                    .record_request_source_state(
+                        identity,
+                        &receipt.staged_locator,
+                        length,
+                        digest,
+                        Some(true),
+                        true,
+                    )
+                    .await?
+            }
+            crate::archive::RawPublicationSettlement::Retired { .. } => {
+                database
+                    .retire_request_source_metadata(
+                        identity,
+                        &receipt.staged_locator,
+                        length,
+                        digest,
+                    )
+                    .await?
+            }
+        };
+        if completed {
+            archive.clear_source_recovery(&receipt).await?;
+        }
         Ok(())
     }
 
