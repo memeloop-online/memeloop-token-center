@@ -6,6 +6,46 @@ use chacha20poly1305::{
 use getrandom::fill;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
+
+pub(crate) fn configured_request_headers(
+    config: &Value,
+) -> Result<reqwest::header::HeaderMap, AppError> {
+    match config.get("request_headers") {
+        Some(headers) => {
+            let headers = serde_json::from_value(headers.clone())
+                .map_err(|_| AppError::BadRequest("invalid request headers".into()))?;
+            build_configured_request_headers(&headers)
+        }
+        None => Ok(reqwest::header::HeaderMap::new()),
+    }
+}
+
+pub(crate) fn build_configured_request_headers(
+    input: &std::collections::BTreeMap<String, String>,
+) -> Result<reqwest::header::HeaderMap, AppError> {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+    if input.len() > 64 {
+        return Err(AppError::BadRequest("too many request headers".into()));
+    }
+    let mut headers = HeaderMap::new();
+    for (name, value) in input {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| AppError::BadRequest("invalid request header".into()))?;
+        if matches!(
+            name.as_str(),
+            "content-length" | "transfer-encoding" | "connection" | "upgrade" | "trailer" | "te"
+        ) || value.len() > 8192
+        {
+            return Err(AppError::BadRequest("invalid request header".into()));
+        }
+        let mut value = HeaderValue::from_str(value)
+            .map_err(|_| AppError::BadRequest("invalid request header".into()))?;
+        value.set_sensitive(true);
+        headers.insert(name, value);
+    }
+    Ok(headers)
+}
 use sha2::{Digest, Sha256};
 
 use crate::error::AppError;

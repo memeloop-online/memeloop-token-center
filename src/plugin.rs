@@ -27,6 +27,7 @@ use crate::{
 pub mod application;
 pub(crate) mod background_actions;
 mod configuration;
+pub(crate) mod image_wire;
 /// Experimental lifecycle primitives; application integration is separately
 /// host-opted-in through `application` and never enabled by the production binary.
 #[cfg(feature = "experimental-plugin-revisions")]
@@ -172,6 +173,8 @@ pub struct PluginContributions {
     pub background_actions: Option<background_actions::BackgroundActionContribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_shim: Option<WireShimContribution>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) image_wire: BTreeMap<String, image_wire::ImageWire>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2254,6 +2257,7 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
     network_proxy_strategy::validate_contribution(manifest)?;
     routing::validate_contribution(manifest)?;
     background_actions::validate_contribution(manifest)?;
+    image_wire::validate_contributions(manifest)?;
     if manifest.id.is_empty()
         || manifest.id.len() > MAX_PLUGIN_ID_BYTES
         || !manifest

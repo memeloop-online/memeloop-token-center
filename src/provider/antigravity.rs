@@ -4,19 +4,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use crate::{error::AppError, network, provider::UpstreamCredential};
 
 pub(crate) const DRIVER: &str = "google-antigravity";
 const BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
 const CONTROL_URL: &str = "https://cloudcode-pa.googleapis.com";
-
-pub(crate) const GENERATE_CONTENT_PATH: &str = "/v1internal:generateContent";
-
-pub(crate) fn supports_image_mime(mime: &str) -> bool {
-    matches!(mime, "image/png" | "image/jpeg" | "image/webp")
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +37,9 @@ impl Config {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::RequestBuilder, AppError> {
-        Ok(request.headers(self.validated_headers()?))
+        Ok(request.headers(super::build_configured_request_headers(
+            &self.request_headers,
+        )?))
     }
 
     pub(crate) fn authorize_request(
@@ -53,35 +48,6 @@ impl Config {
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::RequestBuilder, AppError> {
         self.apply_headers(credential.apply(request, crate::db::unix_millis())?)
-    }
-
-    fn validated_headers(&self) -> Result<reqwest::header::HeaderMap, AppError> {
-        if self.request_headers.len() > 64 {
-            return Err(AppError::BadRequest("too many request headers".into()));
-        }
-        let mut headers = reqwest::header::HeaderMap::new();
-        for (name, value) in &self.request_headers {
-            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| AppError::BadRequest("invalid request header".into()))?;
-            if matches!(
-                name.as_str(),
-                "content-length"
-                    | "transfer-encoding"
-                    | "connection"
-                    | "upgrade"
-                    | "trailer"
-                    | "te"
-            ) || value.len() > 8192
-            {
-                return Err(AppError::BadRequest(
-                    "request header overrides HTTP framing".into(),
-                ));
-            }
-            let value = reqwest::header::HeaderValue::from_str(value)
-                .map_err(|_| AppError::BadRequest("invalid request header".into()))?;
-            headers.insert(name, value);
-        }
-        Ok(headers)
     }
 
     fn validate(&self) -> Result<(), AppError> {
@@ -261,84 +227,6 @@ impl NativeClient<'_> {
     }
 }
 
-pub(crate) fn openai_image_request(
-    model: &str,
-    project: &str,
-    request: &Value,
-) -> Result<Value, AppError> {
-    let object = request
-        .as_object()
-        .ok_or_else(|| AppError::BadRequest("image request must be an object".into()))?;
-    // This adapter rebuilds the native request rather than forwarding OpenAI
-    // options. Preserve common no-op defaults, but never silently promise an
-    // unsupported generation control or output encoding. `model` is consumed
-    // by the authorized public route; the actual upstream model is supplied
-    // separately. The response writer always emits b64_json, not a URL.
-    for (field, value) in object {
-        let supported = match field.as_str() {
-            "model" => value.is_string(),
-            "prompt" | "n" | "size" => true, // Validated below.
-            "response_format" => value.as_str() == Some("b64_json"),
-            "quality" | "background" | "moderation" => value.as_str() == Some("auto"),
-            "stream" => value.as_bool() == Some(false),
-            "partial_images" => value.as_i64() == Some(0),
-            _ => false,
-        };
-        if !supported {
-            // Do not echo arbitrary field names or values into client errors.
-            return Err(AppError::BadRequest(
-                "unsupported Antigravity image parameter or value".into(),
-            ));
-        }
-    }
-    let prompt = request
-        .get("prompt")
-        .and_then(Value::as_str)
-        .filter(|prompt| !prompt.trim().is_empty())
-        .ok_or_else(|| AppError::BadRequest("image prompt is required".into()))?;
-    if request.get("n").is_some_and(|n| n.as_i64() != Some(1)) {
-        return Err(AppError::BadRequest(
-            "Antigravity image generation requires n=1".into(),
-        ));
-    }
-    let mut generation_config = json!({"responseModalities": ["TEXT", "IMAGE"]});
-    if let Some(size) = request.get("size") {
-        let size = size.as_str().ok_or_else(|| {
-            AppError::BadRequest("Antigravity image size must be a string".into())
-        })?;
-        let ratio = match size {
-            "auto" => None,
-            "1024x1024" => Some("1:1"),
-            "1536x1024" => Some("3:2"),
-            "1024x1536" => Some("2:3"),
-            _ => {
-                return Err(AppError::BadRequest(
-                    "unsupported Antigravity image size".into(),
-                ));
-            }
-        };
-        if let Some(ratio) = ratio {
-            generation_config["imageConfig"] = json!({"aspectRatio": ratio});
-        }
-    }
-    if !model.contains("image") || model.len() > 200 || project.trim().is_empty() {
-        return Err(AppError::BadRequest(
-            "an Antigravity image model and project are required".into(),
-        ));
-    }
-    Ok(json!({
-        "model": model,
-        "project": project,
-        "userAgent": "antigravity",
-        "requestType": "image_gen",
-        "requestId": format!("image_gen/{}/{}/12", crate::db::unix_millis(), Uuid::now_v7()),
-        "request": {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": generation_config,
-        },
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,82 +259,6 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path},
     };
-
-    #[test]
-    fn openai_image_defaults_preserve_supported_mapping() {
-        let request = openai_image_request(
-            "gemini-3-pro-image",
-            "project-fixture",
-            &json!({
-                "model":"public-alias", "prompt":"a tree", "n":1, "size":"1536x1024",
-                "response_format":"b64_json", "quality":"auto", "background":"auto",
-                "moderation":"auto", "stream":false, "partial_images":0
-            }),
-        )
-        .unwrap();
-        assert_eq!(request["model"], "gemini-3-pro-image");
-        assert_eq!(
-            request["request"]["generationConfig"]["imageConfig"]["aspectRatio"],
-            "3:2"
-        );
-        assert_eq!(
-            request["request"]["contents"][0]["parts"][0]["text"],
-            "a tree"
-        );
-        for size in [None, Some("auto"), Some("1024x1024"), Some("1024x1536")] {
-            let mut input = json!({"prompt":"a tree"});
-            if let Some(size) = size {
-                input["size"] = json!(size);
-            }
-            let output =
-                openai_image_request("gemini-3-pro-image", "project-fixture", &input).unwrap();
-            let ratio = &output["request"]["generationConfig"]["imageConfig"]["aspectRatio"];
-            match size {
-                Some("1024x1024") => assert_eq!(ratio, "1:1"),
-                Some("1024x1536") => assert_eq!(ratio, "2:3"),
-                _ => assert!(ratio.is_null()),
-            }
-        }
-    }
-
-    #[test]
-    fn openai_image_rejects_unmapped_controls_and_wrong_types() {
-        for (field, value) in [
-            ("quality", json!("high")),
-            ("background", json!("transparent")),
-            ("moderation", json!("low")),
-            ("response_format", json!("url")),
-            ("output_format", json!("png")),
-            ("output_compression", json!(100)),
-            ("style", json!("natural")),
-            ("user", json!("user-id")),
-            ("stream", json!(true)),
-            ("partial_images", json!(1)),
-            ("future_control", json!(true)),
-            ("size", json!(1024)),
-            ("size", json!({})),
-            ("size", Value::Null),
-            ("size", json!("1792x1024")),
-            ("n", json!("1")),
-            ("n", json!(1.5)),
-            ("n", Value::Null),
-            ("n", json!(2)),
-            ("quality", json!(true)),
-            ("stream", json!("false")),
-            ("partial_images", json!("0")),
-            ("response_format", json!(false)),
-        ] {
-            let mut input = json!({"prompt":"a tree"});
-            input[field] = value;
-            assert!(
-                matches!(
-                    openai_image_request("gemini-3-pro-image", "project-fixture", &input),
-                    Err(AppError::BadRequest(_))
-                ),
-                "field {field}"
-            );
-        }
-    }
 
     #[tokio::test]
     async fn native_catalog_uses_google_wire_protocol() {
