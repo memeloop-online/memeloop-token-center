@@ -834,7 +834,7 @@ impl Database {
                 return Ok(true);
             }
         } else {
-            if !writing
+            if !live
                 || stage
                     .try_get::<Option<String>, _>("lease_owner")?
                     .as_deref()
@@ -843,12 +843,9 @@ impl Database {
                     .try_get::<Option<String>, _>("lease_token")?
                     .is_none_or(|token| token != identity.request_id.to_string())
             {
-                // Request ownership was checked above, including tenant,
-                // reservation and exact locator. A reaper fencing staging is
-                // not permission to cancel the only remaining original body.
-                // Do not renew or mutate the fenced stage. Once the Put is
-                // durable, its explicit recovery path can bind the metadata.
-                return Ok(!writing && success.is_none());
+                // Stop the expired writer. The upload task retains the body
+                // and moves it to an independently owned recovery location.
+                return Ok(false);
             }
         }
         if success.is_some() {

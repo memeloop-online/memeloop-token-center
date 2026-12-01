@@ -34,8 +34,13 @@ async fn request_recovery_releases_temporary_owner_only_after_metadata_ack() {
     let key = receipt.location().unwrap();
     state.db.replay_source_receipt(&key).await.unwrap();
     assert_eq!(
-        state.archive.source_recovery_batch(None).await.unwrap(),
-        [key.clone()]
+        state
+            .archive
+            .source_recovery_keys()
+            .await
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&key)
     );
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     sqlx::query(
@@ -49,14 +54,42 @@ async fn request_recovery_releases_temporary_owner_only_after_metadata_ack() {
     .unwrap();
     sqlx::query("INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,input_tokens,output_tokens,cost_micros,request_object,reservation_id) VALUES ($1,$2,$3,1,'openai','test',0,0,0,$4,$5)")
         .bind(id.request_id.to_string()).bind(id.tenant_id.to_string()).bind(fixture.key_id.to_string()).bind(&locator).bind(id.reservation_id.to_string()).execute(&pool).await.unwrap();
-    state.db.replay_source_receipt(&key).await.unwrap();
-    assert!(
+    let wrong = state
+        .archive
+        .put_tenant_content(id.tenant_id, bytes::Bytes::from_static(b"other"))
+        .await
+        .unwrap();
+    for _ in 0..9 {
+        let mut conflict = receipt.clone();
+        conflict.request_id = Uuid::now_v7();
+        conflict.staged_locator = crate::gateway_body::request_spool::request_body_object_key(
+            &conflict.request_id.to_string(),
+        )
+        .unwrap();
         state
             .archive
-            .source_recovery_batch(None)
+            .publish_raw_capture(id.tenant_id, conflict.request_id, "request", &wrong)
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap();
+        state
+            .archive
+            .acknowledge_source_receipt(&conflict)
+            .await
+            .unwrap();
+    }
+    let reaper = crate::archive_reaper::ArchiveReaper::new(
+        state.db.clone(),
+        state.archive.clone(),
+        crate::archive_staging::ArchiveStagingLeaseOwner::new("request-recovery-scan").unwrap(),
+    );
+    for _ in 0..3 {
+        reaper.replay_source_batch().await.unwrap();
+    }
+    let remaining = state.archive.source_recovery_keys().await.unwrap();
+    assert_eq!(remaining.len(), 9);
+    assert!(
+        !remaining.contains(&key),
+        "permanent conflicts cannot starve a recoverable original"
     );
     assert_eq!(
         state
@@ -96,6 +129,10 @@ async fn conflicting_request_original_exits_via_durable_receipt_and_replays_afte
         .await
         .unwrap();
     let body = bytes::Bytes::from_static(br#"{"original":"conflicting"}"#);
+    let locator =
+        crate::gateway_body::request_spool::request_body_object_key(&id.request_id.to_string())
+            .unwrap();
+    let (entered, release, _gate) = crate::archive::multipart_test_gate::install(&locator);
     let memory = state.proxy_memory_budget.reservation();
     let source = std::sync::Arc::new(
         state
@@ -111,13 +148,21 @@ async fn conflicting_request_original_exits_via_durable_receipt_and_replays_afte
             .await
             .unwrap(),
     );
-    assert!(source.upload_outcome().await);
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
     source.retain_for_archive(state.db.clone(), id);
     drop(source);
     drop(memory);
     tokio::time::timeout(Duration::from_secs(15), state.drain_proxy_tasks())
         .await
         .expect("production drain transfers the conflicting original before returning");
+    assert!(
+        release.send(()).is_err(),
+        "SQL fence cancels the old staging writer"
+    );
+    assert!(!state.archive.source_object_exists(&locator).await.unwrap());
     let archive = crate::archive::ArchiveStore::from_config(&state.config)
         .await
         .unwrap();
@@ -125,7 +170,7 @@ async fn conflicting_request_original_exits_via_durable_receipt_and_replays_afte
         .await
         .unwrap()
         .with_archive(archive.clone());
-    let pending = archive.source_recovery_batch(None).await.unwrap();
+    let pending = archive.source_recovery_keys().await.unwrap();
     assert_eq!(pending.len(), 1);
     let receipt = archive.read_source_recovery(&pending[0]).await.unwrap();
     assert_eq!(
@@ -136,7 +181,7 @@ async fn conflicting_request_original_exits_via_durable_receipt_and_replays_afte
         body
     );
     assert!(reopened.replay_source_receipt(&pending[0]).await.is_err());
-    assert_eq!(archive.source_recovery_batch(None).await.unwrap(), pending);
+    assert_eq!(archive.source_recovery_keys().await.unwrap(), pending);
     assert_eq!(
         archive
             .raw_capture_reference(id.tenant_id, id.request_id, "request")

@@ -73,24 +73,20 @@ impl ArchiveStore {
         Ok(())
     }
 
-    pub(crate) async fn source_recovery_batch(
+    pub(crate) fn source_recovery_scan(
         &self,
-        after: Option<&str>,
-    ) -> Result<Vec<String>, AppError> {
+    ) -> futures_util::stream::BoxStream<'static, Result<String, AppError>> {
         let prefix = Path::from(INBOX);
-        let offset = after.map(Path::from);
-        let mut listing = match offset.as_ref() {
-            None => self.inner.list(Some(&prefix)),
-            Some(offset) => self.inner.list_with_offset(Some(&prefix), offset),
-        };
-        let mut batch = Vec::new();
-        while let Some(entry) = listing.next().await {
-            batch.push(entry?.location.to_string());
-            if batch.len() == 4 {
-                break;
-            }
-        }
-        Ok(batch)
+        self.inner
+            .list(Some(&prefix))
+            .map(|entry| Ok(entry?.location.to_string()))
+            .boxed()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn source_recovery_keys(&self) -> Result<Vec<String>, AppError> {
+        use futures_util::TryStreamExt;
+        self.source_recovery_scan().try_collect().await
     }
 
     pub(crate) async fn read_source_recovery(&self, key: &str) -> Result<SourceReceipt, AppError> {

@@ -1106,6 +1106,92 @@ fn evict_oldest_settled(usage: &RequestSpoolUsage) -> bool {
     false
 }
 
+async fn recover_fenced_source(
+    database: &crate::db::Database,
+    identity: crate::db::ArchiveSpoolIdentity,
+    source: &Arc<SharedBody>,
+    key: &str,
+    bytes: Option<&Bytes>,
+    carrier: Option<&Arc<BodyCarrier>>,
+    memory: &crate::api::proxy::persistence::Persistence,
+) {
+    // Never reopen the fenced writer. The new temporary carrier has its own
+    // attempt and immutable ownership record. Retain the original across all
+    // failure points until its independent CAS receipt has been read back.
+    let attempt_id = uuid::Uuid::now_v7();
+    let mut failures = 0;
+    loop {
+        let attempt = async {
+            let archive = database.body_archive()?;
+            let mut temporary_owner = None;
+            let object = if let Some(bytes) = bytes {
+                archive
+                    .put_tenant_content(identity.tenant_id, bytes.clone())
+                    .await?
+            } else {
+                let carrier = carrier.ok_or_else(|| {
+                    crate::error::AppError::storage("request_recovery_source_missing")
+                })?;
+                let mut staging = request_body_staging_key(key)
+                    .ok_or_else(|| crate::error::AppError::storage("request_recovery_identity"))?;
+                staging.attempt_id = attempt_id;
+                let locator = format!("{}/carrier-{attempt_id}", staging.canonical_prefix());
+                let owner = crate::archive::CarrierObjectOwner::from_identity(
+                    staging,
+                    locator.clone(),
+                    carrier.len(),
+                    carrier.digest().to_string(),
+                )?;
+                archive.begin_carrier_object(&owner).await?;
+                let workspace = memory
+                    .multipart_workspace(crate::api::proxy::persistence::WorkspaceRole::RequestRaw)
+                    .await?;
+                let staged = carrier.pump_to_staged(archive, &locator, workspace).await?;
+                let object = archive
+                    .promote_staged_text_to_cas(identity.tenant_id, &staged)
+                    .await?;
+                temporary_owner = Some(owner);
+                object
+            };
+            let receipt = crate::archive::request_source_recovery::SourceReceipt {
+                version: 1,
+                tenant_id: identity.tenant_id,
+                request_id: identity.request_id,
+                reservation_id: identity.reservation_id,
+                staged_locator: key.to_owned(),
+                object: object.clone(),
+            };
+            archive.acknowledge_source_receipt(&receipt).await?;
+            handoff_verified_request_source(source, database, &object)?;
+            release_resident_memory(source);
+            source
+                .residency
+                .durable_settled
+                .store(true, Ordering::Release);
+            source.residency.release_if_idle();
+            if let Some(owner) = temporary_owner {
+                // The new receipt owns the bytes now. Cleanup is independent
+                // from response delivery; its existing reaper handles retries.
+                if let Err(error) = archive.release_carrier_object(&owner).await {
+                    tracing::warn!(
+                        error_category = error.diagnostic_category(),
+                        "recovery carrier cleanup deferred"
+                    );
+                }
+            }
+            Ok::<_, crate::error::AppError>(())
+        }
+        .await;
+        match attempt {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "fenced staging writer retains original for independent recovery")
+            }
+        }
+        tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
+    }
+}
+
 fn publish_durable(shared: &Arc<SharedBody>, fallback: Option<crate::db::Database>) {
     let configured = shared.durable.clone();
     let Some(key) = shared.object_key.clone() else {
@@ -1143,7 +1229,10 @@ fn publish_durable(shared: &Arc<SharedBody>, fallback: Option<crate::db::Databas
         .start();
     let handle = tokio::spawn(async move {
         let _activity = activity;
-        let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let (cancel, cancelled) = tokio::sync::oneshot::channel::<(
+            crate::db::Database,
+            crate::db::ArchiveSpoolIdentity,
+        )>();
         let upload = async {
             let retry_upload = async {
                 let id = source_request_id(&key).unwrap_or_else(uuid::Uuid::now_v7);
@@ -1181,7 +1270,12 @@ fn publish_durable(shared: &Arc<SharedBody>, fallback: Option<crate::db::Databas
             };
             let wrote = tokio::select! {
                 biased;
-                _ = cancelled => false,
+                fence = cancelled => {
+                    if let Ok((database, identity)) = fence {
+                        recover_fenced_source(&database, identity, &source, &key, bytes.as_ref(), carrier.as_ref(), &upload_memory).await;
+                    }
+                    false
+                },
                 result = retry_upload => result,
             };
             drop(bytes);
@@ -1233,7 +1327,7 @@ fn publish_durable(shared: &Arc<SharedBody>, fallback: Option<crate::db::Databas
                             )
                             .await;
                         if wrote.is_none() {
-                            let _ = cancel.send(());
+                            let _ = cancel.send((database.clone(), identity));
                         }
                         wrote
                     };
