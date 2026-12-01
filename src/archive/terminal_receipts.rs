@@ -53,7 +53,7 @@ mod tests {
     fn size_and_timestamp_cannot_hide_replaced_receipt_evidence() {
         let mut metadata = object_store::ObjectMeta {
             location: object_store::path::Path::from("receipt.json"),
-            last_modified: chrono::Utc::now(),
+            last_modified: time::OffsetDateTime::now_utc(),
             size: 100,
             e_tag: None,
             version: None,

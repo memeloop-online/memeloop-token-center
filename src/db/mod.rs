@@ -155,6 +155,9 @@ pub(crate) use session_projection::{
     rebuild_request_session_projection_in_transaction, reclassify_request_session_in_transaction,
 };
 pub use time::unix_millis;
+pub(crate) use time::{
+    format_legacy_stats_day, format_rfc3339_millis, parse_rfc2822_millis, parse_rfc3339_millis,
+};
 pub(crate) use upstream_quota_reset::{PrepareQuotaReset, QuotaResetClaim, QuotaResetOperation};
 use validation::*;
 
