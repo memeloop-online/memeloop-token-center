@@ -398,7 +398,12 @@ pub fn format_duration(val: Duration) -> FormattedDuration {
     FormattedDuration(val)
 }
 
-fn item_plural(f: &mut fmt::Formatter, started: &mut bool, name: &str, value: u64) -> fmt::Result {
+fn item_plural(
+    f: &mut fmt::Formatter<'_>,
+    started: &mut bool,
+    name: &str,
+    value: u64,
+) -> fmt::Result {
     if value > 0 {
         if *started {
             f.write_str(" ")?;
@@ -411,7 +416,7 @@ fn item_plural(f: &mut fmt::Formatter, started: &mut bool, name: &str, value: u6
     }
     Ok(())
 }
-fn item(f: &mut fmt::Formatter, started: &mut bool, name: &str, value: u32) -> fmt::Result {
+fn item(f: &mut fmt::Formatter<'_>, started: &mut bool, name: &str, value: u32) -> fmt::Result {
     if value > 0 {
         if *started {
             f.write_str(" ")?;
@@ -430,7 +435,7 @@ impl FormattedDuration {
 }
 
 impl fmt::Display for FormattedDuration {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let secs = self.0.as_secs();
         let nanos = self.0.subsec_nanos();
 
