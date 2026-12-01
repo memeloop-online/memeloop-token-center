@@ -19,26 +19,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: 1.95.0
-          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - uses: ./.github/actions/checkout-plugin-examples
       - name: Record exact source
         run: git rev-parse HEAD
       - name: Run exact legacy refresh and rollback fixture
         run: cargo test --locked --lib oauth::authorization_code::tests::legacy_claude_manifest_refresh_cas_and_inventory_rollback -- --exact --nocapture
-      - name: Check out exact external manifest candidate
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: memeloop-online/memeloop-token-center-example-plugins
-          ref: 3ce8593db7d75b2b0961f69fe45444a8b7946160
-          path: .claude-external-candidate
-          persist-credentials: false
-      - name: Build, sign and verify disposable external package
+      - name: Fetch exact external candidate built by example repository CI
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          package="$GITHUB_WORKSPACE/.claude-external-candidate/plugin-sources/claude-code-wire"
-          (cd "$package" && ./build.sh && sha256sum plugin.json plugin.wasm > "$RUNNER_TEMP/claude-candidate.sha256")
+          gh run view 46747225037 --repo memeloop-online/memeloop-token-center-example-plugins --json headSha,conclusion > "$RUNNER_TEMP/claude-candidate-run.json"
+          jq -e '.headSha == "3ce8593db7d75b2b0961f69fe45444a8b7946160" and .conclusion == "success"' "$RUNNER_TEMP/claude-candidate-run.json"
+          gh run download 46747225037 --repo memeloop-online/memeloop-token-center-example-plugins --name claude-code-wire-review-3ce8593db7d75b2b0961f69fe45444a8b7946160 --dir "$RUNNER_TEMP/claude-external-candidate"
+      - name: Sign and verify disposable externally built package
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/claude-external-candidate"
+          (cd "$package" && sha256sum --check SHA256SUMS && sha256sum plugin.json plugin.wasm > "$RUNNER_TEMP/claude-candidate.sha256")
           openssl genpkey -algorithm ED25519 -out "$RUNNER_TEMP/claude-fixture.key"
           openssl pkey -in "$RUNNER_TEMP/claude-fixture.key" -pubout -out "$RUNNER_TEMP/claude-fixture.pub"
           openssl pkeyutl -sign -inkey "$RUNNER_TEMP/claude-fixture.key" -rawin -in "$RUNNER_TEMP/claude-candidate.sha256" -out "$RUNNER_TEMP/claude-candidate.sig"
