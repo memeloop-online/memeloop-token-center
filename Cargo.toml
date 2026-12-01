@@ -91,7 +91,7 @@ tikv-jemallocator = { version = "0.7.0", features = ["profiling", "stats"] }
 pprof = { version = "0.15.0", default-features = false, features = ["prost-codec"] }
 
 [dev-dependencies]
-cucumber = { version = "0.23.0", features = ["macros"] }
+cucumber = { path = "vendor/cucumber", features = ["macros"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring", "tls12"] }

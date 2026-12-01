@@ -952,8 +952,6 @@ dependencies = [
 [[package]]
 name = "cucumber"
 version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96a87e18d925b19ebe0fd47ea45316abd216d81ec0879c2448c3f9a0e9da62be"
 dependencies = [
  "anyhow",
  "clap",
@@ -965,7 +963,6 @@ dependencies = [
  "futures",
  "gherkin",
  "globwalk",
- "humantime",
  "inventory",
  "itertools 0.14.0",
  "linked-hash-map",
