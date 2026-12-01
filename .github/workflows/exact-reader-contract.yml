@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: memeloop-online/memeloop-token-center-migration-tools
-          ref: 0bee152d541ea0151a0d253fb6164e27d34c116f
+          ref: 6748b1cf354ba5c52d76d13de75031950bcee6ea
           path: .migration-tools
           persist-credentials: false
       - name: Start isolated RustFS migration target
@@ -88,7 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "a68be5b3abd3a2ba31cc09863d9f480c53981817"
-          test "$(git -C .migration-tools rev-parse HEAD)" = "0bee152d541ea0151a0d253fb6164e27d34c116f"
+          test "$(git -C .migration-tools rev-parse HEAD)" = "6748b1cf354ba5c52d76d13de75031950bcee6ea"
           mkdir -p "$RUNNER_TEMP/import-contract" src/bin/conversation-object-modules src/bin/conversation-object-tests
           cp .migration-tools/ops/object-migration-runtime/migrate-conversation-objects.rs src/bin/
           for name in durable_roots locators spools payloads semantic_payload_refs semantic_reference_readback raw_request_refs reconstruction inventory exact_recovery exact_import_plan exact_import_prepare; do
@@ -111,7 +111,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: exact-import-prepare-0bee-contracts
+          name: exact-import-prepare-6748-contracts
           path: ${{ runner.temp }}/import-contract/
           if-no-files-found: warn
           retention-days: 7
