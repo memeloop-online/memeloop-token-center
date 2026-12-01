@@ -448,19 +448,32 @@ mod tests {
 
     #[tokio::test]
     async fn plugin_image_uses_shared_submission_without_retained_replay() {
+        let (manifest, driver, upstream_path, upstream_model, request_type) =
+            match std::env::var_os("MTC_IMAGE_WIRE_PACKAGE") {
+                Some(package) => (
+                    std::fs::read(std::path::Path::new(&package).join("plugin.json")).unwrap(),
+                    "google-antigravity",
+                    "/v1internal:generateContent",
+                    "fixture-google-image",
+                    "image_gen",
+                ),
+                None => (
+                    include_bytes!("../../../tests/fixtures/projected-image-plugin.json").to_vec(),
+                    "fixture-image-wire",
+                    "/v1/image",
+                    "fixture-image-v1",
+                    "generate",
+                ),
+            };
         let upstream = MockServer::start().await;
-        Mock::given(method("POST")).and(path("/v1/image"))
+        Mock::given(method("POST")).and(path(upstream_path))
             .and(wiremock::matchers::header("authorization", "Bearer fixture-access"))
             .and(wiremock::matchers::header("x-custom-client", "fixture-client"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response": {"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "bW9jay1wbmc="}}]}}]}})))
             .expect(1).mount(&upstream).await;
         let directory = tempfile::tempdir().unwrap();
         let plugin = directory.path().join("plugin.json");
-        std::fs::write(
-            plugin,
-            include_str!("../../../tests/fixtures/projected-image-plugin.json"),
-        )
-        .unwrap();
+        std::fs::write(plugin, manifest).unwrap();
         let database_url = format!(
             "sqlite://{}?mode=rwc",
             directory.path().join("native-image.db").display()
@@ -470,7 +483,7 @@ mod tests {
         let state = AppState::initialize(config).await.unwrap();
         let tenant = "native-image-fixture";
         let upstream_account = state.db.create_upstream_account(CreateUpstreamAccountInput {
-            tenant_external_id: tenant.into(), name: "fixture images".into(), driver: "fixture-image-wire".into(),
+            tenant_external_id: tenant.into(), name: "fixture images".into(), driver: driver.into(),
             config: json!({"base_url": upstream.uri(), "network_scope": "public", "project_id": "fixture-project", "request_headers": {"x-custom-client": "fixture-client"}}),
             credential: UpstreamCredential::OAuth { access_token: "fixture-access".into(), refresh_token: None, expires_at: None, header: "authorization".into(), prefix: "Bearer ".into(), adapter_state: None, proxy_url: None, proxy_network_scope: None },
             oauth_session_id: None, oauth_driver: None, oauth_refresh_url: None,
@@ -481,7 +494,7 @@ mod tests {
                 tenant_external_id: tenant.into(),
                 public_model: "image-replay-model".into(),
                 upstream_account_id: upstream_account.id,
-                upstream_model: "fixture-image-v1".into(),
+                upstream_model: upstream_model.into(),
                 protocol: "generation".into(),
                 priority: 0,
             })
@@ -566,8 +579,8 @@ mod tests {
         let requests = upstream.received_requests().await.unwrap();
         let request: Value = requests[0].body_json().unwrap();
         assert_eq!(request["project"], "fixture-project");
-        assert_eq!(request["model"], "fixture-image-v1");
-        assert_eq!(request["requestType"], "generate");
+        assert_eq!(request["model"], upstream_model);
+        assert_eq!(request["requestType"], request_type);
         assert_eq!(
             request["request"]["generationConfig"]["responseModalities"],
             json!(["TEXT", "IMAGE"])
