@@ -15,6 +15,10 @@ impl ArchiveStore {
     pub fn durable_roots(&self) -> impl Stream<Item = Result<String, AppError>> + Send + '_ {
         self.inner
             .list(Some(&Path::from("tenants")))
+            .chain(
+                self.inner
+                    .list(Some(&Path::from(super::request_source_recovery::INBOX))),
+            )
             .filter_map(|entry| async move {
                 match entry {
                     Ok(entry) if is_durable_root_location(entry.location.as_ref()) => {

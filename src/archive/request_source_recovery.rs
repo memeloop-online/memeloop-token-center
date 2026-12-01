@@ -4,15 +4,15 @@ use super::{ArchiveStore, CasArchiveObject};
 use crate::error::AppError;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use object_store::{ObjectStoreExt, PutMode, PutOptions, PutPayload, path::Path};
+use object_store::{ObjectStoreExt, path::Path};
 use uuid::Uuid;
 
-const INBOX: &str = "request-source-recovery-inbox/v1";
+pub(super) const INBOX: &str = "request-source-recovery/v1";
 
 pub(super) fn is_receipt_location(location: &str) -> bool {
     matches!(
         location.split('/').collect::<Vec<_>>().as_slice(),
-        ["tenants", _, "request-source-recovery", "v1", _, _, _]
+        ["request-source-recovery", "v1", _, _, _, _]
     )
 }
 
@@ -37,7 +37,7 @@ impl SourceReceipt {
         }
         self.object.validate_tenant(self.tenant_id)?;
         Ok(format!(
-            "tenants/{}/request-source-recovery/v1/{}/{}/{}.json",
+            "{INBOX}/{}/{}/{}/{}.json",
             self.tenant_id, self.request_id, self.reservation_id, self.object.blake3_digest
         ))
     }
@@ -53,13 +53,6 @@ impl SourceReceipt {
 }
 
 impl ArchiveStore {
-    fn source_inbox_key(receipt: &SourceReceipt) -> Result<String, AppError> {
-        Ok(format!(
-            "{INBOX}/{}.json",
-            blake3::hash(receipt.location()?.as_bytes()).to_hex()
-        ))
-    }
-
     pub(crate) async fn acknowledge_source_receipt(
         &self,
         receipt: &SourceReceipt,
@@ -76,26 +69,6 @@ impl ArchiveStore {
             != *receipt
         {
             return Err(AppError::storage("request_source_recovery_ack_mismatch"));
-        }
-        let key = Self::source_inbox_key(receipt)?;
-        let path = Path::from(key.as_str());
-        match self
-            .inner
-            .put_opts(
-                &path,
-                PutPayload::from_bytes(bytes.clone()),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
-            Err(error) => return Err(error.into()),
-        }
-        if self.get_bounded(&key, bytes.len()).await? != bytes {
-            return Err(AppError::storage("request_source_recovery_inbox_mismatch"));
         }
         Ok(())
     }
@@ -122,13 +95,7 @@ impl ArchiveStore {
 
     pub(crate) async fn read_source_recovery(&self, key: &str) -> Result<SourceReceipt, AppError> {
         let bytes = self.get_bounded(key, 4096).await?;
-        let receipt: SourceReceipt = serde_json::from_slice(&bytes)
-            .map_err(|_| AppError::storage("request_source_recovery_receipt_invalid"))?;
-        if Self::source_inbox_key(&receipt)? != key
-            || self.get_bounded(&receipt.location()?, 4096).await? != bytes
-        {
-            return Err(AppError::storage("request_source_recovery_inbox_mismatch"));
-        }
+        let receipt = SourceReceipt::decode(key, &bytes)?;
         self.verify_tenant_content(receipt.tenant_id, &receipt.object)
             .await?;
         Ok(receipt)
@@ -138,7 +105,8 @@ impl ArchiveStore {
         &self,
         receipt: &SourceReceipt,
     ) -> Result<(), AppError> {
-        let key = Path::from(Self::source_inbox_key(receipt)?.as_str());
+        // The discoverable inbox entry is the temporary owner itself.
+        let key = Path::from(receipt.location()?.as_str());
         match self.inner.delete(&key).await {
             Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(error.into()),

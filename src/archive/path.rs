@@ -132,6 +132,9 @@ pub(super) fn is_durable_root_location(location: &str) -> bool {
 }
 
 pub(super) fn may_include_v1_cas_location(location: &str) -> bool {
+    if location.split('/').next() == Some("request-source-recovery") {
+        return true;
+    }
     let location = if let Some(rest) = location.strip_prefix(super::routing::PREFIX) {
         let Some((_, key)) = rest.split_once('/') else {
             return false;
@@ -149,7 +152,7 @@ pub(super) fn may_include_v1_cas_location(location: &str) -> bool {
     }
     matches!(
         segments.next(),
-        None | Some("cas" | "raw" | "conversations" | "history" | "request-source-recovery")
+        None | Some("cas" | "raw" | "conversations" | "history")
     )
 }
 

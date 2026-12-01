@@ -1,6 +1,82 @@
 use super::*;
 
 #[tokio::test]
+async fn request_recovery_releases_temporary_owner_only_after_metadata_ack() {
+    let fixture = codex_route_fixture("shutdown-request-recovery-ack").await;
+    let state = &fixture.state;
+    let id = crate::db::ArchiveSpoolIdentity {
+        tenant_id: Uuid::now_v7(),
+        request_id: Uuid::now_v7(),
+        reservation_id: Uuid::now_v7(),
+    };
+    let locator =
+        crate::gateway_body::request_spool::request_body_object_key(&id.request_id.to_string())
+            .unwrap();
+    let body = bytes::Bytes::from_static(br#"{"original":"replay"}"#);
+    let object = state
+        .archive
+        .put_tenant_content(id.tenant_id, body.clone())
+        .await
+        .unwrap();
+    let receipt = crate::archive::request_source_recovery::SourceReceipt {
+        version: 1,
+        tenant_id: id.tenant_id,
+        request_id: id.request_id,
+        reservation_id: id.reservation_id,
+        staged_locator: locator.clone(),
+        object: object.clone(),
+    };
+    state
+        .archive
+        .acknowledge_source_receipt(&receipt)
+        .await
+        .unwrap();
+    let key = receipt.location().unwrap();
+    state.db.replay_source_receipt(&key).await.unwrap();
+    assert_eq!(
+        state.archive.source_recovery_batch(None).await.unwrap(),
+        [key.clone()]
+    );
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO request_record_locators (id,tenant_id,key_id,created_at) VALUES ($1,$2,$3,1)",
+    )
+    .bind(id.request_id.to_string())
+    .bind(id.tenant_id.to_string())
+    .bind(fixture.key_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,input_tokens,output_tokens,cost_micros,request_object,reservation_id) VALUES ($1,$2,$3,1,'openai','test',0,0,0,$4,$5)")
+        .bind(id.request_id.to_string()).bind(id.tenant_id.to_string()).bind(fixture.key_id.to_string()).bind(&locator).bind(id.reservation_id.to_string()).execute(&pool).await.unwrap();
+    state.db.replay_source_receipt(&key).await.unwrap();
+    assert!(
+        state
+            .archive
+            .source_recovery_batch(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state
+            .archive
+            .raw_capture_reference(id.tenant_id, id.request_id, "request")
+            .await
+            .unwrap(),
+        Some(object.clone())
+    );
+    assert_eq!(
+        state
+            .archive
+            .get_tenant_content(id.tenant_id, &object, body.len())
+            .await
+            .unwrap(),
+        body
+    );
+}
+
+#[tokio::test]
 async fn conflicting_request_original_exits_via_durable_receipt_and_replays_after_restart() {
     let fixture = codex_route_fixture("shutdown-conflicting-request").await;
     let state = &fixture.state;

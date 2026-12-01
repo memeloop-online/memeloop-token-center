@@ -44,7 +44,6 @@ tokio::task_local! {
 pub(super) struct GatewayPersistence {
     pub(super) pool: AnyPool,
     slots: Arc<Semaphore>,
-    source_completions: Arc<crate::proxy_lifecycle::ProxyLifecycleCounter>,
     source_shutdown: tokio::sync::watch::Sender<bool>,
     bytes: Arc<Semaphore>,
     #[cfg(test)]
@@ -113,7 +112,6 @@ impl GatewayPersistence {
         Ok(Self {
             pool,
             slots: Arc::new(Semaphore::new(TASK_LIMIT)),
-            source_completions: Arc::default(),
             source_shutdown: tokio::sync::watch::channel(false).0,
             bytes: Arc::new(Semaphore::new(BYTE_LIMIT)),
             #[cfg(test)]
@@ -595,10 +593,6 @@ impl Database {
     }
 
     pub(crate) async fn drain_gateway_persistence(&self) {
-        self.gateway_persistence
-            .source_completions
-            .wait_for_idle()
-            .await;
         let _accepted = self
             .gateway_persistence
             .slots
@@ -678,49 +672,6 @@ impl Database {
             .acquire_owned()
             .await
             .expect("gateway source completion semaphore stays open")
-    }
-
-    pub(crate) fn schedule_request_source_completion(
-        &self,
-        identity: ArchiveSpoolIdentity,
-        locator: String,
-        length: usize,
-        digest: [u8; 32],
-        success: bool,
-    ) {
-        let database = self.clone();
-        let activity = self.gateway_persistence.source_completions.start();
-        tokio::spawn(async move {
-            let _activity = activity;
-            let settlement = if success {
-                Some(
-                    database
-                        .publish_request_source(identity, &locator, length, digest)
-                        .await
-                        .1,
-                )
-            } else {
-                None
-            };
-            let permit = if matches!(
-                settlement.as_ref(),
-                Some(crate::archive::RawPublicationSettlement::Retired { .. })
-            ) {
-                Some(database.request_source_completion().await)
-            } else {
-                database.try_request_source_completion()
-            };
-            let Some(permit) = permit else {
-                // Published raw roots are independently discoverable. A retired
-                // source instead keeps this background completion responsibility.
-                return;
-            };
-            database
-                .finish_request_source_metadata(
-                    identity, &locator, length, digest, settlement, permit,
-                )
-                .await;
-        });
     }
 
     pub(crate) async fn record_request_source(

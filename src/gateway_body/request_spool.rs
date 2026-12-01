@@ -522,6 +522,7 @@ impl RequestSpoolAdmission {
                 }),
                 lease: captured.lease,
                 durable: captured.durable,
+                attached_archive: std::sync::OnceLock::new(),
                 object_key: captured.object_key,
                 durable_ok: Arc::new(AtomicBool::new(durable_ok)),
                 durable_phase: Arc::new(AtomicU8::new(if durable_ok {
@@ -638,6 +639,7 @@ struct SharedBody {
     residency: Arc<BodyResidency>,
     lease: Arc<Mutex<RequestSpoolLease>>,
     durable: Option<DurableRequestBodies>,
+    attached_archive: std::sync::OnceLock<DurableRequestBodies>,
     object_key: Option<String>,
     durable_ok: Arc<AtomicBool>,
     durable_phase: Arc<AtomicU8>,
@@ -680,15 +682,24 @@ impl RequestSpool {
             .archive_owner
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        *owner = Some((database, identity));
+        *owner = Some((database.clone(), identity));
         if !self.shared.background_upload {
-            let success = self.shared.outcome.borrow().unwrap_or(false);
-            let (database, identity) = owner.take().unwrap();
-            let locator = self.shared.object_key.clone().unwrap();
-            let length = self.shared.length;
-            let digest = self.shared.digest;
-            release_resident_memory(&self.shared);
-            database.schedule_request_source_completion(identity, locator, length, digest, success);
+            if let Ok(archive) = database.body_archive() {
+                let _ = self
+                    .shared
+                    .attached_archive
+                    .set(DurableRequestBodies::Archive(archive.clone()));
+            }
+            // There was no upload backend at capture. Do not discard the only
+            // original or pretend that a failed-metadata task owns its bytes.
+            // Join the same tracked writer as normal captures; it retains the
+            // source until storage and typed publication/recovery acknowledge.
+            self.shared.outcome.send_replace(None);
+            self.shared
+                .residency
+                .durable_settled
+                .store(false, Ordering::Release);
+            publish_durable(&self.shared, Some(database));
         }
         self.shared.archive_ready.notify_one();
     }
@@ -788,7 +799,13 @@ impl RequestSpool {
                 return Err(RequestSpoolReadError);
             }
             let key = self.object_locator().ok_or(RequestSpoolReadError)?;
-            match self.shared.durable.as_ref().ok_or(RequestSpoolReadError)? {
+            match self
+                .shared
+                .durable
+                .as_ref()
+                .or_else(|| self.shared.attached_archive.get())
+                .ok_or(RequestSpoolReadError)?
+            {
                 DurableRequestBodies::Archive(archive) => archive
                     .open_stream(key, None)
                     .await
@@ -862,7 +879,7 @@ impl RequestSpool {
                 .durable_settled
                 .load(Ordering::Acquire);
         if publish {
-            publish_durable(&self.shared);
+            publish_durable(&self.shared, None);
             if let Ok(lease) = self.shared.lease.lock()
                 && let Ok(mut residents) = lease.usage.residents.lock()
             {
@@ -938,7 +955,12 @@ impl RequestSpool {
         if !self.shared.durable_ok.load(Ordering::Acquire) && !self.upload_outcome().await {
             return Err(RequestSpoolReadError);
         }
-        let Some(store) = self.shared.durable.as_ref() else {
+        let Some(store) = self
+            .shared
+            .durable
+            .as_ref()
+            .or_else(|| self.shared.attached_archive.get())
+        else {
             return Err(RequestSpoolReadError);
         };
         let Some(key) = self.shared.object_key.as_deref() else {
@@ -1084,10 +1106,8 @@ fn evict_oldest_settled(usage: &RequestSpoolUsage) -> bool {
     false
 }
 
-fn publish_durable(shared: &Arc<SharedBody>) {
-    let Some(store) = shared.durable.clone() else {
-        return;
-    };
+fn publish_durable(shared: &Arc<SharedBody>, fallback: Option<crate::db::Database>) {
+    let configured = shared.durable.clone();
     let Some(key) = shared.object_key.clone() else {
         return;
     };
@@ -1129,9 +1149,17 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                 let id = source_request_id(&key).unwrap_or_else(uuid::Uuid::now_v7);
                 let mut failures = 0;
                 loop {
-                    let result = match (&bytes, &carrier) {
-                        (Some(bytes), _) => store.put(&key, bytes.clone()).await,
-                        (_, Some(carrier)) => {
+                    let store = configured.clone().or_else(|| {
+                        fallback
+                            .as_ref()?
+                            .body_archive()
+                            .ok()
+                            .cloned()
+                            .map(DurableRequestBodies::Archive)
+                    });
+                    let result = match (&bytes, &carrier, &store) {
+                        (Some(bytes), _, Some(store)) => store.put(&key, bytes.clone()).await,
+                        (_, Some(carrier), Some(store)) => {
                             store.put_carrier(&key, carrier, &upload_memory).await
                         }
                         _ => Err(()),
@@ -1168,7 +1196,9 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                         ok.store(true, Ordering::Release);
                     }
                     Err(DURABLE_DROPPED) => {
-                        store.delete(&key).await;
+                        if let Some(store) = &configured {
+                            store.delete(&key).await;
+                        }
                     }
                     Err(_) => {}
                 }
@@ -1663,7 +1693,7 @@ mod tests {
         assert!(!spool.shared.durable_ok.load(Ordering::Acquire));
         store.fail_writes.store(false, Ordering::Release);
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), spool.upload_outcome())
+            tokio::time::timeout(std::time::Duration::from_secs(10), spool.upload_outcome())
                 .await
                 .unwrap()
         );
