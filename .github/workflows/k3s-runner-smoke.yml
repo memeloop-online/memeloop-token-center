@@ -1,0 +1,18 @@
+name: Production K3s Runner smoke
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: k3s-staging-runner
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check production Runner isolation
+        run: |
+          test -f .github/workflows/k3s-runner-smoke.yml
+          test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
+          test "${RUNNER_OS}" = Linux
