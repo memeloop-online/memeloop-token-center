@@ -605,6 +605,10 @@ impl Database {
         self.gateway_persistence.source_shutdown.send_replace(true);
     }
 
+    pub(crate) fn is_source_shutdown_requested(&self) -> bool {
+        *self.gateway_persistence.source_shutdown.borrow()
+    }
+
     pub(crate) async fn source_shutdown_requested(&self) {
         let mut signal = self.gateway_persistence.source_shutdown.subscribe();
         let _ = signal.wait_for(|stopping| *stopping).await;

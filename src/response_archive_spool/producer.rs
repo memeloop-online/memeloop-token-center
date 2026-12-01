@@ -779,6 +779,43 @@ pub(crate) enum CaptureTarget {
 }
 
 impl CaptureTarget {
+    /// Reconcile a lost publication acknowledgement. A carrier owner record or
+    /// a staging PUT alone cannot transfer the original to a restarted worker.
+    async fn confirmed_original(
+        self,
+        archive: &crate::archive::ArchiveStore,
+        identity: ArchiveSpoolIdentity,
+        length: u64,
+        digest: &str,
+    ) -> Result<Option<crate::archive::CasArchiveObject>, AppError> {
+        let existing = match self {
+            Self::Response => {
+                archive
+                    .raw_capture_reference(identity.tenant_id, identity.request_id, "response")
+                    .await?
+            }
+            Self::DiscardedAttempt(attempt) => archive
+                .response_subattempt(
+                    identity.tenant_id,
+                    identity.request_id,
+                    attempt.outbound_attempt,
+                    attempt.subattempt,
+                )
+                .await?
+                .filter(|receipt| receipt.attempt == attempt)
+                .map(|receipt| receipt.response),
+        };
+        let Some(object) =
+            existing.filter(|object| object.size_bytes == length && object.blake3_digest == digest)
+        else {
+            return Ok(None);
+        };
+        archive
+            .verify_tenant_content(identity.tenant_id, &object)
+            .await?;
+        Ok(Some(object))
+    }
+
     pub(crate) async fn publish_failure(
         self,
         archive: &crate::archive::ArchiveStore,
@@ -1511,6 +1548,36 @@ async fn run_response_archive_writer(
     let source = captured.source;
     let publication_started = std::time::Instant::now();
     let mut publication_attempt = 0_u64;
+    let reconcile_or_back_off = |attempt: u64| {
+        let archive = &state.archive;
+        let database = &state.db;
+        let source = &source;
+        async move {
+            let delay = crate::archive_staging::cleanup_backoff_with_jitter(
+                identity.request_id,
+                attempt.min(u32::MAX as u64) as u32,
+            )
+            .min(30_000);
+            let delay = std::time::Duration::from_millis(delay as u64);
+            if !database.is_source_shutdown_requested() {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => return None,
+                    _ = database.source_shutdown_requested() => {}
+                }
+            }
+            if let Ok(Some(object)) = target
+                .confirmed_original(archive, identity, source.len(), source.digest())
+                .await
+                && source
+                    .handoff_verified_publication(archive.clone(), object.clone())
+                    .is_ok()
+            {
+                return Some(object);
+            }
+            tokio::time::sleep(delay).await;
+            None
+        }
+    };
     let (staged, staging_owner) = loop {
         let staged_attempt = async {
             let _upload_memory = if memory._archive_permit.is_none() {
@@ -1541,12 +1608,9 @@ async fn run_response_archive_writer(
                     attempt = publication_attempt,
                     elapsed_ms = publication_started.elapsed().as_millis() as u64,
                     "complete carrier source awaits object storage publication");
-                let delay = crate::archive_staging::cleanup_backoff_with_jitter(
-                    identity.request_id,
-                    publication_attempt.min(u32::MAX as u64) as u32,
-                )
-                .min(30_000);
-                tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+                if reconcile_or_back_off(publication_attempt).await.is_some() {
+                    return Ok(WriterOutcome::Sealed);
+                }
             }
             Err(error) => return Err(error),
         }
@@ -1568,12 +1632,9 @@ async fn run_response_archive_writer(
                     stage = "cas_promote", error_kind = kind, attempt = publication_attempt,
                     elapsed_ms = publication_started.elapsed().as_millis() as u64,
                     "sealed original awaits immutable CAS promotion");
-                let delay = crate::archive_staging::cleanup_backoff_with_jitter(
-                    identity.request_id,
-                    publication_attempt.min(u32::MAX as u64) as u32,
-                )
-                .min(30_000);
-                tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+                if let Some(confirmed) = reconcile_or_back_off(publication_attempt).await {
+                    break confirmed;
+                }
             }
             Err(error) => return Err(error),
         }
@@ -1591,12 +1652,16 @@ async fn run_response_archive_writer(
                     stage = "root_publish", error_kind = kind, attempt = publication_attempt,
                     elapsed_ms = publication_started.elapsed().as_millis() as u64,
                     "immutable original awaits durable root publication");
-                let delay = crate::archive_staging::cleanup_backoff_with_jitter(
-                    identity.request_id,
-                    publication_attempt.min(u32::MAX as u64) as u32,
-                )
-                .min(30_000);
-                tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+                if reconcile_or_back_off(publication_attempt).await.is_some() {
+                    // The verified root is independently discoverable. Do not
+                    // fabricate a SQL binding ACK (retirement can race us).
+                    if let Some(owner) = &staging_owner
+                        && let Err(error) = state.archive.release_carrier_object(owner).await
+                    {
+                        tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "response staging cleanup deferred");
+                    }
+                    return Ok(WriterOutcome::Sealed);
+                }
             }
             Err(error) => return Err(error),
         }
@@ -1717,6 +1782,71 @@ pub(super) async fn mark_gap_for_test(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn retry_exit_requires_exact_durable_target_and_bytes() {
+        let archive = crate::archive::ArchiveStore::memory_for_test();
+        let id = ArchiveSpoolIdentity {
+            tenant_id: uuid::Uuid::now_v7(),
+            request_id: uuid::Uuid::now_v7(),
+            reservation_id: uuid::Uuid::now_v7(),
+        };
+        let object = archive
+            .put_tenant_content(id.tenant_id, Bytes::from_static(b"abc"))
+            .await
+            .unwrap();
+        let canonical = CaptureTarget::Response;
+        assert!(
+            canonical
+                .confirmed_original(&archive, id, 3, &object.blake3_digest)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        archive
+            .publish_raw_capture(id.tenant_id, id.request_id, "response", &object)
+            .await
+            .unwrap();
+        assert_eq!(
+            canonical
+                .confirmed_original(&archive, id, 3, &object.blake3_digest)
+                .await
+                .unwrap(),
+            Some(object.clone())
+        );
+        assert!(
+            canonical
+                .confirmed_original(&archive, id, 3, "mismatched")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let attempt = crate::archive::RawResponseAttempt {
+            outbound_attempt: 1,
+            subattempt: 0,
+            upstream_account_id: uuid::Uuid::now_v7(),
+            model_route_id: uuid::Uuid::now_v7(),
+            status_code: 502,
+        };
+        let target = CaptureTarget::DiscardedAttempt(attempt);
+        assert!(
+            target
+                .confirmed_original(&archive, id, 3, &object.blake3_digest)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        archive
+            .publish_response_attempt(id.tenant_id, id.request_id, attempt, &object)
+            .await
+            .unwrap();
+        assert_eq!(
+            target
+                .confirmed_original(&archive, id, 3, &object.blake3_digest)
+                .await
+                .unwrap(),
+            Some(object)
+        );
+    }
     use super::*;
 
     fn offered_input(

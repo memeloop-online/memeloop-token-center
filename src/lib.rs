@@ -170,16 +170,16 @@ impl AppState {
         self.proxy_lifecycles.wait_for_idle().await;
         // Header-only captures may still be waiting for their first body and
         // writer admission. Let them progress before taking every writer slot.
-        self.persistence.drain().await;
-        let _archives = self
-            .proxy_archive_stream_permits
-            .acquire_many(PROXY_ARCHIVE_STREAM_CONCURRENCY as u32)
-            .await
-            .expect("proxy archive admission remains open during shutdown");
-        self.persistence.drain().await;
-        self.pending_terminals.drain().await;
-        self.early_requests.drain().await;
         let ordinary = async {
+            self.persistence.drain().await;
+            let _archives = self
+                .proxy_archive_stream_permits
+                .acquire_many(PROXY_ARCHIVE_STREAM_CONCURRENCY as u32)
+                .await
+                .expect("proxy archive admission remains open during shutdown");
+            self.persistence.drain().await;
+            self.pending_terminals.drain().await;
+            self.early_requests.drain().await;
             self.responses_request_spool.drain_uploads().await;
             self.db.drain_gateway_persistence().await;
         };
