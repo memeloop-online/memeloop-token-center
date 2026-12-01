@@ -1,0 +1,147 @@
+use super::*;
+
+mod bindings {
+    wasmtime::component::bindgen!({
+        world: "upstream-read-plugin",
+        path: "wit/upstream-read",
+    });
+}
+
+pub(super) type Prepared = bindings::UpstreamReadPluginPre<StoreLimits>;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamReadContribution {
+    pub drivers: Vec<String>,
+    pub operations: Vec<Operation>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    ModelCatalog,
+}
+
+pub(super) fn validate(manifest: &PluginManifest) -> Result<(), AppError> {
+    let Some(contribution) = &manifest.contributions.upstream_read else {
+        return Ok(());
+    };
+    if manifest.wit_version != "0.3.0"
+        || manifest.wasm.is_none()
+        || !manifest.capabilities.is_empty()
+        || contribution.drivers.is_empty()
+        || contribution.drivers.len() > 32
+        || contribution
+            .drivers
+            .iter()
+            .any(|driver| !safe_plugin_token(driver, MAX_PLUGIN_ID_BYTES))
+        || contribution.drivers.iter().collect::<BTreeSet<_>>().len() != contribution.drivers.len()
+        || contribution.operations.as_slice() != [Operation::ModelCatalog]
+    {
+        return Err(AppError::BadRequest(
+            "invalid upstream read contribution".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn prepare(
+    engine: &Engine,
+    manifest: &PluginManifest,
+    component: Option<&Component>,
+) -> Result<Option<Prepared>, AppError> {
+    if manifest.contributions.upstream_read.is_none() {
+        return Ok(None);
+    }
+    fn invalid<T>(_: T) -> AppError {
+        AppError::BadRequest("incompatible upstream read ABI".into())
+    }
+    let component = component.ok_or_else(|| {
+        AppError::BadRequest("upstream read contribution requires a component".into())
+    })?;
+    let pre = Linker::<StoreLimits>::new(engine)
+        .instantiate_pre(component)
+        .map_err(invalid)?;
+    Prepared::new(pre).map(Some).map_err(invalid)
+}
+
+impl PluginRuntime {
+    pub(crate) fn decode_model_catalog(
+        &self,
+        package: &str,
+        driver: &str,
+        ids: &[String],
+    ) -> Result<Vec<u32>, &'static str> {
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|plugin| {
+                plugin.manifest.id == package
+                    && plugin
+                        .manifest
+                        .contributions
+                        .upstream_read
+                        .as_ref()
+                        .is_some_and(|reader| {
+                            reader.drivers.iter().any(|value| value == driver)
+                                && reader.operations.contains(&Operation::ModelCatalog)
+                        })
+            })
+            .ok_or("model_catalog_plugin_unavailable")?;
+        let pre = plugin
+            .upstream_read_component
+            .as_ref()
+            .ok_or("model_catalog_plugin_unavailable")?;
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or("model_catalog_plugin_unavailable")?;
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(64 * 1024 * 1024)
+            .table_elements(PLUGIN_TABLE_ELEMENTS)
+            .instances(8)
+            .tables(2)
+            .memories(2)
+            .build();
+        let mut store = Store::new(engine, limits);
+        store.limiter(|limits| limits);
+        store.set_epoch_deadline(epoch_deadline_ticks(self.execution_timeout));
+        store
+            .set_fuel(self.fuel)
+            .map_err(|_| "model_catalog_plugin_unavailable")?;
+        let bindings = pre
+            .instantiate(&mut store)
+            .map_err(|_| "model_catalog_plugin_unavailable")?;
+        let selection = bindings
+            .memeloop_upstream_read_catalog()
+            .call_decode_model_catalog(&mut store, ids)
+            .map_err(|_| "model_catalog_plugin_unavailable")?
+            .map_err(|()| "invalid_response")?;
+        if selection.len() > ids.len() || selection.iter().any(|&index| index as usize >= ids.len())
+        {
+            return Err("invalid_response");
+        }
+        Ok(selection)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires the external Cursor component compiled by CI"]
+    async fn cursor_catalog_external_component() {
+        let package = std::env::var("MTC_CURSOR_READ_PACKAGE").expect("external component path");
+        let plugins = PluginRuntime::load_with_database(Some(&package), None).unwrap();
+        let ids = ["z", "a", "z"].map(str::to_owned);
+        assert_eq!(
+            plugins.decode_model_catalog("mtc-cursor-read", "cursor", &ids),
+            Ok(vec![1, 0])
+        );
+        assert_eq!(
+            plugins.decode_model_catalog("mtc-cursor-read", "other", &ids),
+            Err("model_catalog_plugin_unavailable")
+        );
+    }
+}

@@ -787,7 +787,8 @@ async fn discover_models(
             None
         };
     let credential = selected_credential.as_ref().unwrap_or(credential);
-    // Native Cursor credentials never enter a compatibility/plugin catalog.
+    // Cursor's transport and public field projection stay in the host. Never
+    // enter the compatibility catalog for a native account.
     if account.driver == crate::cursor_native::DRIVER {
         let body = crate::cursor_native::unary(
             state,
@@ -795,7 +796,22 @@ async fn discover_models(
             crate::cursor_native::Method::UsableModels,
         )
         .await?;
-        return crate::cursor_native::models::decode(&body).map(|models| ("cursor_native", models));
+        let ids = crate::cursor_native::models::project_public_ids(&body)?;
+        let plugins = state.plugins.clone();
+        let operation = move || {
+            let order = plugins.decode_model_catalog("mtc-cursor-read", "cursor", &ids)?;
+            collect_cursor_public_catalog(ids, order)
+        };
+        let models = match blocking {
+            Some(tasks) => tasks
+                .run(operation)
+                .await
+                .ok_or("model_catalog_plugin_unavailable")?,
+            None => tokio::task::spawn_blocking(operation)
+                .await
+                .map_err(|_| "model_catalog_plugin_unavailable")?,
+        }?;
+        return Ok(("cursor_native", models));
     }
     if account.driver == crate::oauth::claude::PROVIDER_DRIVER {
         return discover_claude_models(state, account, credential).await;
@@ -1474,6 +1490,35 @@ fn require_complete_catalog(value: &Value) -> Result<(), &'static str> {
         return Err("partial_catalog");
     }
     Ok(())
+}
+
+fn collect_cursor_public_catalog(
+    ids: Vec<String>,
+    order: Vec<u32>,
+) -> Result<Vec<DiscoveredUpstreamModel>, &'static str> {
+    let mut remaining: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut models = Vec::with_capacity(order.len());
+    for index in order {
+        let id = ids.get(index as usize).ok_or("invalid_response")?;
+        if models
+            .last()
+            .is_some_and(|last: &DiscoveredUpstreamModel| last.model_id.as_str() >= id.as_str())
+            || !remaining.remove(id.as_str())
+        {
+            return Err("invalid_response");
+        }
+        models.push(DiscoveredUpstreamModel {
+            model_id: id.clone(),
+            protocol: "cursor_agent".into(),
+            context_window: None,
+            reservation_token_bound: None,
+            reservation_bound_source: None,
+        });
+    }
+    if !remaining.is_empty() {
+        return Err("invalid_response");
+    }
+    Ok(models)
 }
 
 fn parse_component_model_catalog(
