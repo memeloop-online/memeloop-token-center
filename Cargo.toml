@@ -57,7 +57,7 @@ hyper-util = { version = "0.1", features = ["http1", "http2", "server", "service
 jsonschema = { version = "0.49.9", default-features = false }
 jsonwebtoken = { version = "10.4.0", default-features = false, features = ["aws_lc_rs"] }
 mime_guess = "2"
-object_store = { path = "vendor/object_store", features = ["aws"] }
+object_store = { version = "=0.14.1", path = "vendor/object_store", features = ["aws"] }
 oci-client = { version = "0.17", optional = true, default-features = false, features = ["rustls-tls"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["http2", "json", "multipart", "query", "rustls-no-provider", "socks", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -91,7 +91,7 @@ tikv-jemallocator = { version = "0.7.0", features = ["profiling", "stats"] }
 pprof = { version = "0.15.0", default-features = false, features = ["prost-codec"] }
 
 [dev-dependencies]
-cucumber = { path = "vendor/cucumber", features = ["macros"] }
+cucumber = { version = "=0.23.0", path = "vendor/cucumber", features = ["macros"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring", "tls12"] }
