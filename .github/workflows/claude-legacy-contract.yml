@@ -25,6 +25,10 @@ jobs:
         run: cargo test --locked --lib plugin::tests::legacy_oauth_mapping_schema_rejects_malformed_contracts -- --exact --nocapture
       - name: Record exact source
         run: git rev-parse HEAD
+      - name: Prepare shared isolated rollback database
+        run: |
+          mkdir -p "$RUNNER_TEMP/claude-rollback"
+          echo "MTC_CLAUDE_ROLLBACK_DIR=$RUNNER_TEMP/claude-rollback" >> "$GITHUB_ENV"
       - name: Run exact legacy refresh and rollback fixture
         run: cargo test --locked --lib oauth::authorization_code::tests::legacy_claude_manifest_refresh_cas_and_inventory_rollback -- --exact --nocapture
       - name: Fetch exact external candidate built by example repository CI
@@ -57,3 +61,20 @@ jobs:
           echo "MTC_CLAUDE_LEGACY_PACKAGE=$package" >> "$GITHUB_ENV"
       - name: Load verified external package through authoritative validator
         run: cargo test --locked --lib plugin::tests::claude_legacy_external_candidate_package_loader -- --ignored --exact --nocapture
+      - name: Check out fixed old host for separate rollback process
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: memeloop-online/memeloop-token-center
+          ref: 99e0cafe608219999aba3297dad4f708b5fd9812
+          path: .claude-old-host
+          persist-credentials: false
+      - name: Run old native reader and refresh against shared isolated database
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp tests/fixtures/claude-rollback/old-runtime.rs .claude-old-host/src/oauth/claude_rollback_fixture.rs
+          printf '\n#[cfg(test)]\ninclude!("claude_rollback_fixture.rs");\n' >> .claude-old-host/src/oauth/claude.rs
+          ln -s "$GITHUB_WORKSPACE/.plugin-examples" .claude-old-host/.plugin-examples
+          cd .claude-old-host
+          test "$(git rev-parse HEAD)" = 99e0cafe608219999aba3297dad4f708b5fd9812
+          cargo test --locked --lib oauth::claude::claude_cross_process_rollback::old_runtime_reads_and_refreshes_new_runtime_credential -- --exact --nocapture

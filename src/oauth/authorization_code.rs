@@ -1377,12 +1377,16 @@ mod tests {
             .legacy_credentials
             .push(mapping.clone());
         let directory = tempfile::tempdir().unwrap();
-        let db = Database::connect(&format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("legacy.db").display()
-        ))
-        .await
-        .unwrap();
+        let persisted = std::env::var("MTC_CLAUDE_ROLLBACK_DIR")
+            .ok()
+            .map(std::path::PathBuf::from);
+        let db_file = persisted
+            .as_deref()
+            .unwrap_or(directory.path())
+            .join("legacy.db");
+        let db = Database::connect(&format!("sqlite://{}?mode=rwc", db_file.display()))
+            .await
+            .unwrap();
         db.migrate().await.unwrap();
         let key = b"legacy synthetic fixture encryption";
         let account = db.create_upstream_account(crate::db::CreateUpstreamAccountInput {
@@ -1427,6 +1431,9 @@ mod tests {
             .unwrap();
         assert_eq!(committed.id, account.id);
         assert_eq!(committed.driver, account.driver);
+        if let Some(path) = persisted {
+            std::fs::write(path.join("account-id"), account.id.to_string()).unwrap();
+        }
         assert_eq!(
             committed.credential_generation,
             account.credential_generation + 1
