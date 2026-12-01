@@ -10,6 +10,7 @@ on:
         required: true
         type: choice
         options:
+          - arc-helm168
           - request-events-997
           - request-readmodel-994
           - request-carrier-958
@@ -36,6 +37,36 @@ on:
 permissions:
   contents: read
 jobs:
+  arc-helm168:
+    if: github.ref == 'refs/heads/master' && inputs.contract == 'arc-helm168' && inputs.source_revision == 'f1251201eaad5c674721a4f613bfd4129dca3281'
+    runs-on: k3s-staging-runner
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - name: Require an isolated Linux x64 runner
+        run: |
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: f1251201eaad5c674721a4f613bfd4129dca3281
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = f1251201eaad5c674721a4f613bfd4129dca3281
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4
+      - name: Validate the frozen Helm packaging contracts
+        run: |
+          set -euo pipefail
+          tools=$(mktemp -d "$RUNNER_TEMP/helm168.XXXXXXXX")
+          curl --fail --location --retry 3 https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz --output "$tools/kubeconform.tar.gz"
+          echo "95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  $tools/kubeconform.tar.gz" | sha256sum --check
+          tar -xzf "$tools/kubeconform.tar.gz" -C "$tools" kubeconform
+          KUBECONFORM_BIN="$tools/kubeconform" node --test tests/ops/helm-packaging-contract.test.ts tests/ops/archive-budget-rollout.test.ts
   request-readmodel-web-contract:
     if: inputs.contract == 'request-readmodel-994'
     runs-on: ubuntu-24.04
