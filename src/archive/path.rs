@@ -124,6 +124,7 @@ pub(super) fn is_history_root_location(location: &str) -> bool {
 pub(super) fn is_durable_root_location(location: &str) -> bool {
     is_conversation_root_location(location)
         || is_history_root_location(location)
+        || super::request_source_recovery::is_receipt_location(location)
         || matches!(
             location.split('/').collect::<Vec<_>>().as_slice(),
             ["tenants", _, "semantic", "v2", "requests", _, _]
@@ -148,7 +149,7 @@ pub(super) fn may_include_v1_cas_location(location: &str) -> bool {
     }
     matches!(
         segments.next(),
-        None | Some("cas" | "raw" | "conversations" | "history")
+        None | Some("cas" | "raw" | "conversations" | "history" | "request-source-recovery")
     )
 }
 

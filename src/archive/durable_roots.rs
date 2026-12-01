@@ -39,6 +39,11 @@ impl ArchiveStore {
             self.verify_tenant_content(root.tenant_id, &root.object)
                 .await?;
         }
+        if super::request_source_recovery::is_receipt_location(location) {
+            let receipt = super::request_source_recovery::SourceReceipt::decode(location, &bytes)?;
+            self.verify_tenant_content(receipt.tenant_id, &receipt.object)
+                .await?;
+        }
         match self
             .inner
             .put_opts(
