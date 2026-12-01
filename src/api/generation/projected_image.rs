@@ -80,17 +80,10 @@ impl<'de> Visitor<'de> for Project<'_, 'de> {
                     return Err(de::Error::custom("duplicate image field"));
                 }
                 seen = true;
-                if let Some(raw) = map.next_value::<Option<&serde_json::value::RawValue>>()? {
-                    let mut parser = serde_json::Deserializer::from_str(raw.get());
-                    de::Deserializer::deserialize_map(
-                        &mut parser,
-                        InlineImage {
-                            projection: self.projection,
-                            scan: &mut *self.scan,
-                        },
-                    )
-                    .map_err(de::Error::custom)?;
-                }
+                map.next_value_seed(InlineImage {
+                    projection: self.projection,
+                    scan: &mut *self.scan,
+                })?;
                 continue;
             }
             map.next_value::<IgnoredAny>()?;
@@ -107,11 +100,27 @@ struct InlineImage<'a, 'de> {
     scan: &'a mut SingleImageScan<'de>,
 }
 
+impl<'de> DeserializeSeed<'de> for InlineImage<'_, 'de> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, input: D) -> Result<(), D::Error> {
+        input.deserialize_option(self)
+    }
+}
+
 impl<'de> Visitor<'de> for InlineImage<'_, 'de> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("an inline image")
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: de::Deserializer<'de>>(self, value: D) -> Result<(), D::Error> {
+        value.deserialize_map(self)
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {

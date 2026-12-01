@@ -77,6 +77,10 @@ impl ApplicationPlugins {
             !contributions.traffic_policy
                 && !contributions.request_rewrite
                 && contributions.wire_shim.is_none()
+                && !contributions.providers.iter().any(|provider| {
+                    provider.protocols.iter().any(|protocol| protocol == "generation")
+                        && provider.modalities.iter().any(|modality| modality == "image")
+                })
                 // Provider selection remains explicit, but baseline providers
                 // must never silently replace an installed provider override.
                 && contributions.providers.iter().all(|provider|

@@ -14,7 +14,25 @@ pub(crate) fn configured_request_headers(
         Some(headers) => {
             let headers = serde_json::from_value(headers.clone())
                 .map_err(|_| AppError::BadRequest("invalid request headers".into()))?;
-            build_configured_request_headers(&headers)
+            let headers = build_configured_request_headers(&headers)?;
+            if headers.keys().any(|name| {
+                matches!(
+                    name.as_str(),
+                    "authorization"
+                        | "proxy-authorization"
+                        | "cookie"
+                        | "host"
+                        | "keep-alive"
+                        | "proxy-authenticate"
+                        | "idempotency-key"
+                )
+            }) {
+                return Err(AppError::BadRequest(
+                    "image transport headers use the account credential and host configuration"
+                        .into(),
+                ));
+            }
+            Ok(headers)
         }
         None => Ok(reqwest::header::HeaderMap::new()),
     }

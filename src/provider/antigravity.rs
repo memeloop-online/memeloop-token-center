@@ -67,7 +67,7 @@ impl Config {
         if self.project_id.len() > 256 || self.project_id.chars().any(char::is_control) {
             return Err(AppError::BadRequest("invalid Antigravity project".into()));
         }
-        let _ = self.validated_headers()?;
+        let _ = super::build_configured_request_headers(&self.request_headers)?;
         Ok(())
     }
     pub(crate) fn from_account(value: &Value) -> Result<Self, AppError> {

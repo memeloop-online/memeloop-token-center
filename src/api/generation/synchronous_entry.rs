@@ -448,10 +448,11 @@ mod tests {
 
     #[tokio::test]
     async fn plugin_image_uses_shared_submission_without_retained_replay() {
-        let (manifest, driver, upstream_path, upstream_model, request_type) =
+        let (manifest, image_wire, driver, upstream_path, upstream_model, request_type) =
             match std::env::var_os("MTC_IMAGE_WIRE_PACKAGE") {
                 Some(package) => (
                     std::fs::read(std::path::Path::new(&package).join("plugin.json")).unwrap(),
+                    std::fs::read(std::path::Path::new(&package).join("image-wire.json")).unwrap(),
                     "google-antigravity",
                     "/v1internal:generateContent",
                     "fixture-google-image",
@@ -459,6 +460,7 @@ mod tests {
                 ),
                 None => (
                     include_bytes!("../../../tests/fixtures/projected-image-plugin.json").to_vec(),
+                    include_bytes!("../../../tests/fixtures/projected-image-wire.json").to_vec(),
                     "fixture-image-wire",
                     "/v1/image",
                     "fixture-image-v1",
@@ -474,6 +476,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let plugin = directory.path().join("plugin.json");
         std::fs::write(plugin, manifest).unwrap();
+        std::fs::write(directory.path().join("image-wire.json"), image_wire).unwrap();
         let database_url = format!(
             "sqlite://{}?mode=rwc",
             directory.path().join("native-image.db").display()

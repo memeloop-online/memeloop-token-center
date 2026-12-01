@@ -1,11 +1,18 @@
 //! Declarative request and response mapping for synchronous image providers.
 //! The package supplies the mapping; the host keeps credentials and media bytes.
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    sync::LazyLock,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{PluginManifest, PluginRuntime, validate_provider_path};
+use super::{
+    PluginManifest, PluginRuntime, read_identity_bytes, safe_child, validate_provider_path,
+};
 use crate::error::AppError;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -44,7 +51,36 @@ impl PluginRuntime {
     }
 }
 
-pub(super) fn validate_contributions(manifest: &PluginManifest) -> Result<(), AppError> {
+pub(super) fn load_contributions(
+    directory: &Path,
+    manifest: &mut PluginManifest,
+) -> Result<(), AppError> {
+    const ASSET: &str = "image-wire.json";
+    static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../schemas/plugin-image-wire.schema.json"))
+            .expect("valid built-in image mapping schema")
+    });
+    match fs::symlink_metadata(directory.join(ASSET)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(AppError::BadRequest(
+                "image mapping asset is unavailable".into(),
+            ));
+        }
+        Ok(_) => {}
+    }
+    let bytes = read_identity_bytes(&safe_child(directory, ASSET)?, 64 * 1024)?;
+    use sha2::{Digest as _, Sha256};
+    manifest.image_wire_sha256 = Some(format!("sha256:{:x}", Sha256::digest(&bytes)));
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|_| AppError::BadRequest("image mapping asset is invalid JSON".into()))?;
+    crate::schema::validate_instance(&SCHEMA, &value)?;
+    manifest.contributions.image_wire = serde_json::from_value(value)
+        .map_err(|_| AppError::BadRequest("image mapping asset is invalid".into()))?;
+    validate_contributions(manifest)
+}
+
+fn validate_contributions(manifest: &PluginManifest) -> Result<(), AppError> {
     for (driver, wire) in &manifest.contributions.image_wire {
         let invalid = || AppError::BadRequest("invalid synchronous image mapping".into());
         let provider = manifest
@@ -58,8 +94,14 @@ pub(super) fn validate_contributions(manifest: &PluginManifest) -> Result<(), Ap
             })
             .ok_or_else(invalid)?;
         let field = &provider.config_schema["properties"][&wire.account_field];
+        let headers = &provider.config_schema["properties"]["request_headers"];
         if field.get("type").and_then(Value::as_str) != Some("string")
             || field.get("writeOnly").and_then(Value::as_bool) == Some(true)
+            || (!headers.is_null()
+                && (headers.get("writeOnly").and_then(Value::as_bool) != Some(true)
+                    || provider.oauth_adapter.as_ref().is_none_or(|oauth| {
+                        oauth.flow_kind != crate::provider::OAuthFlowKind::AuthorizationCodePkce
+                    })))
             || wire.request.pointer(&wire.size_pointer) != Some(&Value::Null)
             || !wire
                 .size_pointer
@@ -83,8 +125,38 @@ pub(super) fn validate_contributions(manifest: &PluginManifest) -> Result<(), Ap
         {
             return Err(invalid());
         }
-        let mut shape = wire.request.clone();
-        render(&mut shape, "model", "prompt", "account", "request-id").map_err(|_| invalid())?;
+        let mut bindings = BTreeSet::new();
+        validate_bindings(&wire.request, &mut bindings)?;
+        if !bindings.contains("model") || !bindings.contains("prompt") {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn validate_bindings<'a>(value: &'a Value, used: &mut BTreeSet<&'a str>) -> Result<(), AppError> {
+    match value {
+        Value::Object(fields) if fields.contains_key("$image_input") => {
+            let input = fields["$image_input"].as_str().filter(|key| {
+                fields.len() == 1 && matches!(*key, "model" | "prompt" | "account" | "request_id")
+            });
+            if input.is_none_or(|key| !used.insert(key)) {
+                return Err(AppError::BadRequest(
+                    "invalid or repeated image template binding".into(),
+                ));
+            }
+        }
+        Value::Object(fields) => {
+            for value in fields.values() {
+                validate_bindings(value, used)?;
+            }
+        }
+        Value::Array(items) => {
+            for value in items {
+                validate_bindings(value, used)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

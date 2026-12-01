@@ -138,6 +138,9 @@ pub struct PluginManifest {
     pub capabilities: Vec<PluginCapability>,
     #[serde(default)]
     pub contributions: PluginContributions,
+    /// Host-calculated digest of an optional runtime asset. Never source-controlled manifest input.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(crate) image_wire_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -173,7 +176,8 @@ pub struct PluginContributions {
     pub background_actions: Option<background_actions::BackgroundActionContribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_shim: Option<WireShimContribution>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Loaded from the package's optional, signed image-wire.json asset.
+    #[serde(skip)]
     pub(crate) image_wire: BTreeMap<String, image_wire::ImageWire>,
 }
 
@@ -2225,8 +2229,9 @@ pub fn validate_plugin_package(directory: &Path) -> Result<PluginManifest, AppEr
     // Validate the source document before Serde applies defaults. The checked-in
     // schema is authoritative for required and unknown fields.
     crate::schema::validate_instance(&manifest_schema, &manifest_value)?;
-    let manifest: PluginManifest = serde_json::from_value(manifest_value)
+    let mut manifest: PluginManifest = serde_json::from_value(manifest_value)
         .map_err(|_| AppError::BadRequest("plugin manifest shape is invalid".into()))?;
+    image_wire::load_contributions(directory, &mut manifest)?;
     validate_manifest(&manifest)?;
     for provider in &manifest.contributions.providers {
         let mut provider = provider.clone();
@@ -2257,7 +2262,6 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
     network_proxy_strategy::validate_contribution(manifest)?;
     routing::validate_contribution(manifest)?;
     background_actions::validate_contribution(manifest)?;
-    image_wire::validate_contributions(manifest)?;
     if manifest.id.is_empty()
         || manifest.id.len() > MAX_PLUGIN_ID_BYTES
         || !manifest
@@ -3677,6 +3681,7 @@ mod tests {
             wit_version: "0.2.0".to_owned(),
             wasm: Some("plugin.wasm".to_owned()),
             capabilities: Vec::new(),
+            image_wire_sha256: None,
             contributions: PluginContributions {
                 traffic_policy: true,
                 configuration: Some(PluginConfigurationContribution { schema, default }),
@@ -3839,6 +3844,7 @@ mod tests {
                 allowed_origins: vec!["https://example.com/oauth/token".to_owned()],
             }],
             contributions: PluginContributions::default(),
+            image_wire_sha256: None,
         };
 
         assert!(validate_manifest(&manifest).is_err());
@@ -3855,6 +3861,7 @@ mod tests {
                 allowed_origins: vec!["http://metadata.internal".to_owned()],
             }],
             contributions: PluginContributions::default(),
+            image_wire_sha256: None,
         };
 
         assert!(validate_manifest(&manifest).is_err());
