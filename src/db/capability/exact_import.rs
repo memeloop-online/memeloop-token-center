@@ -36,7 +36,7 @@ pub(super) fn receipt() -> CapabilityNode {
     }
 }
 
-pub(super) async fn verify_postgres(c: &mut sqlx::AnyConnection) -> Result<(), sqlx::Error> {
+pub(in crate::db) async fn verify_postgres(c: &mut sqlx::AnyConnection) -> Result<(), sqlx::Error> {
     use sqlx::Row;
     let sql = include_str!("../../../migrations/postgres/0168_exact_import_receipt.sql");
     let bodies: Vec<_> = sql.split("$$").collect();
@@ -72,12 +72,18 @@ pub(super) async fn verify_postgres(c: &mut sqlx::AnyConnection) -> Result<(), s
             19,
         ),
     ] {
-        let row=sqlx::query("SELECT t.tgenabled::text AS enabled,t.tgtype::bigint AS bits,p.proname FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE t.tgrelid=to_regclass($1) AND t.tgname=$2 AND NOT t.tgisinternal")
-            .bind(table).bind(name).fetch_optional(&mut *c).await?
+        let row=sqlx::query("SELECT t.tgenabled::text AS enabled,t.tgtype::bigint AS bits,
+                t.tgqual IS NULL AS unconditional,
+                t.tgfoid=(SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=current_schema() AND p.proname=$3 AND p.pronargs=0) AS function_matches,
+                CASE WHEN $4=19 THEN t.tgattr::text=(SELECT a.attnum::text FROM pg_attribute a WHERE a.attrelid=t.tgrelid AND a.attname='archive_request_id' AND NOT a.attisdropped) ELSE t.tgattr::text='' END AS columns_match
+                FROM pg_trigger t WHERE t.tgrelid=to_regclass($1) AND t.tgname=$2 AND NOT t.tgisinternal")
+            .bind(table).bind(name).bind(function).bind(bits).fetch_optional(&mut *c).await?
             .ok_or_else(|| sqlx::Error::Protocol("exact import guard missing".into()))?;
         if row.try_get::<String, _>("enabled")? != "O"
             || row.try_get::<i64, _>("bits")? != bits
-            || row.try_get::<String, _>("proname")? != function
+            || !row.try_get::<bool, _>("function_matches")?
+            || !row.try_get::<bool, _>("unconditional")?
+            || !row.try_get::<bool, _>("columns_match")?
         {
             return Err(sqlx::Error::Protocol("exact import trigger differs".into()));
         }
@@ -85,7 +91,7 @@ pub(super) async fn verify_postgres(c: &mut sqlx::AnyConnection) -> Result<(), s
     Ok(())
 }
 
-pub(super) async fn verify_sqlite(c: &mut sqlx::AnyConnection) -> Result<(), sqlx::Error> {
+pub(in crate::db) async fn verify_sqlite(c: &mut sqlx::AnyConnection) -> Result<(), sqlx::Error> {
     use sqlx::Row;
     let columns = sqlx::query("PRAGMA table_info(exact_import_receipts)")
         .fetch_all(&mut *c)
