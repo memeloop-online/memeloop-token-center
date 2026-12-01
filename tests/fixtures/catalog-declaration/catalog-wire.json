@@ -1,0 +1,22 @@
+{
+  "format_version": 1,
+  "provider": "google-antigravity",
+  "operation": "read_only_model_catalog",
+  "request": {
+    "method": "POST",
+    "path": "/v1internal:fetchAvailableModels",
+    "origin": "host_validated_account_base_url",
+    "authentication": "host_account",
+    "body": { "project": { "$host_account": "project_id" } }
+  },
+  "response": {
+    "max_bytes": 1048576,
+    "object_pointer": "/models",
+    "max_entries_before_filter": 4096,
+    "ids": "object_keys",
+    "nonempty": true,
+    "max_id_utf8_bytes": 200,
+    "contains_case_sensitive": "image",
+    "protocol": "generation"
+  }
+}
