@@ -108,19 +108,18 @@ pub(crate) async fn reserve_pending_import(
     authority: &ImportAuthority,
     now: i64,
 ) -> Result<bool, AppError> {
-    sqlx::query("SAVEPOINT exact_import_registration")
-        .execute(&mut **tx)
-        .await?;
-    let result = reserve_pending_import_inner(tx, intent_id, authority, now).await;
-    if result.is_err() {
-        sqlx::query("ROLLBACK TO SAVEPOINT exact_import_registration")
-            .execute(&mut **tx)
-            .await?;
+    use sqlx::Acquire;
+    let mut registration = tx.begin().await?;
+    match reserve_pending_import_inner(&mut registration, intent_id, authority, now).await {
+        Ok(inserted) => {
+            registration.commit().await?;
+            Ok(inserted)
+        }
+        Err(error) => {
+            registration.rollback().await?;
+            Err(error)
+        }
     }
-    sqlx::query("RELEASE SAVEPOINT exact_import_registration")
-        .execute(&mut **tx)
-        .await?;
-    result
 }
 
 async fn reserve_pending_import_inner(
