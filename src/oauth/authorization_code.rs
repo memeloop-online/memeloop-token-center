@@ -200,7 +200,8 @@ pub(crate) fn adopt_legacy_credential(
     let UpstreamCredential::OAuth { adapter_state, .. } = &mut next else {
         return Err(fail());
     };
-    *adapter_state = Some(json!({"authorization_code": RefreshState {
+    let mut migrated = old.clone();
+    migrated["authorization_code"] = json!(RefreshState {
         adapter: Some(adapter.clone()),
         client_id: client.client_id.clone(),
         client_secret: client.client_secret.clone(),
@@ -208,8 +209,12 @@ pub(crate) fn adopt_legacy_credential(
         network_scope: OutboundScope::Public,
         login_client: Some(client),
         identity: None,
-        provider_identity: Some(ProviderIdentity { url: declaration.url.clone(), id: identity.to_owned() }),
-    }}));
+        provider_identity: Some(ProviderIdentity {
+            url: declaration.url.clone(),
+            id: identity.to_owned()
+        }),
+    });
+    *adapter_state = Some(migrated);
     validate_installed_contribution(&next, adapter)?;
     Ok(next)
 }
@@ -1319,6 +1324,137 @@ fn callback_code(callback: &str, redirect: &str, state: &str) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn legacy_claude_manifest_refresh_cas_and_inventory_rollback() {
+        use crate::provider::{AuthorizationCodeContribution, OAuthPublicClient};
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token":"refreshed-fixture", "refresh_token":"rotated-fixture", "expires_in":3600
+            }))).expect(1).mount(&server).await;
+        let mut setup = input(format!("{}/token", server.uri()));
+        setup.client.client_secret = None;
+        setup.adapter.identity = Some(OAuthIdentityContribution {
+            url: "https://provider.example/profile".into(),
+            id_pointer: "/account/id".into(),
+            headers: Default::default(),
+        });
+        setup.adapter.authorization_code = Some(AuthorizationCodeContribution {
+            client_default: Some(OAuthPublicClient {
+                client_id: setup.client.client_id.clone(),
+                redirect_uri: setup.client.redirect_uri.clone(),
+                scopes: setup.client.scopes.clone(),
+            }),
+            ..Default::default()
+        });
+        let identity = Uuid::now_v7();
+        let original = credential_with_state(
+            TokenResponse {
+                access_token: "old-fixture".into(),
+                refresh_token: Some("refresh-fixture".into()),
+                expires_in: 3600,
+                token_type: None,
+            },
+            json!({"schema":"anthropic-claude-oauth-v1", "account_id":identity}),
+            1000,
+            None,
+        )
+        .unwrap();
+        let mapping = LegacyCredentialMapping {
+            schema: "anthropic-claude-oauth-v1".into(),
+            provider_driver: "anthropic-claude".into(),
+            oauth_driver: "anthropic_claude_manual_pkce".into(),
+            identity_pointer: "/account_id".into(),
+            original_client: setup.client.clone(),
+            original_refresh_url: setup.adapter.refresh_url.clone(),
+        };
+        setup
+            .adapter
+            .authorization_code
+            .as_mut()
+            .unwrap()
+            .legacy_credentials
+            .push(mapping.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("legacy.db").display()
+        ))
+        .await
+        .unwrap();
+        db.migrate().await.unwrap();
+        let key = b"legacy synthetic fixture encryption";
+        let account = db.create_upstream_account(crate::db::CreateUpstreamAccountInput {
+            tenant_external_id:"legacy-fixture".into(), name:"Legacy fixture".into(), driver:mapping.provider_driver.clone(),
+            config:json!({"base_url":"https://api.anthropic.com","network_scope":"public"}), credential:original.clone(),
+            oauth_session_id:Some(Uuid::now_v7()), oauth_driver:Some(mapping.oauth_driver.clone()), oauth_refresh_url:Some(mapping.original_refresh_url.clone()),
+        },key).await.unwrap();
+        let adopted = adopt_legacy_credential(&original, &setup.adapter, &mapping).unwrap();
+        assert_eq!(
+            db.upstream_account_with_credential(account.id, key)
+                .await
+                .unwrap()
+                .0
+                .credential_generation,
+            account.credential_generation
+        );
+        assert!(
+            db.begin_upstream_oauth_refresh(account.id, "legacy-refresh", key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let guard = crate::oauth::DurableOAuthRefreshRequestGuard::new(
+            &db,
+            account.id,
+            "legacy-refresh",
+            account.credential_generation,
+        );
+        let refreshed = refresh(
+            &reqwest::Client::new(),
+            &adopted,
+            &setup.adapter,
+            2000,
+            true,
+            &guard,
+        )
+        .await
+        .unwrap();
+        let committed = db
+            .finish_upstream_oauth_refresh(account.id, refreshed, "legacy-refresh", key)
+            .await
+            .unwrap();
+        assert_eq!(committed.id, account.id);
+        assert_eq!(committed.driver, account.driver);
+        assert_eq!(
+            committed.credential_generation,
+            account.credential_generation + 1
+        );
+        // Explicit inventory rollback removes the external claim. The historical
+        // native reader must still recognize the persisted credential identity.
+        setup
+            .adapter
+            .authorization_code
+            .as_mut()
+            .unwrap()
+            .legacy_credentials
+            .clear();
+        let (_, rolled_back) = db
+            .upstream_account_with_credential(account.id, key)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::oauth::claude::claude_account_id(&rolled_back).unwrap(),
+            identity
+        );
+        assert!(
+            db.begin_upstream_oauth_refresh(account.id, "legacy-refresh", key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
 
     #[test]
     fn legacy_mapping_requires_exact_original_client_and_endpoint() {
