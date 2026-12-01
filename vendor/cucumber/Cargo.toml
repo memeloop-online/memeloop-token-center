@@ -137,6 +137,7 @@ optional = true
 default-features = false
 
 [dependencies.mtc-duration-compat]
+version = "=0.1.0"
 path = "../duration-compat"
 
 [dependencies.anyhow]

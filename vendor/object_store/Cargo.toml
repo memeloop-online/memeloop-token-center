@@ -125,6 +125,7 @@ path = "src/lib.rs"
 version = "0.1.53"
 
 [dependencies.mtc-duration-compat]
+version = "=0.1.0"
 path = "../duration-compat"
 
 [dependencies.aws-lc-rs]
