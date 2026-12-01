@@ -115,6 +115,112 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn postgres_native_and_pending_import_share_identity_serialization() {
+        let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("PostgreSQL required");
+        let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(4)
+            .connect(isolated.url())
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TABLE request_record_locators(id TEXT PRIMARY KEY); CREATE TABLE session_archive_unlinked_requests(archive_request_id TEXT UNIQUE);")
+            .execute(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/postgres/0168_exact_import_receipt.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let authority = ImportAuthority {
+            source_catalog: "source".into(),
+            target_catalog: "target".into(),
+            tenant_id: Uuid::now_v7(),
+            key_id: Uuid::now_v7(),
+            principal_id: Uuid::now_v7(),
+            request_id: Uuid::now_v7(),
+            created_at: 1,
+            source_revision: 1,
+            source_manifest_sha256: "a".repeat(64),
+            source_leaf: "b".repeat(64),
+            source_cluster_id: Uuid::now_v7(),
+            source_observation_sha256: "c".repeat(64),
+            target_revision: 1,
+            target_manifest_sha256: "d".repeat(64),
+            plan_sha256: "e".repeat(64),
+            intent_sha256: "f".repeat(64),
+        };
+        // Import first: a native insertion cannot pass the pending identity,
+        // including while the reservation transaction is not yet committed.
+        let mut a = pool.begin().await.unwrap();
+        reserve_pending_import(&mut a, Uuid::now_v7(), &authority, 1)
+            .await
+            .unwrap();
+        let p = pool.clone();
+        let rid = authority.request_id.to_string();
+        let mut b = tokio::spawn(async move {
+            sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
+                .bind(rid)
+                .execute(&p)
+                .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut b)
+                .await
+                .is_err()
+        );
+        a.commit().await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), b)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        // Native first: import takes the same lock and rechecks after commit.
+        let mut second = authority.clone();
+        second.request_id = Uuid::now_v7();
+        let mut a = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
+            .bind(second.request_id.to_string())
+            .execute(&mut *a)
+            .await
+            .unwrap();
+        let p = pool.clone();
+        let mut b = tokio::spawn(async move {
+            let mut tx = p.begin().await.unwrap();
+            let result = reserve_pending_import(&mut tx, Uuid::now_v7(), &second, 1).await;
+            tx.rollback().await.unwrap();
+            result
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut b)
+                .await
+                .is_err()
+        );
+        a.commit().await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), b)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        let pending: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM exact_import_receipts WHERE state='pending'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pending, 1);
+        let visible: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM session_archive_unlinked_requests")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(visible, 0);
+    }
+
+    #[tokio::test]
     async fn sqlite_pending_import_and_native_identity_exclude_each_other() {
         sqlx::any::install_default_drivers();
         let pool = sqlx::any::AnyPoolOptions::new()
