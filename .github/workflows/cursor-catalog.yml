@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/cursor-catalog.yml'
+      - '.github/scripts/verified-actions-package.py'
       - 'src/plugin.rs'
       - 'src/plugin/upstream_read.rs'
       - 'src/cursor_native/**'
@@ -12,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   host-contract:
@@ -20,39 +22,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: memeloop-online/memeloop-token-center-example-plugins
-          ref: e43d89fd85e8afcc7f0e1002db6680062cae2138
-          path: .plugin-examples
-          persist-credentials: false
+      # Existing host tests embed the unrelated policy fixture from this action.
+      - uses: ./.github/actions/checkout-plugin-examples
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: 1.95.0
-          targets: wasm32-unknown-unknown
-      - name: Assemble the external component package
+      - name: Verify and stage the immutable example package
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          guest=.plugin-examples/plugin-sources/cursor-read
-          cmp wit/upstream-read/contract.wit "$guest/wit/contract.wit"
-          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path "$guest/Cargo.toml"
-          curl --fail --location --retry 3 --max-time 120             https://github.com/bytecodealliance/wasm-tools/releases/download/v1.252.0/wasm-tools-1.252.0-x86_64-linux.tar.gz             --output "$RUNNER_TEMP/cursor-wasm-tools.tar.gz"
-          echo '097b1181d5b2bc3f2ebc44b4e72edf18308902023f1f1483a1a7dc1268ea988d  '"$RUNNER_TEMP/cursor-wasm-tools.tar.gz" | sha256sum --check
-          mkdir "$RUNNER_TEMP/cursor-tools" "$RUNNER_TEMP/cursor-package"
-          tar -xzf "$RUNNER_TEMP/cursor-wasm-tools.tar.gz" -C "$RUNNER_TEMP/cursor-tools" --strip-components=1
-          cp "$guest/plugin.json" "$RUNNER_TEMP/cursor-package/plugin.json"
-          "$RUNNER_TEMP/cursor-tools/wasm-tools" component new "$guest/target/wasm32-unknown-unknown/release/mtc_cursor_read.wasm" -o "$RUNNER_TEMP/cursor-package/plugin.wasm"
-          "$RUNNER_TEMP/cursor-tools/wasm-tools" validate --features component-model "$RUNNER_TEMP/cursor-package/plugin.wasm"
+          python3 .github/scripts/verified-actions-package.py \
+            memeloop-online/memeloop-token-center-example-plugins cursor-package.yml 46747013079 \
+            d242b237a09b244708f101e42d833eaa311e732f 15542610020 \
+            sha256:077c2cdbffebe09fadc9164874ed03d87534d92f864fa0950f3b1959e52535ba \
+            "$RUNNER_TEMP/cursor-package"
       - name: Verify the package with the host runtime
         run: |
           MTC_CURSOR_READ_PACKAGE="$RUNNER_TEMP/cursor-package" cargo test --locked --lib cursor_catalog_external_component -- --ignored
           cargo test --locked --lib cursor_native::models::tests
           cargo test --locked --lib native_cursor_never_uses_openai_http_fallback
-      - name: Record the tested package checksums
-        working-directory: ${{ runner.temp }}/cursor-package
-        run: sha256sum plugin.json plugin.wasm > SHA256SUMS
-      - name: Retain the package tested by the host
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
-        with:
-          name: cursor-catalog-package-${{ github.event.pull_request.head.sha || github.sha }}
-          path: ${{ runner.temp }}/cursor-package/
-          if-no-files-found: error
