@@ -1,0 +1,208 @@
+//! Import identity reservations are separate from native locators and billing.
+use super::*;
+
+/// Frozen identity and publication facts from the reviewed read-only plan.
+/// Source SQL association is explicit; a manifest session ID is not a substitute.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImportAuthority {
+    pub source_catalog: String,
+    pub target_catalog: String,
+    pub tenant_id: Uuid,
+    pub key_id: Uuid,
+    pub principal_id: Uuid,
+    pub request_id: Uuid,
+    pub created_at: i64,
+    pub source_revision: i64,
+    pub source_manifest_sha256: String,
+    pub source_leaf: String,
+    pub source_cluster_id: Uuid,
+    pub source_observation_sha256: String,
+    pub target_revision: i64,
+    pub target_manifest_sha256: String,
+    pub plan_sha256: String,
+    pub intent_sha256: String,
+}
+
+impl ImportAuthority {
+    fn frozen(&self) -> Result<(String, String), AppError> {
+        let digests = [
+            &self.source_manifest_sha256,
+            &self.source_leaf,
+            &self.source_observation_sha256,
+            &self.target_manifest_sha256,
+            &self.plan_sha256,
+            &self.intent_sha256,
+        ];
+        if self.source_catalog.is_empty()
+            || self.target_catalog.is_empty()
+            || self.source_catalog == self.target_catalog
+            || self.created_at < 0
+            || self.source_revision <= 0
+            || self.target_revision != self.source_revision
+            || digests.iter().any(|s| {
+                s.len() != 64
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+        {
+            return Err(AppError::BadRequest(
+                "incomplete exact import authority".into(),
+            ));
+        }
+        let json = serde_json::to_string(self)
+            .map_err(|_| AppError::internal("exact_import_authority_serialization"))?;
+        let hash = format!("{:x}", Sha256::digest(json.as_bytes()));
+        Ok((json, hash))
+    }
+}
+
+/// Both native creation and import registration take this lock before examining
+/// either namespace. SQLite's write transaction already supplies serialization.
+pub(crate) async fn lock_request_identity(
+    tx: &mut Transaction<'_, Any>,
+    request_id: &str,
+) -> Result<(), AppError> {
+    if tx.as_mut().backend_name() == "PostgreSQL" {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 473193862749))")
+            .bind(request_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Register only a pending, invisible intent. The caller supplies the frozen
+/// reviewed authority bytes; this function neither publishes nor acknowledges.
+/// The transaction must commit before treating the reservation as durable.
+pub(crate) async fn reserve_pending_import(
+    tx: &mut Transaction<'_, Any>,
+    intent_id: Uuid,
+    authority: &ImportAuthority,
+    now: i64,
+) -> Result<bool, AppError> {
+    let (authority_json, authority_sha256) = authority.frozen()?;
+    let request_id = authority.request_id.to_string();
+    let intent_id = intent_id.to_string();
+    lock_request_identity(tx, &request_id).await?;
+    let existing = sqlx::query("SELECT intent_id,authority_json,authority_sha256 FROM exact_import_receipts WHERE request_id=$1")
+        .bind(&request_id).fetch_optional(&mut **tx).await?;
+    if let Some(existing) = existing {
+        if existing.try_get::<String, _>("intent_id")? == intent_id
+            && existing.try_get::<String, _>("authority_json")? == authority_json
+            && existing.try_get::<String, _>("authority_sha256")? == authority_sha256
+        {
+            return Ok(false);
+        }
+        return Err(AppError::Conflict(
+            "archive import authority differs".into(),
+        ));
+    }
+    if sqlx::query("SELECT 1 FROM request_record_locators WHERE id=$1 UNION ALL SELECT 1 FROM session_archive_unlinked_requests WHERE archive_request_id=$1")
+        .bind(&request_id).fetch_optional(&mut **tx).await?.is_some()
+    {
+        return Err(AppError::Conflict("request identity already exists".into()));
+    }
+    sqlx::query("INSERT INTO exact_import_receipts(request_id,intent_id,authority_json,authority_sha256,state,created_at) VALUES($1,$2,$3,$4,'pending',$5)")
+        .bind(&request_id).bind(&intent_id).bind(&authority_json).bind(&authority_sha256).bind(now)
+        .execute(&mut **tx).await?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sqlite_pending_import_and_native_identity_exclude_each_other() {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TABLE request_record_locators(id TEXT PRIMARY KEY); CREATE TABLE session_archive_unlinked_requests(archive_request_id TEXT UNIQUE);")
+            .execute(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/sqlite/0168_exact_import_receipt.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let authority = ImportAuthority {
+            source_catalog: "source-catalog".into(),
+            target_catalog: "target-catalog".into(),
+            tenant_id: Uuid::now_v7(),
+            key_id: Uuid::now_v7(),
+            principal_id: Uuid::now_v7(),
+            request_id: Uuid::now_v7(),
+            created_at: 1,
+            source_revision: 1,
+            source_manifest_sha256: "a".repeat(64),
+            source_leaf: "b".repeat(64),
+            source_cluster_id: Uuid::now_v7(),
+            source_observation_sha256: "c".repeat(64),
+            target_revision: 1,
+            target_manifest_sha256: "d".repeat(64),
+            plan_sha256: "e".repeat(64),
+            intent_sha256: "f".repeat(64),
+        };
+        let intent = Uuid::now_v7();
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            reserve_pending_import(&mut tx, intent, &authority, 2)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+        let native = sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
+            .bind(authority.request_id.to_string())
+            .execute(&pool)
+            .await;
+        assert!(
+            native.is_err(),
+            "pending import must exclude native creation"
+        );
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            !reserve_pending_import(&mut tx, intent, &authority, 3)
+                .await
+                .unwrap()
+        );
+        let mut conflict = authority.clone();
+        conflict.source_observation_sha256 = "0".repeat(64);
+        assert!(
+            reserve_pending_import(&mut tx, intent, &conflict, 3)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        let mut native_first = authority.clone();
+        native_first.request_id = Uuid::now_v7();
+        sqlx::query("INSERT INTO request_record_locators(id) VALUES($1)")
+            .bind(native_first.request_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            reserve_pending_import(&mut tx, Uuid::now_v7(), &native_first, 3)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM exact_import_receipts WHERE state='pending' AND activated_at IS NULL")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(pending, 1);
+        let visible: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM session_archive_unlinked_requests")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            visible, 0,
+            "pending registration must not create reader indexes"
+        );
+    }
+}
