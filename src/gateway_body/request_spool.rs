@@ -521,8 +521,10 @@ impl RequestSpoolAdmission {
                     carrier_backed,
                 }),
                 lease: captured.lease,
-                durable: captured.durable,
-                attached_archive: std::sync::OnceLock::new(),
+                durable: captured
+                    .durable
+                    .map(std::sync::OnceLock::from)
+                    .unwrap_or_default(),
                 object_key: captured.object_key,
                 durable_ok: Arc::new(AtomicBool::new(durable_ok)),
                 durable_phase: Arc::new(AtomicU8::new(if durable_ok {
@@ -638,8 +640,7 @@ struct SharedBody {
     digest: [u8; 32],
     residency: Arc<BodyResidency>,
     lease: Arc<Mutex<RequestSpoolLease>>,
-    durable: Option<DurableRequestBodies>,
-    attached_archive: std::sync::OnceLock<DurableRequestBodies>,
+    durable: std::sync::OnceLock<DurableRequestBodies>,
     object_key: Option<String>,
     durable_ok: Arc<AtomicBool>,
     durable_phase: Arc<AtomicU8>,
@@ -682,12 +683,11 @@ impl RequestSpool {
             .archive_owner
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        *owner = Some((database.clone(), identity));
         if !self.shared.background_upload {
             if let Ok(archive) = database.body_archive() {
                 let _ = self
                     .shared
-                    .attached_archive
+                    .durable
                     .set(DurableRequestBodies::Archive(archive.clone()));
             }
             // There was no upload backend at capture. Do not discard the only
@@ -699,8 +699,9 @@ impl RequestSpool {
                 .residency
                 .durable_settled
                 .store(false, Ordering::Release);
-            publish_durable(&self.shared, Some(database));
+            publish_durable(&self.shared);
         }
+        *owner = Some((database, identity));
         self.shared.archive_ready.notify_one();
     }
 
@@ -799,13 +800,7 @@ impl RequestSpool {
                 return Err(RequestSpoolReadError);
             }
             let key = self.object_locator().ok_or(RequestSpoolReadError)?;
-            match self
-                .shared
-                .durable
-                .as_ref()
-                .or_else(|| self.shared.attached_archive.get())
-                .ok_or(RequestSpoolReadError)?
-            {
+            match self.shared.durable.get().ok_or(RequestSpoolReadError)? {
                 DurableRequestBodies::Archive(archive) => archive
                     .open_stream(key, None)
                     .await
@@ -871,7 +866,7 @@ impl RequestSpool {
     }
 
     fn arm(self) -> Self {
-        let publish = self.shared.durable.is_some()
+        let publish = self.shared.durable.get().is_some()
             && self.shared.object_key.is_some()
             && !self
                 .shared
@@ -879,7 +874,7 @@ impl RequestSpool {
                 .durable_settled
                 .load(Ordering::Acquire);
         if publish {
-            publish_durable(&self.shared, None);
+            publish_durable(&self.shared);
             // The eviction queue can only evict SharedBody::body. Production
             // carriers store their allocations separately; enqueuing a Weak
             // here only pins the backing Arc allocation after the last owner.
@@ -959,12 +954,7 @@ impl RequestSpool {
         if !self.shared.durable_ok.load(Ordering::Acquire) && !self.upload_outcome().await {
             return Err(RequestSpoolReadError);
         }
-        let Some(store) = self
-            .shared
-            .durable
-            .as_ref()
-            .or_else(|| self.shared.attached_archive.get())
-        else {
+        let Some(store) = self.shared.durable.get() else {
             return Err(RequestSpoolReadError);
         };
         let Some(key) = self.shared.object_key.as_deref() else {
@@ -1014,7 +1004,7 @@ impl Drop for RequestSpool {
         if !matches!(claimed, Err(DURABLE_COMMITTED)) {
             return;
         }
-        let Some(store) = self.shared.durable.clone() else {
+        let Some(store) = self.shared.durable.get().cloned() else {
             return;
         };
         let Some(key) = self.shared.object_key.clone() else {
@@ -1187,8 +1177,7 @@ async fn recover_fenced_source(
     }
 }
 
-fn publish_durable(shared: &Arc<SharedBody>, fallback: Option<crate::db::Database>) {
-    let configured = shared.durable.clone();
+fn publish_durable(shared: &Arc<SharedBody>) {
     let Some(key) = shared.object_key.clone() else {
         return;
     };
@@ -1233,15 +1222,7 @@ fn publish_durable(shared: &Arc<SharedBody>, fallback: Option<crate::db::Databas
                 let id = source_request_id(&key).unwrap_or_else(uuid::Uuid::now_v7);
                 let mut failures = 0;
                 loop {
-                    let store = configured.clone().or_else(|| {
-                        fallback
-                            .as_ref()?
-                            .body_archive()
-                            .ok()
-                            .cloned()
-                            .map(DurableRequestBodies::Archive)
-                    });
-                    let result = match (&bytes, &carrier, &store) {
+                    let result = match (&bytes, &carrier, source.durable.get()) {
                         (Some(bytes), _, Some(store)) => store.put(&key, bytes.clone()).await,
                         (_, Some(carrier), Some(store)) => {
                             store.put_carrier(&key, carrier, &upload_memory).await
@@ -1285,7 +1266,7 @@ fn publish_durable(shared: &Arc<SharedBody>, fallback: Option<crate::db::Databas
                         ok.store(true, Ordering::Release);
                     }
                     Err(DURABLE_DROPPED) => {
-                        if let Some(store) = &configured {
+                        if let Some(store) = source.durable.get() {
                             store.delete(&key).await;
                         }
                     }
