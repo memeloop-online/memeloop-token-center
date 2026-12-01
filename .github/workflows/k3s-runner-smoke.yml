@@ -5,7 +5,6 @@ permissions:
   contents: read
 jobs:
   smoke:
-    if: github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/master'
     runs-on: k3s-staging-runner
     timeout-minutes: 10
     steps:
