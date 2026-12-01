@@ -213,10 +213,7 @@ pub use self::{
     parser::Parser,
     runner::{Runner, ScenarioType},
     step::Step,
-    writer::{
-        Arbitrary as ArbitraryWriter, Ext as WriterExt, Stats as StatsWriter,
-        Writer,
-    },
+    writer::{Arbitrary as ArbitraryWriter, Ext as WriterExt, Stats as StatsWriter, Writer},
 };
 
 /// Represents a shared user-defined state for a [Cucumber] run.
@@ -313,12 +310,7 @@ pub trait World: Sized + 'static {
     where
         Self: Debug + WorldInventory,
         I: AsRef<Path>,
-        F: Fn(
-                &gherkin::Feature,
-                Option<&gherkin::Rule>,
-                &gherkin::Scenario,
-            ) -> bool
-            + 'static,
+        F: Fn(&gherkin::Feature, Option<&gherkin::Rule>, &gherkin::Scenario) -> bool + 'static,
     {
         Self::cucumber().filter_run_and_exit(input, filter)
     }

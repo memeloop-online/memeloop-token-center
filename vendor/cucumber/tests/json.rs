@@ -30,8 +30,7 @@ async fn test() {
                 async {
                     tracing::info!("before");
                     assert!(
-                        !(sc.name == "wait"
-                            && sc.tags.iter().any(|t| t == "fail_before")),
+                        !(sc.name == "wait" && sc.tags.iter().any(|t| t == "fail_before")),
                         "Tag!",
                     );
                 }
@@ -50,10 +49,7 @@ async fn test() {
             .configure_and_init_tracing(
                 DefaultFields::new(),
                 Format::default().with_ansi(false).without_time(),
-                |layer| {
-                    tracing_subscriber::registry()
-                        .with(LevelFilter::INFO.and_then(layer))
-                },
+                |layer| tracing_subscriber::registry().with(LevelFilter::INFO.and_then(layer)),
             )
             .run("tests/features/wait")
             .await,
@@ -76,10 +72,7 @@ async fn test() {
 
     assert_eq!(
         non_deterministic.replace_all(&buffer, ""),
-        non_deterministic.replace_all(
-            &fs::read_to_string("tests/json/correct.json").unwrap(),
-            "",
-        ),
+        non_deterministic.replace_all(&fs::read_to_string("tests/json/correct.json").unwrap(), "",),
     );
 }
 

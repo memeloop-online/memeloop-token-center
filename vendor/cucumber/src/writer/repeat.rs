@@ -18,8 +18,7 @@ use crate::{Event, World, Writer, event, parser, writer};
 
 /// Alias for a [`fn`] predicate deciding whether an event should be
 /// re-outputted or not.
-pub type FilterEvent<W> =
-    fn(&parser::Result<Event<event::Cucumber<W>>>) -> bool;
+pub type FilterEvent<W> = fn(&parser::Result<Event<event::Cucumber<W>>>) -> bool;
 
 /// Wrapper for a [`Writer`] implementation for re-outputting events at the end
 /// of an output, based on a filter predicated.
@@ -74,8 +73,7 @@ where
             self.events.push(event.clone());
         }
 
-        let is_finished =
-            matches!(event.as_deref(), Ok(event::Cucumber::Finished));
+        let is_finished = matches!(event.as_deref(), Ok(event::Cucumber::Finished));
 
         self.writer.handle_event(event, cli).await;
 
@@ -145,7 +143,11 @@ impl<W, Wr, F> Repeat<W, Wr, F> {
     /// output in case the given `filter` predicated returns `true`.
     #[must_use]
     pub const fn new(writer: Wr, filter: F) -> Self {
-        Self { writer, filter, events: Vec::new() }
+        Self {
+            writer,
+            filter,
+            events: Vec::new(),
+        }
     }
 }
 
@@ -156,9 +158,7 @@ impl<W, Wr> Repeat<W, Wr> {
     /// [`Skipped`]: event::Step::Skipped
     #[must_use]
     pub fn skipped(writer: Wr) -> Self {
-        use event::{
-            Cucumber, Feature, RetryableScenario, Rule, Scenario, Step,
-        };
+        use event::{Cucumber, Feature, RetryableScenario, Rule, Scenario, Step};
 
         Self {
             writer,
@@ -173,10 +173,7 @@ impl<W, Wr> Repeat<W, Wr> {
                                 _,
                                 RetryableScenario {
                                     event: Scenario::Step(_, Step::Skipped)
-                                        | Scenario::Background(
-                                            _,
-                                            Step::Skipped
-                                        ),
+                                        | Scenario::Background(_, Step::Skipped),
                                     ..
                                 }
                             )
@@ -202,9 +199,7 @@ impl<W, Wr> Repeat<W, Wr> {
     /// [`Parser`]: crate::Parser
     #[must_use]
     pub fn failed(writer: Wr) -> Self {
-        use event::{
-            Cucumber, Feature, Hook, RetryableScenario, Rule, Scenario, Step,
-        };
+        use event::{Cucumber, Feature, Hook, RetryableScenario, Rule, Scenario, Step};
 
         Self {
             writer,
@@ -219,10 +214,7 @@ impl<W, Wr> Repeat<W, Wr> {
                                 _,
                                 RetryableScenario {
                                     event: Scenario::Step(_, Step::Failed(..))
-                                        | Scenario::Background(
-                                            _,
-                                            Step::Failed(..),
-                                        )
+                                        | Scenario::Background(_, Step::Failed(..),)
                                         | Scenario::Hook(_, Hook::Failed(..)),
                                     ..
                                 }

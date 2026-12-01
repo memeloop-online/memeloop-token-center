@@ -72,8 +72,7 @@ impl Stats {
 ///
 /// [`Failed`]: event::Step::Failed
 /// [`Skipped`]: event::Step::Skipped
-pub type SkipFn =
-    fn(&gherkin::Feature, Option<&gherkin::Rule>, &gherkin::Scenario) -> bool;
+pub type SkipFn = fn(&gherkin::Feature, Option<&gherkin::Rule>, &gherkin::Scenario) -> bool;
 
 /// Indicator of a [`Failed`], [`Skipped`] or retried [`Scenario`].
 ///
@@ -219,20 +218,10 @@ where
                         self.rules += 1;
                     }
                     Feature::Rule(rule, Rule::Scenario(sc, ev)) => {
-                        self.handle_scenario(
-                            feat.clone(),
-                            Some(rule.clone()),
-                            sc.clone(),
-                            ev,
-                        );
+                        self.handle_scenario(feat.clone(), Some(rule.clone()), sc.clone(), ev);
                     }
                     Feature::Scenario(sc, ev) => {
-                        self.handle_scenario(
-                            feat.clone(),
-                            None,
-                            sc.clone(),
-                            ev,
-                        );
+                        self.handle_scenario(feat.clone(), None, sc.clone(), ev);
                     }
                     Feature::Finished | Feature::Rule(..) => {}
                 },
@@ -309,8 +298,18 @@ impl<Writer> From<Writer> for Summarize<Writer> {
             writer,
             features: 0,
             rules: 0,
-            scenarios: Stats { passed: 0, skipped: 0, failed: 0, retried: 0 },
-            steps: Stats { passed: 0, skipped: 0, failed: 0, retried: 0 },
+            scenarios: Stats {
+                passed: 0,
+                skipped: 0,
+                failed: 0,
+                retried: 0,
+            },
+            steps: Stats {
+                passed: 0,
+                skipped: 0,
+                failed: 0,
+                retried: 0,
+            },
             parsing_errors: 0,
             failed_hooks: 0,
             state: State::InProgress,
@@ -371,9 +370,7 @@ impl<Writer> Summarize<Writer> {
             Step::Passed(..) => {
                 self.steps.passed += 1;
                 if scenario.steps.last().as_ref().is_some_and(|s| *s == step) {
-                    _ = self
-                        .handled_scenarios
-                        .remove(&(feature, rule, scenario));
+                    _ = self.handled_scenarios.remove(&(feature, rule, scenario));
                 }
             }
             Step::Skipped => {
@@ -384,9 +381,10 @@ impl<Writer> Summarize<Writer> {
                     .insert((feature, rule, scenario), Skipped);
             }
             Step::Failed(_, _, _, err) => {
-                if retries.as_ref().is_some_and(|r| {
-                    r.left > 0 && !matches!(err, event::StepError::NotFound)
-                }) {
+                if retries
+                    .as_ref()
+                    .is_some_and(|r| r.left > 0 && !matches!(err, event::StepError::NotFound))
+                {
                     self.steps.retried += 1;
 
                     let inserted_before = self
@@ -442,9 +440,7 @@ impl<Writer> Summarize<Writer> {
                     }
                     None => {
                         self.scenarios.failed += 1;
-                        _ = self
-                            .handled_scenarios
-                            .insert(path, Indicator::Failed);
+                        _ = self.handled_scenarios.insert(path, Indicator::Failed);
                     }
                 }
                 self.failed_hooks += 1;
@@ -462,8 +458,7 @@ impl<Writer> Summarize<Writer> {
                     .get(&path)
                     .is_some_and(|ind| matches!(ind, Indicator::Retried));
 
-                if !is_retried && self.handled_scenarios.remove(&path).is_none()
-                {
+                if !is_retried && self.handled_scenarios.remove(&path).is_none() {
                     self.scenarios.passed += 1;
                 }
             }
@@ -550,8 +545,7 @@ impl Styles {
             String::new()
         };
 
-        let scenarios =
-            self.maybe_plural("scenario", summary.scenarios.total());
+        let scenarios = self.maybe_plural("scenario", summary.scenarios.total());
         let scenarios_stats = self.format_stats(summary.scenarios);
 
         let steps = self.maybe_plural("step", summary.steps.total());
@@ -619,11 +613,7 @@ impl Styles {
         if formatted.is_empty() {
             "".into()
         } else {
-            self.bold(format!(
-                " {}{formatted}{}",
-                self.bold("("),
-                self.bold(")"),
-            ))
+            self.bold(format!(" {}{formatted}{}", self.bold("("), self.bold(")"),))
         }
     }
 

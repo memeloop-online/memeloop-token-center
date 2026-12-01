@@ -46,17 +46,12 @@ pub struct FailOnSkipped<W, F = SkipFn> {
 ///
 /// [`Failed`]: event::Step::Failed
 /// [`Skipped`]: event::Step::Skipped
-pub type SkipFn =
-    fn(&gherkin::Feature, Option<&gherkin::Rule>, &gherkin::Scenario) -> bool;
+pub type SkipFn = fn(&gherkin::Feature, Option<&gherkin::Rule>, &gherkin::Scenario) -> bool;
 
 impl<W, Wr, F> Writer<W> for FailOnSkipped<Wr, F>
 where
     W: World,
-    F: Fn(
-        &gherkin::Feature,
-        Option<&gherkin::Rule>,
-        &gherkin::Scenario,
-    ) -> bool,
+    F: Fn(&gherkin::Feature, Option<&gherkin::Rule>, &gherkin::Scenario) -> bool,
     Wr: Writer<W>,
 {
     type Cli = Wr::Cli;
@@ -67,8 +62,7 @@ where
         cli: &Self::Cli,
     ) {
         use event::{
-            Cucumber, Feature, RetryableScenario, Rule, Scenario, Step,
-            StepError::NotFound,
+            Cucumber, Feature, RetryableScenario, Rule, Scenario, Step, StepError::NotFound,
         };
 
         let map_failed = |f: &Source<_>, r: &Option<_>, sc: &Source<_>| {
@@ -78,18 +72,16 @@ where
                 Step::Skipped
             }
         };
-        let map_failed_bg =
-            |f: Source<_>, r: Option<_>, sc: Source<_>, st: _, ret| {
-                let ev = map_failed(&f, &r, &sc);
-                let ev = Scenario::Background(st, ev).with_retries(ret);
-                Cucumber::scenario(f, r, sc, ev)
-            };
-        let map_failed_step =
-            |f: Source<_>, r: Option<_>, sc: Source<_>, st: _, ret| {
-                let ev = map_failed(&f, &r, &sc);
-                let ev = Scenario::Step(st, ev).with_retries(ret);
-                Cucumber::scenario(f, r, sc, ev)
-            };
+        let map_failed_bg = |f: Source<_>, r: Option<_>, sc: Source<_>, st: _, ret| {
+            let ev = map_failed(&f, &r, &sc);
+            let ev = Scenario::Background(st, ev).with_retries(ret);
+            Cucumber::scenario(f, r, sc, ev)
+        };
+        let map_failed_step = |f: Source<_>, r: Option<_>, sc: Source<_>, st: _, ret| {
+            let ev = map_failed(&f, &r, &sc);
+            let ev = Scenario::Step(st, ev).with_retries(ret);
+            Cucumber::scenario(f, r, sc, ev)
+        };
 
         let event = event.map(|outer| {
             outer.map(|ev| match ev {
@@ -231,18 +223,14 @@ impl<Writer> FailOnSkipped<Writer> {
     /// [`Skipped`]: event::Step::Skipped
     /// [`Step`]: gherkin::Step
     #[must_use]
-    pub const fn with<P>(
-        writer: Writer,
-        predicate: P,
-    ) -> FailOnSkipped<Writer, P>
+    pub const fn with<P>(writer: Writer, predicate: P) -> FailOnSkipped<Writer, P>
     where
-        P: Fn(
-            &gherkin::Feature,
-            Option<&gherkin::Rule>,
-            &gherkin::Scenario,
-        ) -> bool,
+        P: Fn(&gherkin::Feature, Option<&gherkin::Rule>, &gherkin::Scenario) -> bool,
     {
-        FailOnSkipped { writer, should_fail: predicate }
+        FailOnSkipped {
+            writer,
+            should_fail: predicate,
+        }
     }
 
     /// Returns the original [`Writer`], wrapped by this [`FailOnSkipped`] one.

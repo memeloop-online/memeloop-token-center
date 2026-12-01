@@ -74,12 +74,8 @@ impl FromStr for Format {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "json" => Ok(Self::Json),
-            s @ ("pretty" | "terse" | "junit") => {
-                Err(format!("`{s}` option is not supported yet"))
-            }
-            s => Err(format!(
-                "Unknown option `{s}`, expected `pretty` or `json`",
-            )),
+            s @ ("pretty" | "terse" | "junit") => Err(format!("`{s}` option is not supported yet")),
+            s => Err(format!("Unknown option `{s}`, expected `pretty` or `json`",)),
         }
     }
 }
@@ -261,9 +257,7 @@ impl<W: Debug + World> Libtest<W, io::Stdout> {
     /// [`Json`]: Format::Json
     /// [`Normalized`]: writer::Normalized
     #[must_use]
-    pub fn or<AnotherWriter: Writer<W>>(
-        writer: AnotherWriter,
-    ) -> Or<W, AnotherWriter> {
+    pub fn or<AnotherWriter: Writer<W>>(writer: AnotherWriter) -> Or<W, AnotherWriter> {
         Or::new(writer, Self::stdout(), |_, cli| {
             !matches!(cli.right.format, Some(Format::Json))
         })
@@ -345,16 +339,13 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
     ) {
         use event::{Cucumber, Metadata};
 
-        let unite = |ev: Result<(Cucumber<W>, Metadata), _>| {
-            ev.map(|(e, m)| m.insert(e))
-        };
+        let unite = |ev: Result<(Cucumber<W>, Metadata), _>| ev.map(|(e, m)| m.insert(e));
 
         match (event.map(Event::split), self.parsed_all) {
             (event @ Ok((Cucumber::ParsingFinished { .. }, _)), false) => {
                 self.parsed_all = true;
 
-                let all_events =
-                    iter::once(unite(event)).chain(mem::take(&mut self.events));
+                let all_events = iter::once(unite(event)).chain(mem::take(&mut self.events));
                 for ev in all_events {
                     self.output_event(ev, cli);
                 }
@@ -365,16 +356,13 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
     }
 
     /// Outputs the provided [`event::Cucumber`].
-    fn output_event(
-        &mut self,
-        event: parser::Result<Event<event::Cucumber<W>>>,
-        cli: &Cli,
-    ) {
+    fn output_event(&mut self, event: parser::Result<Event<event::Cucumber<W>>>, cli: &Cli) {
         for ev in self.expand_cucumber_event(event, cli) {
             self.output
-                .write_line(serde_json::to_string(&ev).unwrap_or_else(|e| {
-                    panic!("Failed to serialize `LibTestJsonEvent`: {e}")
-                }))
+                .write_line(
+                    serde_json::to_string(&ev)
+                        .unwrap_or_else(|e| panic!("Failed to serialize `LibTestJsonEvent`: {e}")),
+                )
                 .unwrap_or_else(|e| panic!("Failed to write: {e}"));
         }
     }
@@ -392,10 +380,19 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
                 self.started_at = Some(meta.at);
                 Vec::new()
             }
-            Ok((Cucumber::ParsingFinished { steps, parser_errors, .. }, _)) => {
+            Ok((
+                Cucumber::ParsingFinished {
+                    steps,
+                    parser_errors,
+                    ..
+                },
+                _,
+            )) => {
                 vec![
-                    SuiteEvent::Started { test_count: steps + parser_errors }
-                        .into(),
+                    SuiteEvent::Started {
+                        test_count: steps + parser_errors,
+                    }
+                    .into(),
                 ]
             }
             Ok((Cucumber::Finished, meta)) => {
@@ -405,8 +402,7 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
                     .as_ref()
                     .map(Duration::as_secs_f64);
 
-                let failed =
-                    self.failed + self.parsing_errors + self.hook_errors;
+                let failed = self.failed + self.parsing_errors + self.hook_errors;
                 let results = SuiteResults {
                     passed: self.passed,
                     failed,
@@ -433,9 +429,7 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
                 let path = match &e {
                     parser::Error::Parsing(e) => match &**e {
                         gherkin::ParseFileError::Parsing { path, .. }
-                        | gherkin::ParseFileError::Reading { path, .. } => {
-                            Some(path)
-                        }
+                        | gherkin::ParseFileError::Reading { path, .. } => Some(path),
                     },
                     parser::Error::ExampleExpansion(e) => e.path.as_ref(),
                 };
@@ -469,17 +463,12 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
             Feature::Started
             | Feature::Finished
             | Feature::Rule(_, Rule::Started | Rule::Finished) => Vec::new(),
-            Feature::Rule(rule, Rule::Scenario(scenario, ev)) => self
-                .expand_scenario_event(
-                    feature,
-                    Some(&rule),
-                    &scenario,
-                    ev,
-                    meta,
-                    cli,
-                ),
-            Feature::Scenario(scenario, ev) => self
-                .expand_scenario_event(feature, None, &scenario, ev, meta, cli),
+            Feature::Rule(rule, Rule::Scenario(scenario, ev)) => {
+                self.expand_scenario_event(feature, Some(&rule), &scenario, ev, meta, cli)
+            }
+            Feature::Scenario(scenario, ev) => {
+                self.expand_scenario_event(feature, None, &scenario, ev, meta, cli)
+            }
         }
     }
 
@@ -498,12 +487,12 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
         let retries = ev.retries;
         match ev.event {
             Scenario::Started | Scenario::Finished => Vec::new(),
-            Scenario::Hook(ty, ev) => self.expand_hook_event(
-                feature, rule, scenario, ty, ev, retries, meta, cli,
-            ),
-            Scenario::Background(step, ev) => self.expand_step_event(
-                feature, rule, scenario, &step, ev, retries, true, meta, cli,
-            ),
+            Scenario::Hook(ty, ev) => {
+                self.expand_hook_event(feature, rule, scenario, ty, ev, retries, meta, cli)
+            }
+            Scenario::Background(step, ev) => {
+                self.expand_step_event(feature, rule, scenario, &step, ev, retries, true, meta, cli)
+            }
             Scenario::Step(step, ev) => self.expand_step_event(
                 feature, rule, scenario, &step, ev, retries, false, meta, cli,
             ),
@@ -546,13 +535,8 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
             event::Hook::Failed(world, info) => {
                 self.hook_errors += 1;
 
-                let name = self.test_case_name(
-                    feature,
-                    rule,
-                    scenario,
-                    Either::Left(hook),
-                    retries,
-                );
+                let name =
+                    self.test_case_name(feature, rule, scenario, Either::Left(hook), retries);
 
                 vec![
                     TestEvent::started(name.clone()).into(),
@@ -560,9 +544,7 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
                         .with_stdout(format!(
                             "{}{}",
                             coerce_error(&info),
-                            world
-                                .map(|w| format!("\n{w:#?}"))
-                                .unwrap_or_default(),
+                            world.map(|w| format!("\n{w:#?}")).unwrap_or_default(),
                         ))
                         .into(),
                 ]
@@ -614,11 +596,8 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
                             .unwrap_or(&feature.name),
                         step.position.line,
                         step.position.col,
-                        loc.map(|l| format!(
-                            "\n{}:{}:{} (matched)",
-                            l.path, l.line, l.column,
-                        ))
-                        .unwrap_or_default()
+                        loc.map(|l| format!("\n{}:{}:{} (matched)", l.path, l.line, l.column,))
+                            .unwrap_or_default()
                     ))
                 } else {
                     event
@@ -627,8 +606,7 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
             Step::Skipped => {
                 self.ignored += 1;
 
-                let event =
-                    TestEvent::ignored(name, self.step_exec_time(meta, cli));
+                let event = TestEvent::ignored(name, self.step_exec_time(meta, cli));
                 if cli.show_output {
                     event.with_stdout(format!(
                         "{}:{}:{} (defined)",
@@ -645,31 +623,26 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
                 }
             }
             Step::Failed(_, loc, world, err) => {
-                if retries.is_some_and(|r| {
-                    r.left > 0 && !matches!(err, event::StepError::NotFound)
-                }) {
+                if retries.is_some_and(|r| r.left > 0 && !matches!(err, event::StepError::NotFound))
+                {
                     self.retried += 1;
                 } else {
                     self.failed += 1;
                 }
 
-                TestEvent::failed(name, self.step_exec_time(meta, cli))
-                    .with_stdout(format!(
-                        "{}:{}:{} (defined){}\n{err}{}",
-                        feature
-                            .path
-                            .as_ref()
-                            .and_then(|p| p.to_str().map(trim_path))
-                            .unwrap_or(&feature.name),
-                        step.position.line,
-                        step.position.col,
-                        loc.map(|l| format!(
-                            "\n{}:{}:{} (matched)",
-                            l.path, l.line, l.column,
-                        ))
+                TestEvent::failed(name, self.step_exec_time(meta, cli)).with_stdout(format!(
+                    "{}:{}:{} (defined){}\n{err}{}",
+                    feature
+                        .path
+                        .as_ref()
+                        .and_then(|p| p.to_str().map(trim_path))
+                        .unwrap_or(&feature.name),
+                    step.position.line,
+                    step.position.col,
+                    loc.map(|l| format!("\n{}:{}:{} (matched)", l.path, l.line, l.column,))
                         .unwrap_or_default(),
-                        world.map(|w| format!("\n{w:#?}")).unwrap_or_default(),
-                    ))
+                    world.map(|w| format!("\n{w:#?}")).unwrap_or_default(),
+                ))
             }
         };
 
@@ -711,11 +684,7 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
             scenario.name,
             retries
                 .filter(|r| r.current > 0)
-                .map(|r| format!(
-                    " | Retry attempt {}/{}",
-                    r.current,
-                    r.current + r.left,
-                ))
+                .map(|r| format!(" | Retry attempt {}/{}", r.current, r.current + r.left,))
                 .unwrap_or_default(),
         );
         let step_name = match step {
@@ -736,27 +705,27 @@ impl<W: Debug + World, Out: io::Write> Libtest<W, Out> {
             ),
         };
 
-        [Some(feature_name), rule_name, Some(scenario_name), Some(step_name)]
-            .into_iter()
-            .flatten()
-            .join("::")
+        [
+            Some(feature_name),
+            rule_name,
+            Some(scenario_name),
+            Some(step_name),
+        ]
+        .into_iter()
+        .flatten()
+        .join("::")
     }
 
     /// Saves [`Step`] starting [`SystemTime`].
     ///
     /// [`Step`]: gherkin::Step
     fn step_started_at(&mut self, meta: event::Metadata, cli: &Cli) {
-        self.step_started_at =
-            Some(meta.at).filter(|_| cli.report_time.is_some());
+        self.step_started_at = Some(meta.at).filter(|_| cli.report_time.is_some());
     }
 
     /// Retrieves [`Duration`] since the last [`Libtest::step_started_at()`]
     /// call.
-    fn step_exec_time(
-        &mut self,
-        meta: event::Metadata,
-        cli: &Cli,
-    ) -> Option<Duration> {
+    fn step_exec_time(&mut self, meta: event::Metadata, cli: &Cli) -> Option<Duration> {
         let started = self.step_started_at.take()?;
         meta.at
             .duration_since(started)
@@ -985,7 +954,12 @@ struct TestEventInner {
 impl TestEventInner {
     /// Creates a new [`TestEventInner`].
     const fn new(name: String) -> Self {
-        Self { name, stdout: None, stderr: None, exec_time: None }
+        Self {
+            name,
+            stdout: None,
+            stderr: None,
+            exec_time: None,
+        }
     }
 
     /// Adds a [`TestEventInner::exec_time`].

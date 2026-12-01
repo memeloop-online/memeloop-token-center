@@ -14,9 +14,7 @@
 
 use std::{fmt::Debug, io, mem, time::SystemTime};
 
-use junit_report::{
-    Duration, Report, TestCase, TestCaseBuilder, TestSuite, TestSuiteBuilder,
-};
+use junit_report::{Duration, Report, TestCase, TestCaseBuilder, TestSuite, TestSuiteBuilder};
 
 use crate::{
     Event, World, Writer, event, parser,
@@ -170,10 +168,7 @@ impl<W: Debug, Out: io::Write> JUnit<W, Out> {
     ///
     /// [`Normalized`]: writer::Normalized
     #[must_use]
-    pub fn new(
-        output: Out,
-        verbosity: impl Into<Verbosity>,
-    ) -> writer::Normalize<W, Self> {
+    pub fn new(output: Out, verbosity: impl Into<Verbosity>) -> writer::Normalize<W, Self> {
         Self::raw(output, verbosity).normalized()
     }
 
@@ -329,22 +324,15 @@ impl<W: Debug, Out: io::Write> JUnit<W, Out> {
                 !matches!(
                     ev.event,
                     Scenario::Log(_)
-                        | Scenario::Hook(
-                            HookType::After,
-                            Hook::Passed | Hook::Started,
-                        ),
+                        | Scenario::Hook(HookType::After, Hook::Passed | Hook::Started,),
                 )
             })
-            .unwrap_or_else(|| {
-                panic!(
-                    "no events for `Scenario` \"{}\"\n{WRAP_ADVICE}",
-                    sc.name,
-                )
-            });
+            .unwrap_or_else(|| panic!("no events for `Scenario` \"{}\"\n{WRAP_ADVICE}", sc.name,));
 
         let case_name = format!(
             "{}Scenario: {}: {}{}:{}",
-            rule.map(|r| format!("Rule: {}: ", r.name)).unwrap_or_default(),
+            rule.map(|r| format!("Rule: {}: ", r.name))
+                .unwrap_or_default(),
             sc.name,
             feat.path
                 .as_ref()
@@ -363,8 +351,7 @@ impl<W: Debug, Out: io::Write> JUnit<W, Out> {
             | Scenario::Step(_, Step::Started | Step::Passed(_, _)) => {
                 TestCaseBuilder::success(&case_name, duration).build()
             }
-            Scenario::Background(_, Step::Skipped)
-            | Scenario::Step(_, Step::Skipped) => {
+            Scenario::Background(_, Step::Skipped) | Scenario::Step(_, Step::Skipped) => {
                 TestCaseBuilder::skipped(&case_name).build()
             }
             Scenario::Hook(_, Hook::Failed(_, e)) => TestCaseBuilder::failure(
@@ -376,13 +363,8 @@ impl<W: Debug, Out: io::Write> JUnit<W, Out> {
             .build(),
             Scenario::Background(_, Step::Failed(_, _, _, e))
             | Scenario::Step(_, Step::Failed(_, _, _, e)) => {
-                TestCaseBuilder::failure(
-                    &case_name,
-                    duration,
-                    "Step Panicked",
-                    &e.to_string(),
-                )
-                .build()
+                TestCaseBuilder::failure(&case_name, duration, "Step Panicked", &e.to_string())
+                    .build()
             }
             Scenario::Finished => {
                 panic!(
@@ -407,9 +389,7 @@ impl<W: Debug, Out: io::Write> JUnit<W, Out> {
                 Ok(mem::take(&mut **basic_wr))
             })
             .collect::<io::Result<String>>()
-            .unwrap_or_else(|e| {
-                panic!("Failed to write with `writer::Basic`: {e}")
-            });
+            .unwrap_or_else(|e| panic!("Failed to write with `writer::Basic`: {e}"));
 
         case.set_system_out(&output);
 
@@ -419,29 +399,19 @@ impl<W: Debug, Out: io::Write> JUnit<W, Out> {
     /// Returns [`Scenario`]'s [`Duration`] on [`event::Scenario::Finished`].
     ///
     /// [`Scenario`]: gherkin::Scenario
-    fn scenario_duration(
-        &mut self,
-        ended: SystemTime,
-        sc: &gherkin::Scenario,
-    ) -> Duration {
+    fn scenario_duration(&mut self, ended: SystemTime, sc: &gherkin::Scenario) -> Duration {
         let started_at = self.scenario_started_at.take().unwrap_or_else(|| {
             panic!(
                 "no `Started` event for `Scenario` \"{}\"\n{WRAP_ADVICE}",
                 sc.name,
             )
         });
-        Duration::try_from(ended.duration_since(started_at).unwrap_or_else(
-            |e| {
-                panic!(
-                    "failed to compute duration between {ended:?} and \
-                     {started_at:?}: {e}",
-                )
-            },
-        ))
-        .unwrap_or_else(|e| {
+        Duration::try_from(ended.duration_since(started_at).unwrap_or_else(|e| {
             panic!(
-                "cannot covert `std::time::Duration` to `time::Duration`: {e}",
+                "failed to compute duration between {ended:?} and \
+                     {started_at:?}: {e}",
             )
-        })
+        }))
+        .unwrap_or_else(|e| panic!("cannot covert `std::time::Duration` to `time::Duration`: {e}",))
     }
 }

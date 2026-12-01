@@ -29,8 +29,7 @@ use std::{
 use crossbeam_utils::atomic::AtomicCell;
 use derive_more::with_trait::{Debug, Display, FromStr};
 use futures::{
-    FutureExt as _, Stream, StreamExt as _, TryFutureExt as _,
-    TryStreamExt as _,
+    FutureExt as _, Stream, StreamExt as _, TryFutureExt as _, TryStreamExt as _,
     channel::{mpsc, oneshot},
     future::{self, Either, LocalBoxFuture},
     lock::Mutex,
@@ -126,9 +125,10 @@ impl RetryOptions {
     /// otherwise.
     #[must_use]
     pub fn next_try(self) -> Option<Self> {
-        self.retries
-            .next_try()
-            .map(|num| Self { retries: num, after: self.after })
+        self.retries.next_try().map(|num| Self {
+            retries: num,
+            after: self.after,
+        })
     }
 
     /// Parses [`RetryOptions`] from [`Feature`]'s, [`Rule`]'s, [`Scenario`]'s
@@ -151,9 +151,7 @@ impl RetryOptions {
                         .strip_prefix('(')
                         .and_then(|s| {
                             let (num, rest) = s.split_once(')')?;
-                            num.parse::<usize>()
-                                .ok()
-                                .map(|num| (Some(num), rest))
+                            num.parse::<usize>().ok().map(|num| (Some(num), rest))
                         })
                         .unwrap_or((None, retries));
 
@@ -172,16 +170,17 @@ impl RetryOptions {
             let matched = cli.retry_tag_filter.as_ref().map_or_else(
                 || cli.retry.is_some() || cli.retry_after.is_some(),
                 |op| {
-                    op.eval(scenario.tags.iter().chain(
-                        rule.iter().flat_map(|r| &r.tags).chain(&feature.tags),
-                    ))
+                    op.eval(
+                        scenario
+                            .tags
+                            .iter()
+                            .chain(rule.iter().flat_map(|r| &r.tags).chain(&feature.tags)),
+                    )
                 },
             );
 
             (options.is_some() || matched).then(|| Self {
-                retries: Retries::initial(
-                    options.and_then(|(r, _)| r).or(cli.retry).unwrap_or(1),
-                ),
+                retries: Retries::initial(options.and_then(|(r, _)| r).or(cli.retry).unwrap_or(1)),
                 after: options.and_then(|(_, a)| a).or(cli.retry_after),
             })
         };
@@ -233,7 +232,10 @@ pub struct RetryOptionsWithDeadline {
 
 impl From<RetryOptionsWithDeadline> for RetryOptions {
     fn from(v: RetryOptionsWithDeadline) -> Self {
-        Self { retries: v.retries, after: v.after.map(|(at, _)| at) }
+        Self {
+            retries: v.retries,
+            after: v.after.map(|(at, _)| at),
+        }
     }
 }
 
@@ -254,11 +256,8 @@ impl RetryOptionsWithDeadline {
 /// [`Concurrent`]: ScenarioType::Concurrent
 /// [`Serial`]: ScenarioType::Serial
 /// [`Scenario`]: gherkin::Scenario
-pub type WhichScenarioFn = fn(
-    &gherkin::Feature,
-    Option<&gherkin::Rule>,
-    &gherkin::Scenario,
-) -> ScenarioType;
+pub type WhichScenarioFn =
+    fn(&gherkin::Feature, Option<&gherkin::Rule>, &gherkin::Scenario) -> ScenarioType;
 
 /// Alias for [`Arc`]ed [`Fn`] used to determine [`Scenario`]'s
 /// [`RetryOptions`].
@@ -453,10 +452,7 @@ impl<World, Which, Before, After> Basic<World, Which, Before, After> {
     ///
     /// [`Scenario`]: gherkin::Scenario
     #[must_use]
-    pub fn max_concurrent_scenarios(
-        mut self,
-        max: impl Into<Option<usize>>,
-    ) -> Self {
+    pub fn max_concurrent_scenarios(mut self, max: impl Into<Option<usize>>) -> Self {
         self.max_concurrent_scenarios = max.into();
         self
     }
@@ -486,10 +482,7 @@ impl<World, Which, Before, After> Basic<World, Which, Before, After> {
     ///
     /// [`Scenario`]: gherkin::Scenario
     #[must_use]
-    pub fn retry_filter(
-        mut self,
-        tag_expression: impl Into<Option<TagOperation>>,
-    ) -> Self {
+    pub fn retry_filter(mut self, tag_expression: impl Into<Option<TagOperation>>) -> Self {
         self.retry_filter = tag_expression.into();
         self
     }
@@ -518,11 +511,7 @@ impl<World, Which, Before, After> Basic<World, Which, Before, After> {
     #[must_use]
     pub fn which_scenario<F>(self, func: F) -> Basic<World, F, Before, After>
     where
-        F: Fn(
-                &gherkin::Feature,
-                Option<&gherkin::Rule>,
-                &gherkin::Scenario,
-            ) -> ScenarioType
+        F: Fn(&gherkin::Feature, Option<&gherkin::Rule>, &gherkin::Scenario) -> ScenarioType
             + 'static,
     {
         let Self {
@@ -721,12 +710,8 @@ impl<World, Which, Before, After> Basic<World, Which, Before, After> {
 impl<W, Which, Before, After> Runner<W> for Basic<W, Which, Before, After>
 where
     W: World,
-    Which: Fn(
-            &gherkin::Feature,
-            Option<&gherkin::Rule>,
-            &gherkin::Scenario,
-        ) -> ScenarioType
-        + 'static,
+    Which:
+        Fn(&gherkin::Feature, Option<&gherkin::Rule>, &gherkin::Scenario) -> ScenarioType + 'static,
     Before: for<'a> Fn(
             &'a gherkin::Feature,
             Option<&'a gherkin::Rule>,
@@ -745,8 +730,7 @@ where
 {
     type Cli = Cli;
 
-    type EventStream =
-        LocalBoxStream<'static, parser::Result<Event<event::Cucumber<W>>>>;
+    type EventStream = LocalBoxStream<'static, parser::Result<Event<event::Cucumber<W>>>>;
 
     fn run<S>(self, features: S, mut cli: Cli) -> Self::EventStream
     where
@@ -800,7 +784,9 @@ where
 
         stream::select(
             receiver.map(Either::Left),
-            future::join(insert, execute).into_stream().map(Either::Right),
+            future::join(insert, execute)
+                .into_stream()
+                .map(Either::Right),
         )
         .filter_map(async |r| match r {
             Either::Left(ev) => Some(ev),
@@ -823,12 +809,7 @@ async fn insert_features<W, S, F>(
     fail_fast: bool,
 ) where
     S: Stream<Item = parser::Result<gherkin::Feature>> + 'static,
-    F: Fn(
-            &gherkin::Feature,
-            Option<&gherkin::Rule>,
-            &gherkin::Scenario,
-        ) -> ScenarioType
-        + 'static,
+    F: Fn(&gherkin::Feature, Option<&gherkin::Rule>, &gherkin::Scenario) -> ScenarioType + 'static,
 {
     let mut features = 0;
     let mut rules = 0;
@@ -859,15 +840,15 @@ async fn insert_features<W, S, F>(
         }
     }
 
-    drop(sender.unbounded_send(Ok(Event::new(
-        event::Cucumber::ParsingFinished {
+    drop(
+        sender.unbounded_send(Ok(Event::new(event::Cucumber::ParsingFinished {
             features,
             rules,
             scenarios,
             steps,
             parser_errors,
-        },
-    ))));
+        }))),
+    );
 
     into.finish();
 }
@@ -893,9 +874,7 @@ async fn execute<W, Before, After>(
     features: Features,
     max_concurrent_scenarios: Option<usize>,
     collection: step::Collection<W>,
-    event_sender: mpsc::UnboundedSender<
-        parser::Result<Event<event::Cucumber<W>>>,
-    >,
+    event_sender: mpsc::UnboundedSender<parser::Result<Event<event::Cucumber<W>>>>,
     before_hook: Option<Before>,
     after_hook: Option<After>,
     fail_fast: bool,
@@ -1038,8 +1017,7 @@ async fn execute<W, Before, After>(
             storage.finished_receiver.try_recv()
         {
             if let Some(rule) = rule
-                && let Some(f) =
-                    storage.rule_scenario_finished(feat.clone(), rule, retried)
+                && let Some(f) = storage.rule_scenario_finished(feat.clone(), rule, retried)
             {
                 executor.send_event(f);
             }
@@ -1097,8 +1075,7 @@ struct Executor<W, Before, After> {
     ///
     /// [`Scenario`]: gherkin::Scenario
     /// [1]: event::Scenario
-    event_sender:
-        mpsc::UnboundedSender<parser::Result<Event<event::Cucumber<W>>>>,
+    event_sender: mpsc::UnboundedSender<parser::Result<Event<event::Cucumber<W>>>>,
 
     /// Sender for notifying of [`Scenario`]s completion.
     ///
@@ -1134,9 +1111,7 @@ where
         collection: step::Collection<W>,
         before_hook: Option<Before>,
         after_hook: Option<After>,
-        event_sender: mpsc::UnboundedSender<
-            parser::Result<Event<event::Cucumber<W>>>,
-        >,
+        event_sender: mpsc::UnboundedSender<parser::Result<Event<event::Cucumber<W>>>>,
         finished_sender: FinishedFeaturesSender,
         storage: Features,
     ) -> Self {
@@ -1193,9 +1168,7 @@ where
             }
         };
 
-        let compose = |started, passed, skipped| {
-            (ok(started), ok_capt(passed), ok(skipped))
-        };
+        let compose = |started, passed, skipped| (ok(started), ok_capt(passed), ok(skipped));
         let into_bg_step_ev = compose(
             event::Scenario::background_step_started,
             event::Scenario::background_step_passed,
@@ -1256,9 +1229,7 @@ where
                     .map(|r| {
                         r.background
                             .as_ref()
-                            .map(|b| {
-                                b.steps.iter().map(|s| Source::new(s.clone()))
-                            })
+                            .map(|b| b.steps.iter().map(|s| Source::new(s.clone())))
                             .into_iter()
                             .flatten()
                     })
@@ -1281,30 +1252,26 @@ where
                     })
                     .await?;
 
-                stream::iter(
-                    scenario.steps.iter().map(|s| Source::new(s.clone())),
-                )
-                .map(Ok)
-                .try_fold(rule_background, |world, step| {
-                    self.run_step(
-                        world,
-                        step,
-                        false,
-                        into_step_ev,
-                        id,
-                        #[cfg(feature = "tracing")]
-                        waiter,
-                    )
-                    .map_ok(Some)
-                })
-                .await
+                stream::iter(scenario.steps.iter().map(|s| Source::new(s.clone())))
+                    .map(Ok)
+                    .try_fold(rule_background, |world, step| {
+                        self.run_step(
+                            world,
+                            step,
+                            false,
+                            into_step_ev,
+                            id,
+                            #[cfg(feature = "tracing")]
+                            waiter,
+                        )
+                        .map_ok(Some)
+                    })
+                    .await
             }
             .await;
 
             let (world, scenario_finished_ev) = match &mut result {
-                Ok(world) => {
-                    (world.take(), event::ScenarioFinished::StepPassed)
-                }
+                Ok(world) => (world.take(), event::ScenarioFinished::StepPassed),
                 Err(exec_err) => (
                     exec_err.take_world(),
                     exec_err.get_scenario_finished_event(),
@@ -1381,8 +1348,9 @@ where
             event::Scenario::Finished.with_retries(retry_num),
         ));
 
-        let next_try =
-            retries.filter(|_| is_failed).and_then(RetryOptions::next_try);
+        let next_try = retries
+            .filter(|_| is_failed)
+            .and_then(RetryOptions::next_try);
         if let Some(next_try) = next_try {
             self.storage
                 .insert_retried_scenario(
@@ -1395,13 +1363,7 @@ where
                 .await;
         }
 
-        self.scenario_finished(
-            id,
-            feature,
-            rule,
-            is_failed,
-            next_try.is_some(),
-        );
+        self.scenario_finished(id, feature, rule, is_failed, next_try.is_some());
     }
 
     /// Executes [`HookType::Before`], if present.
@@ -1428,11 +1390,7 @@ where
                 .await
                 .map_err(Info::from)
                 .and_then(|r| {
-                    r.map_err(|e| {
-                        coerce_into_info(format!(
-                            "failed to initialize World: {e}",
-                        ))
-                    })
+                    r.map_err(|e| coerce_into_info(format!("failed to initialize World: {e}",)))
                 })
                 .map_err(|info| (info, None))
         };
@@ -1442,8 +1400,7 @@ where
                 feature.clone(),
                 rule.cloned(),
                 scenario.clone(),
-                event::Scenario::hook_started(HookType::Before)
-                    .with_retries(retries),
+                event::Scenario::hook_started(HookType::Before).with_retries(retries),
             ));
 
             let fut = init_world.and_then(async |mut world| {
@@ -1485,18 +1442,15 @@ where
                         feature.clone(),
                         rule.cloned(),
                         scenario.clone(),
-                        event::Scenario::hook_passed(HookType::Before)
-                            .with_retries(retries),
+                        event::Scenario::hook_passed(HookType::Before).with_retries(retries),
                     ));
                     Ok(Some(world))
                 }
-                Err((panic_info, world)) => {
-                    Err(ExecutionFailure::BeforeHookPanicked {
-                        world,
-                        panic_info,
-                        meta: event::Metadata::new(()),
-                    })
-                }
+                Err((panic_info, world)) => Err(ExecutionFailure::BeforeHookPanicked {
+                    world,
+                    panic_info,
+                    meta: event::Metadata::new(()),
+                }),
             }
         } else {
             Ok(None)
@@ -1533,15 +1487,14 @@ where
         self.send_event(started(step.clone()));
 
         let run = async {
-            let (step_fn, captures, loc, ctx) =
-                match self.collection.find(&step) {
-                    Ok(Some(f)) => f,
-                    Ok(None) => return Ok((None, None, world_opt)),
-                    Err(e) => {
-                        let e = event::StepError::AmbiguousMatch(e);
-                        return Err((e, None, None, world_opt));
-                    }
-                };
+            let (step_fn, captures, loc, ctx) = match self.collection.find(&step) {
+                Ok(Some(f)) => f,
+                Ok(None) => return Ok((None, None, world_opt)),
+                Err(e) => {
+                    let e = event::StepError::AmbiguousMatch(e);
+                    return Err((e, None, None, world_opt));
+                }
+            };
 
             let mut world = if let Some(w) = world_opt {
                 w
@@ -1553,9 +1506,9 @@ where
                 {
                     Ok(Ok(w)) => w,
                     Ok(Err(e)) => {
-                        let e = event::StepError::Panic(coerce_into_info(
-                            format!("failed to initialize `World`: {e}"),
-                        ));
+                        let e = event::StepError::Panic(coerce_into_info(format!(
+                            "failed to initialize `World`: {e}"
+                        )));
                         return Err((e, None, loc, None));
                     }
                     Err(e) => {
@@ -1602,17 +1555,15 @@ where
                 self.send_event(skipped(step));
                 Err(ExecutionFailure::StepSkipped(world))
             }
-            Err((err, captures, loc, world)) => {
-                Err(ExecutionFailure::StepPanicked {
-                    world,
-                    step,
-                    captures,
-                    loc,
-                    err,
-                    meta: event::Metadata::new(()),
-                    is_background,
-                })
-            }
+            Err((err, captures, loc, world)) => Err(ExecutionFailure::StepPanicked {
+                world,
+                step,
+                captures,
+                loc,
+                err,
+                meta: event::Metadata::new(()),
+                is_background,
+            }),
         }
     }
 
@@ -1653,12 +1604,8 @@ where
                         feature,
                         rule,
                         scenario,
-                        event::Scenario::hook_failed(
-                            HookType::Before,
-                            world,
-                            panic_info,
-                        )
-                        .with_retries(retries),
+                        event::Scenario::hook_failed(HookType::Before, world, panic_info)
+                            .with_retries(retries),
                     ),
                     meta,
                 );
@@ -1676,10 +1623,8 @@ where
                     feature,
                     rule,
                     scenario,
-                    event::Scenario::background_step_failed(
-                        step, captures, loc, world, error,
-                    )
-                    .with_retries(retries),
+                    event::Scenario::background_step_failed(step, captures, loc, world, error)
+                        .with_retries(retries),
                 ),
                 meta,
             ),
@@ -1696,10 +1641,8 @@ where
                     feature,
                     rule,
                     scenario,
-                    event::Scenario::step_failed(
-                        step, captures, loc, world, error,
-                    )
-                    .with_retries(retries),
+                    event::Scenario::step_failed(step, captures, loc, world, error)
+                        .with_retries(retries),
                 ),
                 meta,
             ),
@@ -1724,10 +1667,8 @@ where
         ev: event::ScenarioFinished,
         scenario_id: ScenarioId,
         #[cfg(feature = "tracing")] waiter: Option<&SpanCloseWaiter>,
-    ) -> Result<
-        (Option<W>, Option<AfterHookEventsMeta>),
-        (Option<W>, AfterHookEventsMeta, Info),
-    > {
+    ) -> Result<(Option<W>, Option<AfterHookEventsMeta>), (Option<W>, AfterHookEventsMeta, Info)>
+    {
         if let Some(hook) = self.after_hook.as_ref() {
             let fut = async {
                 (hook)(
@@ -1801,8 +1742,7 @@ where
                     feature.clone(),
                     rule.clone(),
                     scenario.clone(),
-                    event::Scenario::hook_started(HookType::After)
-                        .with_retries(retries),
+                    event::Scenario::hook_started(HookType::After).with_retries(retries),
                 ),
                 meta.started,
             );
@@ -1812,16 +1752,14 @@ where
                     feature,
                     rule,
                     scenario,
-                    event::Scenario::hook_failed(HookType::After, world, e)
-                        .with_retries(retries),
+                    event::Scenario::hook_failed(HookType::After, world, e).with_retries(retries),
                 )
             } else {
                 event::Cucumber::scenario(
                     feature,
                     rule,
                     scenario,
-                    event::Scenario::hook_passed(HookType::After)
-                        .with_retries(retries),
+                    event::Scenario::hook_passed(HookType::After).with_retries(retries),
                 )
             };
 
@@ -1861,11 +1799,7 @@ where
     ///
     /// [`Cucumber`]: event::Cucumber
     /// [`Metadata`]: event::Metadata
-    fn send_event_with_meta(
-        &self,
-        event: event::Cucumber<W>,
-        meta: event::Metadata,
-    ) {
+    fn send_event_with_meta(&self, event: event::Cucumber<W>, meta: event::Metadata) {
         // If the receiver end is dropped, then no one listens for events,
         // so we can just ignore it.
         drop(self.event_sender.unbounded_send(Ok(meta.wrap(event))));
@@ -1874,10 +1808,7 @@ where
     /// Notifies with the given [`Cucumber`] events.
     ///
     /// [`Cucumber`]: event::Cucumber
-    fn send_all_events(
-        &self,
-        events: impl IntoIterator<Item = event::Cucumber<W>>,
-    ) {
+    fn send_all_events(&self, events: impl IntoIterator<Item = event::Cucumber<W>>) {
         for v in events {
             // If the receiver end is dropped, then no one listens for events,
             // so we can just stop from here.
@@ -1932,8 +1863,7 @@ struct FinishedRulesAndFeatures {
     /// [`Feature`]: gherkin::Feature
     /// [`Rule`]: gherkin::Rule
     /// [`Scenario`]: gherkin::Scenario
-    rule_scenarios_count:
-        HashMap<(Source<gherkin::Feature>, Source<gherkin::Rule>), usize>,
+    rule_scenarios_count: HashMap<(Source<gherkin::Feature>, Source<gherkin::Rule>), usize>,
 
     /// Receiver for notifying state of [`Scenario`]s completion.
     ///
@@ -2036,9 +1966,7 @@ impl FinishedRulesAndFeatures {
     ///
     /// [`Feature`]: gherkin::Feature
     /// [`Rule`]: gherkin::Rule
-    fn finish_all_rules_and_features<W>(
-        &mut self,
-    ) -> impl Iterator<Item = event::Cucumber<W>> {
+    fn finish_all_rules_and_features<W>(&mut self) -> impl Iterator<Item = event::Cucumber<W>> {
         self.rule_scenarios_count
             .drain()
             .map(|((feat, rule), _)| event::Cucumber::rule_finished(feat, rule))
@@ -2090,9 +2018,7 @@ impl FinishedRulesAndFeatures {
         let mut started_rules = Vec::new();
         for (feat, rule) in runnable
             .iter()
-            .filter_map(|(_, feat, rule, _, _, _)| {
-                rule.clone().map(|r| (feat.clone(), r))
-            })
+            .filter_map(|(_, feat, rule, _, _, _)| rule.clone().map(|r| (feat.clone(), r)))
             .dedup()
         {
             _ = self
@@ -2169,11 +2095,7 @@ impl Features {
         retry: &RetryOptionsFn,
         cli: &Cli,
     ) where
-        Which: Fn(
-                &gherkin::Feature,
-                Option<&gherkin::Rule>,
-                &gherkin::Scenario,
-            ) -> ScenarioType
+        Which: Fn(&gherkin::Feature, Option<&gherkin::Rule>, &gherkin::Scenario) -> ScenarioType
             + 'static,
     {
         let feature = Source::new(feature);
@@ -2279,10 +2201,7 @@ impl Features {
             // Scenarios in front.
             // This is done to execute them closely to one another, so the
             // output wouldn't hang on executing other Concurrent Scenarios.
-            #[expect(
-                clippy::iter_over_hash_type,
-                reason = "order doesn't matter"
-            )]
+            #[expect(clippy::iter_over_hash_type, reason = "order doesn't matter")]
             for (which, mut values) in without_retries {
                 let old = mem::take(storage.entry(which).or_default());
                 values.extend(old);
@@ -2291,10 +2210,7 @@ impl Features {
         } else {
             // If there are no Serial Scenarios, we just extend already existing
             // Concurrent Scenarios.
-            #[expect(
-                clippy::iter_over_hash_type,
-                reason = "order doesn't matter"
-            )]
+            #[expect(clippy::iter_over_hash_type, reason = "order doesn't matter")]
             for (which, values) in without_retries {
                 storage.entry(which).or_default().extend(values);
             }
@@ -2329,9 +2245,7 @@ impl Features {
 
         let mut min_dur = None;
         let mut drain =
-            |storage: &mut Vec<(_, _, _, _, Option<WithDeadline>)>,
-             ty,
-             count: Option<usize>| {
+            |storage: &mut Vec<(_, _, _, _, Option<WithDeadline>)>, ty, count: Option<usize>| {
                 let mut i = 0;
                 let drained = storage
                     .extract_if(.., |(_, _, _, _, ret)| {
@@ -2349,16 +2263,12 @@ impl Features {
                                     true
                                 },
                                 |left| {
-                                    min_dur = min_dur
-                                        .map(|min| cmp::min(min, left))
-                                        .or(Some(left));
+                                    min_dur = min_dur.map(|min| cmp::min(min, left)).or(Some(left));
                                     false
                                 },
                             )
                     })
-                    .map(|(id, f, r, s, ret)| {
-                        (id, f, r, s, ty, ret.map(Into::into))
-                    })
+                    .map(|(id, f, r, s, ret)| (id, f, r, s, ty, ret.map(Into::into)))
                     .collect::<Vec<_>>();
                 (!drained.is_empty()).then_some(drained)
             };
@@ -2368,9 +2278,9 @@ impl Features {
             .get_mut(&Serial)
             .and_then(|storage| drain(storage, Serial, Some(1)))
             .or_else(|| {
-                guard.get_mut(&Concurrent).and_then(|storage| {
-                    drain(storage, Concurrent, max_concurrent_scenarios)
-                })
+                guard
+                    .get_mut(&Concurrent)
+                    .and_then(|storage| drain(storage, Concurrent, max_concurrent_scenarios))
             })
             .unwrap_or_default();
 
@@ -2392,8 +2302,7 @@ impl Features {
     /// [`Feature`]: gherkin::Feature
     async fn is_finished(&self, fail_fast: bool) -> bool {
         self.finished.load(Ordering::SeqCst)
-            && (fail_fast
-                || self.scenarios.lock().await.values().all(Vec::is_empty))
+            && (fail_fast || self.scenarios.lock().await.values().all(Vec::is_empty))
     }
 }
 
@@ -2499,26 +2408,22 @@ impl<W> ExecutionFailure<W> {
 
     /// Creates an [`event::ScenarioFinished`] from this [`ExecutionFailure`].
     fn get_scenario_finished_event(&self) -> event::ScenarioFinished {
-        use event::ScenarioFinished::{
-            BeforeHookFailed, StepFailed, StepSkipped,
-        };
+        use event::ScenarioFinished::{BeforeHookFailed, StepFailed, StepSkipped};
 
         match self {
-            Self::BeforeHookPanicked { panic_info, .. } => {
-                BeforeHookFailed(Arc::clone(panic_info))
-            }
+            Self::BeforeHookPanicked { panic_info, .. } => BeforeHookFailed(Arc::clone(panic_info)),
             Self::StepSkipped(_) => StepSkipped,
-            Self::StepPanicked { captures, loc, err, .. } => {
-                StepFailed(captures.clone(), *loc, err.clone())
-            }
+            Self::StepPanicked {
+                captures, loc, err, ..
+            } => StepFailed(captures.clone(), *loc, err.clone()),
         }
     }
 }
 
 #[cfg(test)]
 mod retry_options {
-    use gherkin::GherkinEnv;
     use crate::retry_duration::parse_duration;
+    use gherkin::GherkinEnv;
 
     use super::{Cli, Duration, Retries, RetryOptions};
 
@@ -2567,28 +2472,40 @@ Feature: only scenarios
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[1], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 1 },
+                    retries: Retries {
+                        current: 0,
+                        left: 1
+                    },
                     after: None,
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[2], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: None,
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[3], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 1 },
+                    retries: Retries {
+                        current: 0,
+                        left: 1
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[4], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -2609,35 +2526,50 @@ Feature: only scenarios
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[0], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: None,
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[1], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: None,
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[2], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: None,
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[3], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[4], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -2658,35 +2590,50 @@ Feature: only scenarios
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[0], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[1], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[2], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[3], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[4], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -2711,28 +2658,40 @@ Feature: only scenarios
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[1], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: None,
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[2], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: None,
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[3], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[4], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -2757,28 +2716,40 @@ Feature: only scenarios
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[1], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[2], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[3], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[4], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -2862,7 +2833,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 1 },
+                    retries: Retries {
+                        current: 0,
+                        left: 1
+                    },
                     after: None,
                 }),
             );
@@ -2874,7 +2848,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: None,
                 }),
             );
@@ -2886,7 +2863,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 1 },
+                    retries: Retries {
+                        current: 0,
+                        left: 1
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
@@ -2898,7 +2878,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -2910,7 +2893,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 3 },
+                    retries: Retries {
+                        current: 0,
+                        left: 3
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -2922,7 +2908,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 1 },
+                    retries: Retries {
+                        current: 0,
+                        left: 1
+                    },
                     after: None,
                 }),
             );
@@ -2934,7 +2923,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: None,
                 }),
             );
@@ -2946,7 +2938,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 1 },
+                    retries: Retries {
+                        current: 0,
+                        left: 1
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
@@ -2958,7 +2953,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -2993,7 +2991,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -3005,7 +3006,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -3017,7 +3021,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
@@ -3029,7 +3036,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -3041,7 +3051,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 3 },
+                    retries: Retries {
+                        current: 0,
+                        left: 3
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -3053,7 +3066,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -3065,7 +3081,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -3077,7 +3096,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
@@ -3089,7 +3111,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -3179,35 +3204,50 @@ Feature: only scenarios
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[0], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 8 },
+                    retries: Retries {
+                        current: 0,
+                        left: 8
+                    },
                     after: None,
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[1], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 1 },
+                    retries: Retries {
+                        current: 0,
+                        left: 1
+                    },
                     after: None,
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[2], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: None,
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[3], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 1 },
+                    retries: Retries {
+                        current: 0,
+                        left: 1
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[4], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -3219,7 +3259,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 8 },
+                    retries: Retries {
+                        current: 0,
+                        left: 8
+                    },
                     after: None,
                 }),
             );
@@ -3231,7 +3274,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 1 },
+                    retries: Retries {
+                        current: 0,
+                        left: 1
+                    },
                     after: None,
                 }),
             );
@@ -3243,7 +3289,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: None,
                 }),
             );
@@ -3255,7 +3304,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 1 },
+                    retries: Retries {
+                        current: 0,
+                        left: 1
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
@@ -3267,7 +3319,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -3279,7 +3334,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 3 },
+                    retries: Retries {
+                        current: 0,
+                        left: 3
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -3291,7 +3349,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 1 },
+                    retries: Retries {
+                        current: 0,
+                        left: 1
+                    },
                     after: None,
                 }),
             );
@@ -3303,7 +3364,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: None,
                 }),
             );
@@ -3315,7 +3379,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 1 },
+                    retries: Retries {
+                        current: 0,
+                        left: 1
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
@@ -3327,7 +3394,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -3348,35 +3418,50 @@ Feature: only scenarios
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[0], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 8 },
+                    retries: Retries {
+                        current: 0,
+                        left: 8
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[1], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[2], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[3], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
             assert_eq!(
                 RetryOptions::parse_from_tags(&f, None, &f.scenarios[4], &cli),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -3388,7 +3473,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 8 },
+                    retries: Retries {
+                        current: 0,
+                        left: 8
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -3400,7 +3488,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -3412,7 +3503,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -3424,7 +3518,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
@@ -3436,7 +3533,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
@@ -3448,7 +3548,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 3 },
+                    retries: Retries {
+                        current: 0,
+                        left: 3
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -3460,7 +3563,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -3472,7 +3578,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(5)),
                 }),
             );
@@ -3484,7 +3593,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 7 },
+                    retries: Retries {
+                        current: 0,
+                        left: 7
+                    },
                     after: Some(Duration::from_secs(3)),
                 }),
             );
@@ -3496,7 +3608,10 @@ Feature: only scenarios
                     &cli
                 ),
                 Some(RetryOptions {
-                    retries: Retries { current: 0, left: 5 },
+                    retries: Retries {
+                        current: 0,
+                        left: 5
+                    },
                     after: Some(Duration::from_secs(15)),
                 }),
             );
