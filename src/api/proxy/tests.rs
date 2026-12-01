@@ -69,6 +69,7 @@ mod shutdown_durability;
 mod soonest_reset;
 mod source_r2;
 mod sse_delivery;
+mod stage_observation;
 mod supplier_quota;
 mod upstream_error_details;
 
@@ -898,15 +899,40 @@ async fn response_usage_fixture_with_uri_contract_driver_model_config_and_creden
     public_model: &str,
     options: ResponseUsageFixtureOptions,
 ) -> CodexRouteFixture {
+    response_usage_fixture_on_database(
+        label,
+        upstream_uri,
+        input_token_overhead_ceiling,
+        stream_usage_contract,
+        driver,
+        public_model,
+        options,
+        None,
+    )
+    .await
+}
+
+async fn response_usage_fixture_on_database(
+    label: &str,
+    upstream_uri: String,
+    input_token_overhead_ceiling: i64,
+    stream_usage_contract: Option<&str>,
+    driver: &str,
+    public_model: &str,
+    options: ResponseUsageFixtureOptions,
+    database_url: Option<String>,
+) -> CodexRouteFixture {
     let directory = tempfile::tempdir().unwrap();
     let archive_path = directory.path().join("archive");
-    let database_url = crate::db::Database::sqlite_database_url(&format!(
-        "sqlite://{}?mode=rwc",
-        directory
-            .path()
-            .join(format!("compatibility-{label}.db"))
-            .display()
-    ));
+    let database_url = database_url.unwrap_or_else(|| {
+        crate::db::Database::sqlite_database_url(&format!(
+            "sqlite://{}?mode=rwc",
+            directory
+                .path()
+                .join(format!("compatibility-{label}.db"))
+                .display()
+        ))
+    });
     let mut config = Config::for_test(database_url.clone());
     config.archive_backend = ArchiveBackend::Filesystem;
     config.archive_path = Some(archive_path.display().to_string());

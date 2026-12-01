@@ -133,6 +133,18 @@ async fn assert_in_flight_stage_contract(database_url: &str) {
             .await
             .is_err()
     );
+    for late in ["upstream_response_body", "upstream_response_headers"] {
+        database
+            .record_proxy_in_flight_stage(
+                request_id,
+                key.tenant_id,
+                key.key_id,
+                reservation.id,
+                late,
+            )
+            .await
+            .unwrap();
+    }
     let unchanged: Option<String> =
         sqlx::query_scalar("SELECT in_flight_stage FROM request_records WHERE id = $1")
             .bind(request_id.to_string())
