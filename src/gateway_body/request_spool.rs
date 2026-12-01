@@ -68,11 +68,12 @@ pub(crate) fn source_request_id(locator: &str) -> Option<uuid::Uuid> {
 
 pub(crate) fn source_retry_delay(id: uuid::Uuid, failures: &mut u32) -> std::time::Duration {
     *failures = failures.saturating_add(1);
-    // Keep the spread at the ceiling too: clamping the entire delay would
-    // make every long-running retry wake at exactly the same interval.
-    let delay = crate::archive_staging::cleanup_backoff_with_jitter(id, *failures);
-    let ceiling = 24_000 + (id.as_u128() % 6_001) as i64;
-    std::time::Duration::from_millis(delay.min(ceiling) as u64)
+    // Mix all UUID bits (including a v7 ID's random suffix), and cap the
+    // base before jitter so long-running retries continue to stagger.
+    let hash = blake3::hash(id.as_bytes());
+    let sample = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap());
+    let base = crate::archive_staging::cleanup_backoff_millis(*failures).min(24_000) as u64;
+    std::time::Duration::from_millis(base + sample % (base / 4 + 1))
 }
 
 #[derive(Clone)]
@@ -1263,28 +1264,18 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                         (permit, settlement)
                     };
                     let (wrote, (permit, settlement)) = tokio::join!(lease, handoff);
-                    if let (Some(_permit), Some(wrote)) = (permit, wrote) {
-                        if wrote {
-                            database
-                                .complete_uploaded_request_source(
-                                    identity,
-                                    &key,
-                                    source.length,
-                                    source.digest,
-                                    settlement.expect("uploaded source has a publication outcome"),
-                                )
-                                .await;
-                        } else {
-                            database
-                                .complete_request_source(
-                                    identity,
-                                    &key,
-                                    source.length,
-                                    source.digest,
-                                    false,
-                                )
-                                .await;
-                        }
+                    if let (Some(permit), Some(wrote)) = (permit, wrote) {
+                        debug_assert_eq!(wrote, settlement.is_some());
+                        database
+                            .finish_request_source_metadata(
+                                identity,
+                                &key,
+                                source.length,
+                                source.digest,
+                                settlement,
+                                permit,
+                            )
+                            .await;
                     }
                     break;
                 }
@@ -1347,10 +1338,20 @@ mod tests {
         let first = source_retry_delay(id, &mut failures);
         let second = source_retry_delay(id, &mut failures);
         assert!(first < second);
+        let spread = |failures: u32| {
+            (0..64)
+                .map(|suffix| {
+                    let mut count = failures;
+                    source_retry_delay(uuid::Uuid::from_u128(id.as_u128() + suffix), &mut count)
+                })
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        };
+        assert!(spread(0) > 32);
+        assert!(spread(u32::MAX) > 32);
         let mut failures = u32::MAX;
         let capped = source_retry_delay(id, &mut failures);
         assert!(second < capped && capped <= std::time::Duration::from_secs(30));
-        assert_ne!(capped, source_retry_delay(uuid::Uuid::nil(), &mut failures));
         assert_eq!(failures, u32::MAX);
     }
 

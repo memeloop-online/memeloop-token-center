@@ -7,6 +7,7 @@ use std::{
 };
 
 use super::request_pool::RequestPool as AnyPool;
+use crate::gateway_body::request_spool::source_retry_delay;
 #[cfg(test)]
 use bytes::Bytes;
 use sqlx::{Row, any::AnyPoolOptions};
@@ -43,6 +44,7 @@ tokio::task_local! {
 pub(super) struct GatewayPersistence {
     pub(super) pool: AnyPool,
     slots: Arc<Semaphore>,
+    source_completions: Arc<crate::proxy_lifecycle::ProxyLifecycleCounter>,
     bytes: Arc<Semaphore>,
     #[cfg(test)]
     writer: Arc<Semaphore>,
@@ -110,6 +112,7 @@ impl GatewayPersistence {
         Ok(Self {
             pool,
             slots: Arc::new(Semaphore::new(TASK_LIMIT)),
+            source_completions: Arc::default(),
             bytes: Arc::new(Semaphore::new(BYTE_LIMIT)),
             #[cfg(test)]
             writer: Arc::new(Semaphore::new(1)),
@@ -232,6 +235,7 @@ impl Database {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn complete_request_source(
         &self,
         identity: ArchiveSpoolIdentity,
@@ -244,33 +248,55 @@ impl Database {
             let (_, settlement) = self
                 .publish_request_source(identity, locator, length, digest)
                 .await;
-            self.complete_uploaded_request_source(identity, locator, length, digest, settlement)
-                .await;
+            self.finish_request_source_metadata(
+                identity,
+                locator,
+                length,
+                digest,
+                Some(settlement),
+                self.request_source_completion().await,
+            )
+            .await;
             return;
         }
-        self.complete_request_source_state(identity, locator, length, digest, success, false)
-            .await;
+        self.finish_request_source_metadata(
+            identity,
+            locator,
+            length,
+            digest,
+            None,
+            self.request_source_completion().await,
+        )
+        .await;
     }
 
     /// A successful object-store Put is independent of the staging write lease.
     /// Recover its metadata without granting a fenced writer a new write lease.
-    pub(crate) async fn complete_uploaded_request_source(
+    pub(crate) async fn finish_request_source_metadata(
         &self,
         identity: ArchiveSpoolIdentity,
         locator: &str,
         length: usize,
         digest: [u8; 32],
-        settlement: crate::archive::RawPublicationSettlement,
+        settlement: Option<crate::archive::RawPublicationSettlement>,
+        permit: OwnedSemaphorePermit,
     ) {
         if matches!(
             settlement,
-            crate::archive::RawPublicationSettlement::Retired { .. }
+            Some(crate::archive::RawPublicationSettlement::Retired { .. })
         ) {
-            self.complete_retired_request_source(identity, locator, length, digest)
+            self.complete_retired_request_source(identity, locator, length, digest, permit)
                 .await;
         } else {
-            self.complete_request_source_state(identity, locator, length, digest, true, true)
-                .await;
+            self.complete_request_source_state(
+                identity,
+                locator,
+                length,
+                digest,
+                settlement.is_some(),
+                permit,
+            )
+            .await;
         }
     }
 
@@ -282,10 +308,12 @@ impl Database {
         locator: &str,
         length: usize,
         digest: [u8; 32],
+        mut permit: OwnedSemaphorePermit,
     ) {
         let mut database = self.clone();
         database.pool = self.gateway_persistence.pool.clone();
         database.pool_role = "gateway_archive";
+        let mut failures = 0;
         loop {
             match database
                 .retire_request_source_metadata(identity, locator, length, digest)
@@ -293,8 +321,11 @@ impl Database {
             {
                 Ok(_) => return,
                 Err(error) => {
+                    drop(permit);
                     tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "retired source metadata retained for retry");
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures))
+                        .await;
+                    permit = self.request_source_completion().await;
                 }
             }
         }
@@ -365,17 +396,20 @@ impl Database {
         length: usize,
         digest: [u8; 32],
         success: bool,
-        recovery: bool,
+        mut permit: OwnedSemaphorePermit,
     ) {
+        let mut failures = 0;
         loop {
             if self
-                .persist_request_source(identity, locator, length, digest, Some(success), recovery)
+                .persist_request_source(identity, locator, length, digest, Some(success), success)
                 .await
                 .is_some()
             {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(permit);
+            tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
+            permit = self.request_source_completion().await;
         }
     }
 
@@ -453,10 +487,7 @@ impl Database {
             if let Ok(publication) = persisted {
                 return publication;
             }
-            let delay = crate::gateway_body::request_spool::source_retry_delay(
-                identity.request_id,
-                &mut failures,
-            );
+            let delay = source_retry_delay(identity.request_id, &mut failures);
             tracing::warn!(request_id = %identity.request_id, failures, retry_ms = delay.as_millis() as u64, "request object publication retained for retry");
             tokio::time::sleep(delay).await;
         }
@@ -470,6 +501,7 @@ impl Database {
         digest: [u8; 32],
         mut outcome: tokio::sync::watch::Receiver<Option<bool>>,
     ) -> Option<bool> {
+        let mut failures = 0;
         loop {
             if let Some(success) = *outcome.borrow_and_update() {
                 return Some(success);
@@ -488,10 +520,13 @@ impl Database {
             };
             let delay = match persisted {
                 Some(false) => return None,
-                Some(true) => Duration::from_millis(
-                    crate::archive_staging::ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS as u64,
-                ),
-                None => Duration::from_millis(250),
+                Some(true) => {
+                    failures = 0;
+                    Duration::from_millis(
+                        crate::archive_staging::ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS as u64,
+                    )
+                }
+                None => source_retry_delay(identity.request_id, &mut failures),
             };
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
@@ -558,6 +593,10 @@ impl Database {
     }
 
     pub(crate) async fn drain_gateway_persistence(&self) {
+        self.gateway_persistence
+            .source_completions
+            .wait_for_idle()
+            .await;
         let _accepted = self
             .gateway_persistence
             .slots
@@ -584,7 +623,9 @@ impl Database {
         success: bool,
     ) {
         let database = self.clone();
+        let activity = self.gateway_persistence.source_completions.start();
         tokio::spawn(async move {
+            let _activity = activity;
             let settlement = if success {
                 Some(
                     database
@@ -603,26 +644,16 @@ impl Database {
             } else {
                 database.try_request_source_completion()
             };
-            let Some(_permit) = permit else {
+            let Some(permit) = permit else {
                 // Published raw roots are independently discoverable. A retired
                 // source instead keeps this background completion responsibility.
                 return;
             };
-            if success {
-                database
-                    .complete_uploaded_request_source(
-                        identity,
-                        &locator,
-                        length,
-                        digest,
-                        settlement.expect("successful source has a publication outcome"),
-                    )
-                    .await;
-            } else {
-                database
-                    .complete_request_source(identity, &locator, length, digest, false)
-                    .await;
-            }
+            database
+                .finish_request_source_metadata(
+                    identity, &locator, length, digest, settlement, permit,
+                )
+                .await;
         });
     }
 

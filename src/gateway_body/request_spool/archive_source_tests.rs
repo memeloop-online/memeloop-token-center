@@ -195,8 +195,14 @@ async fn late_request_capture_retires_source_metadata_without_rebinding_after_co
     // Replay a source completion whose SQL actually committed but lost its ACK.
     sqlx::query("INSERT INTO request_archive_spools (request_id,tenant_id,reservation_id,state,next_attempt_at,created_at,updated_at,expires_at,body_byte_count,body_blake3) VALUES ($1,$2,$3,'capturing',1,1,1,9223372036854775807,$4,$5)")
         .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(identity.reservation_id.to_string()).bind(body.len() as i64).bind(blake3::hash(&body).to_hex().to_string()).execute(&pool).await.unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(5),
+    let first_slot = database.request_source_completion().await;
+    let mut other_slots = Vec::new();
+    while let Some(slot) = database.try_request_source_completion() {
+        other_slots.push(slot);
+    }
+    drop(first_slot);
+    let replay = tokio::time::timeout(
+        Duration::from_secs(10),
         Database::with_semantic_coverage_fault(
             "retired_request_source_committed",
             database.complete_request_source(
@@ -207,9 +213,29 @@ async fn late_request_capture_retires_source_metadata_without_rebinding_after_co
                 true,
             ),
         ),
-    )
-    .await
-    .unwrap();
+    );
+    let observe_retry = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM request_archive_spools WHERE request_id=$1",
+            )
+            .bind(identity.request_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if count == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // The lost ACK is retried, but another task can take the only slot
+        // while the completion waits for its first (at least 5s) retry.
+        drop(database.request_source_completion().await);
+    });
+    let (replayed, observed) = tokio::join!(replay, observe_retry);
+    observed.expect("sleeping metadata retry must release its SQL admission");
+    replayed.unwrap();
+    drop(other_slots);
     database
         .complete_request_source(
             identity,
