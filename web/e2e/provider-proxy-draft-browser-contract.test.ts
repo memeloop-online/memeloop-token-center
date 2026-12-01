@@ -419,7 +419,7 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
       let deletionMode: 'failed' | 'ready' | 'late' = 'failed';
       let releaseDelete: (() => void) | undefined;
       let deleteStarted: (() => void) | undefined;
-      const account = (id: string, tenant: string) => ({ id, tenant_external_id: tenant, name: id === firstId ? 'Primary account' : 'Second account', driver: 'http-json', auth_kind: 'api_key', connection_method: 'api_key', credential_generation: 7, credential_expires_at: null, status: 'active', can_rotate: false, can_reauthorize: false, can_refresh: false, route_count: 0, config: {}, created_at: 1, updated_at: 2 });
+      const account = (id: string, tenant: string) => ({ id, tenant_external_id: tenant, name: id === firstId ? 'Primary account' : 'Second account', driver: 'http-json', auth_kind: 'api_key', connection_method: 'api_key', credential_generation: 7, credential_expires_at: null, status: 'active', can_rotate: false, can_reauthorize: false, can_refresh: false, route_count: 0, config: {}, created_at: id === firstId ? 2 : 1, updated_at: 2 });
       await page.route('**/*', async route => {
         const request = route.request(); const url = new URL(request.url());
         assert.equal(url.origin, origin, 'deletion contracts only use the isolated fixture');
@@ -523,7 +523,7 @@ test('account workspace returns without retained details, shares list tracks and
         { id: `account-${tenant}`, tenant_id: `tenant-${tenant}`, tenant_external_id: tenant, name: 'Short account', driver: 'http-json', auth_kind: 'api_key', connection_method: 'api_key', credential_generation: 1, credential_expires_at: null, status: 'active', can_rotate: true, can_reauthorize: false, can_refresh: false, route_count: 1234, config: { base_url: 'https://provider.example.invalid' }, created_at: 1, updated_at: 2 },
         { id: `expired-${tenant}`, oauth_refresh: { credential_generation: 1, access_state: 'expired', refresh_state: 'reauthorization_required', failure_class: null, reauthorization_required: true, automatic_refresh_paused: false, allowed_actions: ['reauthorize'] }, tenant_id: `tenant-${tenant}`, tenant_external_id: tenant, name: 'Long account name 中文账号名称 '.repeat(5), driver: 'kimi-oauth', auth_kind: 'oauth', connection_method: 'oauth', credential_generation: 1, credential_expires_at: 1, status: 'active', can_rotate: false, can_reauthorize: true, can_refresh: true, route_count: 0, config: {}, created_at: 1, updated_at: 2 },
         { id: `retired-${tenant}`, tenant_id: `tenant-${tenant}`, tenant_external_id: tenant, name: 'VeryLongUnbrokenAccountName'.repeat(6), driver: 'retired-fixture', auth_kind: 'api_key', connection_method: 'api_key', credential_generation: 1, credential_expires_at: null, status: 'active', can_rotate: false, can_reauthorize: false, can_refresh: false, route_count: 99, config: {}, created_at: 1, updated_at: 2 },
-      ];
+      ].map((account, index) => ({ ...account, created_at: 2 - index }));
       let state: 'normal' | 'empty' | 'denied' | 'slow' = 'normal';
       let releaseRead: (() => void) | undefined;
       let releaseSave: (() => void) | undefined;
