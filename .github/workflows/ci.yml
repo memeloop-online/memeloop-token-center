@@ -367,7 +367,9 @@ jobs:
       - name: Run the signed model-guard through the real host
         env:
           MTC_MODEL_GUARD_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-model-guard
-        run: cargo test --locked --all-features --test plugin_product signed_model_guard_denies_only_configured_models -- --ignored
+        run: |
+          cargo test --locked --all-features --test plugin_product signed_model_guard_denies_only_configured_models -- --ignored
+          cargo test --locked --all-features --test first_party_model_guard -- --ignored
       - name: Verify default plugin loader compatibility without revision feature
         run: cargo test --locked --no-default-features --test plugin_product loader_feature_boundary
       - name: Verify reset-credit worker, authorization and durable recovery on both databases
