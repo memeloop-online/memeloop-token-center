@@ -14,6 +14,26 @@ pub fn unix_millis() -> i64 {
 }
 
 /// A UTC calendar day; never a database driver date parameter.
+pub(crate) fn parse_rfc3339_millis(value: &str) -> Option<i64> {
+    parse_millis(value, &::time::format_description::well_known::Rfc3339)
+}
+
+pub(crate) fn parse_rfc2822_millis(value: &str) -> Option<i64> {
+    parse_millis(value, &::time::format_description::well_known::Rfc2822)
+}
+
+fn parse_millis(value: &str, format: &impl ::time::parsing::Parsable) -> Option<i64> {
+    let value = ::time::OffsetDateTime::parse(value, format).ok()?;
+    i64::try_from(value.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
+}
+
+pub(crate) fn format_rfc3339_millis(value: i64) -> Option<String> {
+    ::time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(value) * 1_000_000)
+        .ok()?
+        .format(&::time::format_description::well_known::Rfc3339)
+        .ok()
+}
+
 pub type UtcDay = ::time::Date;
 
 pub(crate) fn utc_day_from_millis(millis: i64) -> Option<UtcDay> {

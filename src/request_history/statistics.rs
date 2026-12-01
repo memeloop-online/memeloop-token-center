@@ -135,10 +135,9 @@ impl StatisticsAccumulator {
             .entry(payload["model"].as_str().unwrap_or_default().into())
             .or_default()
             .accumulate(snapshot)?;
-        let day = chrono::DateTime::from_timestamp_millis(snapshot.identity.created_at)
-            .ok_or(HistoryError::Invalid("statistics date"))?
-            .format("%Y-%m-%d")
-            .to_string();
+        let day =
+            crate::db::format_legacy_stats_day(snapshot.identity.created_at.div_euclid(86_400_000))
+                .ok_or(HistoryError::Invalid("statistics date"))?;
         self.days.entry(day).or_default().accumulate(snapshot)?;
         if let Some(error) = payload["error_code"]
             .as_str()
