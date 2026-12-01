@@ -550,6 +550,27 @@ mod exact_read_tests {
                 .unwrap(),
             None
         );
+        let fixed = archive
+            .semantic_manifest_at_verified_reference(&prepared)
+            .await
+            .unwrap();
+        assert_eq!(fixed.revision, manifest.revision);
+        let mut wrong = prepared.clone();
+        wrong.request_id = Uuid::now_v7();
+        assert!(
+            archive
+                .semantic_manifest_at_verified_reference(&wrong)
+                .await
+                .is_err()
+        );
+        wrong = prepared.clone();
+        wrong.tenant_id = Uuid::now_v7();
+        assert!(
+            archive
+                .semantic_manifest_at_verified_reference(&wrong)
+                .await
+                .is_err()
+        );
         let published = archive.publish_semantic_manifest(&manifest).await.unwrap();
         assert_eq!(published, prepared);
         assert_eq!(

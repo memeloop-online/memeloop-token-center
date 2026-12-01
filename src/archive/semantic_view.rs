@@ -49,15 +49,36 @@ impl ArchiveStore {
             return Err(AppError::storage("semantic_publication_identity_mismatch"));
         }
         let manifest = self
-            .get_semantic_manifest_streamed(tenant, &publication.manifest)
+            .semantic_manifest_at_verified_reference(&publication)
             .await?;
-        if manifest.request_id != request
-            || manifest.revision != revision
+        Ok((publication, manifest))
+    }
+
+    /// The caller must authorize this anchor against the active SQL receipt.
+    /// Unlike discovery, this does not read or require a normal publication root.
+    pub(crate) async fn semantic_manifest_at_verified_reference(
+        &self,
+        publication: &SemanticPublication,
+    ) -> Result<SemanticManifestV2, AppError> {
+        if publication.format_version != 2
+            || publication.revision == 0
+            || publication.projection_version == 0
+        {
+            return Err(AppError::storage("semantic_publication_identity_mismatch"));
+        }
+        publication
+            .manifest
+            .validate_tenant(publication.tenant_id)?;
+        let manifest = self
+            .get_semantic_manifest_streamed(publication.tenant_id, &publication.manifest)
+            .await?;
+        if manifest.request_id != publication.request_id
+            || manifest.revision != publication.revision
             || manifest.projection_version != publication.projection_version
         {
             return Err(AppError::storage("semantic_publication_identity_mismatch"));
         }
-        Ok((publication, manifest))
+        Ok(manifest)
     }
 
     pub(crate) async fn published_semantic_revision(
