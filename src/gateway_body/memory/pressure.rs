@@ -323,7 +323,11 @@ mod tests {
                 }
                 "projection" => {
                     let permit = required
-                        .reserve_conversation_projection(2 * 64 * 1024, 1)
+                        .reserve_conversation_projection(
+                            2 * 64 * 1024,
+                            1,
+                            tokio::time::Instant::now(),
+                        )
                         .unwrap();
                     drop(permit);
                 }
