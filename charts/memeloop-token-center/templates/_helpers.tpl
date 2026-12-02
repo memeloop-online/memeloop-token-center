@@ -43,6 +43,8 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
 {{- define "memeloop-token-center.env" -}}
+{{- $role := .role -}}
+{{- with .root -}}
 - name: MTC_DATABASE_URL
   valueFrom:
     secretKeyRef:
@@ -138,6 +140,30 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if .Values.plugins.enabled }}
 - name: MTC_PLUGIN_DIR
   value: {{ .Values.plugins.mountPath | quote }}
+{{- end }}
+{{- if .Values.history.enabled }}
+- name: MTC_REQUEST_HISTORY_URL
+  value: {{ required "history.url is required when enabled" .Values.history.url | quote }}
+- name: MTC_REQUEST_HISTORY_DATABASE
+  value: {{ required "history.database is required when enabled" .Values.history.database | quote }}
+{{- $credentials := list "reader" }}
+{{- if eq $role "worker" }}{{- $credentials = list "writer" }}{{- end }}
+{{- if eq $role "all" }}{{- $credentials = list "reader" "writer" }}{{- end }}
+{{- range $kind := $credentials }}
+{{- $credential := index $.root.Values.history $kind }}
+{{- $secret := required (printf "history.%s.existingSecret is required for role %s" $kind $role) $credential.existingSecret }}
+- name: {{ printf "MTC_REQUEST_HISTORY_%s_USER" (upper $kind) }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret | quote }}
+      key: {{ required (printf "history.%s.userKey is required for role %s" $kind $role) $credential.userKey | quote }}
+- name: {{ printf "MTC_REQUEST_HISTORY_%s_PASSWORD" (upper $kind) }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret | quote }}
+      key: {{ required (printf "history.%s.passwordKey is required for role %s" $kind $role) $credential.passwordKey | quote }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end -}}
 

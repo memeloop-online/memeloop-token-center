@@ -24,6 +24,54 @@ const runtimeFlags = [
   '--set', 'plugins.runtimeInventory.registrySecrets[0].keys[1]=password',
 ];
 
+test('history credentials follow deployed roles without generic or admin fallback', () => {
+  const render = (flags: string[] = []): any[] => parseAllDocuments(run(helm, ['template', 'history-test', chart, ...flags])).map(document => document.toJSON()).filter(Boolean);
+  const deployments = (documents: any[]) => documents.filter(document => document.kind === 'Deployment');
+  const historyEnv = (container: any) => (container.env ?? []).filter((entry: any) => entry.name.startsWith('MTC_REQUEST_HISTORY_'));
+  for (const document of deployments(render())) {
+    for (const container of [...document.spec.template.spec.containers, ...(document.spec.template.spec.initContainers ?? [])]) {
+      assert.deepEqual(historyEnv(container), []);
+    }
+  }
+  const common = ['--set', 'history.enabled=true', '--set', 'history.url=https://history.example.invalid:8443', '--set', 'history.database=history'];
+  const credential = (kind: string) => ['--set', `history.${kind}.existingSecret=${kind}-credentials`, '--set', `history.${kind}.userKey=username`, '--set', `history.${kind}.passwordKey=password`];
+  const roles = ['gateway', 'control', 'worker', 'all'];
+  for (const role of roles) {
+    const flags = [...common, ...roles.flatMap(name => ['--set', `roles.${name}.enabled=${name === role}`])];
+    const kinds = role === 'all' ? ['reader', 'writer'] : [role === 'worker' ? 'writer' : 'reader'];
+    const complete = [...flags, ...kinds.flatMap(credential)];
+    const documents = render(complete);
+    const deployment = deployments(documents)[0];
+    const environment = historyEnv(deployment.spec.template.spec.containers[0]);
+    assert.deepEqual(environment.map((entry: any) => entry.name).sort(), [
+      'MTC_REQUEST_HISTORY_URL', 'MTC_REQUEST_HISTORY_DATABASE',
+      ...kinds.flatMap(kind => [`MTC_REQUEST_HISTORY_${kind.toUpperCase()}_USER`, `MTC_REQUEST_HISTORY_${kind.toUpperCase()}_PASSWORD`]),
+    ].sort());
+    for (const kind of kinds) {
+      const user = environment.find((entry: any) => entry.name === `MTC_REQUEST_HISTORY_${kind.toUpperCase()}_USER`);
+      const password = environment.find((entry: any) => entry.name === `MTC_REQUEST_HISTORY_${kind.toUpperCase()}_PASSWORD`);
+      assert.deepEqual(user.valueFrom.secretKeyRef, { name: `${kind}-credentials`, key: 'username' });
+      assert.deepEqual(password.valueFrom.secretKeyRef, { name: `${kind}-credentials`, key: 'password' });
+      for (const field of ['existingSecret', 'userKey', 'passwordKey']) {
+        assert.throws(() => render([...complete, '--set', `history.${kind}.${field}=`]));
+      }
+    }
+    for (const field of ['url', 'database']) {
+      assert.throws(() => render([...complete, '--set', `history.${field}=`]));
+    }
+    assert.throws(() => render([...complete, '--set', 'history.url=not-an-http-url']));
+    for (const document of documents) {
+      const spec = document.kind === 'Job' ? document.spec.template.spec : document.kind === 'Deployment' ? document.spec.template.spec : null;
+      if (!spec) continue;
+      for (const init of spec.initContainers ?? []) assert.deepEqual(historyEnv(init), []);
+      if (document.kind === 'Job') for (const container of spec.containers) assert.deepEqual(historyEnv(container), []);
+      for (const container of spec.containers) {
+        assert.equal((container.env ?? []).some((entry: any) => /^MTC_REQUEST_HISTORY_(ADMIN_|USER$|PASSWORD$)/.test(entry.name)), false);
+      }
+    }
+  }
+});
+
 test('dedicated RustFS is isolated and archive routing requires explicit cutover', () => {
   const render = (flags: string[] = []): any[] => parseAllDocuments(run(helm, ['template', 'rustfs-test', chart, '--namespace', 'token-center', ...flags])).map(document => document.toJSON()).filter(Boolean);
   const flags = ['--values', join(chart, 'values-rustfs-test.yaml')];

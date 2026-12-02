@@ -31,6 +31,21 @@ rustfs:
   tolerations: []
   affinity: {}
 
+# Existing ClickHouse service; credentials are role-specific Secret references.
+# This does not select the database history mode or provision ClickHouse.
+history:
+  enabled: false
+  url: ""
+  database: ""
+  reader:
+    existingSecret: ""
+    userKey: ""
+    passwordKey: ""
+  writer:
+    existingSecret: ""
+    userKey: ""
+    passwordKey: ""
+
 imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""

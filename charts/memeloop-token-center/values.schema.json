@@ -29,6 +29,92 @@
     "serviceMonitor"
   ],
   "properties": {
+    "history": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "url",
+        "database",
+        "reader",
+        "writer"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": "string"
+        },
+        "database": {
+          "type": "string"
+        },
+        "reader": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "existingSecret",
+            "userKey",
+            "passwordKey"
+          ],
+          "properties": {
+            "existingSecret": {
+              "type": "string"
+            },
+            "userKey": {
+              "type": "string"
+            },
+            "passwordKey": {
+              "type": "string"
+            }
+          }
+        },
+        "writer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "existingSecret",
+            "userKey",
+            "passwordKey"
+          ],
+          "properties": {
+            "existingSecret": {
+              "type": "string"
+            },
+            "userKey": {
+              "type": "string"
+            },
+            "passwordKey": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "url": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^https?://"
+              },
+              "database": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      ]
+    },
     "rustfs": {
       "type": "object",
       "additionalProperties": false,
