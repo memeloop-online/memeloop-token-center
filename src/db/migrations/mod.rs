@@ -2247,7 +2247,7 @@ async fn remove_post153_fixture_schema(database: &Database) {
         .execute(&database.pool)
         .await
         .unwrap();
-    let import_guards: &[&str] = if matches!(database.backend, DatabaseBackend::PostgreSql) {
+    let import_guards: &[&'static str] = if matches!(database.backend, DatabaseBackend::PostgreSql) {
         &[
             "DROP TRIGGER request_locator_exact_import_guard ON request_record_locators",
             "DROP TRIGGER unlinked_exact_import_insert_guard ON session_archive_unlinked_requests",
@@ -2262,7 +2262,7 @@ async fn remove_post153_fixture_schema(database: &Database) {
             "DROP TRIGGER unlinked_exact_import_update_guard",
         ]
     };
-    for statement in import_guards {
+    for &statement in import_guards {
         sqlx::query(statement)
             .execute(&database.pool)
             .await
