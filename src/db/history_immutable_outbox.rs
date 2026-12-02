@@ -385,6 +385,7 @@ pub(super) async fn source_archive_envelope_in_transaction(
     Ok((history_identity, envelope))
 }
 
+#[cfg(test)]
 pub(super) async fn capture_event_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     event_id: &str,
@@ -634,21 +635,6 @@ impl Database {
 
     /// Materialize stable archive metadata after SQL snapshot capture. This
     /// shared path keeps baseline and ordinary delivery byte/hash compatible.
-    pub(crate) async fn history_materialize_envelope(
-        &self,
-        envelope: &Value,
-        identity: crate::request_history::HistoryIdentity,
-        revision: i64,
-    ) -> Result<crate::request_history::HistorySnapshot, crate::request_history::HistoryError> {
-        self.history_materialize_envelope_with_batch(
-            envelope,
-            identity,
-            revision,
-            &mut SummaryBatch::default(),
-        )
-        .await
-    }
-
     pub(crate) async fn history_materialize_envelope_with_batch(
         &self,
         envelope: &Value,
@@ -741,6 +727,7 @@ impl Database {
     /// Transfer a bounded journal page to immutable envelopes while locking the
     /// existing revision fence. Source triggers cannot commit a newer revision
     /// halfway through this SQL-only capture.
+    #[cfg(test)]
     pub(crate) async fn history_capture_pending(&self, page_size: i64) -> Result<(), AppError> {
         self.history_capture_pending_scoped(page_size, None, None)
             .await
@@ -879,6 +866,7 @@ impl Database {
 
     /// Resolve immutable object identities only after the producer committed.
     /// Once resolved, delivery bytes are frozen for retries and exact ACK.
+    #[cfg(test)]
     pub(crate) async fn history_immutable_pending(
         &self,
         page_size: i64,

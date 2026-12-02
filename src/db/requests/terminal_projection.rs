@@ -167,7 +167,7 @@ impl Database {
             .bind(limit)
             .fetch_all(&mut *transaction)
             .await
-            .map_err(|error| {
+            .inspect_err(|error| {
                 let sqlstate = error.as_database_error().and_then(|db| db.code());
                 let sqlstate = sqlstate.as_deref().filter(|code| {
                     code.len() == 5
@@ -176,7 +176,6 @@ impl Database {
                             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
                 });
                 tracing::error!(sqlstate, "terminal projection claim database failure");
-                error
             })?;
         transaction.commit().await?;
         rows.into_iter()

@@ -1652,6 +1652,7 @@ impl Database {
         .map_err(Into::into)
     }
 
+    #[cfg(test)]
     async fn record_conversation_observation_with_snapshot_in_transaction(
         &self,
         transaction: &mut Transaction<'_, Any>,
