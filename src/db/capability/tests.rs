@@ -31,6 +31,7 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
         .unwrap();
     assert_eq!(modern.track, SchemaTrack::Linear171);
     for mutation in [
+        "ALTER TABLE existing_session_archive_anchors DROP COLUMN publication_json",
         "ALTER TABLE request_records ALTER COLUMN started_event_pending SET DEFAULT 2",
         "DROP INDEX request_records_started_pending",
         "DROP TABLE operator_identity_links",
