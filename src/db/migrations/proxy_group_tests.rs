@@ -83,7 +83,7 @@ async fn upgrade_contract(database: &Database) {
     assert!(versions.contains(&121));
     assert!(versions.contains(&125));
     assert!(versions.contains(&126));
-    crate::db::migrations::remove_post153_fixture_schema(&database).await;
+    crate::db::migrations::remove_post153_fixture_schema(database).await;
     for statement in [
         "DROP TABLE session_relationships",
         "DROP TABLE session_thread_parents",

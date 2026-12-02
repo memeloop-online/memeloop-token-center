@@ -2232,46 +2232,6 @@ fn is_default_partition_overlap(error: &sqlx::Error) -> bool {
 }
 
 #[cfg(test)]
-mod proxy_group_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::{Database, Migration, apply_migration_range};
-
-    #[tokio::test]
-    async fn raw_sql_migrations_accept_semicolons_in_comments_and_literals() {
-        let directory = tempfile::tempdir().unwrap();
-        let database_url = format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("migration-delimiters.db").display()
-        );
-        let database = Database::connect(&database_url).await.unwrap();
-        sqlx::query(
-            "CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL)",
-        )
-        .execute(&database.pool)
-        .await
-        .unwrap();
-        let migrations = [Migration {
-            version: 1,
-            name: "delimiter fixture",
-            sql: "CREATE TABLE migration_delimiter_fixture (value TEXT NOT NULL);\n-- A semicolon in a comment; the rest of this line is still a comment.\nINSERT INTO migration_delimiter_fixture (value) VALUES ('literal; value');",
-        }];
-        let mut transaction = database.pool.begin().await.unwrap();
-        apply_migration_range(&mut transaction, &migrations, 1, 1)
-            .await
-            .unwrap();
-        transaction.commit().await.unwrap();
-
-        let value: String = sqlx::query_scalar("SELECT value FROM migration_delimiter_fixture")
-            .fetch_one(&database.pool)
-            .await
-            .unwrap();
-        assert_eq!(value, "literal; value");
-    }
-}
-
-#[cfg(test)]
 async fn remove_post153_fixture_schema(database: &Database) {
     // These isolated fixtures replay migrations after deleting their ledger.
     // Remove later schema in dependency order, preserving real migration DDL.
@@ -2309,5 +2269,45 @@ async fn remove_post153_fixture_schema(database: &Database) {
             .execute(&database.pool)
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod proxy_group_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::{Database, Migration, apply_migration_range};
+
+    #[tokio::test]
+    async fn raw_sql_migrations_accept_semicolons_in_comments_and_literals() {
+        let directory = tempfile::tempdir().unwrap();
+        let database_url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("migration-delimiters.db").display()
+        );
+        let database = Database::connect(&database_url).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL)",
+        )
+        .execute(&database.pool)
+        .await
+        .unwrap();
+        let migrations = [Migration {
+            version: 1,
+            name: "delimiter fixture",
+            sql: "CREATE TABLE migration_delimiter_fixture (value TEXT NOT NULL);\n-- A semicolon in a comment; the rest of this line is still a comment.\nINSERT INTO migration_delimiter_fixture (value) VALUES ('literal; value');",
+        }];
+        let mut transaction = database.pool.begin().await.unwrap();
+        apply_migration_range(&mut transaction, &migrations, 1, 1)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        let value: String = sqlx::query_scalar("SELECT value FROM migration_delimiter_fixture")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+        assert_eq!(value, "literal; value");
     }
 }
