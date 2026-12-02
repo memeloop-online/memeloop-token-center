@@ -57,7 +57,6 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Verify all three duration compatibility cases
-        shell: bash
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/duration-compat.log"
