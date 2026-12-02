@@ -150,10 +150,10 @@ impl ArchiveStore {
         let manifest = self
             .semantic_manifest_at_verified_reference(publication)
             .await?;
-        if !manifest
+        if manifest
             .semantic_head
             .as_ref()
-            .is_some_and(|head| head.node_hash == leaf)
+            .is_none_or(|head| head.node_hash != leaf)
         {
             return Err(AppError::storage("semantic_publication_identity_mismatch"));
         }

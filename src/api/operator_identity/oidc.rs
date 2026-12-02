@@ -180,7 +180,7 @@ pub(in crate::api) async fn login(State(state): State<AppState>) -> Result<Respo
         .save_operator_session(
             &format!("flow:{}", digest(&binding)),
             &serde_json::to_string(&flow).map_err(|_| AppError::internal("oidc_serialization"))?,
-            (crate::db::unix_millis() / 1000) + 300,
+            crate::db::unix_millis() / 1000 + 300,
         )
         .await?;
     let mut url = url::Url::parse(&d.authorization_endpoint).map_err(|_| AppError::Unauthorized)?;
@@ -228,7 +228,7 @@ pub(in crate::api) async fn callback(
 ) -> Result<Response, AppError> {
     let config = OidcConfig::configured().ok_or(AppError::NotFound)?;
     let binding = cookie(&headers, FLOW_COOKIE)?;
-    let now = (crate::db::unix_millis() / 1000);
+    let now = crate::db::unix_millis() / 1000;
     let raw = state
         .db
         .read_operator_session(&format!("flow:{}", digest(&binding)), now, true)
@@ -332,7 +332,7 @@ pub(super) async fn authenticate(
         .db
         .read_operator_session(
             &format!("session:{}", digest(&token)),
-            (crate::db::unix_millis() / 1000),
+            crate::db::unix_millis() / 1000,
             false,
         )
         .await?;
@@ -375,10 +375,80 @@ pub(in crate::api) async fn logout(
     Ok(response)
 }
 
+fn start_cleanup(db: crate::db::Database) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                timer.tick().await;
+                if db
+                    .cleanup_operator_sessions(crate::db::unix_millis() / 1000)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("operator_session_cleanup_failed");
+                }
+            }
+        });
+    });
+}
+
+fn verify_id_token(
+    encoded: &str,
+    key: &jsonwebtoken::DecodingKey,
+    issuer: &str,
+    client_id: &str,
+    nonce: &str,
+    now: i64,
+) -> Result<Claims, AppError> {
+    use subtle::ConstantTimeEq;
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.validate_nbf = true;
+    validation.set_issuer(&[issuer]);
+    validation.set_audience(&[client_id]);
+    validation.set_required_spec_claims(&["iss", "aud", "exp", "sub", "iat"]);
+    let claims = jsonwebtoken::decode::<Claims>(encoded, key, &validation)
+        .map_err(|_| AppError::Unauthorized)?
+        .claims;
+    if !bool::from(claims.nonce.as_bytes().ct_eq(nonce.as_bytes()))
+        || !valid_uid(&claims.sub)
+        || claims.iat > now + 60
+        || claims.exp <= now
+        || claims.azp.as_ref().is_some_and(|v| v != client_id)
+        || (claims.aud.as_array().is_some_and(|a| a.len() > 1)
+            && claims.azp.as_deref() != Some(client_id))
+    {
+        return Err(AppError::Unauthorized);
+    }
+    Ok(claims)
+}
+
+fn verify_access_token_hash(expected: Option<&str>, token: Option<&str>) -> Result<(), AppError> {
+    use subtle::ConstantTimeEq;
+    if let Some(expected) = expected {
+        let token = token.ok_or(AppError::Unauthorized)?;
+        let hash = Sha256::digest(token.as_bytes());
+        let actual = URL_SAFE_NO_PAD.encode(&hash[..16]);
+        if !bool::from(expected.as_bytes().ct_eq(actual.as_bytes())) {
+            return Err(AppError::Unauthorized);
+        }
+    }
+    Ok(())
+}
+
+fn basic_component(value: &str) -> String {
+    // OAuth client_secret_basic encodes each component before HTTP Basic.
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("", value)
+        .finish()
+        .trim_start_matches('=')
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde::Serialize;
     #[test]
     fn client_secret_basic_encodes_reserved_characters() {
         assert_eq!(basic_component("id:with space+"), "id%3Awith+space%2B");
@@ -552,75 +622,4 @@ mod tests {
             assert!(trusted_endpoint(value).is_err());
         }
     }
-}
-
-fn start_cleanup(db: crate::db::Database) {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        tokio::spawn(async move {
-            let mut timer = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                timer.tick().await;
-                if db
-                    .cleanup_operator_sessions(crate::db::unix_millis() / 1000)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!("operator_session_cleanup_failed");
-                }
-            }
-        });
-    });
-}
-
-fn verify_id_token(
-    encoded: &str,
-    key: &jsonwebtoken::DecodingKey,
-    issuer: &str,
-    client_id: &str,
-    nonce: &str,
-    now: i64,
-) -> Result<Claims, AppError> {
-    use subtle::ConstantTimeEq;
-    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
-    validation.validate_nbf = true;
-    validation.set_issuer(&[issuer]);
-    validation.set_audience(&[client_id]);
-    validation.set_required_spec_claims(&["iss", "aud", "exp", "sub", "iat"]);
-    let claims = jsonwebtoken::decode::<Claims>(encoded, key, &validation)
-        .map_err(|_| AppError::Unauthorized)?
-        .claims;
-    if !bool::from(claims.nonce.as_bytes().ct_eq(nonce.as_bytes()))
-        || !valid_uid(&claims.sub)
-        || claims.iat > now + 60
-        || claims.exp <= now
-        || claims.azp.as_ref().is_some_and(|v| v != client_id)
-        || (claims.aud.as_array().is_some_and(|a| a.len() > 1)
-            && claims.azp.as_deref() != Some(client_id))
-    {
-        return Err(AppError::Unauthorized);
-    }
-    Ok(claims)
-}
-
-fn verify_access_token_hash(expected: Option<&str>, token: Option<&str>) -> Result<(), AppError> {
-    use subtle::ConstantTimeEq;
-    if let Some(expected) = expected {
-        let token = token.ok_or(AppError::Unauthorized)?;
-        let hash = Sha256::digest(token.as_bytes());
-        let actual = URL_SAFE_NO_PAD.encode(&hash[..16]);
-        if !bool::from(expected.as_bytes().ct_eq(actual.as_bytes())) {
-            return Err(AppError::Unauthorized);
-        }
-    }
-    Ok(())
-}
-
-fn basic_component(value: &str) -> String {
-    // OAuth client_secret_basic encodes each component before HTTP Basic.
-    url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("", value)
-        .finish()
-        .trim_start_matches('=')
-        .to_owned()
 }
