@@ -32,88 +32,21 @@
     "history": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "enabled",
-        "url",
-        "database",
-        "reader",
-        "writer"
-      ],
+      "required": ["enabled", "url", "database", "reader", "writer"],
       "properties": {
-        "enabled": {
-          "type": "boolean"
-        },
-        "url": {
-          "type": "string"
-        },
-        "database": {
-          "type": "string"
-        },
-        "reader": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "existingSecret",
-            "userKey",
-            "passwordKey"
-          ],
-          "properties": {
-            "existingSecret": {
-              "type": "string"
-            },
-            "userKey": {
-              "type": "string"
-            },
-            "passwordKey": {
-              "type": "string"
-            }
-          }
-        },
-        "writer": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "existingSecret",
-            "userKey",
-            "passwordKey"
-          ],
-          "properties": {
-            "existingSecret": {
-              "type": "string"
-            },
-            "userKey": {
-              "type": "string"
-            },
-            "passwordKey": {
-              "type": "string"
-            }
-          }
-        }
+        "enabled": { "type": "boolean" },
+        "url": { "type": "string" },
+        "database": { "type": "string" },
+        "reader": { "$ref": "#/definitions/historyCredential" },
+        "writer": { "$ref": "#/definitions/historyCredential" }
       },
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "enabled": {
-                "const": true
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "url": {
-                "type": "string",
-                "minLength": 1,
-                "pattern": "^https?://"
-              },
-              "database": {
-                "type": "string",
-                "minLength": 1
-              }
-            }
-          }
-        }
-      ]
+      "allOf": [{
+        "if": { "properties": { "enabled": { "const": true } } },
+        "then": { "properties": {
+          "url": { "type": "string", "minLength": 1, "pattern": "^https?://(\\[[0-9A-Fa-f:.]+\\]|[^/@?#:\\s\\\\\\[\\]]+)(:[0-9]+)?(/[^?#\\s\\\\]*)?$" },
+          "database": { "type": "string", "minLength": 1 }
+        } }
+      }]
     },
     "rustfs": {
       "type": "object",
@@ -863,6 +796,16 @@
     }
   },
   "definitions": {
+    "historyCredential": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["existingSecret", "userKey", "passwordKey"],
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "userKey": { "type": "string" },
+        "passwordKey": { "type": "string" }
+      }
+    },
     "stringMap": {
       "type": "object",
       "additionalProperties": { "type": "string" }

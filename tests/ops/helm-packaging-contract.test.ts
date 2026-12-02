@@ -26,50 +26,47 @@ const runtimeFlags = [
 
 test('history credentials follow deployed roles without generic or admin fallback', () => {
   const render = (flags: string[] = []): any[] => parseAllDocuments(run(helm, ['template', 'history-test', chart, ...flags])).map(document => document.toJSON()).filter(Boolean);
-  const deployments = (documents: any[]) => documents.filter(document => document.kind === 'Deployment');
   const historyEnv = (container: any) => (container.env ?? []).filter((entry: any) => entry.name.startsWith('MTC_REQUEST_HISTORY_'));
-  for (const document of deployments(render())) {
-    for (const container of [...document.spec.template.spec.containers, ...(document.spec.template.spec.initContainers ?? [])]) {
-      assert.deepEqual(historyEnv(container), []);
-    }
-  }
-  const common = ['--set', 'history.enabled=true', '--set', 'history.url=https://history.example.invalid:8443', '--set', 'history.database=history'];
   const credential = (kind: string) => ['--set', `history.${kind}.existingSecret=${kind}-credentials`, '--set', `history.${kind}.userKey=username`, '--set', `history.${kind}.passwordKey=password`];
+  const common = ['--set', 'history.enabled=true', '--set', 'history.url=https://history.example.invalid:8443/archive', '--set', 'history.database=history'];
   const roles = ['gateway', 'control', 'worker', 'all'];
-  for (const role of roles) {
-    const flags = [...common, ...roles.flatMap(name => ['--set', `roles.${name}.enabled=${name === role}`])];
-    const kinds = role === 'all' ? ['reader', 'writer'] : [role === 'worker' ? 'writer' : 'reader'];
-    const complete = [...flags, ...kinds.flatMap(credential)];
-    const documents = render(complete);
-    const deployment = deployments(documents)[0];
-    const environment = historyEnv(deployment.spec.template.spec.containers[0]);
-    assert.deepEqual(environment.map((entry: any) => entry.name).sort(), [
-      'MTC_REQUEST_HISTORY_URL', 'MTC_REQUEST_HISTORY_DATABASE',
-      ...kinds.flatMap(kind => [`MTC_REQUEST_HISTORY_${kind.toUpperCase()}_USER`, `MTC_REQUEST_HISTORY_${kind.toUpperCase()}_PASSWORD`]),
-    ].sort());
-    for (const kind of kinds) {
-      const user = environment.find((entry: any) => entry.name === `MTC_REQUEST_HISTORY_${kind.toUpperCase()}_USER`);
-      const password = environment.find((entry: any) => entry.name === `MTC_REQUEST_HISTORY_${kind.toUpperCase()}_PASSWORD`);
-      assert.deepEqual(user.valueFrom.secretKeyRef, { name: `${kind}-credentials`, key: 'username' });
-      assert.deepEqual(password.valueFrom.secretKeyRef, { name: `${kind}-credentials`, key: 'password' });
-      for (const field of ['existingSecret', 'userKey', 'passwordKey']) {
-        assert.throws(() => render([...complete, '--set', `history.${kind}.${field}=`]));
-      }
+  const only = (...enabled: string[]) => roles.flatMap(role => ['--set', `roles.${role}.enabled=${enabled.includes(role)}`]);
+  const check = (documents: any[], expectedRoles: string[], enabled: boolean, url = 'https://history.example.invalid:8443/archive') => {
+    const deployments = documents.filter(document => document.kind === 'Deployment');
+    assert.deepEqual(deployments.map(document => document.metadata.labels['app.kubernetes.io/component']).sort(), [...expectedRoles].sort());
+    for (const document of deployments) {
+      const role = document.metadata.labels['app.kubernetes.io/component'];
+      assert.equal(document.metadata.name, `history-test-memeloop-token-center-${role}`);
+      const application = document.spec.template.spec.containers[0];
+      assert.deepEqual(application.args, ['serve', '--role', role]);
+      const kinds = role === 'all' ? ['reader', 'writer'] : [role === 'worker' ? 'writer' : 'reader'];
+      const expected = enabled ? [
+        { name: 'MTC_REQUEST_HISTORY_URL', value: url },
+        { name: 'MTC_REQUEST_HISTORY_DATABASE', value: 'history' },
+        ...kinds.flatMap(kind => ['USER', 'PASSWORD'].map(field => ({ name: `MTC_REQUEST_HISTORY_${kind.toUpperCase()}_${field}`, valueFrom: { secretKeyRef: { name: `${kind}-credentials`, key: field === 'USER' ? 'username' : 'password' } } }))),
+      ] : [];
+      assert.deepEqual(historyEnv(application), expected);
     }
-    for (const field of ['url', 'database']) {
-      assert.throws(() => render([...complete, '--set', `history.${field}=`]));
-    }
-    assert.throws(() => render([...complete, '--set', 'history.url=not-an-http-url']));
     for (const document of documents) {
-      const spec = document.kind === 'Job' ? document.spec.template.spec : document.kind === 'Deployment' ? document.spec.template.spec : null;
+      const spec = ['Deployment', 'Job'].includes(document.kind) ? document.spec.template.spec : null;
       if (!spec) continue;
       for (const init of spec.initContainers ?? []) assert.deepEqual(historyEnv(init), []);
       if (document.kind === 'Job') for (const container of spec.containers) assert.deepEqual(historyEnv(container), []);
-      for (const container of spec.containers) {
-        assert.equal((container.env ?? []).some((entry: any) => /^MTC_REQUEST_HISTORY_(ADMIN_|USER$|PASSWORD$)/.test(entry.name)), false);
-      }
     }
+  };
+  check(render(), ['gateway', 'control', 'worker'], false);
+  const split = [...common, ...credential('reader'), ...credential('writer')];
+  check(render(split), ['gateway', 'control', 'worker'], true);
+  check(render([...split, ...only('all')]), ['all'], true);
+  const readerOnly = [...common, ...only('gateway'), ...credential('reader')];
+  check(render(readerOnly), ['gateway'], true);
+  const ipv6 = 'http://[::1]:8123/archive';
+  check(render([...common, ...only('worker'), ...credential('writer'), '--set', `history.url=${ipv6}`]), ['worker'], true, ipv6);
+  for (const field of ['url', 'database']) assert.throws(() => render([...readerOnly, '--set', `history.${field}=`]));
+  for (const url of ['not-an-http-url', 'https://user:password@history.example.invalid', 'https://history.example.invalid/?secret=value', 'https://history.example.invalid/#fragment']) {
+    assert.throws(() => render([...readerOnly, '--set', `history.url=${url}`]));
   }
+  for (const field of ['existingSecret', 'userKey', 'passwordKey']) assert.throws(() => render([...readerOnly, '--set', `history.reader.${field}=`]));
 });
 
 test('dedicated RustFS is isolated and archive routing requires explicit cutover', () => {

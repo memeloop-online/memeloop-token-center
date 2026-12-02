@@ -143,9 +143,9 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 {{- if .Values.history.enabled }}
 - name: MTC_REQUEST_HISTORY_URL
-  value: {{ required "history.url is required when enabled" .Values.history.url | quote }}
+  value: {{ .Values.history.url | quote }}
 - name: MTC_REQUEST_HISTORY_DATABASE
-  value: {{ required "history.database is required when enabled" .Values.history.database | quote }}
+  value: {{ .Values.history.database | quote }}
 {{- $credentials := list "reader" }}
 {{- if eq $role "worker" }}{{- $credentials = list "writer" }}{{- end }}
 {{- if eq $role "all" }}{{- $credentials = list "reader" "writer" }}{{- end }}
