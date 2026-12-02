@@ -60,6 +60,7 @@ def install(package):
             dest.parent.mkdir(parents=True, exist_ok=True)
             data = crate.extractfile(item).read()
             dest.write_bytes(data)
+            dest.chmod(0o755 if item.mode & 0o111 else 0o644)
             files[relative.as_posix()] = sha256(data).hexdigest()
     (folder / ".cargo-checksum.json").write_text(json.dumps({"files": files, "package": checksum}))
 

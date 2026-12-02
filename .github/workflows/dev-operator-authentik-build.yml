@@ -50,7 +50,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/locked-crates
-          key: arc-operator-crates-v1-${{ hashFiles('Cargo.lock') }}
+          key: arc-operator-crates-v2-${{ hashFiles('Cargo.lock') }}
       - name: Download the verified dependency archive
         if: steps.crate-cache.outputs.cache-hit != 'true' && inputs.crate_layer_digest != ''
         env:
