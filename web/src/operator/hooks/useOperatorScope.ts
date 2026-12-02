@@ -380,7 +380,7 @@ export function useOperatorScope() {
     loginCycle: state.validated && state.status.kind === 'ready' && state.tenants.some((tenant) => tenant.external_id === state.tenant)
       ? state.loginCycle : undefined,
     writeTenant,
-    authenticating: state.status.kind === 'authenticating',
+    authenticating: !modeUnavailable && state.status.kind === 'authenticating',
     error: signOutError || (state.status.kind === 'failed' ? state.status.message : ''),
     serviceFault: state.status.kind === 'unavailable' ? state.status.message : '',
     setCredentialInput: (value: string) => dispatch({ type: 'credential-input', value }),

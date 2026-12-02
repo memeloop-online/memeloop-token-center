@@ -262,9 +262,18 @@ test('unified sign-in requires a click and an unavailable session read offers re
     await fault.getByRole('button', { name: 'Retry', exact: true }).click();
     await page.locator('.tenant-list').waitFor();
     assert.equal(loginGets, 1, 'retry revalidates without redirecting to sign-in');
-    await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1&login-mode=unavailable`);
-    await page.getByRole('button', { name: 'Retry sign-in', exact: true }).waitFor();
+    const unavailableUrl = `${fixtureUrl(port, 'tenants')}&unified=1&login-mode=unavailable`;
+    await page.goto(unavailableUrl);
+    const retryConfiguration = page.getByRole('button', { name: 'Retry sign-in', exact: true });
+    await retryConfiguration.waitFor();
+    assert.equal(await retryConfiguration.count(), 1);
+    assert.equal(await page.locator('[aria-busy="true"]').count(), 0, 'a completed configuration failure is no longer a pending authentication read');
+    await page.waitForFunction(() => [...document.querySelectorAll('[data-page-loading-announcement]')].every(node => !node.textContent?.trim()));
     assert.equal(await page.getByRole('link', { name: 'Sign in', exact: true }).count(), 0, 'unknown login configuration cannot infer an anonymous session');
+    await retryConfiguration.focus();
+    await Promise.all([page.waitForNavigation({ waitUntil: 'domcontentloaded' }), page.keyboard.press('Enter')]);
+    await retryConfiguration.waitFor();
+    assert.equal(page.url(), unavailableUrl, 'keyboard retry reloads the current page without an authentication redirect');
     assert.equal(loginGets, 1);
   } finally { await browser.close(); await server.close(); }
 });
@@ -274,8 +283,12 @@ test('unified sign-out is single-flight and freezes same-session refresh until 2
   if (!executablePath) return;
   const { server, browser, page, port } = await openFixture(executablePath);
   try {
+    await page.goto(`${fixtureUrl(port, 'system-settings')}&unified=1`);
+    await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Sign out', exact: true }).count(), 1, 'settings renders the common sign-out exactly once');
     await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1`);
     await page.locator('.tenant-list').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Sign out', exact: true }).count(), 1, 'ordinary management pages also expose sign-out exactly once');
     await page.getByLabel('Tenant ID', { exact: true }).fill('sign-out-draft');
     const baseline = (await fixtureCalls(page)).filter(call => call.startsWith('GET /internal/v1/tenants ')).length;
     await page.evaluate(() => { window.degradedOidc.deferLogout = true; });

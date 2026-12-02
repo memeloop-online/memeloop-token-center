@@ -73,14 +73,15 @@ test('tenant selection never masquerades as recovery; only a successful read rec
   assert.match(scope, /return \{ \.\.\.state, tenants: action\.tenants, tenant: action\.tenant, status: \{ kind: 'ready' \} \};/);
 });
 
-test('only a definitive 401 or 403, or an explicit user clear, removes the remembered credential', () => {
+test('rejections, explicit clear and switching to browser authentication remove the remembered credential', () => {
   const clearSites = [...scope.matchAll(/clearRememberedCredential\('operator'\)/g)].map((match) => match.index ?? 0);
-  assert.equal(clearSites.length, 4, 'authenticate rejections, refresh rejection and the identity-guarded explicit clear control');
+  assert.equal(clearSites.length, 5, 'authenticate rejections, refresh rejection, identity-guarded explicit clear and browser-mode migration');
+  assert.match(scope, /if \(settings\.unified\) \{\s*clearRememberedCredential\('operator'\);/);
   assert.equal([...scope.matchAll(/if \(before\.remembered && before\.credential === candidate && ownsRememberedIdentity\(before\)\) clearRememberedCredential/g)].length, 2, 'authentication rejections only clear the owned identity that was actually rejected');
   assert.match(scope, /if \(current\.credential && ownsRememberedIdentity\(current\)\) clearRememberedCredential\('operator'\)/);
   for (const at of clearSites) {
     const context = scope.slice(Math.max(0, at - 640), at);
-    assert.ok(/reason\.status === 401|reason\.status === 403|function clearCredential/.test(context), 'every clearing site follows a definitive rejection or the explicit clear control');
+    assert.ok(/reason\.status === 401|reason\.status === 403|function clearCredential|if \(settings\.unified\)/.test(context), 'every clearing site follows a definitive rejection, explicit clear or server-confirmed browser-mode migration');
   }
 });
 
@@ -105,7 +106,7 @@ test('a failed tenant refresh is classified the same way instead of surfacing as
 test('retry re-attempts the preserved candidate without new side effects', () => {
   assert.match(scope, /if \(current\.status\.kind !== 'unavailable'\) return;/);
   assert.match(scope, /void authenticate\(current\.status\.candidate\)/);
-  assert.match(operator, /scope\.serviceFault && <div className="notice error" role="alert">\{scope\.serviceFault\}<Button appearance="secondary" onClick=\{scope\.retry\} disabled=\{scope\.authenticating\}>/);
+  assert.match(operator, /scope\.serviceFault && <div className="notice error" role="alert">\{scope\.serviceFault\}<Button appearance="secondary" onClick=\{scope\.retry\} disabled=\{scope\.authenticating \|\| scope\.signingOut\}>/);
   // Retrying the session's own credential keeps the mounted page and its
   // drafts; only a scope without an active credential falls back to the
   // loading page.
