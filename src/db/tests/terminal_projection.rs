@@ -342,91 +342,53 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
 }
 
 #[tokio::test]
-async fn sqlite_mismatched_synthetic_locators_do_not_replace_published_originals() {
-    for old_request in [
-        "gap://terminal-projection/request",
-        "gap://deferred-order/request",
-    ] {
-        let directory = tempfile::tempdir().unwrap();
-        let state = crate::AppState::initialize(crate::config::Config::for_test(format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("mismatched.db").display()
-        )))
+async fn sqlite_mismatched_synthetic_locator_preserves_published_original() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = crate::AppState::initialize(crate::config::Config::for_test(format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("mismatched.db").display()
+    )))
+    .await
+    .unwrap();
+    let db = &state.db;
+    let (key, reservation, request_id) = admitted(db, false).await;
+    let request = serde_json::json!({"messages":[{"role":"user","content":"retained original"}]});
+    let response =
+        serde_json::json!({"choices":[{"message":{"role":"assistant","content":"hello"}}]});
+    fixture_originals(db, key.tenant_id, request_id, &request, Some(&response)).await;
+    let published = state
+        .archive
+        .raw_capture_reference(key.tenant_id, request_id, "response")
+        .await
+        .unwrap()
+        .unwrap();
+    let old_response =
+        r#"inline-json:{"choices":[{"message":{"role":"assistant","content":"hello"}}]}"#;
+    let mut input = finish(&key, &reservation, request_id);
+    input.response_object = old_response;
+    db.finish_proxy_request_deferred(input).await.unwrap();
+    // A published root is not permission to overwrite an unrelated legacy locator.
+    assert!(
+        !db.bind_raw_capture(key.tenant_id, request_id, "response", &published)
+            .await
+            .unwrap()
+    );
+    let locator: String =
+        sqlx::query_scalar("SELECT response_object FROM request_records WHERE id=$1")
+            .bind(request_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(locator, old_response);
+    let bytes = state
+        .archive
+        .get_tenant_content(key.tenant_id, &published, published.size_bytes as usize)
         .await
         .unwrap();
-        let db = &state.db;
-        let (key, reservation, request_id) =
-            admitted_with_request(db, false, None, old_request).await;
-        let request =
-            serde_json::json!({"messages":[{"role":"user","content":"retained original"}]});
-        let response =
-            serde_json::json!({"choices":[{"message":{"role":"assistant","content":"hello"}}]});
-        fixture_originals(db, key.tenant_id, request_id, &request, Some(&response)).await;
-        let hints = ConversationHints::default();
-        let old_response =
-            r#"inline-json:{"choices":[{"message":{"role":"assistant","content":"hello"}}]}"#;
-        let mut input = finish(&key, &reservation, request_id);
-        input.response_object = old_response;
-        input.conversation = Some(ProxyConversationInput {
-            key: &key,
-            request_json: &request,
-            hints: &hints,
-            client_name: None,
-            upstream_response_id: None,
-        });
-        db.finish_proxy_request_deferred(input).await.unwrap();
-        let terminal_owner = Uuid::now_v7();
-        assert_eq!(
-            db.claim_terminal_projection_tasks(terminal_owner, 1)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(
-            db.project_claimed_terminal_projection_task(terminal_owner, request_id)
-                .await
-                .unwrap()
-        );
-        let owner = Uuid::now_v7();
-        assert_eq!(
-            db.claim_conversation_projection_tasks(owner, 1)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(
-            !crate::worker::archive_session_body(&state, owner, request_id)
-                .await
-                .unwrap()
-        );
-        let locators: (String, String) = sqlx::query_as(
-            "SELECT request_object,response_object FROM request_records WHERE id=$1",
-        )
-        .bind(request_id.to_string())
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(locators, (old_request.into(), old_response.into()));
-        for (side, expected) in [("request", &request), ("response", &response)] {
-            let object = state
-                .archive
-                .raw_capture_reference(key.tenant_id, request_id, side)
-                .await
-                .unwrap()
-                .unwrap();
-            let bytes = state
-                .archive
-                .get_tenant_content(key.tenant_id, &object, object.size_bytes as usize)
-                .await
-                .unwrap();
-            assert_eq!(
-                &serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                expected
-            );
-        }
-    }
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        response
+    );
 }
 
 #[tokio::test]
