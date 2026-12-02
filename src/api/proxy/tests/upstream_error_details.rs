@@ -520,12 +520,7 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
             "message": "TPM limit deepseek-v4-1-flash; Authorization: Bearer private-token-canary; private-body-canary",
             "debug": "private-debug-canary"
         }});
-        let prefix = if output {
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial output\"}}]}\n\n"
-        } else {
-            ""
-        };
-        let sse = format!("{prefix}data: {event}\n\n{suffix}");
+        let sse = format!("data: {event}\n\n{suffix}");
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(sse.clone(), "text/event-stream"))
@@ -614,7 +609,12 @@ async fn supplier_overload_sse_after_http_200_has_safe_record_and_detail_without
             "message": "at capacity; Authorization: Bearer private-token-canary; private-body-canary",
             "debug": "private-debug-canary"
         }});
-        let sse = format!("data: {event}\n\n{suffix}");
+        let prefix = if output {
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial output\"}}]}\n\n"
+        } else {
+            ""
+        };
+        let sse = format!("{prefix}data: {event}\n\n{suffix}");
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(sse.clone(), "text/event-stream"))
