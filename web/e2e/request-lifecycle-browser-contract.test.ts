@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium, type Locator } from 'playwright';
 import { createServer } from 'vite';
-declare global { interface Window { requestLifecycleFixture: { recordedEvent: (kind: 'finished' | 'started' | 'archive_bound') => void; observationReads: { requestId: string | null; tenant: string | null; authorization: string | null }[]; observe: () => void; finish: () => void; settle: (cost: string, kind: 'finished' | 'projected' | 'archive_bound') => void; replay: () => void; hold: () => void; release: () => void; switchScope: () => void; filter: () => void; failQuery: () => void; failNextQuery: () => void; held: boolean; queryHeld: boolean; queryCalls: number; detailCalls: number; scopeCommits: { scope: string; drawers: number }[] }; } }
+declare global { interface Window { requestLifecycleFixture: { recordedEvent: (kind: 'finished' | 'started' | 'archive_bound') => void; observationReads: { requestId: string | null; tenant: string | null; identityMatches: boolean }[]; observe: () => void; finish: () => void; settle: (cost: string, kind: 'finished' | 'projected' | 'archive_bound') => void; replay: () => void; hold: () => void; release: () => void; switchScope: () => void; filter: () => void; failQuery: () => void; failNextQuery: () => void; held: boolean; queryHeld: boolean; queryCalls: number; detailCalls: number; scopeCommits: { scope: string; drawers: number }[] }; } }
 
 test('low-volume terminal events reconcile operational money without opening details or overflowing', { timeout: 45_000 }, async (context) => {
   if (!existsSync(chromium.executablePath())) {
@@ -737,8 +737,8 @@ test('one request retains terminal usage, session, exit and TPS across sparse ev
     const row = page.locator('tr[data-request-id="request-a"]');
     await row.locator('[data-outcome="running"]').waitFor();
     assert.match(await row.locator('[data-rate="generation"]').innerText(), /Generation TPS\s+—/);
-    await row.locator('.request-session-cell').filter({ hasText: 'Recorded session' }).waitFor();
-    assert.equal(await row.locator('.request-egress-line').innerText(), 'Recorded exit');
+    await row.locator('.request-session-cell').filter({ hasText: 'Late recorded session' }).waitFor();
+    assert.equal(await row.locator('.request-egress-line').innerText(), 'edge-01');
     await page.evaluate(() => window.requestLifecycleFixture.hold());
     await row.locator('.table-action').click();
     await page.waitForFunction(() => window.requestLifecycleFixture.held);
@@ -760,8 +760,8 @@ test('one request retains terminal usage, session, exit and TPS across sparse ev
     for (const value of [terminalRow, terminalDrawer]) {
       assert.match(value.status, /Completed.*200/s);
       assert.match(value.tokens ?? '', /Input tokens: 100.*Output tokens: 20/s);
-      assert.match(value.session, /Recorded session/);
-      assert.equal(value.exit, 'Recorded exit');
+      assert.match(value.session, /Late recorded session/);
+      assert.equal(value.exit, 'edge-01');
       assert.match(value.generation, /Generation TPS\s+20(?:\.0+)?$/);
       assert.match(value.average, /Average TPS\s+10(?:\.0+)?$/);
     }
@@ -783,7 +783,7 @@ test('one request retains terminal usage, session, exit and TPS across sparse ev
     const reads = await page.evaluate(() => window.requestLifecycleFixture.observationReads);
     assert.ok(reads.some(read => read.requestId === null), 'the initial list uses REST');
     assert.ok(reads.filter(read => read.requestId === 'request-a').length >= 2, 'the held old detail and terminal detail both reached the real page reader');
-    assert.ok(reads.every(read => read.tenant === 'tenant-a' && read.authorization === 'Bearer fixture-token' && (read.requestId === null || read.requestId === 'request-a')), 'every list/detail read keeps the same synthetic tenant, identity and request');
+    assert.ok(reads.every(read => read.tenant === 'tenant-a' && read.identityMatches && (read.requestId === null || read.requestId === 'request-a')), 'every list/detail read keeps the same synthetic tenant, identity and request');
     assert.equal(await drawer.locator('.request-technical-details').count(), 0, 'the flow never opens request or response bodies');
   } finally { await browser.close(); await server.close(); }
 });

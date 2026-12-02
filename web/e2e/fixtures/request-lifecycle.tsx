@@ -13,7 +13,7 @@ import '../../src/styles/metrics.css';
 import '../../src/styles/request-table.css';
 import '../../src/operator/operator.css';
 
-declare global { interface Window { requestLifecycleFixture: { recordedEvent: (kind: 'finished' | 'started' | 'archive_bound') => void; observationReads: { requestId: string | null; tenant: string | null; authorization: string | null }[]; observe: () => void; finish: () => void; settle: (cost: string, kind: 'finished' | 'projected' | 'archive_bound') => void; replay: () => void; hold: () => void; release: () => void; switchScope: () => void; filter: () => void; failQuery: () => void; failNextQuery: () => void; held: boolean; queryHeld: boolean; queryCalls: number; detailCalls: number; scopeCommits: { scope: string; drawers: number }[] }; } }
+declare global { interface Window { requestLifecycleFixture: { recordedEvent: (kind: 'finished' | 'started' | 'archive_bound') => void; observationReads: { requestId: string | null; tenant: string | null; identityMatches: boolean }[]; observe: () => void; finish: () => void; settle: (cost: string, kind: 'finished' | 'projected' | 'archive_bound') => void; replay: () => void; hold: () => void; release: () => void; switchScope: () => void; filter: () => void; failQuery: () => void; failNextQuery: () => void; held: boolean; queryHeld: boolean; queryCalls: number; detailCalls: number; scopeCommits: { scope: string; drawers: number }[] }; } }
 const base: RequestDetail = { request_id: 'request-a', created_at: 1000, completed_at: null, model: 'model-a', protocol: 'openai', status_code: null, duration_ms: null, input_tokens: 0, output_tokens: 0, cost: '0', error_code: null, request_body: null, response_body: null, archive_complete: false };
 const backgroundHelpVisible = !new URLSearchParams(location.search).has('quiet-background-help');
 const supplierFailure = new URLSearchParams(location.search).has('supplier-error')
@@ -42,11 +42,6 @@ if (new URLSearchParams(location.search).has('egress')) first = {
   egress_attempts: egressAttempts,
 };
 const sameIdObservation = new URLSearchParams(location.search).has('same-id-observation');
-if (sameIdObservation) first = {
-  ...base, cost: null, usage_basis: 'provider_reported',
-  session_context: { association: 'confirmed', session_id: 'recorded-session', session_name: 'Recorded session', task_kind: 'coding', agent_id: null, semantics_source: 'declared' },
-  egress: { selected: { kind: 'proxy', group_id: 'fixture-group', group_version: 1, group_name: 'Fixture group', member_id: 'fixture-member', member_name: 'Recorded exit', scheme: 'socks5h', host: '192.0.2.10', port: 1080 }, observed_at: 2000 },
-};
 const second = { ...base, compaction: null, request_id: 'request-b', model: 'model-b', status_code: 200, completed_at: 3000, duration_ms: 2000 };
 // Synthetic fixtures only: documentation ranges (RFC 5737), no real user data.
 const egressLineRows: RequestDetail[] = [
@@ -59,6 +54,14 @@ const egressLineRows: RequestDetail[] = [
   { ...base, request_id: 'request-f', model: 'model-f', status_code: 502, completed_at: 3000, duration_ms: 2000, error_code: 'http_502', terminal_cause_code: 'gateway_pre_admission' },
   { ...base, request_id: 'request-g', model: 'model-g', status_code: 200, completed_at: 3000, duration_ms: 2000, egress: null },
 ];
+const observedSession: RequestDetail['session_context'] = {
+  association: 'confirmed', session_id: 'late-session', session_name: 'Late recorded session',
+  task_kind: 'coding', agent_id: null, semantics_source: 'declared',
+};
+if (sameIdObservation) first = {
+  ...base, cost: null, usage_basis: 'provider_reported', session_context: observedSession,
+  egress: { ...egressLineRows[0].egress!, observed_at: 2000 },
+};
 let hold = false;
 let release: (() => void) | undefined;
 let holdQuery = false;
@@ -71,7 +74,7 @@ window.fetch = async (input, init) => {
     const query = url.pathname === '/internal/v1/requests/query';
     const body = query ? JSON.parse(String(init?.body ?? '{}')) as { tenant_external_id?: string } : undefined;
     window.requestLifecycleFixture.observationReads.push({ requestId: query ? null : url.pathname.split('/').at(-1)!,
-      tenant: query ? body?.tenant_external_id ?? null : url.searchParams.get('tenant_external_id'), authorization: new Headers(init?.headers).get('Authorization') });
+      tenant: query ? body?.tenant_external_id ?? null : url.searchParams.get('tenant_external_id'), identityMatches: new Headers(init?.headers).get('Authorization') === 'Bearer fixture-token' });
   }
   if (url.pathname === '/internal/v1/upstreams') {
     if (new URLSearchParams(location.search).has('egress')) return json([{ id: 'account-a', name: 'Research account' }]);
@@ -119,7 +122,7 @@ function Fixture() {
         : { ...base, event_id: `retained-${kind}`, event_at: kind === 'started' ? 4000 : 5000, event_kind: kind, key_id: 'key',
           ...(kind === 'archive_bound' ? { archive_state: 'bound' as const } : {}),
           session_context: { association: 'unlinked', session_id: null, session_name: null, task_kind: null, agent_id: null, semantics_source: null },
-          egress: { selected: { kind: 'direct', group_id: null, group_version: null, group_name: null, member_id: null, member_name: null, scheme: null, host: null, port: null }, observed_at: 1000 } };
+          egress: { ...egressLineRows[1].egress!, observed_at: 1000 } };
       setEvents(previous => new Map(previous).set(base.request_id, coalesceRequestEvent(previous.get(base.request_id), incoming)));
       setRevision(value => value + 1);
     },
@@ -127,10 +130,7 @@ function Fixture() {
     queryCalls: window.requestLifecycleFixture?.queryCalls ?? 0,
     scopeCommits: window.requestLifecycleFixture?.scopeCommits ?? [],
     queryHeld: window.requestLifecycleFixture?.queryHeld ?? false,
-    observe: () => { first = { ...first, session_context: {
-      association: 'confirmed', session_id: 'late-session', session_name: 'Late recorded session',
-      task_kind: 'coding', agent_id: null, semantics_source: 'declared',
-    } }; },
+    observe: () => { first = { ...first, session_context: observedSession }; },
     filter: () => { holdQuery = true; setDrilldown({ ast: { logical_operator: 'and', conditions: [{ field: 'model', operator: 'equals', value: { type: 'model', value: 'different-model' } }] }, revision: 1 }); },
     failQuery: () => { failQuery?.(); },
     failNextQuery: () => { rejectNextQuery = true; },
