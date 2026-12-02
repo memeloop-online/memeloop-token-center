@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { World, setWorldConstructor, type IWorldOptions } from '@cucumber/cucumber';
-import type { BrowserContext, Page } from 'playwright';
+import type { BrowserContext, Page, Request } from 'playwright';
 import { baseURL, runtime } from './runtime.js';
 import { isExpectedResourceAbort } from './request-failures.js';
 
 export class DogfoodWorld extends World {
   context?: BrowserContext;
   page?: Page;
+  readonly expectedCredentialSupersessionAborts = new WeakSet<Request>();
   readonly consoleErrors: string[] = [];
   readonly failedRequests: string[] = [];
   readonly serverErrorPaths: string[] = [];
@@ -28,6 +29,7 @@ export class DogfoodWorld extends World {
     this.page.on('pageerror', (error) => this.consoleErrors.push(error.message));
     this.page.on('requestfailed', (request) => {
       const failure = request.failure()?.errorText ?? 'unknown';
+      if (failure === 'net::ERR_ABORTED' && this.expectedCredentialSupersessionAborts.delete(request)) return;
       // React intentionally aborts the long-lived SSE tail during a tab or tenant change.
       if (request.url().includes('/internal/v1/request-events') && failure.includes('ERR_ABORTED')) return;
       // Catalog searches and monitoring snapshots cancel superseded reads on

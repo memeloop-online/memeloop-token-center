@@ -188,12 +188,10 @@ pub(super) fn reset_credits(
             }
             let expires = field(credit, "expires_at", "expiresAt")
                 .as_str()
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-                .map(|value| value.timestamp_millis());
+                .and_then(crate::db::parse_rfc3339_millis);
             let granted = field(credit, "granted_at", "grantedAt")
                 .as_str()
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-                .map(|value| value.timestamp_millis());
+                .and_then(crate::db::parse_rfc3339_millis);
             if expires.is_none() || granted.is_none() {
                 incomplete = true;
             }
@@ -212,10 +210,7 @@ pub(super) fn reset_credits(
 }
 
 pub(super) fn timestamp(value: &Value) -> Option<i64> {
-    value
-        .as_str()
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.timestamp_millis())
+    value.as_str().and_then(crate::db::parse_rfc3339_millis)
 }
 
 #[cfg(test)]
