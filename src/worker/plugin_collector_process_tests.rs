@@ -67,8 +67,10 @@ async fn collector_process_persists_active_revision_and_restarts_without_reclaim
     let database_url = std::env::var("MTC_TEST_POSTGRES_URL").expect("PG fixture required");
     let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
     let id = Uuid::now_v7().simple().to_string();
+    // SQL identifiers contain only this fixed prefix and UUID hex; grants use
+    // binary-owned capability constants. No external strings enter fixture DDL.
     let name = format!("collector_{id}");
-    sqlx::query(&format!("CREATE DATABASE {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -143,24 +145,26 @@ async fn collector_process_persists_active_revision_and_restarts_without_reclaim
         .execute(&sql)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE {name} LOGIN PASSWORD 'synthetic-only'"
-    ))
+    )))
     .execute(&admin)
     .await
     .unwrap();
-    sqlx::query(&format!("GRANT USAGE ON SCHEMA public TO {name}"))
-        .execute(&sql)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT USAGE ON SCHEMA public TO {name}"
+    )))
+    .execute(&sql)
+    .await
+    .unwrap();
     for requirement in crate::db::capability::permissions::requirements(
         crate::db::capability::CapabilityRole::PluginCollector,
     ) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "GRANT {} ON {} TO {name}",
             requirement.operations.join(","),
             requirement.table
-        ))
+        )))
         .execute(&sql)
         .await
         .unwrap();
@@ -245,11 +249,13 @@ async fn collector_process_persists_active_revision_and_restarts_without_reclaim
     drop(runtime);
     db.close().await;
     sql.close().await;
-    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query(&format!("DROP ROLE {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {name} WITH (FORCE)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {name}")))
         .execute(&admin)
         .await
         .unwrap();

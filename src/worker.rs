@@ -2457,24 +2457,29 @@ mod plugin_collector_tests {
         let database = crate::db::Database::connect(&database_url).await.unwrap();
         database.migrate().await.unwrap();
         let admin = sqlx::AnyPool::connect(&database_url).await.unwrap();
+        // DDL identifiers/password use UUID hex; grant names are binary constants.
         let role = format!("collector_{}", Uuid::now_v7().simple());
         let password = Uuid::now_v7().simple().to_string();
-        sqlx::query(&format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        sqlx::query(&format!("GRANT USAGE ON SCHEMA public TO {role}"))
-            .execute(&admin)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE ROLE {role} LOGIN PASSWORD '{password}'"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "GRANT USAGE ON SCHEMA public TO {role}"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
         for requirement in crate::db::capability::permissions::requirements(
             crate::db::capability::CapabilityRole::PluginCollector,
         ) {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "GRANT {} ON {} TO {role}",
                 requirement.operations.join(","),
                 requirement.table
-            ))
+            )))
             .execute(&admin)
             .await
             .unwrap();
@@ -2501,11 +2506,11 @@ mod plugin_collector_tests {
         state.db.close().await;
         drop(state);
         restricted_pool.close().await;
-        sqlx::query(&format!("DROP OWNED BY {role}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}")))
             .execute(&admin)
             .await
             .unwrap();
-        sqlx::query(&format!("DROP ROLE {role}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
             .execute(&admin)
             .await
             .unwrap();
