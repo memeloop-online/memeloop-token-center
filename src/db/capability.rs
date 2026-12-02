@@ -27,6 +27,7 @@ pub enum SchemaTrack {
     Linear166,
     Linear167,
     Linear168,
+    Linear169,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ColumnContract {
@@ -81,7 +82,7 @@ pub fn manifest() -> CapabilityManifest {
             CapabilityRole::Maintenance,
         ]
         .into_iter()
-        .map(|role| (role, permissions::requirements_at(role, 168)))
+        .map(|role| (role, permissions::requirements_at(role, 169)))
         .collect(),
         nodes: vec![
             CapabilityNode {
@@ -113,6 +114,25 @@ pub fn manifest() -> CapabilityManifest {
             },
             history::baseline_receipt(),
             exact_import::receipt(),
+            CapabilityNode {
+                id: "operator.identity_links.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["schema.legacy163.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0169_operator_identity_links.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: ["issuer", "subject", "service_principal_id"]
+                    .into_iter()
+                    .map(|name| ColumnContract {
+                        table: "operator_identity_links",
+                        name,
+                        postgres_type: "text",
+                        nullable: false,
+                    })
+                    .collect(),
+            },
             CapabilityNode {
                 id: "oauth.rejected_generation.v1",
                 semantic_version: "1.0.0",
