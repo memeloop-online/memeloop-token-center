@@ -297,7 +297,29 @@ async fn assert_quota_failover_and_real_probe_recovery(
             .iter()
             .map(|candidate| candidate.account_id)
             .collect::<Vec<_>>(),
-        vec![fixture.accounts[1]]
+        // An unknown reset remains recoverable, not permanently excluded.
+        // An explicit hint may inspect it but cannot add the unauthorized account.
+        vec![account, fixture.accounts[1]]
+    );
+    let ordinary = fixture
+        .state
+        .db
+        .list_authorized_upstream_candidates_with_hint(
+            fixture.key_id,
+            identity.tenant_id,
+            &fixture.model,
+            "openai",
+            crate::db::RouteSelectionOptions {
+                upstream_account_hint: None,
+                ..selection
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ordinary.iter().map(|candidate| candidate.account_id).collect::<Vec<_>>(),
+        vec![fixture.accounts[1], account],
+        "ordinary routing prefers healthy capacity while retaining recoverable evidence"
     );
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
