@@ -2,10 +2,12 @@
 use super::*;
 use crate::archive::{SemanticProjectionState, SemanticPublication};
 
-const VERIFIED_ROWS: &str = "FROM existing_session_archive_anchors a
+macro_rules! verified_rows {
+    ($prefix:literal, $suffix:literal) => { concat!($prefix, " FROM existing_session_archive_anchors a
     JOIN conversation_observations o ON o.id=a.observation_id AND o.request_id=a.request_id AND o.cluster_id=a.cluster_id AND o.key_id=a.key_id AND o.created_at=a.observation_created_at AND o.leaf_node_hash=a.leaf_node_hash
     JOIN conversation_clusters c ON c.id=a.cluster_id AND c.tenant_id=a.tenant_id AND c.principal_id=a.principal_id
-    JOIN key_records k ON k.id=a.key_id AND k.tenant_id=a.tenant_id AND k.principal_id=a.principal_id";
+    JOIN key_records k ON k.id=a.key_id AND k.tenant_id=a.tenant_id AND k.principal_id=a.principal_id ", $suffix) };
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,10 +30,11 @@ impl Database {
         if self.schema_track.get() != Some(&capability::SchemaTrack::Linear169) {
             return Ok(None);
         }
-        let sql = format!(
-            "SELECT (SELECT a.publication_json {VERIFIED_ROWS} WHERE a.request_id=enrolled.request_id AND a.cluster_id=$2 AND a.tenant_id=$3 AND a.key_id=$4 AND a.leaf_node_hash=$5) AS verified FROM existing_session_archive_anchors enrolled WHERE enrolled.request_id=$1"
+        let sql = verified_rows!(
+            "SELECT (SELECT a.publication_json",
+            "WHERE a.request_id=enrolled.request_id AND a.cluster_id=$2 AND a.tenant_id=$3 AND a.key_id=$4 AND a.leaf_node_hash=$5) AS verified FROM existing_session_archive_anchors enrolled WHERE enrolled.request_id=$1"
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sql)
             .bind(scope.request_id.to_string())
             .bind(scope.session_id.to_string())
             .bind(scope.tenant_id.to_string())
@@ -88,18 +91,19 @@ impl Database {
         let mut tx = self.pool.begin().await?;
         // SQLite executes this INSERT/SELECT as one write statement. PostgreSQL
         // locks the exact old facts until commit; no unrelated request is locked.
-        let lock = if tx.as_mut().backend_name() == "PostgreSQL" {
-            " FOR SHARE OF o,c,k"
-        } else {
-            ""
-        };
-        let sql = format!("INSERT INTO existing_session_archive_anchors(request_id,intent_id,observation_id,cluster_id,tenant_id,principal_id,key_id,observation_created_at,leaf_node_hash,publication_json)
+        macro_rules! insert_anchor {
+            ($lock:literal) => { concat!("INSERT INTO existing_session_archive_anchors(request_id,intent_id,observation_id,cluster_id,tenant_id,principal_id,key_id,observation_created_at,leaf_node_hash,publication_json)
             SELECT o.request_id,$1,o.id,o.cluster_id,c.tenant_id,c.principal_id,o.key_id,o.created_at,o.leaf_node_hash,$2
             FROM conversation_observations o JOIN conversation_clusters c ON c.id=o.cluster_id
             JOIN key_records k ON k.id=o.key_id AND k.tenant_id=c.tenant_id AND k.principal_id=c.principal_id
-            WHERE o.request_id=$3 AND o.id=$4 AND c.id=$5 AND c.tenant_id=$6 AND c.principal_id=$7 AND o.key_id=$8 AND o.created_at=$9 AND o.leaf_node_hash=$10{lock}
-            ON CONFLICT(request_id) DO NOTHING");
-        sqlx::query(&sql)
+            WHERE o.request_id=$3 AND o.id=$4 AND c.id=$5 AND c.tenant_id=$6 AND c.principal_id=$7 AND o.key_id=$8 AND o.created_at=$9 AND o.leaf_node_hash=$10", $lock, " ON CONFLICT(request_id) DO NOTHING") };
+        }
+        let sql = if tx.as_mut().backend_name() == "PostgreSQL" {
+            insert_anchor!(" FOR SHARE OF o,c,k")
+        } else {
+            insert_anchor!("")
+        };
+        sqlx::query(sql)
             .bind(a.intent.to_string())
             .bind(&wire)
             .bind(scope.request_id.to_string())
@@ -114,10 +118,11 @@ impl Database {
             .await?;
         // Match both the immutable receipt and the existing live authorization on
         // replay. Absent facts and a different intent are never acknowledged.
-        let check = format!(
-            "SELECT CAST(1 AS BIGINT) {VERIFIED_ROWS} WHERE a.request_id=$1 AND a.intent_id=$2 AND a.publication_json=$3 AND a.observation_id=$4 AND a.cluster_id=$5 AND a.tenant_id=$6 AND a.principal_id=$7 AND a.key_id=$8 AND a.observation_created_at=$9 AND a.leaf_node_hash=$10"
+        let check = verified_rows!(
+            "SELECT CAST(1 AS BIGINT)",
+            "WHERE a.request_id=$1 AND a.intent_id=$2 AND a.publication_json=$3 AND a.observation_id=$4 AND a.cluster_id=$5 AND a.tenant_id=$6 AND a.principal_id=$7 AND a.key_id=$8 AND a.observation_created_at=$9 AND a.leaf_node_hash=$10"
         );
-        let matched: Option<i64> = sqlx::query_scalar(&check)
+        let matched: Option<i64> = sqlx::query_scalar(check)
             .bind(scope.request_id.to_string())
             .bind(a.intent.to_string())
             .bind(wire)
