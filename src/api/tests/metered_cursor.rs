@@ -97,7 +97,7 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
     crate::db::lock_request_stats_projection_rebuild_in_transaction(&mut gate)
         .await
         .unwrap();
-    crate::db::requests::allocate_request_event_cursor(
+    crate::db::allocate_request_event_cursor(
         &mut gate,
         crate::db::unix_millis(),
         &key.tenant_id.to_string(),
