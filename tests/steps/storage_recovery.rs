@@ -4,20 +4,6 @@ mod recovery_object_proxy {
     include!("../support/recovery_object_proxy.rs");
 
     impl RecoveryObjectProxy {
-        pub(crate) fn gate_get(&self, path: &str) -> Arc<ObjectReadGate> {
-            assert!(path.starts_with('/'));
-            let gate = Arc::new(ObjectReadGate::default());
-            assert!(
-                self.state
-                    .faults
-                    .lock()
-                    .unwrap()
-                    .gets
-                    .insert(path.to_owned(), gate.clone())
-                    .is_none()
-            );
-            gate
-        }
         pub(crate) fn fail_put_prefix(&self, prefix: &str, enabled: bool) {
             assert!(prefix.starts_with('/') && prefix.len() > 1);
             let mut faults = self.state.faults.lock().unwrap();

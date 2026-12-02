@@ -57,6 +57,20 @@ pub(crate) struct RecoveryObjectProxy {
     task: tokio::task::JoinHandle<()>,
 }
 impl RecoveryObjectProxy {
+    pub(crate) fn gate_get(&self, path: &str) -> Arc<ObjectReadGate> {
+        assert!(path.starts_with('/'));
+        let gate = Arc::new(ObjectReadGate::default());
+        assert!(
+            self.state
+                .faults
+                .lock()
+                .unwrap()
+                .gets
+                .insert(path.to_owned(), gate.clone())
+                .is_none()
+        );
+        gate
+    }
     pub(crate) async fn start(upstream: &str) -> Self {
         let state = Arc::new(ProxyState {
             upstream: upstream.trim_end_matches('/').to_owned(),
