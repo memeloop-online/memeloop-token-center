@@ -72,8 +72,8 @@ async function openTenantManager(page: Page, port: number, seeded = true) {
   await page.locator('.tenant-list').waitFor();
 }
 
-test('unified operator login uses the browser session and clears stale token storage', { timeout: 60_000 }, async () => {
-  const executablePath = await requireChromium();
+test('unified operator login uses the browser session and clears stale token storage', { timeout: 60_000 }, async (context) => {
+  const executablePath = await requireChromium(context);
   if (!executablePath) return;
   const { server, browser, page, port } = await openFixture(executablePath);
   try {
