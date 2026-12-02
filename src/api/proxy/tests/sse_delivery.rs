@@ -136,8 +136,8 @@ async fn large_source_backed_conversation_stream_releases_raw_bytes_before_termi
     let finalization_gate = streaming::finalization_test_gate::install(request_id);
     assert_eq!(
         fixture.state.responses_request_spool.read_count_for_test(),
-        spool_reads + 1,
-        "routing reads the source-backed request once"
+        spool_reads,
+        "routing consumes the captured JSON without reopening the request spool"
     );
 
     let tenant_id = fixture
@@ -234,7 +234,7 @@ async fn large_source_backed_conversation_stream_releases_raw_bytes_before_termi
     assert_exactly_once_side_effects(&fixture, request_id, Some("resp-codex")).await;
     assert_eq!(
         fixture.state.responses_request_spool.read_count_for_test(),
-        spool_reads + 1,
+        spool_reads,
         "terminal metadata seeds reuse the archived source without rereading the request spool"
     );
     let mut found_receipt = false;
@@ -306,7 +306,7 @@ async fn large_source_backed_conversation_stream_releases_raw_bytes_before_termi
     );
     assert_eq!(
         fixture.state.responses_request_spool.read_count_for_test(),
-        spool_reads + 1,
+        spool_reads,
         "the source archive worker preserves conversation content without another request-spool read"
     );
     pool.close().await;
