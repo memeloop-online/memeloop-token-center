@@ -84,8 +84,11 @@ jobs:
           PYCODE
             (cd "$HOST" && cargo test --locked --lib antigravity_mixed_process_adapter --no-run)
           done
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
       - name: Exercise actual old and new host processes
-        run: python3 scripts/ci/antigravity-mixed/runner.py
+        run: node --experimental-strip-types scripts/ci/antigravity-mixed/runner.ts
       - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         if: success()
         with:
