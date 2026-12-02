@@ -1561,12 +1561,9 @@ async fn run_response_archive_writer(
                 )
                 .min(30_000);
                 let delay = std::time::Duration::from_millis(delay as u64);
-                if !database.is_source_shutdown_requested() {
-                    tokio::select! {
-                        _ = tokio::time::sleep(delay) => return None,
-                        _ = database.source_shutdown_requested() => {}
-                    }
-                }
+                // Reconcile on the first failed operation, not only on drain.
+                // Both handles are borrowed; no SQL connection or workspace
+                // permit is checked out by this fallback.
                 let published = target
                     .confirmed_original(archive, identity, source.len(), source.digest())
                     .await
@@ -1604,7 +1601,14 @@ async fn run_response_archive_writer(
                         return Some(object);
                     }
                 }
-                tokio::time::sleep(delay).await;
+                if database.is_source_shutdown_requested() {
+                    tokio::time::sleep(delay).await;
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {},
+                        _ = database.source_shutdown_requested() => {}
+                    }
+                }
                 None
             }
         };

@@ -1,6 +1,55 @@
 use super::*;
 
 #[tokio::test]
+async fn response_writer_transfers_real_cas_without_waiting_for_shutdown() {
+    let fixture = codex_route_fixture("response-writer-real-root-outage").await;
+    let state = &fixture.state;
+    let id = crate::db::ArchiveSpoolIdentity {
+        tenant_id: Uuid::now_v7(),
+        request_id: Uuid::now_v7(),
+        reservation_id: Uuid::now_v7(),
+    };
+    let directory = std::path::Path::new(state.config.archive_path.as_ref().unwrap());
+    let blocked_root = directory.join(format!("tenants/{}/raw/v1/{}", id.tenant_id, id.request_id));
+    std::fs::create_dir_all(blocked_root.parent().unwrap()).unwrap();
+    std::fs::write(&blocked_root, b"cannot publish response root").unwrap();
+    let mut producer =
+        crate::response_archive_spool::ResponseArchiveProducer::begin_original(state, id)
+            .await
+            .unwrap();
+    assert!(producer.try_offer(bytes::Bytes::from_static(b"sole-response")));
+    let sealed = producer.seal().unwrap();
+    tokio::time::timeout(Duration::from_secs(15), sealed.wait())
+        .await
+        .expect("CAS plus durable receipt releases writer without shutdown");
+    assert_eq!(state.persistence.stream_memory.snapshot().0, 0);
+    let archive = crate::archive::ArchiveStore::from_config(&state.config)
+        .await
+        .unwrap();
+    let db = crate::db::Database::connect(&fixture.database_url)
+        .await
+        .unwrap()
+        .with_archive(archive.clone());
+    let keys = archive.source_recovery_keys().await.unwrap();
+    assert_eq!(keys.len(), 1);
+    let receipt = archive.read_source_recovery(&keys[0]).await.unwrap();
+    assert_eq!(
+        receipt.object.blake3_digest,
+        blake3::hash(b"sole-response").to_hex().to_string()
+    );
+    std::fs::remove_file(blocked_root).unwrap();
+    db.replay_source_receipt(&keys[0]).await.unwrap();
+    assert!(archive.source_recovery_keys().await.unwrap().is_empty());
+    assert_eq!(
+        archive
+            .raw_capture_reference(id.tenant_id, id.request_id, "response")
+            .await
+            .unwrap(),
+        Some(receipt.object)
+    );
+}
+
+#[tokio::test]
 async fn response_receipt_replays_only_the_named_attempt_after_reopen() {
     use crate::response_archive_spool::CaptureTarget;
     let fixture = codex_route_fixture("response-handoff-reopen").await;
