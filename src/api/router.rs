@@ -6,6 +6,9 @@ pub fn router(state: AppState) -> Router {
 
 pub fn router_for_role(mut state: AppState, role: RuntimeRole) -> Router {
     state.service_auth_role = Some(role);
+    state.operator_browser_auth = false;
+    let mut operator_state = state.clone();
+    operator_state.operator_browser_auth = role.serves_control();
     let request_id_header = header::HeaderName::from_static(REQUEST_ID_HEADER);
     let mut application = Router::new()
         .route("/healthz", get(deprecated_health))
@@ -22,7 +25,10 @@ pub fn router_for_role(mut state: AppState, role: RuntimeRole) -> Router {
     }
     if matches!(role, RuntimeRole::Control | RuntimeRole::All) {
         application = application
-            .route("/version", get(version))
+            .route(
+                "/version",
+                get(version).with_state::<AppState>(operator_state),
+            )
             .route("/operator/auth/login", get(super::operator_identity::login))
             .route(
                 "/operator/auth/callback",

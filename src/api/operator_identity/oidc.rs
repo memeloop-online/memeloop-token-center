@@ -449,6 +449,148 @@ fn basic_component(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn browser_sessions_do_not_authorize_machine_integrations() {
+        // Re-exec with settings fixed before any runtime threads start. Never
+        // mutate the environment of concurrently executing test processes.
+        if std::env::var_os("MTC_OIDC_ROUTING_TEST_CHILD").is_none() {
+            let name = format!(
+                "{}::browser_sessions_do_not_authorize_machine_integrations",
+                module_path!().split_once("::").unwrap().1
+            );
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &name, "--nocapture"])
+                    .env("MTC_OIDC_ROUTING_TEST_CHILD", "1")
+                    .env("MTC_OPERATOR_ORIGIN", "https://operator.example.test/")
+                    .env("MTC_OPERATOR_OIDC_ISSUER", "https://issuer.example.test/")
+                    .env("MTC_OPERATOR_OIDC_CLIENT_ID", "console-fixture")
+                    .env(
+                        "MTC_OPERATOR_OIDC_CLIENT_SECRET",
+                        "synthetic-test-only-client-secret"
+                    )
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        use axum::body::Body;
+        use tower::ServiceExt;
+        let (state, _directory) = crate::api::tests::test_state().await;
+        let principal = state
+            .db
+            .create_service_token(
+                crate::db::CreateServiceTokenInput {
+                    name: "interactive and machine boundary fixture".into(),
+                    scopes: vec![
+                        "keys:write".into(),
+                        "tenants:read".into(),
+                        "metrics:read".into(),
+                        "upstreams:import:write".into(),
+                    ],
+                    tenant_external_id: None,
+                },
+                state.config.key_pepper.as_bytes(),
+            )
+            .await
+            .unwrap();
+        let issuer = "https://issuer.example.test/";
+        let subject = "route-boundary-fixture";
+        state
+            .db
+            .link_operator_identity(issuer, subject, principal.service_id)
+            .await
+            .unwrap();
+        let identity = state
+            .db
+            .authenticate_operator_identity(issuer, subject)
+            .await
+            .unwrap();
+        let session = Session {
+            issuer: issuer.into(),
+            subject: subject.into(),
+            principal: principal.service_id,
+            generation: identity.credential_generation.unwrap(),
+            link_id: state
+                .db
+                .operator_identity_link_id(issuer, subject)
+                .await
+                .unwrap(),
+        };
+        let token = random().unwrap();
+        state
+            .db
+            .save_operator_session(
+                &format!("session:{}", digest(&token)),
+                &serde_json::to_string(&session).unwrap(),
+                crate::db::unix_millis() / 1000 + 900,
+            )
+            .await
+            .unwrap();
+        let app = crate::api::router_for_role(state, crate::config::RuntimeRole::Control);
+        let browser = |method: &str, path: &str, body: &str| {
+            axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {SESSION_MARKER}"))
+                .header(header::COOKIE, format!("{COOKIE}={token}"))
+                .header(header::ORIGIN, "https://operator.example.test")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap()
+        };
+        for path in ["/internal/v1/tenants", "/version"] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(browser("GET", path, ""))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK,
+                "human route {path}"
+            );
+        }
+        let body = r#"{"tenant_external_id":"route-boundary","principal_external_id":"cloud-person","currency":"USD"}"#;
+        let cloud = "/internal/v1/integrations/memeloop-cloud/principals/ensure";
+        assert_eq!(
+            app.clone()
+                .oneshot(browser("POST", cloud, body))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let machine = axum::http::Request::post(cloud)
+            .header(header::AUTHORIZATION, format!("Bearer {}", principal.token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(machine).await.unwrap().status(),
+            StatusCode::OK
+        );
+        for path in ["/metrics", "/internal/v1/native-oauth-imports/capabilities"] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(browser("GET", path, ""))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            let machine = axum::http::Request::get(path)
+                .header(header::AUTHORIZATION, format!("Bearer {}", principal.token))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(machine).await.unwrap().status(),
+                StatusCode::OK,
+                "machine route {path}"
+            );
+        }
+    }
     #[test]
     fn client_secret_basic_encodes_reserved_characters() {
         assert_eq!(basic_component("id:with space+"), "id%3Awith+space%2B");

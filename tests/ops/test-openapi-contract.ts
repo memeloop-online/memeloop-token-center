@@ -265,6 +265,7 @@ test("route_service fails closed", () => assert.throws(() => sourceRoutes(source
 test("handler comments do not add methods", () => assert.deepEqual(sourceRoutes(sourceWith("", '.route("/v1/comment", post(handler) \/\* get(fake) \*\/)')).filter((route) => route.path === "/v1/comment").map((route) => route.method), ["post"]));
 test("fallback fails closed", () => assert.throws(() => sourceRoutes(sourceWith("", ".fallback(handler)")), /fallback/u));
 test("lifetime apostrophe is not parsed as a character literal", () => assert.equal(sourceRoutes(sourceWith("", "", ".layer(foo::<'static>())")).length, 4));
+test("explicit human and machine control groups preserve source coverage", () => assert.equal(sourceRoutes(sourceWith(".merge(human_management).merge(machine_integrations)")).length, 4));
 test("unknown merged router fails closed", () => assert.throws(() => sourceRoutes(sourceWith(".merge(helper_router())")), /unparsed Router/u));
 
 test("asset and image semantics are complete", () => validateProductContracts(cloneDocument()));

@@ -67,15 +67,16 @@
       "in_openapi": true,
       "exact_paths": ["/internal/v1/transport-proxy-groups/access"]
     },
+    {"name": "machine-control-integrations", "source_role": "control", "runtime_roles": ["control", "all"], "exposure": "private-only", "authentication": "service credential or existing signed subscription webhook policy; browser sessions are rejected", "in_openapi": true, "exact_paths": ["/internal/v1/native-oauth-imports/capabilities", "/internal/v1/native-oauth-imports/kimi-cohort", "/internal/v1/native-oauth-imports/cursor", "/internal/v1/integrations/memeloop-cloud/events", "/internal/v1/integrations/memeloop-cloud/principals/ensure", "/internal/v1/integrations/memeloop-cloud/subscription", "/internal/v1/operator/identity-link", "/internal/v1/operator/identity-link/{subject}"]},
     {
       "name": "control-api",
       "source_role": "control",
       "runtime_roles": ["control", "all"],
       "exposure": "private-only",
-      "authentication": "service credential and operation scope",
+      "authentication": "service credential or operator browser session on explicitly marked human routes, with the existing operation scope",
       "in_openapi": true,
       "path_prefixes": ["/internal/v1/"],
-      "excluded_paths": ["/internal/v1/transport-proxy-groups/access"]
+      "excluded_paths": ["/internal/v1/transport-proxy-groups/access", "/internal/v1/native-oauth-imports/capabilities", "/internal/v1/native-oauth-imports/kimi-cohort", "/internal/v1/native-oauth-imports/cursor", "/internal/v1/integrations/memeloop-cloud/events", "/internal/v1/integrations/memeloop-cloud/principals/ensure", "/internal/v1/integrations/memeloop-cloud/subscription", "/internal/v1/operator/identity-link", "/internal/v1/operator/identity-link/{subject}"]
     },
     {
       "name": "self-service-portal",
