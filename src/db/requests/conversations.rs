@@ -1949,12 +1949,14 @@ impl Database {
                     RelationKind::Subagent
                 } else if same_turn {
                     RelationKind::Retry
-                } else if hints.compaction
-                    || (explicit_match && atom_hashes.len() * 2 < previous_hashes.len())
-                {
+                } else if hints.compaction {
                     RelationKind::Compacts
                 } else if direct_parent && branch_changed {
+                    // Explicit ancestry stays stable while projection fills in
+                    // semantic atoms; their temporary lengths are only inference.
                     RelationKind::Branch
+                } else if explicit_match && atom_hashes.len() * 2 < previous_hashes.len() {
+                    RelationKind::Compacts
                 } else if direct_parent {
                     RelationKind::Continues
                 } else {
