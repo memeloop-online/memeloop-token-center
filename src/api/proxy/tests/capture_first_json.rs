@@ -50,16 +50,17 @@ async fn capture_json_preserves_authenticated_delivery_single_dispatch_and_finan
         br#"{"model":"test"}{}"#,
         b"{",
     ] {
-        let response = Box::pin(router_for_role(fixture.state.clone(), RuntimeRole::Gateway)
-            .oneshot(
+        let response = Box::pin(
+            router_for_role(fixture.state.clone(), RuntimeRole::Gateway).oneshot(
                 Request::post("/v1/responses")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, format!("Bearer {}", fixture.key))
                     .body(Body::from(Bytes::copy_from_slice(broken)))
                     .unwrap(),
-            ))
-            .await
-            .unwrap();
+            ),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let _ = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
