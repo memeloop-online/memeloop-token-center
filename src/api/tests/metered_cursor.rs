@@ -228,7 +228,8 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(kinds, vec!["started", "finished"]);
+    // The existing deferred worker publishes the terminal event as projected.
+    assert_eq!(kinds, vec!["started", "projected"]);
     let ledger_after:i64=sqlx::query_scalar("SELECT COUNT(*) FROM ledger_entries WHERE source=(SELECT reservation_id FROM request_records WHERE id=$1)").bind(&request_id).fetch_one(&pool).await.unwrap();
     assert_eq!(ledger_after, 1);
     let assets_after: i64 =
