@@ -82,7 +82,7 @@ pub async fn install_from_parent(
     {
         return Err(invalid());
     }
-    let (installed, verified) = super::install_plugin_oci_verified(options)
+    let (installed, verified) = super::install_plugin_oci_mode(options, true)
         .await
         .map_err(|_| invalid())?;
     let verified = verified.ok_or_else(invalid)?;

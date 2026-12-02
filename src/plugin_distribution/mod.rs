@@ -706,6 +706,13 @@ pub async fn install_plugin_oci(
 pub(crate) async fn install_plugin_oci_verified(
     options: &InstallPluginOptions,
 ) -> Result<(InstalledPlugin, Option<VerifiedArtifact>), PluginDistributionError> {
+    install_plugin_oci_mode(options, false).await
+}
+
+async fn install_plugin_oci_mode(
+    options: &InstallPluginOptions,
+    proof_requested: bool,
+) -> Result<(InstalledPlugin, Option<VerifiedArtifact>), PluginDistributionError> {
     if let Some(proxy) = &options.egress_proxy {
         crate::network::validate_frozen_installer_proxy(proxy)
             .map_err(|_| PluginDistributionError::InvalidEgressProxy)?;
@@ -727,6 +734,7 @@ pub(crate) async fn install_plugin_oci_verified(
                 runner: &runner,
             },
             false,
+            proof_requested,
         )
         .await;
     }
@@ -734,7 +742,7 @@ pub(crate) async fn install_plugin_oci_verified(
         keys: &options.cosign_public_keys,
         runner: &runner,
     };
-    install_plugin_oci_with_verified_result(options, &verifier, false).await
+    install_plugin_oci_with_verified_result(options, &verifier, false, proof_requested).await
 }
 
 fn registry_client_config(
@@ -767,7 +775,7 @@ async fn install_plugin_oci_with_verifier(
     verifier: &dyn SignatureVerifier,
     allow_plain_http: bool,
 ) -> Result<InstalledPlugin, PluginDistributionError> {
-    install_plugin_oci_with_verified_result(options, verifier, allow_plain_http)
+    install_plugin_oci_with_verified_result(options, verifier, allow_plain_http, false)
         .await
         .map(|(installed, _)| installed)
 }
@@ -776,6 +784,7 @@ async fn install_plugin_oci_with_verified_result(
     options: &InstallPluginOptions,
     verifier: &dyn SignatureVerifier,
     allow_plain_http: bool,
+    proof_requested: bool,
 ) -> Result<(InstalledPlugin, Option<VerifiedArtifact>), PluginDistributionError> {
     let client_config = registry_client_config(options, allow_plain_http)?;
     if let Some(proxy) = &options.egress_proxy {
@@ -865,8 +874,13 @@ async fn install_plugin_oci_with_verified_result(
     )
     .await?;
     sync_directory(&staging_path).await?;
-    if let Some(evidence) = verified_artifact.as_mut() {
-        evidence.signed_tree = Some(package_fingerprint(&staging_path)?);
+    if proof_requested && let Some(evidence) = verified_artifact.as_mut() {
+        evidence.signed_tree = Some(verified_signed_tree(
+            &staging_path,
+            &files,
+            &source,
+            expected_digest,
+        )?);
     }
 
     let target = options.plugin_root.join(&package.id);
@@ -1097,6 +1111,51 @@ fn package_fingerprint_windows(
         }
     }
     Ok(result)
+}
+
+/// Derive authority from the verified OCI descriptors, then compare nofollow
+/// opened staging files. The host receipt is derived separately, never signed.
+fn verified_signed_tree(
+    staging: &Path,
+    files: &[PlannedFile],
+    source: &str,
+    digest: &str,
+) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>, PluginDistributionError> {
+    use sha2::{Digest, Sha256};
+    let mut expected = std::collections::BTreeMap::new();
+    for file in files {
+        if !valid_sha256_digest(&file.descriptor.digest) {
+            return Err(PluginDistributionError::SignatureVerification);
+        }
+        let bytes = file.descriptor.digest[7..]
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(|s| u8::from_str_radix(s, 16).ok())
+                    .ok_or(PluginDistributionError::SignatureVerification)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if expected.insert(file.path.clone(), bytes).is_some() {
+            return Err(PluginDistributionError::SignatureVerification);
+        }
+    }
+    let receipt = serde_json::to_vec_pretty(&InstallReceipt {
+        format_version: 1,
+        source,
+        digest,
+        signature_policy: "cosign-keyless",
+    })
+    .map_err(|_| PluginDistributionError::Storage)?;
+    expected.insert(
+        PathBuf::from(".mtc-oci-install.json"),
+        Sha256::digest(receipt).to_vec(),
+    );
+    if package_fingerprint(staging)? != expected {
+        return Err(PluginDistributionError::SignatureVerification);
+    }
+    Ok(expected)
 }
 
 fn identical_packages(left: &Path, right: &Path) -> Result<bool, PluginDistributionError> {
