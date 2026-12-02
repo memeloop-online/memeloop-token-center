@@ -21,6 +21,15 @@ pub fn requirements(role: CapabilityRole) -> Vec<RelationOperations> {
             ("terminal_projection_outbox", publish),
             ("request_history_state", read),
         ],
+        CapabilityRole::PluginCollector => vec![
+            ("schema_migrations", read),
+            ("plugin_kv", read),
+            ("plugin_configurations", read),
+            ("application_plugin_head", read),
+            ("application_plugin_revisions", read),
+            ("application_plugin_candidates", read),
+            ("plugin_service_data_snapshots", publish),
+        ],
         CapabilityRole::Worker => vec![
             ("request_records", update),
             ("request_record_locators", read),
@@ -58,6 +67,9 @@ pub fn requirements(role: CapabilityRole) -> Vec<RelationOperations> {
 /// New relations are required only once their migration is registered.
 pub fn requirements_at(role: CapabilityRole, version: i64) -> Vec<RelationOperations> {
     let mut rows = requirements(role);
+    if role == CapabilityRole::PluginCollector {
+        return rows;
+    }
     if version >= 166
         && matches!(
             role,

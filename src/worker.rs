@@ -2450,6 +2450,65 @@ mod plugin_collector_tests {
     use super::*;
 
     #[tokio::test]
+    async fn plugin_collector_postgres_initializes_with_only_declared_privileges() {
+        let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let admin = crate::db::Database::connect(&database_url).await.unwrap();
+        admin.migrate().await.unwrap();
+        let role = format!("collector_{}", Uuid::now_v7().simple());
+        let password = Uuid::now_v7().simple().to_string();
+        sqlx::query(&format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"))
+            .execute(&admin.pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("GRANT USAGE ON SCHEMA public TO {role}"))
+            .execute(&admin.pool)
+            .await
+            .unwrap();
+        for requirement in crate::db::capability::permissions::requirements(
+            crate::db::capability::CapabilityRole::PluginCollector,
+        ) {
+            sqlx::query(&format!(
+                "GRANT {} ON {} TO {role}",
+                requirement.operations.join(","),
+                requirement.table
+            ))
+            .execute(&admin.pool)
+            .await
+            .unwrap();
+        }
+        let mut restricted = url::Url::parse(&database_url).unwrap();
+        restricted.set_username(&role).unwrap();
+        restricted.set_password(Some(&password)).unwrap();
+        let mut config = crate::config::Config::for_test(restricted.to_string());
+        config.run_migrations_on_start = false;
+        let state = Box::pin(AppState::initialize_for_role(
+            config,
+            crate::config::RuntimeRole::PluginCollector,
+        ))
+        .await
+        .unwrap();
+        assert!(!state.pending_terminals.background_started_for_test());
+        let can_update: bool =
+            sqlx::query_scalar("SELECT has_table_privilege('request_records','UPDATE')")
+                .fetch_one(&state.db.pool)
+                .await
+                .unwrap();
+        assert!(!can_update);
+        state.db.close().await;
+        drop(state);
+        sqlx::query(&format!("DROP OWNED BY {role}"))
+            .execute(&admin.pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("DROP ROLE {role}"))
+            .execute(&admin.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn dedicated_plugin_collector_persists_synthetic_component_snapshot_and_stops() {
         use crate::plugin::service_data::tests::{service_data_component, service_data_manifest};
         let directory = tempfile::tempdir().unwrap();
@@ -2473,6 +2532,7 @@ mod plugin_collector_tests {
         ))
         .await
         .unwrap();
+        assert!(!state.pending_terminals.background_started_for_test());
         let pinned = state.clone().pin_application_plugins().await.unwrap();
         let revision = pinned.application_plugin_revision().unwrap_or(0);
         let target = pinned.plugins.service_data_targets().unwrap().remove(0);

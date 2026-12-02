@@ -214,6 +214,8 @@ impl AppState {
         runtime_role: Option<config::RuntimeRole>,
         legacy163_startup: bool,
     ) -> Result<Self, InitializationError> {
+        let collector = runtime_role == Some(config::RuntimeRole::PluginCollector);
+        let background = background && !collector;
         let transport_proxy_groups = db::TransportProxyGroups::parse(
             &config.transport_proxy_groups,
             config.key_pepper.as_bytes(),
@@ -252,7 +254,10 @@ impl AppState {
         let roles = match runtime_role {
             Some(config::RuntimeRole::Gateway) => vec![db::capability::CapabilityRole::Gateway],
             Some(config::RuntimeRole::Control) => vec![db::capability::CapabilityRole::Control],
-            Some(config::RuntimeRole::Worker | config::RuntimeRole::PluginCollector) => {
+            Some(config::RuntimeRole::PluginCollector) => {
+                vec![db::capability::CapabilityRole::PluginCollector]
+            }
+            Some(config::RuntimeRole::Worker) => {
                 vec![db::capability::CapabilityRole::Worker]
             }
             Some(config::RuntimeRole::All) => vec![
