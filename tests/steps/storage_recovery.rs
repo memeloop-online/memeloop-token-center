@@ -1,7 +1,47 @@
 //! Version acceptance through the customer HTTP surface and real object storage.
 use super::*;
-#[path = "../support/recovery_object_proxy.rs"]
-mod recovery_object_proxy;
+mod recovery_object_proxy {
+    include!("../support/recovery_object_proxy.rs");
+
+    impl RecoveryObjectProxy {
+        pub(crate) fn gate_get(&self, path: &str) -> Arc<ObjectReadGate> {
+            assert!(path.starts_with('/'));
+            let gate = Arc::new(ObjectReadGate::default());
+            assert!(
+                self.state
+                    .faults
+                    .lock()
+                    .unwrap()
+                    .gets
+                    .insert(path.to_owned(), gate.clone())
+                    .is_none()
+            );
+            gate
+        }
+        pub(crate) fn fail_put_prefix(&self, prefix: &str, enabled: bool) {
+            assert!(prefix.starts_with('/') && prefix.len() > 1);
+            let mut faults = self.state.faults.lock().unwrap();
+            if enabled {
+                faults.put_prefixes.insert(prefix.to_owned());
+            } else {
+                faults.put_prefixes.remove(prefix);
+            }
+        }
+        pub(crate) fn fail_put_scope(&self, prefix: &str, suffix: &str, enabled: bool) {
+            assert!(prefix.starts_with('/') && prefix.len() > 1 && !suffix.is_empty());
+            let mut faults = self.state.faults.lock().unwrap();
+            let scope = (prefix.to_owned(), suffix.to_owned());
+            if enabled {
+                faults.put_scopes.insert(scope);
+            } else {
+                faults.put_scopes.remove(&scope);
+            }
+        }
+        pub(crate) fn failed_puts(&self) -> usize {
+            self.state.failed_puts.load(Ordering::SeqCst)
+        }
+    }
+}
 use recovery_object_proxy::RecoveryObjectProxy;
 #[path = "../support/postgres_isolation.rs"]
 mod postgres_isolation;
