@@ -1,7 +1,5 @@
 name: Token Center development operator image inputs
 on:
-  push:
-    branches: [ops/dev-operator-authentik-gha-build]
   workflow_dispatch:
     inputs:
       crate_layer_digest:
@@ -70,10 +68,10 @@ jobs:
             --output "$RUNNER_TEMP/locked-crate-layer.tgz" \
             "$registry/v2/library/mtc-dev-crates/blobs/$CRATE_LAYER_DIGEST"
           echo "${CRATE_LAYER_DIGEST#sha256:}  $RUNNER_TEMP/locked-crate-layer.tgz" | sha256sum -c -
-          tar --extract --to-stdout --file="$RUNNER_TEMP/locked-crate-layer.tgz" crate-archives.tgz > "$RUNNER_TEMP/locked-crates.tgz"
+          tar --extract --to-stdout --file="$RUNNER_TEMP/locked-crate-layer.tgz" vendor.tar > "$RUNNER_TEMP/locked-crates.tgz"
           echo "$CRATE_TAR_SHA256  $RUNNER_TEMP/locked-crates.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/crate-archives"
-          tar xf "$RUNNER_TEMP/locked-crates.tgz" -C "$RUNNER_TEMP/crate-archives"
+          tar xf "$RUNNER_TEMP/locked-crates.tgz" --strip-components=1 -C "$RUNNER_TEMP/crate-archives"
       - name: Verify and unpack locked Crates.io archives
         if: steps.crate-cache.outputs.cache-hit != 'true'
         run: python3 build-tools/.github/workflow-tools/vendor-locked-crates.py "$RUNNER_TEMP/locked-crates" "$RUNNER_TEMP/crate-archives"
