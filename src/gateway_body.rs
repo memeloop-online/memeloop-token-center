@@ -192,7 +192,7 @@ pub(crate) async fn admit_gateway_request_body_with_memory(
     request: Request,
     permits: Arc<tokio::sync::Semaphore>,
     _responses_permits: Arc<tokio::sync::Semaphore>,
-    responses_maximum: usize,
+    _legacy_responses_maximum: usize,
     audio_maximum: usize,
     memory_budget: Option<&memory::ProxyMemoryBudget>,
     request_spool: &request_spool::RequestSpoolAdmission,
@@ -201,8 +201,7 @@ pub(crate) async fn admit_gateway_request_body_with_memory(
     // routing, proxying and response streaming have their own limits, so a
     // slow lifecycle cannot turn this high-cardinality body-read admission
     // into a fixed low global request cap.
-    let (maximum, route_class) =
-        gateway_body_limit(request.uri().path(), responses_maximum, audio_maximum);
+    let (maximum, route_class) = gateway_body_limit(request.uri().path(), audio_maximum);
     let reservation = memory_budget
         .filter(|_| uses_proxy_memory_budget(request.uri().path()))
         .map(memory::ProxyMemoryBudget::reservation);
@@ -303,11 +302,7 @@ async fn admit_request_body_for_route(
             &local_admission
         }
     };
-    let maximum = if route_class == GatewayBodyRouteClass::Responses || source_backed {
-        usize::MAX
-    } else {
-        maximum
-    };
+    let maximum = if source_backed { usize::MAX } else { maximum };
     let declared_content_length = declared_content_length(request.headers());
     if request
         .headers()
@@ -460,16 +455,9 @@ async fn admit_request_body_for_route(
     Ok(Request::from_parts(parts, Body::from(bytes)))
 }
 
-fn gateway_body_limit(
-    path: &str,
-    responses_maximum: usize,
-    audio_maximum: usize,
-) -> (usize, GatewayBodyRouteClass) {
+fn gateway_body_limit(path: &str, audio_maximum: usize) -> (usize, GatewayBodyRouteClass) {
     match path {
-        "/v1/responses" | "/v1/responses/compact" => (
-            responses_maximum.min(crate::config::MAX_RESPONSES_BODY_MAX_BYTES as usize),
-            GatewayBodyRouteClass::Responses,
-        ),
+        "/v1/responses" | "/v1/responses/compact" => (usize::MAX, GatewayBodyRouteClass::Responses),
         "/v1/images/generations" => (MAX_IMAGE_BODY, GatewayBodyRouteClass::Images),
         "/v1/audio/transcriptions" => (audio_maximum, GatewayBodyRouteClass::Other),
         _ => (MAX_DEFAULT_BODY, GatewayBodyRouteClass::Default),
