@@ -2454,16 +2454,17 @@ mod plugin_collector_tests {
         let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
             return;
         };
-        let admin = crate::db::Database::connect(&database_url).await.unwrap();
-        admin.migrate().await.unwrap();
+        let database = crate::db::Database::connect(&database_url).await.unwrap();
+        database.migrate().await.unwrap();
+        let admin = sqlx::AnyPool::connect(&database_url).await.unwrap();
         let role = format!("collector_{}", Uuid::now_v7().simple());
         let password = Uuid::now_v7().simple().to_string();
         sqlx::query(&format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"))
-            .execute(&admin.pool)
+            .execute(&admin)
             .await
             .unwrap();
         sqlx::query(&format!("GRANT USAGE ON SCHEMA public TO {role}"))
-            .execute(&admin.pool)
+            .execute(&admin)
             .await
             .unwrap();
         for requirement in crate::db::capability::permissions::requirements(
@@ -2474,13 +2475,14 @@ mod plugin_collector_tests {
                 requirement.operations.join(","),
                 requirement.table
             ))
-            .execute(&admin.pool)
+            .execute(&admin)
             .await
             .unwrap();
         }
         let mut restricted = url::Url::parse(&database_url).unwrap();
         restricted.set_username(&role).unwrap();
         restricted.set_password(Some(&password)).unwrap();
+        let restricted_pool = sqlx::AnyPool::connect(restricted.as_str()).await.unwrap();
         let mut config = crate::config::Config::for_test(restricted.to_string());
         config.run_migrations_on_start = false;
         let state = Box::pin(AppState::initialize_for_role(
@@ -2492,18 +2494,19 @@ mod plugin_collector_tests {
         assert!(!state.pending_terminals.background_started_for_test());
         let can_update: bool =
             sqlx::query_scalar("SELECT has_table_privilege('request_records','UPDATE')")
-                .fetch_one(&state.db.pool)
+                .fetch_one(&restricted_pool)
                 .await
                 .unwrap();
         assert!(!can_update);
         state.db.close().await;
         drop(state);
+        restricted_pool.close().await;
         sqlx::query(&format!("DROP OWNED BY {role}"))
-            .execute(&admin.pool)
+            .execute(&admin)
             .await
             .unwrap();
         sqlx::query(&format!("DROP ROLE {role}"))
-            .execute(&admin.pool)
+            .execute(&admin)
             .await
             .unwrap();
     }
