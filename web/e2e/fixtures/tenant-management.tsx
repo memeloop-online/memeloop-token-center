@@ -45,6 +45,7 @@ function managementTenant(pathname: string) {
 
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
+  if (url.pathname === '/ui-assets/operator-login-mode') return Response.json({ unified: false });
   const method = init?.method ?? 'GET';
   const call = `${method} ${url.pathname}${url.search}`;
   window.tenantFixture.calls.push(call);

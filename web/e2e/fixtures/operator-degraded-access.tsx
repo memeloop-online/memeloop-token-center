@@ -57,11 +57,12 @@ function managementTenant(pathname: string) {
 
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
+  if (url.pathname === '/ui-assets/operator-login-mode') return Response.json({ unified: parameters.get('unified') === '1' });
   const method = init?.method ?? 'GET';
   const credential = credentialOf(init);
   window.degradedFixture.calls.push(`${method} ${url.pathname} [${credentialTag(credential)}]`);
   if (url.pathname === '/internal/v1/tenants') {
-    if (credential !== fixtureCredential) return json({ error: { message: 'Credential rejected' } }, 401);
+    if (credential !== fixtureCredential && !(parameters.get('unified') === '1' && credential === 'mtc:authentik-browser')) return json({ error: { message: 'Credential rejected' } }, 401);
     if (window.degradedFixture.mode === 'outage') return json({ error: { message: 'Tenant store unavailable' } }, 503);
     if (window.degradedFixture.mode === 'forbidden') return json({ error: { message: 'Operator role revoked' } }, 403);
     return json(tenantRecords.filter((tenant) => tenant.status === 'active').map(({ external_id }) => ({ external_id })));
