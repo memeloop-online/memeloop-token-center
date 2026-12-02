@@ -1,4 +1,4 @@
-name: ARC shallow checkout probe
+name: ARC sparse checkout and Node cache probe
 on:
   push:
     branches: [ops/mtc-arc-job-probe-20261202]
@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   checkout-verified-push-range:
+    timeout-minutes: 12
     runs-on: k3s-staging-runner
     env:
       PROBE_HEAD: b8cc15e09f250f0a13f6d4620c75b86c82cd5885
@@ -16,15 +17,30 @@ jobs:
           ref: ${{ env.PROBE_HEAD }}
           path: shallow
           fetch-depth: 2
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.toml
+            /scripts/ci/detect-expensive-ci-scopes.ts
+            /scripts/ci/resolve-release-metadata.ts
           persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+      - name: Verify the production preinstalled Node tool cache
+        run: |
+          test "$(node --version)" = v24.18.0
+          test "$(command -v node)" = /opt/runner-tool-cache/node/24.18.0/x64/bin/node
       - name: Fetch and verify only the exact pre-push commit
         working-directory: shallow
         run: |
           ! git cat-file -e "$PROBE_BASE^{commit}" 2>/dev/null
-          timeout 60s git -c protocol.version=2 fetch --no-tags --no-recurse-submodules --depth=1 origin "$PROBE_BASE"
+          timeout 60s git -c protocol.version=2 fetch --no-tags --no-recurse-submodules --filter=blob:none --depth=1 origin "$PROBE_BASE"
           git cat-file -e "$PROBE_BASE^{commit}"
           git diff --name-status --find-renames=100% --diff-filter=ACDMRT -z "$PROBE_BASE" "$PROBE_HEAD" > "$RUNNER_TEMP/shallow.diff"
           test -s "$RUNNER_TEMP/shallow.diff"
+          export GITHUB_SHA="$PROBE_HEAD" GITHUB_EVENT_BEFORE="$PROBE_BASE" GITHUB_EVENT_AFTER="$PROBE_HEAD"
+          node scripts/ci/detect-expensive-ci-scopes.ts push --verified-merge "$RUNNER_TEMP/shallow.outputs"
+          node scripts/ci/resolve-release-metadata.ts refs/heads/master "$RUNNER_TEMP/shallow.outputs"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ env.PROBE_HEAD }}
@@ -36,4 +52,46 @@ jobs:
         run: |
           git diff --name-status --find-renames=100% --diff-filter=ACDMRT -z "$PROBE_BASE" "$PROBE_HEAD" > "$RUNNER_TEMP/full.diff"
           cmp "$RUNNER_TEMP/full.diff" "$RUNNER_TEMP/shallow.diff"
-          sha256sum "$RUNNER_TEMP/full.diff"
+          export GITHUB_SHA="$PROBE_HEAD" GITHUB_EVENT_BEFORE="$PROBE_BASE" GITHUB_EVENT_AFTER="$PROBE_HEAD"
+          node scripts/ci/detect-expensive-ci-scopes.ts push --verified-merge "$RUNNER_TEMP/full.outputs"
+          node scripts/ci/resolve-release-metadata.ts refs/heads/master "$RUNNER_TEMP/full.outputs"
+          cmp "$RUNNER_TEMP/full.outputs" "$RUNNER_TEMP/shallow.outputs"
+  api-contract:
+    runs-on: k3s-staging-runner
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.18.0
+          cache: npm
+      - name: Install pinned TypeScript operator dependencies
+        run: npm ci
+      - name: Generate JSON from the OpenAPI source
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { parse } from 'yaml';
+          const document = parse(readFileSync('openapi/openapi.yaml', 'utf8'), { uniqueKeys: true });
+          writeFileSync('/tmp/memeloop-token-center-openapi.json', JSON.stringify(document, null, 2) + '\n');
+          NODE
+      - name: Retain the generated OpenAPI JSON
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: openapi-json-${{ github.sha }}
+          path: /tmp/memeloop-token-center-openapi.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Compare Axum source routes, role boundaries, and OpenAPI
+        run: |
+          node --test tests/ops/test-openapi-contract.ts
+          node tests/ops/check-openapi-contract.ts \
+            --output /tmp/memeloop-token-center-route-contract.json
+      - name: Retain the resolved route contract
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: route-contract-${{ github.sha }}
+          path: /tmp/memeloop-token-center-route-contract.json
+          retention-days: 14
+
