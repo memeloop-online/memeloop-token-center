@@ -31,6 +31,22 @@ pub enum SchemaTrack {
     Linear170,
     Linear171,
 }
+impl SchemaTrack {
+    pub(crate) fn linear_generation(&self) -> i64 {
+        match self {
+            Self::Legacy163 => 163,
+            Self::Linear164 => 164,
+            Self::Linear165 => 165,
+            Self::Linear166 => 166,
+            Self::Linear167 => 167,
+            Self::Linear168 => 168,
+            Self::Linear169 => 169,
+            Self::Linear170 => 170,
+            Self::Linear171 => 171,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ColumnContract {
     pub table: &'static str,
