@@ -474,8 +474,7 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
                 owner.tenant_id,
                 owner.key_id,
                 owner.reservation_id,
-                None,
-                true
+                (None, super::TerminalLockScope::Pending),
             )
             .await
             .unwrap()
@@ -513,8 +512,7 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
                 waiting_owner.tenant_id,
                 waiting_owner.key_id,
                 waiting_owner.reservation_id,
-                None,
-                true,
+                (None, super::TerminalLockScope::Pending),
             )
             .await
             .unwrap()
@@ -549,8 +547,7 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
                 owner.tenant_id,
                 owner.key_id,
                 owner.reservation_id,
-                None,
-                false
+                (None, super::TerminalLockScope::Any),
             )
             .await
             .unwrap()
