@@ -212,9 +212,9 @@ test('release contains only runtime images and no retired migration delivery sur
     'verify-ghcr-release must not inherit skipped-ancestor propagation from publish prerequisites',
   );
   const publishSteps = publish.steps ?? [];
-  const buildIndex = publishSteps.findIndex((step) => step.id === 'build');
-  assert.ok(buildIndex >= 0, 'publish-ghcr build step is missing');
-  const runtimeSmoke = publishSteps[buildIndex + 1];
+  const publishBuildIndex = publishSteps.findIndex((step) => step.id === 'build');
+  assert.ok(publishBuildIndex >= 0, 'publish-ghcr build step is missing');
+  const runtimeSmoke = publishSteps[publishBuildIndex + 1];
   assert.equal(runtimeSmoke?.name, 'Start the exact published service image');
   assert.equal(runtimeSmoke?.if, "matrix.cache_scope == 'service'");
   assert.equal(runtimeSmoke?.env?.IMAGE, '${{ matrix.image }}');

@@ -739,7 +739,6 @@ pub use client::Certificate;
 
 #[cfg(feature = "cloud-base")]
 mod config;
-#[cfg(feature = "cloud-base")]
 
 mod tags;
 
