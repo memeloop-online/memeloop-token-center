@@ -103,6 +103,7 @@ const drilledRequestDetail: RequestDetail = { ...drilledRequest, request_body: {
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const source = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const url = new URL(source, location.origin);
+  if (url.pathname === '/ui-assets/operator-login-mode') return Response.json({ unified: false });
   const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
   window.overviewDrilldownFixture.calls.push(`${method} ${url.pathname}${url.search}`);
   if (url.pathname === '/internal/v1/request-events') return new Response(new ReadableStream({
