@@ -23,10 +23,12 @@ interface TenantRecord {
 }
 
 declare global {
-  interface Window { degradedFixture: { calls: string[]; mode: Mode }; degradedOidc: { logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; logoutResponses: number; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void } }
+  interface Window { degradedStartup?: { unified: boolean; modeUnavailable: boolean }; degradedFixture: { calls: string[]; mode: Mode }; degradedOidc: { logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; logoutResponses: number; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void } }
 }
 
 const parameters = new URLSearchParams(location.search);
+const unified = window.degradedStartup?.unified ?? (parameters.get('unified') === '1');
+const modeUnavailable = window.degradedStartup?.modeUnavailable ?? (parameters.get('login-mode') === 'unavailable');
 const fixtureCredential = 'mts_degraded_fixture_alpha';
 let tenantRecords: TenantRecord[] = [
   { external_id: 'default', status: 'active' },
@@ -65,11 +67,11 @@ function managementTenant(pathname: string) {
 
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
-  if (url.pathname === '/ui-assets/operator-login-mode') return parameters.get('login-mode') === 'unavailable'
-    ? new Response(null, { status: 503 }) : Response.json({ unified: parameters.get('unified') === '1' });
+  if (url.pathname === '/ui-assets/operator-login-mode') return modeUnavailable
+    ? new Response(null, { status: 503 }) : Response.json({ unified });
   const method = init?.method ?? 'GET';
   const credential = credentialOf(init);
-  const browserIdentity = parameters.get('unified') === '1' && credential === 'mtc:authentik-browser' && sessionAvailable;
+  const browserIdentity = unified && credential === 'mtc:authentik-browser' && sessionAvailable;
   if (url.pathname === '/operator/auth/logout') {
     window.degradedOidc.logoutRequests.push({ method, credentials: init?.credentials, cache: init?.cache, redirect: init?.redirect, authorization: new Headers(init?.headers).has('Authorization') });
     if (window.degradedOidc.networkLogout) throw new TypeError('Synthetic sign-out transport failure');

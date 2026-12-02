@@ -9,6 +9,7 @@ import { operatorFixturePlugin } from './support/navigation-fixture-server.js';
 
 declare global {
   interface Window {
+    degradedStartup?: { unified: boolean; modeUnavailable: boolean };
     degradedFixture: { calls: string[]; mode: 'ok' | 'outage' | 'forbidden' | 'management-denied' };
     degradedOidc: { logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; logoutResponses: number; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void };
   }
@@ -262,6 +263,8 @@ test('unified sign-in requires a click and an unavailable session read offers re
     await fault.getByRole('button', { name: 'Retry', exact: true }).click();
     await page.locator('.tenant-list').waitFor();
     assert.equal(loginGets, 1, 'retry revalidates without redirecting to sign-in');
+    // Server login configuration stays fixed when the app canonicalizes the URL.
+    await page.addInitScript(() => { window.degradedStartup = { unified: true, modeUnavailable: true }; });
     const unavailableUrl = `${fixtureUrl(port, 'tenants')}&unified=1&login-mode=unavailable`;
     await page.goto(unavailableUrl);
     const retryConfiguration = page.getByRole('button', { name: 'Retry sign-in', exact: true });
@@ -270,10 +273,12 @@ test('unified sign-in requires a click and an unavailable session read offers re
     assert.equal(await page.locator('[aria-busy="true"]').count(), 0, 'a completed configuration failure is no longer a pending authentication read');
     await page.waitForFunction(() => [...document.querySelectorAll('[data-page-loading-announcement]')].every(node => !node.textContent?.trim()));
     assert.equal(await page.getByRole('link', { name: 'Sign in', exact: true }).count(), 0, 'unknown login configuration cannot infer an anonymous session');
+    await page.waitForURL(`http://127.0.0.1:${port}/operator?view=tenants`);
+    const retryUrl = page.url();
     await retryConfiguration.focus();
     await Promise.all([page.waitForNavigation({ waitUntil: 'domcontentloaded' }), page.keyboard.press('Enter')]);
     await retryConfiguration.waitFor();
-    assert.equal(page.url(), unavailableUrl, 'keyboard retry reloads the current page without an authentication redirect');
+    assert.equal(page.url(), retryUrl, 'keyboard retry reloads the canonical page without an authentication redirect');
     assert.equal(loginGets, 1);
   } finally { await browser.close(); await server.close(); }
 });

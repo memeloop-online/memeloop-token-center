@@ -79,10 +79,17 @@ test('rejections, explicit clear and switching to browser authentication remove 
   assert.match(scope, /if \(settings\.unified\) \{\s*clearRememberedCredential\('operator'\);/);
   assert.equal([...scope.matchAll(/if \(before\.remembered && before\.credential === candidate && ownsRememberedIdentity\(before\)\) clearRememberedCredential/g)].length, 2, 'authentication rejections only clear the owned identity that was actually rejected');
   assert.match(scope, /if \(current\.credential && ownsRememberedIdentity\(current\)\) clearRememberedCredential\('operator'\)/);
-  for (const at of clearSites) {
-    const context = scope.slice(Math.max(0, at - 640), at);
-    assert.ok(/reason\.status === 401|reason\.status === 403|function clearCredential|if \(settings\.unified\)/.test(context), 'every clearing site follows a definitive rejection, explicit clear or server-confirmed browser-mode migration');
+  const authenticate = scope.slice(scope.indexOf('async function authenticate('), scope.indexOf('  useEffect(() => {'));
+  for (const [status, endMarker] of [[401, '// A 403'], [403, '// A network failure']] as const) {
+    const rejectionAt = authenticate.indexOf(`if (reason instanceof ApiError && reason.status === ${status})`);
+    const endAt = authenticate.indexOf(endMarker, rejectionAt);
+    assert.ok(rejectionAt >= 0 && endAt > rejectionAt);
+    const branch = authenticate.slice(rejectionAt, endAt);
+    assert.equal([...branch.matchAll(/clearRememberedCredential\('operator'\)/g)].length, 1, `only the ${status} branch's owned rejection clears its credential`);
+    assert.match(branch, /if \(before\.remembered && before\.credential === candidate && ownsRememberedIdentity\(before\)\) clearRememberedCredential\('operator'\);/);
   }
+  const refresh = scope.slice(scope.indexOf('async function refreshTenants()'));
+  assert.match(refresh, /if \(reason instanceof ApiError && reason\.status === 401\) \{\s*clearRememberedCredential\('operator'\);/);
 });
 
 test('a network, 502, 503 or database outage preserves the session, page and draft', () => {
