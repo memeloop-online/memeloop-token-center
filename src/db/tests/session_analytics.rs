@@ -898,12 +898,24 @@ async fn postgres_public_session_and_conversation_lists_preserve_page_boundaries
     assert_eq!(last.len(), 1);
     let ids = |rows: &[Value], field: &str| {
         rows.iter()
-            .map(|row| row[field].clone())
+            .map(|row| {
+                let id = row[field].as_str().expect("non-null list identity");
+                assert!(!id.is_empty());
+                id.to_owned()
+            })
             .collect::<Vec<_>>()
     };
+    let all_ids = ids(all, "cluster_id");
+    assert_eq!(
+        all_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        101
+    );
     let mut paged_ids = ids(first, "cluster_id");
     paged_ids.extend(ids(last, "cluster_id"));
-    assert_eq!(paged_ids, ids(all, "cluster_id"));
+    assert_eq!(paged_ids, all_ids);
 
     let all = read_page(&state, &issued.key, "/self/v1/sessions?limit=999").await;
     let all_rows = all["sessions"].as_array().expect("all sessions");
@@ -934,9 +946,17 @@ async fn postgres_public_session_and_conversation_lists_preserve_page_boundaries
     let last_rows = last["sessions"].as_array().expect("last session page");
     assert_eq!(last_rows.len(), 1);
     assert!(last["next_cursor"].is_null());
+    let all_ids = ids(all_rows, "session_id");
+    assert_eq!(
+        all_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        101
+    );
     let mut paged_ids = ids(first_rows, "session_id");
     paged_ids.extend(ids(last_rows, "session_id"));
-    assert_eq!(paged_ids, ids(all_rows, "session_id"));
+    assert_eq!(paged_ids, all_ids);
 }
 
 async fn insert_history(
