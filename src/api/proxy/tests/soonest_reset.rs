@@ -623,7 +623,7 @@ async fn remaining_quota_release_gateway_over_http() {
     let send = |session: &'static str| {
         let (client, chat, fixture) = (&client, &chat, &fixture);
         async move {
-            let response = client.post(&chat)
+            let response = client.post(chat.as_str())
             .bearer_auth(&fixture.key)
             .header("x-mtc-conversation-id", session)
             .json(&json!({"model":fixture.model,"messages":[{"role":"user","content":"probe"}],"stream":false}))
