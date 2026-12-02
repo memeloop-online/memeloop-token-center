@@ -259,10 +259,11 @@ impl Database {
             .bind(input.key.key_id.to_string())
             .execute(&mut *transaction)
             .await?;
-            super::super::requests::publish_request_started_in_transaction(
+            super::super::requests::publish_request_started_with_obligation_in_transaction(
                 &mut transaction,
                 &started_request,
                 now,
+                !self.legacy163_mode()?,
             )
             .await?;
             transaction.commit().await?;
@@ -458,10 +459,11 @@ impl Database {
         .bind(&key_id)
         .execute(&mut *transaction)
         .await?;
-        super::super::requests::publish_request_started_in_transaction(
+        super::super::requests::publish_request_started_with_obligation_in_transaction(
             &mut transaction,
             &started_request,
             now,
+            !self.legacy163_mode()?,
         )
         .await?;
         transaction.commit().await?;
@@ -506,7 +508,10 @@ impl Database {
         let request_id = input.request_id.to_string();
         let reservation_id = input.reservation.id.to_string();
         let mut transaction = self.begin_write_transaction().await?;
-        lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
+        let deferred = self.terminal_projection_enabled && !self.legacy163_mode()?;
+        if !deferred {
+            lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
+        }
         if let Some(idempotency_key) = input.idempotency_key {
             let owner = sqlx::query(
                 "UPDATE synchronous_image_idempotency SET lease_expires_at = lease_expires_at WHERE key_id = $1 AND idempotency_key = $2 AND request_id = $3 AND reservation_id = $4 AND status = 'pending'",
@@ -591,27 +596,28 @@ impl Database {
         let cost_micros =
             settle_token_usage_in_transaction(&mut transaction, input.reservation, &usage, now)
                 .await?;
-        let finished = record_request_finished_in_transaction(
-            &mut transaction,
-            &FinishRequest {
-                first_output_ms: None,
-                generation_duration_ms: None,
-                request_id: input.request_id,
-                status_code: input.status_code,
-                duration_ms: input.duration_ms,
-                input_tokens: input.input_tokens,
-                cached_input_tokens: 0,
-                cache_write_tokens: 0,
-                output_tokens: input.output_tokens,
-                service_tier: None,
-                cost_micros,
-                error_code: input.error_code.map(str::to_owned),
-                response_object: input.response_object.to_owned(),
-            },
-            now,
-            input.reservation.enforcement_mode.enforces_prepaid_limits(),
-        )
-        .await?;
+        let finished =
+            super::super::requests::record_request_finished_with_projection_in_transaction(
+                &mut transaction,
+                &FinishRequest {
+                    first_output_ms: None,
+                    generation_duration_ms: None,
+                    request_id: input.request_id,
+                    status_code: input.status_code,
+                    duration_ms: input.duration_ms,
+                    input_tokens: input.input_tokens,
+                    cached_input_tokens: 0,
+                    cache_write_tokens: 0,
+                    output_tokens: input.output_tokens,
+                    service_tier: None,
+                    cost_micros,
+                    error_code: input.error_code.map(str::to_owned),
+                    response_object: input.response_object.to_owned(),
+                },
+                now,
+                (!deferred).then_some(input.reservation.enforcement_mode.enforces_prepaid_limits()),
+            )
+            .await?;
         if !finished {
             let existing = sqlx::query(
                 "SELECT status_code, cost_micros, error_code, response_object FROM request_records WHERE id = $1 AND reservation_id = $2 AND completed_at IS NOT NULL",

@@ -940,7 +940,9 @@ impl Database {
         if !publish_started {
             mark_started_event_pending(&mut transaction, &started_request)
                 .await
-                .map_err(|error| admission_failure(input.request_id, "started_obligation", error))?;
+                .map_err(|error| {
+                    admission_failure(input.request_id, "started_obligation", error)
+                })?;
         }
         // No cancellation deadline: only a positively observed COMMIT permits
         // dispatch. Unknown COMMIT returns unavailable, leaving orphan recovery
@@ -2611,12 +2613,25 @@ pub(crate) async fn publish_request_started_in_transaction(
     request: &NewRequest,
     now: i64,
 ) -> Result<(), AppError> {
+    publish_request_started_with_obligation_in_transaction(transaction, request, now, false).await
+}
+
+pub(crate) async fn publish_request_started_with_obligation_in_transaction(
+    transaction: &mut Transaction<'_, Any>,
+    request: &NewRequest,
+    now: i64,
+    deferred: bool,
+) -> Result<(), AppError> {
     super::super::history_immutable_outbox::capture_native_in_transaction(
         transaction,
         &request.request_id.to_string(),
     )
     .await?;
-    insert_request_started_event_in_transaction(transaction, request, now).await
+    if deferred {
+        mark_started_event_pending(transaction, request).await
+    } else {
+        insert_request_started_event_in_transaction(transaction, request, now).await
+    }
 }
 
 pub(crate) async fn insert_request_started_record_in_transaction(
@@ -2803,12 +2818,29 @@ pub(crate) async fn record_request_finished_in_transaction(
     completed_at: i64,
     project_aggregates: bool,
 ) -> Result<bool, AppError> {
-    record_request_finished_with_basis_in_transaction(
+    record_request_finished_with_projection_in_transaction(
+        tx,
+        request,
+        completed_at,
+        Some(project_aggregates),
+    )
+    .await
+}
+
+pub(crate) async fn record_request_finished_with_projection_in_transaction(
+    tx: &mut Transaction<'_, Any>,
+    request: &FinishRequest,
+    completed_at: i64,
+    project_aggregates: Option<bool>,
+) -> Result<bool, AppError> {
+    record_request_finished_with_basis_and_metering_in_transaction(
         tx,
         request,
         completed_at,
         project_aggregates,
         None,
+        None,
+        TerminalMetadata::default(),
     )
     .await
 }
@@ -2830,25 +2862,6 @@ pub(super) async fn record_early_terminal_in_transaction(
             cause: Some(crate::model::RequestTerminalCause::GatewayPreAdmission),
             cache_coverage: None,
         },
-    )
-    .await
-}
-
-async fn record_request_finished_with_basis_in_transaction(
-    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-    request: &FinishRequest,
-    completed_at: i64,
-    project_aggregates: bool,
-    usage_basis: Option<crate::model::RequestUsageBasis>,
-) -> Result<bool, AppError> {
-    record_request_finished_with_basis_and_metering_in_transaction(
-        tx,
-        request,
-        completed_at,
-        Some(project_aggregates),
-        usage_basis,
-        None,
-        TerminalMetadata::default(),
     )
     .await
 }
