@@ -34,7 +34,7 @@ impl Database {
             "DELETE FROM operator_browser_sessions WHERE token_hash=$1 OR expires_at <= $2",
         )
         .bind(key)
-        .bind(chrono::Utc::now().timestamp())
+        .bind((crate::db::unix_millis() / 1000))
         .execute(&self.pool)
         .await?;
         Ok(())

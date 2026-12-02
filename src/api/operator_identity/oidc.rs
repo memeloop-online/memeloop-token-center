@@ -1,6 +1,7 @@
 use super::*;
 use axum::response::Redirect;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 const COOKIE: &str = "__Host-mtc-operator";
@@ -176,8 +177,8 @@ pub(in crate::api) async fn login(State(state): State<AppState>) -> Result<Respo
         .db
         .save_operator_session(
             &format!("flow:{}", digest(&binding)),
-            &serde_json::to_string(&flow).map_err(|_| AppError::Internal)?,
-            chrono::Utc::now().timestamp() + 300,
+            &serde_json::to_string(&flow).map_err(|_| AppError::internal("oidc_serialization"))?,
+            (crate::db::unix_millis() / 1000) + 300,
         )
         .await?;
     let mut url = url::Url::parse(&d.authorization_endpoint).map_err(|_| AppError::Unauthorized)?;
@@ -222,7 +223,7 @@ pub(in crate::api) async fn callback(
 ) -> Result<Response, AppError> {
     let config = OidcConfig::configured().ok_or(AppError::NotFound)?;
     let binding = cookie(&headers, FLOW_COOKIE)?;
-    let now = chrono::Utc::now().timestamp();
+    let now = (crate::db::unix_millis() / 1000);
     let raw = state
         .db
         .read_operator_session(&format!("flow:{}", digest(&binding)), now, true)
@@ -237,12 +238,17 @@ pub(in crate::api) async fn callback(
     let tokens: TokenResponse = http
         .post(&d.token_endpoint)
         .basic_auth(&config.client_id, Some(&config.client_secret))
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", &input.code),
-            ("redirect_uri", &config.callback()),
-            ("code_verifier", &flow.verifier),
-        ])
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(
+            url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("grant_type", "authorization_code"),
+                    ("code", &input.code),
+                    ("redirect_uri", &config.callback()),
+                    ("code_verifier", &flow.verifier),
+                ])
+                .finish(),
+        )
         .send()
         .await
         .map_err(|_| AppError::internal("oidc_token"))?
@@ -303,7 +309,8 @@ pub(in crate::api) async fn callback(
         .db
         .save_operator_session(
             &format!("session:{}", digest(&token)),
-            &serde_json::to_string(&session).map_err(|_| AppError::Internal)?,
+            &serde_json::to_string(&session)
+                .map_err(|_| AppError::internal("oidc_serialization"))?,
             (now + SESSION_SECONDS).min(claims.exp),
         )
         .await?;
@@ -322,7 +329,7 @@ pub(super) async fn authenticate(
         .db
         .read_operator_session(
             &format!("session:{}", digest(&token)),
-            chrono::Utc::now().timestamp(),
+            (crate::db::unix_millis() / 1000),
             false,
         )
         .await?;
@@ -363,6 +370,7 @@ pub(in crate::api) async fn logout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Serialize;
     #[test]
     fn cookie_rejects_duplicates_and_non_opaque_values() {
         let mut headers = HeaderMap::new();
