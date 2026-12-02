@@ -3,6 +3,7 @@
   "minimum_openapi_paths": 73,
   "minimum_openapi_operations": 83,
   "rules": [
+    {"name": "operator-browser-oidc", "source_role": "control", "runtime_roles": ["control", "all"], "exposure": "private-only", "authentication": "OIDC code with PKCE, bound state and nonce; same-origin logout", "in_openapi": false, "exact_paths": ["/operator/auth/login", "/operator/auth/callback", "/operator/auth/logout"]},
     {
       "name": "shared-health-probes",
       "source_role": "common",

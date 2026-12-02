@@ -40,3 +40,44 @@ impl Database {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn flow_consumption_expiry_and_session_revocation_are_enforced() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        db.save_operator_session("flow:test", "payload", 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.read_operator_session("flow:test", 99, true)
+                .await
+                .unwrap(),
+            "payload"
+        );
+        assert!(
+            db.read_operator_session("flow:test", 99, true)
+                .await
+                .is_err()
+        );
+        db.save_operator_session("session:test", "payload", 100)
+            .await
+            .unwrap();
+        assert!(
+            db.read_operator_session("session:test", 100, false)
+                .await
+                .is_err()
+        );
+        db.save_operator_session("session:live", "payload", i64::MAX)
+            .await
+            .unwrap();
+        db.delete_operator_session("session:live").await.unwrap();
+        assert!(
+            db.read_operator_session("session:live", 99, false)
+                .await
+                .is_err()
+        );
+    }
+}

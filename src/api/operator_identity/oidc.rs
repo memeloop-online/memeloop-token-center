@@ -359,3 +359,46 @@ pub(in crate::api) async fn logout(
     set_cookie(&mut response, COOKIE, "", 0, "Strict")?;
     Ok(response)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cookie_rejects_duplicates_and_non_opaque_values() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("__Host-mtc-operator=bad"),
+        );
+        assert!(cookie(&headers, COOKIE).is_err());
+        let token = "a".repeat(43);
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{COOKIE}={token}")).unwrap(),
+        );
+        assert_eq!(cookie(&headers, COOKIE).unwrap(), token);
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{COOKIE}={token}; {COOKIE}={token}")).unwrap(),
+        );
+        assert!(cookie(&headers, COOKIE).is_err());
+    }
+    #[test]
+    fn pkce_s256_matches_rfc7636() {
+        assert_eq!(
+            digest("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+    #[test]
+    fn endpoints_require_tls_without_embedded_credentials() {
+        assert!(trusted_endpoint("https://issuer.example.test/token").is_ok());
+        for value in [
+            "http://issuer.example.test/token",
+            "https://user:secret@issuer.example.test/token",
+            "https://issuer.example.test/token#fragment",
+        ] {
+            assert!(trusted_endpoint(value).is_err());
+        }
+    }
+}

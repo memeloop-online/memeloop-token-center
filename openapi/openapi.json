@@ -1125,7 +1125,8 @@
                 "properties": {
                   "subject": {
                     "type": "string",
-                    "pattern": "^[0-9a-fA-F]{64}$"
+                    "minLength": 1,
+                    "maxLength": 255
                   },
                   "service_principal_id": {
                     "type": "string",
@@ -1176,7 +1177,8 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^[0-9a-fA-F]{64}$"
+              "minLength": 1,
+                    "maxLength": 255
             }
           }
         ],
