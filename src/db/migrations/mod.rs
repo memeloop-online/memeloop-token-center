@@ -2276,6 +2276,14 @@ async fn remove_post153_fixture_schema(database: &Database) {
     // These isolated fixtures replay migrations after deleting their ledger.
     // Remove later schema in dependency order, preserving real migration DDL.
     for statement in [
+        "DROP INDEX session_routing_terminals_key_pair_idx",
+        "ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session",
+        "ALTER TABLE session_routing_terminals DROP COLUMN key_pair_signal",
+        "ALTER TABLE session_routing_terminals DROP COLUMN key_credential_generation",
+        "ALTER TABLE session_routing_terminals DROP COLUMN upstream_credential_generation",
+        "ALTER TABLE session_routing_terminals DROP COLUMN upstream_transport_revision",
+        "ALTER TABLE session_routing_terminals DROP COLUMN upstream_model",
+        "ALTER TABLE session_routing_terminals DROP COLUMN key_endpoint",
         "DROP TABLE upstream_oauth_rejected_generations",
         "DROP TABLE request_history_activation",
         "DROP TABLE request_history_baseline_chunks",
