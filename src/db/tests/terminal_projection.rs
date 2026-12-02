@@ -621,8 +621,18 @@ fn finish<'a>(
 }
 
 async fn assert_counts(database: &Database, request_id: Uuid, reservation_id: Uuid, facts: i64) {
-    let row = sqlx::query("SELECT (SELECT COUNT(*) FROM ledger_entries WHERE source = $1 AND kind = 'usage') AS ledger, (SELECT COUNT(*) FROM request_stats_facts WHERE request_id = $2) AS facts, (SELECT COUNT(*) FROM request_events WHERE request_id = $2 AND event_kind = 'projected') AS events")
-        .bind(reservation_id.to_string()).bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
+    assert_counts_for_event(database, request_id, reservation_id, facts, "projected").await;
+}
+
+async fn assert_counts_for_event(
+    database: &Database,
+    request_id: Uuid,
+    reservation_id: Uuid,
+    facts: i64,
+    event_kind: &str,
+) {
+    let row = sqlx::query("SELECT (SELECT COUNT(*) FROM ledger_entries WHERE source = $1 AND kind = 'usage') AS ledger, (SELECT COUNT(*) FROM request_stats_facts WHERE request_id = $2) AS facts, (SELECT COUNT(*) FROM request_events WHERE request_id = $2 AND event_kind = $3) AS events")
+        .bind(reservation_id.to_string()).bind(request_id.to_string()).bind(event_kind).fetch_one(&database.pool).await.unwrap();
     assert_eq!(row.get::<i64, _>("ledger"), 1);
     assert_eq!(row.get::<i64, _>("facts"), facts);
     assert_eq!(row.get::<i64, _>("events"), 1);
@@ -1278,7 +1288,44 @@ async fn terminal_projection_configuration_reaches_real_finalization_and_persist
                     .unwrap()
             );
         }
-        assert_counts(&database, request_id, reservation.id, 1).await;
+        let event_kind = if enabled { "projected" } else { "finished" };
+        // Initial completion and the independently owned account projection are
+        // separate checkpoints; both retain exactly-once assertions.
+        assert_counts_for_event(&database, request_id, reservation.id, 1, event_kind).await;
+        let owner = Uuid::now_v7();
+        let tasks = database
+            .claim_metered_usage_projection_tasks(owner, 32)
+            .await
+            .unwrap();
+        if enabled {
+            assert!(
+                tasks.is_empty(),
+                "terminal consumer already owns the account ACK"
+            );
+        } else {
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].reservation_id, reservation.id);
+            assert!(
+                database
+                    .project_claimed_metered_usage_projection_task(owner, reservation.id)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            !database
+                .project_claimed_metered_usage_projection_task(owner, reservation.id)
+                .await
+                .unwrap()
+        );
+        let receipt = sqlx::query("SELECT r.status, r.actual_micros, m.projected_at, a.settled_lifetime_micros FROM usage_reservations r JOIN metered_usage_projection_outbox m ON m.reservation_id = r.id JOIN account_usage_state a ON a.account_id = r.account_id WHERE r.id = $1")
+            .bind(reservation.id.to_string()).fetch_one(&database.pool).await.unwrap();
+        assert_eq!(receipt.get::<String, _>("status"), "settled");
+        let actual: i64 = receipt.get("actual_micros");
+        assert!(actual > 0);
+        assert!(receipt.get::<Option<i64>, _>("projected_at").is_some());
+        assert_eq!(receipt.get::<i64, _>("settled_lifetime_micros"), actual);
+        assert_counts_for_event(&database, request_id, reservation.id, 1, event_kind).await;
     }
 }
 
