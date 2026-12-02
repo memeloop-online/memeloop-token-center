@@ -863,6 +863,11 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         name: "history_event_backfill_cursor",
         sql: include_str!("../../../migrations/common/0163_history_event_backfill_cursor.sql"),
     },
+    Migration {
+        version: 169,
+        name: "operator_identity_links",
+        sql: include_str!("../../../migrations/common/0169_operator_identity_links.sql"),
+    },
 ];
 
 pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
@@ -1700,6 +1705,11 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         version: 163,
         name: "history_event_backfill_cursor",
         sql: include_str!("../../../migrations/common/0163_history_event_backfill_cursor.sql"),
+    },
+    Migration {
+        version: 169,
+        name: "operator_identity_links",
+        sql: include_str!("../../../migrations/common/0169_operator_identity_links.sql"),
     },
 ];
 
