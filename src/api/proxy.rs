@@ -2941,7 +2941,13 @@ async fn execute_component_provider(
             body_consumption,
         );
         IndependentProbeTarget::dispatched(route);
+        let send_observation = proxy_diagnostics::UpstreamSend::start(
+            proxy_diagnostics::Context::for_request(request.request_id),
+            1,
+            1,
+        );
         let response = client.execute(prepared).await?;
+        send_observation.headers_available(response.status().as_u16());
         IndependentProbeTarget::response(response.status());
         Ok::<_, reqwest::Error>(response)
     }
