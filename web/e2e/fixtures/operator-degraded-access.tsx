@@ -23,7 +23,7 @@ interface TenantRecord {
 }
 
 declare global {
-  interface Window { degradedFixture: { calls: string[]; mode: Mode } }
+  interface Window { degradedFixture: { calls: string[]; mode: Mode }; degradedOidc: { logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void } }
 }
 
 const parameters = new URLSearchParams(location.search);
@@ -33,7 +33,15 @@ let tenantRecords: TenantRecord[] = [
   { external_id: 'north', status: 'active' },
 ];
 
-window.degradedFixture = { calls: [], mode: 'ok' };
+window.degradedFixture = { calls: [], mode: parameters.get('mode') === 'outage' ? 'outage' : 'ok' };
+let sessionAvailable = parameters.get('session') !== 'anonymous';
+let sessionGeneration = 0;
+let releaseLogout: ((status: number) => void) | undefined;
+window.degradedOidc = {
+  logoutRequests: [], deferLogout: false, failLogout: false, networkLogout: false,
+  releaseLogout: status => { if (!releaseLogout) throw new Error('No pending sign-out'); releaseLogout(status); releaseLogout = undefined; },
+  replaceSession: () => { sessionAvailable = true; sessionGeneration += 1; tenantRecords = [{ external_id: 'replacement', status: 'active' }]; },
+};
 
 function json(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), {
@@ -57,18 +65,29 @@ function managementTenant(pathname: string) {
 
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
-  if (url.pathname === '/ui-assets/operator-login-mode') return Response.json({ unified: parameters.get('unified') === '1' });
+  if (url.pathname === '/ui-assets/operator-login-mode') return parameters.get('login-mode') === 'unavailable'
+    ? new Response(null, { status: 503 }) : Response.json({ unified: parameters.get('unified') === '1' });
   const method = init?.method ?? 'GET';
   const credential = credentialOf(init);
+  const browserIdentity = parameters.get('unified') === '1' && credential === 'mtc:authentik-browser' && sessionAvailable;
+  if (url.pathname === '/operator/auth/logout') {
+    window.degradedOidc.logoutRequests.push({ method, credentials: init?.credentials, cache: init?.cache, redirect: init?.redirect, authorization: new Headers(init?.headers).has('Authorization') });
+    if (window.degradedOidc.networkLogout) throw new TypeError('Synthetic sign-out transport failure');
+    const generation = sessionGeneration;
+    const status = window.degradedOidc.deferLogout
+      ? await new Promise<number>(resolve => { releaseLogout = resolve; }) : window.degradedOidc.failLogout ? 503 : 204;
+    if (status === 204 && generation === sessionGeneration) sessionAvailable = false;
+    return new Response(null, { status });
+  }
   window.degradedFixture.calls.push(`${method} ${url.pathname} [${credentialTag(credential)}]`);
   if (url.pathname === '/internal/v1/tenants') {
-    if (credential !== fixtureCredential && !(parameters.get('unified') === '1' && credential === 'mtc:authentik-browser')) return json({ error: { message: 'Credential rejected' } }, 401);
+    if (credential !== fixtureCredential && !browserIdentity) return json({ error: { message: 'Credential rejected' } }, 401);
     if (window.degradedFixture.mode === 'outage') return json({ error: { message: 'Tenant store unavailable' } }, 503);
     if (window.degradedFixture.mode === 'forbidden') return json({ error: { message: 'Operator role revoked' } }, 403);
     return json(tenantRecords.filter((tenant) => tenant.status === 'active').map(({ external_id }) => ({ external_id })));
   }
   if (url.pathname === '/internal/v1/tenant-management') {
-    if (credential !== fixtureCredential) return json({ error: { message: 'Credential rejected' } }, 401);
+    if (credential !== fixtureCredential && !browserIdentity) return json({ error: { message: 'Credential rejected' } }, 401);
     if (window.degradedFixture.mode === 'management-denied') return json({ error: { message: 'Tenant management scope missing' } }, 403);
     if (method === 'GET') return json(tenantRecords);
     if (method === 'POST') {
@@ -79,7 +98,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     }
   }
   if (url.pathname.startsWith('/internal/v1/tenant-management/')) {
-    if (credential !== fixtureCredential) return json({ error: { message: 'Credential rejected' } }, 401);
+    if (credential !== fixtureCredential && !browserIdentity) return json({ error: { message: 'Credential rejected' } }, 401);
     const tenantId = managementTenant(url.pathname);
     const action = url.pathname.split('/').at(-1);
     const tenant = tenantRecords.find((value) => value.external_id === tenantId);
