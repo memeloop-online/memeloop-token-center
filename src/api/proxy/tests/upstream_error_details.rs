@@ -520,7 +520,12 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
             "message": "TPM limit deepseek-v4-1-flash; Authorization: Bearer private-token-canary; private-body-canary",
             "debug": "private-debug-canary"
         }});
-        let sse = format!("data: {event}\n\n{suffix}");
+        let prefix = if output {
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial output\"}}]}\n\n"
+        } else {
+            ""
+        };
+        let sse = format!("{prefix}data: {event}\n\n{suffix}");
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(sse.clone(), "text/event-stream"))
@@ -591,10 +596,16 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
 #[tokio::test]
 async fn supplier_overload_sse_after_http_200_has_safe_record_and_detail_without_replay_or_success()
 {
-    for (label, code, suffix) in [
-        ("overload-eof", "server_is_overloaded", ""),
-        ("overload-done", "server_is_overloaded", "data: [DONE]\n\n"),
-        ("overload-observation-alias", "server_overloaded", ""),
+    for (label, code, suffix, output) in [
+        ("overload-eof", "server_is_overloaded", "", false),
+        (
+            "overload-done",
+            "server_is_overloaded",
+            "data: [DONE]\n\n",
+            false,
+        ),
+        ("overload-observation-alias", "server_overloaded", "", false),
+        ("overload-alias-after-output", "server_overloaded", "", true),
     ] {
         let upstream = MockServer::start().await;
         let event = json!({"error": {
@@ -1264,4 +1275,35 @@ async fn key_overload_pair_is_scoped_expires_and_recovers_without_changing_autho
         upstream.verify().await;
     }
     pool.close().await;
+}
+
+#[tokio::test]
+async fn overload_alias_in_ordinary_delta_does_not_classify_a_supplier_error() {
+    let upstream = MockServer::start().await;
+    let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"server_overloaded\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let fixture =
+        response_usage_fixture_with_uri("ordinary-overload-word", upstream.uri(), 0).await;
+    let response = send_chat_usage_request(&fixture, &json!({"model":fixture.model,"messages":[{"role":"user","content":"hello"}],"max_tokens":64,"stream":true})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("server_overloaded"));
+    let records = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].status_code, Some(200));
+    assert!(records[0].supplier_error.is_none());
+    assert!(records[0].error_code.is_none());
+    upstream.verify().await;
 }
