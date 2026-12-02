@@ -97,7 +97,7 @@ async fn exercise_coverage(url: &str) {
     let mut pending = snapshot(tenant, unfinished, a, now, 2);
     pending.read_model = json!({});
     assert_eq!(
-        db.history_acknowledge_count(&[original.clone()])
+        db.history_acknowledge_count(std::slice::from_ref(&original))
             .await
             .unwrap(),
         0,
