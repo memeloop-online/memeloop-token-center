@@ -458,21 +458,22 @@ mod tests {
                 "{}::browser_sessions_do_not_authorize_machine_integrations",
                 module_path!().split_once("::").unwrap().1
             );
-            assert!(
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", &name, "--nocapture"])
-                    .env("MTC_OIDC_ROUTING_TEST_CHILD", "1")
-                    .env("MTC_OPERATOR_ORIGIN", "https://operator.example.test/")
-                    .env("MTC_OPERATOR_OIDC_ISSUER", "https://issuer.example.test/")
-                    .env("MTC_OPERATOR_OIDC_CLIENT_ID", "console-fixture")
-                    .env(
-                        "MTC_OPERATOR_OIDC_CLIENT_SECRET",
-                        "synthetic-test-only-client-secret"
-                    )
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("MTC_OIDC_ROUTING_TEST_CHILD", "1")
+                .env("MTC_OPERATOR_ORIGIN", "https://operator.example.test/")
+                .env("MTC_OPERATOR_OIDC_ISSUER", "https://issuer.example.test/")
+                .env("MTC_OPERATOR_OIDC_CLIENT_ID", "console-fixture")
+                .env(
+                    "MTC_OPERATOR_OIDC_CLIENT_SECRET",
+                    "synthetic-test-only-client-secret",
+                )
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(stdout.contains("1 passed; 0 failed"), "{stdout}\n{stderr}");
             return;
         }
         use axum::body::Body;
