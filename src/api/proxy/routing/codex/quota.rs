@@ -23,8 +23,7 @@ fn retry_after(headers: &HeaderMap, now: i64) -> Option<i64> {
         let seconds: i64 = value.parse().ok()?;
         return bounded_future(now.checked_add(seconds.checked_mul(1_000)?)?, now);
     }
-    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-    bounded_future(date.timestamp_millis(), now)
+    bounded_future(crate::db::parse_rfc2822_millis(value)?, now)
 }
 
 fn classify(headers: &HeaderMap, body: Option<&[u8]>, now: i64) -> UpstreamFailureKind {

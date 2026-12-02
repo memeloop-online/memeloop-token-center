@@ -132,7 +132,7 @@ impl Database {
             .await?;
         let epoch:i64=sqlx::query_scalar("UPDATE request_history_delivery_control SET epoch=epoch+1,owner=$1,ceiling=$2 WHERE id=1 RETURNING epoch")
             .bind(owner.to_string()).bind(ceiling).fetch_one(&mut *barrier).await?;
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::db::unix_millis();
         sqlx::query("INSERT INTO request_history_baseline_runs (owner,epoch,ceiling,source_snapshot,status,created_at,updated_at,read_model_version,activation_epoch) VALUES ($1,$2,$3,$4,'active',$5,$5,$6,$7)")
             .bind(owner.to_string()).bind(epoch).bind(ceiling).bind(&snapshot).bind(now)
             .bind(crate::request_history::READ_MODEL_VERSION).bind(activation_epoch)
@@ -415,7 +415,7 @@ impl HistorySourceSnapshot {
         let manifest_hash = format!("{:x}", sha2::Digest::finalize(self.manifest));
         let parity = self.parity_verified.then(|| serde_json::json!({"read_model_version":crate::request_history::READ_MODEL_VERSION,"activation_epoch":self.activation_epoch,"baseline_owner":self.owner,"baseline_epoch":self.epoch,"ceiling":self.receipt["ceiling"],"manifest_hash":manifest_hash,"surface_parity":true,"query_version":1,"target_identity":self.target_identity}).to_string());
         let updated = sqlx::query("UPDATE request_history_baseline_runs SET status='source_complete',updated_at=$3,chunk_count=$4,manifest_hash=$5,sources_complete=$6,parity_json=$9 WHERE owner=$1 AND epoch=$2 AND status='active' AND read_model_version=$7 AND activation_epoch=$8")
-            .bind(self.owner.to_string()).bind(self.epoch).bind(chrono::Utc::now().timestamp_millis())
+            .bind(self.owner.to_string()).bind(self.epoch).bind(crate::db::unix_millis())
             .bind(self.ordinal).bind(&manifest_hash)
             .bind(r#"["native","generation","archive","event"]"#)
             .bind(crate::request_history::READ_MODEL_VERSION).bind(self.activation_epoch).bind(parity)
@@ -521,7 +521,7 @@ impl Database {
             return Err(HistoryError::Changed);
         }
         let changed = sqlx::query("UPDATE request_history_baseline_runs SET status='aborted',updated_at=$3 WHERE owner=$1 AND epoch=$2 AND status IN ('active','source_complete')")
-            .bind(owner.to_string()).bind(epoch).bind(chrono::Utc::now().timestamp_millis()).execute(&mut *transaction).await?;
+            .bind(owner.to_string()).bind(epoch).bind(crate::db::unix_millis()).execute(&mut *transaction).await?;
         if changed.rows_affected() != 1 {
             return Err(HistoryError::Changed);
         }

@@ -77,6 +77,10 @@ test('Docker-native service release inputs bind binary, runtime libraries, featu
     mkdirSync(join(artifact, 'third-party-licenses'));
     writeFileSync(join(artifact, 'third-party-licenses/cosign-LICENSE'), 'Apache License 2.0');
     writeFileSync(join(artifact, 'third-party-licenses/rust_decimal-LICENSE'), 'MIT License');
+    writeFileSync(join(artifact, 'third-party-licenses/object_store-LICENSE'), 'object_store-LICENSE');
+    writeFileSync(join(artifact, 'third-party-licenses/object_store-NOTICE'), 'object_store-NOTICE');
+    writeFileSync(join(artifact, 'third-party-licenses/humantime-duration-LICENSE-APACHE'), 'humantime-duration-LICENSE-APACHE');
+    writeFileSync(join(artifact, 'third-party-licenses/humantime-duration-LICENSE-MIT'), 'humantime-duration-LICENSE-MIT');
     chmodSync(join(artifact, 'install-plugin-oci'), 0o555);
     chmodSync(join(artifact, 'cosign'), 0o555);
     run(process.execPath, ['scripts/ci/create-release-service-input-manifest.ts', artifact, revision]);
