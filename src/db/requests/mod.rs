@@ -51,7 +51,7 @@ pub use settlement::normalize_proxy_usage;
 pub(crate) use settlement::{
     OrphanReservationScan, normalize_proxy_usage_with_output_limit, price_token_usage,
     reserve_usage_in_transaction, settle_confirmed_image_charge_in_transaction,
-    settle_token_usage_in_transaction,
+    settle_terminal_usage_in_transaction, settle_token_usage_in_transaction,
 };
 pub use stats::StatsFilter;
 #[cfg(test)]

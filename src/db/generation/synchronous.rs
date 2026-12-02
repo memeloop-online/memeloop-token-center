@@ -593,9 +593,21 @@ impl Database {
             output_tokens: input.output_tokens,
             ..TokenUsage::default()
         };
-        let cost_micros =
+        let cost_micros = if deferred {
+            // The same terminal transaction enqueues the original projection
+            // obligation below; charging must not wait on that projection gate.
+            super::super::requests::settle_terminal_usage_in_transaction(
+                &mut transaction,
+                input.reservation,
+                &usage,
+                None,
+                now,
+            )
+            .await?
+        } else {
             settle_token_usage_in_transaction(&mut transaction, input.reservation, &usage, now)
-                .await?;
+                .await?
+        };
         let finished =
             super::super::requests::record_request_finished_with_projection_in_transaction(
                 &mut transaction,

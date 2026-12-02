@@ -93,6 +93,76 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
         .await
         .unwrap();
     let pool = sqlx::AnyPool::connect(isolated.url()).await.unwrap();
+    // Historical retained results remain replayable. Seed through the original
+    // archive and start/finish APIs before holding the observation gates.
+    let historical = if image {
+        let request_id = Uuid::now_v7();
+        let payload = json!({"model":model,"prompt":"historical synthetic fox","n":1,"size":"1024x1024","response_format":"b64_json"});
+        let idempotency = crate::db::GenerationJobIdempotency {
+            key: "cursor-historical-image".into(),
+            request_hash: crate::generation::generation_request_hash(model, &payload),
+        };
+        let price = state
+            .db
+            .generation_price(model, &key.currency)
+            .await
+            .unwrap()
+            .reservation_price()
+            .unwrap();
+        let reservation = match state
+            .db
+            .start_synchronous_image_request(crate::db::StartSynchronousImageRequest {
+                routing_snapshot: None,
+                request_id,
+                key: &key,
+                price: &price,
+                input_token_ceiling: 0,
+                output_token_ceiling: 1,
+                idempotency: Some(&idempotency),
+                protocol: "openai-image",
+                model,
+                request_object: "metadata-only-json:{}",
+                upstream_account_id: Some(account.id),
+                model_route_id: Some(route.id),
+            })
+            .await
+            .unwrap()
+        {
+            crate::db::StartSynchronousImageResult::Started(reservation) => reservation,
+            _ => panic!("fresh historical fixture owner"),
+        };
+        let bytes = axum::body::Bytes::from(serde_json::to_vec(&answer).unwrap());
+        let locator = state.archive.put_content(bytes.clone()).await.unwrap();
+        let asset_bytes = axum::body::Bytes::from_static(b"mock-png");
+        let asset = crate::model::ArchivedGenerationAsset {
+            asset_id: Uuid::now_v7(),
+            index: 0,
+            object_locator: state.archive.put_content(asset_bytes).await.unwrap(),
+            mime_type: "image/png".into(),
+            size_bytes: 8,
+            filename: "synthetic.png".into(),
+        };
+        state
+            .db
+            .finish_synchronous_image_request(crate::db::FinishSynchronousImageRequest {
+                key_id: key.key_id,
+                idempotency_key: Some(&idempotency.key),
+                request_id,
+                reservation: &reservation,
+                status_code: 200,
+                duration_ms: 1,
+                input_tokens: 0,
+                output_tokens: 1,
+                error_code: None,
+                response_object: &locator,
+                assets: &[asset],
+            })
+            .await
+            .unwrap();
+        Some((request_id, payload, bytes))
+    } else {
+        None
+    };
     let mut gate = state.db.begin_write_transaction().await.unwrap();
     crate::db::lock_request_stats_projection_rebuild_in_transaction(&mut gate)
         .await
@@ -179,9 +249,44 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
             tokio::time::timeout(Duration::from_secs(5), Box::pin(send()))
                 .await
                 .expect("idempotent client replay must reach EOF while gates are held");
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(replay_id, request_id);
-        assert_eq!(replay_body, body);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&replay_body).unwrap()["error"]["code"],
+            "image_result_not_retained"
+        );
+        let (historical_id, historical_payload, historical_bytes) = historical.as_ref().unwrap();
+        let replay = tokio::time::timeout(Duration::from_secs(10), async {
+            let response = client
+                .post(format!("http://{address}{endpoint}"))
+                .bearer_auth(&issued.key)
+                .header("idempotency-key", "cursor-historical-image")
+                .json(historical_payload)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let id = response.headers()["x-mtc-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            (status, id, response.bytes().await.unwrap())
+        })
+        .await
+        .expect("historical retained replay must reach HTTP EOF while gates are held");
+        assert_eq!(replay.0, StatusCode::OK);
+        assert_eq!(replay.1, historical_id.to_string());
+        assert_eq!(&replay.2, historical_bytes);
+        let historical_ledger: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ledger_entries WHERE source=(SELECT reservation_id FROM request_records WHERE id=$1)")
+            .bind(historical_id.to_string()).fetch_one(&pool).await.unwrap();
+        let historical_assets: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM generation_assets WHERE request_id=$1")
+                .bind(historical_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((historical_ledger, historical_assets), (1, 1));
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     }
     let terminal: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records r JOIN terminal_projection_outbox t ON t.request_id = r.id WHERE r.id = $1 AND r.status_code = 200 AND r.completed_at IS NOT NULL AND t.projected_at IS NULL")
         .bind(&request_id).fetch_one(&pool).await.unwrap();
@@ -204,7 +309,10 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(assets, if image { 1 } else { 0 });
+    assert_eq!(
+        assets, 0,
+        "new metadata-only image responses do not retain assets"
+    );
     gate.rollback().await.unwrap();
     state
         .db
@@ -249,6 +357,11 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
             .await
             .unwrap();
     assert_eq!(assets_after, assets);
+    if let Some((historical_id, _, _)) = historical {
+        let retained_counts: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM ledger_entries WHERE source=(SELECT reservation_id FROM request_records WHERE id=$1)), (SELECT COUNT(*) FROM generation_assets WHERE request_id=$1)")
+            .bind(historical_id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(retained_counts, (1, 1));
+    }
     upstream.verify().await;
     state.persistence.drain_for_test().await;
     server.abort();
