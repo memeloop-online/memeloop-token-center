@@ -399,7 +399,10 @@ fn normalize_openai_image_request(request_json: &mut Value) -> Result<i64, AppEr
 #[cfg(test)]
 mod tests {
     mod antigravity_dual_host_contract {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/api/generation/antigravity_dual_host_contract.rs"));
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/api/generation/antigravity_dual_host_contract.rs"
+        ));
     }
     use super::*;
     use crate::{
