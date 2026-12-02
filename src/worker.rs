@@ -2581,3 +2581,6 @@ mod plugin_collector_tests {
             .unwrap();
     }
 }
+
+#[cfg(all(test, feature = "experimental-plugin-revisions"))]
+mod plugin_collector_process_tests;
