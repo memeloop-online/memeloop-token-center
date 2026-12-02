@@ -133,35 +133,41 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
         bytes.extend(format!("\r\n--{boundary}--\r\n").bytes());
         (format!("multipart/form-data; boundary={boundary}"), bytes)
     };
-    let send = || {
-        let mut request = Request::post(endpoint)
-            .header(header::AUTHORIZATION, format!("Bearer {}", issued.key))
-            .header(header::CONTENT_TYPE, &content_type);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = router_for_role(state.clone(), RuntimeRole::Gateway);
+    let server = tokio::spawn(async move {
+        crate::server::serve(listener, app, std::future::pending())
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::new();
+    let send = || async {
+        let mut request = client
+            .post(format!("http://{address}{endpoint}"))
+            .bearer_auth(&issued.key)
+            .header("content-type", &content_type)
+            .body(payload.clone());
         if image {
             request = request.header("idempotency-key", "cursor-image-once");
         }
-        router_for_role(state.clone(), RuntimeRole::Gateway)
-            .oneshot(request.body(Body::from(payload.clone())).unwrap())
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let id = response
+            .headers()
+            .get("x-mtc-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let bytes = response.bytes().await.unwrap();
+        (status, id, bytes)
     };
-    let response = tokio::time::timeout(Duration::from_secs(10), Box::pin(send()))
-        .await
-        .expect("HTTP must complete while observation gates are held")
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let request_id = response
-        .headers()
-        .get("x-mtc-request-id")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let body = tokio::time::timeout(
-        Duration::from_secs(5),
-        axum::body::to_bytes(response.into_body(), 1024 * 1024),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let (status, request_id, body) =
+        tokio::time::timeout(Duration::from_secs(10), Box::pin(send()))
+            .await
+            .expect("client must receive HTTP EOF while observation gates are held");
+    assert_eq!(status, StatusCode::OK);
     let value: Value = serde_json::from_slice(&body).unwrap();
     if image {
         assert_eq!(value["data"][0]["b64_json"], answer["data"][0]["b64_json"]);
@@ -169,16 +175,20 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
         assert_eq!(value, answer);
     }
     if image {
-        let replay = tokio::time::timeout(Duration::from_secs(5), Box::pin(send()))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(replay.status(), StatusCode::OK);
-        let replay_body = axum::body::to_bytes(replay.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
+        let (status, replay_id, replay_body) =
+            tokio::time::timeout(Duration::from_secs(5), Box::pin(send()))
+                .await
+                .expect("idempotent client replay must reach EOF while gates are held");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay_id, request_id);
         assert_eq!(replay_body, body);
     }
+    let terminal: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records r JOIN terminal_projection_outbox t ON t.request_id = r.id WHERE r.id = $1 AND r.status_code = 200 AND r.completed_at IS NOT NULL AND t.projected_at IS NULL")
+        .bind(&request_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        terminal, 1,
+        "financial terminal and pending projection commit before delivery"
+    );
     let ledger:i64=sqlx::query_scalar("SELECT COUNT(*) FROM ledger_entries WHERE source=(SELECT reservation_id FROM request_records WHERE id=$1)").bind(&request_id).fetch_one(&pool).await.unwrap();
     assert_eq!(ledger, 1);
     let pending: i64 =
@@ -241,6 +251,8 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
     assert_eq!(assets_after, assets);
     upstream.verify().await;
     state.persistence.drain_for_test().await;
+    server.abort();
+    let _ = server.await;
     pool.close().await;
     state.db.close().await;
     isolated.cleanup().await;
