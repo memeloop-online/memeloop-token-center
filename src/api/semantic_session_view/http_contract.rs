@@ -32,10 +32,24 @@ async fn value(response: Response) -> Value {
 #[tokio::test]
 async fn canonical_http_fields_match_training_and_keep_occurrence_scope() {
     let directory = tempfile::tempdir().unwrap();
-    let mut config = crate::config::Config::for_test(format!(
+    canonical_session_contract(format!(
         "sqlite://{}?mode=rwc",
         directory.path().join("reader.db").display()
-    ));
+    ))
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn postgres_existing_session_activation_keeps_exact_http_scope() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("PostgreSQL required");
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    canonical_session_contract(isolated.url().to_owned()).await;
+    isolated.cleanup().await;
+}
+
+async fn canonical_session_contract(database_url: String) {
+    let mut config = crate::config::Config::for_test(database_url);
     if let Ok(endpoint) = std::env::var("MTC_RUSTFS_TEST_ENDPOINT") {
         config.archive_backend = crate::config::ArchiveBackend::S3;
         config.s3_endpoint = Some(endpoint);
