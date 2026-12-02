@@ -62,7 +62,13 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn relinking_never_reuses_a_revoked_binding_id() {
-        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("operator-session.db").display()
+        ))
+        .await
+        .unwrap();
         db.migrate().await.unwrap();
         let principal = db
             .create_service_token(
@@ -93,7 +99,13 @@ mod tests {
     }
     #[tokio::test]
     async fn expired_flows_are_cleaned_in_bounded_batches_without_logout() {
-        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("operator-session.db").display()
+        ))
+        .await
+        .unwrap();
         db.migrate().await.unwrap();
         for index in 0..105 {
             db.save_operator_session(&format!("flow:{index}"), "payload", 10)
@@ -114,7 +126,13 @@ mod tests {
     }
     #[tokio::test]
     async fn flow_consumption_expiry_and_session_revocation_are_enforced() {
-        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("operator-session.db").display()
+        ))
+        .await
+        .unwrap();
         db.migrate().await.unwrap();
         db.save_operator_session("flow:test", "payload", 100)
             .await
