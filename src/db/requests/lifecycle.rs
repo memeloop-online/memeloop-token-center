@@ -598,6 +598,7 @@ impl Database {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn publish_proxy_started_event(
         &self,
         identity: ArchiveSpoolIdentity,
@@ -2670,6 +2671,7 @@ async fn insert_request_started_record_with_model_in_transaction(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn publish_pending_started_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
