@@ -19,6 +19,22 @@ use crate::{
 
 pub(crate) type CarrierStream = Pin<Box<dyn Stream<Item = Result<Bytes, AppError>> + Send>>;
 
+/// Constructed only after this carrier has acquired the allocation lease, or
+/// verified that the original parent still owns it. Observers cannot wrap an
+/// uncharged transport frame through a production constructor.
+pub(super) struct LeasedCaptureSegment(Bytes);
+
+impl LeasedCaptureSegment {
+    pub(super) fn into_bytes(self) -> Bytes {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_leased_test_bytes(bytes: Bytes) -> Self {
+        Self(bytes)
+    }
+}
+
 pub(crate) struct CarrierCapture {
     memory: Arc<ProxyMemoryBudget>,
     workspace: Option<Arc<crate::api::proxy::persistence::Persistence>>,
@@ -26,6 +42,7 @@ pub(crate) struct CarrierCapture {
     staging: ArchiveStagingKey,
     parent: Option<Arc<BodyCarrier>>,
     background_spill: Option<Arc<crate::api::proxy::persistence::Persistence>>,
+    capture_json: Option<Box<super::capture_json::CaptureJson>>,
 }
 
 impl CarrierCapture {
@@ -41,6 +58,7 @@ impl CarrierCapture {
             staging,
             parent: None,
             background_spill: None,
+            capture_json: None,
         }
     }
 
@@ -67,6 +85,14 @@ impl CarrierCapture {
         self
     }
 
+    pub(crate) fn with_capture_json(
+        mut self,
+        observer: Option<Box<super::capture_json::CaptureJson>>,
+    ) -> Self {
+        self.capture_json = observer;
+        self
+    }
+
     /// Only pointer ranges owned by this sealed source may share its allocation
     /// credit. Copied or transformed bytes still acquire their own real lease.
     pub(crate) fn derived_from(source: &Arc<BodyCarrier>, staging: ArchiveStagingKey) -> Self {
@@ -77,6 +103,7 @@ impl CarrierCapture {
             staging,
             parent: Some(source.clone()),
             background_spill: None,
+            capture_json: None,
         }
     }
 }
@@ -376,6 +403,7 @@ impl BodyCarrier {
         E: Display,
     {
         let background_spill = capture.background_spill;
+        let mut capture_json = capture.capture_json;
         let parent = capture.parent;
         let staging = match &capture.archive {
             Some(archive) => archive.select_staging_key(capture.staging)?,
@@ -471,6 +499,9 @@ impl BodyCarrier {
                 // an arbitrarily large input frame for the lifetime of a request.
                 let part = remaining.split_to(remaining.len().min(64 * 1024));
                 if parent.as_ref().is_some_and(|parent| parent.owns_ram(&part)) {
+                    if let Some(observer) = capture_json.as_mut() {
+                        observer.observe(LeasedCaptureSegment(part.clone())).await;
+                    }
                     source.segments.push(Mutex::new(Segment::Ram(part)));
                     continue;
                 }
@@ -537,11 +568,17 @@ impl BodyCarrier {
                     }
                 };
                 let bytes = source.leased_bytes(Bytes::copy_from_slice(&part), lease, retained);
+                if let Some(observer) = capture_json.as_mut() {
+                    observer.observe(LeasedCaptureSegment(bytes.clone())).await;
+                }
                 source.segments.push(Mutex::new(Segment::Ram(bytes)));
             }
         }
         spill_observation.completed = true;
         source.digest = hash.finalize().to_hex().to_string();
+        if let Some(observer) = capture_json {
+            observer.finish(source.length, &source.digest).await;
+        }
         source.sealed_reference = match source.segments.as_slice() {
             [segment] => match &*segment.lock().unwrap() {
                 Segment::Object(reference) => Some(reference.clone()),
@@ -917,6 +954,17 @@ impl BodyCarrier {
     )]
     pub(crate) fn sealed_staged_reference(&self) -> Option<&StagedArchiveObject> {
         self.sealed_reference.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn object_segments_for_test(&self) -> Vec<StagedArchiveObject> {
+        self.segments
+            .iter()
+            .filter_map(|segment| match &*segment.lock().unwrap() {
+                Segment::Object(reference) => Some(reference.clone()),
+                Segment::Ram(_) => None,
+            })
+            .collect()
     }
 
     pub(crate) fn open_stream(self: &Arc<Self>) -> CarrierStream {
