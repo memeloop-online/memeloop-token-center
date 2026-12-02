@@ -366,6 +366,7 @@ export function useOperatorScope() {
   const writeTenant = state.tenant;
 
   function retry() {
+    if (signOutRead.current) return;
     const current = stateRef.current;
     if (current.status.kind !== 'unavailable') return;
     void authenticate(current.status.candidate);

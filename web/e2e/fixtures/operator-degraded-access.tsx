@@ -23,7 +23,7 @@ interface TenantRecord {
 }
 
 declare global {
-  interface Window { degradedFixture: { calls: string[]; mode: Mode }; degradedOidc: { logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void } }
+  interface Window { degradedFixture: { calls: string[]; mode: Mode }; degradedOidc: { logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; logoutResponses: number; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void } }
 }
 
 const parameters = new URLSearchParams(location.search);
@@ -38,9 +38,9 @@ let sessionAvailable = parameters.get('session') !== 'anonymous';
 let sessionGeneration = 0;
 let releaseLogout: ((status: number) => void) | undefined;
 window.degradedOidc = {
-  logoutRequests: [], deferLogout: false, failLogout: false, networkLogout: false,
+  logoutRequests: [], logoutResponses: 0, deferLogout: false, failLogout: false, networkLogout: false,
   releaseLogout: status => { if (!releaseLogout) throw new Error('No pending sign-out'); releaseLogout(status); releaseLogout = undefined; },
-  replaceSession: () => { sessionAvailable = true; sessionGeneration += 1; tenantRecords = [{ external_id: 'replacement', status: 'active' }]; },
+  replaceSession: () => { sessionAvailable = true; sessionGeneration += 1; tenantRecords = [{ external_id: 'replacement', status: 'active' }]; remountFixture(); },
 };
 
 function json(value: unknown, status = 200) {
@@ -77,6 +77,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const status = window.degradedOidc.deferLogout
       ? await new Promise<number>(resolve => { releaseLogout = resolve; }) : window.degradedOidc.failLogout ? 503 : 204;
     if (status === 204 && generation === sessionGeneration) sessionAvailable = false;
+    window.degradedOidc.logoutResponses += 1;
     return new Response(null, { status });
   }
   window.degradedFixture.calls.push(`${method} ${url.pathname} [${credentialTag(credential)}]`);
@@ -129,4 +130,15 @@ function Fixture() {
 }
 
 if (parameters.get('seeded') !== '0') localStorage.setItem('mtc.operator.service-credential.v1', fixtureCredential);
-createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><Fixture /></MtcFluentProvider></I18nProvider>);
+let root = createRoot(document.getElementById('root')!);
+function renderFixture() {
+  root.render(<I18nProvider><MtcFluentProvider><Fixture /></MtcFluentProvider></I18nProvider>);
+}
+function remountFixture() {
+  // A new browser identity is observed by a fresh component, after the old
+  // component's cleanup has invalidated its pending sign-out response.
+  root.unmount();
+  root = createRoot(document.getElementById('root')!);
+  renderFixture();
+}
+renderFixture();
