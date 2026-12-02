@@ -248,6 +248,7 @@ impl Database {
             let (_, settlement) = self
                 .publish_request_source(identity, locator, length, digest)
                 .await;
+            let Some(settlement) = settlement else { return };
             self.finish_request_source_metadata(
                 identity,
                 locator,
@@ -433,10 +434,11 @@ impl Database {
         digest: [u8; 32],
     ) -> (
         crate::archive::CasArchiveObject,
-        crate::archive::RawPublicationSettlement,
+        Option<crate::archive::RawPublicationSettlement>,
     ) {
         let mut failures = 0;
         loop {
+            let mut verified = None;
             let persisted: Result<_, AppError> = async {
                 let archive = self.body_archive()?;
                 let expected_digest = blake3::Hash::from_bytes(digest).to_hex().to_string();
@@ -457,6 +459,7 @@ impl Database {
                     archive
                         .verify_tenant_content(identity.tenant_id, &existing)
                         .await?;
+                    verified = Some(existing.clone());
                     // Verification may race retirement. Resolve the typed
                     // outcome again instead of fabricating a Published ACK.
                     let settlement = archive.settle_raw_capture(identity.tenant_id, identity.request_id, "request", &existing).await?;
@@ -470,6 +473,7 @@ impl Database {
                 let object = archive
                     .promote_staged_text_to_cas(identity.tenant_id, &staged)
                     .await?;
+                verified = Some(object.clone());
                 let settlement = archive
                     .settle_raw_capture(
                         identity.tenant_id,
@@ -485,7 +489,13 @@ impl Database {
             }
             .await;
             if let Ok(publication) = persisted {
-                return publication;
+                return (publication.0, Some(publication.1));
+            }
+            if let Ok(object) = self
+                .try_hand_off_source(identity, locator, length, digest, verified.as_ref())
+                .await
+            {
+                return (object, None);
             }
             let delay = source_retry_delay(identity.request_id, &mut failures);
             tracing::warn!(request_id = %identity.request_id, failures, retry_ms = delay.as_millis() as u64, "request object publication retained for retry");
@@ -624,43 +634,9 @@ impl Database {
     ) -> crate::archive::CasArchiveObject {
         let mut failures = 0;
         loop {
-            let attempt = async {
-                let archive = self.body_archive()?;
-                let staged = crate::archive::StagedArchiveObject {
-                    object_locator: locator.to_owned(),
-                    size_bytes: length as u64,
-                    blake3_digest: blake3::Hash::from_bytes(digest).to_hex().to_string(),
-                };
-                let object = match verified {
-                    Some(object)
-                        if object.size_bytes == staged.size_bytes
-                            && object.blake3_digest == staged.blake3_digest =>
-                    {
-                        object.clone()
-                    }
-                    _ => {
-                        archive
-                            .promote_staged_text_to_cas(identity.tenant_id, &staged)
-                            .await?
-                    }
-                };
-                archive
-                    .acknowledge_source_receipt(
-                        &crate::archive::request_source_recovery::SourceReceipt {
-                            version: 1,
-                            tenant_id: identity.tenant_id,
-                            request_id: identity.request_id,
-                            reservation_id: identity.reservation_id,
-                            staged_locator: locator.to_owned(),
-                            object: object.clone(),
-                            cleanup_attempt: None,
-                            response: None,
-                        },
-                    )
-                    .await?;
-                Ok::<_, AppError>(object)
-            }
-            .await;
+            let attempt = self
+                .try_hand_off_source(identity, locator, length, digest, verified)
+                .await;
             match attempt {
                 Ok(object) => return object,
                 Err(error) => {
@@ -669,6 +645,48 @@ impl Database {
             }
             tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
         }
+    }
+
+    async fn try_hand_off_source(
+        &self,
+        identity: ArchiveSpoolIdentity,
+        locator: &str,
+        length: usize,
+        digest: [u8; 32],
+        verified: Option<&crate::archive::CasArchiveObject>,
+    ) -> Result<crate::archive::CasArchiveObject, AppError> {
+        let archive = self.body_archive()?;
+        let staged = crate::archive::StagedArchiveObject {
+            object_locator: locator.to_owned(),
+            size_bytes: length as u64,
+            blake3_digest: blake3::Hash::from_bytes(digest).to_hex().to_string(),
+        };
+        let object = match verified {
+            Some(object)
+                if object.size_bytes == staged.size_bytes
+                    && object.blake3_digest == staged.blake3_digest =>
+            {
+                object.clone()
+            }
+            _ => {
+                archive
+                    .promote_staged_text_to_cas(identity.tenant_id, &staged)
+                    .await?
+            }
+        };
+        archive
+            .acknowledge_source_receipt(&crate::archive::request_source_recovery::SourceReceipt {
+                version: 1,
+                tenant_id: identity.tenant_id,
+                request_id: identity.request_id,
+                reservation_id: identity.reservation_id,
+                staged_locator: locator.to_owned(),
+                object: object.clone(),
+                cleanup_attempt: None,
+                response: None,
+            })
+            .await?;
+        Ok::<_, AppError>(object)
     }
 
     pub(crate) async fn request_source_completion(&self) -> OwnedSemaphorePermit {

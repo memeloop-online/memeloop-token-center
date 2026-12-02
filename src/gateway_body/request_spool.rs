@@ -1326,7 +1326,7 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                                     &key,
                                     source.length,
                                     source.digest,
-                                ) => (publication.0, Some(publication.1)),
+                                ) => publication,
                                 _ = database.source_shutdown_requested() => {
                                     let object = database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, None).await;
                                     (object, None)

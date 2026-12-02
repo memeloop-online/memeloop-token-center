@@ -87,7 +87,7 @@ async fn late_request_capture_retires_source_metadata_without_rebinding_after_co
     assert!(
         matches!(
             settlement,
-            crate::archive::RawPublicationSettlement::Retired { .. }
+            Some(crate::archive::RawPublicationSettlement::Retired { .. })
         ),
         "old root read is not a current publication ACK"
     );

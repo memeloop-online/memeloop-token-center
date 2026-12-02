@@ -4,25 +4,52 @@ use super::*;
 async fn response_writer_transfers_real_cas_without_waiting_for_shutdown() {
     let fixture = codex_route_fixture("response-writer-real-root-outage").await;
     let state = &fixture.state;
-    let id = crate::db::ArchiveSpoolIdentity {
-        tenant_id: Uuid::now_v7(),
-        request_id: Uuid::now_v7(),
-        reservation_id: Uuid::now_v7(),
-    };
-    let directory = std::path::Path::new(state.config.archive_path.as_ref().unwrap());
-    let blocked_root = directory.join(format!("tenants/{}/raw/v1/{}", id.tenant_id, id.request_id));
+    let key = state
+        .db
+        .authenticate_key(&fixture.key, state.config.key_pepper.as_bytes())
+        .await
+        .unwrap();
+    let blocked_root = fixture
+        .archive_path
+        .join(format!("tenants/{}/raw/v1", key.tenant_id));
     std::fs::create_dir_all(blocked_root.parent().unwrap()).unwrap();
     std::fs::write(&blocked_root, b"cannot publish response root").unwrap();
-    let mut producer =
-        crate::response_archive_spool::ResponseArchiveProducer::begin_original(state, id)
+    let upstream = MockServer::start().await;
+    let supplier = completed_codex_sse("exact response original");
+    Mock::given(method("POST"))
+        .and(path(codex_transport::RESPONSES_PATH))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(supplier.clone(), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let input = json!({"model":fixture.model,"input":"exact request original","stream":true});
+    let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+        let response = send_codex_route(&fixture, &upstream, "/v1/responses", input.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
-            .unwrap();
-    assert!(producer.try_offer(bytes::Bytes::from_static(b"sole-response")));
-    let sealed = producer.seal().unwrap();
-    tokio::time::timeout(Duration::from_secs(15), sealed.wait())
-        .await
-        .expect("CAS plus durable receipt releases writer without shutdown");
-    assert_eq!(state.persistence.stream_memory.snapshot().0, 0);
+            .unwrap()
+    })
+    .await
+    .expect("neither root may hold customer EOF");
+    assert!(String::from_utf8_lossy(&delivered).contains("exact response original"));
+    wait_for_request_settlement(&fixture, 1).await;
+    let request = state.db.list_requests(fixture.key_id, 1).await.unwrap()[0].request_id;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if state.archive.source_recovery_keys().await.unwrap().len() == 2
+                && state.persistence.stream_memory.snapshot().0 == 0
+                && state.responses_request_spool.snapshot().used_bytes == 0
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both originals transfer without shutdown or root repair");
     let archive = crate::archive::ArchiveStore::from_config(&state.config)
         .await
         .unwrap();
@@ -31,22 +58,43 @@ async fn response_writer_transfers_real_cas_without_waiting_for_shutdown() {
         .unwrap()
         .with_archive(archive.clone());
     let keys = archive.source_recovery_keys().await.unwrap();
-    assert_eq!(keys.len(), 1);
-    let receipt = archive.read_source_recovery(&keys[0]).await.unwrap();
-    assert_eq!(
-        receipt.object.blake3_digest,
-        blake3::hash(b"sole-response").to_hex().to_string()
-    );
     std::fs::remove_file(blocked_root).unwrap();
-    db.replay_source_receipt(&keys[0]).await.unwrap();
-    assert!(archive.source_recovery_keys().await.unwrap().is_empty());
-    assert_eq!(
-        archive
-            .raw_capture_reference(id.tenant_id, id.request_id, "response")
+    let mut sides = std::collections::BTreeSet::new();
+    for receipt_key in keys {
+        let receipt = archive.read_source_recovery(&receipt_key).await.unwrap();
+        assert_eq!(receipt.request_id, request);
+        let side = if receipt.response.is_some() {
+            "response"
+        } else {
+            "request"
+        };
+        assert!(sides.insert(side));
+        let raw = archive
+            .get_tenant_content(
+                key.tenant_id,
+                &receipt.object,
+                receipt.object.size_bytes as usize,
+            )
             .await
-            .unwrap(),
-        Some(receipt.object)
-    );
+            .unwrap();
+        if side == "request" {
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), input);
+        } else {
+            assert_eq!(raw.as_ref(), supplier.as_bytes());
+        }
+        db.replay_source_receipt(&receipt_key).await.unwrap();
+        assert_eq!(
+            archive
+                .raw_capture_reference(key.tenant_id, request, side)
+                .await
+                .unwrap(),
+            Some(receipt.object)
+        );
+    }
+    assert_eq!(sides.len(), 2);
+    assert!(archive.source_recovery_keys().await.unwrap().is_empty());
+    pending_delivery::assert_financial_settled_once(&fixture, request).await;
+    upstream.verify().await;
 }
 
 #[tokio::test]
