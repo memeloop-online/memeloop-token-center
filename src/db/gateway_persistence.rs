@@ -698,6 +698,10 @@ impl Database {
     pub(crate) async fn replay_source_receipt(&self, key: &str) -> Result<(), AppError> {
         let archive = self.body_archive()?;
         let receipt = archive.read_source_recovery(key).await?;
+        // Verified immutable bytes let the replay worker retire only its private scratch.
+        if let Some(owner) = receipt.cleanup_owner()? {
+            archive.release_carrier_object(&owner).await?;
+        }
         if let Some(target) = receipt.response {
             let id = ArchiveSpoolIdentity {
                 request_id: receipt.request_id,
@@ -711,9 +715,6 @@ impl Database {
         }
         // Source CAS integrity is already verified. Retire only the private
         // scratch copy, even when canonical settlement below stays in conflict.
-        if let Some(owner) = receipt.cleanup_owner()? {
-            archive.release_carrier_object(&owner).await?;
-        }
         let identity = ArchiveSpoolIdentity {
             request_id: receipt.request_id,
             tenant_id: receipt.tenant_id,

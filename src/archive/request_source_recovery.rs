@@ -36,13 +36,13 @@ impl SourceReceipt {
     pub(crate) fn location(&self) -> Result<String, AppError> {
         if let Some(target) = self.response {
             if self.version != 1
-                || !self.staged_locator.is_empty()
-                || self.cleanup_attempt.is_some()
+                || (self.cleanup_attempt.is_none() != self.staged_locator.is_empty())
             {
                 return Err(AppError::storage("response_source_recovery_identity"));
             }
             self.object.validate_tenant(self.tenant_id)?;
-            let target = serde_json::to_vec(&target)
+            self.response_cleanup()?;
+            let target = serde_json::to_vec(&(target, &self.staged_locator))
                 .map_err(|_| AppError::storage("response_source_recovery_identity"))?;
             return Ok(format!(
                 "{INBOX}/{}/{}/{}/response-{}/{}.json",
@@ -80,6 +80,9 @@ impl SourceReceipt {
     }
 
     pub(crate) fn cleanup_owner(&self) -> Result<Option<super::CarrierObjectOwner>, AppError> {
+        if self.response.is_some() {
+            return self.response_cleanup();
+        }
         let Some(attempt) = self.cleanup_attempt else {
             return Ok(None);
         };
@@ -91,6 +94,33 @@ impl SourceReceipt {
         super::CarrierObjectOwner::from_identity(
             key,
             format!("{}/carrier-{attempt}", key.canonical_prefix()),
+            self.object.size_bytes,
+            self.object.blake3_digest.clone(),
+        )
+        .map(Some)
+    }
+
+    fn response_cleanup(&self) -> Result<Option<super::CarrierObjectOwner>, AppError> {
+        use crate::archive_staging::{
+            ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose,
+        };
+        let Some(attempt) = self.cleanup_attempt else {
+            return Ok(None);
+        };
+        let backend =
+            super::routing::split_staging(&self.staged_locator)?.map(|(identity, _)| identity);
+        let key = ArchiveStagingKey::new(
+            ArchiveStagingOwner::ProxyRequest(self.request_id),
+            ArchiveStagingPurpose::Response,
+            attempt,
+        )?
+        .with_backend_identity(backend)?;
+        if self.staged_locator != format!("{}/carrier-{attempt}", key.canonical_prefix()) {
+            return Err(AppError::storage("response_source_recovery_identity"));
+        }
+        super::CarrierObjectOwner::from_identity(
+            key,
+            self.staged_locator.clone(),
             self.object.size_bytes,
             self.object.blake3_digest.clone(),
         )

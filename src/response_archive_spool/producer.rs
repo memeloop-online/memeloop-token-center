@@ -1567,18 +1567,20 @@ async fn run_response_archive_writer(
                         _ = database.source_shutdown_requested() => {}
                     }
                 }
-                let mut acknowledged = None;
-                if let Ok(Some(object)) = target
+                let published = target
                     .confirmed_original(archive, identity, source.len(), source.digest())
                     .await
-                {
-                    acknowledged = Some(object);
-                }
-                if acknowledged.is_none()
-                    && let Some(object) = candidate
+                    .ok()
+                    .flatten();
+                let is_published = published.is_some();
+                if let Some(object) = published.or(candidate)
                     && object.size_bytes == source.len()
                     && object.blake3_digest == source.digest()
                 {
+                    let scratch = source
+                        .sealed_staged_reference()
+                        .is_none()
+                        .then_some(captured.staging);
                     let receipt = crate::archive::request_source_recovery::SourceReceipt {
                         version: 1,
                         tenant_id: identity.tenant_id,
@@ -1586,32 +1588,18 @@ async fn run_response_archive_writer(
                         reservation_id: identity.reservation_id,
                         response: Some(target),
                         object: object.clone(),
-                        staged_locator: String::new(),
-                        cleanup_attempt: None,
+                        staged_locator: scratch
+                            .map(|key| {
+                                format!("{}/carrier-{}", key.canonical_prefix(), key.attempt_id)
+                            })
+                            .unwrap_or_default(),
+                        cleanup_attempt: scratch.map(|key| key.attempt_id),
                     };
-                    if archive.acknowledge_source_receipt(&receipt).await.is_ok() {
-                        acknowledged = Some(object);
-                    }
-                }
-                if let Some(object) = acknowledged {
-                    if source.sealed_staged_reference().is_none() {
-                        let key = captured.staging;
-                        let owner = crate::archive::CarrierObjectOwner::from_identity(
-                            key,
-                            format!("{}/carrier-{}", key.canonical_prefix(), key.attempt_id),
-                            source.len(),
-                            source.digest().to_owned(),
-                        );
-                        if let Ok(owner) = owner
-                            && archive.release_carrier_object(&owner).await.is_err()
-                        {
-                            tokio::time::sleep(delay).await;
-                            return None;
-                        }
-                    }
-                    if source
-                        .handoff_verified_publication(archive.clone(), object.clone())
-                        .is_ok()
+                    if ((is_published && scratch.is_none())
+                        || archive.acknowledge_source_receipt(&receipt).await.is_ok())
+                        && source
+                            .handoff_verified_publication(archive.clone(), object.clone())
+                            .is_ok()
                     {
                         return Some(object);
                     }
