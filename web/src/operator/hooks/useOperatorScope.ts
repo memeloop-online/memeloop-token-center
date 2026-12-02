@@ -114,10 +114,13 @@ export function useOperatorScope() {
   const { t } = useI18n();
   const [unified, setUnified] = useState<boolean>();
   const [modeUnavailable, setModeUnavailable] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState('');
   const [state, dispatch] = useReducer(reducer, undefined, initialState);
   const stateRef = useRef(state);
   const sequence = useRef(0);
   const scopeRead = useRef<AbortController | null>(null);
+  const signOutRead = useRef<AbortController | null>(null);
   stateRef.current = state;
 
   // Safe surface evidence only: an HTTP status, a server-supplied message and
@@ -145,6 +148,7 @@ export function useOperatorScope() {
   async function authenticate(rawCandidate: string) {
     const candidate = rawCandidate.trim();
     if (!candidate) return;
+    setSignOutError('');
     const before = stateRef.current;
     if (before.credential && !ownsRememberedIdentity(before)) { clearLocalIdentity(); return; }
     scopeRead.current?.abort();
@@ -272,7 +276,7 @@ export function useOperatorScope() {
       dispatch({ type: 'clear' });
     }
     window.addEventListener('storage', revoked);
-    return () => { scopeRead.current?.abort(); sequence.current += 1; window.removeEventListener('storage', revoked); };
+    return () => { scopeRead.current?.abort(); signOutRead.current?.abort(); sequence.current += 1; window.removeEventListener('storage', revoked); };
   }, []);
 
   function clearCredential() {
@@ -281,6 +285,32 @@ export function useOperatorScope() {
     const current = stateRef.current;
     if (current.credential && ownsRememberedIdentity(current)) clearRememberedCredential('operator');
     dispatch({ type: 'clear' });
+  }
+
+  async function signOut() {
+    if (!unified || !stateRef.current.validated || signOutRead.current) return;
+    const epoch = sequence.current;
+    const controller = new AbortController();
+    signOutRead.current = controller;
+    const owns = () => signOutRead.current === controller && !controller.signal.aborted
+      && sequence.current === epoch && stateRef.current.validated && stateRef.current.credential === browserSession;
+    setSigningOut(true);
+    setSignOutError('');
+    try {
+      const response = await fetch('/operator/auth/logout', {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal,
+      });
+      if (!owns()) return;
+      if (response.status !== 204) throw new Error('Sign-out failed');
+      clearCredential();
+    } catch {
+      if (owns()) setSignOutError(t('operator.signOutFailed'));
+    } finally {
+      if (signOutRead.current === controller) {
+        signOutRead.current = null;
+        if (!controller.signal.aborted) setSigningOut(false);
+      }
+    }
   }
 
   async function refreshTenants() {
@@ -348,7 +378,7 @@ export function useOperatorScope() {
       ? state.loginCycle : undefined,
     writeTenant,
     authenticating: state.status.kind === 'authenticating',
-    error: state.status.kind === 'failed' ? state.status.message : '',
+    error: signOutError || (state.status.kind === 'failed' ? state.status.message : ''),
     serviceFault: state.status.kind === 'unavailable' ? state.status.message : '',
     setCredentialInput: (value: string) => dispatch({ type: 'credential-input', value }),
     setTenant: (tenant: string) => {
@@ -358,6 +388,8 @@ export function useOperatorScope() {
     authenticate,
     retry,
     clearCredential,
+    signOut,
+    signingOut,
     refreshTenants,
   };
 }

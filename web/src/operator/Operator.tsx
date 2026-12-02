@@ -298,8 +298,12 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
     onCredentialInput={scope.setCredentialInput}
     onConnect={(credential) => { void scope.authenticate(credential); }}
     onClear={scope.clearCredential}
-  /> : scope.modeUnavailable || (scope.unified && scope.error) ? (
+  /> : scope.modeUnavailable ? (
     <Button appearance="secondary" onClick={() => window.location.reload()}>{t('operator.retrySignIn')}</Button>
+  ) : scope.unified && scope.validated ? (
+    <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>
+  ) : scope.unified && !scope.authenticating ? (
+    <Button as="a" appearance="secondary" href="/operator/auth/login">{t('operator.signIn')}</Button>
   ) : null;
 
   const emptyTenantScope = Boolean(scope.activeCredential && scope.validated
