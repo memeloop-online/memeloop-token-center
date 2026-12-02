@@ -220,8 +220,11 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   };
   page.on('request', trackBulkQuotaRead);
   const finishBulkQuotaReads = async () => {
-    await Promise.all(bulkQuotaReads);
-    bulkQuotaReads.clear();
+    while (bulkQuotaReads.size) {
+      const batch = [...bulkQuotaReads];
+      for (const completed of batch) bulkQuotaReads.delete(completed);
+      await Promise.all(batch);
+    }
   };
   const groupListRequests: string[] = [];
   const trackGroupList = (request: Request) => {
