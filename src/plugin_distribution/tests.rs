@@ -1110,3 +1110,28 @@ async fn proof_tree_is_derived_from_signed_descriptors_and_rejects_substitution(
     std::os::unix::fs::symlink(foreign.path(), root.path().join("plugin.json")).unwrap();
     assert!(verified_signed_tree(root.path(), &files, source, &digest).is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn actual_cosign_executor_excludes_private_socket_fd_and_stdin() {
+    use std::os::fd::AsRawFd;
+    let (_parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+    let duplicate = std::os::fd::AsFd::as_fd(&child)
+        .try_clone_to_owned()
+        .unwrap();
+    let script = format!(
+        "test ! -e /proc/self/fd/{} && test ! -e /proc/self/fd/{} && test \"$(readlink /proc/self/fd/0)\" = /dev/null",
+        child.as_raw_fd(),
+        duplicate.as_raw_fd()
+    );
+    let temporary = TempDir::new().unwrap();
+    let command = CosignCommandSpec {
+        arguments: vec!["-c".into(), script.into()],
+        environment: vec![],
+        current_directory: temporary.path().to_owned(),
+    };
+    let outcome = run_cosign_process(Path::new("/bin/sh"), &command, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(outcome.success);
+}
