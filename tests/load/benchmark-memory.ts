@@ -475,7 +475,7 @@ function verifyRangeAsset(download: Obj, bytes: number): void { const end = ASSE
 async function runAsset(url: string, key: string, assetMib: number, pids: Record<string, number>, archiveRoot: string): Promise<Obj> { const beforeInventory = archiveInventory(archiveRoot); const beforeBytes = Object.values(beforeInventory).reduce((a, b) => a + b, 0); const started = performance.now(); return withSampler(pids, async (sampler) => { const job = await apiJson(url, "POST", "/v1/videos/generations", key, { model: "benchmark-seedance", input: { duration: 1, benchmark_asset_mib: assetMib } }); const jobId = String(job.job_id); const deadline = performance.now() + Math.max(120_000, assetMib * 2000); let final: Obj | undefined; while (performance.now() < deadline) { const candidate = await apiJson(url, "GET", `/self/v1/generations/${jobId}`, key); if (["succeeded", "failed", "cancelled"].includes(candidate.status)) { final = candidate; break; } await delay(100); } if (!final) throw new HarnessFailure("large asset generation did not finish before timeout"); if (!Array.isArray(final.assets) || final.assets.length !== 1) throw new HarnessFailure("large asset generation did not expose exactly one asset"); const assetId = String(final.assets[0]?.asset_id ?? ""); if (!assetId) throw new HarnessFailure("large asset generation omitted its provider asset id"); if (final.assets[0]?.size_bytes !== 0 || final.result?.media_archived !== false) throw new HarnessFailure("large asset generation did not expose the metadata-only media policy"); const expectedBytes = assetMib * MIB; const assetPath = `/self/v1/generations/${jobId}/assets/${assetId}`; const download = await withSampler({ gateway: pids.gateway! }, async (downloadSampler) => { const full = await streamDownloadToHash(url, assetPath, key, undefined, Math.max(180_000, assetMib * 2000), 1); verifyFullAsset(full, expectedBytes); const range = await streamDownloadToHash(url, assetPath, key, `bytes=${ASSET_RANGE_START}-${ASSET_RANGE_START + ASSET_RANGE_BYTES - 1}`); verifyRangeAsset(range, expectedBytes); return { route: assetPath, full, range, gateway_peak_rss_mib: round(downloadSampler.maxCurrentRss("gateway")), gateway_lifetime_high_water: downloadSampler.lifetimeHighWaterEvidence("gateway"), sample_count: downloadSampler.samples.length }; }); const afterInventory = archiveInventory(archiveRoot); const afterBytes = Object.values(afterInventory).reduce((a, b) => a + b, 0); return { job_id: jobId, status: final.status, error_code: final.error_code, asset_id: assetId, asset_mib: assetMib, expected_asset_bytes: expectedBytes, media_archived: final.result?.media_archived, archive_bytes_before: beforeBytes, archive_bytes_after: afterBytes, archive_growth_bytes: afterBytes - beforeBytes, exact_size_asset_objects: Object.entries(afterInventory).filter(([path, size]) => size === expectedBytes && beforeInventory[path] !== size).map(([path]) => path).sort(), duration_seconds: round((performance.now() - started) / 1000), gateway_peak_rss_mib: round(sampler.maxCurrentRss("gateway")), worker_peak_rss_mib: round(sampler.maxCurrentRss("worker")), gateway_lifetime_high_water: sampler.lifetimeHighWaterEvidence("gateway"), worker_lifetime_high_water: sampler.lifetimeHighWaterEvidence("worker"), sample_count: sampler.samples.length, download }; }); }
 
 // Diagnostic-only: one bounded request in flight, never awaited by soak workers.
-function soakMetrics(url: string, token: string, complete: (value: Obj) => void): () => void {
+function soakMetrics(url: string, token: string, complete: (value: Obj) => void, cancellationReason = "soak_finished_before_metrics"): () => void {
   const startedAt = new Date().toISOString();
   let settled = false;
   const finish = (value: Obj): void => {
@@ -502,19 +502,25 @@ function soakMetrics(url: string, token: string, complete: (value: Obj) => void)
         archive_activities: 'memeloop_token_center_background_work_items{queue="archive_activities",state="active"}',
         lifecycle_used_bytes: 'memeloop_token_center_proxy_memory_bytes{pool="lifecycle",measure="used"}',
         retained_request_used_bytes: 'memeloop_token_center_proxy_memory_bytes{pool="retained_request",measure="used"}',
+        allocator_allocated_bytes: 'memeloop_token_center_allocator_bytes{state="allocated"}',
+        allocator_active_bytes: 'memeloop_token_center_allocator_bytes{state="active"}',
+        allocator_resident_bytes: 'memeloop_token_center_allocator_bytes{state="resident"}',
+        native_allocated_bytes: 'memeloop_token_center_native_allocator_bytes{state="allocated"}',
+        native_free_bytes: 'memeloop_token_center_native_allocator_bytes{state="free"}',
+        native_mmap_bytes: 'memeloop_token_center_native_allocator_bytes{state="mmap"}',
       })) {
         const matches = lines.filter((line) => line.startsWith(`${series} `));
         const rawValue = matches.length === 1 ? matches[0]!.slice(series.length + 1).trim() : "";
         const value = rawValue ? Number(rawValue) : NaN;
-        gauges[name] = Number.isFinite(value) && value >= 0 ? value : "unknown";
+        gauges[name] = Number.isFinite(value) && value >= 0 ? value : null;
       }
-      finish({ status: Object.values(gauges).includes("unknown") ? "unknown" : "ok", gauges });
+      finish({ status: Object.values(gauges).includes(null) ? "unknown" : "ok", gauges });
     });
   });
   const timer = setTimeout(() => { finish({ status: "unknown", reason: "metrics_timeout" }); request.destroy(); }, 2000);
   request.once("error", () => finish({ status: "unknown", reason: "metrics_request" }));
   request.end();
-  return () => { finish({ status: "unknown", reason: "soak_finished_before_metrics" }); request.destroy(); };
+  return () => { finish({ status: "unknown", reason: cancellationReason }); request.destroy(); };
 }
 
 function soakMemoryWindow(samples: Obj[], start: number, end: number, wallStart: number): Obj {
@@ -535,10 +541,11 @@ async function runSoak(url: string, key: string, seconds: number, concurrency: n
     const wallStart = Date.now();
     const progress: Obj[] = [];
     let latestCompleted: Obj | undefined;
+    let lastRequestCompletedAt: string | null = null;
     let cancelMetrics: (() => void) | undefined;
     const row = (phase: string): Obj => {
       const elapsed = (performance.now() - started) / 1000;
-      return { phase, reported_at: new Date().toISOString(), elapsed_seconds: round(elapsed), successes, failures,
+      return { phase, process_pid: pid, reported_at: new Date().toISOString(), elapsed_seconds: round(elapsed), successes, failures,
         memory: soakMemoryWindow(sampler.samples, Math.max(0, elapsed - 60), elapsed, wallStart) };
     };
     const emit = (item: Obj): void => { console.log(JSON.stringify({ soak_progress: item })); };
@@ -559,7 +566,7 @@ async function runSoak(url: string, key: string, seconds: number, concurrency: n
     };
     collect("initial");
     const progressTimer = setInterval(() => collect("minute"), 60_000);
-    try { await Promise.all(Array.from({ length: concurrency }, async () => { while (performance.now() < deadline) { const before = performance.now(); try { await smallChat(url, key); successes += 1; latencies.push(performance.now() - before); } catch (error) { failures += 1; firstFailureEvidence.capture(firstFailure); const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error); failureCounts.set(message, (failureCounts.get(message) ?? 0) + 1); if (failureSamples.length < 10) failureSamples.push(message); } const elapsed = performance.now() - before; if (pauseMs > elapsed) await delay(pauseMs - elapsed); } })); } finally {
+    try { await Promise.all(Array.from({ length: concurrency }, async () => { while (performance.now() < deadline) { const before = performance.now(); try { await smallChat(url, key); successes += 1; latencies.push(performance.now() - before); } catch (error) { failures += 1; firstFailureEvidence.capture(firstFailure); const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error); failureCounts.set(message, (failureCounts.get(message) ?? 0) + 1); if (failureSamples.length < 10) failureSamples.push(message); } lastRequestCompletedAt = new Date().toISOString(); const elapsed = performance.now() - before; if (pauseMs > elapsed) await delay(pauseMs - elapsed); } })); } finally {
       clearInterval(progressTimer);
       cancelMetrics?.();
       const final = { ...row("final"), metrics: { status: "unknown", reason: "not_collected_at_finish", last_completed: latestCompleted ?? null,
@@ -569,7 +576,7 @@ async function runSoak(url: string, key: string, seconds: number, concurrency: n
     }
     const elapsed = (performance.now() - started) / 1000;
     const finalSample = Number(sampler.samples.at(-1)?.elapsed_seconds ?? 0);
-    return { progress, initial_memory_window: soakMemoryWindow(sampler.samples, 0, Math.min(60, finalSample), wallStart), final_memory_window: soakMemoryWindow(sampler.samples, Math.max(0, finalSample - 60), finalSample, wallStart), configured_seconds: seconds, duration_seconds: round(elapsed), target_rps: targetRps, concurrency, successes, failures, failure_counts: Object.fromEntries([...failureCounts].sort(([left], [right]) => left.localeCompare(right))), failure_samples: failureSamples, first_failure_evidence: firstFailureEvidence.value, achieved_rps: elapsed ? round(successes / elapsed) : 0, latency_ms_p50: round(percentile(latencies, 0.5)), latency_ms_p95: round(percentile(latencies, 0.95)), latency_ms_p99: round(percentile(latencies, 0.99)), gateway_peak_rss_mib: round(sampler.maxCurrentRss("gateway")), gateway_lifetime_high_water: sampler.lifetimeHighWaterEvidence("gateway"), gateway_rss_slope_mib_per_minute: round(rssSlope(sampler.samples, "gateway")), sample_count: sampler.samples.length }; }, 200); }
+    return { progress, process_pid: pid, last_request_completed_at: lastRequestCompletedAt, initial_memory_window: soakMemoryWindow(sampler.samples, 0, Math.min(60, finalSample), wallStart), final_memory_window: soakMemoryWindow(sampler.samples, Math.max(0, finalSample - 60), finalSample, wallStart), configured_seconds: seconds, duration_seconds: round(elapsed), target_rps: targetRps, concurrency, successes, failures, failure_counts: Object.fromEntries([...failureCounts].sort(([left], [right]) => left.localeCompare(right))), failure_samples: failureSamples, first_failure_evidence: firstFailureEvidence.value, achieved_rps: elapsed ? round(successes / elapsed) : 0, latency_ms_p50: round(percentile(latencies, 0.5)), latency_ms_p95: round(percentile(latencies, 0.95)), latency_ms_p99: round(percentile(latencies, 0.99)), gateway_peak_rss_mib: round(sampler.maxCurrentRss("gateway")), gateway_lifetime_high_water: sampler.lifetimeHighWaterEvidence("gateway"), gateway_rss_slope_mib_per_minute: round(rssSlope(sampler.samples, "gateway")), sample_count: sampler.samples.length }; }, 200); }
 
 function freePort(): Promise<number> { return new Promise((done, reject) => { const server = createServer(); server.once("error", reject); server.listen(0, "127.0.0.1", () => { const address = server.address(); if (!address || typeof address === "string") { reject(new Error("failed to allocate port")); return; } const port = address.port; server.close((error) => error ? reject(error) : done(port)); }); }); }
 export function createRequestSpool(temporary: string): string {
@@ -641,7 +648,23 @@ export async function execute(args: Arguments): Promise<[number, Obj]> {
     const preCooldown = processMemory(children.gateway!.pid!); await delay(2000); const phaseSummary = await memorySummary(children.gateway!.pid!); const phaseStart: Obj = { pre_cooldown_rss_mib: round(preCooldown.rss_mib), cooldown_seconds: 2, sample_duration_seconds: 1, sample_interval_seconds: 0.1, ...phaseSummary };
     const asset = await runAsset(urls.gateway!, key, values.asset_mib, { gateway: children.gateway!.pid!, worker: children.worker!.pid! }, archiveRoot); asset.prior_archive_phase_drain = priorArchiveDrain; asset.gateway_phase_start = phaseStart; Object.assign(asset, assetGatewayRssEvidence(asset.gateway_peak_rss_mib, phaseSummary.rss_mib_median, idleGateway)); asset.gateway_delta_rss_mib = asset.gateway_cumulative_delta_from_original_idle_mib; asset.worker_delta_rss_mib = round(asset.worker_peak_rss_mib - idleWorker);
     const routeRecovery = await waitForTextRouteRecovery(() => smallChat(urls.gateway!, key));
-    const preSoak = processMemory(children.gateway!.pid!).rss_mib as number; const soak = await runSoak(urls.gateway!, key, values.soak_seconds, Math.min(4, values.concurrency), args.targetRps, children.gateway!.pid!, metricsToken, () => ({ classification: readSoakFailureClassification(database, Date.now() - 60_000), diagnostic_log_tails: diagnosticLogTails(temporary) })); await delay(5000); const cooldown = await memorySummary(children.gateway!.pid!); soak.route_recovery_after_response_limit = routeRecovery; soak.pre_soak_gateway_rss_mib = round(preSoak); soak.cooldown_gateway_rss_mib = cooldown.rss_mib_median; soak.retained_delta_from_idle_mib = round(cooldown.rss_mib_median - idleGateway);
+    const preSoak = processMemory(children.gateway!.pid!).rss_mib as number; const soak = await runSoak(urls.gateway!, key, values.soak_seconds, Math.min(4, values.concurrency), args.targetRps, children.gateway!.pid!, metricsToken, () => ({ classification: readSoakFailureClassification(database, Date.now() - 60_000), diagnostic_log_tails: diagnosticLogTails(temporary) }));
+    const cooldownStartedAt = new Date().toISOString();
+    let cooldownMetrics: Obj = { status: "unknown", reason: "not_sampled", process_pid: children.gateway!.pid! };
+    let cancelCooldownMetrics: (() => void) | undefined;
+    // Observe once inside the existing cooldown; never extend it for metrics.
+    const cooldownTimer = setTimeout(() => {
+      cancelCooldownMetrics = soakMetrics(urls.gateway!, metricsToken, (value) => {
+        cooldownMetrics = { ...value, process_pid: children.gateway!.pid!,
+          cooldown_started_at: cooldownStartedAt,
+          since_last_request_ms: soak.last_request_completed_at === null ? null : Math.max(0, Date.parse(String(value.sampled_at)) - Date.parse(String(soak.last_request_completed_at))) };
+      }, "cooldown_finished_before_metrics");
+    }, 4000);
+    let cooldown: Obj;
+    try { await delay(5000); cooldown = await memorySummary(children.gateway!.pid!); }
+    finally { clearTimeout(cooldownTimer); cancelCooldownMetrics?.(); }
+    soak.cooldown_metrics = cooldownMetrics;
+    soak.route_recovery_after_response_limit = routeRecovery; soak.pre_soak_gateway_rss_mib = round(preSoak); soak.cooldown_gateway_rss_mib = cooldown.rss_mib_median; soak.retained_delta_from_idle_mib = round(cooldown.rss_mib_median - idleGateway);
     const checks: Obj[] = [
       check("100k-row control resources remain page bounded", controlScale.maximum_page_rows, "<=", 100, controlScale.maximum_page_rows <= 100), check("bounded control pages remain below 1 MiB", controlScale.maximum_response_bytes, "<=", MIB, controlScale.maximum_response_bytes <= MIB), check("concurrent control list RSS delta", controlScale.control_delta_rss_mib, "<=", args.controlListDeltaMaxMib, controlScale.control_delta_rss_mib <= args.controlListDeltaMaxMib), check("gateway idle RSS", idleGateway, "<=", args.idleMaxMib, idleGateway <= args.idleMaxMib),
       check("concurrent streams reached EOF", stream.bytes_received, "==", values.concurrency * streamBytes, stream.bytes_received === values.concurrency * streamBytes), check("stream start barrier admitted and released every configured stream", stream.start_barrier, "==", { required: values.concurrency, admitted: values.concurrency, released: true, failure: null }, stream.start_barrier.admitted === values.concurrency && stream.start_barrier.released && stream.start_barrier.failure === null), check("mock observed configured stream concurrency", stream.observed_peak_concurrency, ">=", values.concurrency, stream.observed_peak_concurrency >= values.concurrency), check("concurrent stream memory samples", stream.sample_count, ">=", 2, stream.sample_count >= 2), check("concurrent stream RSS delta", stream.gateway_delta_rss_mib, "<=", args.streamDeltaMaxMib, stream.gateway_delta_rss_mib <= args.streamDeltaMaxMib),
