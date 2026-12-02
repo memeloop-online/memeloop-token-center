@@ -478,7 +478,14 @@ async fn coverage_rebuild_contract(database: &Database, postgres: bool) {
                 );
             }
         }
-        assert_counts(database, request_id, reservation.id, 1).await;
+        assert_counts_for_event(
+            database,
+            request_id,
+            reservation.id,
+            1,
+            if deferred { "projected" } else { "finished" },
+        )
+        .await;
     }
 }
 
