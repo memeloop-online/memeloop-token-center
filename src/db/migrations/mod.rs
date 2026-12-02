@@ -2243,6 +2243,10 @@ fn is_default_partition_overlap(error: &sqlx::Error) -> bool {
 async fn remove_post153_fixture_schema(database: &Database) {
     // These isolated fixtures replay migrations after deleting their ledger.
     // Remove later schema in dependency order, preserving real migration DDL.
+    sqlx::query("DROP TABLE existing_session_archive_anchors")
+        .execute(&database.pool)
+        .await
+        .unwrap();
     let import_guards: &[&str] = if matches!(database.backend, DatabaseBackend::PostgreSql) {
         &[
             "DROP TRIGGER request_locator_exact_import_guard ON request_record_locators",

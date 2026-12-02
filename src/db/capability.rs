@@ -38,6 +38,7 @@ impl SchemaTrack {
             Self::Linear166 => 166,
             Self::Linear167 => 167,
             Self::Linear168 => 168,
+            Self::Linear169 => 169,
         }
     }
 }
