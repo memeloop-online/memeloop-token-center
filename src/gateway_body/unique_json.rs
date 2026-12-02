@@ -87,7 +87,7 @@ impl<'de> Visitor<'de> for UniqueJsonVisitor {
     }
 }
 
-pub(in crate::api) fn parse_unique_json(data: &[u8]) -> Result<Value, &'static str> {
+pub(crate) fn parse_unique_json(data: &[u8]) -> Result<Value, &'static str> {
     let mut deserializer = serde_json::Deserializer::from_slice(data);
     let value = UniqueJsonSeed
         .deserialize(&mut deserializer)
@@ -98,7 +98,7 @@ pub(in crate::api) fn parse_unique_json(data: &[u8]) -> Result<Value, &'static s
     Ok(value)
 }
 
-pub(in crate::api) fn parse_unique_json_reader(
+pub(crate) fn parse_unique_json_reader(
     reader: impl std::io::Read,
 ) -> Result<Value, serde_json::Error> {
     let mut deserializer = serde_json::Deserializer::from_reader(reader);

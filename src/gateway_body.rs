@@ -14,10 +14,12 @@ use axum::{
 };
 use futures_util::StreamExt;
 
+pub(crate) mod capture_json;
 pub(crate) mod carrier;
 pub(crate) mod memory;
 pub(crate) mod normalized_encoding;
 pub(crate) mod request_spool;
+pub(crate) mod unique_json;
 
 #[derive(Clone)]
 pub(crate) struct RawAudioRequestBody(pub(crate) bytes::Bytes);
