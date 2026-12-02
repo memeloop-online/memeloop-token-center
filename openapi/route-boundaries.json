@@ -22,6 +22,15 @@
       "exact_paths": ["/ui-assets/{*path}"]
     },
     {
+      "name": "operator-login-mode",
+      "source_role": "control",
+      "runtime_roles": ["control", "all"],
+      "exposure": "private-only",
+      "authentication": "none; only the login method is returned",
+      "in_openapi": true,
+      "exact_paths": ["/ui-assets/operator-login-mode"]
+    },
+    {
       "name": "control-observability",
       "source_role": "control",
       "runtime_roles": ["control", "all"],
