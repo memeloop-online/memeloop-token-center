@@ -42,7 +42,7 @@ pub(crate) struct CarrierCapture {
     staging: ArchiveStagingKey,
     parent: Option<Arc<BodyCarrier>>,
     background_spill: Option<Arc<crate::api::proxy::persistence::Persistence>>,
-    capture_json: Option<super::capture_json::CaptureJson>,
+    capture_json: Option<Box<super::capture_json::CaptureJson>>,
 }
 
 impl CarrierCapture {
@@ -87,7 +87,7 @@ impl CarrierCapture {
 
     pub(crate) fn with_capture_json(
         mut self,
-        observer: Option<super::capture_json::CaptureJson>,
+        observer: Option<Box<super::capture_json::CaptureJson>>,
     ) -> Self {
         self.capture_json = observer;
         self

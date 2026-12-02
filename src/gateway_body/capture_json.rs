@@ -197,10 +197,10 @@ pub(crate) struct CaptureJson {
 impl CaptureJson {
     pub(crate) fn for_request(
         budget: Arc<ProxyMemoryBudget>,
-    ) -> (Self, oneshot::Receiver<CapturedJson>) {
+    ) -> (Box<Self>, oneshot::Receiver<CapturedJson>) {
         let (result, output) = oneshot::channel();
         (
-            Self {
+            Box::new(Self {
                 active: None,
                 registration: None,
                 budget: budget.clone(),
@@ -209,7 +209,7 @@ impl CaptureJson {
                 scanner: JsonMemoryScanner::default(),
                 length: 0,
                 hash: blake3::Hasher::new(),
-            },
+            }),
             output,
         )
     }
@@ -225,11 +225,13 @@ impl CaptureJson {
     }
 
     #[cfg(test)]
-    fn try_start(budget: &ProxyMemoryBudget) -> Option<(Self, oneshot::Receiver<CapturedJson>)> {
+    fn try_start(
+        budget: &ProxyMemoryBudget,
+    ) -> Option<(Box<Self>, oneshot::Receiver<CapturedJson>)> {
         let active = Self::start_active(budget)?;
         let (result, output) = oneshot::channel();
         Some((
-            Self {
+            Box::new(Self {
                 active: Some(Arc::new(super::memory::pressure::RevocableSlot::new(
                     active,
                 ))),
@@ -240,7 +242,7 @@ impl CaptureJson {
                 scanner: JsonMemoryScanner::default(),
                 length: 0,
                 hash: blake3::Hasher::new(),
-            },
+            }),
             output,
         ))
     }
@@ -307,12 +309,12 @@ impl CaptureJson {
         released
     }
 
-    pub(crate) async fn finish(self, length: u64, digest: &str) {
+    pub(crate) async fn finish(self: Box<Self>, length: u64, digest: &str) {
         self.finish_with(length, digest, || {}).await;
     }
 
     async fn finish_with(
-        mut self,
+        mut self: Box<Self>,
         length: u64,
         digest: &str,
         before_parse: impl FnOnce() + Send + 'static,
