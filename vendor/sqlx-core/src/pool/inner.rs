@@ -4,7 +4,7 @@ use crate::connection::Connection;
 use crate::database::Database;
 use crate::error::Error;
 use crate::pool::{deadline_as_timeout, CloseEvent, Pool, PoolOptions};
-use crossbeam_queue::ArrayQueue;
+use crossbeam_queue::SegQueue;
 
 use crate::sync::{AsyncSemaphore, AsyncSemaphoreReleaser};
 
@@ -24,7 +24,7 @@ use tracing::Level;
 
 pub(crate) struct PoolInner<DB: Database> {
     pub(super) connect_options: RwLock<Arc<<DB::Connection as Connection>::Options>>,
-    pub(super) idle_conns: ArrayQueue<Idle<DB>>,
+    pub(super) idle_conns: SegQueue<Idle<DB>>,
     pub(super) semaphore: AsyncSemaphore,
     pub(super) size: AtomicU32,
     pub(crate) active_transactions: AtomicUsize,
@@ -42,6 +42,7 @@ impl<DB: Database> PoolInner<DB> {
         connect_options: <DB::Connection as Connection>::Options,
     ) -> Arc<Self> {
         let capacity = options.max_connections as usize;
+        assert!(capacity > 0, "pool capacity must be nonzero");
 
         let semaphore_capacity = if let Some(parent) = &options.parent_pool {
             assert!(options.max_connections <= parent.options().max_connections);
@@ -54,7 +55,9 @@ impl<DB: Database> PoolInner<DB> {
 
         let pool = Self {
             connect_options: RwLock::new(Arc::new(connect_options)),
-            idle_conns: ArrayQueue::new(capacity),
+            // The semaphore and checked pool size enforce the configured maximum.
+            // Allocate FIFO segments for returned connections, not hypothetical ones.
+            idle_conns: SegQueue::new(),
             semaphore: AsyncSemaphore::new(options.fair, semaphore_capacity),
             size: AtomicU32::new(0),
             active_transactions: AtomicUsize::new(0),
@@ -208,15 +211,15 @@ impl<DB: Database> PoolInner<DB> {
 
         let Floating { inner: idle, guard } = floating.into_idle();
 
-        if self.idle_conns.push(idle).is_err() {
-            panic!("BUG: connection queue overflow in release()");
-        }
+        // A borrower holding another permit can pop as soon as the entry is
+        // visible. Publish its count first so that borrow cannot underflow it.
+        self.num_idle.fetch_add(1, Ordering::AcqRel);
+        self.idle_conns.push(idle);
 
         // NOTE: we need to make sure we drop the permit *after* we push to the idle queue
         // don't decrease the size
         guard.release_permit();
 
-        self.num_idle.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Try to atomically increment the pool size for a new connection.

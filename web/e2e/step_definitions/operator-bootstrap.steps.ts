@@ -63,6 +63,7 @@ When('操作台依次验证单租户、多租户、租户发现失败和快速�
   observations.set(this, observed);
   const singletonTenants = deferred();
   const slowTenants = deferred();
+  let slowTenantRequest: Request | undefined;
   let restoredTenants: ReturnType<typeof deferred> | undefined;
 
   await page.route('**/internal/v1/**', async (route) => {
@@ -84,6 +85,7 @@ When('操作台依次验证单租户、多租户、租户发现失败和快速�
       } else if (credential === 'failed-credential') {
         await route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: { message: 'tenant discovery denied' } }) });
       } else if (credential === 'slow-credential') {
+        if (request.method() === 'GET' && url.origin === new URL(page.url()).origin) slowTenantRequest = request;
         await slowTenants.promise;
         await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([{ external_id: 'stale-tenant', default_currency: 'USD' }]) });
       } else if (credential === 'fast-credential') {
@@ -169,6 +171,8 @@ When('操作台依次验证单租户、多租户、租户发现失败和快速�
     assert.equal(await credentialInput.inputValue(), 'fast-credential');
     assert.equal(await connect.isEnabled(), true, 'a pending tenant lookup must allow an explicit credential replacement');
   });
+  assert.ok(slowTenantRequest, 'the slow tenant discovery request must be captured before replacement');
+  this.expectedCredentialSupersessionAborts.add(slowTenantRequest);
   await eventually(async () => connect.click());
   await waitForSingleTenantScope(page, 'fast-tenant');
   slowTenants.resolve();
@@ -181,6 +185,8 @@ When('操作台依次验证单租户、多租户、租户发现失败和快速�
   const fastResources = observed.filter((value) => value.credential === 'fast-credential'
     && resourcePaths.includes(value.path));
   assert.ok(fastResources.every((value) => value.tenant === 'fast-tenant'), JSON.stringify(fastResources));
+
+  this.expectedCredentialSupersessionAborts.delete(slowTenantRequest);
 
   // Reproduce the shared helper's same-scenario reload: remembered auth is
   // deliberately held in flight. Its form must not qualify for a new fill
