@@ -1245,7 +1245,7 @@ pub(crate) async fn settle_token_usage_in_transaction(
     settle_token_usage_with_explicit_charge(tx, reservation, usage, now, None, true).await
 }
 
-pub(super) async fn settle_terminal_usage_in_transaction(
+pub(crate) async fn settle_terminal_usage_in_transaction(
     tx: &mut Transaction<'_, Any>,
     reservation: &UsageReservation,
     usage: &TokenUsage,
