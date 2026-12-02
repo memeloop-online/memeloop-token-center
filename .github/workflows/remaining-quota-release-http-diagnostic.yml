@@ -22,6 +22,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Preserve the reviewed HTTP fixture
+        run: cp src/api/proxy/tests/soonest_reset.rs "$RUNNER_TEMP/soonest_reset.rs"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 0cc1f6d6117e68aede09c5ec6e16502fc9791989
+          persist-credentials: false
+      - name: Bind the diagnostic to PR 1159 product source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "0cc1f6d6117e68aede09c5ec6e16502fc9791989"
+          cp "$RUNNER_TEMP/soonest_reset.rs" src/api/proxy/tests/soonest_reset.rs
+          test "$(git diff --name-only)" = "src/api/proxy/tests/soonest_reset.rs"
+          sha256sum src/api/proxy/tests/soonest_reset.rs
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: 8d6a8bfc947eed756529a2aba8951fefa82cea57
