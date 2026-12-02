@@ -12,6 +12,10 @@ pub struct CanonicalRawProof {
 }
 
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The public Canonical payload is constructed by value; boxing would break callers and allocate on every canonical read."
+)]
 pub enum RawReaderAuthority {
     Canonical(CanonicalRawProof),
     LegacyBound,

@@ -790,36 +790,35 @@ impl BodyCarrier {
                 code: "carrier_workspace_unavailable",
                 ..
             }
-        ) {
-            if let Some(persistence) = &target.workspace {
-                let winner = {
-                    let memory = self.memory.reserve_carrier_bytes(bytes);
-                    let workspace = persistence.multipart_workspace(
-                        crate::api::proxy::persistence::WorkspaceRole::CarrierSpill,
-                    );
-                    tokio::pin!(memory, workspace);
-                    tokio::select! {
-                        biased;
-                        lease = &mut memory => ResourceWake::Memory(lease?),
-                        workspace = &mut workspace => ResourceWake::Workspace(workspace?),
+        ) && let Some(persistence) = &target.workspace
+        {
+            let winner = {
+                let memory = self.memory.reserve_carrier_bytes(bytes);
+                let workspace = persistence.multipart_workspace(
+                    crate::api::proxy::persistence::WorkspaceRole::CarrierSpill,
+                );
+                tokio::pin!(memory, workspace);
+                tokio::select! {
+                    biased;
+                    lease = &mut memory => ResourceWake::Memory(lease?),
+                    workspace = &mut workspace => ResourceWake::Workspace(workspace?),
+                }
+            };
+            return match winner {
+                ResourceWake::Memory(lease) => Ok(Some(lease)),
+                ResourceWake::Workspace(workspace) => {
+                    match target.offload_one_with_workspace(Some(workspace)).await {
+                        Ok(_) => Ok(None),
+                        // The remote attempt has ended. Retain source and
+                        // receipt while real I/O retry remains throttled.
+                        Err(AppError::Storage {
+                            code: "carrier_spill_in_progress",
+                            ..
+                        }) => self.wait_for_spill_or_credit(target, bytes).await,
+                        Err(_) => self.memory_or_retry(bytes, retry).await,
                     }
-                };
-                return match winner {
-                    ResourceWake::Memory(lease) => Ok(Some(lease)),
-                    ResourceWake::Workspace(workspace) => {
-                        match target.offload_one_with_workspace(Some(workspace)).await {
-                            Ok(_) => Ok(None),
-                            // The remote attempt has ended. Retain source and
-                            // receipt while real I/O retry remains throttled.
-                            Err(AppError::Storage {
-                                code: "carrier_spill_in_progress",
-                                ..
-                            }) => self.wait_for_spill_or_credit(target, bytes).await,
-                            Err(_) => self.memory_or_retry(bytes, retry).await,
-                        }
-                    }
-                };
-            }
+                }
+            };
         }
         self.memory_or_retry(bytes, retry).await
     }
