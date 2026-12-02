@@ -4,8 +4,8 @@ on:
     branches: [ops/dev-operator-authentik-gha-build]
   workflow_dispatch:
     inputs:
-      crate_asset_id:
-        description: GitHub draft asset ID for official Crates.io inputs
+      crate_layer_digest:
+        description: Immutable Harbor OCI layer digest of the official Crates.io archives
         type: string
         default: ''
       crate_tar_sha256:
@@ -15,7 +15,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: dev-operator-authentik-build
+  group: dev-operator-authentik-build-${{ inputs.crate_layer_digest != '' && 'harbor' || 'crates-io' }}
   cancel-in-progress: true
 env:
   REVISION: 326462ce89810fd587bc0ebd9ad38634f6817af2
@@ -54,21 +54,23 @@ jobs:
           path: ${{ runner.temp }}/locked-crates
           key: arc-operator-crates-v1-${{ hashFiles('Cargo.lock') }}
       - name: Download the verified dependency archive
-        if: steps.crate-cache.outputs.cache-hit != 'true' && inputs.crate_asset_id != ''
+        if: steps.crate-cache.outputs.cache-hit != 'true' && inputs.crate_layer_digest != ''
         env:
-          GH_TOKEN: ${{ github.token }}
-          CRATE_ASSET_ID: ${{ inputs.crate_asset_id }}
+          CRATE_LAYER_DIGEST: ${{ inputs.crate_layer_digest }}
           CRATE_TAR_SHA256: ${{ inputs.crate_tar_sha256 }}
         run: |
           set -euo pipefail
-          [[ "$CRATE_ASSET_ID" =~ ^[0-9]+$ && "$CRATE_TAR_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          # Use same-repo Actions token only for the trusted GitHub API. Curl
-          # does not forward authorization to the release asset CDN.
-          curl --fail --silent --show-error --location --retry 3 \
-            --header "Authorization: Bearer $GH_TOKEN" \
-            --header 'Accept: application/octet-stream' \
-            --output "$RUNNER_TEMP/locked-crates.tgz" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$CRATE_ASSET_ID"
+          [[ "$CRATE_LAYER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$CRATE_TAR_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          registry='https://harbor.k3s.onetwo.website'
+          # This content-addressed layer contains only public Crates.io archives.
+          token=$(curl --fail --silent --show-error --max-time 15 \
+            "$registry/service/token?service=harbor-registry&scope=repository:library/mtc-dev-crates:pull" | jq -er .token)
+          curl --fail --silent --show-error --location --max-time 180 --retry 3 \
+            --header "Authorization: Bearer $token" \
+            --output "$RUNNER_TEMP/locked-crate-layer.tgz" \
+            "$registry/v2/library/mtc-dev-crates/blobs/$CRATE_LAYER_DIGEST"
+          echo "${CRATE_LAYER_DIGEST#sha256:}  $RUNNER_TEMP/locked-crate-layer.tgz" | sha256sum -c -
+          tar --extract --to-stdout --file="$RUNNER_TEMP/locked-crate-layer.tgz" crate-archives.tgz > "$RUNNER_TEMP/locked-crates.tgz"
           echo "$CRATE_TAR_SHA256  $RUNNER_TEMP/locked-crates.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/crate-archives"
           tar xf "$RUNNER_TEMP/locked-crates.tgz" -C "$RUNNER_TEMP/crate-archives"
