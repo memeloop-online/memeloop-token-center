@@ -204,23 +204,4 @@ impl ArchiveStore {
             previous: None,
         })
     }
-
-    pub(crate) async fn open_semantic_view_atom(
-        &self,
-        tenant: Uuid,
-        request: Uuid,
-        revision: u64,
-        page: Option<&CasArchiveObject>,
-        instance_id: &str,
-    ) -> Result<super::ArchiveDownload, AppError> {
-        let page = self
-            .read_semantic_view_page(tenant, request, revision, page)
-            .await?;
-        let instance = page
-            .instances
-            .iter()
-            .find(|instance| instance.instance_id == instance_id)
-            .ok_or_else(|| AppError::BadRequest("semantic instance is not in this page".into()))?;
-        self.open_semantic_atom(tenant, instance).await
-    }
 }

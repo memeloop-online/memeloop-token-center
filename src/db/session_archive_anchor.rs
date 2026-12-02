@@ -23,6 +23,9 @@ impl Database {
         &self,
         scope: &SessionContextScope,
     ) -> Result<Option<SemanticPublication>, AppError> {
+        if self.schema_track.get() != Some(&capability::SchemaTrack::Linear169) {
+            return Ok(None);
+        }
         let Some(leaf) = scope.leaf.as_deref() else {
             return Ok(None);
         };

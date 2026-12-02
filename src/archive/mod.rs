@@ -57,6 +57,7 @@ pub(crate) mod semantic_reader;
 mod semantic_view;
 pub(crate) use semantic_publication::SemanticBindingProof;
 pub use semantic_publication::{SemanticArchiveAuthority, SemanticPublication};
+pub(crate) use semantic_view::SemanticViewPage;
 mod session_projection;
 mod staging;
 mod supplier_summary;
