@@ -270,69 +270,7 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
         .with_test_writer()
         .with_max_level(tracing::Level::INFO)
         .try_init();
-    let high = MockServer::start().await;
-    let low = MockServer::start().await;
-    for (name, upstream) in [("high", &high), ("low", &low)] {
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":name,"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}})))
-            .mount(upstream)
-            .await;
-    }
-    let label = "remaining-quota-same-session";
-    let mut fixture = resilient_route_fixture(label, &[(high.uri(), 0), (low.uri(), 0)]).await;
-    let tenant_external_id = format!("resilient-{label}");
-    let group = fixture
-        .state
-        .db
-        .create_group(
-            GroupKind::Provider,
-            CreateGroupInput {
-                tenant_external_id: tenant_external_id.clone(),
-                name: "Quota allocation".into(),
-            },
-        )
-        .await
-        .unwrap();
-    let group = fixture
-        .state
-        .db
-        .replace_group_members(
-            GroupKind::Provider,
-            group.id,
-            ReplaceGroupMembersInput {
-                tenant_external_id: tenant_external_id.clone(),
-                member_ids: fixture.accounts.clone(),
-                expected_updated_at: group.updated_at,
-            },
-        )
-        .await
-        .unwrap();
-    fixture.state.db.update_group_routing_strategy(GroupKind::Provider, group.id, UpdateGroupRoutingStrategyInput {
-        tenant_external_id, expected_updated_at: group.updated_at, expected_strategy_version: group.strategy_version,
-        routing_strategy: Some(GroupRoutingStrategy { plugin_id: "mtc-soonest-reset".into(), config: json!({"target_provider":"http-json","target_window_id":"summary","mode":"remaining_balance"}) }), routing_priority: 0,
-    }).await.unwrap();
-    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
-    let rows = sqlx::query("SELECT route.id, route.upstream_account_id, account.credential_generation, account.updated_at FROM model_routes route JOIN upstream_accounts account ON account.id=route.upstream_account_id WHERE route.tenant_id=$1")
-        .bind(group.tenant_id.to_string()).fetch_all(&pool).await.unwrap();
-    for row in rows {
-        let route: String = row.get("id");
-        let account: String = row.get("upstream_account_id");
-        let generation: i64 = row.get("credential_generation");
-        let revision: i64 = row.get("updated_at");
-        sqlx::query("INSERT INTO model_route_included_provider_groups (tenant_id,model_route_id,provider_group_id,created_at) VALUES ($1,$2,$3,1)")
-            .bind(group.tenant_id.to_string()).bind(route).bind(group.id.to_string()).execute(&pool).await.unwrap();
-        let now = unix_millis();
-        let remaining = if account == fixture.accounts[0].to_string() {
-            0.8
-        } else {
-            0.4
-        };
-        let observation = json!({"account_id":account,"generation":generation,"config_revision":revision,"provider":"http-json","observed_at":now,"valid_until":now+300_000,
-            "windows":[{"id":"summary","period_seconds":604800,"reset_at":null,"reset_is_estimated":false,"remaining_fraction":remaining,"exhausted":false}]});
-        sqlx::query("INSERT INTO upstream_quota_observations (upstream_account_id,tenant_id,credential_generation,config_revision,observation_json,valid_until) VALUES ($1,$2,$3,$4,$5,$6)")
-            .bind(account).bind(group.tenant_id.to_string()).bind(generation).bind(revision).bind(observation.to_string()).bind(now+300_000).execute(&pool).await.unwrap();
-    }
+    let (mut fixture, pool, tenant_id, high, low) = remaining_quota_fixture().await;
     fixture.state.plugins = quota_plugin(&fixture);
     for _ in 0..4 {
         let response = send_resilient_chat(&fixture, Some("one-shared-session"), false).await;
@@ -342,7 +280,7 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
         let reserved: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM group_allocation_reservations WHERE tenant_id=$1",
         )
-        .bind(group.tenant_id.to_string())
+        .bind(tenant_id.to_string())
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -366,7 +304,7 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
     let hour = unix_millis() / 3_600_000;
     for (account, requests) in [(fixture.accounts[0], 90_i64), (fixture.accounts[1], 10_i64)] {
         sqlx::query("INSERT INTO group_allocation_usage(tenant_id,account_id,hour_bucket,requests,tokens) VALUES($1,$2,$3,$4,$5) ON CONFLICT(tenant_id,account_id,hour_bucket) DO UPDATE SET requests=excluded.requests,tokens=excluded.tokens")
-            .bind(group.tenant_id.to_string()).bind(account.to_string()).bind(hour).bind(requests).bind(requests*1000).execute(&pool).await.unwrap();
+            .bind(tenant_id.to_string()).bind(account.to_string()).bind(hour).bind(requests).bind(requests*1000).execute(&pool).await.unwrap();
     }
     // New sessions correct historical load while the established conversation keeps its account.
     for session in ["new-session-after-long-conversation", "one-shared-session"] {
@@ -383,7 +321,7 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
     );
     let bindings: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM group_allocation_sessions WHERE tenant_id=$1")
-            .bind(group.tenant_id.to_string())
+            .bind(tenant_id.to_string())
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -465,12 +403,12 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
     fixture
         .state
         .db
-        .refresh_allocation_usage(group.tenant_id, fixture.accounts[0], unix_millis())
+        .refresh_allocation_usage(tenant_id, fixture.accounts[0], unix_millis())
         .await
         .unwrap();
     let pending: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM group_allocation_reservations WHERE tenant_id=$1")
-            .bind(group.tenant_id.to_string())
+            .bind(tenant_id.to_string())
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -481,7 +419,7 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
     let requests: i64 = sqlx::query_scalar(
         "SELECT CAST(SUM(requests) AS BIGINT) FROM group_allocation_usage WHERE tenant_id=$1",
     )
-    .bind(group.tenant_id.to_string())
+    .bind(tenant_id.to_string())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -544,4 +482,223 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
         assert_eq!(row.get::<i64, _>("terminals"), 1);
     }
     pool.close().await;
+}
+
+async fn remaining_quota_fixture() -> (
+    ResilientRouteFixture,
+    sqlx::AnyPool,
+    Uuid,
+    MockServer,
+    MockServer,
+) {
+    let high = MockServer::start().await;
+    let low = MockServer::start().await;
+    for (name, upstream) in [("high", &high), ("low", &low)] {
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":name,"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}})))
+            .mount(upstream)
+            .await;
+    }
+    let label = "remaining-quota-same-session";
+    let fixture = resilient_route_fixture(label, &[(high.uri(), 0), (low.uri(), 0)]).await;
+    let tenant_external_id = format!("resilient-{label}");
+    let group = fixture
+        .state
+        .db
+        .create_group(
+            GroupKind::Provider,
+            CreateGroupInput {
+                tenant_external_id: tenant_external_id.clone(),
+                name: "Quota allocation".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let group = fixture
+        .state
+        .db
+        .replace_group_members(
+            GroupKind::Provider,
+            group.id,
+            ReplaceGroupMembersInput {
+                tenant_external_id: tenant_external_id.clone(),
+                member_ids: fixture.accounts.clone(),
+                expected_updated_at: group.updated_at,
+            },
+        )
+        .await
+        .unwrap();
+    fixture.state.db.update_group_routing_strategy(GroupKind::Provider, group.id, UpdateGroupRoutingStrategyInput {
+        tenant_external_id, expected_updated_at: group.updated_at, expected_strategy_version: group.strategy_version,
+        routing_strategy: Some(GroupRoutingStrategy { plugin_id: "mtc-soonest-reset".into(), config: json!({"target_provider":"http-json","target_window_id":"summary","mode":"remaining_balance"}) }), routing_priority: 0,
+    }).await.unwrap();
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    let rows = sqlx::query("SELECT route.id, route.upstream_account_id, account.credential_generation, account.updated_at FROM model_routes route JOIN upstream_accounts account ON account.id=route.upstream_account_id WHERE route.tenant_id=$1")
+        .bind(group.tenant_id.to_string()).fetch_all(&pool).await.unwrap();
+    for row in rows {
+        let route: String = row.get("id");
+        let account: String = row.get("upstream_account_id");
+        let generation: i64 = row.get("credential_generation");
+        let revision: i64 = row.get("updated_at");
+        sqlx::query("INSERT INTO model_route_included_provider_groups (tenant_id,model_route_id,provider_group_id,created_at) VALUES ($1,$2,$3,1)")
+            .bind(group.tenant_id.to_string()).bind(route).bind(group.id.to_string()).execute(&pool).await.unwrap();
+        let now = unix_millis();
+        let remaining = if account == fixture.accounts[0].to_string() {
+            0.8
+        } else {
+            0.4
+        };
+        let observation = json!({"account_id":account,"generation":generation,"config_revision":revision,"provider":"http-json","observed_at":now,"valid_until":now+300_000,
+            "windows":[{"id":"summary","period_seconds":604800,"reset_at":null,"reset_is_estimated":false,"remaining_fraction":remaining,"exhausted":false}]});
+        sqlx::query("INSERT INTO upstream_quota_observations (upstream_account_id,tenant_id,credential_generation,config_revision,observation_json,valid_until) VALUES ($1,$2,$3,$4,$5,$6)")
+            .bind(account).bind(group.tenant_id.to_string()).bind(generation).bind(revision).bind(observation.to_string()).bind(now+300_000).execute(&pool).await.unwrap();
+    }
+    (fixture, pool, group.tenant_id, high, low)
+}
+
+#[tokio::test]
+#[ignore = "requires the signed Soonest Reset fixture and optimized gateway binary"]
+async fn remaining_quota_release_gateway_over_http() {
+    let (fixture, pool, tenant_id, high, low) = remaining_quota_fixture().await;
+    let temporary_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = temporary_listener.local_addr().unwrap();
+    drop(temporary_listener);
+    let plugin_path =
+        std::path::PathBuf::from(std::env::var_os("MTC_SOONEST_RESET_PACKAGE").unwrap());
+    let upstream_catalog = format!("{}/catalog", high.uri());
+    let mut gateway =
+        tokio::process::Command::new(std::env::var_os("MTC_RELEASE_GATEWAY_BINARY").unwrap())
+            .args(["serve", "--role", "gateway"])
+            .env("MTC_LISTEN", address.to_string())
+            .env("MTC_DATABASE_URL", &fixture.database_url)
+            .env("MTC_DATABASE_MAX_CONNECTIONS", "8")
+            .env("MTC_KEY_PEPPER", &fixture.state.config.key_pepper)
+            .env(
+                "MTC_SERVICE_TOKEN",
+                "diagnostic-synthetic-service-token-not-a-credential",
+            )
+            .env("MTC_ARCHIVE_BACKEND", "filesystem")
+            .env(
+                "MTC_ARCHIVE_PATH",
+                fixture._directory.path().join("archive"),
+            )
+            .env(
+                "MTC_RESPONSES_REQUEST_SPOOL_PATH",
+                fixture._directory.path().join("request-spool"),
+            )
+            .env("MTC_PLUGIN_DIR", plugin_path.parent().unwrap())
+            .env("MTC_ALLOW_OAUTH_LOOPBACK", "true")
+            .env("MTC_PRICING_MODELS_DEV_URL", &upstream_catalog)
+            .env("MTC_PRICING_LITELLM_URL", &upstream_catalog)
+            .env("MTC_PRICING_OPENROUTER_URL", &upstream_catalog)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start optimized gateway");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let startup = format!("http://{address}/startupz");
+    let chat = format!("http://{address}/v1/chat/completions");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            assert!(
+                gateway.try_wait().unwrap().is_none(),
+                "gateway exited at startup"
+            );
+            if client
+                .get(&startup)
+                .send()
+                .await
+                .is_ok_and(|reply| reply.status().is_success())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("optimized gateway did not start");
+    let send = |session: &'static str| {
+        let (client, chat, fixture) = (&client, &chat, &fixture);
+        async move {
+            let response = client.post(&chat)
+            .bearer_auth(&fixture.key)
+            .header("x-mtc-conversation-id", session)
+            .json(&json!({"model":fixture.model,"messages":[{"role":"user","content":"probe"}],"stream":false}))
+            .send().await.expect("gateway should answer loopback HTTP");
+            let status = response.status();
+            let response: Value = response.json().await.expect("gateway should return JSON");
+            assert_eq!(status, StatusCode::OK, "{response}");
+            response["id"].as_str().unwrap().to_owned()
+        }
+    };
+
+    for _ in 0..4 {
+        assert_eq!(send("one-shared-session").await, "high");
+    }
+    let hour = unix_millis() / 3_600_000;
+    for (account, requests) in [(fixture.accounts[0], 90_i64), (fixture.accounts[1], 10_i64)] {
+        sqlx::query("INSERT INTO group_allocation_usage(tenant_id,account_id,hour_bucket,requests,tokens) VALUES($1,$2,$3,$4,$5) ON CONFLICT(tenant_id,account_id,hour_bucket) DO UPDATE SET requests=excluded.requests,tokens=excluded.tokens")
+            .bind(tenant_id.to_string()).bind(account.to_string()).bind(hour).bind(requests).bind(requests*1000).execute(&pool).await.unwrap();
+    }
+    assert_eq!(send("new-session-after-long-conversation").await, "low");
+    assert_eq!(send("one-shared-session").await, "high");
+    assert_eq!(
+        high.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .count(),
+        5
+    );
+    assert_eq!(low.received_requests().await.unwrap().len(), 1);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            assert!(
+                gateway.try_wait().unwrap().is_none(),
+                "gateway exited after serving requests"
+            );
+            let rows = fixture
+                .state
+                .db
+                .list_requests(fixture.key_id, 7)
+                .await
+                .unwrap();
+            if rows.len() == 6 && rows.iter().all(|row| row.completed_at.is_some()) {
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| row.upstream_account_id == Some(fixture.accounts[0]))
+                        .count(),
+                    5
+                );
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| row.upstream_account_id == Some(fixture.accounts[1]))
+                        .count(),
+                    1
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("all six requests must persist with their selected accounts");
+    assert!(
+        client
+            .get(&startup)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        gateway.try_wait().unwrap().is_none(),
+        "gateway did not survive the contract"
+    );
+    gateway.kill().await.unwrap();
 }

@@ -3,6 +3,10 @@ name: remaining-quota-stack-diagnostic
 on:
   push:
     branches: [diagnostic/remaining-quota-stack-1156]
+    paths-ignore:
+      - .github/workflows/remaining-quota-stack-diagnostic.yml
+      - .github/workflows/remaining-quota-release-http-diagnostic.yml
+      - src/api/proxy/tests/soonest_reset.rs
 
 permissions:
   contents: read
