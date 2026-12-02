@@ -32,6 +32,21 @@ jobs:
         with:
           toolchain: 1.95.0
           components: rustfmt
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: build-tools
+          sparse-checkout: .github/workflow-tools
+          persist-credentials: false
+      - name: Cache exact crate inputs
+        id: crate-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/locked-crates
+          key: arc-operator-crates-v1-${{ hashFiles('Cargo.lock') }}
+      - name: Verify and unpack locked Crates.io archives
+        if: steps.crate-cache.outputs.cache-hit != 'true'
+        run: python3 build-tools/.github/workflow-tools/vendor-locked-crates.py "$RUNNER_TEMP/locked-crates"
       - name: Build exact backport and check Rust types
         run: |
           set -euo pipefail
@@ -41,7 +56,10 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target"
           export CARGO_PROFILE_RELEASE_DEBUG=0
           export CARGO_PROFILE_RELEASE_LTO=false
-          cargo build --locked --release --features experimental-plugin-revisions,plugin-distribution --bin memeloop-token-center
+          cargo build --offline --locked --release \
+            --config 'source.crates-io.replace-with="locked-crates"' \
+            --config "source.locked-crates.directory=\"$RUNNER_TEMP/locked-crates\"" \
+            --features experimental-plugin-revisions,plugin-distribution --bin memeloop-token-center
           mkdir -p "$RUNNER_TEMP/dev-operator-binary"
           install -m 0644 "$CARGO_TARGET_DIR/release/memeloop-token-center" "$RUNNER_TEMP/dev-operator-binary/"
           install -m 0644 "$(gcc -print-file-name=libgcc_s.so.1)" "$(g++ -print-file-name=libstdc++.so.6)" "$RUNNER_TEMP/dev-operator-binary/"
