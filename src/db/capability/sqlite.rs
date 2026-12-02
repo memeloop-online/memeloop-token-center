@@ -181,7 +181,7 @@ impl Database {
         if last.is_some_and(|v| v >= 168) {
             super::exact_import::verify_sqlite(&mut tx).await?;
         }
-        if last == Some(169) {
+        if last.is_some_and(|v| v >= 169) {
             let sql: Option<String> = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='table' AND name='existing_session_archive_anchors'").fetch_optional(&mut *tx).await?;
             let expected =
                 include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql")
@@ -197,7 +197,11 @@ impl Database {
         self.install_schema_track(if last == Some(166) {
             super::SchemaTrack::Linear166
         } else {
-            if last == Some(169) {
+            if last == Some(171) {
+                super::SchemaTrack::Linear171
+            } else if last == Some(170) {
+                super::SchemaTrack::Linear170
+            } else if last == Some(169) {
                 super::SchemaTrack::Linear169
             } else if last == Some(168) {
                 super::SchemaTrack::Linear168
