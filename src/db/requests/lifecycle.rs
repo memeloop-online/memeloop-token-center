@@ -681,7 +681,11 @@ impl Database {
             model_route_id: input.model_route_id,
         };
         insert_request_started_record_in_transaction(&mut transaction, &started, now).await?;
-        insert_request_started_event_in_transaction(&mut transaction, &started, now).await?;
+        if self.legacy163_mode()? {
+            insert_request_started_event_in_transaction(&mut transaction, &started, now).await?;
+        } else {
+            mark_started_event_pending(&mut transaction, &started).await?;
+        }
         transaction.commit().await?;
         Ok(reservation)
     }
@@ -934,10 +938,9 @@ impl Database {
                 })?;
         }
         if !publish_started {
-            sqlx::query("UPDATE request_records SET started_event_pending = 1 WHERE id = $1 AND reservation_id = $2")
-                .bind(started_request.request_id.to_string())
-                .bind(started_request.reservation_id.to_string())
-                .execute(&mut *transaction).await.map_err(|error| admission_failure(input.request_id, "started_obligation", error.into()))?;
+            mark_started_event_pending(&mut transaction, &started_request)
+                .await
+                .map_err(|error| admission_failure(input.request_id, "started_obligation", error))?;
         }
         // No cancellation deadline: only a positively observed COMMIT permits
         // dispatch. Unknown COMMIT returns unavailable, leaving orphan recovery
@@ -2736,6 +2739,18 @@ pub(super) async fn prepare_pending_started_in_transaction(
         .execute(&mut **transaction)
         .await?;
     Ok(prepared)
+}
+
+async fn mark_started_event_pending(
+    transaction: &mut Transaction<'_, Any>,
+    request: &NewRequest,
+) -> Result<(), AppError> {
+    sqlx::query("UPDATE request_records SET started_event_pending = 1 WHERE id = $1 AND reservation_id = $2")
+        .bind(request.request_id.to_string())
+        .bind(request.reservation_id.to_string())
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
 }
 
 async fn insert_request_started_event_in_transaction(

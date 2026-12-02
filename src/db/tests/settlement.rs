@@ -1020,3 +1020,50 @@ async fn settlement_uses_cache_and_service_tier_price_snapshots() {
         "unknown response tiers use snapshot maxima"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires MTC_TEST_POSTGRES_URL"]
+async fn postgres_metered_admission_defers_started_cursor_for_independent_accounts() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("MTC_TEST_POSTGRES_URL");
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect(isolated.url()).await.unwrap();
+    db.migrate().await.unwrap();
+    let pepper = b"metered cursor isolation synthetic pepper";
+    let price = db.upsert_generation_price("cursor-audio", "USD", "second", Decimal::ONE).await.unwrap();
+    let mut keys = Vec::new();
+    for index in 0..2 {
+        let issued = db.create_key(CreateKeyInput {
+            tenant_external_id: format!("metered-cursor-{index}"),
+            principal_external_id: "fixture".into(), alias: "fixture".into(),
+            currency: "USD".into(), policy: KeyPolicy::default(),
+            initial_balance: Decimal::TEN, idempotency_key: None,
+        }, pepper).await.unwrap();
+        keys.push(db.authenticate_key(&issued.key, pepper).await.unwrap());
+    }
+    let mut gate = db.begin_write_transaction().await.unwrap();
+    allocate_request_event_cursor(&mut gate, unix_millis(), &keys[0].tenant_id.to_string(), &keys[0].key_id.to_string(), &Uuid::now_v7().to_string()).await.unwrap();
+    let mut ids = Vec::new();
+    for key in &keys {
+        let id = Uuid::now_v7();
+        tokio::time::timeout(std::time::Duration::from_secs(3), db.start_metered_synchronous_request(StartMeteredSynchronousRequest {
+            request_id: id, key, price: &price, unit_ceiling: 1,
+            protocol: "audio-transcription", model: "cursor-audio", request_object: "metadata-only-json:{}",
+            upstream_account_id: None, model_route_id: None,
+        })).await.expect("history cursor cannot block independent financial admission").unwrap();
+        let pending: i64 = sqlx::query_scalar("SELECT started_event_pending FROM request_records WHERE id=$1").bind(id.to_string()).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(pending, 1);
+        let limits = db.key_limit_snapshot(key.key_id).await.unwrap();
+        assert_eq!(limits.reserved_balance, "1");
+        assert_eq!(limits.available_balance, "9");
+        ids.push(id);
+    }
+    gate.rollback().await.unwrap();
+    db.publish_pending_proxy_started_events().await.unwrap();
+    db.publish_pending_proxy_started_events().await.unwrap();
+    for id in ids {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='started'").bind(id.to_string()).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(count, 1);
+    }
+    db.close().await;
+    isolated.cleanup().await;
+}
