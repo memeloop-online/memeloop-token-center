@@ -1501,6 +1501,27 @@ mod tests {
         assert_eq!(memory.snapshot().0, 0);
     }
 
+    async fn bounded_stage<T>(
+        stage: &str,
+        memory: &ProxyMemoryBudget,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        eprintln!("carrier stage={stage} begin budget={:?}", memory.snapshot());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), future)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "carrier stage={stage} timed out budget={:?}",
+                    memory.snapshot()
+                )
+            });
+        eprintln!(
+            "carrier stage={stage} complete budget={:?}",
+            memory.snapshot()
+        );
+        result
+    }
+
     async fn full_ram_source(memory: Arc<ProxyMemoryBudget>) -> Arc<BodyCarrier> {
         full_ram_source_with_archive(memory, ArchiveStore::memory_for_test()).await
     }
@@ -1509,12 +1530,16 @@ mod tests {
         memory: Arc<ProxyMemoryBudget>,
         archive: ArchiveStore,
     ) -> Arc<BodyCarrier> {
-        let mut source = BodyCarrier::capture(
-            stream::iter([
-                Ok::<_, std::io::Error>(Bytes::from(vec![b'a'; 65536])),
-                Ok(Bytes::from(vec![b'b'; 65536])),
-            ]),
-            CarrierCapture::new(memory, None, key()),
+        let mut source = bounded_stage(
+            "capture",
+            &memory,
+            BodyCarrier::capture(
+                stream::iter([
+                    Ok::<_, std::io::Error>(Bytes::from(vec![b'a'; 65536])),
+                    Ok(Bytes::from(vec![b'b'; 65536])),
+                ]),
+                CarrierCapture::new(memory.clone(), None, key()),
+            ),
         )
         .await
         .unwrap();
@@ -1527,7 +1552,13 @@ mod tests {
         let memory = Arc::new(ProxyMemoryBudget::new(128 * 1024));
         let source = full_ram_source(memory.clone()).await;
         assert_eq!(memory.snapshot().0, 128 * 1024);
-        let bytes = source.read_range(65530, 12).await.unwrap();
+        let bytes = bounded_stage(
+            "source.read_range(65530, 12)",
+            &memory,
+            source.read_range(65530, 12),
+        )
+        .await
+        .unwrap();
         assert_eq!(bytes, b"aaaaaabbbbbb"[..]);
         assert_eq!(source.len(), 128 * 1024);
         drop(bytes);
@@ -1543,8 +1574,18 @@ mod tests {
             ArchiveStore::single_put_memory_transport_for_test(),
         )
         .await;
-        let reader = source.read_range(0, 65536).await.unwrap();
-        assert!(source.offload_one().await.unwrap());
+        let reader = bounded_stage(
+            "source.read_range(0, 65536)",
+            &memory,
+            source.read_range(0, 65536),
+        )
+        .await
+        .unwrap();
+        assert!(
+            bounded_stage("source.offload_one()", &memory, source.offload_one())
+                .await
+                .unwrap()
+        );
         // The segment is now remote, but this old reader still owns its RAM.
         assert_eq!(memory.snapshot().0, 128 * 1024);
         let derived = BodyCarrier::capture(
@@ -1574,11 +1615,23 @@ mod tests {
         .unwrap();
         assert_eq!(memory.snapshot().0, 128 * 1024);
         assert_eq!(
-            derived.read_range(65530, 12).await.unwrap(),
+            bounded_stage(
+                "derived.read_range(65530, 12)",
+                &memory,
+                derived.read_range(65530, 12)
+            )
+            .await
+            .unwrap(),
             b"aaaaaabbbbbb"[..]
         );
         assert_eq!(
-            source.read_range(65530, 12).await.unwrap(),
+            bounded_stage(
+                "source.read_range(65530, 12)",
+                &memory,
+                source.read_range(65530, 12)
+            )
+            .await
+            .unwrap(),
             b"aaaaaabbbbbb"[..]
         );
         drop(derived);
@@ -1594,17 +1647,31 @@ mod tests {
             ArchiveStore::single_put_memory_transport_for_test(),
         )
         .await;
-        assert!(source.offload_one().await.unwrap());
+        assert!(
+            bounded_stage("source.offload_one()", &memory, source.offload_one())
+                .await
+                .unwrap()
+        );
         let external = memory.try_reserve_ingress_bytes(65536).unwrap();
         assert_eq!(memory.snapshot().0, 128 * 1024);
         let mut replay = source.open_stream();
-        let first = replay.next().await.unwrap().unwrap();
+        let first = bounded_stage("replay.next()", &memory, replay.next())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(first, vec![b'a'; 65536]);
         drop(first);
-        let second = replay.next().await.unwrap().unwrap();
+        let second = bounded_stage("replay.next()", &memory, replay.next())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(second, vec![b'b'; 65536]);
         drop(second);
-        assert!(replay.next().await.is_none());
+        assert!(
+            bounded_stage("replay.next()", &memory, replay.next())
+                .await
+                .is_none()
+        );
         drop(replay);
         drop(source);
         drop(external);

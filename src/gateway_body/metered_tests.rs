@@ -213,7 +213,20 @@ async fn metered_text_full_byte_budget_distinguishes_capture_and_materialization
             Ok::<_, Infallible>(bytes::Bytes::from_static(b"{}"))
         }));
         let request = Request::post(path).body(body).unwrap();
-        let result = admit(request, Some(&budget), &spool).await;
+        eprintln!("route={path} admit begin budget={:?}", budget.snapshot());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            admit(request, Some(&budget), &spool),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "route={path} admit timed out polled={} budget={:?}",
+                polled.load(Ordering::Acquire),
+                budget.snapshot()
+            )
+        });
+        eprintln!("route={path} admit complete budget={:?}", budget.snapshot());
         let admitted = result.unwrap();
         assert!(polled.load(Ordering::Acquire));
         let source = admitted
@@ -221,7 +234,17 @@ async fn metered_text_full_byte_budget_distinguishes_capture_and_materialization
             .get::<Arc<request_spool::RequestSpool>>()
             .unwrap()
             .clone();
-        assert_eq!(source.read_all().await.unwrap(), "{}");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), source.read_all())
+                .await
+                .unwrap_or_else(|_| panic!(
+                    "route={path} read_all timed out budget={:?} spool_bytes={}",
+                    budget.snapshot(),
+                    spool.snapshot().used_bytes
+                ))
+                .unwrap(),
+            "{}"
+        );
         assert_eq!(spool.snapshot().active_files, 1);
         assert_eq!(budget.snapshot().0, 16 * 1024 * 1024);
         drop(source);
