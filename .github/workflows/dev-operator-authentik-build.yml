@@ -3,6 +3,15 @@ on:
   push:
     branches: [ops/dev-operator-authentik-gha-build]
   workflow_dispatch:
+    inputs:
+      crate_asset_id:
+        description: GitHub draft asset ID for official Crates.io inputs
+        type: string
+        default: ''
+      crate_tar_sha256:
+        description: SHA-256 of compressed crate archive
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -44,9 +53,28 @@ jobs:
         with:
           path: ${{ runner.temp }}/locked-crates
           key: arc-operator-crates-v1-${{ hashFiles('Cargo.lock') }}
+      - name: Download the verified dependency archive
+        if: steps.crate-cache.outputs.cache-hit != 'true' && inputs.crate_asset_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CRATE_ASSET_ID: ${{ inputs.crate_asset_id }}
+          CRATE_TAR_SHA256: ${{ inputs.crate_tar_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$CRATE_ASSET_ID" =~ ^[0-9]+$ && "$CRATE_TAR_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          # Use same-repo Actions token only for the trusted GitHub API. Curl
+          # does not forward authorization to the release asset CDN.
+          curl --fail --silent --show-error --location --retry 3 \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header 'Accept: application/octet-stream' \
+            --output "$RUNNER_TEMP/locked-crates.tgz" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$CRATE_ASSET_ID"
+          echo "$CRATE_TAR_SHA256  $RUNNER_TEMP/locked-crates.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/crate-archives"
+          tar xf "$RUNNER_TEMP/locked-crates.tgz" -C "$RUNNER_TEMP/crate-archives"
       - name: Verify and unpack locked Crates.io archives
         if: steps.crate-cache.outputs.cache-hit != 'true'
-        run: python3 build-tools/.github/workflow-tools/vendor-locked-crates.py "$RUNNER_TEMP/locked-crates"
+        run: python3 build-tools/.github/workflow-tools/vendor-locked-crates.py "$RUNNER_TEMP/locked-crates" "$RUNNER_TEMP/crate-archives"
       - name: Build exact backport and check Rust types
         run: |
           set -euo pipefail
