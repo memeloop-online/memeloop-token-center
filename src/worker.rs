@@ -245,6 +245,10 @@ pub async fn run_for_role_until_shutdown(
     shutdown: watch::Receiver<bool>,
     oauth_shutdown: watch::Receiver<bool>,
 ) {
+    if role == crate::config::RuntimeRole::PluginCollector {
+        run_plugin_collector_until_shutdown(state, shutdown).await;
+        return;
+    }
     let delivery = async {
         run_periodic(Duration::from_secs(1), shutdown.clone(), || {
             state.upstream_quota.oauth_rejections.flush(&state)
@@ -773,6 +777,37 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         roles,
         OAuthRefreshRoles {
             roles: oauth_refresh_roles,
+            stop: oauth_stop,
+            shutdown: oauth_shutdown,
+            grace: OAUTH_REFRESH_SHUTDOWN_GRACE,
+        },
+        role_stop,
+        shutdown,
+        SHUTDOWN_GRACE,
+        blocking_tasks,
+    )
+    .await;
+}
+
+/// Dedicated collector uses the same refresh, lease, retry and bounded shutdown
+/// machinery as the combined worker, without starting other producers.
+async fn run_plugin_collector_until_shutdown(state: AppState, shutdown: watch::Receiver<bool>) {
+    let (role_stop, role_shutdown) = watch::channel(false);
+    let (oauth_stop, oauth_shutdown) = watch::channel(false);
+    let blocking_tasks = BlockingTasks::new();
+    let collector_blocking = blocking_tasks.clone();
+    let mut roles = JoinSet::new();
+    roles.spawn(async move {
+        run_periodic(PLUGIN_SERVICE_DATA_INTERVAL, role_shutdown.clone(), || {
+            refresh_plugin_service_data(&state, &role_shutdown, &collector_blocking)
+        })
+        .await;
+        "plugin_service_data"
+    });
+    supervise_roles_with_early_oauth_shutdown(
+        roles,
+        OAuthRefreshRoles {
+            roles: JoinSet::new(),
             stop: oauth_stop,
             shutdown: oauth_shutdown,
             grace: OAUTH_REFRESH_SHUTDOWN_GRACE,
@@ -2407,5 +2442,79 @@ mod tests {
         assert!(state.metrics.render(&RuntimeMetrics::default()).contains(
             "memeloop_token_center_background_projections_total{queue=\"metered_usage\",outcome=\"completed\"} 1"
         ));
+    }
+}
+
+#[cfg(test)]
+mod plugin_collector_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dedicated_plugin_collector_persists_synthetic_component_snapshot_and_stops() {
+        use crate::plugin::service_data::tests::{service_data_component, service_data_manifest};
+        let directory = tempfile::tempdir().unwrap();
+        let plugins = directory.path().join("plugins");
+        let package = plugins.join("service-data-fixture");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("collector.wasm"), service_data_component(0, 0)).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            serde_json::to_vec(&service_data_manifest()).unwrap(),
+        )
+        .unwrap();
+        let mut config = crate::config::Config::for_test(format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("collector.db").display()
+        ));
+        config.plugin_dir = Some(plugins.display().to_string());
+        let state = Box::pin(AppState::initialize_for_role(
+            config,
+            crate::config::RuntimeRole::PluginCollector,
+        ))
+        .await
+        .unwrap();
+        let pinned = state.clone().pin_application_plugins().await.unwrap();
+        let revision = pinned.application_plugin_revision().unwrap_or(0);
+        let target = pinned.plugins.service_data_targets().unwrap().remove(0);
+        let (stop, shutdown) = watch::channel(false);
+        let (_oauth_stop, oauth_shutdown) = watch::channel(false);
+        let task = tokio::spawn(Box::pin(run_for_role_until_shutdown(
+            state.clone(),
+            crate::config::RuntimeRole::PluginCollector,
+            shutdown,
+            oauth_shutdown,
+        )));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let snapshot = state
+                    .db
+                    .plugin_service_data_snapshot(
+                        revision,
+                        &target.plugin_id,
+                        &target.endpoint.id,
+                        &target.endpoint_revision,
+                    )
+                    .await
+                    .unwrap();
+                if let Some(snapshot) = snapshot {
+                    if let Some(data) = snapshot.data_json {
+                        assert_eq!(
+                            serde_json::from_str::<serde_json::Value>(&data).unwrap()["status"],
+                            "healthy"
+                        );
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!task.is_finished());
+        stop.send(true).unwrap();
+        tokio::time::timeout(SHUTDOWN_GRACE + Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

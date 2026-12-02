@@ -132,6 +132,8 @@ pub enum RuntimeRole {
     Gateway,
     Control,
     Worker,
+    /// Refresh persisted generic plugin service data only.
+    PluginCollector,
     #[default]
     All,
 }

@@ -252,7 +252,9 @@ impl AppState {
         let roles = match runtime_role {
             Some(config::RuntimeRole::Gateway) => vec![db::capability::CapabilityRole::Gateway],
             Some(config::RuntimeRole::Control) => vec![db::capability::CapabilityRole::Control],
-            Some(config::RuntimeRole::Worker) => vec![db::capability::CapabilityRole::Worker],
+            Some(config::RuntimeRole::Worker | config::RuntimeRole::PluginCollector) => {
+                vec![db::capability::CapabilityRole::Worker]
+            }
             Some(config::RuntimeRole::All) => vec![
                 db::capability::CapabilityRole::Gateway,
                 db::capability::CapabilityRole::Control,

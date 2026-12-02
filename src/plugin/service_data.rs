@@ -536,7 +536,7 @@ fn service_data_guest_error_code(error: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use serde_json::json;
@@ -584,7 +584,7 @@ mod tests {
         }
     }
 
-    fn service_data_component(collect_work: u32, normalize_work: u32) -> Vec<u8> {
+    pub(crate) fn service_data_component(collect_work: u32, normalize_work: u32) -> Vec<u8> {
         let source = r#"(module
               (type $log (func (param i32 i32 i32 i32)))
               (type $kv-get (func (param i32 i32 i32)))
@@ -666,7 +666,7 @@ mod tests {
             .expect("encode service data component")
     }
 
-    fn service_data_manifest() -> Value {
+    pub(crate) fn service_data_manifest() -> Value {
         json!({
             "id": "service-data-fixture",
             "version": "1.0.0",
