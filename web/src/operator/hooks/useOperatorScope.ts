@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef } from 'react';
+import { useEffect, useReducer, useRef, useState } from 'react';
 import { ApiError, api, apiDiagnosticMessage } from '../../api';
 import { loadAllControlPages } from '../../controlListPages';
 import {
@@ -18,6 +18,8 @@ import { useI18n } from '../../i18n';
 import type { TenantView } from '../../types';
 import { isOrdinaryClientCredential } from '../clientCredentialGuidance';
 import { messageOf } from '../scope/operatorShared';
+
+const browserSession = "mtc:authentik-browser";
 
 type ScopeStatus =
   | { kind: 'disconnected' }
@@ -110,6 +112,8 @@ function reducer(state: ScopeState, action: ScopeAction): ScopeState {
 
 export function useOperatorScope() {
   const { t } = useI18n();
+  const [unified, setUnified] = useState<boolean>();
+  const [modeUnavailable, setModeUnavailable] = useState(false);
   const [state, dispatch] = useReducer(reducer, undefined, initialState);
   const stateRef = useRef(state);
   const sequence = useRef(0);
@@ -127,6 +131,7 @@ export function useOperatorScope() {
   }
 
   function ownsRememberedIdentity(identity: ScopeState): boolean {
+    if (identity.credential === browserSession) return true;
     return readRememberedCredential('operator') === (identity.remembered ? identity.credential : '')
       && readOperatorLoginCycle() === identity.loginCycle;
   }
@@ -164,7 +169,7 @@ export function useOperatorScope() {
       // Honor the tenant the user selected while this read was in flight;
       // the snapshot from the request start must not roll their choice back.
       const tenant = tenantForCredential(tenants, stateRef.current.tenant || before.tenant);
-      rememberCredential('operator', candidate);
+      if (candidate !== browserSession) rememberCredential('operator', candidate);
       rememberOperatorTenant(tenant);
       const loginCycle = readRememberedCredential('operator') === candidate ? ensureOperatorLoginCycle() : undefined;
       dispatch({ type: 'authenticated', credential: candidate, tenants, tenant, loginCycle, remembered: readRememberedCredential('operator') === candidate });
@@ -176,7 +181,7 @@ export function useOperatorScope() {
       // stay; only the candidate's own failure is reported.
       const replacement = before.validated && Boolean(before.credential) && candidate !== before.credential;
       if (reason instanceof ApiError && reason.status === 401) {
-        const message = isOrdinaryClientCredential(candidate)
+        const message = candidate === browserSession ? t('operator.sessionExpired') : isOrdinaryClientCredential(candidate)
           ? t('operator.clientKeyRejected')
           : messageOf(reason, t('common.connectionFailed'));
         // Only a definitive 401 against the active identity (including an
@@ -199,7 +204,7 @@ export function useOperatorScope() {
       // but no longer authorize pages or streams. An unproven candidate is
       // dropped and never promoted.
       if (reason instanceof ApiError && reason.status === 403) {
-        const message = messageOf(reason, t('common.connectionFailed'));
+        const message = candidate === browserSession ? t('operator.sessionNotLinked') : messageOf(reason, t('common.connectionFailed'));
         if (replacement) {
           dispatch({ type: 'authentication-failed', message, outcome: 'session-kept' });
           return;
@@ -221,10 +226,38 @@ export function useOperatorScope() {
   }
 
   useEffect(() => {
-    if (state.credential && state.status.kind === 'authenticating') {
-      void authenticate(state.credential);
-    }
-    // The remembered credential is intentionally attempted once on mount.
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const response = await fetch('/ui-assets/operator-login-mode', {
+          signal: controller.signal,
+          cache: 'no-store',
+          credentials: 'same-origin',
+          redirect: 'error',
+        });
+        // An older server or a legacy installation need not serve this route.
+        const legacy = response.status === 404;
+        if (!response.ok && !legacy) throw new Error('Unavailable');
+        const settings = legacy ? { unified: false } : await response.json();
+        if (typeof settings.unified !== 'boolean') throw new Error('Invalid configuration');
+        if (controller.signal.aborted) return;
+        setUnified(settings.unified);
+        if (settings.unified) {
+          clearRememberedCredential('operator');
+          dispatch({ type: 'clear' });
+          // Reducers update on the next render; discard a legacy identity
+          // before evaluating the new browser session.
+          stateRef.current = initialState();
+          await authenticate(browserSession);
+        } else if (stateRef.current.credential && stateRef.current.status.kind === 'authenticating') {
+          await authenticate(stateRef.current.credential);
+        }
+      } catch {
+        if (!controller.signal.aborted) setModeUnavailable(true);
+      }
+    })();
+    return () => controller.abort();
+    // Read the login method once when opening the management console.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -308,6 +341,8 @@ export function useOperatorScope() {
 
   return {
     ...state,
+    unified,
+    modeUnavailable,
     activeCredential,
     loginCycle: state.validated && state.status.kind === 'ready' && state.tenants.some((tenant) => tenant.external_id === state.tenant)
       ? state.loginCycle : undefined,

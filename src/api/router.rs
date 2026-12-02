@@ -21,7 +21,20 @@ pub fn router_for_role(mut state: AppState, role: RuntimeRole) -> Router {
         application = application.route("/metrics", get(prometheus_metrics));
     }
     if matches!(role, RuntimeRole::Control | RuntimeRole::All) {
-        application = application.route("/version", get(version));
+        application = application
+            .route("/version", get(version))
+            .route(
+                "/ui-assets/operator-login-mode",
+                get(super::operator_identity::mode),
+            )
+            .route(
+                "/internal/v1/operator/identity-link",
+                put(super::operator_identity::link),
+            )
+            .route(
+                "/internal/v1/operator/identity-link/{subject}",
+                axum::routing::delete(super::operator_identity::unlink),
+            );
         if state.config.runtime_profiling_enabled {
             application =
                 application.route("/internal/v1/diagnostics/runtime", get(runtime_diagnostics));
