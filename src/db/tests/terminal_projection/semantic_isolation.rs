@@ -416,6 +416,11 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
         .await
         .unwrap()
         .with_archive(archive);
+    // A new worker must verify the persisted schema before applying its ACK.
+    database
+        .verify_capabilities(crate::db::capability::CapabilityRole::Worker)
+        .await
+        .unwrap();
     sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_expires_at = 0 WHERE request_id = $1")
         .bind(request_id.to_string()).execute(&database.pool).await.unwrap();
     let owner = Uuid::now_v7();
