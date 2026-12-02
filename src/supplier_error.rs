@@ -217,13 +217,25 @@ fn collect_inline_authorization(text: &str, secrets: &mut Vec<String>) {
             if !scheme.eq_ignore_ascii_case("bearer") && !scheme.eq_ignore_ascii_case("basic") {
                 continue;
             }
-            let credential = rest[split..]
-                .trim_start()
-                .split(|c: char| {
-                    c.is_whitespace() || matches!(c, ';' | ',' | '\"' | '\'' | '<' | '>')
+            // RFC token68: punctuation surrounding a quoted diagnostic is
+            // not part of the credential. Padding is allowed only at its end.
+            let value = rest[split..].trim_start();
+            let body_len = value
+                .bytes()
+                .take_while(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
                 })
-                .next()
-                .unwrap_or_default();
+                .count();
+            let padding_len = value[body_len..]
+                .bytes()
+                .take_while(|byte| *byte == b'=')
+                .count();
+            let credential = if body_len == 0 {
+                ""
+            } else {
+                &value[..body_len + padding_len]
+            };
             if !credential.is_empty() {
                 secrets.push(credential.to_owned());
             }
@@ -525,6 +537,30 @@ mod tests {
 
 #[cfg(test)]
 mod inline_auth_tests {
+    #[test]
+    fn surrounded_token68_is_redacted_from_every_echo() {
+        for (scheme, secret) in [("Bearer", "abc123-._~+/=="), ("Basic", "YWJjMTIz==")] {
+            for (left, right) in [("(", ")"), ("[", "]"), ("{", "}")] {
+                let source = serde_json::json!({"error":{
+                    "code":"unknown_provider_code",
+                    "message":format!("capacity {left}Authorization: {scheme} {secret}{right}; retry later"),
+                    "extension":{"echo":secret,"explanation":"ordinary explanation"}
+                }});
+                let original = source.clone();
+                let projected = super::upstream_error_value(&source);
+                let text = projected.to_string();
+                assert!(!text.contains(secret), "{scheme} {left}{right}");
+                assert!(text.contains("retry later"));
+                assert!(text.contains("ordinary explanation"));
+                assert_eq!(source, original);
+                assert_eq!(
+                    projected["mtc_provider_details"]["error"]["extension"]["echo"],
+                    "[redacted]"
+                );
+            }
+        }
+    }
+
     #[test]
     fn message_only_credentials_are_removed_from_all_projections_without_changing_source() {
         for code in ["server_overloaded", "unknown_provider_code"] {
