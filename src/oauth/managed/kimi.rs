@@ -126,9 +126,7 @@ pub(crate) fn native_import_config() -> Value {
 }
 
 fn rfc3339_millis(value: &str) -> Result<i64, AppError> {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .map(|timestamp| timestamp.timestamp_millis())
-        .map_err(|_| invalid())
+    crate::db::parse_rfc3339_millis(value).ok_or_else(invalid)
 }
 
 pub(crate) fn validate_credential(credential: &UpstreamCredential) -> Result<(), AppError> {
@@ -440,14 +438,7 @@ mod tests {
             credential.adapter_state().unwrap()["device_id"],
             "native-fixture-device"
         );
-        assert_eq!(
-            credential.expires_at(),
-            Some(
-                chrono::DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z")
-                    .unwrap()
-                    .timestamp_millis()
-            )
-        );
+        assert_eq!(credential.expires_at(), Some(4_070_908_800_000));
         assert_eq!(native_import_config()["base_url"], BASE_URL);
         assert_eq!(
             credential.proxy(),

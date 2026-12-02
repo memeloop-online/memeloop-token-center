@@ -6,7 +6,7 @@ import { parse } from 'yaml';
 import { contains, occurrences, read, repository, run } from './contract-helpers.ts';
 
 type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, unknown> };
-type WorkflowJob = { if?: string; needs?: string | string[]; steps?: WorkflowStep[]; uses?: string; with?: Record<string, unknown> };
+type WorkflowJob = { if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
 type Workflow = {
   on?: Record<string, unknown>;
   concurrency?: { group?: string; 'cancel-in-progress'?: boolean | string };
@@ -170,11 +170,31 @@ test('release contains only runtime images and no retired migration delivery sur
   const assemblyDownload = releaseInputAssembly?.steps?.find((step) => step.uses?.startsWith('actions/download-artifact@'));
   assert.equal(assemblyDownload?.with?.name, 'memory-binary-${{ github.sha }}');
   assert.equal(assemblyDownload?.with?.path, '${{ runner.temp }}/release-service-input');
-  const assemblyBuild = releaseInputAssembly?.steps?.find((step) => step.uses?.startsWith('docker/build-push-action@'));
+  const assemblySteps = releaseInputAssembly?.steps ?? [];
+  const buildIndex = assemblySteps.findIndex((step) => step.uses?.startsWith('docker/build-push-action@'));
+  const inputVerificationIndex = assemblySteps.findIndex((step) => step.run === 'node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/release-service-input" "$GITHUB_SHA"');
+  assert.ok(assemblyDownload && assemblySteps.indexOf(assemblyDownload) < inputVerificationIndex && inputVerificationIndex < buildIndex);
+  assert.equal(assemblySteps[inputVerificationIndex]?.if, undefined);
+  const assemblyBuild = assemblySteps[buildIndex];
   assert.equal(assemblyBuild?.with?.file, '${{ matrix.dockerfile }}');
-  assert.equal(assemblyBuild?.with?.outputs, 'type=cacheonly');
+  assert.equal(assemblyBuild?.with?.load, true);
+  const localTag = 'release-license-contract:${{ matrix.cache_scope }}';
+  assert.equal(assemblyBuild?.with?.tags, localTag);
+  assert.equal(assemblyBuild?.with?.push, undefined);
+  assert.equal(assemblyBuild?.with?.outputs, undefined);
   assert.match(String(assemblyBuild?.with?.['build-contexts']), /^release-input=\$\{\{ runner\.temp \}\}\/release-service-input\s*$/);
-  assert.match(JSON.stringify((releaseInputAssembly as unknown as { strategy?: unknown })?.strategy), /Dockerfile\.plugin-installer\.release/);
+  assert.deepEqual(releaseInputAssembly?.strategy?.matrix?.include, [
+    { dockerfile: 'Dockerfile.release', cache_scope: 'service' },
+    { dockerfile: 'Dockerfile.plugin-installer.release', cache_scope: 'plugin-installer' },
+  ]);
+  const assemblyVerification = assemblySteps[buildIndex + 1];
+  assert.equal(assemblyVerification?.name, 'Verify licenses in the final image filesystem');
+  assert.equal(assemblyVerification?.if, undefined);
+  assert.equal(assemblyVerification?.env?.IMAGE, localTag);
+  const verification = assemblyVerification?.run ?? '';
+  assert.match(verification, /container=\$\(docker create "\$IMAGE"\)/);
+  assert.ok(verification.includes('docker cp "$container:/usr/share/licenses/memeloop-token-center/third-party/." "$RUNNER_TEMP/final-licenses"'));
+  assert.match(verification, /for name in object_store-LICENSE object_store-NOTICE humantime-duration-LICENSE-APACHE humantime-duration-LICENSE-MIT; do\s+test -s "\$RUNNER_TEMP\/final-licenses\/\$name"\s+cmp "\$RUNNER_TEMP\/release-service-input\/third-party-licenses\/\$name" "\$RUNNER_TEMP\/final-licenses\/\$name"\s+done/);
   for (const jobName of ['repository-security', 'dependency-security', 'api-contract', 'packaging']) {
     assert.equal(parsed.jobs?.[jobName]?.if, undefined, `${jobName} must remain unconditional`);
   }

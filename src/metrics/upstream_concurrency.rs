@@ -124,7 +124,7 @@ impl Observer {
                 let Some(cache) = cache.upgrade() else {
                     return;
                 };
-                let now = chrono::Utc::now().timestamp_millis();
+                let now = crate::db::unix_millis();
                 let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
                 cache.last_attempt_at = Some(now);
                 match result {
@@ -170,8 +170,7 @@ impl Observer {
         let visible = |id: &str| tenant.is_none_or(|tenant| tenant == id);
         let latest = cache.history.back();
         let stale = latest.is_none_or(|point| {
-            chrono::Utc::now().timestamp_millis() - point.observed_at
-                > (INTERVAL_SECONDS * 2 * 1000) as i64
+            crate::db::unix_millis() - point.observed_at > (INTERVAL_SECONDS * 2 * 1000) as i64
         });
         let mut keys = BTreeMap::<SeriesKey, usize>::new();
         let mut history_series_truncated = false;
@@ -249,7 +248,7 @@ impl Observer {
             "metadata_gaps": {"missing_egress_samples": missing_egress, "invalid_egress_samples": invalid_egress, "missing_account_samples": missing_account},
             "contract_version": "upstream_concurrency_v1",
             "scope": "shared_database_operational_leases_and_generation_states",
-            "generated_at": chrono::Utc::now().timestamp_millis(),
+            "generated_at": crate::db::unix_millis(),
             "observed_at": latest.map(|point| point.observed_at),
             "last_attempt_at": cache.last_attempt_at, "last_error_at": cache.last_error_at,
             "stale": stale,
@@ -285,7 +284,7 @@ mod tests {
             "request_owner_live_lease".into(),
         );
         observer.cache.lock().unwrap().history.push_back(Point {
-            observed_at: chrono::Utc::now().timestamp_millis(),
+            observed_at: crate::db::unix_millis(),
             truncated: false,
             counts: BTreeMap::from([(first.clone(), 2), (second, 5)]),
         });
