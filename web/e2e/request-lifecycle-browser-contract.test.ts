@@ -3,9 +3,9 @@ import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { chromium } from 'playwright';
+import { chromium, type Locator } from 'playwright';
 import { createServer } from 'vite';
-declare global { interface Window { requestLifecycleFixture: { observe: () => void; finish: () => void; settle: (cost: string, kind: 'finished' | 'projected' | 'archive_bound') => void; replay: () => void; hold: () => void; release: () => void; switchScope: () => void; filter: () => void; failQuery: () => void; failNextQuery: () => void; held: boolean; queryHeld: boolean; queryCalls: number; detailCalls: number; scopeCommits: { scope: string; drawers: number }[] }; } }
+declare global { interface Window { requestLifecycleFixture: { recordedEvent: (kind: 'finished' | 'started' | 'archive_bound') => void; observationReads: { requestId: string | null; tenant: string | null; authorization: string | null }[]; observe: () => void; finish: () => void; settle: (cost: string, kind: 'finished' | 'projected' | 'archive_bound') => void; replay: () => void; hold: () => void; release: () => void; switchScope: () => void; filter: () => void; failQuery: () => void; failNextQuery: () => void; held: boolean; queryHeld: boolean; queryCalls: number; detailCalls: number; scopeCommits: { scope: string; drawers: number }[] }; } }
 
 test('low-volume terminal events reconcile operational money without opening details or overflowing', { timeout: 45_000 }, async (context) => {
   if (!existsSync(chromium.executablePath())) {
@@ -717,5 +717,73 @@ test('request read freshness advances only for successful current result reads',
     assert.equal(await page.evaluate(() => window.requestLifecycleFixture.queryCalls), filteredQueries);
     await page.getByRole('button', { name: 'Refresh filtered results', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('[data-request-read-freshness] time')?.getAttribute('datetime') === new Date(2_000_000_030_000).toISOString());
+  } finally { await browser.close(); await server.close(); }
+});
+
+
+test('one request retains terminal usage, session, exit and TPS across sparse events and a late REST response', { timeout: 45_000 }, async context => {
+  if (!existsSync(chromium.executablePath())) {
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required');
+    context.skip('Chromium is not installed'); return;
+  }
+  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/request-lifecycle.html?quiet-background-help&same-id-observation`);
+    const row = page.locator('tr[data-request-id="request-a"]');
+    await row.locator('[data-outcome="running"]').waitFor();
+    assert.match(await row.locator('[data-rate="generation"]').innerText(), /Generation TPS\s+—/);
+    await row.locator('.request-session-cell').filter({ hasText: 'Recorded session' }).waitFor();
+    assert.equal(await row.locator('.request-egress-line').innerText(), 'Recorded exit');
+    await page.evaluate(() => window.requestLifecycleFixture.hold());
+    await row.locator('.table-action').click();
+    await page.waitForFunction(() => window.requestLifecycleFixture.held);
+    await page.evaluate(() => window.requestLifecycleFixture.recordedEvent('finished'));
+    const drawer = page.getByRole('dialog', { name: 'model-a' });
+    await drawer.locator('[data-outcome="completed"]').waitFor();
+    async function fields(surface: Locator) {
+      return {
+        status: await surface.locator('.request-outcome').innerText(),
+        tokens: await surface.locator('.request-token-total').getAttribute('aria-label'),
+        session: await surface.locator('.request-session-cell, .request-detail-session').innerText(),
+        exit: await surface.locator('.request-egress-line').innerText(),
+        generation: await surface.locator('[data-rate="generation"]').innerText(),
+        average: await surface.locator('[data-rate="average"]').innerText(),
+      };
+    }
+    const terminalRow = await fields(row);
+    const terminalDrawer = await fields(drawer);
+    for (const value of [terminalRow, terminalDrawer]) {
+      assert.match(value.status, /Completed.*200/s);
+      assert.match(value.tokens ?? '', /Input tokens: 100.*Output tokens: 20/s);
+      assert.match(value.session, /Recorded session/);
+      assert.equal(value.exit, 'Recorded exit');
+      assert.match(value.generation, /Generation TPS\s+20(?:\.0+)?$/);
+      assert.match(value.average, /Average TPS\s+10(?:\.0+)?$/);
+    }
+    async function flushPublishedRender() {
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    }
+    for (const kind of ['started', 'archive_bound'] as const) {
+      await page.evaluate(kind => window.requestLifecycleFixture.recordedEvent(kind), kind);
+      await page.locator(`[data-request-fixture-revision="${kind === 'started' ? 2 : 3}"]`).waitFor();
+      await flushPublishedRender();
+      assert.deepEqual(await fields(row), terminalRow, `${kind} cannot regress the same terminal row`);
+      assert.deepEqual(await fields(drawer), terminalDrawer, `${kind} cannot erase the opened detail`);
+    }
+    await page.evaluate(() => window.requestLifecycleFixture.release());
+    await page.waitForFunction(() => !window.requestLifecycleFixture.held);
+    await flushPublishedRender();
+    assert.deepEqual(await fields(row), terminalRow, 'the late active REST snapshot cannot regress the terminal row');
+    assert.deepEqual(await fields(drawer), terminalDrawer, 'the late active REST snapshot cannot replace the current detail');
+    const reads = await page.evaluate(() => window.requestLifecycleFixture.observationReads);
+    assert.ok(reads.some(read => read.requestId === null), 'the initial list uses REST');
+    assert.ok(reads.filter(read => read.requestId === 'request-a').length >= 2, 'the held old detail and terminal detail both reached the real page reader');
+    assert.ok(reads.every(read => read.tenant === 'tenant-a' && read.authorization === 'Bearer fixture-token' && (read.requestId === null || read.requestId === 'request-a')), 'every list/detail read keeps the same synthetic tenant, identity and request');
+    assert.equal(await drawer.locator('.request-technical-details').count(), 0, 'the flow never opens request or response bodies');
   } finally { await browser.close(); await server.close(); }
 });
