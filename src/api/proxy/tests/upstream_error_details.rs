@@ -591,11 +591,15 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
 #[tokio::test]
 async fn supplier_overload_sse_after_http_200_has_safe_record_and_detail_without_replay_or_success()
 {
-    for (label, suffix) in [("overload-eof", ""), ("overload-done", "data: [DONE]\n\n")] {
+    for (label, code, suffix) in [
+        ("overload-eof", "server_is_overloaded", ""),
+        ("overload-done", "server_is_overloaded", "data: [DONE]\n\n"),
+        ("overload-observation-alias", "server_overloaded", ""),
+    ] {
         let upstream = MockServer::start().await;
         let event = json!({"error": {
             "type": "server_error",
-            "code": "server_is_overloaded",
+            "code": code,
             "message": "at capacity; Authorization: Bearer private-token-canary; private-body-canary",
             "debug": "private-debug-canary"
         }});
@@ -622,7 +626,7 @@ async fn supplier_overload_sse_after_http_200_has_safe_record_and_detail_without
             .await
             .unwrap();
         let delivered = String::from_utf8(body.to_vec()).unwrap();
-        assert!(delivered.contains("server_is_overloaded"));
+        assert!(delivered.contains(code));
         assert!(delivered.contains("private-token-canary"));
         assert!(delivered.contains("private-body-canary"));
         // The shared projection preserves provider details; this diagnostic
@@ -722,6 +726,7 @@ fn exact_overload_evidence_requires_structured_code_not_message_or_alias() {
         json!({"error":{"message":"server_is_overloaded"}}),
         json!({"error":{"type":"server_is_overloaded"}}),
         json!({"error":{"code":"slow_down"}}),
+        json!({"error":{"code":"server_overloaded"}}),
         json!({"error":{"code":"server_is_overloaded_suffix"}}),
         json!({"error":{"code":"server_is_overloaded","message":"Quota exhausted"}}),
     ] {

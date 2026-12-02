@@ -142,6 +142,7 @@ fn sanitizer_preserves_client_recovery_codes_and_original_provider_details() {
         "bio_policy",
         "server_is_overloaded",
         "slow_down",
+        "server_overloaded",
         "rate_limit_exceeded",
     ] {
         for event_type in ["response.failed", "response.error", "error"] {
