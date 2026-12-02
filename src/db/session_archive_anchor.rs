@@ -7,12 +7,14 @@ const VERIFIED_ROWS: &str = "FROM existing_session_archive_anchors a
     JOIN conversation_clusters c ON c.id=a.cluster_id AND c.tenant_id=a.tenant_id AND c.principal_id=a.principal_id
     JOIN key_records k ON k.id=a.key_id AND k.tenant_id=a.tenant_id AND k.principal_id=a.principal_id";
 
-pub(crate) struct ExistingSessionActivation {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExistingSessionActivation {
     pub intent: Uuid,
     pub observation: Uuid,
     pub principal: Uuid,
     pub created_at: i64,
-    pub scope: SessionContextScope,
+    pub(crate) scope: SessionContextScope,
     pub publication: SemanticPublication,
 }
 
@@ -26,23 +28,23 @@ impl Database {
         if self.schema_track.get() != Some(&capability::SchemaTrack::Linear169) {
             return Ok(None);
         }
-        let Some(leaf) = scope.leaf.as_deref() else {
-            return Ok(None);
-        };
         let sql = format!(
-            "SELECT a.publication_json {VERIFIED_ROWS} WHERE a.request_id=$1 AND a.cluster_id=$2 AND a.tenant_id=$3 AND a.key_id=$4 AND a.leaf_node_hash=$5"
+            "SELECT (SELECT a.publication_json {VERIFIED_ROWS} WHERE a.request_id=enrolled.request_id AND a.cluster_id=$2 AND a.tenant_id=$3 AND a.key_id=$4 AND a.leaf_node_hash=$5) AS verified FROM existing_session_archive_anchors enrolled WHERE enrolled.request_id=$1"
         );
-        let wire: Option<String> = sqlx::query_scalar(&sql)
+        let row = sqlx::query(&sql)
             .bind(scope.request_id.to_string())
             .bind(scope.session_id.to_string())
             .bind(scope.tenant_id.to_string())
             .bind(scope.key_id.to_string())
-            .bind(leaf)
+            .bind(scope.leaf.as_deref())
             .fetch_optional(&self.pool)
             .await?;
-        let Some(wire) = wire else {
+        let Some(row) = row else {
             return Ok(None);
         };
+        let wire = row
+            .try_get::<Option<String>, _>("verified")?
+            .ok_or(AppError::NotFound)?;
         let p: SemanticPublication = serde_json::from_str(&wire)
             .map_err(|_| AppError::storage("invalid_session_archive_anchor"))?;
         if p.request_id != scope.request_id || p.tenant_id != scope.tenant_id {
@@ -51,12 +53,15 @@ impl Database {
         Ok(Some(p))
     }
 
-    pub(crate) async fn activate_existing_session_archive(
+    pub async fn activate_existing_session_archive(
         &self,
         a: &ExistingSessionActivation,
     ) -> Result<(), AppError> {
         let scope = &a.scope;
         let mismatch = || AppError::Conflict("existing session archive identity changed".into());
+        if self.schema_track.get() != Some(&capability::SchemaTrack::Linear169) {
+            return Err(mismatch());
+        }
         let leaf = scope.leaf.as_deref().ok_or_else(mismatch)?;
         if scope.tenant_id != a.publication.tenant_id
             || scope.request_id != a.publication.request_id

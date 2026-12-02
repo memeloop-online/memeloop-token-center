@@ -371,7 +371,7 @@ async fn canonical_http_fields_match_training_and_keep_occurrence_scope() {
         StatusCode::BAD_REQUEST
     );
     manifest.revision = 2;
-    state
+    let fixed = state
         .archive
         .publish_semantic_manifest(&manifest)
         .await
@@ -382,4 +382,57 @@ async fn canonical_http_fields_match_training_and_keep_occurrence_scope() {
             .status(),
         StatusCode::CONFLICT
     );
+    let scope = state
+        .db
+        .session_context_scope(None, Some(key.tenant_id), key.key_id, session, request)
+        .await
+        .unwrap();
+    let pool = sqlx::AnyPool::connect(&state.config.database_url)
+        .await
+        .unwrap();
+    let (observation, created_at): (String, i64) =
+        sqlx::query_as("SELECT id,created_at FROM conversation_observations WHERE request_id=$1")
+            .bind(request.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let activation = crate::db::ExistingSessionActivation {
+        intent: Uuid::now_v7(),
+        observation: observation.parse().unwrap(),
+        principal: key.principal_id,
+        created_at,
+        scope,
+        publication: fixed,
+    };
+    state
+        .db
+        .activate_existing_session_archive(&activation)
+        .await
+        .unwrap();
+    state
+        .db
+        .activate_existing_session_archive(&activation)
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&state, &path, &issued.key).await.status(),
+        StatusCode::OK
+    );
+    manifest.revision = 3;
+    state
+        .archive
+        .publish_semantic_manifest(&manifest)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE conversation_observations SET leaf_node_hash=NULL WHERE request_id=$1")
+        .bind(request.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    for stale in [path.clone(), format!("{path}?parts_cursor={token}")] {
+        assert_eq!(
+            get(&state, &stale, &issued.key).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
 }
