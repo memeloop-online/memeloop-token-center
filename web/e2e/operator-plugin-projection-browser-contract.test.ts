@@ -17,6 +17,7 @@ test('real Operator route authenticates projection reads and discards prior tena
     const calls: Array<{ tenant: string | null; authorization: string | undefined }> = [];
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
+    await page.route('**/ui-assets/operator-login-mode', route => route.fulfill({ json: { unified: false } }));
     await page.route('**/internal/v1/**', async (route) => {
       const url = new URL(route.request().url());
       if (url.pathname === '/internal/v1/tenants') return route.fulfill({ json: [{ external_id: 'alpha' }, { external_id: 'beta' }] });

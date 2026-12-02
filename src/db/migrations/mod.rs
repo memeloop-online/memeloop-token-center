@@ -899,8 +899,18 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 169,
+        name: "existing_session_archive_anchor",
+        sql: include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql"),
+    },
+    Migration {
+        version: 170,
         name: "operator_identity_links",
-        sql: include_str!("../../../migrations/common/0169_operator_identity_links.sql"),
+        sql: include_str!("../../../migrations/common/0170_operator_identity_links.sql"),
+    },
+    Migration {
+        version: 171,
+        name: "operator_browser_sessions",
+        sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
     },
 ];
 
@@ -1767,8 +1777,18 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 169,
+        name: "existing_session_archive_anchor",
+        sql: include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql"),
+    },
+    Migration {
+        version: 170,
         name: "operator_identity_links",
-        sql: include_str!("../../../migrations/common/0169_operator_identity_links.sql"),
+        sql: include_str!("../../../migrations/common/0170_operator_identity_links.sql"),
+    },
+    Migration {
+        version: 171,
+        name: "operator_browser_sessions",
+        sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
     },
 ];
 
@@ -1946,7 +1966,7 @@ impl Database {
                 ));
             }
         } else {
-            self.install_schema_track(super::capability::SchemaTrack::Linear169)?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear171)?;
         }
         Ok(())
     }

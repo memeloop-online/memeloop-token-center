@@ -94,6 +94,7 @@ test('an installed runtime module renders without rebuilding MTC and failures st
         }`,
       });
     });
+    await page.route('**/ui-assets/operator-login-mode', route => route.fulfill({ json: { unified: false } }));
     await page.route('**/internal/v1/**', async (route) => {
       const url = new URL(route.request().url());
       if (url.pathname === '/internal/v1/tenants') return route.fulfill({ json: [{ external_id: 'alpha' }] });

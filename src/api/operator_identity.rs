@@ -1,50 +1,10 @@
 use super::*;
 
 const SESSION_MARKER: &str = "mtc:authentik-browser";
-const UID_HEADER: &str = "x-authentik-uid";
 
-struct AuthentikOperator {
-    origin: url::Url,
-    outpost: url::Url,
-    issuer: url::Url,
-}
-
-impl AuthentikOperator {
-    fn configured() -> Option<Self> {
-        let origin = url::Url::parse(&std::env::var("MTC_OPERATOR_ORIGIN").ok()?).ok()?;
-        let outpost =
-            url::Url::parse(&std::env::var("MTC_OPERATOR_AUTHENTIK_OUTPOST").ok()?).ok()?;
-        let issuer = url::Url::parse(&std::env::var("MTC_OPERATOR_AUTHENTIK_ISSUER").ok()?).ok()?;
-        if origin.scheme() != "https"
-            || origin.host_str().is_none()
-            || origin.path() != "/"
-            || origin.query().is_some()
-            || origin.fragment().is_some()
-            || !origin.username().is_empty()
-            || origin.password().is_some()
-            || !matches!(outpost.scheme(), "https" | "http")
-            || outpost.host_str().is_none()
-            || !outpost.username().is_empty()
-            || outpost.password().is_some()
-            || outpost.path() != "/outpost.goauthentik.io/auth/traefik"
-            || outpost.query().is_some()
-            || outpost.fragment().is_some()
-            || issuer.scheme() != "https"
-            || issuer.host_str().is_none()
-            || !issuer.username().is_empty()
-            || issuer.password().is_some()
-            || issuer.query().is_some()
-            || issuer.fragment().is_some()
-        {
-            return None;
-        }
-        Some(Self {
-            origin,
-            outpost,
-            issuer,
-        })
-    }
-}
+mod oidc;
+use oidc::OidcConfig as AuthentikOperator;
+pub(super) use oidc::{callback, login, logout};
 
 pub(super) fn is_session_marker(value: &str) -> bool {
     value == SESSION_MARKER
@@ -65,7 +25,7 @@ fn only_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn valid_uid(uid: &str) -> bool {
-    uid.len() == 64 && uid.bytes().all(|byte| byte.is_ascii_hexdigit())
+    !uid.is_empty() && uid.len() <= 255 && !uid.chars().any(char::is_control)
 }
 
 pub(super) async fn authenticate(
@@ -73,63 +33,30 @@ pub(super) async fn authenticate(
     state: &AppState,
 ) -> Result<AuthenticatedService, AppError> {
     let config = AuthentikOperator::configured().ok_or(AppError::Unauthorized)?;
-    let origin = config.origin.origin().ascii_serialization();
-    if !browser_request(headers, &origin)
+    if !browser_request(headers, &config.origin.origin().ascii_serialization())
         || !state
             .service_auth_role
             .is_some_and(RuntimeRole::serves_control)
     {
         return Err(AppError::Unauthorized);
     }
-    let cookie = only_header(headers, "cookie")
-        .filter(|value| !value.is_empty() && value.len() <= 12_288)
-        .ok_or(AppError::Unauthorized)?;
-    // This client only calls the configured, trusted outpost. Never follow a
-    // redirect or forward application bearer credentials, supplied host, or
-    // identity headers.
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    let client = if let Some(client) = CLIENT.get() {
-        client
-    } else {
-        let initialized = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .map_err(|_| AppError::internal("operator_outpost_client"))?;
-        CLIENT.get_or_init(|| initialized)
-    };
-    let response = client
-        .get(config.outpost)
-        .header(header::COOKIE, cookie)
-        .header("X-Forwarded-Proto", "https")
-        .header("X-Forwarded-Host", origin.trim_start_matches("https://"))
-        .header("X-Forwarded-Uri", "/operator")
-        .header("X-Forwarded-Method", "GET")
-        .send()
-        .await
-        .map_err(|_| AppError::internal("operator_outpost_unavailable"))?;
-    if !response.status().is_success() {
-        return Err(AppError::Unauthorized);
-    }
-    let subject = only_header(response.headers(), UID_HEADER)
-        .filter(|uid| valid_uid(uid))
-        .ok_or(AppError::Unauthorized)?;
-    state
-        .db
-        .authenticate_operator_identity(config.issuer.as_str(), subject)
-        .await
+    oidc::authenticate(headers, state, &config).await
+}
+
+fn has_login_settings(present: impl Fn(&str) -> bool) -> bool {
+    [
+        "MTC_OPERATOR_ORIGIN",
+        "MTC_OPERATOR_OIDC_CLIENT_ID",
+        "MTC_OPERATOR_OIDC_CLIENT_SECRET",
+        "MTC_OPERATOR_OIDC_ISSUER",
+    ]
+    .iter()
+    .any(|name| present(name))
 }
 
 pub(super) async fn mode() -> Response {
     let unified = AuthentikOperator::configured().is_some();
-    let has_settings = [
-        "MTC_OPERATOR_ORIGIN",
-        "MTC_OPERATOR_AUTHENTIK_OUTPOST",
-        "MTC_OPERATOR_AUTHENTIK_ISSUER",
-    ]
-    .iter()
-    .any(|name| std::env::var_os(name).is_some());
+    let has_settings = has_login_settings(|name| std::env::var_os(name).is_some());
     let status = if has_settings && !unified {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
@@ -202,6 +129,13 @@ pub(super) async fn unlink(
 mod tests {
     use super::*;
 
+    #[test]
+    fn secret_only_configuration_is_not_legacy() {
+        assert!(has_login_settings(
+            |name| name == "MTC_OPERATOR_OIDC_CLIENT_SECRET"
+        ));
+        assert!(!has_login_settings(|_| false));
+    }
     #[test]
     fn accepts_only_same_origin_browser_fetch_metadata() {
         let origin = "https://operator.example.test";

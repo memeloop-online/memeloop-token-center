@@ -29,7 +29,32 @@ jobs:
       version_tag: ${{ steps.release.outputs.version_tag }}
       is_version_tag: ${{ steps.release.outputs.is_version_tag }}
     steps:
+      - name: Check out scope files on the production runner
+        if: runner.environment == 'self-hosted'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 2 || 1 }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.toml
+            /scripts/ci/detect-expensive-ci-scopes.ts
+            /scripts/ci/resolve-release-metadata.ts
+      - name: Fetch the exact pre-push commit if missing
+        if: runner.environment == 'self-hosted' && github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$BEFORE" != 0000000000000000000000000000000000000000 ]] &&
+             ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            # Shallow checkout normally already has the first parent. Fetch only
+            # the exact event base for batched pushes. The scope check fails closed.
+            if ! timeout 120s git -c protocol.version=2 fetch --no-tags --no-recurse-submodules --filter=blob:none --depth=1 origin "$BEFORE"; then
+              echo "::warning::Could not fetch the exact pre-push commit; scope detection will use full coverage if it cannot verify the range."
+            fi
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: runner.environment != 'self-hosted'
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -271,7 +296,9 @@ jobs:
           # product lock. Exercise the upstream tests in a standalone copy.
           mkdir -p "$RUNNER_TEMP/object-store-vectors"
           cp -R vendor/object_store vendor/duration-compat "$RUNNER_TEMP/object-store-vectors/"
-          cargo test --manifest-path "$RUNNER_TEMP/object-store-vectors/duration-compat/Cargo.toml"
+          duration_manifest="$RUNNER_TEMP/object-store-vectors/duration-compat/Cargo.toml"
+          cargo generate-lockfile --offline --manifest-path "$duration_manifest"
+          cargo test --locked --offline --manifest-path "$duration_manifest"
           manifest="$RUNNER_TEMP/object-store-vectors/object_store/Cargo.toml"
           cargo generate-lockfile --manifest-path "$manifest"
           cargo test --locked --manifest-path "$manifest" --features aws --lib aws::credential::tests::test_sign_with_
@@ -715,7 +742,7 @@ jobs:
                 DROP TABLE exact_import_receipts;
                 DROP TABLE request_identity_claims;'
             fi
-            sql "BEGIN; $import168_undo"'
+            sql "BEGIN; DROP TABLE operator_browser_sessions; DROP TABLE operator_identity_links; DROP TABLE existing_session_archive_anchors; $import168_undo"'
               DROP INDEX session_routing_terminals_key_pair_idx;
               ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session;
               ALTER TABLE session_routing_terminals DROP COLUMN key_pair_signal;
@@ -783,7 +810,7 @@ jobs:
           retention-days: 30
 
   api-contract:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'k3s-staging-runner' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

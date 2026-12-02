@@ -376,11 +376,12 @@ impl Database {
         // Identity links are deliberately non-overwriting. An administrator
         // must revoke the old link explicitly before binding a different person.
         let result = sqlx::query(
-            "INSERT INTO operator_identity_links(issuer, subject, service_principal_id) SELECT $1, $2, id FROM service_principals WHERE id = $3 AND status = 'active' ON CONFLICT DO NOTHING",
+            "INSERT INTO operator_identity_links(issuer, subject, service_principal_id, link_id) SELECT $1, $2, id, $4 FROM service_principals WHERE id = $3 AND status = 'active' ON CONFLICT DO NOTHING",
         )
         .bind(issuer)
         .bind(subject)
         .bind(principal.to_string())
+        .bind(Uuid::now_v7().to_string())
         .execute(&self.pool)
         .await?;
         if result.rows_affected() == 0 {

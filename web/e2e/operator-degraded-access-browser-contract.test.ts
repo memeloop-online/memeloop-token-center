@@ -9,7 +9,9 @@ import { operatorFixturePlugin } from './support/navigation-fixture-server.js';
 
 declare global {
   interface Window {
+    degradedStartup?: { unified: boolean; modeUnavailable: boolean };
     degradedFixture: { calls: string[]; mode: 'ok' | 'outage' | 'forbidden' | 'management-denied' };
+    degradedOidc: { logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; logoutResponses: number; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void };
   }
 }
 
@@ -229,4 +231,170 @@ test('an unproven candidate is never promoted or stored on a definitive rejectio
     await browser.close();
     await server.close();
   }
+});
+
+
+test('unified sign-in requires a click and an unavailable session read offers retry', { timeout: 60_000 }, async (context) => {
+  const executablePath = await requireChromium(context);
+  if (!executablePath) return;
+  const { server, browser, page, port } = await openFixture(executablePath);
+  try {
+    let loginGets = 0;
+    await page.route('**/operator/auth/login', async route => {
+      assert.equal(route.request().method(), 'GET');
+      assert.equal(new URL(route.request().url()).origin, `http://127.0.0.1:${port}`);
+      loginGets += 1;
+      await route.fulfill({ contentType: 'text/html', body: '<h1>Synthetic identity sign-in</h1>' });
+    });
+    await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1&session=anonymous`);
+    const login = page.getByRole('link', { name: 'Sign in', exact: true });
+    await login.waitFor();
+    assert.equal(loginGets, 0);
+    assert.equal(await login.getAttribute('href'), '/operator/auth/login');
+    assert.equal(await page.getByText('This account does not have access to the admin center.', { exact: false }).count(), 0, 'anonymous 401 cannot imply an unbound identity');
+    await login.click();
+    await page.getByRole('heading', { name: 'Synthetic identity sign-in' }).waitFor();
+    assert.equal(loginGets, 1);
+    await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1&mode=outage`);
+    const fault = page.getByRole('alert').filter({ hasText: 'temporarily unavailable' });
+    await fault.waitFor();
+    assert.equal(await page.getByRole('link', { name: 'Sign in', exact: true }).count(), 0);
+    await setMode(page, 'ok');
+    await fault.getByRole('button', { name: 'Retry', exact: true }).click();
+    await page.locator('.tenant-list').waitFor();
+    assert.equal(loginGets, 1, 'retry revalidates without redirecting to sign-in');
+    // Server login configuration stays fixed when the app canonicalizes the URL.
+    await page.addInitScript(() => { window.degradedStartup = { unified: true, modeUnavailable: true }; });
+    const unavailableUrl = `${fixtureUrl(port, 'tenants')}&unified=1&login-mode=unavailable`;
+    await page.goto(unavailableUrl);
+    const retryConfiguration = page.getByRole('button', { name: 'Retry sign-in', exact: true });
+    await retryConfiguration.waitFor();
+    assert.equal(await retryConfiguration.count(), 1);
+    assert.equal(await page.locator('[aria-busy="true"]').count(), 0, 'a completed configuration failure is no longer a pending authentication read');
+    await page.waitForFunction(() => [...document.querySelectorAll('[data-page-loading-announcement]')].every(node => !node.textContent?.trim()));
+    assert.equal(await page.getByRole('link', { name: 'Sign in', exact: true }).count(), 0, 'unknown login configuration cannot infer an anonymous session');
+    await page.waitForURL(`http://127.0.0.1:${port}/operator?view=tenants`);
+    const retryUrl = page.url();
+    await retryConfiguration.focus();
+    await Promise.all([page.waitForNavigation({ waitUntil: 'domcontentloaded' }), page.keyboard.press('Enter')]);
+    await retryConfiguration.waitFor();
+    assert.equal(page.url(), retryUrl, 'keyboard retry reloads the canonical page without an authentication redirect');
+    assert.equal(loginGets, 1);
+  } finally { await browser.close(); await server.close(); }
+});
+
+test('unified sign-out is single-flight and freezes same-session refresh until 204 clears drafts', { timeout: 60_000 }, async (context) => {
+  const executablePath = await requireChromium(context);
+  if (!executablePath) return;
+  const { server, browser, page, port } = await openFixture(executablePath);
+  try {
+    await page.goto(`${fixtureUrl(port, 'system-settings')}&unified=1`);
+    await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Sign out', exact: true }).count(), 1, 'settings renders the common sign-out exactly once');
+    await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1`);
+    await page.locator('.tenant-list').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Sign out', exact: true }).count(), 1, 'ordinary management pages also expose sign-out exactly once');
+    await page.getByLabel('Tenant ID', { exact: true }).fill('sign-out-draft');
+    const baseline = (await fixtureCalls(page)).filter(call => call.startsWith('GET /internal/v1/tenants ')).length;
+    await page.evaluate(() => { window.degradedOidc.deferLogout = true; });
+    const signOut = page.getByRole('button', { name: 'Sign out', exact: true });
+    await signOut.evaluate(button => { (button as HTMLButtonElement).click(); (button as HTMLButtonElement).click(); });
+    await page.waitForFunction(() => window.degradedOidc.logoutRequests.length === 1);
+    assert.equal(await signOut.isDisabled(), true);
+    await archiveTenant(page, 'north');
+    await tenantRow(page, 'north').waitFor({ state: 'detached' });
+    assert.equal((await fixtureCalls(page)).filter(call => call.startsWith('GET /internal/v1/tenants ')).length, baseline, 'same-identity refresh cannot supersede the pending sign-out');
+    assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), 'sign-out-draft');
+    assert.deepEqual(await page.evaluate(() => window.degradedOidc.logoutRequests), [{ method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', authorization: false }]);
+    await page.evaluate(() => window.degradedOidc.releaseLogout(204));
+    await page.getByRole('link', { name: 'Sign in', exact: true }).waitFor();
+    assert.equal(await page.locator('.tenant-manager').count(), 0);
+    assert.equal(await page.getByLabel('Tenant ID', { exact: true }).count(), 0);
+    assert.equal(await savedCredential(page), null);
+  } finally { await browser.close(); await server.close(); }
+});
+
+test('failed sign-out keeps the validated page and draft and allows retry', { timeout: 60_000 }, async (context) => {
+  const executablePath = await requireChromium(context);
+  if (!executablePath) return;
+  const { server, browser, page, port } = await openFixture(executablePath);
+  try {
+    for (const failure of ['http', 'network'] as const) {
+      await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1`);
+      await page.locator('.tenant-list').waitFor();
+      await page.getByLabel('Tenant ID', { exact: true }).fill('retained-draft');
+      await page.evaluate(mode => { window.degradedOidc.failLogout = mode === 'http'; window.degradedOidc.networkLogout = mode === 'network'; }, failure);
+      const signOut = page.getByRole('button', { name: 'Sign out', exact: true });
+      await signOut.click();
+      await page.getByRole('alert').filter({ hasText: 'Could not sign out. Try again.' }).waitFor();
+      assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), 'retained-draft');
+      assert.equal(await page.getByRole('link', { name: 'Sign in', exact: true }).count(), 0);
+      assert.equal(await signOut.isEnabled(), true);
+      await page.evaluate(() => { window.degradedOidc.failLogout = false; window.degradedOidc.networkLogout = false; });
+      await signOut.click();
+      await page.getByRole('link', { name: 'Sign in', exact: true }).waitFor();
+      assert.equal(await page.locator('.tenant-manager').count(), 0);
+      assert.equal(await page.evaluate(() => window.degradedOidc.logoutRequests.length), 2);
+    }
+  } finally { await browser.close(); await server.close(); }
+});
+
+test('same-session retry stays disabled during sign-out and cannot discard its successful 204', { timeout: 60_000 }, async (context) => {
+  const executablePath = await requireChromium(context);
+  if (!executablePath) return;
+  const { server, browser, page, port } = await openFixture(executablePath);
+  try {
+    await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1`);
+    await page.locator('.tenant-list').waitFor();
+    await page.getByLabel('Tenant ID', { exact: true }).fill('same-session-draft');
+    await setMode(page, 'outage');
+    await archiveTenant(page, 'north');
+    const fault = page.getByRole('alert').filter({ hasText: 'temporarily unavailable' });
+    await fault.waitFor();
+    const baseline = (await fixtureCalls(page)).filter(call => call.startsWith('GET /internal/v1/tenants ')).length;
+    await page.evaluate(() => { window.degradedOidc.deferLogout = true; });
+    await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+    await page.waitForFunction(() => window.degradedOidc.logoutRequests.length === 1);
+    const retry = fault.getByRole('button', { name: 'Retry', exact: true });
+    assert.equal(await retry.isDisabled(), true);
+    await setMode(page, 'ok');
+    await retry.evaluate(button => (button as HTMLButtonElement).click());
+    assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), 'same-session-draft');
+    await page.evaluate(() => window.degradedOidc.releaseLogout(204));
+    await page.getByRole('link', { name: 'Sign in', exact: true }).waitFor();
+    assert.equal((await fixtureCalls(page)).filter(call => call.startsWith('GET /internal/v1/tenants ')).length, baseline, 'same-session retry does not issue tenant discovery while sign-out owns the session');
+    assert.equal(await page.locator('.tenant-manager').count(), 0);
+    assert.equal(await page.getByLabel('Tenant ID', { exact: true }).count(), 0);
+    assert.equal(await page.evaluate(() => window.degradedOidc.logoutRequests.length), 1);
+  } finally { await browser.close(); await server.close(); }
+});
+
+test('a late sign-out response from an unmounted console cannot clear a replacement browser session', { timeout: 60_000 }, async (context) => {
+  const executablePath = await requireChromium(context);
+  if (!executablePath) return;
+  const { server, browser, page, port } = await openFixture(executablePath);
+  try {
+    await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1`);
+    await page.locator('.tenant-list').waitFor();
+    await setMode(page, 'outage');
+    await archiveTenant(page, 'north');
+    const fault = page.getByRole('alert').filter({ hasText: 'temporarily unavailable' });
+    await fault.waitFor();
+    await page.evaluate(() => { window.degradedOidc.deferLogout = true; });
+    const signOut = page.getByRole('button', { name: 'Sign out', exact: true });
+    await signOut.click();
+    await page.waitForFunction(() => window.degradedOidc.logoutRequests.length === 1);
+    await setMode(page, 'ok');
+    await page.evaluate(() => window.degradedOidc.replaceSession());
+    await tenantRow(page, 'replacement').waitFor();
+    await page.evaluate(() => window.degradedOidc.releaseLogout(204));
+    await page.waitForFunction(() => window.degradedOidc.logoutResponses === 1);
+    await page.waitForFunction(() => {
+      const button = [...document.querySelectorAll('button')].find(value => value.textContent === 'Sign out');
+      return button && !button.disabled;
+    });
+    assert.equal(await page.locator('.tenant-manager').count(), 1);
+    await tenantRow(page, 'replacement').waitFor();
+    assert.equal(await page.getByRole('link', { name: 'Sign in', exact: true }).count(), 0);
+  } finally { await browser.close(); await server.close(); }
 });

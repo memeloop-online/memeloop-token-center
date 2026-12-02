@@ -40,6 +40,7 @@ function response(status: number) {
 window.fetch = async (input, init) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, location.origin);
   const path = url.pathname;
+  if (path === '/ui-assets/operator-login-mode') return Response.json({ unified: false });
   if (path !== '/internal/v1/tenants') throw new Error(`Unexpected fixture request ${path}`);
   fixture.calls++;
   fixture.pageCalls.push({ cursor: url.searchParams.get('after_external_id'), token: new Headers(init?.headers).get('Authorization'), signal: init?.signal ?? null });
