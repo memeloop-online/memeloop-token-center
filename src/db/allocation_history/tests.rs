@@ -28,6 +28,23 @@ fn snapshot(
     }
 }
 
+// Model the exact durable delivery consumed by the public ACK path.
+async fn deliver(db: &Database, snapshots: &[HistorySnapshot]) {
+    for value in snapshots {
+        sqlx::query("INSERT INTO request_history_export (revision,source,request_id,tenant_id,key_id,created_at,snapshot) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+            .bind(value.revision).bind(&value.identity.source)
+            .bind(value.identity.request_id.to_string()).bind(value.identity.tenant_id.to_string())
+            .bind(value.identity.key_id.to_string()).bind(value.identity.created_at)
+            .bind(serde_json::to_string(value).unwrap()).execute(&db.pool).await.unwrap();
+        assert_eq!(
+            db.history_acknowledge_count(std::slice::from_ref(value))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+}
+
 async fn register(db: &Database, tenant: Uuid, now: i64, scanned: i64) {
     sqlx::query("UPDATE request_history_state SET mode='clickhouse' WHERE id=1")
         .execute(&db.pool)
@@ -79,9 +96,14 @@ async fn exercise_coverage(url: &str) {
     let original = snapshot(tenant, request, a, now, 1);
     let mut pending = snapshot(tenant, unfinished, a, now, 2);
     pending.read_model = json!({});
-    db.history_acknowledge(&[original.clone(), pending.clone()])
-        .await
-        .unwrap();
+    assert_eq!(
+        db.history_acknowledge_count(&[original.clone()])
+            .await
+            .unwrap(),
+        0,
+        "an unqueued snapshot cannot publish an allocation contribution"
+    );
+    deliver(&db, &[original.clone(), pending.clone()]).await;
     db.apply_allocation_history(tenant, "fixture", now)
         .await
         .unwrap();
@@ -106,6 +128,7 @@ async fn exercise_coverage(url: &str) {
     correction.revision = 3;
     correction.read_model["fact"]["upstream_account_id"] = json!(b);
     correction.read_model["fact"]["output_tokens"] = json!(16);
+    deliver(&db, std::slice::from_ref(&correction)).await;
     db.history_acknowledge(&[correction.clone(), original.clone(), correction.clone()])
         .await
         .unwrap();
@@ -171,9 +194,7 @@ async fn exercise_coverage(url: &str) {
     generation.identity.source = "generation".into();
     let mut other = snapshot(Uuid::now_v7(), Uuid::now_v7(), b, now, 7);
     other.identity.source = "archive".into();
-    db.history_acknowledge(&[deleted, generation, pending, other])
-        .await
-        .unwrap();
+    deliver(&db, &[deleted, generation, pending, other]).await;
     renew(&db, tenant, now).await;
     db.apply_allocation_history(tenant, "fixture", now)
         .await
@@ -235,9 +256,7 @@ async fn exercise_coverage(url: &str) {
         .await
         .unwrap()
     );
-    db.history_acknowledge(&[snapshot(switch_tenant, switch_request, b, now, 100)])
-        .await
-        .unwrap();
+    deliver(&db, &[snapshot(switch_tenant, switch_request, b, now, 100)]).await;
     sqlx::query("UPDATE request_history_state SET mode='shadow' WHERE id=1")
         .execute(&db.pool)
         .await
@@ -286,7 +305,7 @@ async fn exercise_coverage(url: &str) {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    db.history_acknowledge(&low).await.unwrap();
+    deliver(&db, &low).await;
     assert!(
         db.apply_allocation_history(paged, "fixture", now)
             .await
@@ -305,7 +324,7 @@ async fn exercise_coverage(url: &str) {
     assert!(!paged_counts.contains_key(&a.to_string()));
     assert_eq!(paged_counts.get(&b.to_string()), Some(&(1, 20)));
     high.identity.source = "generation".into();
-    db.history_acknowledge(&[high]).await.unwrap();
+    deliver(&db, &[high]).await;
     renew(&db, paged, now).await;
     db.apply_allocation_history(paged, "fixture", now)
         .await
@@ -316,9 +335,7 @@ async fn exercise_coverage(url: &str) {
         "source is part of the contribution identity"
     );
     let skipped = Uuid::now_v7();
-    db.history_acknowledge(&[snapshot(skipped, Uuid::now_v7(), a, now, 1)])
-        .await
-        .unwrap();
+    deliver(&db, &[snapshot(skipped, Uuid::now_v7(), a, now, 1)]).await;
     let skipped_receipts: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM group_allocation_history_receipts WHERE tenant_id=$1",
     )
