@@ -663,6 +663,7 @@ impl CarrierCaptureInput {
         }
     }
 
+    #[cfg(test)]
     async fn append(&mut self, bytes: Bytes) -> std::io::Result<()> {
         self.flush_offer()
             .map_err(|_| std::io::Error::other("capture closed"))?;
@@ -730,7 +731,7 @@ struct CaptureQueueMemory {
     _local_metrics: Option<crate::metrics::MemoryUsageGuard>,
     _archive_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     reservation: Option<Arc<crate::gateway_body::memory::ProxyMemoryReservation>>,
-    workspace: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
+    _workspace: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
 }
 
 impl Drop for CaptureQueueMemory {
@@ -860,6 +861,7 @@ impl ResponseArchiveProducer {
         Self::admit_target(state, identity, CaptureTarget::Response)
     }
 
+    #[cfg(test)]
     pub(crate) fn admit_target(
         state: &AppState,
         identity: ArchiveSpoolIdentity,
@@ -938,7 +940,7 @@ impl ResponseArchiveProducer {
         let queue_memory = Arc::new(CaptureQueueMemory {
             _local_metrics: None,
             reservation: memory,
-            workspace: None,
+            _workspace: None,
             _archive_permit: archive_permit,
         });
         let (source, source_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -1051,8 +1053,8 @@ impl ResponseArchiveProducer {
 
     /// Hand each chunk to the shared carrier without an archive-admission gate.
     /// Storage is needed only when real RAM credit cannot retain the source.
+    #[cfg(test)]
     pub(crate) async fn append_with_backpressure(&mut self, chunk: Bytes) -> bool {
-        #[cfg(test)]
         if take_append_failure_for_test(&self.state) {
             self.abandon("injected_append_failure");
             return false;
@@ -1467,7 +1469,7 @@ async fn response_upload_workspace(state: &AppState) -> Result<Arc<CaptureQueueM
                     _local_metrics: None,
                     _archive_permit: Some(permit),
                     reservation: None,
-                    workspace: Some(workspace),
+                    _workspace: Some(workspace),
                 }));
             }
             Err(tokio::sync::TryAcquireError::Closed) => {
