@@ -638,7 +638,7 @@ async fn supplier_overload_sse_after_http_200_has_safe_record_and_detail_without
             .unwrap();
         let delivered = String::from_utf8(body.to_vec()).unwrap();
         assert!(delivered.contains(code));
-        assert!(delivered.contains("private-token-canary"));
+        assert!(!delivered.contains("private-token-canary"));
         assert!(delivered.contains("private-body-canary"));
         // The shared projection preserves provider details; this diagnostic
         // must not introduce a different client error projection.

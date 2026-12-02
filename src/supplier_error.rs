@@ -199,6 +199,38 @@ fn credential_key(key: &str) -> bool {
         || normalized.starts_with("xgoog")
 }
 
+fn collect_inline_authorization(text: &str, secrets: &mut Vec<String>) {
+    let lower = text.to_ascii_lowercase();
+    for header in ["authorization:", "proxy-authorization:"] {
+        for (start, _) in lower.match_indices(header) {
+            if start > 0
+                && (lower.as_bytes()[start - 1].is_ascii_alphanumeric()
+                    || lower.as_bytes()[start - 1] == b'-')
+            {
+                continue;
+            }
+            let rest = text[start + header.len()..].trim_start();
+            let Some(split) = rest.find(char::is_whitespace) else {
+                continue;
+            };
+            let scheme = &rest[..split];
+            if !scheme.eq_ignore_ascii_case("bearer") && !scheme.eq_ignore_ascii_case("basic") {
+                continue;
+            }
+            let credential = rest[split..]
+                .trim_start()
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, ';' | ',' | '\"' | '\'' | '<' | '>')
+                })
+                .next()
+                .unwrap_or_default();
+            if !credential.is_empty() {
+                secrets.push(credential.to_owned());
+            }
+        }
+    }
+}
+
 fn collect_credentials(value: &serde_json::Value, secrets: &mut Vec<String>) {
     match value {
         serde_json::Value::Object(fields) => {
@@ -230,6 +262,7 @@ fn collect_credentials(value: &serde_json::Value, secrets: &mut Vec<String>) {
             }
         }
         serde_json::Value::String(text) => {
+            collect_inline_authorization(text, secrets);
             if let Ok(parsed) = url::Url::parse(text) {
                 if matches!(parsed.scheme(), "http" | "https") {
                     if let Some(password) = parsed.password().filter(|v| !v.is_empty()) {
@@ -487,5 +520,31 @@ mod tests {
         let error = upstream_error_value(&value);
         assert_eq!(error["code"], "context_length_exceeded");
         assert_eq!(error["message"], "Quota exhausted");
+    }
+}
+
+#[cfg(test)]
+mod inline_auth_tests {
+    #[test]
+    fn message_only_credentials_are_removed_from_all_projections_without_changing_source() {
+        for code in ["server_overloaded", "unknown_provider_code"] {
+            for header in [
+                "Authorization: Bearer synthetic-bearer",
+                "Proxy-Authorization: Basic c3ludGhldGlj",
+                "authorization: bearer other-secret",
+            ] {
+                let source = serde_json::json!({"error":{"code":code,"message":format!("capacity; {header}; please retry later"),"extension":"ordinary explanation"}});
+                let original = source.clone();
+                let projected = super::upstream_error_value(&source);
+                let text = projected.to_string();
+                for secret in ["synthetic-bearer", "c3ludGhldGlj", "other-secret"] {
+                    assert!(!text.contains(secret));
+                }
+                assert!(text.contains("please retry later"));
+                assert!(text.contains("ordinary explanation"));
+                assert_eq!(source, original);
+                assert_eq!(projected["mtc_provider_code"], code);
+            }
+        }
     }
 }

@@ -173,12 +173,30 @@ fn sanitizer_preserves_client_recovery_codes_and_original_provider_details() {
             let payload: Value = serde_json::from_slice(&data.unwrap()).unwrap();
             assert_eq!(payload["type"], "response.failed");
             assert_eq!(payload["response"]["status"], "failed");
-            assert_eq!(payload["response"]["error"]["code"], code);
+            assert_eq!(
+                payload["response"]["error"]["code"],
+                crate::supplier_error::SafeReason::from_code(code)
+                    .unwrap()
+                    .code()
+            );
             assert!(payload.pointer("/response/id").is_none());
             let text = String::from_utf8(output).unwrap();
-            assert!(text.contains("secret-token"));
-            assert!(text.contains("Authorization"));
-            assert_eq!(payload["response"]["error"]["mtc_provider_details"], event);
+            assert!(!text.contains("secret-token"));
+            assert!(!text.contains("provider-secret"));
+            assert!(text.contains("secret-param"));
+            assert_eq!(payload["response"]["error"]["mtc_provider_code"], code);
+            let mut expected = event.clone();
+            let error = if event_type == "error" {
+                &mut expected["error"]
+            } else {
+                &mut expected["response"]["error"]
+            };
+            error.as_object_mut().unwrap().remove("token");
+            error["message"] = serde_json::json!("Authorization: Bearer [redacted]");
+            assert_eq!(
+                payload["response"]["error"]["mtc_provider_details"],
+                expected
+            );
         }
     }
 }
