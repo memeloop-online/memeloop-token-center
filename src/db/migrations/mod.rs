@@ -897,7 +897,14 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         name: "exact_import_receipt",
         sql: include_str!("../../../migrations/sqlite/0168_exact_import_receipt.sql"),
     },
+    EXISTING_SESSION_ANCHOR,
 ];
+
+const EXISTING_SESSION_ANCHOR: Migration = Migration {
+    version: 169,
+    name: "existing_session_archive_anchor",
+    sql: include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql"),
+};
 
 pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1760,6 +1767,7 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         name: "exact_import_receipt",
         sql: include_str!("../../../migrations/postgres/0168_exact_import_receipt.sql"),
     },
+    EXISTING_SESSION_ANCHOR,
 ];
 
 pub(super) async fn validate_started_capability(
@@ -1936,7 +1944,7 @@ impl Database {
                 ));
             }
         } else {
-            self.install_schema_track(super::capability::SchemaTrack::Linear168)?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear169)?;
         }
         Ok(())
     }
