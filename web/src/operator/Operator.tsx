@@ -302,7 +302,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
     <Button appearance="secondary" onClick={() => window.location.reload()}>{t('operator.retrySignIn')}</Button>
   ) : scope.unified && scope.validated ? (
     <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>
-  ) : scope.unified && !scope.authenticating ? (
+  ) : scope.unified && (scope.status.kind === 'disconnected' || scope.status.kind === 'failed') ? (
     <Button as="a" appearance="secondary" href="/operator/auth/login">{t('operator.signIn')}</Button>
   ) : null;
 

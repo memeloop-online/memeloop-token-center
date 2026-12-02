@@ -314,6 +314,8 @@ export function useOperatorScope() {
   }
 
   async function refreshTenants() {
+    // A same-identity directory refresh must not supersede the pending sign-out.
+    if (signOutRead.current) return;
     const before = stateRef.current;
     const credential = before.credential;
     if (!credential || !before.validated) return;
