@@ -271,7 +271,9 @@ jobs:
           # product lock. Exercise the upstream tests in a standalone copy.
           mkdir -p "$RUNNER_TEMP/object-store-vectors"
           cp -R vendor/object_store vendor/duration-compat "$RUNNER_TEMP/object-store-vectors/"
-          cargo test --manifest-path "$RUNNER_TEMP/object-store-vectors/duration-compat/Cargo.toml"
+          duration_manifest="$RUNNER_TEMP/object-store-vectors/duration-compat/Cargo.toml"
+          cargo generate-lockfile --offline --manifest-path "$duration_manifest"
+          cargo test --locked --offline --manifest-path "$duration_manifest"
           manifest="$RUNNER_TEMP/object-store-vectors/object_store/Cargo.toml"
           cargo generate-lockfile --manifest-path "$manifest"
           cargo test --locked --manifest-path "$manifest" --features aws --lib aws::credential::tests::test_sign_with_
