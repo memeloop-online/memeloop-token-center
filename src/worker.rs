@@ -1644,14 +1644,12 @@ async fn archive_session_body_with_result(
             .archive
             .raw_capture_reference(tenant_id, request_id, side)
             .await?
-        {
-            if !state
+            && !state
                 .db
                 .bind_raw_capture_for_projection(tenant_id, request_id, side, &object, lease_owner)
                 .await?
-            {
-                return Ok(false);
-            }
+        {
+            return Ok(false);
         }
     }
     let crate::archive::PreparedSessionBody {

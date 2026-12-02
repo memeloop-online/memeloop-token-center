@@ -13,7 +13,7 @@ pub struct CanonicalRawProof {
 
 #[derive(Clone, Debug)]
 pub enum RawReaderAuthority {
-    Canonical(CanonicalRawProof),
+    Canonical(Box<CanonicalRawProof>),
     LegacyBound,
     /// Missing binding or unequal source remains a live/unknown obligation.
     Unknown,
@@ -59,10 +59,10 @@ impl ArchiveStore {
         {
             return Ok(RawReaderAuthority::Unknown);
         }
-        Ok(RawReaderAuthority::Canonical(CanonicalRawProof {
+        Ok(RawReaderAuthority::Canonical(Box::new(CanonicalRawProof {
             authority: authority.clone(),
             source: retirement.source,
             release_generation: retirement.release_generation,
-        }))
+        })))
     }
 }
