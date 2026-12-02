@@ -14,10 +14,17 @@ async fn capture_json_preserves_authenticated_delivery_single_dispatch_and_finan
         .expect(1)
         .mount(&upstream)
         .await;
-    let fixture =
-        response_usage_fixture("capture-first-json-single-dispatch", &upstream, 256).await;
+    eprintln!("capture_first_json phase=fixture_begin");
+    let fixture = Box::pin(response_usage_fixture(
+        "capture-first-json-single-dispatch",
+        &upstream,
+        256,
+    ))
+    .await;
+    eprintln!("capture_first_json phase=fixture_ready");
     let request = json!({"model":fixture.model, "input":"完整合成正文", "stream":false, "max_output_tokens":16});
-    let response = send_response_usage_request(&fixture, &request).await;
+    let response = Box::pin(send_response_usage_request(&fixture, &request)).await;
+    eprintln!("capture_first_json phase=response_received");
     assert_eq!(response.status(), StatusCode::OK);
     let delivered = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
         .await
@@ -43,14 +50,14 @@ async fn capture_json_preserves_authenticated_delivery_single_dispatch_and_finan
         br#"{"model":"test"}{}"#,
         b"{",
     ] {
-        let response = router_for_role(fixture.state.clone(), RuntimeRole::Gateway)
+        let response = Box::pin(router_for_role(fixture.state.clone(), RuntimeRole::Gateway)
             .oneshot(
                 Request::post("/v1/responses")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, format!("Bearer {}", fixture.key))
                     .body(Body::from(Bytes::copy_from_slice(broken)))
                     .unwrap(),
-            )
+            ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
