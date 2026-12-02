@@ -250,7 +250,10 @@ pub(in crate::api) async fn callback(
         .finish();
     let tokens: TokenResponse = http
         .post(&d.token_endpoint)
-        .basic_auth(&config.client_id, Some(&config.client_secret))
+        .basic_auth(
+            basic_component(&config.client_id),
+            Some(basic_component(&config.client_secret)),
+        )
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(form)
         .send()
@@ -376,6 +379,10 @@ pub(in crate::api) async fn logout(
 mod tests {
     use super::*;
     use serde::Serialize;
+    #[test]
+    fn client_secret_basic_encodes_reserved_characters() {
+        assert_eq!(basic_component("id:with space+"), "id%3Awith+space%2B");
+    }
     #[test]
     fn access_token_hash_is_required_when_claimed() {
         let hash = Sha256::digest(b"access-token-fixture");
@@ -607,4 +614,13 @@ fn verify_access_token_hash(expected: Option<&str>, token: Option<&str>) -> Resu
         }
     }
     Ok(())
+}
+
+fn basic_component(value: &str) -> String {
+    // OAuth client_secret_basic encodes each component before HTTP Basic.
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("", value)
+        .finish()
+        .trim_start_matches('=')
+        .to_owned()
 }
