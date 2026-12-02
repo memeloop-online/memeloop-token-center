@@ -43,16 +43,20 @@ pub(super) async fn authenticate(
     oidc::authenticate(headers, state, &config).await
 }
 
-pub(super) async fn mode() -> Response {
-    let unified = AuthentikOperator::configured().is_some();
-    let has_settings = [
+fn has_login_settings(present: impl Fn(&str) -> bool) -> bool {
+    [
         "MTC_OPERATOR_ORIGIN",
         "MTC_OPERATOR_OIDC_CLIENT_ID",
         "MTC_OPERATOR_OIDC_CLIENT_SECRET",
         "MTC_OPERATOR_OIDC_ISSUER",
     ]
     .iter()
-    .any(|name| std::env::var_os(name).is_some());
+    .any(|name| present(name))
+}
+
+pub(super) async fn mode() -> Response {
+    let unified = AuthentikOperator::configured().is_some();
+    let has_settings = has_login_settings(|name| std::env::var_os(name).is_some());
     let status = if has_settings && !unified {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
@@ -125,6 +129,13 @@ pub(super) async fn unlink(
 mod tests {
     use super::*;
 
+    #[test]
+    fn secret_only_configuration_is_not_legacy() {
+        assert!(has_login_settings(
+            |name| name == "MTC_OPERATOR_OIDC_CLIENT_SECRET"
+        ));
+        assert!(!has_login_settings(|_| false));
+    }
     #[test]
     fn accepts_only_same_origin_browser_fetch_metadata() {
         let origin = "https://operator.example.test";

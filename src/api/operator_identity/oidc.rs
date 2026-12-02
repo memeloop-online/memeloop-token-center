@@ -206,9 +206,12 @@ pub(in crate::api) struct Callback {
 #[derive(Deserialize)]
 struct TokenResponse {
     id_token: String,
+    access_token: Option<String>,
 }
 #[derive(Clone, Deserialize)]
 struct Claims {
+    #[serde(default)]
+    at_hash: Option<String>,
     sub: String,
     nonce: String,
     exp: i64,
@@ -284,6 +287,7 @@ pub(in crate::api) async fn callback(
         &flow.nonce,
         now,
     )?;
+    verify_access_token_hash(claims.at_hash.as_deref(), tokens.access_token.as_deref())?;
     let identity = state
         .db
         .authenticate_operator_identity(config.issuer.as_str(), &claims.sub)
@@ -373,6 +377,14 @@ mod tests {
     use super::*;
     use serde::Serialize;
     #[test]
+    fn access_token_hash_is_required_when_claimed() {
+        let hash = Sha256::digest(b"access-token-fixture");
+        let expected = URL_SAFE_NO_PAD.encode(&hash[..16]);
+        assert!(verify_access_token_hash(Some(&expected), Some("access-token-fixture")).is_ok());
+        assert!(verify_access_token_hash(Some(&expected), None).is_err());
+        assert!(verify_access_token_hash(Some(&expected), Some("other-token")).is_err());
+    }
+    #[test]
     fn signed_id_token_validation_matrix() {
         use std::process::{Command, Stdio};
         let dir = tempfile::tempdir().unwrap();
@@ -434,6 +446,7 @@ mod tests {
             ("nonce", json!("other")),
             ("exp", json!(now - 600)),
             ("iat", json!(now + 600)),
+            ("nbf", json!(now + 600)),
             ("azp", json!("other")),
             ("sub", json!("")),
             ("aud", json!(["console", "other"])),
@@ -553,6 +566,7 @@ fn verify_id_token(
 ) -> Result<Claims, AppError> {
     use subtle::ConstantTimeEq;
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.validate_nbf = true;
     validation.set_issuer(&[issuer]);
     validation.set_audience(&[client_id]);
     validation.set_required_spec_claims(&["iss", "aud", "exp", "sub", "iat"]);
@@ -570,4 +584,17 @@ fn verify_id_token(
         return Err(AppError::Unauthorized);
     }
     Ok(claims)
+}
+
+fn verify_access_token_hash(expected: Option<&str>, token: Option<&str>) -> Result<(), AppError> {
+    use subtle::ConstantTimeEq;
+    if let Some(expected) = expected {
+        let token = token.ok_or(AppError::Unauthorized)?;
+        let hash = Sha256::digest(token.as_bytes());
+        let actual = URL_SAFE_NO_PAD.encode(&hash[..16]);
+        if !bool::from(expected.as_bytes().ct_eq(actual.as_bytes())) {
+            return Err(AppError::Unauthorized);
+        }
+    }
+    Ok(())
 }
