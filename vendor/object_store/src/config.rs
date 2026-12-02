@@ -18,8 +18,8 @@ use std::fmt::{Debug, Display, Formatter};
 use std::str::FromStr;
 use std::time::Duration;
 
-use mtc_duration_compat::{format_duration, parse_duration};
 use http::header::HeaderValue;
+use mtc_duration_compat::{format_duration, parse_duration};
 
 use crate::{Error, Result};
 
