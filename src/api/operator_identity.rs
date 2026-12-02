@@ -48,6 +48,7 @@ pub(super) async fn mode() -> Response {
     let has_settings = [
         "MTC_OPERATOR_ORIGIN",
         "MTC_OPERATOR_OIDC_CLIENT_ID",
+        "MTC_OPERATOR_OIDC_CLIENT_SECRET",
         "MTC_OPERATOR_OIDC_ISSUER",
     ]
     .iter()

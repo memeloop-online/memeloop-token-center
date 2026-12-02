@@ -125,7 +125,7 @@ pub fn manifest() -> CapabilityManifest {
                 ))
                 .to_hex()
                 .to_string(),
-                columns: ["issuer", "subject", "service_principal_id"]
+                columns: ["link_id", "issuer", "subject", "service_principal_id"]
                     .into_iter()
                     .map(|name| ColumnContract {
                         table: "operator_identity_links",

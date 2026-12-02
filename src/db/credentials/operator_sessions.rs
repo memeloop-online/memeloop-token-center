@@ -1,6 +1,25 @@
 use super::*;
 
 impl Database {
+    pub(crate) async fn operator_identity_link_id(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<String, AppError> {
+        sqlx::query_scalar(
+            "SELECT link_id FROM operator_identity_links WHERE issuer=$1 AND subject=$2",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(AppError::Unauthorized)
+    }
+    pub(crate) async fn cleanup_operator_sessions(&self, now: i64) -> Result<u64, AppError> {
+        Ok(sqlx::query("DELETE FROM operator_browser_sessions WHERE token_hash IN (SELECT token_hash FROM operator_browser_sessions WHERE expires_at <= $1 ORDER BY expires_at LIMIT 100)")
+            .bind(now).execute(&self.pool).await?.rows_affected())
+    }
+
     pub(crate) async fn save_operator_session(
         &self,
         key: &str,
@@ -30,13 +49,10 @@ impl Database {
             .ok_or(AppError::Unauthorized)
     }
     pub(crate) async fn delete_operator_session(&self, key: &str) -> Result<(), AppError> {
-        sqlx::query(
-            "DELETE FROM operator_browser_sessions WHERE token_hash=$1 OR expires_at <= $2",
-        )
-        .bind(key)
-        .bind((crate::db::unix_millis() / 1000))
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("DELETE FROM operator_browser_sessions WHERE token_hash=$1")
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 }
@@ -44,6 +60,58 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn relinking_never_reuses_a_revoked_binding_id() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let principal = db
+            .create_service_token(
+                CreateServiceTokenInput {
+                    name: "link fixture".into(),
+                    scopes: vec!["tenants:read".into()],
+                    tenant_external_id: None,
+                },
+                b"fixture pepper, not a deployed application credential",
+            )
+            .await
+            .unwrap();
+        let issuer = "https://issuer.example.test/";
+        let subject = "opaque-subject";
+        db.link_operator_identity(issuer, subject, principal.service_id)
+            .await
+            .unwrap();
+        let first = db.operator_identity_link_id(issuer, subject).await.unwrap();
+        db.unlink_operator_identity(issuer, subject).await.unwrap();
+        assert!(db.operator_identity_link_id(issuer, subject).await.is_err());
+        db.link_operator_identity(issuer, subject, principal.service_id)
+            .await
+            .unwrap();
+        assert_ne!(
+            first,
+            db.operator_identity_link_id(issuer, subject).await.unwrap()
+        );
+    }
+    #[tokio::test]
+    async fn expired_flows_are_cleaned_in_bounded_batches_without_logout() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        for index in 0..105 {
+            db.save_operator_session(&format!("flow:{index}"), "payload", 10)
+                .await
+                .unwrap();
+        }
+        db.save_operator_session("flow:live", "payload", 100)
+            .await
+            .unwrap();
+        assert_eq!(db.cleanup_operator_sessions(11).await.unwrap(), 100);
+        assert_eq!(db.cleanup_operator_sessions(11).await.unwrap(), 5);
+        assert_eq!(
+            db.read_operator_session("flow:live", 11, false)
+                .await
+                .unwrap(),
+            "payload"
+        );
+    }
     #[tokio::test]
     async fn flow_consumption_expiry_and_session_revocation_are_enforced() {
         let db = Database::connect("sqlite::memory:").await.unwrap();

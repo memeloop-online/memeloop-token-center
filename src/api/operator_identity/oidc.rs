@@ -161,10 +161,12 @@ struct Session {
     subject: String,
     principal: Uuid,
     generation: i64,
+    link_id: String,
 }
 
 pub(in crate::api) async fn login(State(state): State<AppState>) -> Result<Response, AppError> {
     let config = OidcConfig::configured().ok_or(AppError::NotFound)?;
+    start_cleanup(state.db.clone());
     let http = client()?;
     let d = discover(&config, &http).await?;
     let flow = Flow {
@@ -235,20 +237,19 @@ pub(in crate::api) async fn callback(
     }
     let http = client()?;
     let d = discover(&config, &http).await?;
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("grant_type", "authorization_code"),
+            ("code", input.code.as_str()),
+            ("redirect_uri", config.callback().as_str()),
+            ("code_verifier", flow.verifier.as_str()),
+        ])
+        .finish();
     let tokens: TokenResponse = http
         .post(&d.token_endpoint)
         .basic_auth(&config.client_id, Some(&config.client_secret))
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(
-            url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs([
-                    ("grant_type", "authorization_code"),
-                    ("code", &input.code),
-                    ("redirect_uri", &config.callback()),
-                    ("code_verifier", &flow.verifier),
-                ])
-                .finish(),
-        )
+        .body(form)
         .send()
         .await
         .map_err(|_| AppError::internal("oidc_token"))?
@@ -275,30 +276,25 @@ pub(in crate::api) async fn callback(
         .map_err(|_| AppError::Unauthorized)?;
     let jwk = keys.find(&kid).ok_or(AppError::Unauthorized)?;
     let key = jsonwebtoken::DecodingKey::from_jwk(jwk).map_err(|_| AppError::Unauthorized)?;
-    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
-    validation.set_issuer(&[config.issuer.as_str()]);
-    validation.set_audience(&[&config.client_id]);
-    validation.set_required_spec_claims(&["iss", "aud", "exp", "sub", "iat"]);
-    let claims = jsonwebtoken::decode::<Claims>(&tokens.id_token, &key, &validation)
-        .map_err(|_| AppError::Unauthorized)?
-        .claims;
-    if !bool::from(claims.nonce.as_bytes().ct_eq(flow.nonce.as_bytes()))
-        || !valid_uid(&claims.sub)
-        || claims.iat > now + 60
-        || claims.exp <= now
-        || claims.azp.as_ref().is_some_and(|v| v != &config.client_id)
-        || (claims.aud.as_array().is_some_and(|a| a.len() > 1)
-            && claims.azp.as_deref() != Some(&config.client_id))
-    {
-        return Err(AppError::Unauthorized);
-    }
+    let claims = verify_id_token(
+        &tokens.id_token,
+        &key,
+        config.issuer.as_str(),
+        &config.client_id,
+        &flow.nonce,
+        now,
+    )?;
     let identity = state
         .db
         .authenticate_operator_identity(config.issuer.as_str(), &claims.sub)
         .await?;
     let session = Session {
         issuer: config.issuer.to_string(),
-        subject: claims.sub,
+        subject: claims.sub.clone(),
+        link_id: state
+            .db
+            .operator_identity_link_id(config.issuer.as_str(), &claims.sub)
+            .await?,
         principal: identity.service_id.ok_or(AppError::Unauthorized)?,
         generation: identity
             .credential_generation
@@ -341,7 +337,12 @@ pub(super) async fn authenticate(
         .db
         .authenticate_operator_identity(&session.issuer, &session.subject)
         .await?;
-    if identity.service_id != Some(session.principal)
+    if state
+        .db
+        .operator_identity_link_id(&session.issuer, &session.subject)
+        .await?
+        != session.link_id
+        || identity.service_id != Some(session.principal)
         || identity.credential_generation != Some(session.generation)
     {
         return Err(AppError::Unauthorized);
@@ -371,6 +372,118 @@ pub(in crate::api) async fn logout(
 mod tests {
     use super::*;
     use serde::Serialize;
+    #[test]
+    fn signed_id_token_validation_matrix() {
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("generated-test-key.pem");
+        let public = dir.path().join("generated-test-public.pem");
+        assert!(
+            Command::new("openssl")
+                .args([
+                    "genpkey",
+                    "-algorithm",
+                    "RSA",
+                    "-pkeyopt",
+                    "rsa_keygen_bits:2048",
+                    "-out"
+                ])
+                .arg(&private)
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("openssl")
+                .args(["pkey", "-in"])
+                .arg(&private)
+                .args(["-pubout", "-out"])
+                .arg(&public)
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let signing =
+            jsonwebtoken::EncodingKey::from_rsa_pem(&std::fs::read(private).unwrap()).unwrap();
+        let verifying =
+            jsonwebtoken::DecodingKey::from_rsa_pem(&std::fs::read(public).unwrap()).unwrap();
+        let now = crate::db::unix_millis() / 1000;
+        let base = json!({"iss":"https://issuer.example.test/", "aud":"console", "sub":"opaque-sub", "nonce":"browser-nonce", "iat":now, "exp":now+600});
+        let check = |claims: &serde_json::Value| {
+            let token = jsonwebtoken::encode(
+                &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+                claims,
+                &signing,
+            )
+            .unwrap();
+            verify_id_token(
+                &token,
+                &verifying,
+                "https://issuer.example.test/",
+                "console",
+                "browser-nonce",
+                now,
+            )
+        };
+        assert!(check(&base).is_ok());
+        for (field, value) in [
+            ("iss", json!("https://other.example.test/")),
+            ("aud", json!("other")),
+            ("nonce", json!("other")),
+            ("exp", json!(now - 600)),
+            ("iat", json!(now + 600)),
+            ("azp", json!("other")),
+            ("sub", json!("")),
+            ("aud", json!(["console", "other"])),
+        ] {
+            let mut claims = base.clone();
+            claims[field] = value;
+            assert!(check(&claims).is_err(), "must reject invalid {field}");
+        }
+        let mut multi = base.clone();
+        multi["aud"] = json!(["console", "other"]);
+        multi["azp"] = json!("console");
+        assert!(check(&multi).is_ok());
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &base,
+            &jsonwebtoken::EncodingKey::from_secret(b"generated-test-only-hmac-key"),
+        )
+        .unwrap();
+        assert!(
+            verify_id_token(
+                &token,
+                &verifying,
+                "https://issuer.example.test/",
+                "console",
+                "browser-nonce",
+                now
+            )
+            .is_err()
+        );
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+            &base,
+            &signing,
+        )
+        .unwrap();
+        let mut forged = token.into_bytes();
+        let offset = forged.iter().rposition(|v| *v == b'.').unwrap() + 1;
+        forged[offset] = if forged[offset] == b'A' { b'B' } else { b'A' };
+        assert!(
+            verify_id_token(
+                std::str::from_utf8(&forged).unwrap(),
+                &verifying,
+                "https://issuer.example.test/",
+                "console",
+                "browser-nonce",
+                now
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn cookie_rejects_duplicates_and_non_opaque_values() {
         let mut headers = HeaderMap::new();
@@ -409,4 +522,52 @@ mod tests {
             assert!(trusted_endpoint(value).is_err());
         }
     }
+}
+
+fn start_cleanup(db: crate::db::Database) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                timer.tick().await;
+                if db
+                    .cleanup_operator_sessions(crate::db::unix_millis() / 1000)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("operator_session_cleanup_failed");
+                }
+            }
+        });
+    });
+}
+
+fn verify_id_token(
+    encoded: &str,
+    key: &jsonwebtoken::DecodingKey,
+    issuer: &str,
+    client_id: &str,
+    nonce: &str,
+    now: i64,
+) -> Result<Claims, AppError> {
+    use subtle::ConstantTimeEq;
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_issuer(&[issuer]);
+    validation.set_audience(&[client_id]);
+    validation.set_required_spec_claims(&["iss", "aud", "exp", "sub", "iat"]);
+    let claims = jsonwebtoken::decode::<Claims>(encoded, key, &validation)
+        .map_err(|_| AppError::Unauthorized)?
+        .claims;
+    if !bool::from(claims.nonce.as_bytes().ct_eq(nonce.as_bytes()))
+        || !valid_uid(&claims.sub)
+        || claims.iat > now + 60
+        || claims.exp <= now
+        || claims.azp.as_ref().is_some_and(|v| v != client_id)
+        || (claims.aud.as_array().is_some_and(|a| a.len() > 1)
+            && claims.azp.as_deref() != Some(client_id))
+    {
+        return Err(AppError::Unauthorized);
+    }
+    Ok(claims)
 }
