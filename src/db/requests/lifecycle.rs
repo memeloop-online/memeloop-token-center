@@ -2594,15 +2594,6 @@ pub(crate) async fn claim_request_event_locator(
     }
 }
 
-pub(crate) async fn record_request_started_in_transaction(
-    transaction: &mut Transaction<'_, Any>,
-    request: &NewRequest,
-    now: i64,
-) -> Result<(), AppError> {
-    insert_request_started_record_in_transaction(transaction, request, now).await?;
-    publish_request_started_in_transaction(transaction, request, now).await
-}
-
 pub(crate) async fn publish_request_started_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request: &NewRequest,
