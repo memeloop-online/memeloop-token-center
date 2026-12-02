@@ -60,6 +60,9 @@ jobs:
         run: |
           mkdir -p "$MTC_MIXED_STATE"
           git fetch --depth=1 origin "$MTC_OLD_SHA" "$MTC_NEW_SHA"
+          # Retained helper binaries are valid only while these production
+          # request, package and settlement paths match the current PR head.
+          git diff --exit-code "$MTC_NEW_SHA" HEAD -- src/api/generation src/db/generation src/plugin.rs src/plugin src/provider
           git worktree add "$MTC_OLD_HOST" "$MTC_OLD_SHA"
           git worktree add "$MTC_NEW_HOST" "$MTC_NEW_SHA"
           for HOST in "$MTC_OLD_HOST" "$MTC_NEW_HOST"; do
