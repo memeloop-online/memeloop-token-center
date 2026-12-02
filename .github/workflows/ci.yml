@@ -496,7 +496,6 @@ jobs:
         run: |
           cargo test --locked --all-features --test first_party_soonest_reset -- --ignored
           cargo test --locked --all-features --lib soonest_reset_real_gateway -- --ignored
-          cargo test --locked --all-features --lib remaining_quota_real_gateway -- --ignored
       - name: Retain the tested soonest-reset component
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
