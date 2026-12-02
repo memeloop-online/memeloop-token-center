@@ -646,7 +646,7 @@ async fn prepare_inner(
             for attempt in 0..2 {
                 let reservation = if uses_allocation {
                     let read_phase = SnapshotPhase::new(request_id, "group_allocation_read");
-                    let reservation = allocation::Reservation::read(
+                    let mut reservation = allocation::Reservation::read(
                         state,
                         tenant_id,
                         request_id,
@@ -656,7 +656,7 @@ async fn prepare_inner(
                     )
                     .await?;
                     read_phase.finish("returned");
-                    input.allocation_context = reservation.context.clone();
+                    input.allocation_context = reservation.context.take();
                     Some(reservation)
                 } else {
                     None
