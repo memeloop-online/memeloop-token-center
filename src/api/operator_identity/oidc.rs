@@ -486,7 +486,7 @@ mod tests {
                     name: "interactive and machine boundary fixture".into(),
                     scopes: vec![
                         "keys:write".into(),
-                        "tenants:read".into(),
+                        "requests:read".into(),
                         "metrics:read".into(),
                         "upstreams:import:write".into(),
                     ],
