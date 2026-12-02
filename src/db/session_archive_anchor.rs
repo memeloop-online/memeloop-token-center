@@ -76,10 +76,7 @@ impl Database {
         let m = archive
             .semantic_manifest_at_verified_reference(&a.publication)
             .await?;
-        if !m
-            .semantic_head
-            .as_ref()
-            .is_some_and(|h| h.node_hash == leaf)
+        if m.semantic_head.as_ref().is_none_or(|h| h.node_hash != leaf)
             || m.coverage.projection_state != SemanticProjectionState::Complete
             || !m.coverage.observed_terminal
             || !m.coverage.gaps.is_empty()
