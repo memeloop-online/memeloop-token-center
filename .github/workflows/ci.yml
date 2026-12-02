@@ -292,6 +292,13 @@ jobs:
         run: |
           set -euo pipefail
           docker build --target cosign-builder --tag "$MTC_SIGNED_IMPORT_COSIGN_IMAGE" .
+          proof_container=$(docker create "$MTC_SIGNED_IMPORT_COSIGN_IMAGE")
+          mkdir -p target/debug
+          docker cp "$proof_container:/tmp/cosign" target/debug/cosign
+          docker rm "$proof_container"
+          chmod 0555 target/debug/cosign
+          cargo test --locked --all-features --test installer_private_proof -- --ignored --nocapture
+
           mkdir -p "$RUNNER_TEMP/claude-code-wire-fixture" "$RUNNER_TEMP/claude-wire-evidence"
           docker pull "$INSTALLER_SOURCE@$INSTALLER_DIGEST"
           revision=$(docker image inspect "$INSTALLER_SOURCE@$INSTALLER_DIGEST" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
