@@ -408,19 +408,29 @@ mod tests {
         );
         assert!(
             Command::new("openssl")
-                .args(["pkey", "-in"])
+                .args(["rsa", "-in"])
                 .arg(&private)
-                .args(["-pubout", "-out"])
+                .args(["-RSAPublicKey_out", "-outform", "DER", "-out"])
                 .arg(&public)
                 .stderr(Stdio::null())
                 .status()
                 .unwrap()
                 .success()
         );
-        let signing =
-            jsonwebtoken::EncodingKey::from_rsa_pem(&std::fs::read(private).unwrap()).unwrap();
-        let verifying =
-            jsonwebtoken::DecodingKey::from_rsa_pem(&std::fs::read(public).unwrap()).unwrap();
+        let private_der = dir.path().join("generated-test-key.der");
+        assert!(
+            Command::new("openssl")
+                .args(["rsa", "-in"])
+                .arg(&private)
+                .args(["-traditional", "-outform", "DER", "-out"])
+                .arg(&private_der)
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let signing = jsonwebtoken::EncodingKey::from_rsa_der(&std::fs::read(private_der).unwrap());
+        let verifying = jsonwebtoken::DecodingKey::from_rsa_der(&std::fs::read(public).unwrap());
         let now = crate::db::unix_millis() / 1000;
         let base = json!({"iss":"https://issuer.example.test/", "aud":"console", "sub":"opaque-sub", "nonce":"browser-nonce", "iat":now, "exp":now+600});
         let check = |claims: &serde_json::Value| {
