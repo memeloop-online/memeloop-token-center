@@ -504,7 +504,8 @@ function soakMetrics(url: string, token: string, complete: (value: Obj) => void)
         retained_request_used_bytes: 'memeloop_token_center_proxy_memory_bytes{pool="retained_request",measure="used"}',
       })) {
         const matches = lines.filter((line) => line.startsWith(`${series} `));
-        const value = matches.length === 1 ? Number(matches[0]!.slice(series.length + 1)) : NaN;
+        const rawValue = matches.length === 1 ? matches[0]!.slice(series.length + 1).trim() : "";
+        const value = rawValue ? Number(rawValue) : NaN;
         gauges[name] = Number.isFinite(value) && value >= 0 ? value : "unknown";
       }
       finish({ status: Object.values(gauges).includes("unknown") ? "unknown" : "ok", gauges });
@@ -533,24 +534,39 @@ function soakMemoryWindow(samples: Obj[], start: number, end: number, wallStart:
 async function runSoak(url: string, key: string, seconds: number, concurrency: number, targetRps: number, pid: number, metricsToken: string, firstFailure: () => Obj): Promise<Obj> { const firstFailureEvidence = new FirstSoakFailureEvidence(); const deadline = performance.now() + seconds * 1000; let successes = 0; let failures = 0; const latencies: number[] = []; const failureCounts = new Map<string, number>(); const failureSamples: string[] = []; const pauseMs = concurrency / targetRps * 1000; const started = performance.now(); return withSampler({ gateway: pid }, async (sampler) => {
     const wallStart = Date.now();
     const progress: Obj[] = [];
-    let latestMetrics: Obj = { status: "unknown", reason: "not_sampled" };
+    let latestCompleted: Obj | undefined;
     let cancelMetrics: (() => void) | undefined;
-    const collectMetrics = (): void => {
-      if (cancelMetrics) return;
-      cancelMetrics = soakMetrics(url, metricsToken, (value) => { latestMetrics = value; cancelMetrics = undefined; });
-    };
-    const report = (phase: string): void => {
+    const row = (phase: string): Obj => {
       const elapsed = (performance.now() - started) / 1000;
-      const item = { phase, reported_at: new Date().toISOString(), elapsed_seconds: round(elapsed), successes, failures,
-        memory: soakMemoryWindow(sampler.samples, Math.max(0, elapsed - 60), elapsed, wallStart),
-        metrics: cancelMetrics ? { status: "unknown", reason: "in_flight", last_completed: latestMetrics } : latestMetrics };
-      progress.push(item);
-      console.log(JSON.stringify({ soak_progress: item }));
+      return { phase, reported_at: new Date().toISOString(), elapsed_seconds: round(elapsed), successes, failures,
+        memory: soakMemoryWindow(sampler.samples, Math.max(0, elapsed - 60), elapsed, wallStart) };
     };
-    report("initial");
-    collectMetrics();
-    const progressTimer = setInterval(() => { report("minute"); collectMetrics(); }, 60_000);
-    try { await Promise.all(Array.from({ length: concurrency }, async () => { while (performance.now() < deadline) { const before = performance.now(); try { await smallChat(url, key); successes += 1; latencies.push(performance.now() - before); } catch (error) { failures += 1; firstFailureEvidence.capture(firstFailure); const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error); failureCounts.set(message, (failureCounts.get(message) ?? 0) + 1); if (failureSamples.length < 10) failureSamples.push(message); } const elapsed = performance.now() - before; if (pauseMs > elapsed) await delay(pauseMs - elapsed); } })); } finally { clearInterval(progressTimer); cancelMetrics?.(); report("final"); }
+    const emit = (item: Obj): void => { console.log(JSON.stringify({ soak_progress: item })); };
+    const collect = (phase: string): void => {
+      const item = { ...row(phase), metrics: { status: "unknown", reason: "in_flight" } as Obj };
+      progress.push(item);
+      if (cancelMetrics) {
+        item.metrics = { status: "unknown", reason: "previous_collection_in_flight" };
+        emit(item);
+        return;
+      }
+      cancelMetrics = soakMetrics(url, metricsToken, (value) => {
+        item.metrics = value;
+        if (value.reason !== "soak_finished_before_metrics") latestCompleted = value;
+        cancelMetrics = undefined;
+        emit(item);
+      });
+    };
+    collect("initial");
+    const progressTimer = setInterval(() => collect("minute"), 60_000);
+    try { await Promise.all(Array.from({ length: concurrency }, async () => { while (performance.now() < deadline) { const before = performance.now(); try { await smallChat(url, key); successes += 1; latencies.push(performance.now() - before); } catch (error) { failures += 1; firstFailureEvidence.capture(firstFailure); const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error); failureCounts.set(message, (failureCounts.get(message) ?? 0) + 1); if (failureSamples.length < 10) failureSamples.push(message); } const elapsed = performance.now() - before; if (pauseMs > elapsed) await delay(pauseMs - elapsed); } })); } finally {
+      clearInterval(progressTimer);
+      cancelMetrics?.();
+      const final = { ...row("final"), metrics: { status: "unknown", reason: "not_collected_at_finish", last_completed: latestCompleted ?? null,
+        last_completed_age_ms: latestCompleted ? Math.max(0, Date.now() - Date.parse(String(latestCompleted.sampled_at))) : null } };
+      progress.push(final);
+      emit(final);
+    }
     const elapsed = (performance.now() - started) / 1000;
     const finalSample = Number(sampler.samples.at(-1)?.elapsed_seconds ?? 0);
     return { progress, initial_memory_window: soakMemoryWindow(sampler.samples, 0, Math.min(60, finalSample), wallStart), final_memory_window: soakMemoryWindow(sampler.samples, Math.max(0, finalSample - 60), finalSample, wallStart), configured_seconds: seconds, duration_seconds: round(elapsed), target_rps: targetRps, concurrency, successes, failures, failure_counts: Object.fromEntries([...failureCounts].sort(([left], [right]) => left.localeCompare(right))), failure_samples: failureSamples, first_failure_evidence: firstFailureEvidence.value, achieved_rps: elapsed ? round(successes / elapsed) : 0, latency_ms_p50: round(percentile(latencies, 0.5)), latency_ms_p95: round(percentile(latencies, 0.95)), latency_ms_p99: round(percentile(latencies, 0.99)), gateway_peak_rss_mib: round(sampler.maxCurrentRss("gateway")), gateway_lifetime_high_water: sampler.lifetimeHighWaterEvidence("gateway"), gateway_rss_slope_mib_per_minute: round(rssSlope(sampler.samples, "gateway")), sample_count: sampler.samples.length }; }, 200); }
