@@ -181,16 +181,28 @@ impl Database {
         if last.is_some_and(|v| v >= 168) {
             super::exact_import::verify_sqlite(&mut tx).await?;
         }
-        tx.commit().await?;
-        self.install_schema_track(match last {
-            Some(166) => super::SchemaTrack::Linear166,
-            Some(167) => super::SchemaTrack::Linear167,
-            Some(168) => super::SchemaTrack::Linear168,
-            Some(169) => super::SchemaTrack::Linear169,
-            _ => {
+        if last == Some(169) {
+            let sql: Option<String> = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='table' AND name='existing_session_archive_anchors'").fetch_optional(&mut *tx).await?;
+            let expected =
+                include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql")
+                    .split_once("CREATE TABLE")
+                    .map(|(_, s)| format!("CREATE TABLE{s}"));
+            if sql.as_deref().map(normalize) != expected.as_deref().map(normalize) {
                 return Err(sqlx::Error::Protocol(
-                    "unsupported SQLite migration sequence".into(),
+                    "SQLite existing session archive anchor differs".into(),
                 ));
+            }
+        }
+        tx.commit().await?;
+        self.install_schema_track(if last == Some(166) {
+            super::SchemaTrack::Linear166
+        } else {
+            if last == Some(169) {
+                super::SchemaTrack::Linear169
+            } else if last == Some(168) {
+                super::SchemaTrack::Linear168
+            } else {
+                super::SchemaTrack::Linear167
             }
         })?;
         Ok(true)

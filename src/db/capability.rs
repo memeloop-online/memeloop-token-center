@@ -28,6 +28,8 @@ pub enum SchemaTrack {
     Linear167,
     Linear168,
     Linear169,
+    Linear170,
+    Linear171,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ColumnContract {
@@ -82,7 +84,7 @@ pub fn manifest() -> CapabilityManifest {
             CapabilityRole::Maintenance,
         ]
         .into_iter()
-        .map(|role| (role, permissions::requirements_at(role, 169)))
+        .map(|role| (role, permissions::requirements_at(role, 171)))
         .collect(),
         nodes: vec![
             CapabilityNode {
@@ -132,6 +134,63 @@ pub fn manifest() -> CapabilityManifest {
                         nullable: false,
                     })
                     .collect(),
+            },
+            CapabilityNode {
+                id: "operator.browser_sessions.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["operator.identity_links.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0171_operator_browser_sessions.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: [
+                    ("token_hash", "text"),
+                    ("payload", "text"),
+                    ("expires_at", "bigint"),
+                ]
+                .into_iter()
+                .map(|(name, postgres_type)| ColumnContract {
+                    table: "operator_browser_sessions",
+                    name,
+                    postgres_type,
+                    nullable: false,
+                })
+                .collect(),
+            },
+            CapabilityNode {
+                id: "archive.existing_session_anchor.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["archive.exact_import_receipt.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0169_existing_session_archive_anchor.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: [
+                    "request_id",
+                    "intent_id",
+                    "observation_id",
+                    "cluster_id",
+                    "tenant_id",
+                    "principal_id",
+                    "key_id",
+                    "observation_created_at",
+                    "leaf_node_hash",
+                    "publication_json",
+                ]
+                .into_iter()
+                .map(|name| ColumnContract {
+                    table: "existing_session_archive_anchors",
+                    name,
+                    postgres_type: if name == "observation_created_at" {
+                        "bigint"
+                    } else {
+                        "text"
+                    },
+                    nullable: false,
+                })
+                .collect(),
             },
             CapabilityNode {
                 id: "oauth.rejected_generation.v1",
