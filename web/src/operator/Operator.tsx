@@ -290,7 +290,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
     ? requestDrilldown
     : undefined;
 
-  const accessSettings = <OperatorAccessSettings
+  const accessSettings = scope.unified === false ? <OperatorAccessSettings
     credentialInput={scope.credentialInput}
     credential={scope.credential}
     validated={scope.validated}
@@ -298,7 +298,9 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
     onCredentialInput={scope.setCredentialInput}
     onConnect={(credential) => { void scope.authenticate(credential); }}
     onClear={scope.clearCredential}
-  />;
+  /> : scope.modeUnavailable || (scope.unified && scope.error) ? (
+    <Button appearance="secondary" onClick={() => window.location.reload()}>{t('operator.retrySignIn')}</Button>
+  ) : null;
 
   const emptyTenantScope = Boolean(scope.activeCredential && scope.validated
     && scope.status.kind === 'ready' && !scope.tenant && scope.tenants.length === 0);
@@ -360,6 +362,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
       const selected = activeRoute === item.route || activeRoute === 'service-credentials' && item.route === 'tenants' || activeRoute === 'generations' && item.route === 'requests';
       return <button id={`operator-tab-${item.domId}`} role="tab" aria-selected={selected} aria-controls={`operator-panel-${item.domId}`} tabIndex={selected ? 0 : -1} key={item.route} className={selected ? 'active' : ''} onClick={() => navigate(item.route)} onKeyDown={(event) => changeRouteByKeyboard(event, item.route)}>{item.route === 'tenants' ? identityCopy(locale).title : item.route === 'proxy-groups' ? transportProxyGroupCopy(locale).pageTitle : t(item.label)}</button>;
     })}</nav>}
+    {scope.modeUnavailable && <div className="notice error" role="alert">{t('operator.signInUnavailable')}</div>}
     {scope.error && <div className="notice error" role="alert">{scope.error}</div>}
     {scope.serviceFault && <div className="notice error" role="alert">{scope.serviceFault}<Button appearance="secondary" onClick={scope.retry} disabled={scope.authenticating}>{t('common.retry')}</Button></div>}
     <section id={`operator-panel-${pageId(activeRoute)}`} role="tabpanel" aria-labelledby={showNavigation ? `operator-tab-${pageId(activeRoute)}` : undefined} tabIndex={0}>

@@ -24,6 +24,7 @@ const slowAccess = new URL(location.href).searchParams.get('access') === 'slow';
 
 globalThis.fetch = async (input, init) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, location.origin);
+  if (url.pathname === '/ui-assets/operator-login-mode') return Response.json({ unified: false });
   if (url.pathname === '/internal/v1/upstreams/quota/batch') {
     return new Response(JSON.stringify(quotaBatchFixtureResponse(JSON.parse(String(init?.body ?? '{}')), [{ id: account.id, tenant: account.tenant_external_id, driver: account.driver }])), { headers: { 'Content-Type': 'application/json' } });
   }

@@ -178,17 +178,19 @@ impl Database {
                 ));
             }
         }
-        if last == Some(168) {
+        if last.is_some_and(|v| v >= 168) {
             super::exact_import::verify_sqlite(&mut tx).await?;
         }
         tx.commit().await?;
-        self.install_schema_track(if last == Some(166) {
-            super::SchemaTrack::Linear166
-        } else {
-            if last == Some(168) {
-                super::SchemaTrack::Linear168
-            } else {
-                super::SchemaTrack::Linear167
+        self.install_schema_track(match last {
+            Some(166) => super::SchemaTrack::Linear166,
+            Some(167) => super::SchemaTrack::Linear167,
+            Some(168) => super::SchemaTrack::Linear168,
+            Some(169) => super::SchemaTrack::Linear169,
+            _ => {
+                return Err(sqlx::Error::Protocol(
+                    "unsupported SQLite migration sequence".into(),
+                ));
             }
         })?;
         Ok(true)

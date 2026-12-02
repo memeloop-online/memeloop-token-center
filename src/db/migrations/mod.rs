@@ -897,6 +897,11 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         name: "exact_import_receipt",
         sql: include_str!("../../../migrations/sqlite/0168_exact_import_receipt.sql"),
     },
+    Migration {
+        version: 169,
+        name: "operator_identity_links",
+        sql: include_str!("../../../migrations/common/0169_operator_identity_links.sql"),
+    },
 ];
 
 pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
@@ -1760,6 +1765,11 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         name: "exact_import_receipt",
         sql: include_str!("../../../migrations/postgres/0168_exact_import_receipt.sql"),
     },
+    Migration {
+        version: 169,
+        name: "operator_identity_links",
+        sql: include_str!("../../../migrations/common/0169_operator_identity_links.sql"),
+    },
 ];
 
 pub(super) async fn validate_started_capability(
@@ -1936,7 +1946,7 @@ impl Database {
                 ));
             }
         } else {
-            self.install_schema_track(super::capability::SchemaTrack::Linear168)?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear169)?;
         }
         Ok(())
     }

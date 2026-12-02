@@ -72,6 +72,21 @@ async function openTenantManager(page: Page, port: number, seeded = true) {
   await page.locator('.tenant-list').waitFor();
 }
 
+test('unified operator login uses the browser session and clears stale token storage', { timeout: 60_000 }, async (context) => {
+  const executablePath = await requireChromium(context);
+  if (!executablePath) return;
+  const { server, browser, page, port } = await openFixture(executablePath);
+  try {
+    await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1`);
+    await page.waitForFunction(() => window.degradedFixture.calls.includes('GET /internal/v1/tenants [owser]'));
+    assert.equal(await savedCredential(page), null);
+    assert.equal(await page.locator('input[type=password]').count(), 0);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
 test('outage retry revalidates in place and keeps the mounted page and its unsubmitted draft', { timeout: 60_000 }, async (context) => {
   const executablePath = await requireChromium(context);
   if (!executablePath) return;

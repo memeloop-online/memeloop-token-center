@@ -100,5 +100,11 @@ pub fn requirements_at(role: CapabilityRole, version: i64) -> Vec<RelationOperat
             },
         });
     }
+    if version >= 169 && matches!(role, CapabilityRole::Control) {
+        rows.push(RelationOperations {
+            table: "operator_identity_links",
+            operations: &["SELECT", "INSERT", "DELETE"],
+        });
+    }
     rows
 }
