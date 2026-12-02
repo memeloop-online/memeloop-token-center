@@ -493,6 +493,10 @@ impl Database {
 
     /// Resume only the non-empty prepared snapshot and expired owner reviewed
     /// by maintenance inspection. The original request/response remain intact.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The external maintenance client uses this public entry point; internal claim handling uses ExactRebuildClaim."
+    )]
     pub async fn claim_reviewed_session_body_rebuild(
         &self,
         tenant_id: Uuid,
