@@ -27,7 +27,7 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      INSTALLER_IMAGE: ghcr.io/memeloop-online/memeloop-token-center@sha256:7f04c3c5e65225bc4ea64243e52c51a37020927ff0fae00a66adabb552b141ed
+      COSIGN_BUILD_IMAGE: mtc-private-proof-cosign:${{ github.run_id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -40,17 +40,16 @@ jobs:
           toolchain: 1.95.0
       - name: Install native build prerequisites
         run: sudo apt-get update && sudo apt-get install -y cmake clang perl pkg-config
-      - name: Obtain the fixed official verifier
+      - name: Build the source-pinned official verifier required by this installer
         run: |
           set -euo pipefail
-          docker pull "$INSTALLER_IMAGE"
-          revision=$(docker image inspect "$INSTALLER_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
-          test "$revision" = d72b3ad5c75efd8634390ce55a2e33d47cfa79f2
-          container=$(docker create "$INSTALLER_IMAGE")
+          docker build --target cosign-builder --tag "$COSIGN_BUILD_IMAGE" .
+          container=$(docker create "$COSIGN_BUILD_IMAGE")
           trap 'docker rm "$container" >/dev/null' EXIT
           mkdir -p target/debug
-          docker cp "$container:/usr/local/bin/cosign" target/debug/cosign
+          docker cp "$container:/tmp/cosign" target/debug/cosign
           chmod 0555 target/debug/cosign
+          target/debug/cosign version --json
       - name: Verify actual signed package through real CLI and private socketpair
         run: cargo test --locked --features installer-proof-harness --test installer_private_proof -- --ignored --nocapture
       - name: Verify signed descriptor substitution and actual cosign FD isolation
