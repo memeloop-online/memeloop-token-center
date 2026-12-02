@@ -23,6 +23,15 @@ pub fn router_for_role(mut state: AppState, role: RuntimeRole) -> Router {
     if matches!(role, RuntimeRole::Control | RuntimeRole::All) {
         application = application
             .route("/version", get(version))
+            .route("/operator/auth/login", get(super::operator_identity::login))
+            .route(
+                "/operator/auth/callback",
+                get(super::operator_identity::callback),
+            )
+            .route(
+                "/operator/auth/logout",
+                post(super::operator_identity::logout),
+            )
             .route(
                 "/ui-assets/operator-login-mode",
                 get(super::operator_identity::mode),

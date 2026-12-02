@@ -898,9 +898,14 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../../../migrations/sqlite/0168_exact_import_receipt.sql"),
     },
     Migration {
-        version: 169,
+        version: 170,
         name: "operator_identity_links",
-        sql: include_str!("../../../migrations/common/0169_operator_identity_links.sql"),
+        sql: include_str!("../../../migrations/common/0170_operator_identity_links.sql"),
+    },
+    Migration {
+        version: 171,
+        name: "operator browser sessions",
+        sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
     },
 ];
 
@@ -1766,9 +1771,14 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../../../migrations/postgres/0168_exact_import_receipt.sql"),
     },
     Migration {
-        version: 169,
+        version: 170,
         name: "operator_identity_links",
-        sql: include_str!("../../../migrations/common/0169_operator_identity_links.sql"),
+        sql: include_str!("../../../migrations/common/0170_operator_identity_links.sql"),
+    },
+    Migration {
+        version: 171,
+        name: "operator browser sessions",
+        sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
     },
 ];
 

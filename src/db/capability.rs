@@ -119,7 +119,7 @@ pub fn manifest() -> CapabilityManifest {
                 semantic_version: "1.0.0",
                 prerequisites: &["schema.legacy163.v1"],
                 migration_source_digest: blake3::hash(include_bytes!(
-                    "../../migrations/common/0169_operator_identity_links.sql"
+                    "../../migrations/common/0170_operator_identity_links.sql"
                 ))
                 .to_hex()
                 .to_string(),
