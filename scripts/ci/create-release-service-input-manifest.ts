@@ -19,6 +19,10 @@ const required = [
   'memory-binary.json',
   'third-party-licenses/cosign-LICENSE',
   'third-party-licenses/rust_decimal-LICENSE',
+  'third-party-licenses/object_store-LICENSE',
+  'third-party-licenses/object_store-NOTICE',
+  'third-party-licenses/humantime-duration-LICENSE-APACHE',
+  'third-party-licenses/humantime-duration-LICENSE-MIT',
   'web/index.html',
 ] as const;
 const paths: string[] = [];
