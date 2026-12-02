@@ -36,6 +36,7 @@ mod quota_reset_receipts;
 mod raw_cache;
 mod raw_capture;
 mod raw_reader_authority;
+pub(crate) mod request_source_recovery;
 #[cfg(test)]
 mod single_put_test_transport;
 mod write_observation;

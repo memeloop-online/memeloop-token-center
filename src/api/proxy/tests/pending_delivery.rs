@@ -65,7 +65,7 @@ async fn owned_enqueued_source(
     serde_json::from_slice(&raw).unwrap()
 }
 
-async fn assert_financial_settled_once(fixture: &CodexRouteFixture, request_id: Uuid) {
+pub(super) async fn assert_financial_settled_once(fixture: &CodexRouteFixture, request_id: Uuid) {
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let row = sqlx::query(
         "SELECT r.status, (SELECT COUNT(*) FROM usage_reservations x WHERE x.id = q.reservation_id) AS reservations, (SELECT COUNT(*) FROM ledger_entries l WHERE l.source = q.reservation_id) AS ledger FROM request_records q JOIN usage_reservations r ON r.id = q.reservation_id WHERE q.id = $1",

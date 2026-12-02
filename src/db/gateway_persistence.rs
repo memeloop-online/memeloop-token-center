@@ -7,6 +7,7 @@ use std::{
 };
 
 use super::request_pool::RequestPool as AnyPool;
+use crate::gateway_body::request_spool::source_retry_delay;
 #[cfg(test)]
 use bytes::Bytes;
 use sqlx::{Row, any::AnyPoolOptions};
@@ -43,6 +44,7 @@ tokio::task_local! {
 pub(super) struct GatewayPersistence {
     pub(super) pool: AnyPool,
     slots: Arc<Semaphore>,
+    source_shutdown: tokio::sync::watch::Sender<bool>,
     bytes: Arc<Semaphore>,
     #[cfg(test)]
     writer: Arc<Semaphore>,
@@ -110,6 +112,7 @@ impl GatewayPersistence {
         Ok(Self {
             pool,
             slots: Arc::new(Semaphore::new(TASK_LIMIT)),
+            source_shutdown: tokio::sync::watch::channel(false).0,
             bytes: Arc::new(Semaphore::new(BYTE_LIMIT)),
             #[cfg(test)]
             writer: Arc::new(Semaphore::new(1)),
@@ -232,6 +235,7 @@ impl Database {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn complete_request_source(
         &self,
         identity: ArchiveSpoolIdentity,
@@ -244,33 +248,56 @@ impl Database {
             let (_, settlement) = self
                 .publish_request_source(identity, locator, length, digest)
                 .await;
-            self.complete_uploaded_request_source(identity, locator, length, digest, settlement)
-                .await;
+            let Some(settlement) = settlement else { return };
+            self.finish_request_source_metadata(
+                identity,
+                locator,
+                length,
+                digest,
+                Some(settlement),
+                self.request_source_completion().await,
+            )
+            .await;
             return;
         }
-        self.complete_request_source_state(identity, locator, length, digest, success, false)
-            .await;
+        self.finish_request_source_metadata(
+            identity,
+            locator,
+            length,
+            digest,
+            None,
+            self.request_source_completion().await,
+        )
+        .await;
     }
 
     /// A successful object-store Put is independent of the staging write lease.
     /// Recover its metadata without granting a fenced writer a new write lease.
-    pub(crate) async fn complete_uploaded_request_source(
+    pub(crate) async fn finish_request_source_metadata(
         &self,
         identity: ArchiveSpoolIdentity,
         locator: &str,
         length: usize,
         digest: [u8; 32],
-        settlement: crate::archive::RawPublicationSettlement,
+        settlement: Option<crate::archive::RawPublicationSettlement>,
+        permit: OwnedSemaphorePermit,
     ) {
         if matches!(
             settlement,
-            crate::archive::RawPublicationSettlement::Retired { .. }
+            Some(crate::archive::RawPublicationSettlement::Retired { .. })
         ) {
-            self.complete_retired_request_source(identity, locator, length, digest)
+            self.complete_retired_request_source(identity, locator, length, digest, permit)
                 .await;
         } else {
-            self.complete_request_source_state(identity, locator, length, digest, true, true)
-                .await;
+            self.complete_request_source_state(
+                identity,
+                locator,
+                length,
+                digest,
+                settlement.is_some(),
+                permit,
+            )
+            .await;
         }
     }
 
@@ -282,10 +309,12 @@ impl Database {
         locator: &str,
         length: usize,
         digest: [u8; 32],
+        mut permit: OwnedSemaphorePermit,
     ) {
         let mut database = self.clone();
         database.pool = self.gateway_persistence.pool.clone();
         database.pool_role = "gateway_archive";
+        let mut failures = 0;
         loop {
             match database
                 .retire_request_source_metadata(identity, locator, length, digest)
@@ -293,8 +322,11 @@ impl Database {
             {
                 Ok(_) => return,
                 Err(error) => {
+                    drop(permit);
                     tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "retired source metadata retained for retry");
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures))
+                        .await;
+                    permit = self.request_source_completion().await;
                 }
             }
         }
@@ -365,17 +397,20 @@ impl Database {
         length: usize,
         digest: [u8; 32],
         success: bool,
-        recovery: bool,
+        mut permit: OwnedSemaphorePermit,
     ) {
+        let mut failures = 0;
         loop {
             if self
-                .persist_request_source(identity, locator, length, digest, Some(success), recovery)
+                .persist_request_source(identity, locator, length, digest, Some(success), success)
                 .await
                 .is_some()
             {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(permit);
+            tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
+            permit = self.request_source_completion().await;
         }
     }
 
@@ -399,9 +434,11 @@ impl Database {
         digest: [u8; 32],
     ) -> (
         crate::archive::CasArchiveObject,
-        crate::archive::RawPublicationSettlement,
+        Option<crate::archive::RawPublicationSettlement>,
     ) {
+        let mut failures = 0;
         loop {
+            let mut verified = None;
             let persisted: Result<_, AppError> = async {
                 let archive = self.body_archive()?;
                 let expected_digest = blake3::Hash::from_bytes(digest).to_hex().to_string();
@@ -422,6 +459,7 @@ impl Database {
                     archive
                         .verify_tenant_content(identity.tenant_id, &existing)
                         .await?;
+                    verified = Some(existing.clone());
                     // Verification may race retirement. Resolve the typed
                     // outcome again instead of fabricating a Published ACK.
                     let settlement = archive.settle_raw_capture(identity.tenant_id, identity.request_id, "request", &existing).await?;
@@ -435,6 +473,7 @@ impl Database {
                 let object = archive
                     .promote_staged_text_to_cas(identity.tenant_id, &staged)
                     .await?;
+                verified = Some(object.clone());
                 let settlement = archive
                     .settle_raw_capture(
                         identity.tenant_id,
@@ -450,10 +489,17 @@ impl Database {
             }
             .await;
             if let Ok(publication) = persisted {
-                return publication;
+                return (publication.0, Some(publication.1));
             }
-            tracing::warn!(request_id = %identity.request_id, "request object publication retained for retry");
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Ok(object) = self
+                .try_hand_off_source(identity, locator, length, digest, verified.as_ref())
+                .await
+            {
+                return (object, None);
+            }
+            let delay = source_retry_delay(identity.request_id, &mut failures);
+            tracing::warn!(request_id = %identity.request_id, failures, retry_ms = delay.as_millis() as u64, "request object publication retained for retry");
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -465,6 +511,7 @@ impl Database {
         digest: [u8; 32],
         mut outcome: tokio::sync::watch::Receiver<Option<bool>>,
     ) -> Option<bool> {
+        let mut failures = 0;
         loop {
             if let Some(success) = *outcome.borrow_and_update() {
                 return Some(success);
@@ -483,10 +530,13 @@ impl Database {
             };
             let delay = match persisted {
                 Some(false) => return None,
-                Some(true) => Duration::from_millis(
-                    crate::archive_staging::ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS as u64,
-                ),
-                None => Duration::from_millis(250),
+                Some(true) => {
+                    failures = 0;
+                    Duration::from_millis(
+                        crate::archive_staging::ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS as u64,
+                    )
+                }
+                None => source_retry_delay(identity.request_id, &mut failures),
             };
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
@@ -561,6 +611,84 @@ impl Database {
             .expect("gateway persistence admission remains open during shutdown");
     }
 
+    pub(crate) fn begin_source_shutdown(&self) {
+        self.gateway_persistence.source_shutdown.send_replace(true);
+    }
+
+    pub(crate) fn is_source_shutdown_requested(&self) -> bool {
+        *self.gateway_persistence.source_shutdown.borrow()
+    }
+
+    pub(crate) async fn source_shutdown_requested(&self) {
+        let mut signal = self.gateway_persistence.source_shutdown.subscribe();
+        let _ = signal.wait_for(|stopping| *stopping).await;
+    }
+
+    pub(crate) async fn hand_off_source_on_shutdown(
+        &self,
+        identity: ArchiveSpoolIdentity,
+        locator: &str,
+        length: usize,
+        digest: [u8; 32],
+        verified: Option<&crate::archive::CasArchiveObject>,
+    ) -> crate::archive::CasArchiveObject {
+        let mut failures = 0;
+        loop {
+            let attempt = self
+                .try_hand_off_source(identity, locator, length, digest, verified)
+                .await;
+            match attempt {
+                Ok(object) => return object,
+                Err(error) => {
+                    tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "shutdown retains request original pending durable recovery ACK")
+                }
+            }
+            tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
+        }
+    }
+
+    async fn try_hand_off_source(
+        &self,
+        identity: ArchiveSpoolIdentity,
+        locator: &str,
+        length: usize,
+        digest: [u8; 32],
+        verified: Option<&crate::archive::CasArchiveObject>,
+    ) -> Result<crate::archive::CasArchiveObject, AppError> {
+        let archive = self.body_archive()?;
+        let staged = crate::archive::StagedArchiveObject {
+            object_locator: locator.to_owned(),
+            size_bytes: length as u64,
+            blake3_digest: blake3::Hash::from_bytes(digest).to_hex().to_string(),
+        };
+        let object = match verified {
+            Some(object)
+                if object.size_bytes == staged.size_bytes
+                    && object.blake3_digest == staged.blake3_digest =>
+            {
+                object.clone()
+            }
+            _ => {
+                archive
+                    .promote_staged_text_to_cas(identity.tenant_id, &staged)
+                    .await?
+            }
+        };
+        archive
+            .acknowledge_source_receipt(&crate::archive::request_source_recovery::SourceReceipt {
+                version: 1,
+                tenant_id: identity.tenant_id,
+                request_id: identity.request_id,
+                reservation_id: identity.reservation_id,
+                staged_locator: locator.to_owned(),
+                object: object.clone(),
+                cleanup_attempt: None,
+                response: None,
+            })
+            .await?;
+        Ok::<_, AppError>(object)
+    }
+
     pub(crate) async fn request_source_completion(&self) -> OwnedSemaphorePermit {
         self.gateway_persistence
             .slots
@@ -568,57 +696,6 @@ impl Database {
             .acquire_owned()
             .await
             .expect("gateway source completion semaphore stays open")
-    }
-
-    pub(crate) fn schedule_request_source_completion(
-        &self,
-        identity: ArchiveSpoolIdentity,
-        locator: String,
-        length: usize,
-        digest: [u8; 32],
-        success: bool,
-    ) {
-        let database = self.clone();
-        tokio::spawn(async move {
-            let settlement = if success {
-                Some(
-                    database
-                        .publish_request_source(identity, &locator, length, digest)
-                        .await
-                        .1,
-                )
-            } else {
-                None
-            };
-            let permit = if matches!(
-                settlement.as_ref(),
-                Some(crate::archive::RawPublicationSettlement::Retired { .. })
-            ) {
-                Some(database.request_source_completion().await)
-            } else {
-                database.try_request_source_completion()
-            };
-            let Some(_permit) = permit else {
-                // Published raw roots are independently discoverable. A retired
-                // source instead keeps this background completion responsibility.
-                return;
-            };
-            if success {
-                database
-                    .complete_uploaded_request_source(
-                        identity,
-                        &locator,
-                        length,
-                        digest,
-                        settlement.expect("successful source has a publication outcome"),
-                    )
-                    .await;
-            } else {
-                database
-                    .complete_request_source(identity, &locator, length, digest, false)
-                    .await;
-            }
-        });
     }
 
     pub(crate) async fn record_request_source(
@@ -631,6 +708,82 @@ impl Database {
     ) -> Result<(), AppError> {
         self.record_request_source_state(identity, locator, length, digest, Some(success), true)
             .await?;
+        Ok(())
+    }
+
+    /// One cancellable recovery attempt, never a sleeping retry loop. A
+    /// conflicting canonical root leaves both exact originals untouched.
+    pub(crate) async fn replay_source_receipt(&self, key: &str) -> Result<(), AppError> {
+        let archive = self.body_archive()?;
+        let receipt = archive.read_source_recovery(key).await?;
+        // Verified immutable bytes let the replay worker retire only its private scratch.
+        if let Some(owner) = receipt.cleanup_owner()? {
+            archive.release_carrier_object(&owner).await?;
+        }
+        if let Some(target) = receipt.response {
+            let id = ArchiveSpoolIdentity {
+                request_id: receipt.request_id,
+                tenant_id: receipt.tenant_id,
+                reservation_id: receipt.reservation_id,
+            };
+            target.publish(archive, id, &receipt.object).await?;
+            // The canonical root feeds the existing relational projection;
+            // discarded attempts own their exact attempt root and no SQL row.
+            return archive.clear_source_recovery(&receipt).await;
+        }
+        // Source CAS integrity is already verified. Retire only the private
+        // scratch copy, even when canonical settlement below stays in conflict.
+        let identity = ArchiveSpoolIdentity {
+            request_id: receipt.request_id,
+            tenant_id: receipt.tenant_id,
+            reservation_id: receipt.reservation_id,
+        };
+        let length = usize::try_from(receipt.object.size_bytes)
+            .map_err(|_| AppError::storage("request_source_recovery_length"))?;
+        let digest = *blake3::Hash::from_hex(&receipt.object.blake3_digest)
+            .map_err(|_| AppError::storage("request_source_recovery_digest"))?
+            .as_bytes();
+        let settlement = archive
+            .settle_raw_capture(
+                identity.tenant_id,
+                identity.request_id,
+                "request",
+                &receipt.object,
+            )
+            .await?;
+        let Some(_permit) = self.try_request_source_completion() else {
+            return Ok(());
+        };
+        let mut database = self.clone();
+        database.pool = self.gateway_persistence.pool.clone();
+        database.pool_role = "gateway_archive";
+        let completed = match settlement {
+            crate::archive::RawPublicationSettlement::Published => {
+                database
+                    .record_request_source_state(
+                        identity,
+                        &receipt.staged_locator,
+                        length,
+                        digest,
+                        Some(true),
+                        true,
+                    )
+                    .await?
+            }
+            crate::archive::RawPublicationSettlement::Retired { .. } => {
+                database
+                    .retire_request_source_metadata(
+                        identity,
+                        &receipt.staged_locator,
+                        length,
+                        digest,
+                    )
+                    .await?
+            }
+        };
+        if completed {
+            archive.clear_source_recovery(&receipt).await?;
+        }
         Ok(())
     }
 
@@ -722,7 +875,7 @@ impl Database {
                 return Ok(true);
             }
         } else {
-            if !writing
+            if !live
                 || stage
                     .try_get::<Option<String>, _>("lease_owner")?
                     .as_deref()
@@ -731,12 +884,9 @@ impl Database {
                     .try_get::<Option<String>, _>("lease_token")?
                     .is_none_or(|token| token != identity.request_id.to_string())
             {
-                // Request ownership was checked above, including tenant,
-                // reservation and exact locator. A reaper fencing staging is
-                // not permission to cancel the only remaining original body.
-                // Do not renew or mutate the fenced stage. Once the Put is
-                // durable, its explicit recovery path can bind the metadata.
-                return Ok(!writing && success.is_none());
+                // Stop the expired writer. The upload task retains the body
+                // and moves it to an independently owned recovery location.
+                return Ok(false);
             }
         }
         if success.is_some() {

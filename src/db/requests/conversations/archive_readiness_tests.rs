@@ -1773,7 +1773,7 @@ async fn fenced_source_upload_contract(database_url: String) {
     // Fencing schedules cleanup before a cleaner claims its own lease.
     sqlx::query("UPDATE archive_staging_attempts SET state = 'cleanup_pending', lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, next_cleanup_at = updated_at WHERE attempt_id = $1")
         .bind(fixture.request_id.to_string()).execute(&fixture.state.db.pool).await.unwrap();
-    assert!(
+    assert_eq!(
         tokio::time::timeout(
             Duration::from_millis(500),
             fixture.state.db.wait_request_source_upload(
@@ -1785,8 +1785,9 @@ async fn fenced_source_upload_contract(database_url: String) {
             ),
         )
         .await
-        .is_err(),
-        "a staging fence must keep waiting for the original Put"
+        .unwrap(),
+        None,
+        "a staging fence must stop the old writer without renewing its lease"
     );
     let stage: String =
         sqlx::query_scalar("SELECT state FROM archive_staging_attempts WHERE attempt_id = $1")
