@@ -57,7 +57,7 @@ test('history credentials follow deployed roles without generic or admin fallbac
   check(render(), ['gateway', 'control', 'worker'], false);
   const split = [...common, ...credential('reader'), ...credential('writer')];
   check(render(split), ['gateway', 'control', 'worker'], true);
-  check(render([...split, ...only('all')]), ['all'], true);
+  check(render([...split, ...only('all'), '--set', 'roles.all.resources.limits.memory=2304Mi']), ['all'], true);
   const readerOnly = [...common, ...only('gateway'), ...credential('reader')];
   check(render(readerOnly), ['gateway'], true);
   const ipv6 = 'http://[::1]:8123/archive';
