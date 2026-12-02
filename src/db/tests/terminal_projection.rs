@@ -20,17 +20,7 @@ async fn fixture_originals(
     let archive = database.body_archive().unwrap();
     for (side, document) in [("request", Some(request)), ("response", response)] {
         if let Some(document) = document {
-            let object = archive
-                .put_tenant_content(
-                    tenant,
-                    bytes::Bytes::from(serde_json::to_vec(document).unwrap()),
-                )
-                .await
-                .unwrap();
-            archive
-                .publish_raw_capture(tenant, request_id, side, &object)
-                .await
-                .unwrap();
+            fixture_document(database, tenant, request_id, side, document).await;
         } else {
             archive
                 .publish_raw_capture_failure(tenant, request_id, side)
@@ -38,6 +28,28 @@ async fn fixture_originals(
                 .unwrap();
         }
     }
+}
+
+async fn fixture_document(
+    database: &Database,
+    tenant: Uuid,
+    request_id: Uuid,
+    side: &str,
+    document: &serde_json::Value,
+) -> crate::archive::CasArchiveObject {
+    let archive = database.body_archive().unwrap();
+    let object = archive
+        .put_tenant_content(
+            tenant,
+            bytes::Bytes::from(serde_json::to_vec(document).unwrap()),
+        )
+        .await
+        .unwrap();
+    archive
+        .publish_raw_capture(tenant, request_id, side, &object)
+        .await
+        .unwrap();
+    object
 }
 
 async fn prepare_fixture_request(database: &Database, tenant: Uuid, request_id: Uuid, owner: Uuid) {
@@ -222,13 +234,8 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
         .await
         .unwrap();
     let child = Uuid::now_v7();
-    fixture_originals(database, key.tenant_id, child, &child_body, None).await;
-    let child_request = state
-        .archive
-        .raw_capture_reference(key.tenant_id, child, "request")
-        .await
-        .unwrap()
-        .unwrap();
+    let child_request =
+        fixture_document(database, key.tenant_id, child, "request", &child_body).await;
     let child_reservation = database
         .start_proxy_request(StartProxyRequest {
             request_id: child,
@@ -254,14 +261,9 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
     ] {
         let response =
             serde_json::json!({"choices":[{"message":{"role":"assistant","content":"hello"}}]});
-        fixture_originals(database, key.tenant_id, request_id, body, Some(&response)).await;
+        let response_object =
+            fixture_document(database, key.tenant_id, request_id, "response", &response).await;
         let mut input = finish(&key, reservation, request_id);
-        let response_object = state
-            .archive
-            .raw_capture_reference(key.tenant_id, request_id, "response")
-            .await
-            .unwrap()
-            .unwrap();
         input.response_object = &response_object.object_locator;
         input.conversation = Some(ProxyConversationInput {
             key: &key,
@@ -613,16 +615,7 @@ async fn admitted_with_request(
         .unwrap();
     let request_id = Uuid::now_v7();
     let request_object = if let Some(request) = request {
-        fixture_originals(database, key.tenant_id, request_id, request, None).await;
-        Some(
-            database
-                .body_archive()
-                .unwrap()
-                .raw_capture_reference(key.tenant_id, request_id, "request")
-                .await
-                .unwrap()
-                .unwrap(),
-        )
+        Some(fixture_document(database, key.tenant_id, request_id, "request", request).await)
     } else {
         None
     };
