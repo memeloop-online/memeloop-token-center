@@ -2564,14 +2564,14 @@ mod plugin_collector_tests {
                     )
                     .await
                     .unwrap();
-                if let Some(snapshot) = snapshot {
-                    if let Some(data) = snapshot.data_json {
-                        assert_eq!(
-                            serde_json::from_str::<serde_json::Value>(&data).unwrap()["status"],
-                            "healthy"
-                        );
-                        break;
-                    }
+                if let Some(snapshot) = snapshot
+                    && let Some(data) = snapshot.data_json
+                {
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&data).unwrap()["status"],
+                        "healthy"
+                    );
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
