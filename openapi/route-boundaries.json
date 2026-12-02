@@ -36,7 +36,7 @@
       "source_role": "control",
       "runtime_roles": ["control", "all"],
       "exposure": "private-only",
-      "authentication": "service credential with metrics:read",
+      "authentication": "service credential or operator browser session with metrics:read",
       "in_openapi": true,
       "exact_paths": ["/version"]
     },
@@ -54,7 +54,7 @@
       "source_role": "control",
       "runtime_roles": ["control", "all"],
       "exposure": "private-only",
-      "authentication": "shell is static; API calls require a service credential",
+      "authentication": "shell is static; human API calls require a service credential or scoped operator browser session",
       "in_openapi": false,
       "exact_paths": ["/operator"]
     },
