@@ -1338,6 +1338,121 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn real_route_execute_observes_error_headers_and_disconnect_without_headers() {
+        use std::sync::{Arc, Mutex};
+        use tracing::instrument::WithSubscriber as _;
+        #[derive(Clone)]
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (state, _directory) = crate::api::tests::test_state().await;
+        for headers_arrive in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut input = [0u8; 4096];
+                let _ = socket.read(&mut input).await.unwrap();
+                if headers_arrive {
+                    socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                }
+            });
+            let request_id = Uuid::now_v7();
+            let account_id = Uuid::now_v7();
+            let route = PreparedProxyRoute {
+                request_workspace: None,
+                inspect_stream_rejection: false,
+                route: ResolvedUpstream {
+                    route_id: Uuid::now_v7(),
+                    account_id,
+                    transport_revision: 42,
+                    credential_generation: 7,
+                    driver: "http-json".into(),
+                    base_url: "http://unused.invalid".into(),
+                    config: json!({"timeout_seconds": 1}),
+                    upstream_model: "preparation-test".into(),
+                    credential: UpstreamCredential::None,
+                },
+                forwarded_body: Bytes::from_static(b"{}"),
+                component_input_bytes: 0,
+                upstream_stream: false,
+                codex: None,
+                component_request: None,
+                responses_chat: None,
+                upstream_path: "/v1/chat/completions",
+                wait_for_compaction: false,
+                compact_v2_bridge: false,
+                wrap_compact_as_sse: false,
+                responses_anthropic: None,
+            };
+
+            let mut route = route;
+            route.route.base_url = format!("http://{address}");
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let sink = Writer(captured.clone());
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .without_time()
+                .with_writer(move || sink.clone())
+                .finish();
+            let context = proxy_diagnostics::Context::new();
+            let result = proxy_diagnostics::CONTEXT
+                .scope(
+                    context,
+                    send_reqwest_proxy_route_with_preparation(
+                        &state,
+                        &HeaderMap::new(),
+                        Protocol::OpenAiChat,
+                        request_id,
+                        &route,
+                        3,
+                        None,
+                        async { Ok(reqwest::Client::new()) },
+                    ),
+                )
+                .with_subscriber(subscriber)
+                .await;
+            server.await.unwrap();
+            if headers_arrive {
+                assert!(result.is_ok());
+            } else {
+                assert!(result.is_err());
+            }
+            let bytes = captured.lock().unwrap();
+            let events: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|event| event["fields"]["message"] == "proxy upstream execute observation")
+                .collect();
+            assert_eq!(events.len(), if headers_arrive { 2 } else { 1 });
+            assert_eq!(events[0]["fields"]["phase"], "send_started");
+            for event in &events {
+                assert_eq!(event["fields"]["request_id"], request_id.to_string());
+                assert_eq!(event["fields"]["outbound_attempt"], 3);
+                assert_eq!(event["fields"]["connect_attempt"], 1);
+                assert!(!event.to_string().contains(&address.to_string()));
+            }
+            if headers_arrive {
+                assert_eq!(events[1]["fields"]["phase"], "headers_available");
+                assert_eq!(events[1]["fields"]["status"], 503);
+                assert!(
+                    events[1]["fields"]["elapsed_ms"].as_u64().unwrap()
+                        >= events[0]["fields"]["elapsed_ms"].as_u64().unwrap()
+                );
+            }
+        }
+    }
+
     async fn assert_preparation_failure_has_one_terminal_writer(drain_before_terminal: bool) {
         let (state, _directory) = crate::api::tests::test_state().await;
         let request_id = Uuid::now_v7();
