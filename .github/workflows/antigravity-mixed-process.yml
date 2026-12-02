@@ -62,7 +62,14 @@ jobs:
           git fetch --depth=1 origin "$MTC_OLD_SHA" "$MTC_NEW_SHA"
           # Retained helper binaries are valid only while these production
           # request, package and settlement paths match the current PR head.
-          git diff --exit-code "$MTC_NEW_SHA" HEAD -- src/api/generation src/db/generation src/plugin.rs src/plugin src/provider
+          git diff --exit-code "$MTC_NEW_SHA" HEAD -- src/api/generation src/db/generation src/plugin.rs src/plugin src/provider ':!src/api/generation/synchronous_entry.rs'
+          python3 - <<'PYCODE'
+          import os, subprocess
+          path = 'src/api/generation/synchronous_entry.rs'
+          def production(ref):
+              return subprocess.check_output(['git', 'show', f'{ref}:{path}']).split(b'#[cfg(test)]', 1)[0]
+          assert production(os.environ['MTC_NEW_SHA']) == production('HEAD'), 'candidate image entry path changed'
+          PYCODE
           git worktree add "$MTC_OLD_HOST" "$MTC_OLD_SHA"
           git worktree add "$MTC_NEW_HOST" "$MTC_NEW_SHA"
           for HOST in "$MTC_OLD_HOST" "$MTC_NEW_HOST"; do
