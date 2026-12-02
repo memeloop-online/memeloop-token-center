@@ -1523,7 +1523,18 @@ mod tests {
     }
 
     async fn full_ram_source(memory: Arc<ProxyMemoryBudget>) -> Arc<BodyCarrier> {
-        full_ram_source_with_archive(memory, ArchiveStore::memory_for_test()).await
+        let archive = if std::env::var("MTC_DIAGNOSTIC_SINGLE_PUT").as_deref() == Ok("1") {
+            ArchiveStore::single_put_memory_transport_for_test()
+        } else {
+            ArchiveStore::memory_for_test()
+        };
+        let source = full_ram_source_with_archive(memory.clone(), archive).await;
+        if std::env::var_os("MTC_DIAGNOSTIC_SEAL").is_some() {
+            bounded_stage("seal", &memory, source.seal_to_objects())
+                .await
+                .unwrap();
+        }
+        source
     }
 
     async fn full_ram_source_with_archive(
