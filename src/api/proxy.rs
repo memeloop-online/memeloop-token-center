@@ -3615,7 +3615,7 @@ async fn finish_buffered_request_before_deadline(
         }
         Err(error) => return Err(error),
     };
-    let _response_buffer = request
+    let response_buffer = request
         .state
         .metrics
         .memory_usage(crate::metrics::MemoryComponent::ResponseBuffer, body.len());
@@ -3630,6 +3630,21 @@ async fn finish_buffered_request_before_deadline(
             .own_response_bytes(body)
             .ok_or_else(|| AppError::capacity_error("upstream_response_memory_capacity"))?;
     }
+    // Keep both the payload permit and its diagnostic guard with the actual
+    // HTTP bytes, rather than the unrelated financial acknowledgement.
+    struct BufferedResponseBytes {
+        bytes: Bytes,
+        _memory: crate::metrics::MemoryUsageGuard,
+    }
+    impl AsRef<[u8]> for BufferedResponseBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    body = Bytes::from_owner(BufferedResponseBytes {
+        bytes: body,
+        _memory: response_buffer,
+    });
     let stored_response = format!("gap://{request_id}/response");
     let routing_session_id = request
         .conversation
@@ -3670,7 +3685,7 @@ async fn finish_buffered_request_before_deadline(
     .with_supplier_summary(&body);
     request.state.pending_terminals.submit_with_preparation(
         snapshot,
-        (body.clone(), request.memory.clone(), _response_buffer),
+        (),
         conversation
             .as_ref()
             .map(|conversation| conversation.terminal_receipt_seed(response_id.as_deref())),
