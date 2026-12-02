@@ -318,7 +318,10 @@ async fn assert_quota_failover_and_real_probe_recovery(
         .await
         .unwrap();
     assert_eq!(
-        ordinary.iter().map(|candidate| candidate.account_id).collect::<Vec<_>>(),
+        ordinary
+            .iter()
+            .map(|candidate| candidate.account_id)
+            .collect::<Vec<_>>(),
         vec![fixture.accounts[1], account],
         "ordinary routing prefers healthy capacity while retaining recoverable evidence"
     );
