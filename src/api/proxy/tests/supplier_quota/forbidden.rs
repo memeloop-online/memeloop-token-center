@@ -242,7 +242,10 @@ async fn assert_quota_failover_and_real_probe_recovery(
         let chat = send_resilient_chat(&fixture, None, false);
         // Keep the in-process router future outside this multi-phase fixture's
         // inline state. The real router, suppliers and default stack are unchanged.
-        eprintln!("quota403 chat_future_bytes={}", std::mem::size_of_val(&chat));
+        eprintln!(
+            "quota403 chat_future_bytes={}",
+            std::mem::size_of_val(&chat)
+        );
         let response = Box::pin(chat).await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
