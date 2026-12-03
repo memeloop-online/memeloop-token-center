@@ -508,6 +508,10 @@ function soakMetrics(url: string, token: string, complete: (value: Obj) => void,
         native_allocated_bytes: 'memeloop_token_center_native_allocator_bytes{state="allocated"}',
         native_free_bytes: 'memeloop_token_center_native_allocator_bytes{state="free"}',
         native_mmap_bytes: 'memeloop_token_center_native_allocator_bytes{state="mmap"}',
+        native_releasable_bytes: 'memeloop_token_center_native_allocator_bytes{state="releasable"}',
+        sqlite_heap_bytes: 'memeloop_token_center_sqlite_heap_bytes',
+        db_pool_idle_connections: 'memeloop_token_center_db_pool_connections{state="idle"}',
+        db_pool_in_use_connections: 'memeloop_token_center_db_pool_connections{state="in_use"}',
       })) {
         const matches = lines.filter((line) => line.startsWith(`${series} `));
         const rawValue = matches.length === 1 ? matches[0]!.slice(series.length + 1).trim() : "";
