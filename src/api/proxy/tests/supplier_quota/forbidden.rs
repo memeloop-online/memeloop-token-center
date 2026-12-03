@@ -541,7 +541,11 @@ async fn proven_kimi_concurrency_retries_same_once_then_authorized_sibling_with_
         )
         .await;
         let pool = install_native_kimi_primary(&fixture).await;
-        let response = send_resilient_chat(&fixture, None, false).await;
+        let response = routing::with_native_kimi_mock_target(
+            primary.uri(),
+            send_resilient_chat(&fixture, None, false),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
@@ -584,8 +588,9 @@ async fn install_native_kimi_primary(fixture: &ResilientRouteFixture) -> sqlx::A
     let sealed =
         crate::provider::seal_credential(&credential, fixture.state.config.key_pepper.as_bytes())
             .unwrap();
-    sqlx::query("UPDATE upstream_accounts SET driver=$1,auth_kind='oauth' WHERE id=$2")
+    sqlx::query("UPDATE upstream_accounts SET driver=$1,auth_kind='oauth',config_json=json_set(config_json,'$.base_url',$2) WHERE id=$3")
         .bind(crate::oauth::managed::kimi::PROVIDER_DRIVER)
+        .bind(crate::oauth::managed::kimi::BASE_URL)
         .bind(fixture.accounts[0].to_string())
         .execute(&pool)
         .await
@@ -620,7 +625,11 @@ async fn unusable_retry_after_retains_original_kimi_rejection_without_second_pos
             .await;
         let fixture = resilient_route_fixture("kimi-unusable-delay", &[(upstream.uri(), 0)]).await;
         let pool = install_native_kimi_primary(&fixture).await;
-        let response = send_resilient_chat(&fixture, None, false).await;
+        let response = routing::with_native_kimi_mock_target(
+            upstream.uri(),
+            send_resilient_chat(&fixture, None, false),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let retained: Vec<_> = response
             .headers()
@@ -657,7 +666,10 @@ async fn cancelling_kimi_retry_wait_preserves_source_and_never_posts_again() {
     let pool = install_native_kimi_primary(&fixture).await;
     let waiting = routing::test_preexecution_wait(fixture.accounts[0]);
     {
-        let request = send_resilient_chat(&fixture, None, false);
+        let request = routing::with_native_kimi_mock_target(
+            upstream.uri(),
+            send_resilient_chat(&fixture, None, false),
+        );
         tokio::pin!(request);
         tokio::time::timeout(Duration::from_secs(3),async {
             tokio::select! {
