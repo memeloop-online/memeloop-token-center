@@ -131,10 +131,41 @@ pub(in crate::api::proxy) async fn with_native_kimi_mock_target<F: std::future::
     NATIVE_KIMI_MOCK_TARGET.scope(target, future).await
 }
 
+#[cfg(test)]
+pub(in crate::api::proxy) async fn with_direct_deepseek_mock_target<F: std::future::Future>(
+    target: String,
+    future: F,
+) -> F::Output {
+    let url = url::Url::parse(&target).unwrap();
+    assert!(
+        url.host_str()
+            .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback())
+    );
+    NATIVE_KIMI_MOCK_TARGET.scope(target, future).await
+}
+
+#[cfg(test)]
+fn declared_deepseek_url(route: &PreparedProxyRoute) -> Option<url::Url> {
+    let url = url::Url::parse(&network::upstream_api_url(
+        &route.route.base_url,
+        route.upstream_path,
+    ))
+    .ok()?;
+    super::capacity::SupplierAdmissionAuthority::from_urls(
+        &route.route.driver,
+        route.route.credential.auth_kind(),
+        &url,
+        &url,
+    )?;
+    Some(url)
+}
+
 fn transport_base_url(route: &PreparedProxyRoute) -> String {
     #[cfg(test)]
-    if route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
-        && route.route.base_url == crate::oauth::managed::kimi::BASE_URL
+    if ((route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
+        && route.route.base_url == crate::oauth::managed::kimi::BASE_URL)
+        || declared_deepseek_url(route).is_some())
         && let Ok(target) = NATIVE_KIMI_MOCK_TARGET.try_with(Clone::clone)
     {
         return target;
@@ -367,6 +398,18 @@ where
             ))
             .ok();
             let admission_authority = sent.as_ref().and_then(|sent| {
+                #[cfg(test)]
+                if NATIVE_KIMI_MOCK_TARGET.try_with(|_| ()).is_ok()
+                    && sent == response.url()
+                    && let Some(declared) = declared_deepseek_url(route)
+                {
+                    return super::capacity::SupplierAdmissionAuthority::from_urls(
+                        &route.route.driver,
+                        route.route.credential.auth_kind(),
+                        &declared,
+                        &declared,
+                    );
+                }
                 super::capacity::SupplierAdmissionAuthority::from_urls(
                     &route.route.driver,
                     route.route.credential.auth_kind(),

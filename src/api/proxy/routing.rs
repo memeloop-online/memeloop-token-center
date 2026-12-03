@@ -11,7 +11,9 @@ mod compact_file;
 pub(super) mod diagnostics;
 mod http;
 #[cfg(test)]
-pub(super) use http::{with_failed_probe_preparation, with_native_kimi_mock_target};
+pub(super) use http::{
+    with_direct_deepseek_mock_target, with_failed_probe_preparation, with_native_kimi_mock_target,
+};
 #[cfg(test)]
 mod component_workspace_tests;
 pub(super) mod kimi;
