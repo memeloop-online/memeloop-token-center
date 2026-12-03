@@ -1,6 +1,8 @@
 use super::*;
 
-async fn pending(database: &Database) -> (AuthenticatedKey, UsageReservation, Uuid, Uuid) {
+async fn pending(
+    database: &Database,
+) -> (AuthenticatedKey, UsageReservation, Uuid, Uuid, Vec<String>) {
     let (key, reservation, request_id) = admitted(database, false).await;
     let body =
         serde_json::json!({"messages": [{"role": "user", "content": request_id.to_string()}]});
@@ -44,6 +46,7 @@ async fn pending(database: &Database) -> (AuthenticatedKey, UsageReservation, Uu
             .unwrap()
     );
     assert_counts(database, request_id, reservation.id, 1).await;
+    let terminal_events = projected_event_ids(database, request_id).await;
     let owner = Uuid::now_v7();
     assert!(
         database
@@ -53,7 +56,7 @@ async fn pending(database: &Database) -> (AuthenticatedKey, UsageReservation, Uu
             .iter()
             .any(|task| task.request_id == request_id)
     );
-    (key, reservation, request_id, owner)
+    (key, reservation, request_id, owner, terminal_events)
 }
 
 async fn expiry(database: &Database, request_id: Uuid) -> i64 {
@@ -61,7 +64,12 @@ async fn expiry(database: &Database, request_id: Uuid) -> i64 {
         .bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap()
 }
 
-async fn retained(database: &Database, request_id: Uuid, expected_expiry: i64) {
+async fn retained(
+    database: &Database,
+    request_id: Uuid,
+    expected_expiry: i64,
+    terminal_events: &[String],
+) {
     let row = sqlx::query("SELECT lease_owner, lease_expires_at, terminal_lease_expires_at, projected_at, (SELECT COUNT(*) FROM conversation_semantic_payloads WHERE request_id = $1) AS payloads, (SELECT COUNT(*) FROM conversation_observations WHERE request_id = $1) AS observations FROM conversation_projection_outbox WHERE request_id = $1")
         .bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
     assert_eq!(row.get::<String, _>("lease_owner"), "terminal-v118");
@@ -74,8 +82,8 @@ async fn retained(database: &Database, request_id: Uuid, expected_expiry: i64) {
     assert_eq!(row.get::<i64, _>("payloads"), 1);
     assert_eq!(row.get::<i64, _>("observations"), 0);
     assert_eq!(
-        projected_event_ids(database, request_id).await.len(),
-        1,
+        projected_event_ids(database, request_id).await,
+        terminal_events,
         "rolled back or declined semantic attempts cannot publish completion"
     );
 }
@@ -120,7 +128,7 @@ async fn retry_contract(database_url: &str) {
     let database = Database::connect_with_max(database_url, 1).await.unwrap();
     database.migrate().await.unwrap();
     let blockers = sqlx::PgPool::connect(database_url).await.unwrap();
-    let (_key, reservation, request_id, owner) = pending(&database).await;
+    let (_key, reservation, request_id, owner, terminal_events) = pending(&database).await;
     let original_expiry = expiry(&database, request_id).await;
     assert!(
         !database
@@ -128,7 +136,7 @@ async fn retry_contract(database_url: &str) {
             .await
             .unwrap()
     );
-    retained(&database, request_id, original_expiry).await;
+    retained(&database, request_id, original_expiry, &terminal_events).await;
     let legacy_owner = Uuid::now_v7().to_string();
     sqlx::query("UPDATE conversation_projection_outbox SET lease_owner = $1 WHERE request_id = $2")
         .bind(&legacy_owner)
@@ -171,7 +179,7 @@ async fn retry_contract(database_url: &str) {
     let retry_expiry = expiry(&database, request_id).await;
     assert!(retry_expiry < original_expiry);
     assert!(retry_expiry > unix_millis() && retry_expiry <= unix_millis() + 1000);
-    retained(&database, request_id, retry_expiry).await;
+    retained(&database, request_id, retry_expiry, &terminal_events).await;
     assert!(
         database
             .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
@@ -197,10 +205,10 @@ async fn retry_contract(database_url: &str) {
             .await
             .unwrap()
     );
-    retained(&database, request_id, new_expiry).await;
+    retained(&database, request_id, new_expiry, &terminal_events).await;
     complete(&database, request_id, &reservation, next_owner).await;
 
-    let (_key, reservation, request_id, owner) = pending(&database).await;
+    let (_key, reservation, request_id, owner, terminal_events) = pending(&database).await;
     let original_expiry = expiry(&database, request_id).await;
     let terminal_projected_at: i64 = sqlx::query_scalar(
         "SELECT projected_at FROM terminal_projection_outbox WHERE request_id = $1",
@@ -222,7 +230,7 @@ async fn retry_contract(database_url: &str) {
             .await
             .unwrap()
     );
-    retained(&database, request_id, original_expiry).await;
+    retained(&database, request_id, original_expiry, &terminal_events).await;
     sqlx::raw_sql("DROP TRIGGER reject_retry ON conversation_projection_outbox; DROP FUNCTION reject_retry();")
         .execute(&blockers).await.unwrap();
     assert!(
@@ -271,7 +279,7 @@ async fn retry_contract(database_url: &str) {
             "CREATE FUNCTION reject_content() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END $$; CREATE TRIGGER reject_content BEFORE INSERT ON semantic_atoms FOR EACH ROW EXECUTE FUNCTION reject_content();",
         ),
     ] {
-        let (_key, reservation, request_id, owner) = pending(&database).await;
+        let (_key, reservation, request_id, owner, terminal_events) = pending(&database).await;
         let original_expiry = expiry(&database, request_id).await;
         sqlx::raw_sql(trigger).execute(&blockers).await.unwrap();
         assert!(
@@ -281,7 +289,7 @@ async fn retry_contract(database_url: &str) {
                 .is_err(),
             "{name}"
         );
-        retained(&database, request_id, original_expiry).await;
+        retained(&database, request_id, original_expiry, &terminal_events).await;
         assert!(
             database
                 .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
@@ -298,7 +306,7 @@ async fn retry_contract(database_url: &str) {
         .unwrap();
         complete(&database, request_id, &reservation, owner).await;
     }
-    let (_key, reservation, request_id, owner) = pending(&database).await;
+    let (_key, reservation, request_id, owner, terminal_events) = pending(&database).await;
     let original_expiry = expiry(&database, request_id).await;
     sqlx::raw_sql("CREATE FUNCTION reject_observation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING ERRCODE = '55P03', MESSAGE = 'injected retryable observation statement'; END $$; CREATE TRIGGER reject_observation BEFORE INSERT ON conversation_observations FOR EACH ROW EXECUTE FUNCTION reject_observation();")
         .execute(&blockers).await.unwrap();
@@ -311,7 +319,7 @@ async fn retry_contract(database_url: &str) {
     let retry_expiry = expiry(&database, request_id).await;
     assert!(retry_expiry < original_expiry);
     assert!(retry_expiry > unix_millis() && retry_expiry <= unix_millis() + 1000);
-    retained(&database, request_id, retry_expiry).await;
+    retained(&database, request_id, retry_expiry, &terminal_events).await;
     sqlx::raw_sql("DROP TRIGGER reject_observation ON conversation_observations; DROP FUNCTION reject_observation();")
         .execute(&blockers).await.unwrap();
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -326,7 +334,7 @@ async fn retry_contract(database_url: &str) {
     );
     complete(&database, request_id, &reservation, next_owner).await;
 
-    let (key, reservation, request_id, owner) = pending(&database).await;
+    let (key, reservation, request_id, owner, terminal_events) = pending(&database).await;
     let original_expiry = expiry(&database, request_id).await;
     sqlx::raw_sql("CREATE FUNCTION reject_ack() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING ERRCODE = '55P03', MESSAGE = 'injected retryable ACK statement'; END $$; CREATE TRIGGER reject_ack BEFORE UPDATE OF projected_at ON conversation_projection_outbox FOR EACH ROW EXECUTE FUNCTION reject_ack();")
         .execute(&blockers).await.unwrap();
@@ -338,7 +346,7 @@ async fn retry_contract(database_url: &str) {
     );
     let retry_expiry = expiry(&database, request_id).await;
     assert!(retry_expiry < original_expiry);
-    retained(&database, request_id, retry_expiry).await;
+    retained(&database, request_id, retry_expiry, &terminal_events).await;
     let atoms: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM semantic_atoms WHERE tenant_id = $1")
         .bind(key.tenant_id.to_string())
         .fetch_one(&database.pool)
@@ -363,7 +371,7 @@ async fn retry_contract(database_url: &str) {
     );
     complete(&database, request_id, &reservation, next_owner).await;
 
-    let (_key, reservation, request_id, owner) = pending(&database).await;
+    let (_key, reservation, request_id, owner, terminal_events) = pending(&database).await;
     let original_expiry = expiry(&database, request_id).await;
     sqlx::raw_sql("CREATE FUNCTION reject_ack() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'injected final commit failure'; END $$; CREATE CONSTRAINT TRIGGER reject_ack AFTER UPDATE ON conversation_projection_outbox DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_ack();")
         .execute(&blockers).await.unwrap();
@@ -373,7 +381,7 @@ async fn retry_contract(database_url: &str) {
             .await
             .is_err()
     );
-    retained(&database, request_id, original_expiry).await;
+    retained(&database, request_id, original_expiry, &terminal_events).await;
     assert!(
         database
             .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
@@ -389,7 +397,7 @@ async fn retry_contract(database_url: &str) {
     .unwrap();
     complete(&database, request_id, &reservation, owner).await;
 
-    let (_key, reservation, request_id, owner) = pending(&database).await;
+    let (_key, reservation, request_id, owner, terminal_events) = pending(&database).await;
     let original_expiry = expiry(&database, request_id).await;
     sqlx::query("SET lock_timeout = '5s'")
         .execute(&database.pool)
@@ -426,7 +434,7 @@ async fn retry_contract(database_url: &str) {
     operation.abort();
     assert!(operation.await.unwrap_err().is_cancelled());
     blocker.rollback().await.unwrap();
-    retained(&database, request_id, original_expiry).await;
+    retained(&database, request_id, original_expiry, &terminal_events).await;
     assert!(
         database
             .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
