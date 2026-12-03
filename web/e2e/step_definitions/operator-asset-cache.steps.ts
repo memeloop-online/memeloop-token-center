@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { Then } from '@cucumber/cucumber';
 import { baseURL } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
+import { operatorCredentialEntryForm } from './dogfood.support.js';
 
 const immutable = 'public, max-age=31536000, immutable';
+const operatorChunk = /^\/ui-assets\/assets\/Operator-[A-Za-z0-9_-]{8}\.js$/;
 const fingerprinted = /^\/ui-assets\/assets\/[^/]+-[A-Za-z0-9_-]{8}\.(?:js|css)$/;
 
 Then('the operator document stays fresh while Chromium reuses fingerprinted assets', async function (this: DogfoodWorld) {
@@ -12,6 +14,7 @@ Then('the operator document stays fresh while Chromium reuses fingerprinted asse
     performance.getEntriesByType('resource').map((entry) => {
       const timing = entry as PerformanceResourceTiming;
       return {
+        url: timing.name,
         path: new URL(timing.name).pathname,
         transfer: timing.transferSize,
         decoded: timing.decodedBodySize,
@@ -27,7 +30,10 @@ Then('the operator document stays fresh while Chromium reuses fingerprinted asse
   );
   assert.ok(entries.some((path) => path.endsWith('.js')), 'expected an operator entry script');
   assert.ok(entries.some((path) => path.endsWith('.css')), 'expected an operator stylesheet');
+  await operatorCredentialEntryForm(page).waitFor({ state: 'visible' });
   const cold = await resourceTimings();
+  const coldOperator = cold.find((entry) => operatorChunk.test(entry.path) && entry.transfer > 0 && entry.decoded > 0);
+  assert.ok(coldOperator, 'expected a cold transfer for the lazy Operator chunk');
   for (const path of entries) {
     assert.match(path, fingerprinted);
     assert.ok(cold.some((entry) => entry.path === path && entry.transfer > 0 && entry.decoded > 0), `expected cold bytes for ${path}`);
@@ -37,13 +43,16 @@ Then('the operator document stays fresh while Chromium reuses fingerprinted asse
   const secondDocument = await page.goto('/operator?asset-cache=warm');
   assert.equal(secondDocument?.status(), 200);
   assert.equal(secondDocument?.headers()['cache-control'], 'no-store');
+  await operatorCredentialEntryForm(page).waitFor({ state: 'visible' });
   const warm = await resourceTimings();
+  assert.ok(warm.some((entry) => entry.url === coldOperator.url && entry.transfer === 0 && entry.decoded > 0),
+    `expected cached bytes for ${coldOperator.path}`);
   for (const path of entries) {
     assert.ok(warm.some((entry) => entry.path === path && entry.transfer === 0 && entry.decoded > 0), `expected cached bytes for ${path}`);
   }
 
   // Fetch independently of Chromium so headers are checked without warming its cache.
-  for (const path of entries) {
+  for (const path of [...entries, coldOperator.path]) {
     const response = await fetch(new URL(path, baseURL));
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('cache-control'), immutable);
