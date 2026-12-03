@@ -108,7 +108,7 @@ try {
   assert.equal(context.response.text, expectedAnswers[1], 'assistant body must equal the real streamed provider output');
   assert(context.response.text_cursor && context.response.node_id && context.response.total_chars > 0);
   const content = object((await gateway.request(`${contextPath}/content?${new URLSearchParams({ cursor: context.response.text_cursor })}`, 'GET', undefined, issued.key)).raw);
-  assert.equal(content.text, expectedAnswers[1]);
+  assert.equal(content.content, expectedAnswers[1]);
   for (const path of [contextPath, `${contextPath}/content?${new URLSearchParams({ cursor: context.response.text_cursor })}`, dialoguePath]) {
     const denied = await fetch(`http://127.0.0.1:18080${path}`, { headers: { authorization: `Bearer ${other.key}` } });
     assert([403,404].includes(denied.status));
