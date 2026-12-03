@@ -1,0 +1,112 @@
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { client, object, keyPolicy, segment, verifyStream } from '../image-e2e/image-contract.ts';
+
+const token = process.env.E2E_SERVICE_TOKEN!;
+const control = client('http://127.0.0.1:18081', token);
+const gateway = client('http://127.0.0.1:18080', token);
+const nonce = randomUUID().replaceAll('-', '');
+const tenant = `projector-${nonce}`, model = `${tenant}-model`, session = `${tenant}-session`;
+const sql = (query: string) => execFileSync('docker', ['exec', '-e', `PGPASSWORD=${process.env.E2E_PG_PASSWORD}`, 'image-e2e-postgres', 'psql', '-U', 'token_center', '-d', 'token_center_test', '-Atc', query], { encoding: 'utf8' }).trim();
+const upstream = await control.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
+const route = await control.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
+await control.post(`/internal/v1/prices/USD/${model}`, { input_per_million: '0.01', output_per_million: '0.02' });
+const policy = { ...keyPolicy, enforcement_mode: 'prepaid' };
+const issued = await control.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'synthetic projector', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy });
+const other = await control.post('/internal/v1/keys', { tenant_external_id: `other-${nonce}`, principal_external_id: `other-${nonce}`, alias: 'other', currency: 'USD', initial_balance: '100', route_ids: [], policy });
+const question = `synthetic text ${nonce}`;
+const turns = [
+  [{ role: 'user', content: question }],
+  [{ role: 'user', content: question }, { role: 'assistant', content: 'synthetic answer' }, { role: 'user', content: [{ type: 'text', text: `synthetic image ${nonce}` }, { type: 'image_url', image_url: { url: `data:image/png;base64,${Buffer.from('synthetic-media').toString('base64')}` } }] }],
+];
+const ids: string[] = [];
+for (const messages of turns) {
+  const response = await fetch('http://127.0.0.1:18080/v1/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${issued.key}`, 'content-type': 'application/json', 'x-mtc-conversation-id': session }, body: JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } }), signal: AbortSignal.timeout(60_000) });
+  assert.equal(response.status, 200);
+  verifyStream(Buffer.from(await response.arrayBuffer()));
+  const id = response.headers.get('x-mtc-request-id')!;
+  assert.match(id, /^[0-9a-f-]{36}$/); ids.push(id);
+}
+// Both complete responses returned while the projection consumer was absent.
+assert.equal(sql(`SELECT count(*) FROM conversation_observations WHERE request_id IN ('${ids.join("','")}')`), '0');
+const laneSnapshot = () => sql("SELECT 'metered',count(*),coalesce(sum(attempts),0) FROM metered_usage_projection_outbox UNION ALL SELECT 'plugin',count(*),coalesce(sum(consecutive_failures),0) FROM plugin_service_data_snapshots");
+const untouched = laneSnapshot();
+let projector: ReturnType<typeof spawn>;
+function start() {
+  projector = spawn(process.env.E2E_BINARY!, ['serve', '--role', 'conversation-projector'], { env: { ...process.env, MTC_LISTEN: '127.0.0.1:18083', MTC_RUN_MIGRATIONS_ON_START: 'false' }, stdio: ['ignore', 'inherit', 'inherit'] });
+}
+async function stop() {
+  projector.kill('SIGTERM');
+  await Promise.race([new Promise<void>((resolve, reject) => projector.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`projector exit ${code}`)))), delay(35_000).then(() => { throw new Error('projector shutdown timed out'); })]);
+}
+start();
+try {
+  let rows: any[] = [];
+  let cluster = '';
+  for (let attempt = 0; attempt < 60; attempt++) {
+    assert.equal(projector.exitCode, null);
+    const listing = object((await gateway.request('/self/v1/sessions?limit=100', 'GET', undefined, issued.key)).raw);
+    for (const entry of listing.sessions ?? []) {
+      const detail = object((await gateway.request(`/self/v1/sessions/${segment(entry.session_id)}`, 'GET', undefined, issued.key)).raw);
+      if (ids.every(id => detail.requests?.some((row: any) => row.request_id === id))) { rows = detail.requests; cluster = entry.session_id; }
+    }
+    if (cluster && sql(`SELECT count(*) FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}') AND projected_at IS NOT NULL`) === '2') break;
+    await delay(1000);
+  }
+  assert(cluster, 'both turns must belong to one session');
+  const selected = rows.filter(row => ids.includes(row.request_id));
+  assert.equal(selected.length, 2);
+  assert.deepEqual([...selected].sort((a,b) => a.created_at - b.created_at || a.request_id.localeCompare(b.request_id)).map(row => row.request_id), ids);
+  for (const id of ids) {
+    for (const side of ['request', 'response']) {
+      const archive = await gateway.request(`/self/v1/requests/${id}/archive/${side}`, 'GET', undefined, issued.key);
+      assert.equal(archive.status, 200);
+      const denied = await fetch(`http://127.0.0.1:18080/self/v1/requests/${id}/archive/${side}`, { headers: { authorization: `Bearer ${other.key}` } });
+      assert([403,404].includes(denied.status));
+    }
+  }
+  // Read the normal immutable semantic manifest and its authorized media cursor.
+  const semanticPath = `/self/v1/sessions/${segment(cluster)}/requests/${ids[1]}/semantic-view`;
+  let semantic: any;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    semantic = object((await gateway.request(semanticPath, 'GET', undefined, issued.key)).raw);
+    if (semantic.status === 'published') break;
+    await delay(1000);
+  }
+  assert.equal(semantic.status, 'published');
+  assert(!JSON.stringify(semantic).includes('data:image/'));
+  let foundMedia = false;
+  let page = semantic;
+  while (true) {
+    for (const item of page.instances ?? []) {
+      const parts = object((await gateway.request(`${semanticPath}?${new URLSearchParams({ parts_cursor: item.atom_cursor })}`, 'GET', undefined, issued.key)).raw);
+      for (const part of parts.parts ?? []) {
+        const media = part.media?.read_cursor;
+        if (media) {
+          const response = await gateway.request(`${semanticPath}?${new URLSearchParams({ media_cursor: media })}`, 'GET', undefined, issued.key);
+          assert.deepEqual(response.raw, Buffer.from('synthetic-media'));
+          const deniedMedia = await fetch(`http://127.0.0.1:18080${semanticPath}?${new URLSearchParams({ media_cursor: media })}`, { headers: { authorization: `Bearer ${other.key}` } });
+          assert([403,404].includes(deniedMedia.status));
+          foundMedia = true;
+        }
+      }
+    }
+    if (!page.next_cursor) break;
+    page = object((await gateway.request(`${semanticPath}?${new URLSearchParams({ cursor: page.next_cursor })}`, 'GET', undefined, issued.key)).raw);
+  }
+  assert(foundMedia, 'authorized archived image must be readable through a cursor');
+  const denied = await fetch(`http://127.0.0.1:18080/self/v1/sessions/${segment(cluster)}`, { headers: { authorization: `Bearer ${other.key}` } });
+  assert([403,404].includes(denied.status));
+  assert(!JSON.stringify(selected).includes('data:image/'), 'session listing must not embed image payload');
+  const projectionSnapshot = () => sql(`SELECT request_id,projected_at,attempts FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}') ORDER BY request_id`);
+  const before = projectionSnapshot();
+  await stop(); start(); await delay(6000); await stop();
+  assert.equal(projectionSnapshot(), before, 'restart must not reclaim completed receipts');
+  assert.equal(laneSnapshot(), untouched, 'unrelated lanes changed');
+  assert.equal(sql(`SELECT count(*) FROM conversation_observations WHERE request_id IN ('${ids.join("','")}')`), '2');
+  console.log(JSON.stringify({ contract: 'conversation-projector', requests: ids.length, broad_worker_processes: 0, paused_hot_path: 'passed', pg_projection: 'passed', archive_acl: 'passed', restart: 'idempotent', other_lanes: 'unchanged', clickhouse: 'not_exercised' }));
+} finally {
+  if (projector!.exitCode === null) await stop();
+}
