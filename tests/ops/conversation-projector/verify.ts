@@ -43,14 +43,20 @@ async function stop() {
   projector.kill('SIGTERM');
   await Promise.race([new Promise<void>((resolve, reject) => projector.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`projector exit ${code}`)))), delay(35_000).then(() => { throw new Error('projector shutdown timed out'); })]);
 }
-// Arm one actual stored object before the dedicated consumer starts.
+// The receipt may still name the original staging object. The consumer follows
+// the durable raw-capture marker to CAS; gate that exact published CAS object.
+const tenantId = sql(`SELECT tenant_id FROM request_records WHERE id='${ids[0]}'`);
+assert.match(tenantId,/^[0-9a-f-]{36}$/);
 let slowObject = '';
 for (let attempt = 0; attempt < 60; attempt++) {
-  slowObject = sql(`SELECT request_object FROM request_records WHERE id='${ids[0]}'`);
-  if (slowObject && !slowObject.startsWith('gap://')) break;
+  try {
+    const raw = execFileSync('curl', ['--config', '-', '--fail', '--silent', '--aws-sigv4', 'aws:amz:us-east-1:s3', `http://127.0.0.1:19001/image-e2e/tenants/${tenantId}/raw/v1/${ids[0]}/request.json`], { input: `user = "rustfs-test-fixture:${process.env.E2E_S3_PASSWORD}"\n`, encoding: 'utf8', stdio: ['pipe','pipe','pipe'] });
+    slowObject = JSON.parse(raw).object_locator;
+    if (slowObject) break;
+  } catch {}
   await delay(500);
 }
-assert(slowObject && !slowObject.startsWith('gap://'));
+assert(slowObject && slowObject.startsWith(`tenants/${tenantId}/cas/`));
 await fetch(`http://127.0.0.1:19001/__slow__/arm/${encodeURIComponent(`/image-e2e/${slowObject}`)}`);
 start();
 try {
@@ -64,7 +70,7 @@ try {
     await delay(1000);
   }
   const slowStatus = await (await fetch('http://127.0.0.1:19001/__slow__/status')).json();
-  assert(slowEntered && smallCompletedWhileSlow, 'small object must progress while selected slow object remains in flight');
+  assert(slowEntered && smallCompletedWhileSlow, `small object must progress while selected slow object remains in flight: ${JSON.stringify({slowEntered,smallCompletedWhileSlow,slowStatus})}`);
   assert.equal(slowStatus.completed,1, 'slow real-object GET must finish exactly once');
   let rows: any[] = [];
   let cluster = '';
