@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { client, object, keyPolicy, segment, verifyStream } from '../image-e2e/image-contract.ts';
+import { client, decode, object, keyPolicy, segment, verifyStream } from '../image-e2e/image-contract.ts';
 
 const token = process.env.E2E_SERVICE_TOKEN!;
 const control = client('http://127.0.0.1:18081', token);
@@ -22,11 +22,15 @@ const turns = [
   [{ role: 'user', content: question }, { role: 'assistant', content: 'synthetic answer' }, { role: 'user', content: [{ type: 'text', text: `synthetic image ${nonce}` }, { type: 'image_url', image_url: { url: `data:image/png;base64,${Buffer.from('synthetic-media').toString('base64')}` } }] }],
 ];
 const ids: string[] = [];
+const expectedAnswers: string[] = [];
 for (const messages of turns) {
   const response = await fetch('http://127.0.0.1:18080/v1/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${issued.key}`, 'content-type': 'application/json', 'x-mtc-conversation-id': session }, body: JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } }), signal: AbortSignal.timeout(60_000) });
   if (response.status !== 200) throw new Error(`synthetic gateway status ${response.status}: ${await response.text()}`);
   assert.equal(response.status, 200);
-  verifyStream(Buffer.from(await response.arrayBuffer()));
+  const body = Buffer.from(await response.arrayBuffer());
+  verifyStream(body);
+  expectedAnswers.push(decode(body).split(/\r?\n/).filter(line => line.startsWith('data: ') && line !== 'data: [DONE]').map(line => JSON.parse(line.slice(6))).flatMap(frame => (frame.choices ?? []).map((choice: any) => choice.delta?.content ?? '')).join(''));
+  assert(expectedAnswers.at(-1)!.trim().length > 0);
   const id = response.headers.get('x-mtc-request-id')!;
   assert.match(id, /^[0-9a-f-]{36}$/); ids.push(id);
 }
@@ -88,14 +92,27 @@ try {
   assert.equal(sql(`SELECT count(*) FROM terminal_projection_outbox WHERE request_id IN ('${ids.join("','")}') AND projected_at IS NOT NULL`), '2', 'terminal receipts remain unprojected');
   assert.equal(sql(`SELECT count(*) FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}') AND projected_at IS NOT NULL AND attempts=1`), '2', 'body must complete exactly once without cancellation retries');
   const dialoguePath = `/self/v1/sessions/${segment(cluster)}/requests/${ids[1]}/dialogue`;
-  let assistantFound = false;
+  const dialogue = object((await gateway.request(dialoguePath, 'GET', undefined, issued.key)).raw);
+  assert.equal(dialogue.session_id, cluster);
+  assert((dialogue.turns ?? []).some((turn: any) => turn.role === 'user' && (turn.parts ?? []).some((part: any) => part.text === question)), 'dialogue request prefix must remain readable');
+  const contextPath = `/self/v1/sessions/${segment(cluster)}/requests/${ids[1]}/context`;
+  let context: any;
   for (let attempt = 0; attempt < 60; attempt++) {
-    const dialogue = object((await gateway.request(dialoguePath, 'GET', undefined, issued.key)).raw);
-    assistantFound = (dialogue.turns ?? []).some((turn: any) => turn.role === 'assistant' && turn.origin === 'return' && (turn.parts ?? []).some((part: any) => typeof part.text === 'string' && part.text.trim().length > 0));
-    if (assistantFound) break;
+    context = object((await gateway.request(contextPath, 'GET', undefined, issued.key)).raw);
+    if (context.response?.state === 'ready') break;
     await delay(1000);
   }
-  assert(assistantFound, 'normal session dialogue endpoint must expose assistant body');
+  assert.equal(context.session_id, cluster);
+  assert.equal(context.request_id, ids[1]);
+  assert.equal(context.response?.state, 'ready', 'normal context endpoint must expose the derived assistant response');
+  assert.equal(context.response.text, expectedAnswers[1], 'assistant body must equal the real streamed provider output');
+  assert(context.response.text_cursor && context.response.node_id && context.response.total_chars > 0);
+  const content = object((await gateway.request(`${contextPath}/content?${new URLSearchParams({ cursor: context.response.text_cursor })}`, 'GET', undefined, issued.key)).raw);
+  assert.equal(content.text, expectedAnswers[1]);
+  for (const path of [contextPath, `${contextPath}/content?${new URLSearchParams({ cursor: context.response.text_cursor })}`, dialoguePath]) {
+    const denied = await fetch(`http://127.0.0.1:18080${path}`, { headers: { authorization: `Bearer ${other.key}` } });
+    assert([403,404].includes(denied.status));
+  }
   const selected = rows.filter(row => ids.includes(row.request_id));
   assert.equal(selected.length, 2);
   assert.deepEqual([...selected].sort((a,b) => a.created_at - b.created_at || a.request_id.localeCompare(b.request_id)).map(row => row.request_id), ids);
