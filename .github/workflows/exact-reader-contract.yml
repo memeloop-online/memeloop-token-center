@@ -29,6 +29,7 @@ on:
           - next-release
           - admission-cancel
           - quota-outage
+          - kimi-oauth-eight
           - conversation-812
           - projection-scheduler-987
           - legacy-archive-bound
@@ -464,7 +465,7 @@ jobs:
           run_exact http_settings::factory::inference_policy_tests::inference_total_deadline_policy_is_cache_isolated_from_control_requests
           run_exact http_settings::factory::inference_policy_tests::inference_preserves_an_explicit_read_inactivity_policy
   admission-quota-contract:
-    if: inputs.contract == 'admission-cancel' || inputs.contract == 'quota-outage'
+    if: inputs.contract == 'admission-cancel' || inputs.contract == 'quota-outage' || (inputs.contract == 'kimi-oauth-eight' && inputs.source_revision == 'c69059050a363f82ab2a6d71619d72963bd9981e')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -491,6 +492,32 @@ jobs:
           grep -F '1 passed; 0 failed' /tmp/admission-contract.log
           cargo test --locked --lib db::request_pool::tests::cancelled_executor_wait_sends_no_sql_and_closed_pool_is_not_retried -- --exact 2>&1 | tee /tmp/cancel-contract.log
           grep -F '1 passed; 0 failed' /tmp/cancel-contract.log
+      - name: Verify eight exact OAuth dispatch contracts
+        if: inputs.contract == 'kimi-oauth-eight'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = c69059050a363f82ab2a6d71619d72963bd9981e
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.87/cargo-nextest-0.9.87-x86_64-unknown-linux-gnu.tar.gz
+          echo "bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e  $RUNNER_TEMP/cargo-nextest.tar.gz" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/nextest"
+          tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
+          export PATH="$RUNNER_TEMP/nextest:$PATH"
+          names=(
+            oauth::managed::kimi::tests::refresh_disconnects_before_and_after_headers_are_not_replayed
+            oauth::managed::kimi::tests::refresh_connector_failure_releases_only_proven_unsent_fence
+            oauth::managed::kimi::tests::refresh_responses_never_trigger_another_exchange
+            db::providers::oauth_diagnostics::tests::kimi_unknown_exchange_cannot_be_reclaimed_after_lease_expiry
+            db::providers::oauth_diagnostics::tests::proven_unsent_connector_failure_can_reenter_worker_without_rotating
+            db::providers::oauth_diagnostics::tests::unsent_release_cannot_clear_saved_results_or_a_superseding_claim
+            worker::oauth_refresh_cas_tests::oauth_control_cas_pending_is_local_and_started_unknown_is_not_replayed
+            worker::oauth_refresh_cas_tests::oauth_control_cas_rejects_invalid_stale_and_unauthorized_without_exchange
+          )
+          filter=''
+          for name in "${names[@]}"; do filter+="${filter:+ | }test(=$name)"; done
+          log="$RUNNER_TEMP/kimi-oauth-eight.log"
+          cargo nextest run --locked --all-features --lib --color never --no-fail-fast -E "$filter" 2>&1 | tee "$log"
+          for name in "${names[@]}"; do grep -E "^[[:space:]]*PASS[[:space:]].* ${name}$" "$log"; done
+          grep -E '8 tests run: 8 passed,' "$log"
       - name: Verify quota outage recovery
         if: inputs.contract == 'quota-outage'
         run: |
