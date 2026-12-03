@@ -217,6 +217,8 @@ jobs:
           retention-days: 14
       - name: Build the browser-test service before Cucumber.js starts it
         run: cargo build --locked --manifest-path ../Cargo.toml --features experimental-plugin-revisions --bin memeloop-token-center
+      - name: Verify the host's immutable Vite asset response policy
+        run: cargo test --locked --manifest-path ../Cargo.toml --features experimental-plugin-revisions --lib api::web::tests::only_successful_fingerprinted_vite_assets_get_immutable_cache -- --exact
       - run: npm run test:e2e
         env:
           MTC_E2E_BINARY: ${{ github.workspace }}/target/debug/memeloop-token-center
