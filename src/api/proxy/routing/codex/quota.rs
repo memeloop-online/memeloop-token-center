@@ -9,21 +9,45 @@ fn bounded_future(deadline: i64, now: i64) -> Option<i64> {
     (deadline > now).then_some(deadline)
 }
 
-fn retry_after(headers: &HeaderMap, now: i64) -> Option<i64> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::api::proxy) enum RetryAfter {
+    Missing,
+    Valid(i64),
+    Unusable,
+}
+
+pub(in crate::api::proxy) fn parse_retry_after(headers: &HeaderMap, now: i64) -> RetryAfter {
     let mut values = headers.get_all(header::RETRY_AFTER).iter();
-    let value = values.next()?;
+    let Some(value) = values.next() else {
+        return RetryAfter::Missing;
+    };
     if values.next().is_some() {
-        return None;
+        return RetryAfter::Unusable;
     }
-    let value = value.to_str().ok()?.trim();
+    let Ok(value) = value.to_str() else {
+        return RetryAfter::Unusable;
+    };
+    let value = value.trim();
     if value.is_empty() || value.len() > 128 {
-        return None;
+        return RetryAfter::Unusable;
     }
-    if value.bytes().all(|byte| byte.is_ascii_digit()) {
-        let seconds: i64 = value.parse().ok()?;
-        return bounded_future(now.checked_add(seconds.checked_mul(1_000)?)?, now);
+    let deadline = if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        value
+            .parse::<i64>()
+            .ok()
+            .and_then(|seconds| seconds.checked_mul(1000))
+            .and_then(|delay| now.checked_add(delay))
+    } else {
+        crate::db::parse_rfc2822_millis(value)
+    };
+    deadline.map_or(RetryAfter::Unusable, RetryAfter::Valid)
+}
+
+fn retry_after(headers: &HeaderMap, now: i64) -> Option<i64> {
+    match parse_retry_after(headers, now) {
+        RetryAfter::Valid(at) => bounded_future(at, now),
+        RetryAfter::Missing | RetryAfter::Unusable => None,
     }
-    bounded_future(crate::db::parse_rfc2822_millis(value)?, now)
 }
 
 fn classify(headers: &HeaderMap, body: Option<&[u8]>, now: i64) -> UpstreamFailureKind {

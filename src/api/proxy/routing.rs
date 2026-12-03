@@ -570,7 +570,15 @@ pub(super) async fn send_proxy_route(
         {
             return Ok(result);
         }
-        let (response, _, evidence, rejected_before_execution) =
+        let retry_at =
+            match codex::quota::parse_retry_after(result.response.headers(), unix_millis()) {
+                codex::quota::RetryAfter::Missing => None,
+                codex::quota::RetryAfter::Valid(at) => Some(at),
+                // A present but unusable header is not permission to shorten the
+                // supplier's delay to our fallback interval.
+                codex::quota::RetryAfter::Unusable => return Ok(result),
+            };
+        let (response, _, _, rejected_before_execution) =
             codex::quota::inspect_supplier_quota(result.response).await;
         result.response = response;
         if !rejected_before_execution {
@@ -581,7 +589,7 @@ pub(super) async fn send_proxy_route(
             state,
         };
         let retry = recovery
-            .wait_and_claim(within_attempt_budget, evidence.reset_at)
+            .wait_and_claim(within_attempt_budget, retry_at)
             .await;
         let result = retained
             .result
