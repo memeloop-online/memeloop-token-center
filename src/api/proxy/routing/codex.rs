@@ -237,10 +237,12 @@ pub(super) async fn send_proxy_route(
                 })
                 .await;
             observe_bad_request_disposition(&state.metrics, disposition);
-            if matches!(
-                retry.after_bad_request(disposition),
-                AttemptControl::RetrySameAccount
-            ) && recovery.claim(within_attempt_budget)
+            if recovery.can_claim(within_attempt_budget)
+                && matches!(
+                    retry.after_bad_request(disposition),
+                    AttemptControl::RetrySameAccount
+                )
+                && recovery.claim(within_attempt_budget)
             {
                 // The immutable PreparedProxyRoute preserves body, identity,
                 // session, and the store: false contract.

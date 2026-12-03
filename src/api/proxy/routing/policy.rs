@@ -22,8 +22,12 @@ impl PreExecutionRecovery {
         self.additional_attempts
     }
 
+    pub(super) fn can_claim(&self, within_attempt_budget: bool) -> bool {
+        !self.used && within_attempt_budget
+    }
+
     pub(super) fn claim(&mut self, within_attempt_budget: bool) -> bool {
-        if self.used || !within_attempt_budget {
+        if !self.can_claim(within_attempt_budget) {
             return false;
         }
         self.used = true;
