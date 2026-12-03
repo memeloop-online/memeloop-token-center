@@ -112,6 +112,7 @@ impl Database {
                     generation: row.try_get("credential_generation")?,
                     expires_at: row.try_get("expires_at")?,
                     revoked_at: row.try_get("revoked_at")?,
+                    lease_created_at: row.try_get("lease_created_at")?,
                     lease_expires_at: row.try_get("lease_expires_at")?,
                     request_started_at: row.try_get("request_started_at")?,
                     has_pending: row.try_get::<i64, _>("has_pending")? != 0,
