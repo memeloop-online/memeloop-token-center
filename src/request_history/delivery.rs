@@ -24,7 +24,9 @@ pub(super) async fn command(
         ));
     }
     // Connect only; the existing exporter validates target authority. No migrations or broad Worker.
-    let database = Database::connect_with_max(&config.database_url, 1).await?;
+    let database = Database::connect_with_max(&config.database_url, 1)
+        .await?
+        .with_archive(crate::archive::ArchiveStore::from_config(config).await?);
     let lease = database
         .clone()
         .with_auxiliary_pool_max_connections(1)
@@ -62,4 +64,27 @@ pub(super) async fn command(
     lease.close().await;
     database.close().await;
     Ok(json!({"enabled": true, "stopped": true, "scope": "capped_global_incremental_history"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disabled_delivery_does_not_open_dependencies() {
+        let config = Config::for_test("postgres://unreachable.invalid/history".into());
+        let result = command(&config, false, 16).await.unwrap();
+        assert_eq!(result["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn delivery_rejects_unbounded_batch_before_opening_dependencies() {
+        let config = Config::for_test("postgres://unreachable.invalid/history".into());
+        for size in [0, 65, i64::MAX] {
+            assert!(matches!(
+                command(&config, true, size).await,
+                Err(HistoryError::Invalid(_))
+            ));
+        }
+    }
 }
