@@ -508,7 +508,7 @@ async fn emitted_stream_keeps_attribution_and_never_replays_known_or_unknown_usa
 
 #[tokio::test]
 async fn proven_kimi_concurrency_retries_same_once_then_authorized_sibling_with_one_reservation() {
-    for recovers in [true, false] {
+    for (recovers, has_standby) in [(true, false), (true, true), (false, true)] {
         let primary = MockServer::start().await;
         let standby = MockServer::start().await;
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -527,13 +527,17 @@ async fn proven_kimi_concurrency_retries_same_once_then_authorized_sibling_with_
             .expect(if recovers { 0 } else { 1 })
             .mount(&standby)
             .await;
+        let mut upstreams = vec![(primary.uri(), 0)];
+        if has_standby {
+            upstreams.push((standby.uri(), 10));
+        }
         let fixture = resilient_route_fixture(
             if recovers {
                 "kimi-same"
             } else {
                 "kimi-sibling"
             },
-            &[(primary.uri(), 0), (standby.uri(), 10)],
+            &upstreams,
         )
         .await;
         let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
