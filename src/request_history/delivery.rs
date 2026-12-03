@@ -38,14 +38,34 @@ pub(super) async fn command(
         "WRITER",
     )?
     .ok_or(HistoryError::Invalid("MTC_REQUEST_HISTORY_URL is required"))?;
-    let shutdown = tokio::signal::ctrl_c();
+    run_until(
+        &database,
+        &lease,
+        &client,
+        page_size,
+        tokio::signal::ctrl_c(),
+    )
+    .await;
+    lease.close().await;
+    database.close().await;
+    Ok(json!({"enabled": true, "stopped": true, "scope": "capped_global_incremental_history"}))
+}
+
+/// Shared production loop; shutdown is observed between bounded batches.
+pub(super) async fn run_until(
+    database: &Database,
+    lease: &Database,
+    client: &ClickHouse,
+    page_size: i64,
+    shutdown: impl std::future::Future,
+) {
     tokio::pin!(shutdown);
     let mut backoff = Duration::from_secs(1);
     loop {
         // Finish the single bounded append/ACK before observing shutdown. A
         // crash at any earlier point leaves the immutable queue retryable.
         let result =
-            super::migration::export_page_with_lease(&database, &lease, &client, page_size).await;
+            super::migration::export_page_with_lease(database, lease, client, page_size).await;
         match result {
             Ok(count) => {
                 tracing::info!(count, "capped global incremental history batch completed");
@@ -61,9 +81,6 @@ pub(super) async fn command(
             _ = tokio::time::sleep(backoff) => {}
         }
     }
-    lease.close().await;
-    database.close().await;
-    Ok(json!({"enabled": true, "stopped": true, "scope": "capped_global_incremental_history"}))
 }
 
 #[cfg(test)]

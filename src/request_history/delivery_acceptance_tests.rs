@@ -1,0 +1,230 @@
+//! Isolated real-service acceptance for the exact incremental delivery loop.
+use super::*;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+async fn wait_for(mut predicate: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while !predicate().await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("bounded delivery condition");
+}
+
+fn start_delivery(
+    database: Database,
+    client: ClickHouse,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let source = database
+            .with_auxiliary_pool_max_connections(1)
+            .independent_persistence_pool();
+        let lease = source
+            .clone()
+            .with_auxiliary_pool_max_connections(1)
+            .independent_persistence_pool();
+        crate::request_history::delivery::run_until(&source, &lease, &client, 1, stopped).await;
+        lease.close().await;
+        source.close().await;
+    });
+    (stop, task)
+}
+
+#[tokio::test]
+#[ignore = "requires isolated GHA PostgreSQL and ClickHouse"]
+async fn incremental_delivery_real_services_session_takeover_and_recovery() {
+    let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+    let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
+    let admin = sqlx::PgPool::connect(&postgres).await.unwrap();
+    let schema = format!("delivery_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut url = url::Url::parse(&postgres).unwrap();
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-csearch_path={schema}"));
+    let database = Database::connect(url.as_str()).await.unwrap();
+    database.migrate().await.unwrap();
+    database.history_start().await.unwrap();
+    let client = ClickHouse::new(
+        database
+            .http_clients
+            .handle(crate::http_settings::HttpPurpose::General),
+        &endpoint,
+        "default".into(),
+        "default".into(),
+        String::new(),
+    )
+    .unwrap();
+    client.initialize().await.unwrap();
+    // Fixture-only installation of the existing reader before new work exists.
+    crate::request_history::migration::drain(&database, &client, 16)
+        .await
+        .unwrap();
+    prove_activation_baseline(&database, &client).await;
+    database.history_switch_watermark(&client).await.unwrap();
+
+    let (key, request, _) = seed(&database).await;
+    finish(&database, request).await;
+    let filter = crate::db::LogicalSessionListFilter {
+        key_id: Some(key.key_id),
+        limit: 100,
+        ..Default::default()
+    };
+    let before = database
+        .operator_recent_sessions("history-tenant", filter.clone())
+        .await
+        .unwrap();
+    assert!(
+        before.is_empty(),
+        "installed ClickHouse reader must not see undelivered PostgreSQL work"
+    );
+    let pg: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records WHERE id=$1")
+        .bind(request.to_string())
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+    assert_eq!(pg, 1);
+
+    // An unavailable target must leave durable work intact while unrelated
+    // PostgreSQL HTTP-facing projection queries remain available.
+    let available = Arc::new(AtomicBool::new(false));
+    let gate = available.clone();
+    let forwarded = endpoint.clone();
+    let proxy = axum::Router::new().fallback(axum::routing::any(
+        move |query: axum::extract::RawQuery, body: axum::body::Bytes| {
+            let gate = gate.clone();
+            let endpoint = forwarded.clone();
+            async move {
+                if !gate.load(Ordering::Acquire) {
+                    return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Vec::new());
+                }
+                let response = reqwest::Client::new()
+                    .post(format!(
+                        "{}?{}",
+                        endpoint.trim_end_matches('/'),
+                        query.0.unwrap_or_default()
+                    ))
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap();
+                (response.status(), response.bytes().await.unwrap().to_vec())
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, proxy).await.unwrap();
+    });
+    let gated = ClickHouse::new(
+        database
+            .http_clients
+            .handle(crate::http_settings::HttpPurpose::General),
+        &proxy_endpoint,
+        "default".into(),
+        "default".into(),
+        String::new(),
+    )
+    .unwrap();
+    let owner = Uuid::now_v7();
+    let fence = database.history_fence_delivery(owner).await.unwrap();
+    let (_, newer_request, _) = seed(&database).await;
+    finish(&database, newer_request).await;
+    let pending = database.history_pending_count().await.unwrap();
+    let (stop, task) = start_delivery(database.clone(), gated);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(database.history_pending_count().await.unwrap(), pending);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM request_records WHERE id=$1")
+            .bind(request.to_string())
+            .fetch_one(&database.pool)
+            .await
+            .unwrap(),
+        1
+    );
+    available.store(true, Ordering::Release);
+    wait_for(async || {
+        !database
+            .operator_recent_sessions("history-tenant", filter.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    assert!(
+        database.history_pending_count().await.unwrap() > 0,
+        "ceiling must preserve newer and unrelated queued work"
+    );
+    let detail = database
+        .logical_session_detail(
+            key.tenant_id,
+            key.key_id,
+            &format!("unlinked:{}", key.key_id),
+            crate::db::ConversationDetailFilter {
+                limit: 100,
+                before_created_at: None,
+                before_request_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail.requests.len(), 1);
+    assert!(
+        database
+            .operator_recent_sessions("foreign-tenant", filter.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    database
+        .history_resume_delivery(owner, fence["epoch"].as_i64().unwrap())
+        .await
+        .unwrap();
+
+    // Force ACK failure *after* real ClickHouse append, then interrupt and
+    // restart the exact loop. The immutable outbox must survive and FINAL
+    // readers must expose one request despite replayed inserts.
+    sqlx::query("CREATE FUNCTION delivery_reject_ack() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture_ack_interruption'; END $$").execute(&database.pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER delivery_reject_ack BEFORE DELETE ON request_history_immutable_outbox FOR EACH ROW EXECUTE FUNCTION delivery_reject_ack()").execute(&database.pool).await.unwrap();
+    let (stop, task) = start_delivery(database.clone(), client.clone());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    assert!(database.history_pending_count().await.unwrap() > 0);
+    sqlx::query("DROP TRIGGER delivery_reject_ack ON request_history_immutable_outbox")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let (stop, task) = start_delivery(database.clone(), client);
+    wait_for(async || database.history_pending_count().await.unwrap() == 0).await;
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    let sessions = database
+        .operator_recent_sessions("history-tenant", filter)
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].requests, 1);
+    server.abort();
+    database.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

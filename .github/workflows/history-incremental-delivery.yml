@@ -43,3 +43,5 @@ jobs:
           cargo check --locked --bin memeloop-token-center
           cargo test --locked --lib request_history -- --nocapture
           cargo test --locked --lib request_history_real_services_acceptance -- --ignored --nocapture --test-threads=1
+      - name: Installed session reader takeover, ceiling, outage and interrupted ACK
+        run: timeout 180s cargo test --locked --lib incremental_delivery_real_services_session_takeover_and_recovery -- --ignored --nocapture --test-threads=1
