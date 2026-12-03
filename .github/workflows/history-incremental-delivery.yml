@@ -51,4 +51,4 @@ jobs:
           MTC_REQUEST_HISTORY_DATABASE: incremental_delivery_acceptance
         run: |
           curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE incremental_delivery_acceptance'
-          timeout 180s cargo test --locked --lib incremental_delivery_real_services_session_takeover_and_recovery -- --ignored --nocapture --test-threads=1
+          timeout 180s cargo test --locked --lib incremental_delivery_real_services_ -- --ignored --nocapture --test-threads=1

@@ -105,7 +105,7 @@ fn next_delay(previous: Duration, attempted: usize, acked: usize) -> Duration {
     }
 }
 
-fn dedicated_url(input: &str) -> Result<String, HistoryError> {
+pub(crate) fn dedicated_url(input: &str) -> Result<String, HistoryError> {
     let mut url = url::Url::parse(input)
         .map_err(|_| HistoryError::Invalid("invalid delivery PostgreSQL URL"))?;
     let pairs: Vec<_> = url
@@ -170,6 +170,50 @@ mod tests {
             next_delay(Duration::from_secs(30), 1, 1),
             Duration::from_secs(1)
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires GHA PostgreSQL"]
+    async fn incremental_delivery_real_services_connection_limits() {
+        let url = dedicated_url(&std::env::var("MTC_TEST_POSTGRES_URL").unwrap()).unwrap();
+        let source = Database::connect_with_max(&url, 1).await.unwrap();
+        let lease = source
+            .clone()
+            .with_auxiliary_pool_max_connections(1)
+            .independent_persistence_pool();
+        for pool in [&source.pool, &lease.pool] {
+            assert_eq!(
+                sqlx::query_scalar::<_, String>("SHOW statement_timeout")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap(),
+                "15s"
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, String>("SHOW lock_timeout")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap(),
+                "1s"
+            );
+            assert!(pool.size() <= 1);
+        }
+        let mut held = source.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(11901190)")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert!(
+            sqlx::query("SELECT pg_advisory_xact_lock(11901190)")
+                .execute(&lease.pool)
+                .await
+                .is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        held.rollback().await.unwrap();
+        lease.close().await;
+        source.close().await;
     }
 
     #[tokio::test]
