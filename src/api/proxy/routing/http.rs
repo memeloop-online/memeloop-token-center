@@ -120,6 +120,28 @@ pub(in crate::api::proxy) async fn with_failed_probe_preparation<F: std::future:
     FAIL_PROBE_PREPARATION.scope(true, future).await
 }
 
+#[cfg(test)]
+tokio::task_local! { static NATIVE_KIMI_MOCK_TARGET: String; }
+
+#[cfg(test)]
+pub(in crate::api::proxy) async fn with_native_kimi_mock_target<F: std::future::Future>(
+    target: String,
+    future: F,
+) -> F::Output {
+    NATIVE_KIMI_MOCK_TARGET.scope(target, future).await
+}
+
+fn transport_base_url(route: &PreparedProxyRoute) -> String {
+    #[cfg(test)]
+    if route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
+        && route.route.base_url == crate::oauth::managed::kimi::BASE_URL
+        && let Ok(target) = NATIVE_KIMI_MOCK_TARGET.try_with(Clone::clone)
+    {
+        return target;
+    }
+    route.route.base_url.clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_reqwest_proxy_route_once(
     state: &AppState,
@@ -161,7 +183,7 @@ async fn send_reqwest_proxy_route_once(
             }
             network::client_for_config_url_no_retry(
                 &crate::http_settings::inference(&state.http),
-                &route.route.base_url,
+                &transport_base_url(route),
                 &route.route.config,
                 transport_credential.proxy(),
                 state.config.allow_oauth_loopback,
@@ -198,7 +220,7 @@ where
         stage = "sse_framing_policy_snapshot",
         "upstream SSE framing policy frozen"
     );
-    let outbound_base_url = route.route.base_url.clone();
+    let outbound_base_url = transport_base_url(route);
     let outbound_http = match preparation.await {
         Ok(client) => client,
         Err(error) => {

@@ -9,21 +9,45 @@ fn bounded_future(deadline: i64, now: i64) -> Option<i64> {
     (deadline > now).then_some(deadline)
 }
 
-fn retry_after(headers: &HeaderMap, now: i64) -> Option<i64> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::api::proxy) enum RetryAfter {
+    Missing,
+    Valid(i64),
+    Unusable,
+}
+
+pub(in crate::api::proxy) fn parse_retry_after(headers: &HeaderMap, now: i64) -> RetryAfter {
     let mut values = headers.get_all(header::RETRY_AFTER).iter();
-    let value = values.next()?;
+    let Some(value) = values.next() else {
+        return RetryAfter::Missing;
+    };
     if values.next().is_some() {
-        return None;
+        return RetryAfter::Unusable;
     }
-    let value = value.to_str().ok()?.trim();
+    let Ok(value) = value.to_str() else {
+        return RetryAfter::Unusable;
+    };
+    let value = value.trim();
     if value.is_empty() || value.len() > 128 {
-        return None;
+        return RetryAfter::Unusable;
     }
-    if value.bytes().all(|byte| byte.is_ascii_digit()) {
-        let seconds: i64 = value.parse().ok()?;
-        return bounded_future(now.checked_add(seconds.checked_mul(1_000)?)?, now);
+    let deadline = if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        value
+            .parse::<i64>()
+            .ok()
+            .and_then(|seconds| seconds.checked_mul(1000))
+            .and_then(|delay| now.checked_add(delay))
+    } else {
+        crate::db::parse_rfc2822_millis(value)
+    };
+    deadline.map_or(RetryAfter::Unusable, RetryAfter::Valid)
+}
+
+fn retry_after(headers: &HeaderMap, now: i64) -> Option<i64> {
+    match parse_retry_after(headers, now) {
+        RetryAfter::Valid(at) => bounded_future(at, now),
+        RetryAfter::Missing | RetryAfter::Unusable => None,
     }
-    bounded_future(crate::db::parse_rfc2822_millis(value)?, now)
 }
 
 fn classify(headers: &HeaderMap, body: Option<&[u8]>, now: i64) -> UpstreamFailureKind {
@@ -357,12 +381,26 @@ fn stream_quota_evidence(
 pub(in crate::api::proxy) async fn classify_supplier_quota(
     response: UpstreamResponse,
 ) -> (UpstreamResponse, UpstreamFailureKind, SupplierQuotaEvidence) {
+    let (response, kind, evidence, _) = inspect_supplier_quota(response).await;
+    (response, kind, evidence)
+}
+
+// The proof is independent from health/quota classification. Only the existing
+// complete Kimi concurrency envelope establishes rejection before execution.
+pub(in crate::api::proxy) async fn inspect_supplier_quota(
+    response: UpstreamResponse,
+) -> (
+    UpstreamResponse,
+    UpstreamFailureKind,
+    SupplierQuotaEvidence,
+    bool,
+) {
     if !matches!(
         response.status(),
         StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
     ) {
         let evidence = quota_evidence(response.headers(), None, unix_millis());
-        return (response, UpstreamFailureKind::RateLimited, evidence);
+        return (response, UpstreamFailureKind::RateLimited, evidence, false);
     }
     let mut parts = response.into_parts();
     let forbidden = parts.status == StatusCode::FORBIDDEN;
@@ -389,6 +427,7 @@ pub(in crate::api::proxy) async fn classify_supplier_quota(
                 reset_at: None,
                 reset_source: "unknown",
             },
+            false,
         );
     }
     let mut prefix = Vec::new();
@@ -443,7 +482,7 @@ pub(in crate::api::proxy) async fn classify_supplier_quota(
         content_length: parts.content_length,
         stream: Box::pin(stream::iter(prefix).chain(parts.stream)),
     };
-    (response, kind, evidence)
+    (response, kind, evidence, concurrency_rejected)
 }
 
 #[cfg(test)]

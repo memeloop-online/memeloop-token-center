@@ -573,3 +573,224 @@ async fn emitted_stream_keeps_attribution_and_never_replays_known_or_unknown_usa
         standby.verify().await;
     }
 }
+
+#[tokio::test]
+async fn proven_kimi_concurrency_retries_same_once_then_authorized_sibling_with_one_reservation() {
+    for (recovers, has_standby) in [(true, false), (true, true), (false, true)] {
+        let primary = MockServer::start().await;
+        let standby = MockServer::start().await;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = calls.clone();
+        Mock::given(method("POST")).respond_with(move |_: &wiremock::Request| {
+            let n = observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if recovers && n == 1 { successful_chat_response() } else {
+                ResponseTemplate::new(403).set_body_json(json!({"error":{
+                    "type":"access_terminated_error",
+                    "message":"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again."
+                }}))
+            }
+        }).expect(2).mount(&primary).await;
+        Mock::given(method("POST"))
+            .respond_with(successful_chat_response())
+            .expect(if recovers { 0 } else { 1 })
+            .mount(&standby)
+            .await;
+        let mut upstreams = vec![(primary.uri(), 0)];
+        if has_standby {
+            upstreams.push((standby.uri(), 10));
+        }
+        let fixture = resilient_route_fixture(
+            if recovers {
+                "kimi-same"
+            } else {
+                "kimi-sibling"
+            },
+            &upstreams,
+        )
+        .await;
+        let pool = install_native_kimi_primary(&fixture).await;
+        let response = routing::with_native_kimi_mock_target(
+            primary.uri(),
+            send_resilient_chat(&fixture, None, false),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["choices"][0]["message"]["content"],
+            "ok"
+        );
+        tokio::time::timeout(Duration::from_secs(3),async {
+            loop {
+                let done:i64=sqlx::query_scalar("SELECT COUNT(*) FROM request_records WHERE key_id=$1 AND completed_at IS NOT NULL")
+                    .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
+                if done==1 { break; } tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT COUNT(*) FROM request_records WHERE key_id=$1),(SELECT COUNT(*) FROM usage_reservations WHERE key_id=$1),(SELECT COUNT(*) FROM ledger_entries WHERE source IN (SELECT reservation_id FROM request_records WHERE key_id=$1) AND kind='usage')")
+            .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(counts, (1, 1, 1));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        primary.verify().await;
+        standby.verify().await;
+        pool.close().await;
+    }
+}
+
+async fn install_native_kimi_primary(fixture: &ResilientRouteFixture) -> sqlx::AnyPool {
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    let credential = UpstreamCredential::OAuth {
+        access_token: "fixture-access".into(),
+        refresh_token: Some("fixture-refresh".into()),
+        expires_at: None,
+        header: "authorization".into(),
+        prefix: "Bearer ".into(),
+        adapter_state: Some(
+            json!({"schema":"kimi-oauth-v1","device_id":"fixture-device","scope":"coding","token_type":"Bearer"}),
+        ),
+        proxy_url: None,
+        proxy_network_scope: None,
+    };
+    let sealed =
+        crate::provider::seal_credential(&credential, fixture.state.config.key_pepper.as_bytes())
+            .unwrap();
+    sqlx::query("UPDATE upstream_accounts SET driver=$1,auth_kind='oauth',config_json=json_set(config_json,'$.base_url',$2) WHERE id=$3")
+        .bind(crate::oauth::managed::kimi::PROVIDER_DRIVER)
+        .bind(crate::oauth::managed::kimi::BASE_URL)
+        .bind(fixture.accounts[0].to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE upstream_credentials SET credential_ciphertext=$1 WHERE upstream_account_id=$2",
+    )
+    .bind(sealed)
+    .bind(fixture.accounts[0].to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool
+}
+
+fn kimi_concurrency_rejection() -> Value {
+    json!({"error":{"type":"access_terminated_error","message":"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again."}})
+}
+
+#[tokio::test]
+async fn unusable_retry_after_retains_original_kimi_rejection_without_second_post() {
+    for values in [vec!["999999999999999999999999999999"], vec!["1", "2"]] {
+        let upstream = MockServer::start().await;
+        let mut template = ResponseTemplate::new(403).set_body_json(kimi_concurrency_rejection());
+        for value in &values {
+            template = template.append_header("retry-after", *value);
+        }
+        Mock::given(method("POST"))
+            .respond_with(template)
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let fixture = resilient_route_fixture("kimi-unusable-delay", &[(upstream.uri(), 0)]).await;
+        let pool = install_native_kimi_primary(&fixture).await;
+        let response = routing::with_native_kimi_mock_target(
+            upstream.uri(),
+            send_resilient_chat(&fixture, None, false),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let retained: Vec<_> = response
+            .headers()
+            .get_all("retry-after")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(retained, values);
+        let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            kimi_concurrency_rejection()
+        );
+        upstream.verify().await;
+        pool.close().await;
+    }
+}
+
+#[tokio::test]
+async fn cancelling_kimi_retry_wait_preserves_source_and_never_posts_again() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(403)
+                .insert_header("retry-after", "1")
+                .set_body_json(kimi_concurrency_rejection())
+        })
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let fixture = resilient_route_fixture("kimi-cancel-delay", &[(upstream.uri(), 0)]).await;
+    let pool = install_native_kimi_primary(&fixture).await;
+    let waiting = routing::test_preexecution_wait(fixture.accounts[0]);
+    {
+        let request = routing::with_native_kimi_mock_target(
+            upstream.uri(),
+            send_resilient_chat(&fixture, None, false),
+        );
+        tokio::pin!(request);
+        tokio::time::timeout(Duration::from_secs(3),async {
+            tokio::select! {
+                _=waiting.notified()=>{},
+                response=&mut request=>panic!("request completed before controlled refusal: {}",response.status()),
+            }
+            // Complete refused source is now retained under the production
+            // cancellation guard; dropping this future cannot start retry.
+        }).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    let request_id: String = sqlx::query_scalar("SELECT id FROM request_records WHERE key_id=$1")
+        .bind(fixture.key_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // Gateway fixtures have no worker: run the existing fenced spool consumer
+    // and read the original source through its authoritative archive reference.
+    let key = fixture
+        .state
+        .db
+        .authenticate_key(&fixture.key, fixture.state.config.key_pepper.as_bytes())
+        .await
+        .unwrap();
+    let request_id = Uuid::parse_str(&request_id).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            crate::response_archive_spool::process_one_for_test(&fixture.state).await;
+            if let Some(reference) = fixture
+                .state
+                .archive
+                .raw_capture_reference(key.tenant_id, request_id, "response")
+                .await
+                .unwrap()
+            {
+                let bytes = fixture
+                    .state
+                    .archive
+                    .get_tenant_content(key.tenant_id, &reference, MAX_PROXY_RESPONSE_BODY)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap(),
+                    kimi_concurrency_rejection()
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    upstream.verify().await;
+    pool.close().await;
+}
