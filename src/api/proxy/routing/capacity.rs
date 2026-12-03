@@ -1,6 +1,5 @@
 //! Supplier admission authority is established at the real HTTP boundary,
 //! before protocol translation or prefix readers can erase response origin.
-use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::api::proxy) enum SupplierAdmissionAuthority {
@@ -35,7 +34,6 @@ impl SupplierAdmissionAuthority {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[test]
     fn direct_deepseek_authority_requires_real_official_generation_target() {
         let official = url::Url::parse("https://api.deepseek.com/v1/chat/completions").unwrap();
