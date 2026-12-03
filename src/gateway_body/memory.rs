@@ -151,6 +151,11 @@ impl ProxyMemoryBudget {
         Some(reservation)
     }
 
+    #[cfg(test)]
+    pub(crate) fn required_waiters_for_test(&self) -> usize {
+        self.permits.required_waiters_for_test()
+    }
+
     pub(crate) fn snapshot(&self) -> (usize, usize, usize, usize) {
         let lifecycle_limit = self.capacity / self.unit_bytes * self.unit_bytes;
         let retained_limit = self.capacity / 4 / self.unit_bytes * self.unit_bytes;

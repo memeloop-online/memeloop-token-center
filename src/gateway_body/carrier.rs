@@ -1549,7 +1549,8 @@ mod tests {
     }
 
     async fn full_ram_source(memory: Arc<ProxyMemoryBudget>) -> Arc<BodyCarrier> {
-        full_ram_source_with_archive(memory, ArchiveStore::memory_for_test()).await
+        full_ram_source_with_archive(memory, ArchiveStore::single_put_memory_transport_for_test())
+            .await
     }
 
     async fn full_ram_source_with_archive(

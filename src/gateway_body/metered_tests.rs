@@ -50,8 +50,6 @@ async fn responses_full_memory_spills_and_preserves_the_complete_body() {
     let directory = tempfile::tempdir().unwrap();
     let spool = request_spool::RequestSpoolAdmission::new(directory.path().to_owned());
     let budget = memory::ProxyMemoryBudget::new(1024 * 1024);
-    let held = budget.reservation();
-    assert!(held.try_grow(1024 * 1024, 1));
     for path in ["/v1/responses", "/v1/responses/compact"] {
         let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let observed = polled.clone();
@@ -59,13 +57,24 @@ async fn responses_full_memory_spills_and_preserves_the_complete_body() {
             observed.store(true, Ordering::Release);
             Ok::<_, Infallible>(bytes::Bytes::from_static(b"{}"))
         }));
-        let admitted = admit(
+        let held = budget.reservation();
+        assert!(held.try_grow(1024 * 1024, 1));
+        let mut waiting = Box::pin(admit(
             Request::post(path).body(body).unwrap(),
             Some(&budget),
             &spool,
-        )
-        .await
-        .unwrap();
+        ));
+        futures_util::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(waiting.as_mut(), context).is_pending());
+            if budget.required_waiters_for_test() > 0 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        drop(held);
+        let admitted = waiting.await.unwrap();
         assert!(polled.load(Ordering::Acquire));
         let owner = admitted
             .extensions()
@@ -73,13 +82,13 @@ async fn responses_full_memory_spills_and_preserves_the_complete_body() {
             .unwrap();
         assert_eq!(owner.read_all().await.unwrap(), "{}");
         assert!(!owner.upload_outcome().await);
-        assert_eq!(budget.snapshot().0, 1024 * 1024);
+        assert!(budget.snapshot().0 > 0);
         assert_eq!(spool.snapshot().active_files, 1);
         drop(admitted);
         assert_eq!(spool.snapshot().active_files, 0);
+        assert_eq!(budget.snapshot().0, 0);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
-    drop(held);
     assert_eq!(budget.snapshot().0, 0);
 }
 
