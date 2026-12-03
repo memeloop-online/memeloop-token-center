@@ -177,7 +177,7 @@ fn sanitizer_preserves_client_recovery_codes_and_original_provider_details() {
                 payload["response"]["error"]["code"],
                 crate::supplier_error::SafeReason::from_code(code)
                     .unwrap()
-                    .code()
+                    .client_code()
             );
             assert!(payload.pointer("/response/id").is_none());
             let text = String::from_utf8(output).unwrap();
