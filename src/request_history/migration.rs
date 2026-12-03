@@ -428,20 +428,20 @@ pub(super) async fn export_page_with_lease(
         .map_err(|failure| failure.error)
 }
 
-struct ExportReport {
-    attempted: usize,
-    acked: usize,
+pub(super) struct ExportReport {
+    pub(super) attempted: usize,
+    pub(super) acked: usize,
 }
-struct ExportFailure {
-    stage: &'static str,
-    attempted: usize,
-    acked: Option<usize>,
+pub(super) struct ExportFailure {
+    pub(super) stage: &'static str,
+    pub(super) attempted: usize,
+    pub(super) acked: Option<usize>,
     source: Option<String>,
     revision: Option<i64>,
-    error: HistoryError,
+    pub(super) error: HistoryError,
 }
 
-async fn export_batch(
+pub(super) async fn export_batch(
     database: &Database,
     lease_database: &Database,
     client: &ClickHouse,

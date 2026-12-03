@@ -63,7 +63,7 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
             .http_clients
             .handle(crate::http_settings::HttpPurpose::General),
         &endpoint,
-        "default".into(),
+        std::env::var("MTC_REQUEST_HISTORY_DATABASE").unwrap_or_else(|_| "default".into()),
         "default".into(),
         String::new(),
     )
@@ -140,7 +140,7 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
             .http_clients
             .handle(crate::http_settings::HttpPurpose::General),
         &proxy_endpoint,
-        "default".into(),
+        std::env::var("MTC_REQUEST_HISTORY_DATABASE").unwrap_or_else(|_| "default".into()),
         "default".into(),
         String::new(),
     )
@@ -149,6 +149,13 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
     let fence = database.history_fence_delivery(owner).await.unwrap();
     let (newer_key, newer_request, _) = seed(&database).await;
     finish(&database, newer_request).await;
+    let newer_revision: i64 =
+        sqlx::query_scalar("SELECT MIN(revision) FROM request_history_export WHERE request_id=$1")
+            .bind(newer_request.to_string())
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    assert!(newer_revision > fence["ceiling"].as_i64().unwrap());
     let pending = database.history_pending_count().await.unwrap();
     let (stop, task) = start_delivery(database.clone(), gated);
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -192,6 +199,16 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
         database.history_pending_count().await.unwrap() > 0,
         "ceiling must preserve newer and unrelated queued work"
     );
+    let still_queued: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM request_history_export WHERE revision=$1")
+            .bind(newer_revision)
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        still_queued, 1,
+        "specific above-ceiling revision must remain queued"
+    );
     let detail = database
         .logical_session_detail(
             key.tenant_id,
@@ -224,7 +241,7 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
     // restart the exact loop. The immutable outbox must survive and FINAL
     // readers must expose one request despite replayed inserts.
     sqlx::query("CREATE FUNCTION delivery_reject_ack() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture_ack_interruption'; END $$").execute(&database.pool).await.unwrap();
-    sqlx::query("CREATE TRIGGER delivery_reject_ack BEFORE DELETE ON request_history_immutable_outbox FOR EACH ROW EXECUTE FUNCTION delivery_reject_ack()").execute(&database.pool).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER delivery_reject_ack BEFORE DELETE ON request_history_immutable_outbox FOR EACH ROW WHEN (OLD.request_id='{}') EXECUTE FUNCTION delivery_reject_ack()", newer_request))).execute(&database.pool).await.unwrap();
     let (stop, task) = start_delivery(database.clone(), client.clone());
     let newer_filter = crate::db::LogicalSessionListFilter {
         key_id: Some(newer_key.key_id),
@@ -242,6 +259,17 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
     stop.send(()).unwrap();
     task.await.unwrap();
     assert!(database.history_pending_count().await.unwrap() > 0);
+    let newer_unacked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_history_immutable_outbox WHERE request_id=$1",
+    )
+    .bind(newer_request.to_string())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert!(
+        newer_unacked > 0,
+        "interrupted exact request remains unacknowledged"
+    );
     sqlx::query("DROP TRIGGER delivery_reject_ack ON request_history_immutable_outbox")
         .execute(&database.pool)
         .await
@@ -256,6 +284,35 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
         .unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].requests, 1);
+    let newer_sessions = database
+        .operator_recent_sessions("history-tenant", newer_filter)
+        .await
+        .unwrap();
+    assert_eq!(newer_sessions.len(), 1);
+    assert_eq!(newer_sessions[0].requests, 1);
+    let newer_detail = database
+        .logical_session_detail(
+            newer_key.tenant_id,
+            newer_key.key_id,
+            &format!("unlinked:{}", newer_key.key_id),
+            crate::db::ConversationDetailFilter {
+                limit: 100,
+                before_created_at: None,
+                before_request_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(newer_detail.requests.len(), 1);
+    assert_eq!(newer_detail.requests[0].request_id, newer_request);
+    let newer_acked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_history_immutable_outbox WHERE request_id=$1",
+    )
+    .bind(newer_request.to_string())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(newer_acked, 0);
     server.abort();
     database.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
