@@ -12,6 +12,7 @@ on:
       - src/worker.rs
       - src/config.rs
       - src/lib.rs
+      - src/main.rs
       - src/db/mod.rs
 permissions:
   contents: read
@@ -72,13 +73,14 @@ jobs:
           for n in $(seq 1 60); do curl -fsS --aws-sigv4 'aws:amz:us-east-1:s3' --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" -X PUT http://127.0.0.1:19000/image-e2e && exit 0; sleep 2; done
           exit 1
       - name: Start loopback fault proxy
-        run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
+        run: node tests/ops/conversation-projector/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
       - name: Start gateway and control without a broad Worker
         run: |
           export MTC_DATABASE_URL="postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test"
           export MTC_KEY_PEPPER="$E2E_KEY_PEPPER" MTC_SERVICE_TOKEN="$E2E_SERVICE_TOKEN"
           export MTC_ALLOW_OAUTH_LOOPBACK=true MTC_ARCHIVE_BACKEND=s3 MTC_S3_BUCKET=image-e2e
           export MTC_S3_ENDPOINT=http://127.0.0.1:19001 MTC_S3_REGION=us-east-1 MTC_S3_ALLOW_HTTP=true
+          export MTC_S3_REQUEST_TIMEOUT_MILLIS=120000
           export MTC_S3_ACCESS_KEY=rustfs-test-fixture MTC_S3_SECRET_KEY="$E2E_S3_PASSWORD"
           export E2E_BINARY="$GITHUB_WORKSPACE/target/debug/memeloop-token-center"
           "$E2E_BINARY" migrate

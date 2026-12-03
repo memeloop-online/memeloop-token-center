@@ -1216,7 +1216,6 @@ async fn supervise_roles_with_early_oauth_shutdown(
 // Dedicated limits are deliberately fixed and separate from Worker defaults.
 const CONVERSATION_PROJECTOR_BATCH: i64 = 4;
 const CONVERSATION_PROJECTOR_PARALLELISM: i64 = 2;
-const CONVERSATION_PROJECTOR_CYCLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn project_conversation_identity_page(
     state: &AppState,
@@ -1257,15 +1256,15 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
     roles.spawn(async move {
         let cursor = Mutex::new((None, None));
         run_periodic(PROJECTION_INTERVAL, projection_shutdown, || async {
-            let cycle = async {
+            // Each SQL statement uses the dedicated connection deadline. Archive
+            // operations retain their existing individual I/O deadlines and lease
+            // heartbeats; elapsed wall time alone never cancels progressing work.
+            {
                 process_terminal_projection_batch_with_limit(&projection_state, Uuid::now_v7(), CONVERSATION_PROJECTOR_BATCH).await;
                 project_conversation_identity_page(&projection_state, &cursor, CONVERSATION_PROJECTOR_BATCH).await;
                 if let Err(error) = crate::session_response_worker::process_one(&projection_state).await {
                     tracing::warn!(%error, "conversation projector response reading remains pending");
                 }
-            };
-            if tokio::time::timeout(CONVERSATION_PROJECTOR_CYCLE_TIMEOUT, cycle).await.is_err() {
-                tracing::warn!("conversation projector cycle exceeded its budget; durable leases retain retry authority");
             }
         }).await;
         "conversation_projector_identity"
@@ -1275,7 +1274,7 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
             &state,
             role_shutdown,
             CONVERSATION_PROJECTOR_PARALLELISM,
-            Some(CONVERSATION_PROJECTOR_CYCLE_TIMEOUT),
+            true,
         )
         .await;
         "conversation_projection"
@@ -1416,14 +1415,14 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
 }
 
 async fn run_conversation_projection(state: &AppState, shutdown: watch::Receiver<bool>) {
-    run_conversation_projection_with_limits(state, shutdown, PROJECTION_BATCH_LIMIT, None).await;
+    run_conversation_projection_with_limits(state, shutdown, PROJECTION_BATCH_LIMIT, false).await;
 }
 
 async fn run_conversation_projection_with_limits(
     state: &AppState,
     mut shutdown: watch::Receiver<bool>,
     parallelism: i64,
-    execution_timeout: Option<Duration>,
+    refill_on_tick_only: bool,
 ) {
     let mut running = JoinSet::new();
     let mut claim_turn = 0usize;
@@ -1439,6 +1438,9 @@ async fn run_conversation_projection_with_limits(
             }
             Some(result) = running.join_next(), if !running.is_empty() => {
                 if let Err(error) = result { tracing::error!(%error, "conversation archive task stopped"); }
+                // Dedicated consumers refill only on a clock tick. Broad Worker
+                // keeps its existing completion-driven throughput.
+                if refill_on_tick_only { continue; }
             }
             _ = ticks.tick() => {}
         }
@@ -1457,16 +1459,7 @@ async fn run_conversation_projection_with_limits(
                 for task in tasks {
                     let state = state.clone();
                     running.spawn(async move {
-                    let operation = archive_session_body(&state, owner, task.request_id);
-                    let result = if let Some(budget) = execution_timeout {
-                        match tokio::time::timeout(budget, operation).await {
-                            Ok(result) => result,
-                            Err(_) => {
-                                tracing::warn!(request_id=%task.request_id, "conversation projector body exceeded its budget");
-                                return;
-                            }
-                        }
-                    } else { operation.await };
+                    let result = archive_session_body(&state, owner, task.request_id).await;
                     match result {
                         Ok(true) => state.metrics.observe_background_projection(BackgroundProjectionKind::Conversation, true),
                         Ok(false) => {},

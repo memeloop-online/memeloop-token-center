@@ -13,7 +13,7 @@ const sql = (query: string) => execFileSync('docker', ['exec', '-e', `PGPASSWORD
 const upstream = await control.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
 const route = await control.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
 await control.post(`/internal/v1/prices/USD/${model}`, { input_per_million: '0.01', output_per_million: '0.02' });
-const policy = { ...keyPolicy, enforcement_mode: 'prepaid' };
+const policy = { ...keyPolicy, max_concurrency: 4, tokens_per_minute: 1000000, enforcement_mode: 'prepaid' };
 const issued = await control.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'synthetic projector', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy });
 const other = await control.post('/internal/v1/keys', { tenant_external_id: `other-${nonce}`, principal_external_id: `other-${nonce}`, alias: 'other', currency: 'USD', initial_balance: '100', route_ids: [], policy });
 const question = `synthetic text ${nonce}`;
@@ -24,6 +24,7 @@ const turns = [
 const ids: string[] = [];
 for (const messages of turns) {
   const response = await fetch('http://127.0.0.1:18080/v1/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${issued.key}`, 'content-type': 'application/json', 'x-mtc-conversation-id': session }, body: JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } }), signal: AbortSignal.timeout(60_000) });
+  if (response.status !== 200) throw new Error(`synthetic gateway status ${response.status}: ${await response.text()}`);
   assert.equal(response.status, 200);
   verifyStream(Buffer.from(await response.arrayBuffer()));
   const id = response.headers.get('x-mtc-request-id')!;
@@ -32,17 +33,39 @@ for (const messages of turns) {
 // Both complete responses returned while the projection consumer was absent.
 assert.equal(sql(`SELECT count(*) FROM conversation_observations WHERE request_id IN ('${ids.join("','")}')`), '0');
 const laneSnapshot = () => sql("SELECT 'metered',count(*),coalesce(sum(attempts),0) FROM metered_usage_projection_outbox UNION ALL SELECT 'plugin',count(*),coalesce(sum(consecutive_failures),0) FROM plugin_service_data_snapshots");
+sql("INSERT INTO plugin_service_data_snapshots (runtime_revision,plugin_id,endpoint_id,endpoint_revision,next_attempt_at) VALUES (0,'unrelated-fixture','pending','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0)");
 const untouched = laneSnapshot();
 let projector: ReturnType<typeof spawn>;
 function start() {
-  projector = spawn(process.env.E2E_BINARY!, ['serve', '--role', 'conversation-projector'], { env: { ...process.env, MTC_LISTEN: '127.0.0.1:18083', MTC_RUN_MIGRATIONS_ON_START: 'false' }, stdio: ['ignore', 'inherit', 'inherit'] });
+  projector = spawn(process.env.E2E_BINARY!, ['serve', '--role', 'conversation-projector'], { env: { ...process.env, MTC_LISTEN: '127.0.0.1:18083', MTC_RUN_MIGRATIONS_ON_START: 'false', MTC_PLUGIN_DIR: '/synthetic-unavailable-plugin-root', MTC_PLUGIN_INVENTORY_FILE: '/synthetic-unavailable-inventory.json' }, stdio: ['ignore', 'inherit', 'inherit'] });
 }
 async function stop() {
   projector.kill('SIGTERM');
   await Promise.race([new Promise<void>((resolve, reject) => projector.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`projector exit ${code}`)))), delay(35_000).then(() => { throw new Error('projector shutdown timed out'); })]);
 }
+// Arm one actual stored object before the dedicated consumer starts.
+let slowObject = '';
+for (let attempt = 0; attempt < 60; attempt++) {
+  slowObject = sql(`SELECT request_object FROM request_records WHERE id='${ids[0]}'`);
+  if (slowObject && !slowObject.startsWith('gap://')) break;
+  await delay(500);
+}
+assert(slowObject && !slowObject.startsWith('gap://'));
+await fetch(`http://127.0.0.1:19001/__slow__/arm/${encodeURIComponent(`/image-e2e/${slowObject}`)}`);
 start();
 try {
+  let slowEntered = false, smallCompletedWhileSlow = false;
+  for (let attempt = 0; attempt < 55; attempt++) {
+    assert.equal(projector.exitCode, null, 'dedicated role bootstrap or process failed');
+    const status = await (await fetch('http://127.0.0.1:19001/__slow__/status')).json();
+    slowEntered ||= status.entered === 1;
+    if (status.entered === 1 && status.completed === 0 && sql(`SELECT count(*) FROM conversation_projection_outbox WHERE request_id='${ids[1]}' AND projected_at IS NOT NULL`) === '1') smallCompletedWhileSlow = true;
+    if (status.completed === 1) break;
+    await delay(1000);
+  }
+  const slowStatus = await (await fetch('http://127.0.0.1:19001/__slow__/status')).json();
+  assert(slowEntered && smallCompletedWhileSlow, 'small object must progress while selected slow object remains in flight');
+  assert.equal(slowStatus.completed,1, 'slow real-object GET must finish exactly once');
   let rows: any[] = [];
   let cluster = '';
   for (let attempt = 0; attempt < 60; attempt++) {
@@ -56,6 +79,17 @@ try {
     await delay(1000);
   }
   assert(cluster, 'both turns must belong to one session');
+  assert.equal(sql(`SELECT count(*) FROM terminal_projection_outbox WHERE request_id IN ('${ids.join("','")}') AND projected_at IS NOT NULL`), '2', 'terminal receipts remain unprojected');
+  assert.equal(sql(`SELECT count(*) FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}') AND projected_at IS NOT NULL AND attempts=1`), '2', 'body must complete exactly once without cancellation retries');
+  const dialoguePath = `/self/v1/sessions/${segment(cluster)}/requests/${ids[1]}/dialogue`;
+  let assistantFound = false;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    const dialogue = object((await gateway.request(dialoguePath, 'GET', undefined, issued.key)).raw);
+    assistantFound = (dialogue.turns ?? []).some((turn: any) => turn.role === 'assistant' && turn.origin === 'return' && (turn.parts ?? []).some((part: any) => typeof part.text === 'string' && part.text.trim().length > 0));
+    if (assistantFound) break;
+    await delay(1000);
+  }
+  assert(assistantFound, 'normal session dialogue endpoint must expose assistant body');
   const selected = rows.filter(row => ids.includes(row.request_id));
   assert.equal(selected.length, 2);
   assert.deepEqual([...selected].sort((a,b) => a.created_at - b.created_at || a.request_id.localeCompare(b.request_id)).map(row => row.request_id), ids);
@@ -105,6 +139,11 @@ try {
   await stop(); start(); await delay(6000); await stop();
   assert.equal(projectionSnapshot(), before, 'restart must not reclaim completed receipts');
   assert.equal(laneSnapshot(), untouched, 'unrelated lanes changed');
+  assert.equal(sql("SELECT count(*) FROM session_generated_titles WHERE attempts <> 0 OR state NOT IN ('pending','waiting_config')"), '0', 'title lane ran');
+  assert(Number(sql('SELECT count(*) FROM session_generated_titles')) > 0, 'title sentinel was not enqueued');
+  // These same authorized objects remain readable as selected prior-run history.
+  const prior = object((await gateway.request(semanticPath, 'GET', undefined, issued.key)).raw);
+  assert.equal(prior.status, 'published');
   assert.equal(sql(`SELECT count(*) FROM conversation_observations WHERE request_id IN ('${ids.join("','")}')`), '2');
   console.log(JSON.stringify({ contract: 'conversation-projector', requests: ids.length, broad_worker_processes: 0, paused_hot_path: 'passed', pg_projection: 'passed', archive_acl: 'passed', restart: 'idempotent', other_lanes: 'unchanged', clickhouse: 'not_exercised' }));
 } finally {

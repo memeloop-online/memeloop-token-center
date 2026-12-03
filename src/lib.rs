@@ -347,8 +347,15 @@ impl AppState {
             archive.clone(),
             background,
         );
-        let plugins = PluginRuntime::load(config.plugin_dir.as_deref(), db.clone())
-            .map_err(|_| InitializationError::Plugin)?;
+        // The projector consumes durable canonical receipts, not application
+        // plugins. A separate process owns plugin activation and refresh.
+        let plugin_dir = if projector {
+            None
+        } else {
+            config.plugin_dir.as_deref()
+        };
+        let plugins =
+            PluginRuntime::load(plugin_dir, db.clone()).map_err(|_| InitializationError::Plugin)?;
         plugins
             .validate_stored_configurations()
             .await
@@ -359,7 +366,11 @@ impl AppState {
             .map_err(|_| InitializationError::Plugin)?;
 
         #[cfg(feature = "experimental-plugin-revisions")]
-        let application_plugins = match config.plugin_inventory_file.as_deref() {
+        let application_plugins = match if projector {
+            None
+        } else {
+            config.plugin_inventory_file.as_deref()
+        } {
             Some(path) => {
                 if !std::path::Path::new(path).is_absolute() {
                     return Err(InitializationError::Plugin);
