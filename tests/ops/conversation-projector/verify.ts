@@ -39,13 +39,15 @@ assert.equal(sql(`SELECT count(*) FROM conversation_observations WHERE request_i
 const laneSnapshot = () => sql("SELECT 'metered',count(*),coalesce(sum(attempts),0) FROM metered_usage_projection_outbox UNION ALL SELECT 'plugin',count(*),coalesce(sum(consecutive_failures),0) FROM plugin_service_data_snapshots");
 sql("INSERT INTO plugin_service_data_snapshots (runtime_revision,plugin_id,endpoint_id,endpoint_revision,next_attempt_at) VALUES (0,'unrelated-fixture','pending','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0)");
 const untouched = laneSnapshot();
-let projector: ReturnType<typeof spawn>;
+let projector: ReturnType<typeof spawn> | undefined;
 function start() {
   projector = spawn(process.env.E2E_BINARY!, ['serve', '--role', 'conversation-projector'], { env: { ...process.env, MTC_LISTEN: '127.0.0.1:18083', MTC_RUN_MIGRATIONS_ON_START: 'false', MTC_PLUGIN_DIR: '/synthetic-unavailable-plugin-root', MTC_PLUGIN_INVENTORY_FILE: '/synthetic-unavailable-inventory.json' }, stdio: ['ignore', 'inherit', 'inherit'] });
 }
 async function stop() {
-  projector.kill('SIGTERM');
-  await Promise.race([new Promise<void>((resolve, reject) => projector.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`projector exit ${code}`)))), delay(35_000).then(() => { throw new Error('projector shutdown timed out'); })]);
+  const active = projector;
+  assert(active, 'projector has not been started');
+  active.kill('SIGTERM');
+  await Promise.race([new Promise<void>((resolve, reject) => active.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`projector exit ${code}`)))), delay(35_000).then(() => { throw new Error('projector shutdown timed out'); })]);
 }
 // The receipt may still name the original staging object. The consumer follows
 // the durable raw-capture marker to CAS; gate that exact published CAS object.
@@ -66,7 +68,7 @@ start();
 try {
   let slowEntered = false, smallCompletedWhileSlow = false;
   for (let attempt = 0; attempt < 55; attempt++) {
-    assert.equal(projector.exitCode, null, 'dedicated role bootstrap or process failed');
+    assert.equal(projector?.exitCode, null, 'dedicated role bootstrap or process failed');
     const status = await (await fetch('http://127.0.0.1:19001/__slow__/status')).json();
     slowEntered ||= status.entered === 1;
     if (status.entered === 1 && status.completed === 0 && sql(`SELECT count(*) FROM conversation_projection_outbox WHERE request_id='${ids[1]}' AND projected_at IS NOT NULL`) === '1') smallCompletedWhileSlow = true;
@@ -79,7 +81,7 @@ try {
   let rows: any[] = [];
   let cluster = '';
   for (let attempt = 0; attempt < 60; attempt++) {
-    assert.equal(projector.exitCode, null);
+    assert.equal(projector?.exitCode, null);
     const listing = object((await gateway.request('/self/v1/sessions?limit=100', 'GET', undefined, issued.key)).raw);
     for (const entry of listing.sessions ?? []) {
       const detail = object((await gateway.request(`/self/v1/sessions/${segment(entry.session_id)}`, 'GET', undefined, issued.key)).raw);
@@ -170,5 +172,5 @@ try {
   assert.equal(sql(`SELECT count(*) FROM conversation_observations WHERE request_id IN ('${ids.join("','")}')`), '2');
   console.log(JSON.stringify({ contract: 'conversation-projector', requests: ids.length, broad_worker_processes: 0, paused_hot_path: 'passed', pg_projection: 'passed', archive_acl: 'passed', restart: 'idempotent', other_lanes: 'unchanged', clickhouse: 'not_exercised' }));
 } finally {
-  if (projector!.exitCode === null) await stop();
+  if (projector?.exitCode === null) await stop();
 }
