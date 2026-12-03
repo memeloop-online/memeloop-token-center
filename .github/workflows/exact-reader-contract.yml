@@ -465,7 +465,7 @@ jobs:
           run_exact http_settings::factory::inference_policy_tests::inference_total_deadline_policy_is_cache_isolated_from_control_requests
           run_exact http_settings::factory::inference_policy_tests::inference_preserves_an_explicit_read_inactivity_policy
   admission-quota-contract:
-    if: inputs.contract == 'admission-cancel' || inputs.contract == 'quota-outage' || (inputs.contract == 'kimi-oauth-eight' && inputs.source_revision == 'c69059050a363f82ab2a6d71619d72963bd9981e')
+    if: inputs.contract == 'admission-cancel' || inputs.contract == 'quota-outage' || (inputs.contract == 'kimi-oauth-eight' && inputs.source_revision == '4126545f0d790c96d217a147e584971f9e45b569')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -496,7 +496,7 @@ jobs:
         if: inputs.contract == 'kimi-oauth-eight'
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = c69059050a363f82ab2a6d71619d72963bd9981e
+          test "$(git rev-parse HEAD)" = 4126545f0d790c96d217a147e584971f9e45b569
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.87/cargo-nextest-0.9.87-x86_64-unknown-linux-gnu.tar.gz
           echo "bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e  $RUNNER_TEMP/cargo-nextest.tar.gz" | sha256sum --check --strict
           mkdir -p "$RUNNER_TEMP/nextest"
