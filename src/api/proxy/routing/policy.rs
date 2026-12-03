@@ -1,6 +1,63 @@
 //! Request-local transport attempt policy.
 use super::*;
 
+// One extra same-account POST at most across all candidates and both native
+// 400 and supplier pre-execution recovery paths. This is request-local state.
+pub(in crate::api::proxy) struct PreExecutionRecovery {
+    used: bool,
+    additional_attempts: usize,
+    deadline: tokio::time::Instant,
+}
+
+impl PreExecutionRecovery {
+    pub(in crate::api::proxy) fn new(deadline: tokio::time::Instant) -> Self {
+        Self {
+            used: false,
+            additional_attempts: 0,
+            deadline,
+        }
+    }
+
+    pub(in crate::api::proxy) fn additional_attempts(&self) -> usize {
+        self.additional_attempts
+    }
+
+    pub(super) fn claim(&mut self, within_attempt_budget: bool) -> bool {
+        if self.used || !within_attempt_budget {
+            return false;
+        }
+        self.used = true;
+        self.additional_attempts += 1;
+        true
+    }
+
+    pub(super) async fn wait_and_claim(
+        &mut self,
+        within_attempt_budget: bool,
+        retry_at: Option<i64>,
+    ) -> bool {
+        if self.used || !within_attempt_budget {
+            return false;
+        }
+        let delay = retry_at.map_or(super::recovery_wait::RECHECK, |at| {
+            std::time::Duration::from_millis(at.saturating_sub(unix_millis()).max(0) as u64)
+        });
+        let Some(ready_at) = tokio::time::Instant::now().checked_add(delay) else {
+            return false;
+        };
+        if ready_at >= self.deadline {
+            return false;
+        }
+        // Cancellation drops this future and its retained rejection; no POST
+        // starts before the complete Retry-After interval has elapsed.
+        tokio::time::sleep_until(ready_at).await;
+        if tokio::time::Instant::now() >= self.deadline {
+            return false;
+        }
+        self.claim(within_attempt_budget)
+    }
+}
+
 pub(crate) struct RequestAttemptBudget {
     max_attempts: usize,
     rejected_attempts: usize,

@@ -19,6 +19,7 @@ mod kimi_workspace_tests;
 mod oauth_rejection;
 pub(super) mod outcome;
 mod policy;
+pub(super) use policy::PreExecutionRecovery;
 mod probe;
 mod readiness;
 pub(super) mod recovery_wait;
@@ -535,6 +536,8 @@ pub(super) async fn send_proxy_route(
     route: &PreparedProxyRoute,
     candidate_rank: usize,
     outbound_attempt: usize,
+    recovery: &mut policy::PreExecutionRecovery,
+    within_attempt_budget: bool,
 ) -> Result<ProxyRouteResponse, ProxySendError> {
     // Catalog/quota support does not implement Cursor's AgentService Run
     // conversation protocol. Never send its OAuth token and an OpenAI payload
@@ -552,18 +555,77 @@ pub(super) async fn send_proxy_route(
             plan,
             candidate_rank,
             outbound_attempt,
+            recovery,
+            within_attempt_budget,
         )
         .await;
     }
-    http::send_reqwest_proxy_route(
-        state,
-        headers,
-        protocol,
-        request_id,
-        route,
-        outbound_attempt,
-    )
-    .await
+    let mut attempt = outbound_attempt;
+    loop {
+        let mut result =
+            http::send_reqwest_proxy_route(state, headers, protocol, request_id, route, attempt)
+                .await?;
+        if route.route.driver != crate::oauth::managed::kimi::PROVIDER_DRIVER
+            || result.response.status() != StatusCode::FORBIDDEN
+        {
+            return Ok(result);
+        }
+        let (response, _, evidence, rejected_before_execution) =
+            codex::quota::inspect_supplier_quota(result.response).await;
+        result.response = response;
+        if !rejected_before_execution {
+            return Ok(result);
+        }
+        let mut retained = PreExecutionWaitResponse {
+            result: Some(result),
+            state,
+        };
+        let retry = recovery
+            .wait_and_claim(within_attempt_budget, evidence.reset_at)
+            .await;
+        let result = retained
+            .result
+            .take()
+            .expect("rejection retained during wait");
+        if !retry {
+            return Ok(result);
+        }
+        if let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity) {
+            drop(result.response.with_discarded_attempt_capture(
+                state,
+                identity,
+                crate::archive::RawResponseAttempt {
+                    outbound_attempt: attempt,
+                    subattempt: 1,
+                    upstream_account_id: route.route.account_id,
+                    model_route_id: route.route.route_id,
+                    status_code: StatusCode::FORBIDDEN.as_u16(),
+                },
+            ));
+        }
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+// Waiting keeps the same rejection and archive identity. Cancellation must
+// preserve the source through the existing capture path, not silently drop it.
+struct PreExecutionWaitResponse<'a> {
+    result: Option<ProxyRouteResponse>,
+    state: &'a AppState,
+}
+
+impl Drop for PreExecutionWaitResponse<'_> {
+    fn drop(&mut self) {
+        if let Some(result) = self.result.take()
+            && let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity)
+        {
+            drop(
+                result
+                    .response
+                    .with_original_archive_capture(self.state, identity),
+            );
+        }
+    }
 }
 
 pub(super) fn retryable_upstream_status(status: StatusCode) -> bool {

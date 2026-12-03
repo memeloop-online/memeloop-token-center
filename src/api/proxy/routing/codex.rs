@@ -155,6 +155,8 @@ pub(super) async fn send_proxy_route(
     plan: &codex_transport::PreparedCodexRequest,
     candidate_rank: usize,
     outbound_attempt: usize,
+    recovery: &mut super::policy::PreExecutionRecovery,
+    within_attempt_budget: bool,
 ) -> Result<ProxyRouteResponse, ProxySendError> {
     let outbound_base_url = codex_transport::outbound_base_url(&route.route.base_url);
     network::validate_codex_transport(
@@ -238,7 +240,8 @@ pub(super) async fn send_proxy_route(
             if matches!(
                 retry.after_bad_request(disposition),
                 AttemptControl::RetrySameAccount
-            ) {
+            ) && recovery.claim(within_attempt_budget)
+            {
                 // The immutable PreparedProxyRoute preserves body, identity,
                 // session, and the store: false contract.
                 state

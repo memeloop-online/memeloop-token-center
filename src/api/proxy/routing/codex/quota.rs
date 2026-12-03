@@ -357,12 +357,26 @@ fn stream_quota_evidence(
 pub(in crate::api::proxy) async fn classify_supplier_quota(
     response: UpstreamResponse,
 ) -> (UpstreamResponse, UpstreamFailureKind, SupplierQuotaEvidence) {
+    let (response, kind, evidence, _) = inspect_supplier_quota(response).await;
+    (response, kind, evidence)
+}
+
+// The proof is independent from health/quota classification. Only the existing
+// complete Kimi concurrency envelope establishes rejection before execution.
+pub(in crate::api::proxy) async fn inspect_supplier_quota(
+    response: UpstreamResponse,
+) -> (
+    UpstreamResponse,
+    UpstreamFailureKind,
+    SupplierQuotaEvidence,
+    bool,
+) {
     if !matches!(
         response.status(),
         StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
     ) {
         let evidence = quota_evidence(response.headers(), None, unix_millis());
-        return (response, UpstreamFailureKind::RateLimited, evidence);
+        return (response, UpstreamFailureKind::RateLimited, evidence, false);
     }
     let mut parts = response.into_parts();
     let forbidden = parts.status == StatusCode::FORBIDDEN;
@@ -389,6 +403,7 @@ pub(in crate::api::proxy) async fn classify_supplier_quota(
                 reset_at: None,
                 reset_source: "unknown",
             },
+            false,
         );
     }
     let mut prefix = Vec::new();
@@ -443,7 +458,7 @@ pub(in crate::api::proxy) async fn classify_supplier_quota(
         content_length: parts.content_length,
         stream: Box::pin(stream::iter(prefix).chain(parts.stream)),
     };
-    (response, kind, evidence)
+    (response, kind, evidence, concurrency_rejected)
 }
 
 #[cfg(test)]
