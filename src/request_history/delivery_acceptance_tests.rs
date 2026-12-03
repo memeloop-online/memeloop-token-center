@@ -76,7 +76,12 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
     prove_activation_baseline(&database, &client).await;
     database.history_switch_watermark(&client).await.unwrap();
 
-    let (key, request, _) = seed(&database).await;
+    let (key, request, credential) = seed(&database).await;
+    let state = crate::AppState::initialize(crate::config::Config::for_test(url.to_string()))
+        .await
+        .unwrap();
+    let app = crate::api::router(state);
+    use tower::ServiceExt;
     finish(&database, request).await;
     let filter = crate::db::LogicalSessionListFilter {
         key_id: Some(key.key_id),
@@ -142,7 +147,7 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
     .unwrap();
     let owner = Uuid::now_v7();
     let fence = database.history_fence_delivery(owner).await.unwrap();
-    let (_, newer_request, _) = seed(&database).await;
+    let (newer_key, newer_request, _) = seed(&database).await;
     finish(&database, newer_request).await;
     let pending = database.history_pending_count().await.unwrap();
     let (stop, task) = start_delivery(database.clone(), gated);
@@ -156,6 +161,24 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
             .unwrap(),
         1
     );
+    // Liveness remains a real HTTP success while the target is unavailable;
+    // the authenticated reader also completes (it still sees the old target).
+    for path in ["/livez", "/self/v1/requests"] {
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            app.clone().oneshot(
+                axum::http::Request::builder()
+                    .uri(path)
+                    .header("authorization", format!("Bearer {credential}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
     available.store(true, Ordering::Release);
     wait_for(async || {
         !database
@@ -203,7 +226,19 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
     sqlx::query("CREATE FUNCTION delivery_reject_ack() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture_ack_interruption'; END $$").execute(&database.pool).await.unwrap();
     sqlx::query("CREATE TRIGGER delivery_reject_ack BEFORE DELETE ON request_history_immutable_outbox FOR EACH ROW EXECUTE FUNCTION delivery_reject_ack()").execute(&database.pool).await.unwrap();
     let (stop, task) = start_delivery(database.clone(), client.clone());
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let newer_filter = crate::db::LogicalSessionListFilter {
+        key_id: Some(newer_key.key_id),
+        limit: 100,
+        ..Default::default()
+    };
+    wait_for(async || {
+        !database
+            .operator_recent_sessions("history-tenant", newer_filter.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
     stop.send(()).unwrap();
     task.await.unwrap();
     assert!(database.history_pending_count().await.unwrap() > 0);
