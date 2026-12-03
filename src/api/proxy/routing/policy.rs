@@ -1,6 +1,23 @@
 //! Request-local transport attempt policy.
 use super::*;
 
+#[cfg(test)]
+pub(in crate::api::proxy) fn test_preexecution_wait(
+    account: Uuid,
+) -> std::sync::Arc<tokio::sync::Notify> {
+    static WAITS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<Uuid, std::sync::Weak<tokio::sync::Notify>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut waits = WAITS.lock().unwrap();
+    waits.retain(|_, signal| signal.strong_count() > 0);
+    if let Some(signal) = waits.get(&account).and_then(std::sync::Weak::upgrade) {
+        return signal;
+    }
+    let signal = std::sync::Arc::new(tokio::sync::Notify::new());
+    waits.insert(account, std::sync::Arc::downgrade(&signal));
+    signal
+}
+
 // One extra same-account POST at most across all candidates and both native
 // 400 and supplier pre-execution recovery paths. This is request-local state.
 pub(in crate::api::proxy) struct PreExecutionRecovery {

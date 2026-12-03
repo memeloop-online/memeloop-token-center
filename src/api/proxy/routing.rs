@@ -20,6 +20,8 @@ mod oauth_rejection;
 pub(super) mod outcome;
 mod policy;
 pub(super) use policy::PreExecutionRecovery;
+#[cfg(test)]
+pub(super) use policy::test_preexecution_wait;
 mod probe;
 mod readiness;
 pub(super) mod recovery_wait;
@@ -588,6 +590,8 @@ pub(super) async fn send_proxy_route(
             result: Some(result),
             state,
         };
+        #[cfg(test)]
+        test_preexecution_wait(route.route.account_id).notify_one();
         let retry = recovery
             .wait_and_claim(within_attempt_budget, retry_at)
             .await;
