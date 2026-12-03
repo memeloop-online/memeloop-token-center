@@ -654,13 +654,14 @@ mod compact_bridge_tests {
     #[tokio::test]
     async fn route_workspace_reclaims_only_durably_uploaded_source_cache() {
         use crate::gateway_body::{
-            memory::ProxyMemoryBudget,
-            request_spool::{MemoryObjectStore, RequestSpoolAdmission},
+            memory::ProxyMemoryBudget, request_spool::RequestSpoolAdmission,
         };
         let (mut state, directory) = crate::api::tests::test_state().await;
         state.proxy_memory_budget = std::sync::Arc::new(ProxyMemoryBudget::new(256 * 1024));
         state.responses_request_spool = RequestSpoolAdmission::new(directory.path().to_owned())
-            .with_memory_store(MemoryObjectStore::new());
+            .with_archive(state.archive.clone());
+        let request_id = Uuid::now_v7();
+        let tenant_id = Uuid::now_v7();
         let memory = state.proxy_memory_budget.reservation();
         let original = Bytes::from(vec![b'x'; 128 * 1024]);
         let source = state
@@ -671,15 +672,32 @@ mod compact_bridge_tests {
                 Some(original.len()),
                 Some(&memory),
                 0,
-                Some("route-workspace-reclaim"),
+                Some(&request_id.to_string()),
             )
             .await
             .unwrap();
         assert!(source.upload_outcome().await);
         assert!(state.proxy_memory_budget.temporary(192 * 1024).is_err());
+        // A staging ACK alone does not authorize dropping the carrier's RAM.
+        // Use the same typed publication and verified handoff as archival completion.
+        let object = state
+            .archive
+            .put_tenant_content(tenant_id, original.clone())
+            .await
+            .unwrap();
+        state
+            .archive
+            .publish_raw_capture(tenant_id, request_id, "request", &object)
+            .await
+            .unwrap();
+        source
+            .carrier()
+            .unwrap()
+            .handoff_verified_publication(state.archive.clone(), object)
+            .unwrap();
         let workspace = route_temporary_memory(&state, 192 * 1024).unwrap();
-        assert_eq!(source.read_all().await.unwrap(), original);
         drop(workspace);
+        assert_eq!(source.read_all().await.unwrap(), original);
         drop(source);
         drop(memory);
         assert_eq!(state.proxy_memory_budget.snapshot().0, 0);
