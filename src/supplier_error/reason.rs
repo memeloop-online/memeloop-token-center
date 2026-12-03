@@ -46,7 +46,7 @@ reasons! {
     CyberPolicy => ("cyber_policy", "The upstream safety system blocked the request for cybersecurity risk", "policy", false, "review_request", []),
     BioPolicy => ("bio_policy", "The upstream safety system blocked the request for biological safety risk", "policy", false, "review_request", []),
     UsageNotIncluded => ("usage_not_included", "The upstream plan does not include this usage", "quota", false, "check_plan", []),
-    ServerOverloaded => ("server_is_overloaded", "The upstream service is overloaded", "availability", true, "retry_later", ["slow_down"]),
+    ServerOverloaded => ("server_is_overloaded", "The upstream service is overloaded", "availability", true, "retry_later", ["slow_down", "server_overloaded"]),
     InvalidValue => ("invalid_value", "A request parameter has an invalid value", "request", false, "revise_request", []),
     InvalidType => ("invalid_type", "A request parameter has an invalid type", "request", false, "revise_request", []),
     MissingParameter => ("missing_required_parameter", "A required request parameter is missing", "request", false, "revise_request", []),

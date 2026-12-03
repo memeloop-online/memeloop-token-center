@@ -199,6 +199,50 @@ fn credential_key(key: &str) -> bool {
         || normalized.starts_with("xgoog")
 }
 
+fn collect_inline_authorization(text: &str, secrets: &mut Vec<String>) {
+    let lower = text.to_ascii_lowercase();
+    for header in ["authorization:", "proxy-authorization:"] {
+        for (start, _) in lower.match_indices(header) {
+            if start > 0
+                && (lower.as_bytes()[start - 1].is_ascii_alphanumeric()
+                    || lower.as_bytes()[start - 1] == b'-')
+            {
+                continue;
+            }
+            let rest = text[start + header.len()..].trim_start();
+            let Some(split) = rest.find(char::is_whitespace) else {
+                continue;
+            };
+            let scheme = &rest[..split];
+            if !scheme.eq_ignore_ascii_case("bearer") && !scheme.eq_ignore_ascii_case("basic") {
+                continue;
+            }
+            // RFC token68: punctuation surrounding a quoted diagnostic is
+            // not part of the credential. Padding is allowed only at its end.
+            let value = rest[split..].trim_start();
+            let body_len = value
+                .bytes()
+                .take_while(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+                })
+                .count();
+            let padding_len = value[body_len..]
+                .bytes()
+                .take_while(|byte| *byte == b'=')
+                .count();
+            let credential = if body_len == 0 {
+                ""
+            } else {
+                &value[..body_len + padding_len]
+            };
+            if !credential.is_empty() {
+                secrets.push(credential.to_owned());
+            }
+        }
+    }
+}
+
 fn collect_credentials(value: &serde_json::Value, secrets: &mut Vec<String>) {
     match value {
         serde_json::Value::Object(fields) => {
@@ -227,6 +271,7 @@ fn collect_credentials(value: &serde_json::Value, secrets: &mut Vec<String>) {
             }
         }
         serde_json::Value::String(text) => {
+            collect_inline_authorization(text, secrets);
             if let Ok(parsed) = url::Url::parse(text)
                 && matches!(parsed.scheme(), "http" | "https")
             {
@@ -484,5 +529,55 @@ mod tests {
         let error = upstream_error_value(&value);
         assert_eq!(error["code"], "context_length_exceeded");
         assert_eq!(error["message"], "Quota exhausted");
+    }
+}
+
+#[cfg(test)]
+mod inline_auth_tests {
+    #[test]
+    fn surrounded_token68_is_redacted_from_every_echo() {
+        for (scheme, secret) in [("Bearer", "abc123-._~+/=="), ("Basic", "YWJjMTIz==")] {
+            for (left, right) in [("(", ")"), ("[", "]"), ("{", "}")] {
+                let source = serde_json::json!({"error":{
+                    "code":"unknown_provider_code",
+                    "message":format!("capacity {left}Authorization: {scheme} {secret}{right}; retry later"),
+                    "extension":{"echo":secret,"explanation":"ordinary explanation"}
+                }});
+                let original = source.clone();
+                let projected = super::upstream_error_value(&source);
+                let text = projected.to_string();
+                assert!(!text.contains(secret), "{scheme} {left}{right}");
+                assert!(text.contains("retry later"));
+                assert!(text.contains("ordinary explanation"));
+                assert_eq!(source, original);
+                assert_eq!(
+                    projected["mtc_provider_details"]["error"]["extension"]["echo"],
+                    "[redacted]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn message_only_credentials_are_removed_from_all_projections_without_changing_source() {
+        for code in ["server_overloaded", "unknown_provider_code"] {
+            for header in [
+                "Authorization: Bearer synthetic-bearer",
+                "Proxy-Authorization: Basic c3ludGhldGlj",
+                "authorization: bearer other-secret",
+            ] {
+                let source = serde_json::json!({"error":{"code":code,"message":format!("capacity; {header}; please retry later"),"extension":"ordinary explanation"}});
+                let original = source.clone();
+                let projected = super::upstream_error_value(&source);
+                let text = projected.to_string();
+                for secret in ["synthetic-bearer", "c3ludGhldGlj", "other-secret"] {
+                    assert!(!text.contains(secret));
+                }
+                assert!(text.contains("please retry later"));
+                assert!(text.contains("ordinary explanation"));
+                assert_eq!(source, original);
+                assert_eq!(projected["mtc_provider_code"], code);
+            }
+        }
     }
 }
