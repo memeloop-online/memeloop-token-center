@@ -43,6 +43,7 @@ async fn pending(database: &Database) -> (AuthenticatedKey, UsageReservation, Uu
             .await
             .unwrap()
     );
+    assert_counts(database, request_id, reservation.id, 1).await;
     let owner = Uuid::now_v7();
     assert!(
         database
@@ -72,6 +73,11 @@ async fn retained(database: &Database, request_id: Uuid, expected_expiry: i64) {
     assert_eq!(row.get::<Option<i64>, _>("projected_at"), None);
     assert_eq!(row.get::<i64, _>("payloads"), 1);
     assert_eq!(row.get::<i64, _>("observations"), 0);
+    assert_eq!(
+        projected_event_ids(database, request_id).await.len(),
+        1,
+        "rolled back or declined semantic attempts cannot publish completion"
+    );
 }
 
 async fn complete(
@@ -80,12 +86,15 @@ async fn complete(
     reservation: &UsageReservation,
     owner: Uuid,
 ) {
+    assert_counts(database, request_id, reservation.id, 1).await;
+    let before = projected_event_ids(database, request_id).await;
     assert!(
         database
             .project_claimed_conversation_projection_task(owner, request_id)
             .await
             .unwrap()
     );
+    let after = assert_semantic_event_increment(database, request_id, &before).await;
     assert!(
         !database
             .project_claimed_conversation_projection_task(owner, request_id)
@@ -98,12 +107,13 @@ async fn complete(
             .await
             .unwrap()
     );
-    assert_counts(database, request_id, reservation.id, 1).await;
+    assert_financial_counts(database, request_id, reservation.id, 1).await;
+    assert_eq!(projected_event_ids(database, request_id).await, after);
     let row = sqlx::query("SELECT (SELECT COUNT(*) FROM conversation_semantic_payloads WHERE request_id = $1) AS payloads, (SELECT COUNT(*) FROM conversation_observations WHERE request_id = $1) AS observations, (SELECT COUNT(*) FROM request_events WHERE request_id = $1 AND event_kind = 'projected') AS events")
         .bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
     assert_eq!(row.get::<i64, _>("payloads"), 0);
     assert_eq!(row.get::<i64, _>("observations"), 1);
-    assert_eq!(row.get::<i64, _>("events"), 1);
+    assert_eq!(row.get::<i64, _>("events"), after.len() as i64);
 }
 
 async fn retry_contract(database_url: &str) {

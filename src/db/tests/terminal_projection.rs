@@ -575,6 +575,34 @@ async fn assert_counts_for_event(
     assert_eq!(row.get::<i64, _>("events"), 1);
 }
 
+async fn projected_event_ids(database: &Database, request_id: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT event_id FROM request_events WHERE request_id = $1 AND event_kind = 'projected' ORDER BY event_id")
+        .bind(request_id.to_string()).fetch_all(&database.pool).await.unwrap()
+}
+
+async fn assert_semantic_event_increment(
+    database: &Database,
+    request_id: Uuid,
+    before: &[String],
+) -> Vec<String> {
+    let after = projected_event_ids(database, request_id).await;
+    assert!(before.iter().all(|id| after.contains(id)));
+    assert_eq!(after.iter().filter(|id| !before.contains(id)).count(), 1);
+    after
+}
+
+async fn assert_financial_counts(
+    database: &Database,
+    request_id: Uuid,
+    reservation_id: Uuid,
+    facts: i64,
+) {
+    let row = sqlx::query("SELECT (SELECT COUNT(*) FROM ledger_entries WHERE source = $1 AND kind = 'usage') AS ledger, (SELECT COUNT(*) FROM request_stats_facts WHERE request_id = $2) AS facts")
+        .bind(reservation_id.to_string()).bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
+    assert_eq!(row.get::<i64, _>("ledger"), 1);
+    assert_eq!(row.get::<i64, _>("facts"), facts);
+}
+
 async fn replay_after_source_deletion(database: &Database, metered: bool, account_first: bool) {
     let (key, reservation, request_id) = admitted(database, metered).await;
     let body =
@@ -720,12 +748,16 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
             .await
             .unwrap()
     );
+    assert_counts(database, request_id, reservation.id, 1).await;
+    let terminal_events = projected_event_ids(database, request_id).await;
     assert!(
         database
             .project_claimed_conversation_projection_task(conversation_owner, request_id)
             .await
             .unwrap()
     );
+    let semantic_events =
+        assert_semantic_event_increment(database, request_id, &terminal_events).await;
     assert!(
         !database
             .project_claimed_conversation_projection_task(conversation_owner, request_id)
@@ -745,7 +777,11 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
             );
         }
     }
-    assert_counts(database, request_id, reservation.id, 1).await;
+    assert_financial_counts(database, request_id, reservation.id, 1).await;
+    assert_eq!(
+        projected_event_ids(database, request_id).await,
+        semantic_events
+    );
     let aggregate: i64 = sqlx::query_scalar(
         "SELECT CAST(SUM(requests) AS BIGINT) FROM request_daily_aggregates WHERE key_id = $1",
     )
@@ -1393,14 +1429,22 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
         1
     );
     prepare_fixture_request(&database, key.tenant_id, request_id, conversation_owner).await;
+    let terminal_events = projected_event_ids(&database, request_id).await;
+    assert_eq!(terminal_events.len(), 1);
     assert!(
         database
             .project_claimed_conversation_projection_task(conversation_owner, request_id)
             .await
             .unwrap()
     );
+    let semantic_events =
+        assert_semantic_event_increment(&database, request_id, &terminal_events).await;
     maintenance(&database, prune_sql()).await.unwrap();
-    assert_counts(&database, request_id, reservation.id, 0).await;
+    assert_financial_counts(&database, request_id, reservation.id, 0).await;
+    assert_eq!(
+        projected_event_ids(&database, request_id).await,
+        semantic_events
+    );
     assert!(
         !database
             .project_claimed_terminal_projection_task(owner, request_id)
