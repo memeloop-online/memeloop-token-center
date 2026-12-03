@@ -828,14 +828,13 @@ impl Database {
             .filter(|key| key.owner.id() == identity.request_id)
             .ok_or_else(|| AppError::internal("gateway_request_source_identity"))?;
         let backend_identity = source_key.backend_identity_text();
-        let mut transaction = self.begin_write_transaction().await.map_err(|error| {
+        let mut transaction = self.begin_write_transaction().await.inspect_err(|error| {
             if matches!(self.backend, DatabaseBackend::Sqlite)
                 && self.pool_role == "gateway_archive"
-                && matches!(&error, sqlx::Error::Database(error) if error.code().as_deref() == Some("5"))
+                && matches!(error, sqlx::Error::Database(error) if error.code().as_deref() == Some("5"))
             {
                 let _ = SOURCE_BEGIN_BUSY.try_with(|busy| busy.set(true));
             }
-            error
         })?;
         let record_locator = sqlx::query(
             "SELECT created_at, key_id FROM request_record_locators WHERE id = $1 AND tenant_id = $2",
