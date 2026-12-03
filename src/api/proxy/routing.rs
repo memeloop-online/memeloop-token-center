@@ -4,6 +4,7 @@ use crate::db::UpstreamFailureKind;
 mod admission;
 mod anthropic;
 mod candidates;
+mod capacity;
 mod clock;
 pub(super) mod codex;
 mod compact_file;
@@ -19,6 +20,7 @@ mod kimi_workspace_tests;
 mod oauth_rejection;
 pub(super) mod outcome;
 mod policy;
+pub(super) use capacity::SupplierAdmissionAuthority;
 pub(super) use policy::PreExecutionRecovery;
 #[cfg(test)]
 pub(super) use policy::test_preexecution_wait;
@@ -567,9 +569,12 @@ pub(super) async fn send_proxy_route(
         let mut result =
             http::send_reqwest_proxy_route(state, headers, protocol, request_id, route, attempt)
                 .await?;
-        if route.route.driver != crate::oauth::managed::kimi::PROVIDER_DRIVER
-            || result.response.status() != StatusCode::FORBIDDEN
-        {
+        let kimi = route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
+            && result.response.status() == StatusCode::FORBIDDEN;
+        let deepseek = result.admission_authority
+            == Some(SupplierAdmissionAuthority::DirectDeepSeek)
+            && result.response.status() == StatusCode::TOO_MANY_REQUESTS;
+        if !kimi && !deepseek {
             return Ok(result);
         }
         let retry_at =
@@ -580,8 +585,11 @@ pub(super) async fn send_proxy_route(
                 // supplier's delay to our fallback interval.
                 codex::quota::RetryAfter::Unusable => return Ok(result),
             };
-        let (response, _, _, rejected_before_execution) =
-            codex::quota::inspect_supplier_quota(result.response).await;
+        let (response, _, _, rejected_before_execution) = if deepseek {
+            codex::quota::inspect_deepseek_admission(result.response).await
+        } else {
+            codex::quota::inspect_supplier_quota(result.response).await
+        };
         result.response = response;
         if !rejected_before_execution {
             return Ok(result);
@@ -603,17 +611,24 @@ pub(super) async fn send_proxy_route(
             return Ok(result);
         }
         if let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity) {
-            drop(result.response.with_discarded_attempt_capture(
-                state,
-                identity,
-                crate::archive::RawResponseAttempt {
-                    outbound_attempt: attempt,
-                    subattempt: 1,
-                    upstream_account_id: route.route.account_id,
-                    model_route_id: route.route.route_id,
-                    status_code: StatusCode::FORBIDDEN.as_u16(),
-                },
-            ));
+            drop(
+                result.response.with_discarded_attempt_capture(
+                    state,
+                    identity,
+                    crate::archive::RawResponseAttempt {
+                        outbound_attempt: attempt,
+                        subattempt: 1,
+                        upstream_account_id: route.route.account_id,
+                        model_route_id: route.route.route_id,
+                        status_code: if deepseek {
+                            StatusCode::TOO_MANY_REQUESTS
+                        } else {
+                            StatusCode::FORBIDDEN
+                        }
+                        .as_u16(),
+                    },
+                ),
+            );
         }
         attempt = attempt.saturating_add(1);
     }
