@@ -349,6 +349,27 @@ async fn assert_scoped_inference_identity(database: &Database) {
             .await
             .is_ok()
     );
+    let rotated = database
+        .rotate_service_token(issued.service_id, "inference-service-generation", pepper)
+        .await
+        .unwrap();
+    assert!(matches!(
+        database
+            .scoped_operator_inference_key(&service, key.key_id)
+            .await,
+        Err(AppError::Forbidden)
+    ));
+    let service = database
+        .authenticate_service_token(&rotated.token, pepper)
+        .await
+        .unwrap();
+    assert!(
+        database
+            .scoped_operator_inference_key(&service, key.key_id)
+            .await
+            .is_ok()
+    );
+
     database
         .set_tenant_archived("identity-tenant", true, None)
         .await
