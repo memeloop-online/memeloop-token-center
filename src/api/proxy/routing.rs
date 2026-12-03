@@ -654,16 +654,18 @@ mod compact_bridge_tests {
     #[tokio::test]
     async fn route_workspace_reclaims_only_durably_uploaded_source_cache() {
         use crate::gateway_body::{
-            memory::ProxyMemoryBudget, request_spool::RequestSpoolAdmission,
+            memory::ProxyMemoryBudget,
+            request_spool::{MemoryObjectStore, RequestSpoolAdmission},
         };
         let (mut state, directory) = crate::api::tests::test_state().await;
         state.proxy_memory_budget = std::sync::Arc::new(ProxyMemoryBudget::new(256 * 1024));
         state.responses_request_spool = RequestSpoolAdmission::new(directory.path().to_owned())
-            .with_archive(state.archive.clone());
+            .with_memory_store(MemoryObjectStore::new());
         let request_id = Uuid::now_v7();
         let tenant_id = Uuid::now_v7();
         let memory = state.proxy_memory_budget.reservation();
         let original = Bytes::from(vec![b'x'; 128 * 1024]);
+        eprintln!("route_workspace_phase=capture");
         let source = state
             .responses_request_spool
             .capture_with_memory(
@@ -676,8 +678,10 @@ mod compact_bridge_tests {
             )
             .await
             .unwrap();
+        eprintln!("route_workspace_phase=staging_ack");
         assert!(source.upload_outcome().await);
         assert!(state.proxy_memory_budget.temporary(192 * 1024).is_err());
+        eprintln!("route_workspace_phase=typed_publication");
         // A staging ACK alone does not authorize dropping the carrier's RAM.
         // Use the same typed publication and verified handoff as archival completion.
         let object = state
@@ -695,9 +699,11 @@ mod compact_bridge_tests {
             .unwrap()
             .handoff_verified_publication(state.archive.clone(), object)
             .unwrap();
+        eprintln!("route_workspace_phase=handoff_complete");
         let workspace = route_temporary_memory(&state, 192 * 1024).unwrap();
         drop(workspace);
         assert_eq!(source.read_all().await.unwrap(), original);
+        eprintln!("route_workspace_phase=readback_complete");
         drop(source);
         drop(memory);
         assert_eq!(state.proxy_memory_budget.snapshot().0, 0);
