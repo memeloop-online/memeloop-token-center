@@ -425,3 +425,30 @@ mod tests {
         assert_eq!(budget.terminal_reason(0), None);
     }
 }
+
+#[cfg(test)]
+mod preexecution_tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_budget_and_cancel_never_issue_a_second_claim() {
+        let mut recovery = PreExecutionRecovery::new(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+        );
+        assert!(
+            !recovery
+                .wait_and_claim(true, Some(unix_millis() + 4000))
+                .await
+        );
+        assert!(!recovery.wait_and_claim(false, None).await);
+        {
+            let waiting = recovery.wait_and_claim(true, Some(unix_millis() + 1000));
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+        }
+        assert_eq!(recovery.additional_attempts(), 0);
+        assert!(recovery.wait_and_claim(true, None).await);
+        assert!(!recovery.claim(true));
+        assert!(!recovery.wait_and_claim(true, None).await);
+        assert_eq!(recovery.additional_attempts(), 1);
+    }
+}

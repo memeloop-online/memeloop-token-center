@@ -505,3 +505,91 @@ async fn emitted_stream_keeps_attribution_and_never_replays_known_or_unknown_usa
         standby.verify().await;
     }
 }
+
+#[tokio::test]
+async fn proven_kimi_concurrency_retries_same_once_then_authorized_sibling_with_one_reservation() {
+    for recovers in [true, false] {
+        let primary = MockServer::start().await;
+        let standby = MockServer::start().await;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = calls.clone();
+        Mock::given(method("POST")).respond_with(move |_: &wiremock::Request| {
+            let n = observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if recovers && n == 1 { successful_chat_response() } else {
+                ResponseTemplate::new(403).set_body_json(json!({"error":{
+                    "type":"access_terminated_error",
+                    "message":"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again."
+                }}))
+            }
+        }).expect(2).mount(&primary).await;
+        Mock::given(method("POST"))
+            .respond_with(successful_chat_response())
+            .expect(if recovers { 0 } else { 1 })
+            .mount(&standby)
+            .await;
+        let fixture = resilient_route_fixture(
+            if recovers {
+                "kimi-same"
+            } else {
+                "kimi-sibling"
+            },
+            &[(primary.uri(), 0), (standby.uri(), 10)],
+        )
+        .await;
+        let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+        let credential = UpstreamCredential::OAuth {
+            access_token: "fixture-access".into(),
+            refresh_token: Some("fixture-refresh".into()),
+            expires_at: None,
+            header: "authorization".into(),
+            prefix: "Bearer ".into(),
+            adapter_state: Some(
+                json!({"schema":"kimi-oauth-v1","device_id":"fixture-device","scope":"coding","token_type":"Bearer"}),
+            ),
+            proxy_url: None,
+            proxy_network_scope: None,
+        };
+        let sealed = crate::provider::seal_credential(
+            &credential,
+            fixture.state.config.key_pepper.as_bytes(),
+        )
+        .unwrap();
+        sqlx::query("UPDATE upstream_accounts SET driver=$1,auth_kind='oauth' WHERE id=$2")
+            .bind(crate::oauth::managed::kimi::PROVIDER_DRIVER)
+            .bind(fixture.accounts[0].to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE upstream_credentials SET credential_ciphertext=$1 WHERE upstream_account_id=$2",
+        )
+        .bind(sealed)
+        .bind(fixture.accounts[0].to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let response = send_resilient_chat(&fixture, None, false).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["choices"][0]["message"]["content"],
+            "ok"
+        );
+        tokio::time::timeout(Duration::from_secs(3),async {
+            loop {
+                let done:i64=sqlx::query_scalar("SELECT COUNT(*) FROM request_records WHERE key_id=$1 AND completed_at IS NOT NULL")
+                    .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
+                if done==1 { break; } tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT COUNT(*) FROM request_records WHERE key_id=$1),(SELECT COUNT(*) FROM usage_reservations WHERE key_id=$1),(SELECT COUNT(*) FROM ledger_entries WHERE source IN (SELECT reservation_id FROM request_records WHERE key_id=$1) AND kind='usage')")
+            .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(counts, (1, 1, 1));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        primary.verify().await;
+        standby.verify().await;
+        pool.close().await;
+    }
+}
