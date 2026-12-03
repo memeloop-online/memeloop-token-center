@@ -165,18 +165,30 @@ impl Persistence {
         headroom: u32,
         operation: impl std::future::Future<Output = Result<(), AppError>> + Send + 'static,
     ) -> bool {
-        let permits = u32::try_from(bytes)
-            .ok()
-            .filter(|bytes| *bytes as usize <= BYTES)
-            .and_then(|bytes| {
-                let mut jobs = self
-                    .jobs
-                    .clone()
-                    .try_acquire_many_owned(1 + headroom)
-                    .ok()?;
-                let job = jobs.split(1)?;
-                Some((job, self.bytes.clone().try_acquire_many_owned(bytes).ok()?))
-            });
+        let permits = (bytes <= BYTES).then_some(bytes).and_then(|bytes| {
+            let mut jobs = self
+                .jobs
+                .clone()
+                .try_acquire_many_owned(1 + headroom)
+                .ok()?;
+            let job = jobs.split(1)?;
+            // The exact 4 GiB envelope exceeds one u32 permit request.
+            // Both nonblocking acquisitions belong to this job; a failed
+            // second acquisition returns the first through RAII.
+            let first_bytes = bytes.min(u32::MAX as usize);
+            let first = self
+                .bytes
+                .clone()
+                .try_acquire_many_owned(first_bytes as u32)
+                .ok()?;
+            let remaining = u32::try_from(bytes - first_bytes).ok()?;
+            let second = if remaining == 0 {
+                None
+            } else {
+                Some(self.bytes.clone().try_acquire_many_owned(remaining).ok()?)
+            };
+            Some((job, first, second))
+        });
         let Some(permits) = permits else {
             self.rejected.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
@@ -600,11 +612,22 @@ mod tests {
     async fn deferred_persistence_releases_capacity_after_failure_and_rejects_oversize() {
         let persistence = Arc::new(Persistence::default());
         assert!(!persistence.submit(BYTES + 1, async { Ok(()) }));
-        assert!(persistence.submit(BYTES, async {
+        let held = persistence.bytes.clone().try_acquire_owned().unwrap();
+        assert!(!persistence.submit(BYTES, async { panic!("partial acquisition rejects work") }));
+        assert_eq!(persistence.bytes.available_permits(), BYTES - 1);
+        assert_eq!(persistence.jobs.available_permits(), JOBS);
+        drop(held);
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        assert!(persistence.submit(BYTES, async move {
+            wait.await.unwrap();
             Err(AppError::internal(
                 "persistence_deferred_persistence_releases_capacity_after_failure",
             ))
         }));
+        assert_eq!(persistence.bytes.available_permits(), 0);
+        assert!(!persistence.submit(1, async { panic!("full byte envelope rejects work") }));
+        assert_eq!(persistence.jobs.available_permits(), JOBS - 1);
+        release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             while persistence.jobs.available_permits() != JOBS {
                 tokio::task::yield_now().await;
