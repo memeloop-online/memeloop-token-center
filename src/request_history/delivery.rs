@@ -172,6 +172,27 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "sends SIGTERM to isolated sequential GHA test binary"]
+    async fn incremental_delivery_real_services_sigterm() {
+        let signal = tokio::spawn(shutdown_signal());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            tokio::process::Command::new("kill")
+                .arg("-TERM")
+                .arg(std::process::id().to_string())
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        tokio::time::timeout(Duration::from_secs(2), signal)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn disabled_delivery_does_not_open_dependencies() {
         let config = Config::for_test("postgres://unreachable.invalid/history".into());
