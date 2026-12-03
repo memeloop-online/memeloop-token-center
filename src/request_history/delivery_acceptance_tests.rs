@@ -304,7 +304,7 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
         .await
         .unwrap();
     assert_eq!(newer_detail.requests.len(), 1);
-    assert_eq!(newer_detail.requests[0].request_id, newer_request);
+    assert_eq!(newer_detail.requests[0].request.request_id, newer_request);
     let newer_acked: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM request_history_immutable_outbox WHERE request_id=$1",
     )
@@ -319,4 +319,51 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
         .execute(&admin)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires GHA PostgreSQL"]
+async fn incremental_delivery_real_services_connection_limits() {
+    let url = crate::request_history::delivery::dedicated_url(
+        &std::env::var("MTC_TEST_POSTGRES_URL").unwrap(),
+    )
+    .unwrap();
+    let source = Database::connect_with_max(&url, 1).await.unwrap();
+    let lease = source
+        .clone()
+        .with_auxiliary_pool_max_connections(1)
+        .independent_persistence_pool();
+    for pool in [&source.pool, &lease.pool] {
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SHOW statement_timeout")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            "15s"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SHOW lock_timeout")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            "1s"
+        );
+        assert!(pool.size() <= 1);
+    }
+    let mut held = source.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(11901190)")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert!(
+        sqlx::query("SELECT pg_advisory_xact_lock(11901190)")
+            .execute(&lease.pool)
+            .await
+            .is_err()
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    held.rollback().await.unwrap();
+    lease.close().await;
+    source.close().await;
 }
