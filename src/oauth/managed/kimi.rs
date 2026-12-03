@@ -1,4 +1,5 @@
 //! Native Kimi OAuth refresh and request identity handling.
+#[cfg(test)]
 use std::time::Duration;
 
 #[cfg(test)]
@@ -284,34 +285,15 @@ async fn refresh_with_client(
         .body(form)
         .build()
         .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
-    // Match the official Kimi CLI's bounded refresh policy. All attempts belong
-    // to the same claimed operation and retain its fence until the result is
-    // durably installed or recorded as a completed failure.
+    // A dispatched refresh may rotate the token even when its response is lost.
+    // Only the shared connector boundary can prove that no request was sent.
     request_guard.mark_request_started().await?;
-    let mut attempt = 0;
-    let bytes = loop {
-        let attempt_request = request
-            .try_clone()
-            .ok_or_else(|| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
-        let result =
-            super::super::refresh_exchange::execute_started(client, attempt_request, None, true)
-                .await
-                .and_then(|(status, bytes)| {
-                    if status == 200 {
-                        Ok(bytes)
-                    } else {
-                        Err(super::super::refresh_exchange::rejected(status, &bytes))
-                    }
-                });
-        match result {
-            Ok(bytes) => break bytes,
-            Err(AppError::OAuthRefresh(failure)) if failure.kimi_retryable() && attempt < 2 => {
-                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
-                attempt += 1;
-            }
-            Err(error) => return Err(error),
-        }
-    };
+    let (status, bytes) =
+        super::super::refresh_exchange::execute_started(client, request, request_guard, true)
+            .await?;
+    if status != 200 {
+        return Err(super::super::refresh_exchange::rejected(status, &bytes));
+    }
     let response: TokenResponse = serde_json::from_slice(&bytes)
         .map_err(|_| refresh_failure(OAuthRefreshFailureKind::ResponseDecode, Some(200)))?;
     super::bearer_token(&response.access_token, "Kimi").map_err(|_| failed())?;
@@ -540,7 +522,7 @@ mod tests {
         }
     }
 
-    async fn assert_disconnected_refresh_retries(status: Option<u16>) {
+    async fn assert_disconnected_refresh_is_not_replayed(status: Option<u16>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -607,16 +589,16 @@ mod tests {
         server.await.unwrap();
         assert_eq!(
             attempts.load(Ordering::SeqCst),
-            3,
-            "Kimi retries a transient failure three times within its single fenced operation"
+            1,
+            "a possibly consumed refresh must not be replayed"
         );
     }
 
     #[tokio::test]
-    async fn refresh_retries_transient_disconnects_before_and_after_headers() {
-        assert_disconnected_refresh_retries(None).await;
-        assert_disconnected_refresh_retries(Some(200)).await;
-        assert_disconnected_refresh_retries(Some(503)).await;
+    async fn refresh_disconnects_before_and_after_headers_are_not_replayed() {
+        assert_disconnected_refresh_is_not_replayed(None).await;
+        assert_disconnected_refresh_is_not_replayed(Some(200)).await;
+        assert_disconnected_refresh_is_not_replayed(Some(503)).await;
     }
 
     async fn assert_stalled_refresh_preserves_observed_status(status: Option<u16>) {
@@ -690,18 +672,11 @@ mod tests {
         assert!(!failure.requires_reauthorization());
         assert!(guard.started.load(Ordering::SeqCst));
         assert!(!guard.not_sent.load(Ordering::SeqCst));
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            if matches!(status, Some(401 | 403)) {
-                1
-            } else {
-                3
-            }
-        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn refresh_timeout_before_headers_preserves_status_and_bounds_retries() {
+    async fn refresh_timeout_before_headers_preserves_status_without_replay() {
         assert_stalled_refresh_preserves_observed_status(None).await;
     }
 
@@ -757,7 +732,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_timeout_after_headers_preserves_status_with_bounded_retries() {
+    async fn refresh_timeout_after_headers_preserves_status_without_replay() {
         assert_stalled_refresh_preserves_observed_status(Some(200)).await;
         assert_stalled_refresh_preserves_observed_status(Some(503)).await;
         assert_stalled_refresh_preserves_observed_status(Some(401)).await;
@@ -918,7 +893,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_connector_failures_keep_one_operation_fenced_through_three_attempts() {
+    async fn refresh_connector_failure_releases_only_proven_unsent_fence() {
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = proxy.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -947,7 +922,7 @@ mod tests {
             .unwrap();
         assert!(matches!(result, Err(AppError::OAuthRefresh(_))));
         assert!(guard.started.load(Ordering::SeqCst));
-        assert!(!guard.not_sent.load(Ordering::SeqCst));
+        assert!(guard.not_sent.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -1142,7 +1117,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn transient_kimi_rejection_retries_with_one_fence_and_original_token() {
+    async fn transient_kimi_rejection_is_not_replayed_with_the_same_token() {
         struct CountFence(AtomicUsize);
         #[async_trait::async_trait]
         impl OAuthRefreshRequestGuard for CountFence {
@@ -1158,35 +1133,35 @@ mod tests {
             .and(body_string_contains("refresh_token=fixture-refresh"))
             .respond_with(move |_: &wiremock::Request| {
                 if seen.fetch_add(1, Ordering::SeqCst) == 0 {
-                    ResponseTemplate::new(503).set_body_json(json!({"error":"temporarily_unavailable"}))
+                    ResponseTemplate::new(503).insert_header("Retry-After", "60").set_body_json(json!({"error":"temporarily_unavailable"}))
                 } else {
                     ResponseTemplate::new(200).set_body_json(json!({
                         "access_token":"retry-access", "refresh_token":"retry-refresh", "expires_in":600
                     }))
                 }
-            }).expect(2).mount(&server).await;
+            }).expect(1).mount(&server).await;
         let guard = CountFence(AtomicUsize::new(0));
-        let refreshed = refresh_at(
+        let result = refresh_at(
             &crate::build_http_client().unwrap(),
             &credential("fixture-device"),
             true,
             &format!("{}/token", server.uri()),
             &guard,
         )
-        .await
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(refreshed).unwrap()["refresh_token"],
-            "retry-refresh"
-        );
+        .await;
+        let Err(AppError::OAuthRefresh(failure)) = result else {
+            panic!("typed rejection required");
+        };
+        assert_eq!(failure.kind, OAuthRefreshFailureKind::HttpRejected);
+        assert_eq!(failure.http_status, Some(503));
         assert_eq!(guard.0.load(Ordering::SeqCst), 1);
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
         server.verify().await;
     }
 
     #[tokio::test]
-    async fn authorization_rejection_is_terminal_and_transient_retries_are_bounded() {
-        for (status, attempts) in [(401, 1), (403, 1), (400, 1), (200, 1), (429, 3), (503, 3)] {
+    async fn refresh_responses_never_trigger_another_exchange() {
+        for (status, attempts) in [(401, 1), (403, 1), (400, 1), (200, 1), (429, 1), (503, 1)] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .respond_with(
