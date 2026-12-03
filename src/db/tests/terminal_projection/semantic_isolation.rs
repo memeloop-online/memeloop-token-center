@@ -28,11 +28,6 @@ async fn reclaim(database: &Database, request_id: Uuid) -> Uuid {
     owner
 }
 
-async fn recovery_projected_event_ids(database: &Database, request_id: Uuid) -> Vec<String> {
-    sqlx::query_scalar("SELECT event_id FROM request_events WHERE request_id = $1 AND event_kind = 'projected' ORDER BY event_id")
-        .bind(request_id.to_string()).fetch_all(&database.pool).await.unwrap()
-}
-
 async fn recovery_contract(database_url: &str, reference_v2: bool) {
     let archive = if reference_v2 {
         crate::archive::ArchiveStore::training_memory_for_test()
@@ -205,7 +200,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
     );
     // The terminal and semantic ACKs are separate observable completions.
     assert_counts(&database, request_id, reservation.id, 1).await;
-    let terminal_events = recovery_projected_event_ids(&database, request_id).await;
+    let terminal_events = projected_event_ids(&database, request_id).await;
     assert_eq!(terminal_events.len(), 1);
     let account_ack: Option<i64> = sqlx::query_scalar(
         "SELECT projected_at FROM metered_usage_projection_outbox WHERE reservation_id = $1",
@@ -437,7 +432,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
         .await
         .unwrap();
     assert_eq!(
-        recovery_projected_event_ids(&database, request_id).await,
+        projected_event_ids(&database, request_id).await,
         terminal_events,
         "failed semantic attempts must not publish a completion"
     );
@@ -469,18 +464,18 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
             .unwrap()
     );
     assert_eq!(
-        recovery_projected_event_ids(&database, request_id).await,
+        projected_event_ids(&database, request_id).await,
         terminal_events,
         "a stale owner must not publish a semantic completion"
     );
-    let before_semantic_ack = recovery_projected_event_ids(&database, request_id).await;
+    let before_semantic_ack = projected_event_ids(&database, request_id).await;
     assert!(
         database
             .project_claimed_conversation_projection_task(owner, request_id)
             .await
             .unwrap()
     );
-    let after_semantic_ack = recovery_projected_event_ids(&database, request_id).await;
+    let after_semantic_ack = projected_event_ids(&database, request_id).await;
     assert!(
         before_semantic_ack
             .iter()
@@ -501,7 +496,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
             .unwrap()
     );
     assert_eq!(
-        recovery_projected_event_ids(&database, request_id).await,
+        projected_event_ids(&database, request_id).await,
         after_semantic_ack
     );
     assert!(matches!(
@@ -525,7 +520,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
         );
     }
     assert_eq!(
-        recovery_projected_event_ids(&database, request_id).await,
+        projected_event_ids(&database, request_id).await,
         after_semantic_ack,
         "terminal replay must not add another completion event"
     );
