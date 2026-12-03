@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
     Json,
-    extract::{Request, State},
+    extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
@@ -149,9 +149,12 @@ pub(super) async fn login(State(state): State<AppState>, headers: HeaderMap) -> 
     )
 }
 
-pub(super) async fn callback(State(state): State<AppState>, request: Request) -> Response {
-    let headers = request.headers().clone();
-    let query = callback_query(request.uri().query());
+pub(super) async fn callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let query = callback_query(if raw.is_empty() { None } else { Some(&raw) });
     let failed = || Redirect::to("/operator?oidc=failed").into_response();
     if query.error.is_some() {
         return failed();
