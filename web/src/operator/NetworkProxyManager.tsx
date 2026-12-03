@@ -8,7 +8,7 @@ import { formatPercent } from '../format';
 import { egressAddress, egressBytes } from './requestEgress';
 import { ProxyAddressInput } from './TransportProxyGroupManager';
 import {
-  networkProxyAddressValid, networkProxyError, networkProxyLiveConcurrency, networkProxyObservationsPath,
+  networkProxyAddressValid, networkProxyError, networkProxyLiveConcurrency, networkProxyObservationsPath, proxyCatalogReadFailure,
   networkProxiesPath, networkProxySelectionPath, networkProxyStrategiesPath, upstreamConcurrencyPath,
   type AccountProxyConnection, type NetworkProxy, type NetworkProxyObservations, type NetworkProxySelection, type NetworkProxyStrategy,
   type UpstreamConcurrencySnapshot,
@@ -473,9 +473,11 @@ export function NetworkProxyPolicyWorkspace({ token, tenant, accounts, accountsS
 
   useNavigationGuard(async () => !embedded || await requestClose());
   useLayoutEffect(() => {
-    onEditingChange?.(dirty || busy);
+    // Loading the catalog is not an edit. A denied catalog must not disable
+    // start-login for an existing account that already has a saved exit.
+    onEditingChange?.(dirty || (!embedded && busy));
     return () => onEditingChange?.(false);
-  }, [dirty, busy, onEditingChange]);
+  }, [dirty, busy, embedded, onEditingChange]);
 
   function changeDraft(change: Partial<PolicyDraft>) {
     setDraft(current => ({ ...current, ...change }));
@@ -559,8 +561,12 @@ export function NetworkProxyPolicyWorkspace({ token, tenant, accounts, accountsS
       setFailureKind(undefined);
     } catch (reason) {
       if (alive.current && revision === readRevision.current) {
-        setError(networkProxyError(reason, locale, 'read'));
-        if (transportProxyFailureKind(reason) === 'denied') { clearRestrictedState(); setFailureKind('denied'); }
+        const failure = proxyCatalogReadFailure(reason, locale, embedded);
+        setError(failure.message);
+        if (transportProxyFailureKind(reason) === 'denied') {
+          clearRestrictedState();
+          setFailureKind(failure.permissionDenied ? 'denied' : undefined);
+        }
       }
     } finally { locked.current = false; if (alive.current) setBusy(false); }
   }
@@ -576,8 +582,12 @@ export function NetworkProxyPolicyWorkspace({ token, tenant, accounts, accountsS
       setSnapshot(current && { kind: 'read', connection: current }); setDraft(current ? policyDraft(current.selection, strategies) : emptyPolicyDraft()); setReady(true);
     } catch (reason) {
       if (alive.current && revision === readRevision.current) {
-        setError(networkProxyError(reason, locale, 'read')); setReady(false);
-        if (transportProxyFailureKind(reason) === 'denied') { clearRestrictedState(); setFailureKind('denied'); }
+        const failure = proxyCatalogReadFailure(reason, locale, embedded);
+        setError(failure.message); setReady(false);
+        if (transportProxyFailureKind(reason) === 'denied') {
+          clearRestrictedState();
+          setFailureKind(failure.permissionDenied ? 'denied' : undefined);
+        }
       }
     } finally { locked.current = false; if (alive.current) setBusy(false); }
   }

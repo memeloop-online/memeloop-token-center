@@ -166,6 +166,15 @@ export function networkProxyAddressValid(value: string): boolean {
   }
 }
 
+/** Embedded reauthorization can continue when the proxy catalog itself is unauthorized. */
+export function proxyCatalogReadFailure(reason: unknown, locale = 'zh-CN', embedded = false): { message: string; permissionDenied: boolean } {
+  const permissionDenied = transportProxyFailureKind(reason) === 'denied';
+  if (embedded && permissionDenied) {
+    return { message: networkProxyCopy(locale).errors.catalogUnavailable, permissionDenied: false };
+  }
+  return { message: networkProxyError(reason, locale, 'read'), permissionDenied };
+}
+
 export function networkProxyError(reason: unknown, locale = 'zh-CN', operation: 'read' | 'write' = 'write'): string {
   const copy = networkProxyCopy(locale).errors;
   if (transportProxyFailureKind(reason) === 'unknown' || !(reason instanceof ApiError)) {

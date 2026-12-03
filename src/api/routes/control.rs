@@ -677,6 +677,22 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/operator", get(operator_index))
         .route(
+            "/internal/v1/operator/session",
+            get(super::super::operator_oidc::session),
+        )
+        .route(
+            "/internal/v1/operator/oidc/login",
+            get(super::super::operator_oidc::login),
+        )
+        .route(
+            "/internal/v1/operator/oidc/callback",
+            get(super::super::operator_oidc::callback),
+        )
+        .route(
+            "/internal/v1/operator/oidc/logout",
+            post(super::super::operator_oidc::logout),
+        )
+        .route(
             "/internal/v1/integrations/memeloop-cloud/subscription",
             put(sync_memeloop_cloud_subscription)
                 .layer(DefaultBodyLimit::max(MAX_CLOUD_WEBHOOK_BODY))

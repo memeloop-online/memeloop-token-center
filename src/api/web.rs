@@ -1,11 +1,19 @@
 use super::*;
 
-pub(super) async fn operator_index() -> Response {
-    web_index().await
+pub(super) async fn operator_index(State(state): State<AppState>) -> Response {
+    let configured = state
+        .config
+        .operator_oidc
+        .as_ref()
+        .map(|oidc| oidc.identity_origin.as_str());
+    // The operator shell always names the deployed identity host. A configured
+    // issuer replaces it when the deployment uses another origin.
+    let identity_origin = configured.or(Some("https://auth.onetwo.website"));
+    index_at(web_root(), identity_origin).await
 }
 
 pub(super) async fn portal_index() -> Response {
-    web_index().await
+    index_at(web_root(), None).await
 }
 
 pub(super) fn web_root() -> PathBuf {
@@ -14,11 +22,7 @@ pub(super) fn web_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/usr/share/memeloop-token-center/web"))
 }
 
-async fn web_index() -> Response {
-    index_at(web_root()).await
-}
-
-pub(super) async fn index_at(root: PathBuf) -> Response {
+pub(super) async fn index_at(root: PathBuf, identity_origin: Option<&str>) -> Response {
     let mut response = match tokio::fs::read(root.join("index.html")).await {
         Ok(body) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response(),
         Err(error) => {
@@ -32,9 +36,10 @@ pub(super) async fn index_at(root: PathBuf) -> Response {
     };
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; script-src 'self' 'sha256-XON9Vo1xKu4g0Ro9kQujwC0clU/XLRu/4dTJ6h2ZH0c='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
-        ),
+        HeaderValue::from_str(&super::operator_oidc::content_security_policy(identity_origin))
+            .unwrap_or(HeaderValue::from_static(
+                "default-src 'none'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+            )),
     );
     response
         .headers_mut()

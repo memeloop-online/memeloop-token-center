@@ -16,6 +16,7 @@ import { useOperatorResource } from './hooks/useOperatorResource';
 import { useOperatorRequestStream } from './hooks/useOperatorRequestStream';
 import { useRequestRefreshPreference } from './hooks/useRequestRefreshPreference';
 import { OperatorAccessSettings } from './OperatorAccessSettings';
+import { operatorOidcCopy, operatorOidcLoginPath } from './operatorSession';
 import { isOperatorRouteKey, type OperatorRouteKey } from './scope/operatorRoutes';
 import { isPluginRouteKey } from '../app/routes';
 import { useGuardedNavigation } from '../app/NavigationGuard';
@@ -348,6 +349,9 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   // A settings user may explicitly replace a credential while tenant
   // discovery is still in flight. Keep only that access form mounted; all
   // tenant-scoped pages remain withheld until discovery resolves.
+  } else if (scope.oidcEnabled && !scope.activeCredential) {
+    const oidc = operatorOidcCopy(locale);
+    page = <div className="panel"><p>{scope.authenticating ? oidc.redirecting : (scope.error || oidc.failed)}</p><Button appearance="primary" type="button" onClick={() => { window.location.assign(operatorOidcLoginPath); }}>{oidc.signIn}</Button></div>;
   } else if (!scope.authenticating || activeRoute === 'system-settings') page = accessSettings;
 
   const content = <>

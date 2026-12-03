@@ -92,6 +92,7 @@ mod session_tasks;
 mod session_titles;
 pub(crate) use session_titles::process_one as process_session_title;
 mod network_proxies;
+mod operator_oidc;
 mod sessions;
 mod sse;
 pub mod startup;

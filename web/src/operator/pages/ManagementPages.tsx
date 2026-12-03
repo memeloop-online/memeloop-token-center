@@ -75,6 +75,7 @@ import { CreateJourney } from '../CreateJourney';
 import { UpstreamCredentialRotation } from '../UpstreamCredentialRotation';
 import { upstreamRotationCopy } from '../upstreamRotationCopy';
 import { authorizationJourneyCopy } from '../authorizationJourneyCopy';
+import { oauthStartProxyBody } from '../operatorSession';
 import { DeviceAuthorizationCode } from '../DeviceAuthorizationCode';
 import { clearDeviceLoginRecovery, readDeviceLoginRecovery, saveDeviceLoginRecovery } from '../deviceLoginRecovery';
 import { CredentialActionMenu } from '../CredentialActionMenu';
@@ -820,7 +821,7 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
     };
     try {
       const target = existing ? { upstream_account_id: existing.id } : {};
-      const proxy = needsProxy ? { proxy_url: proxyUrl.trim() } : {};
+      const proxy = oauthStartProxyBody(Boolean(existing), useProxy, proxyUrl);
       const flow = selectedProvider.oauth_adapter?.flow_kind;
       if (flow === 'openai_device') {
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/codex/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, ...proxy, ...target }) }));

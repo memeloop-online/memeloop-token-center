@@ -1,3 +1,5 @@
+import { isOperatorSessionToken } from './operator/operatorSession';
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -30,10 +32,12 @@ export async function api<T>(
   credential: string,
   init: RequestInit = {},
 ): Promise<T> {
+  const session = isOperatorSessionToken(credential);
   const response = await fetch(path, {
     ...init,
+    credentials: session ? 'same-origin' : init.credentials,
     headers: {
-      Authorization: `Bearer ${credential}`,
+      ...(session ? {} : { Authorization: `Bearer ${credential}` }),
       ...(init.body ? { 'Content-Type': 'application/json' } : {}),
       ...init.headers,
     },

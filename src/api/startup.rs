@@ -92,7 +92,7 @@ fn degraded_router(role: RuntimeRole, code: &'static str, message: &str, root: P
     };
     let index = {
         let root = root.clone();
-        move || super::web::index_at(root.clone())
+        move || super::web::index_at(root.clone(), None)
     };
     let asset = move |Path(path): Path<String>| static_asset(root.clone(), path);
     let mut app = Router::new()

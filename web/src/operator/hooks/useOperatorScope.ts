@@ -15,6 +15,14 @@ import {
   tenantForCredential,
 } from '../../credentialStorage';
 import { useI18n } from '../../i18n';
+import {
+  isOperatorSessionToken,
+  operatorOidcCopy,
+  operatorOidcLoginPath,
+  operatorOidcNavigation,
+  operatorSessionPath,
+  operatorSessionToken,
+} from '../operatorSession';
 import type { TenantView } from '../../types';
 import { isOrdinaryClientCredential } from '../clientCredentialGuidance';
 import { messageOf } from '../scope/operatorShared';
@@ -37,6 +45,7 @@ interface ScopeState {
   credentialInput: string;
   tenant: string;
   tenants: TenantView[];
+  oidcEnabled: boolean;
   status: ScopeStatus;
 }
 
@@ -54,6 +63,7 @@ type ScopeAction =
   | { type: 'authentication-failed'; message: string; outcome: 'reject' | 'denied' | 'session-kept' }
   | { type: 'authentication-unavailable'; message: string; candidate: string }
   | { type: 'select-tenant'; tenant: string }
+  | { type: 'oidc-enabled' }
   | { type: 'clear' };
 
 function initialState(): ScopeState {
@@ -66,6 +76,7 @@ function initialState(): ScopeState {
     credentialInput: '',
     tenant: readRememberedOperatorTenant(),
     tenants: [],
+    oidcEnabled: false,
     status: credential ? { kind: 'authenticating', candidate: credential } : { kind: 'disconnected' },
   };
 }
@@ -85,6 +96,7 @@ function reducer(state: ScopeState, action: ScopeAction): ScopeState {
         credentialInput: state.credentialInput.trim() === action.credential ? '' : state.credentialInput,
         tenants: action.tenants,
         tenant: action.tenant,
+        oidcEnabled: state.oidcEnabled,
         status: { kind: 'ready' },
       };
     case 'tenants-refreshed':
@@ -95,7 +107,7 @@ function reducer(state: ScopeState, action: ScopeAction): ScopeState {
     case 'authentication-failed':
       if (action.outcome === 'denied') return { ...state, validated: false, loginCycle: undefined, status: { kind: 'failed', message: action.message } };
       if (action.outcome === 'session-kept') return { ...state, status: { kind: 'failed', message: action.message } };
-      return { credential: '', validated: false, remembered: false, credentialInput: state.credentialInput, tenant: '', tenants: [], status: { kind: 'failed', message: action.message } };
+      return { credential: '', validated: false, remembered: false, credentialInput: state.credentialInput, tenant: '', tenants: [], oidcEnabled: state.oidcEnabled, status: { kind: 'failed', message: action.message } };
     case 'authentication-unavailable':
       return { ...state, status: { kind: 'unavailable', message: action.message, candidate: action.candidate } };
     case 'select-tenant':
@@ -103,13 +115,15 @@ function reducer(state: ScopeState, action: ScopeAction): ScopeState {
       // denial or an in-flight revalidation stays untouched until a read
       // succeeds or the identity is cleared.
       return { ...state, tenant: action.tenant };
+    case 'oidc-enabled':
+      return { ...state, oidcEnabled: true };
     case 'clear':
-      return { credential: '', validated: false, remembered: false, credentialInput: '', tenant: '', tenants: [], status: { kind: 'disconnected' } };
+      return { credential: '', validated: false, remembered: false, credentialInput: '', tenant: '', tenants: [], oidcEnabled: state.oidcEnabled, status: { kind: 'disconnected' } };
   }
 }
 
 export function useOperatorScope() {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [state, dispatch] = useReducer(reducer, undefined, initialState);
   const stateRef = useRef(state);
   const sequence = useRef(0);
@@ -137,8 +151,8 @@ export function useOperatorScope() {
     dispatch({ type: 'clear' });
   }
 
-  async function authenticate(rawCandidate: string) {
-    const candidate = rawCandidate.trim();
+  async function authenticate(rawCandidate: string, source: 'credential' | 'session' = 'credential') {
+    const candidate = source === 'session' ? operatorSessionToken : rawCandidate.trim();
     if (!candidate) return;
     const before = stateRef.current;
     if (before.credential && !ownsRememberedIdentity(before)) { clearLocalIdentity(); return; }
@@ -164,10 +178,19 @@ export function useOperatorScope() {
       // Honor the tenant the user selected while this read was in flight;
       // the snapshot from the request start must not roll their choice back.
       const tenant = tenantForCredential(tenants, stateRef.current.tenant || before.tenant);
-      rememberCredential('operator', candidate);
       rememberOperatorTenant(tenant);
-      const loginCycle = readRememberedCredential('operator') === candidate ? ensureOperatorLoginCycle() : undefined;
-      dispatch({ type: 'authenticated', credential: candidate, tenants, tenant, loginCycle, remembered: readRememberedCredential('operator') === candidate });
+      if (source === 'credential') rememberCredential('operator', candidate);
+      const loginCycle = source === 'credential' && readRememberedCredential('operator') === candidate
+        ? ensureOperatorLoginCycle()
+        : readOperatorLoginCycle();
+      dispatch({
+        type: 'authenticated',
+        credential: candidate,
+        tenants,
+        tenant,
+        loginCycle,
+        remembered: source === 'credential' && readRememberedCredential('operator') === candidate,
+      });
     } catch (reason) {
       if (request !== sequence.current) return;
       if (readRememberedCredential('operator') !== rememberedBefore || readOperatorLoginCycle() !== cycleBefore) { clearLocalIdentity(); return; }
@@ -176,9 +199,11 @@ export function useOperatorScope() {
       // stay; only the candidate's own failure is reported.
       const replacement = before.validated && Boolean(before.credential) && candidate !== before.credential;
       if (reason instanceof ApiError && reason.status === 401) {
-        const message = isOrdinaryClientCredential(candidate)
-          ? t('operator.clientKeyRejected')
-          : messageOf(reason, t('common.connectionFailed'));
+        const message = source === 'session'
+          ? operatorOidcCopy(locale).failed
+          : isOrdinaryClientCredential(candidate)
+            ? t('operator.clientKeyRejected')
+            : messageOf(reason, t('common.connectionFailed'));
         // Only a definitive 401 against the active identity (including an
         // explicit revocation) ends the authorization and clears the saved
         // credential.
@@ -229,6 +254,43 @@ export function useOperatorScope() {
   }, []);
 
   useEffect(() => {
+    if (readRememberedCredential('operator')) return;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const response = await fetch(operatorSessionPath, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: controller.signal,
+          headers: { accept: 'application/json' },
+        });
+        if (!response.ok || controller.signal.aborted || stateRef.current.credential) return;
+        const body = await response.json() as { authenticated?: boolean; oidc_enabled?: boolean };
+        if (controller.signal.aborted || stateRef.current.credential) return;
+        if (body.oidc_enabled === true) dispatch({ type: 'oidc-enabled' });
+        const decision = operatorOidcNavigation(body, window.location.search);
+        if (decision === 'session') {
+          await authenticate(operatorSessionToken, 'session');
+          return;
+        }
+        if (decision === 'redirect') {
+          dispatch({ type: 'authenticate', candidate: operatorSessionToken });
+          window.location.assign(operatorOidcLoginPath);
+          return;
+        }
+        if (new URLSearchParams(window.location.search).get('oidc') === 'failed') {
+          dispatch({ type: 'authentication-failed', message: operatorOidcCopy(locale).failed, outcome: 'reject' });
+        }
+      } catch {
+        // A missing identity probe leaves the service-credential form available.
+      }
+    })();
+    return () => controller.abort();
+    // The identity probe runs once, and only when no service credential is stored.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
     function revoked(event: StorageEvent) {
       if (event.storageArea !== window.localStorage) return;
       if (event.key !== null && event.key !== operatorLoginCycleStorageKey && event.key !== operatorCredentialStorageKey) return;
@@ -246,6 +308,9 @@ export function useOperatorScope() {
     scopeRead.current?.abort();
     sequence.current += 1;
     const current = stateRef.current;
+    if (isOperatorSessionToken(current.credential)) {
+      void fetch('/internal/v1/operator/oidc/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+    }
     if (current.credential && ownsRememberedIdentity(current)) clearRememberedCredential('operator');
     dispatch({ type: 'clear' });
   }

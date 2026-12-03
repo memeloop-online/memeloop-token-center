@@ -254,6 +254,24 @@ pub struct Config {
     /// Registers authenticated control-plane diagnostics when explicitly set.
     /// The routes remain absent (404) by default and on gateway/worker roles.
     pub runtime_profiling_enabled: bool,
+    /// Operator console OIDC. Absent means the console still accepts a service credential.
+    #[serde(skip)]
+    pub operator_oidc: Option<OperatorOidcConfig>,
+}
+
+/// Confidential or public OIDC client for the operator console.
+/// The client secret is never serialized or included in `Debug`.
+#[derive(Clone)]
+pub struct OperatorOidcConfig {
+    pub issuer: String,
+    pub identity_origin: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub authorization_endpoint: Option<String>,
+    pub token_endpoint: Option<String>,
+    pub jwks_uri: Option<String>,
+    pub allow_http_loopback: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -353,6 +371,21 @@ impl std::fmt::Debug for Config {
             .field("allow_oauth_loopback", &self.allow_oauth_loopback)
             .field("codex_test_loopback", &self.codex_test_loopback)
             .field("runtime_profiling_enabled", &self.runtime_profiling_enabled)
+            .field(
+                "operator_oidc",
+                &self.operator_oidc.as_ref().map(|oidc| {
+                    format!(
+                        "issuer={} client_id={} secret={}",
+                        oidc.issuer,
+                        oidc.client_id,
+                        if oidc.client_secret.is_some() {
+                            "configured"
+                        } else {
+                            "absent"
+                        }
+                    )
+                }),
+            )
             .finish()
     }
 }
@@ -544,6 +577,7 @@ impl Config {
             allow_oauth_loopback,
             codex_test_loopback: false,
             runtime_profiling_enabled: env_bool("MTC_RUNTIME_PROFILING_ENABLED", false),
+            operator_oidc: parse_operator_oidc(allow_oauth_loopback)?,
         };
         config.validate_proxy_memory_budget()?;
         Ok(config)
@@ -635,6 +669,7 @@ impl Config {
             allow_oauth_loopback: true,
             codex_test_loopback: true,
             runtime_profiling_enabled: false,
+            operator_oidc: None,
         }
     }
 }
@@ -778,6 +813,114 @@ fn responses_body_read_concurrency(value: u32) -> u32 {
     value
 }
 
+fn optional_env(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_operator_oidc(
+    allow_http_loopback: bool,
+) -> Result<Option<OperatorOidcConfig>, ConfigError> {
+    let Some(issuer) = optional_env("MTC_OPERATOR_OIDC_ISSUER") else {
+        return Ok(None);
+    };
+    let issuer = issuer.trim_end_matches('/').to_owned();
+    let identity_origin = operator_oidc_origin(&issuer, allow_http_loopback)?;
+    let client_id = required("MTC_OPERATOR_OIDC_CLIENT_ID")?;
+    if client_id.len() > 256
+        || client_id
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(ConfigError::InvalidOperatorOidc);
+    }
+    let client_secret = match optional_env("MTC_OPERATOR_OIDC_CLIENT_SECRET") {
+        Some(secret)
+            if secret.len() <= 512
+                && !secret
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control()) =>
+        {
+            Some(secret)
+        }
+        Some(_) => return Err(ConfigError::InvalidOperatorOidc),
+        None => None,
+    };
+    let redirect_uri = match optional_env("MTC_OPERATOR_OIDC_REDIRECT_URI") {
+        Some(uri) => {
+            validate_operator_redirect(&uri, allow_http_loopback)?;
+            Some(uri)
+        }
+        None => None,
+    };
+    let authorization_endpoint = optional_env("MTC_OPERATOR_OIDC_AUTHORIZATION_ENDPOINT");
+    let token_endpoint = optional_env("MTC_OPERATOR_OIDC_TOKEN_ENDPOINT");
+    let jwks_uri = optional_env("MTC_OPERATOR_OIDC_JWKS_URI");
+    if authorization_endpoint.is_some() || token_endpoint.is_some() || jwks_uri.is_some() {
+        for endpoint in [&authorization_endpoint, &token_endpoint, &jwks_uri] {
+            let Some(endpoint) = endpoint else {
+                return Err(ConfigError::InvalidOperatorOidc);
+            };
+            if operator_oidc_origin(endpoint, allow_http_loopback)? != identity_origin {
+                return Err(ConfigError::InvalidOperatorOidc);
+            }
+        }
+    }
+    Ok(Some(OperatorOidcConfig {
+        issuer,
+        identity_origin,
+        client_id,
+        client_secret,
+        redirect_uri,
+        authorization_endpoint,
+        token_endpoint,
+        jwks_uri,
+        allow_http_loopback,
+    }))
+}
+
+pub(crate) fn operator_oidc_origin(
+    value: &str,
+    allow_http_loopback: bool,
+) -> Result<String, ConfigError> {
+    let url = url::Url::parse(value).map_err(|_| ConfigError::InvalidOperatorOidc)?;
+    if url.username() != ""
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ConfigError::InvalidOperatorOidc);
+    }
+    let host = url.host_str().ok_or(ConfigError::InvalidOperatorOidc)?;
+    let loopback = host == "localhost" || host == "127.0.0.1" || host == "::1";
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_http_loopback && loopback => {}
+        _ => return Err(ConfigError::InvalidOperatorOidc),
+    }
+    let displayed = match url.host() {
+        Some(url::Host::Ipv6(address)) => format!("[{address}]"),
+        Some(_) => host.to_owned(),
+        None => return Err(ConfigError::InvalidOperatorOidc),
+    };
+    let origin = match url.port() {
+        Some(port) => format!("{}://{displayed}:{port}", url.scheme()),
+        None => format!("{}://{displayed}", url.scheme()),
+    };
+    Ok(origin)
+}
+
+fn validate_operator_redirect(value: &str, allow_http_loopback: bool) -> Result<(), ConfigError> {
+    let url = url::Url::parse(value).map_err(|_| ConfigError::InvalidOperatorOidc)?;
+    operator_oidc_origin(value, allow_http_loopback)?;
+    if url.path() != "/internal/v1/operator/oidc/callback" {
+        return Err(ConfigError::InvalidOperatorOidc);
+    }
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error(
@@ -812,6 +955,8 @@ pub enum ConfigError {
     InvalidUpstreamHealthConfig(&'static str),
     #[error("{0} must be a credential-free public HTTPS URL")]
     InvalidPricingSourceUrl(&'static str),
+    #[error("operator OIDC configuration is invalid")]
+    InvalidOperatorOidc,
 }
 
 fn default_database_aux_pool_max_connections() -> u32 {
@@ -821,6 +966,25 @@ fn default_database_aux_pool_max_connections() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_identity_origin_is_the_identity_host_without_credentials() {
+        assert_eq!(
+            operator_oidc_origin(
+                "https://auth.onetwo.website/application/o/authorize/",
+                false
+            )
+            .expect("identity origin"),
+            "https://auth.onetwo.website"
+        );
+        assert!(operator_oidc_origin("https://user:secret@auth.onetwo.website/", false).is_err());
+        assert!(operator_oidc_origin("http://auth.onetwo.website/", false).is_err());
+        assert!(operator_oidc_origin("javascript:alert(1)", false).is_err());
+        assert_eq!(
+            operator_oidc_origin("http://127.0.0.1:9/application/o/token", true).expect("loopback"),
+            "http://127.0.0.1:9"
+        );
+    }
 
     #[test]
     fn retired_spool_budget_deserializes_and_is_removed_on_configuration_rewrite() {
