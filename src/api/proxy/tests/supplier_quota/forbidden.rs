@@ -188,6 +188,37 @@ async fn assert_quota_failover_and_real_probe_recovery(
     )
     .await;
     eprintln!("quota403 phase=fixture_ready");
+    // Use the real TCP server task boundary instead of polling the Gateway
+    // router inside the multi-phase client fixture's future.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let gateway = router_for_role(fixture.state.clone(), RuntimeRole::Gateway);
+    let server = tokio::spawn(async move { axum::serve(listener, gateway).await.unwrap() });
+    struct StopGateway(tokio::task::AbortHandle);
+    impl Drop for StopGateway {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _stop_gateway = StopGateway(server.abort_handle());
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let send_chat = || async {
+        let response = client.post(&gateway_url).bearer_auth(&fixture.key)
+            .json(&json!({"model":fixture.model,"messages":[{"role":"user","content":"probe"}],"stream":false}))
+            .send().await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let mut response = Response::new(Body::from_stream(response.bytes_stream()));
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        response
+    };
     let tenant = "resilient-explicit403-quota";
     let account = fixture.accounts[0];
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
@@ -239,14 +270,7 @@ async fn assert_quota_failover_and_real_probe_recovery(
     ).await.unwrap();
     for attempt in 0..2 {
         eprintln!("quota403 phase=chat_start attempt={attempt}");
-        let chat = send_resilient_chat(&fixture, None, false);
-        // Keep the in-process router future outside this multi-phase fixture's
-        // inline state. The real router, suppliers and default stack are unchanged.
-        eprintln!(
-            "quota403 chat_future_bytes={}",
-            std::mem::size_of_val(&chat)
-        );
-        let response = Box::pin(chat).await;
+        let response = send_chat().await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
@@ -432,7 +456,7 @@ async fn assert_quota_failover_and_real_probe_recovery(
         .mount(&exhausted)
         .await;
     eprintln!("quota403 phase=recovered_chat_start");
-    let response = Box::pin(send_resilient_chat(&fixture, None, false)).await;
+    let response = send_chat().await;
     assert_eq!(response.status(), StatusCode::OK);
     let _ = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
         .await
@@ -440,6 +464,8 @@ async fn assert_quota_failover_and_real_probe_recovery(
     exhausted.verify().await;
     healthy.verify().await;
     unauthorized.verify().await;
+    server.abort();
+    let _ = server.await;
     pool.close().await;
 }
 
