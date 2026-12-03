@@ -433,7 +433,20 @@ fn direct_deepseek_temporary_rejection(body: &[u8]) -> bool {
     if error.get("param").is_some_and(|value| !value.is_null()) {
         return false;
     }
-    if error.get("code").and_then(Value::as_str) == Some("ModelAccountTpmRateLimitExceeded") {
+    if ["code", "type"].into_iter().any(|field| {
+        error.get(field).and_then(Value::as_str) == Some("ModelAccountTpmRateLimitExceeded")
+    }) {
+        return false;
+    }
+    // Native 429 is the documented admission boundary, but ambiguous text
+    // cannot be erased by a generic rate-limit type.
+    if error.get("message").is_some_and(|message| {
+        !message.is_null()
+            && !matches!(
+                message.as_str(),
+                Some("Rate limit exceeded" | "Too many requests")
+            )
+    }) {
         return false;
     }
     let mut reasons = Vec::new();
@@ -1245,7 +1258,7 @@ mod direct_deepseek_proof_tests {
     fn documented429_still_requires_unambiguous_temporary_error_without_execution() {
         for error in [
             serde_json::json!({"message":"Rate limit exceeded"}),
-            serde_json::json!({"message":"retry later","type":"rate_limit_error","param":null,"code":null}),
+            serde_json::json!({"message":"Too many requests","type":"rate_limit_error","param":null,"code":null}),
         ] {
             assert!(direct_deepseek_temporary_rejection(
                 &serde_json::to_vec(&serde_json::json!({"error":error})).unwrap()
@@ -1267,5 +1280,14 @@ mod direct_deepseek_proof_tests {
         assert!(!direct_deepseek_temporary_rejection(
             br#"{"error":{"code":"rate_limit_exceeded"},"error":{"code":"rate_limit_exceeded"}}"#
         ));
+        for error in [
+            serde_json::json!({"type":"ModelAccountTpmRateLimitExceeded"}),
+            serde_json::json!({"type":"rate_limit_error","message":"Insufficient Balance"}),
+            serde_json::json!({"type":"rate_limit_error","message":"request already accepted"}),
+        ] {
+            assert!(!direct_deepseek_temporary_rejection(
+                &serde_json::to_vec(&serde_json::json!({"error":error})).unwrap()
+            ));
+        }
     }
 }

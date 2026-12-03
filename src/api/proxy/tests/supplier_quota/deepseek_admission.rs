@@ -120,3 +120,47 @@ async fn compatible_relay_does_not_inherit_direct_deepseek_429_recovery() {
     relay.verify().await;
     standby.verify().await;
 }
+
+#[tokio::test]
+async fn direct_deepseek_ambiguous_billing_or_accepted_rejection_never_replays_or_rotates() {
+    for error in [
+        json!({"type":"ModelAccountTpmRateLimitExceeded"}),
+        json!({"type":"rate_limit_error","message":"Insufficient Balance"}),
+        json!({"type":"rate_limit_error","message":"request already accepted"}),
+    ] {
+        let primary = MockServer::start().await;
+        let standby = MockServer::start().await;
+        let wire = json!({"error":error});
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(wire.clone()))
+            .expect(1)
+            .mount(&primary)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(successful_chat_response())
+            .expect(0)
+            .mount(&standby)
+            .await;
+        let fixture = resilient_route_fixture(
+            "deepseek-unknown",
+            &[(primary.uri(), 0), (standby.uri(), 10)],
+        )
+        .await;
+        let pool = install_direct_primary(&fixture).await;
+        let response = routing::with_direct_deepseek_mock_target(
+            primary.uri(),
+            send_resilient_chat(&fixture, None, false),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), wire);
+        let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT COUNT(*) FROM request_records WHERE key_id=$1),(SELECT COUNT(*) FROM usage_reservations WHERE key_id=$1),(SELECT COUNT(*) FROM ledger_entries WHERE source IN (SELECT reservation_id FROM request_records WHERE key_id=$1) AND kind='usage')").bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(counts, (1, 1, 0));
+        primary.verify().await;
+        standby.verify().await;
+        pool.close().await;
+    }
+}
