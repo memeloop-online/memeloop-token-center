@@ -444,11 +444,15 @@ fn direct_deepseek_temporary_rejection(body: &[u8]) -> bool {
                 let reason = if name == "message" {
                     SafeReason::from_supplier(None, Some(text))
                 } else {
-                    if text == "rate_limit_error" {
+                    let reason = if text == "rate_limit_error" {
                         Some(SafeReason::RateLimited)
                     } else {
                         SafeReason::from_supplier(Some(text), None)
+                    };
+                    if reason.is_none() {
+                        return false;
                     }
+                    reason
                 };
                 if let Some(reason) = reason {
                     reasons.push(reason);
@@ -458,12 +462,9 @@ fn direct_deepseek_temporary_rejection(body: &[u8]) -> bool {
         }
     }
     !reasons.is_empty()
-        && reasons.iter().all(|reason| {
-            matches!(
-                reason,
-                SafeReason::RateLimited | SafeReason::ServerOverloaded
-            )
-        })
+        && reasons
+            .iter()
+            .all(|reason| *reason == SafeReason::RateLimited)
 }
 
 async fn inspect_supplier_rejection(
