@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -27,6 +28,8 @@ const BYTE_LIMIT: usize = 32 * 1024 * 1024;
 const JOB_TIMEOUT: Duration = Duration::from_secs(2);
 
 tokio::task_local! {
+    // Set only by a failed SQLite BEGIN, never by statements or COMMIT.
+    static SOURCE_BEGIN_BUSY: Cell<bool>;
     static ARCHIVE_DEADLINE: (Arc<GatewayPersistence>, tokio::time::Instant);
 }
 
@@ -52,6 +55,7 @@ pub(super) struct GatewayPersistence {
     capacity: AtomicU64,
     failed: AtomicU64,
     retention_limit: AtomicU64,
+    source_begin_retries: AtomicU64,
     #[cfg(test)]
     busy_retries: AtomicU64,
     #[cfg(test)]
@@ -120,6 +124,7 @@ impl GatewayPersistence {
             capacity: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             retention_limit: AtomicU64::new(0),
+            source_begin_retries: AtomicU64::new(0),
             #[cfg(test)]
             busy_retries: AtomicU64::new(0),
             #[cfg(test)]
@@ -574,16 +579,30 @@ impl Database {
         // seconds (including time queued for a connection): that
         // discards useful progress and races rollback/COMMIT acknowledgements.
         // The task-local deadline only bounds SQLite's busy-BEGIN retry.
-        let result = ARCHIVE_DEADLINE
-            .scope(
-                (self.gateway_persistence.clone(), deadline),
-                database.record_request_source_state(
-                    identity, locator, length, digest, success, recovery,
-                ),
-            )
+        let (result, begin_busy) = SOURCE_BEGIN_BUSY
+            .scope(Cell::new(false), async {
+                let result = ARCHIVE_DEADLINE
+                    .scope(
+                        (self.gateway_persistence.clone(), deadline),
+                        database.record_request_source_state(
+                            identity, locator, length, digest, success, recovery,
+                        ),
+                    )
+                    .await;
+                (result, SOURCE_BEGIN_BUSY.with(Cell::get))
+            })
             .await;
         match result {
             Ok(owned) => Some(owned),
+            Err(_) if begin_busy => {
+                // No transaction was obtained: the existing outer loop owns
+                // backoff, with no connection or admission slot held here.
+                self.gateway_persistence
+                    .source_begin_retries
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(request_id = %identity.request_id, "request source metadata BEGIN busy; retained for retry");
+                None
+            }
             Err(error) => {
                 self.gateway_persistence
                     .failed
@@ -809,7 +828,15 @@ impl Database {
             .filter(|key| key.owner.id() == identity.request_id)
             .ok_or_else(|| AppError::internal("gateway_request_source_identity"))?;
         let backend_identity = source_key.backend_identity_text();
-        let mut transaction = self.begin_write_transaction().await?;
+        let mut transaction = self.begin_write_transaction().await.map_err(|error| {
+            if matches!(self.backend, DatabaseBackend::Sqlite)
+                && self.pool_role == "gateway_archive"
+                && matches!(&error, sqlx::Error::Database(error) if error.code().as_deref() == Some("5"))
+            {
+                let _ = SOURCE_BEGIN_BUSY.try_with(|busy| busy.set(true));
+            }
+            error
+        })?;
         let record_locator = sqlx::query(
             "SELECT created_at, key_id FROM request_record_locators WHERE id = $1 AND tenant_id = $2",
         )
@@ -985,13 +1012,14 @@ impl Database {
     pub(crate) fn gateway_persistence_metrics(&self) -> String {
         let persistence = &self.gateway_persistence;
         format!(
-            "# TYPE memeloop_token_center_request_persistence_jobs gauge\nmemeloop_token_center_request_persistence_jobs {}\n# TYPE memeloop_token_center_request_persistence_bytes gauge\nmemeloop_token_center_request_persistence_bytes {}\n# TYPE memeloop_token_center_request_persistence_total counter\nmemeloop_token_center_request_persistence_total{{outcome=\"accepted\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"capacity\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"failed\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"retention_limit\"}} {}\n",
+            "# TYPE memeloop_token_center_request_persistence_jobs gauge\nmemeloop_token_center_request_persistence_jobs {}\n# TYPE memeloop_token_center_request_persistence_bytes gauge\nmemeloop_token_center_request_persistence_bytes {}\n# TYPE memeloop_token_center_request_persistence_total counter\nmemeloop_token_center_request_persistence_total{{outcome=\"accepted\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"capacity\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"failed\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"retention_limit\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"source_begin_retry\"}} {}\n",
             TASK_LIMIT - persistence.slots.available_permits(),
             BYTE_LIMIT - persistence.bytes.available_permits(),
             persistence.accepted.load(Ordering::Relaxed),
             persistence.capacity.load(Ordering::Relaxed),
             persistence.failed.load(Ordering::Relaxed),
             persistence.retention_limit.load(Ordering::Relaxed),
+            persistence.source_begin_retries.load(Ordering::Relaxed),
         )
     }
 
