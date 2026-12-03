@@ -644,11 +644,8 @@ async fn unusable_retry_after_retains_original_kimi_rejection_without_second_pos
 #[tokio::test]
 async fn cancelling_kimi_retry_wait_preserves_source_and_never_posts_again() {
     let upstream = MockServer::start().await;
-    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
-    let signal = entered.clone();
     Mock::given(method("POST"))
         .respond_with(move |_: &wiremock::Request| {
-            signal.notify_one();
             ResponseTemplate::new(403)
                 .insert_header("retry-after", "1")
                 .set_body_json(kimi_concurrency_rejection())
@@ -658,20 +655,17 @@ async fn cancelling_kimi_retry_wait_preserves_source_and_never_posts_again() {
         .await;
     let fixture = resilient_route_fixture("kimi-cancel-delay", &[(upstream.uri(), 0)]).await;
     let pool = install_native_kimi_primary(&fixture).await;
+    let waiting = routing::test_preexecution_wait(fixture.accounts[0]);
     {
         let request = send_resilient_chat(&fixture, None, false);
         tokio::pin!(request);
         tokio::time::timeout(Duration::from_secs(3),async {
             tokio::select! {
-                _=entered.notified()=>{},
+                _=waiting.notified()=>{},
                 response=&mut request=>panic!("request completed before controlled refusal: {}",response.status()),
             }
-            // Drive reception into the one-second supplier wait, then drop the
-            // actual request future, exercising the production cancellation path.
-            tokio::select! {
-                _=tokio::time::sleep(Duration::from_millis(50))=>{},
-                response=&mut request=>panic!("retry wait ended early: {}",response.status()),
-            }
+            // Complete refused source is now retained under the production
+            // cancellation guard; dropping this future cannot start retry.
         }).await.unwrap();
     }
     tokio::time::sleep(Duration::from_millis(1100)).await;
