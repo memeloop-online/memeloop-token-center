@@ -21,7 +21,7 @@ test('service footer preserves shell, distinguishes dependency failures and hist
     for (const locale of ['en', 'zh-CN']) {
       const page = await browser.newPage();
       await page.addInitScript((value) => { localStorage.setItem('mtc-locale', value); }, locale);
-      const origin = `http://127.0.0.1:${address.port}`;
+      const origin: string = `http://127.0.0.1:${address.port}`;
       await page.context().addCookies([{ name: 'browser-session', value: 'valid', url: origin, httpOnly: true, sameSite: 'Lax' }]);
       let loginRequests = 0;
       let statusRequests = 0;
