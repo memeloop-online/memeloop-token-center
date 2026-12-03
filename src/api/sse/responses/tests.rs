@@ -192,7 +192,8 @@ fn sanitizer_preserves_client_recovery_codes_and_original_provider_details() {
                 &mut expected["response"]["error"]
             };
             error.as_object_mut().unwrap().remove("token");
-            error["message"] = serde_json::json!("Authorization: Bearer [redacted]");
+            error["message"] = serde_json::json!("Authorization: ***");
+            error["type"] = serde_json::json!("[redacted]-type");
             assert_eq!(
                 payload["response"]["error"]["mtc_provider_details"],
                 expected

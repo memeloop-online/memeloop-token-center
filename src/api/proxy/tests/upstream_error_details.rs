@@ -1295,6 +1295,7 @@ async fn overload_alias_in_ordinary_delta_does_not_classify_a_supplier_error() {
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("server_overloaded"));
+    wait_for_request_settlement(&fixture, 1).await;
     let records = fixture
         .state
         .db
