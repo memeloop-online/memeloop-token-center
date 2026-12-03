@@ -361,6 +361,19 @@ where
     );
     match upstream_result {
         Ok(response) => {
+            let sent = url::Url::parse(&network::upstream_api_url(
+                &transport_base_url(route),
+                route.upstream_path,
+            ))
+            .ok();
+            let admission_authority = sent.as_ref().and_then(|sent| {
+                super::capacity::SupplierAdmissionAuthority::from_urls(
+                    &route.route.driver,
+                    route.route.credential.auth_kind(),
+                    sent,
+                    response.url(),
+                )
+            });
             let (response, egress_selection) = super::codex::egress::observe_response(
                 UpstreamResponse::Reqwest(response),
                 egress_recorder,
@@ -413,6 +426,7 @@ where
                 response
             };
             Ok(ProxyRouteResponse {
+                admission_authority,
                 codex_transient_bad_request: false,
                 preoutput_quota,
                 egress_selection,

@@ -1876,7 +1876,16 @@ async fn proxy_with_cancellation_guard(
                 })
                 .await;
         }
-        let disposition = if model_rejected {
+        let shared_supplier_limit = result.as_ref().is_ok_and(|response| {
+            response.admission_authority
+                == Some(routing::SupplierAdmissionAuthority::DirectDeepSeek)
+                && response.response.status() == StatusCode::TOO_MANY_REQUESTS
+        });
+        let disposition = if shared_supplier_limit {
+            // Distinct keys/user_id are not evidence of independent supplier
+            // capacity. Preserve the actual rejection after the one retry.
+            routing::outcome::FailoverDisposition::Stop
+        } else if model_rejected {
             routing::outcome::FailoverDisposition::ModelRejected
         } else {
             routing::failover_disposition(
