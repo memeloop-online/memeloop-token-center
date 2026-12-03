@@ -289,6 +289,13 @@ jobs:
         run: node --test tests/load/test-benchmark-memory.ts
       - name: Verify durable archive RSS harness contract
         run: node --test tests/load/test-durable-archive-memory.ts
+      - name: Verify scoped operator inference and identity lookup on SQLite and PostgreSQL
+        env:
+          MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
+        run: |
+          cargo test --locked --all-features --lib api::operator_inference::tests::
+          cargo test --locked --all-features --lib scoped_inference_identity_sqlite
+          cargo test --locked --all-features --lib scoped_inference_identity_postgres -- --ignored
       - run: cargo fmt --all -- --check
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
         run: |

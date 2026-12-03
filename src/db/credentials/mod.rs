@@ -24,6 +24,10 @@ fn authenticated_key_from_row(
         return Err(AppError::Unauthorized);
     }
 
+    active_key_identity_from_row(row)
+}
+
+fn active_key_identity_from_row(row: AnyRow) -> Result<AuthenticatedKey, AppError> {
     let policy_json: String = row.try_get("policy_json")?;
     Ok(AuthenticatedKey {
         key_id: parse_uuid(row.try_get("key_id")?)?,

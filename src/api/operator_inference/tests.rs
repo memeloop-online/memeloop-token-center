@@ -273,7 +273,21 @@ async fn dropping_operator_responses_body_uses_normal_cancelled_lifecycle() {
     successful_inference(Protocol::OpenAiResponses, true, true).await;
 }
 
+#[tokio::test]
+async fn inference_scope_executes_without_copy_access_or_stored_plaintext() {
+    successful_inference_with_scope(Protocol::OpenAiChat, false, false, true).await;
+}
+
 async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool) {
+    successful_inference_with_scope(protocol, stream, cancel, false).await;
+}
+
+async fn successful_inference_with_scope(
+    protocol: Protocol,
+    stream: bool,
+    cancel: bool,
+    scoped: bool,
+) {
     use crate::{
         db::{CreateModelRouteInput, CreateUpstreamAccountInput},
         provider::UpstreamCredential,
@@ -429,13 +443,162 @@ async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool) {
         .create_service_token(
             CreateServiceTokenInput {
                 name: "inference-writer".into(),
-                scopes: vec!["keys:write".into()],
+                scopes: vec![
+                    if scoped {
+                        "inference:execute"
+                    } else {
+                        "keys:write"
+                    }
+                    .into(),
+                ],
                 tenant_external_id: Some("inference-success".into()),
             },
             state.config.key_pepper.as_bytes(),
         )
         .await
         .unwrap();
+    if scoped {
+        let app = router_for_role(state.clone(), RuntimeRole::Control);
+        let copy_request = |token: &str| {
+            Request::post(format!("/internal/v1/keys/{}/copy", key.key_id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(copy_request(&service.token))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let copied = app
+            .clone()
+            .oneshot(copy_request(&state.config.service_token))
+            .await
+            .unwrap();
+        assert_eq!(copied.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(copied.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["key"],
+            key.key
+        );
+
+        state
+            .db
+            .create_tenant("other-inference-tenant", None)
+            .await
+            .unwrap();
+        for (name, scope, tenant, status) in [
+            (
+                "reader",
+                "keys:read",
+                Some("inference-success"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "other",
+                "inference:execute",
+                Some("other-inference-tenant"),
+                StatusCode::FORBIDDEN,
+            ),
+            ("unbound", "inference:execute", None, StatusCode::FORBIDDEN),
+            (
+                "suspended",
+                "inference:execute",
+                Some("inference-success"),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "revoked",
+                "inference:execute",
+                Some("inference-success"),
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            let denied = state
+                .db
+                .create_service_token(
+                    CreateServiceTokenInput {
+                        name: name.into(),
+                        scopes: vec![scope.into()],
+                        tenant_external_id: tenant.map(str::to_owned),
+                    },
+                    state.config.key_pepper.as_bytes(),
+                )
+                .await
+                .unwrap();
+            if matches!(name, "suspended" | "revoked") {
+                state
+                    .db
+                    .set_service_token_status(denied.service_id, name)
+                    .await
+                    .unwrap();
+            }
+            let mut request = inference(&denied.token, key.key_id);
+            *request.uri_mut() =
+                "/internal/v1/inference/chat/completions?tenant_external_id=inference-success"
+                    .parse()
+                    .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                status,
+                "{name}"
+            );
+        }
+        let mut mismatch = inference(&service.token, key.key_id);
+        *mismatch.uri_mut() =
+            "/internal/v1/inference/chat/completions?tenant_external_id=other-inference-tenant"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            app.clone().oneshot(mismatch).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        state
+            .db
+            .set_key_status(key.key_id, "suspended")
+            .await
+            .unwrap();
+        assert_eq!(
+            app.oneshot(inference(&service.token, key.key_id))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        state.db.set_key_status(key.key_id, "active").await.unwrap();
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+        assert!(
+            state
+                .db
+                .list_requests(key.key_id, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            state
+                .db
+                .list_account_settlements(key.account_id, 10, None, None)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        let pool = sqlx::AnyPool::connect(&state.config.database_url)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE key_credentials SET secret_plaintext = NULL WHERE key_id = $1")
+            .bind(key.key_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
     let mut request = inference(&service.token, key.key_id);
     *request.uri_mut() = format!(
         "/internal/v1/inference{}",
