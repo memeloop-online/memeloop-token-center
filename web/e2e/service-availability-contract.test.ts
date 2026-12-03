@@ -21,10 +21,24 @@ test('service footer preserves shell, distinguishes dependency failures and hist
     for (const locale of ['en', 'zh-CN']) {
       const page = await browser.newPage();
       await page.addInitScript((value) => { localStorage.setItem('mtc-locale', value); }, locale);
+      const origin: string = `http://127.0.0.1:${address.port}`;
+      await page.context().addCookies([{ name: 'browser-session', value: 'valid', url: origin, httpOnly: true, sameSite: 'Lax' }]);
+      let loginRequests = 0;
+      let statusRequests = 0;
+      await page.route('**/login-proof', async (route) => {
+        loginRequests += 1;
+        await route.fulfill({ contentType: 'text/html', body: 'Login required' });
+      });
       let status = 503;
       let body: object = { status: 'not_ready', error: { code: 'database_storage_full' } };
       await page.route('**/ui-assets/service-status', async (route) => {
-        assert.equal(route.request().headers().authorization, undefined);
+        statusRequests += 1;
+        const headers = await route.request().allHeaders();
+        assert.equal(headers.authorization, undefined);
+        if (!headers.cookie?.split('; ').includes('browser-session=valid')) {
+          await route.fulfill({ status: 302, headers: { location: `${origin}/login-proof` } });
+          return;
+        }
         await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
       });
       await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/service-availability.html`);
@@ -49,6 +63,24 @@ test('service footer preserves shell, distinguishes dependency failures and hist
       await footer.getByRole('button').click();
       await footer.waitFor({ state: 'detached' });
       await page.getByRole('heading', { name: 'Existing application shell' }).waitFor();
+      // A valid same-origin session produces ready JSON and a quiet shell.
+      // An expired session must show unknown here without following login.
+      await page.context().clearCookies();
+      const beforeReload = statusRequests;
+      await page.reload();
+      await footer.waitFor();
+      assert.equal(await footer.locator('p').innerText(), locale === 'en'
+        ? 'Service status is temporarily unknown.' : '暂时无法确认服务状态。');
+      assert.ok(statusRequests > beforeReload);
+      assert.equal(loginRequests, 0, 'status fetch must stop at the authentication redirect');
+      await page.getByRole('heading', { name: 'Existing application shell' }).waitFor();
+      assert.equal(page.url(), `${origin}/e2e/fixtures/service-availability.html`);
+      await page.context().addCookies([{ name: 'browser-session', value: 'valid', url: origin, httpOnly: true, sameSite: 'Lax' }]);
+      const readyResponse = page.waitForResponse(response => response.url() === `${origin}/ui-assets/service-status` && response.status() === 200);
+      await footer.getByRole('button').click();
+      await readyResponse;
+      await footer.waitFor({ state: 'detached' });
+      assert.equal(loginRequests, 0);
       await page.close();
     }
   } finally { await browser.close(); await server.close(); }
