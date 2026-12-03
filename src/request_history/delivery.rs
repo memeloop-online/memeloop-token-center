@@ -52,7 +52,7 @@ pub(super) async fn command(
 }
 
 /// Shared production loop; shutdown is observed between bounded batches.
-pub(super) async fn run_until(
+pub(crate) async fn run_until(
     database: &Database,
     lease: &Database,
     client: &ClickHouse,

@@ -2,6 +2,9 @@ name: history-incremental-delivery
 on:
   push:
     branches: [feat/capped-history-incremental-delivery]
+concurrency:
+  group: history-incremental-delivery-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
