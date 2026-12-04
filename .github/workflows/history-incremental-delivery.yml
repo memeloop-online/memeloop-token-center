@@ -1,5 +1,6 @@
 name: history-incremental-delivery
 on:
+  workflow_dispatch:
   push:
     branches: [feat/capped-history-incremental-delivery]
 concurrency:

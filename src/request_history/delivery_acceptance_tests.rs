@@ -76,6 +76,10 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
         .await
         .unwrap();
     prove_activation_baseline(&database, &client).await;
+    let verification = crate::request_history::migration::verify(&database, &client)
+        .await
+        .unwrap();
+    assert_eq!(verification["cutover_ready"], true);
     database.history_switch_watermark(&client).await.unwrap();
 
     let (key, request, credential) = seed(&database).await;
