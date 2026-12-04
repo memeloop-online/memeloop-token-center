@@ -26,6 +26,7 @@ struct Job {
 }
 enum Entry {
     Pending,
+    StableIdentity,
     Ready(Arc<Encoded>),
     Unavailable(std::time::Instant),
 }
@@ -48,6 +49,17 @@ static CACHE: OnceLock<Arc<Cache>> = OnceLock::new();
 pub(super) fn lookup_or_schedule(digest: &str, raw: Arc<[u8]>) -> Option<Arc<Encoded>> {
     lookup_at(digest, raw, std::time::Instant::now())
 }
+// Called only after the caller has selected and pinned the original module.
+pub(super) fn stable_identity(digest: &str, raw_length: usize) -> bool {
+    raw_length == 0
+        || raw_length > MAX_RAW
+        || CACHE.get().is_some_and(|cache| {
+            matches!(
+                cache.state.lock().unwrap().entries.get(digest),
+                Some(Entry::StableIdentity)
+            )
+        })
+}
 fn lookup_at(digest: &str, raw: Arc<[u8]>, now: std::time::Instant) -> Option<Arc<Encoded>> {
     if raw.len() > MAX_RAW || raw.is_empty() || digest.len() != 71 || !digest.starts_with("sha256:")
     {
@@ -66,7 +78,7 @@ fn lookup_at(digest: &str, raw: Arc<[u8]>, now: std::time::Instant) -> Option<Ar
     if let Some(entry) = state.entries.get(digest) {
         match entry {
             Entry::Ready(bytes) => return Some(bytes.clone()),
-            Entry::Pending => return None,
+            Entry::Pending | Entry::StableIdentity => return None,
             Entry::Unavailable(retry) if now < *retry => return None,
             Entry::Unavailable(_) => {}
         }
@@ -125,14 +137,12 @@ impl Cache {
             };
             let cache = self.clone();
             self.runtime.spawn_blocking(move || {
-                let result = std::panic::catch_unwind(|| compress(&job.raw))
-                    .ok()
-                    .flatten();
+                let result = std::panic::catch_unwind(|| compress_result(&job.raw));
                 drop(job.raw);
                 let mut state = cache.state.lock().unwrap();
                 state.running -= 1;
                 let entry = match result {
-                    Some(bytes) => {
+                    Ok(Ok(Some(bytes))) => {
                         let bytes = bytes.into_boxed_slice();
                         let length = bytes.len();
                         cache
@@ -143,7 +153,11 @@ impl Cache {
                             memory: cache.memory.clone(),
                         }))
                     }
-                    None => {
+                    Ok(Ok(None)) => {
+                        cache.memory.fetch_sub(job.reserved, Ordering::AcqRel);
+                        Entry::StableIdentity
+                    }
+                    _ => {
                         cache.memory.fetch_sub(job.reserved, Ordering::AcqRel);
                         Entry::Unavailable(std::time::Instant::now() + RETRY_DELAY)
                     }
@@ -184,14 +198,18 @@ impl Write for BoundedOutput {
         Ok(())
     }
 }
+#[cfg(test)]
 fn compress(raw: &[u8]) -> Option<Vec<u8>> {
+    compress_result(raw).ok().flatten()
+}
+fn compress_result(raw: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
     let mut writer = flate2::GzBuilder::new().mtime(0).write(
         BoundedOutput(Vec::with_capacity(MAX_GZIP)),
         flate2::Compression::new(6),
     );
-    writer.write_all(raw).ok()?;
-    let output = writer.finish().ok()?.0;
-    (output.len() < raw.len()).then_some(output)
+    writer.write_all(raw)?;
+    let output = writer.finish()?.0;
+    Ok((output.len() < raw.len()).then_some(output))
 }
 
 #[cfg(test)]
@@ -267,14 +285,14 @@ mod tests {
             cache.memory.load(Ordering::Acquire),
             with_slow_owner - slow_length
         );
-        // An unprofitable representation is deferred, not permanently disabled.
+        // Unprofitable immutable bytes have a permanent identity representation.
         let tiny: Arc<[u8]> = Arc::from(&b"x"[..]);
         let tiny_digest = format!("sha256:{:x}", Sha256::digest(tiny.as_ref()));
         lookup_or_schedule(&tiny_digest, tiny.clone());
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while !matches!(
                 cache.state.lock().unwrap().entries.get(&tiny_digest),
-                Some(Entry::Unavailable(_))
+                Some(Entry::StableIdentity)
             ) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -289,7 +307,8 @@ mod tests {
             tiny,
             std::time::Instant::now() + RETRY_DELAY + std::time::Duration::from_secs(1),
         );
-        assert_eq!(cache.state.lock().unwrap().attempts, attempts + 1);
+        assert_eq!(cache.state.lock().unwrap().attempts, attempts);
+        assert!(stable_identity(&tiny_digest, 1));
     }
 
     #[test]
