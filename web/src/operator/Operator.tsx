@@ -11,8 +11,8 @@ import '../plugins/pluginUiSlot.css';
 import type { SessionFocus } from './SessionMonitor';
 import type { RequestDrilldown } from './overviewDrilldown';
 import { isUnlinkedSession, restoreRequestSessionOrigin, unlinkedRequestFilter, type SessionRequestOrigin } from './sessionNavigation';
+import { useOperatorDirectory } from './hooks/useOperatorDirectory';
 import { useOperatorScope } from './hooks/useOperatorScope';
-import { useOperatorResource } from './hooks/useOperatorResource';
 import { useOperatorRequestStream } from './hooks/useOperatorRequestStream';
 import { useRequestRefreshPreference } from './hooks/useRequestRefreshPreference';
 import { isOperatorRouteKey, type OperatorRouteKey } from './scope/operatorRoutes';
@@ -93,8 +93,8 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   const [requestFocus, setRequestFocus] = useState<{ requestId: string; revision: number; restore?: { scrollY: number; openDetail: boolean } }>();
   const [requestDrilldown, setRequestDrilldown] = useState<(RequestDrilldown & { token: string; tenant: string })>();
   const requestDrilldownRevision = useRef(0);
-  const pluginCatalog = useOperatorResource(
-    Boolean(scope.activeSessionKey), scope.activeSessionKey,
+  const pluginCatalog = useOperatorDirectory(
+    scope.activeSessionKey, scope.directoryAttempt,
     (signal) => api<PluginManifest[]>('/internal/v1/plugins', scope.activeSessionKey, { signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) }),
     t('common.requestFailed'),
   );
