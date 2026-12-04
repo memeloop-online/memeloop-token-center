@@ -14,7 +14,7 @@ permissions:
   actions: read
 jobs:
   durable-archive-counters:
-    if: github.repository == 'memeloop-online/memeloop-token-center' && inputs.contract == 'durable-1195-counters' && inputs.source_revision == '3af1ca58205c8bc7dfc03e73a0bfcfbf84de2f68'
+    if: github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/ci/1195-durable-counters-20261204' && inputs.contract == 'durable-1195-counters' && inputs.source_revision == '3af1ca58205c8bc7dfc03e73a0bfcfbf84de2f68'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -22,6 +22,9 @@ jobs:
         with:
           ref: 3af1ca58205c8bc7dfc03e73a0bfcfbf84de2f68
           persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
       - name: Bind original product and reviewed diagnostic overlay
         run: |
           set -euo pipefail
@@ -37,11 +40,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/durable-1195-evidence" "$RUNNER_TEMP/original-binary"
+          gh api repos/memeloop-online/memeloop-token-center/actions/runs/47414784540 > "$RUNNER_TEMP/original-run.json"
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const r=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+"/original-run.json","utf8"));
+            const p=r.pull_requests;
+            if(r.id!==47414784540||r.event!=="pull_request"||r.head_sha!=="77ac669c0141b63adafad25d6d332fa44913959c"||r.repository?.id!==1332761055||r.head_repository?.id!==1332761055||p.length!==1||p[0].number!==1195||p[0].head.sha!==r.head_sha||p[0].head.repo.id!==1332761055||p[0].base.repo.id!==1332761055)throw Error("original PR run provenance mismatch");
+          '
           gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15883958195 > "$RUNNER_TEMP/artifact.json"
           node --input-type=module -e '
             import fs from "node:fs";
             const a=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+"/artifact.json","utf8"));
-            if(a.id!==15883958195||a.expired||a.name!=="memory-binary-3af1ca58205c8bc7dfc03e73a0bfcfbf84de2f68"||a.digest!=="sha256:14128271bb804f039b2c333faf1255b0942fd27c0255b384c5d4c6adcf678ffc"||a.workflow_run.id!==47414784540||a.workflow_run.head_sha!=="77ac669c0141b63adafad25d6d332fa44913959c"||a.workflow_run.repository_id!==1332761055)throw Error("original artifact provenance mismatch");
+            if(a.id!==15883958195||a.expired||a.name!=="memory-binary-3af1ca58205c8bc7dfc03e73a0bfcfbf84de2f68"||a.digest!=="sha256:14128271bb804f039b2c333faf1255b0942fd27c0255b384c5d4c6adcf678ffc"||a.workflow_run.id!==47414784540||a.workflow_run.head_sha!=="77ac669c0141b63adafad25d6d332fa44913959c"||a.workflow_run.repository_id!==1332761055||a.workflow_run.head_repository_id!==1332761055)throw Error("original artifact provenance mismatch");
           '
           gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15883958195/zip > "$RUNNER_TEMP/original-binary.zip"
           echo "14128271bb804f039b2c333faf1255b0942fd27c0255b384c5d4c6adcf678ffc  $RUNNER_TEMP/original-binary.zip" | sha256sum --check --strict
