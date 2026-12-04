@@ -1603,6 +1603,10 @@ async fn run_response_archive_writer(
                         return Some(object);
                     }
                 }
+                #[cfg(test)]
+                if crate::archive::retry_test_gate::failed(archive, true).await {
+                    return None;
+                }
                 if database.is_source_shutdown_requested() {
                     tokio::time::sleep(delay).await;
                 } else {
