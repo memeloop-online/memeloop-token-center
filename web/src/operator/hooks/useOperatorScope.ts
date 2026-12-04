@@ -40,6 +40,7 @@ export function useOperatorScope() {
   const writeOwner = useRef({});
   const [revalidating, setRevalidating] = useState(true);
   const identityEpoch = useRef(0);
+  const directoryRecovery = useRef(false);
   const [directoryAttempt] = useState(() => new DirectoryAttemptBridge<PluginManifest[]>());
   const scopeRead = useRef<AbortController | null>(null);
   const signOutRead = useRef<AbortController | null>(null);
@@ -62,8 +63,26 @@ export function useOperatorScope() {
     })}`;
   }
 
+  async function readDirectory(sessionKey: string, sessionEpoch: string, signal: AbortSignal) {
+    const response = await apiResponse<PluginManifest[]>('/internal/v1/plugins', '', {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    });
+    signal.throwIfAborted();
+    if (stateRef.current.sessionKey !== sessionKey || stateRef.current.sessionEpoch !== sessionEpoch) {
+      throw new DOMException('Directory identity superseded', 'AbortError');
+    }
+    if (response.headers.get('x-mtc-operator-session-epoch') !== sessionEpoch) {
+      clearLocal();
+      // One recovery attempt, using the existing bounded session discovery path.
+      if (!directoryRecovery.current) { directoryRecovery.current = true; void refreshTenants(false); }
+      throw new OperatorSessionChangedError('Operator session changed');
+    }
+    return response.data;
+  }
+
   async function refreshTenants(allowSessionRefresh = true) {
     if (signOutRead.current) return;
+    if (allowSessionRefresh) directoryRecovery.current = false;
     setOperatorSessionWrites(writeOwner.current);
     setRevalidating(true);
     scopeRead.current?.abort();
@@ -80,19 +99,14 @@ export function useOperatorScope() {
       const sessionEpoch = await readSession(controller.signal);
       if (!owns()) return;
       if (stateRef.current.sessionEpoch !== sessionEpoch) {
+        directoryAttempt.discard();
         identityEpoch.current += 1;
         update({ ...emptyScope(), sessionKey: crypto.randomUUID(), sessionEpoch, tenant: readRememberedOperatorTenant(), status: { kind: 'authenticating' } });
       }
       const sessionKey = stateRef.current.sessionKey;
       // Session discovery establishes the cookie identity. Tenant authorization
       // remains the publication gate for this parallel, read-only directory.
-      if (initialIdentity) directoryAttempt.start(sessionKey, async signal => {
-        const response = await apiResponse<PluginManifest[]>('/internal/v1/plugins', '', {
-          signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-        });
-        if (response.headers.get('x-mtc-operator-session-epoch') !== sessionEpoch) throw new OperatorSessionChangedError('Operator session changed');
-        return response.data;
-      });
+      if (initialIdentity && allowSessionRefresh) directoryAttempt.start(sessionKey, signal => readDirectory(sessionKey, sessionEpoch, signal));
       const tenants = await loadAllControlPages<TenantView>('/internal/v1/tenants', controller.signal, async (path, signal) => {
         const response = await apiResponse<TenantView[]>(path, '', { signal });
         if (response.headers.get('x-mtc-operator-session-epoch') !== sessionEpoch) throw new OperatorSessionChangedError('Operator session changed');
@@ -173,6 +187,7 @@ export function useOperatorScope() {
   return {
     ...state,
     directoryAttempt,
+    readDirectory: (signal: AbortSignal) => readDirectory(state.sessionKey, state.sessionEpoch, signal),
     revalidating,
     loginCycle: state.validated && state.status.kind === 'ready' && state.tenants.some(tenant => tenant.external_id === state.tenant) ? state.sessionEpoch : undefined,
     activeSessionKey: state.validated ? state.sessionKey : '',

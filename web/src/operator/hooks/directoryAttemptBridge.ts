@@ -23,7 +23,17 @@ export class DirectoryAttemptBridge<T> {
     const attempt = this.attempt;
     if (!attempt || attempt.key !== key || !attempt.authorized || attempt.consumed || attempt.controller.signal.aborted) return;
     attempt.consumed = true;
-    return attempt.result;
+    return attempt.result.then(value => {
+      if (this.attempt !== attempt || attempt.controller.signal.aborted) {
+        throw new DOMException('Directory attempt superseded', 'AbortError');
+      }
+      return value;
+    }, reason => {
+      if (this.attempt !== attempt || attempt.controller.signal.aborted) {
+        throw new DOMException('Directory attempt superseded', 'AbortError');
+      }
+      throw reason;
+    });
   }
 
   discard(): void {

@@ -3,8 +3,7 @@ import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type Ke
 import { Shell } from '../components';
 import { useI18n } from '../i18n';
 import { tenantDisplayName } from '../tenantDisplayName';
-import type { PluginManifest, TypedFilterAst, UsageAnalysisSessionBucket } from '../types';
-import { api } from '../api';
+import type { TypedFilterAst, UsageAnalysisSessionBucket } from '../types';
 import './operator.css';
 import './managementSurfaces.css';
 import '../plugins/pluginUiSlot.css';
@@ -95,7 +94,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   const requestDrilldownRevision = useRef(0);
   const pluginCatalog = useOperatorDirectory(
     scope.activeSessionKey, scope.directoryAttempt,
-    (signal) => api<PluginManifest[]>('/internal/v1/plugins', scope.activeSessionKey, { signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) }),
+    scope.readDirectory,
     t('common.requestFailed'),
   );
   const pluginManifests = pluginCatalog.state.kind === 'ready' ? pluginCatalog.state.value : undefined;
@@ -334,7 +333,11 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
       const registered = pluginRegistry.pages.get(activeRoute);
       page = registered
         ? <PluginContributionPage registered={registered} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} context={pluginContext} />
-        : <div className="notice error" role="alert">This plugin page is no longer installed or available.</div>;
+        : pluginCatalog.state.kind === 'failed'
+          ? <div className="notice error" role="alert">{t('operator.directoryFailed')} <Button appearance="secondary" onClick={() => { void pluginCatalog.reload(); }}>{t('common.retry')}</Button></div>
+          : pluginCatalog.state.kind === 'ready'
+            ? <div className="notice" role="status">{t('operator.directoryAbsent')}</div>
+            : <div className="notice" role="status">{t('operator.directoryLoading')}</div>;
     }
   } else if (!scope.authenticating) page = accessSettings;
 

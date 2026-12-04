@@ -44,3 +44,34 @@ test('replacement and revocation isolate late responses even if transport ignore
   bridge.authorize('revoked');
   assert.equal(bridge.take('revoked'), undefined);
 });
+
+test('taken responses cannot escape cancellation or reuse of the same caller key', async () => {
+  for (const replacement of [false, true]) {
+    const bridge = new DirectoryAttemptBridge<string>();
+    let finish!: (value: string) => void;
+    bridge.start('same', () => new Promise(resolve => { finish = resolve; }));
+    await Promise.resolve();
+    bridge.authorize('same');
+    const taken = bridge.take('same')!;
+    const rejected = assert.rejects(taken, { name: 'AbortError' });
+    if (replacement) bridge.start('same', async () => 'new generation');
+    else bridge.discard();
+    finish('late old menu');
+    await rejected;
+    if (replacement) {
+      bridge.authorize('same');
+      assert.equal(await bridge.take('same'), 'new generation');
+    }
+  }
+});
+
+test('revocation wins over an already-resolved but not yet delivered result', async () => {
+  const bridge = new DirectoryAttemptBridge<string>();
+  bridge.start('identity', async () => 'menu');
+  await Promise.resolve();
+  await Promise.resolve();
+  bridge.authorize('identity');
+  const taken = bridge.take('identity')!;
+  bridge.discard();
+  await assert.rejects(taken, { name: 'AbortError' });
+});
