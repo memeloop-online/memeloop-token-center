@@ -6,6 +6,9 @@ pub fn router(state: AppState) -> Router {
 
 pub fn router_for_role(mut state: AppState, role: RuntimeRole) -> Router {
     state.service_auth_role = Some(role);
+    state.operator_browser_auth = false;
+    let mut operator_state = state.clone();
+    operator_state.operator_browser_auth = role.serves_control();
     let request_id_header = header::HeaderName::from_static(REQUEST_ID_HEADER);
     let mut application = Router::new()
         .route("/healthz", get(deprecated_health))
@@ -21,7 +24,36 @@ pub fn router_for_role(mut state: AppState, role: RuntimeRole) -> Router {
         application = application.route("/metrics", get(prometheus_metrics));
     }
     if matches!(role, RuntimeRole::Control | RuntimeRole::All) {
-        application = application.route("/version", get(version));
+        application = application
+            .route(
+                "/version",
+                get(version).with_state::<AppState>(operator_state),
+            )
+            .route("/operator/auth/login", get(super::operator_identity::login))
+            .route(
+                "/operator/auth/session",
+                get(super::operator_identity::session_context),
+            )
+            .route(
+                "/operator/auth/callback",
+                get(super::operator_identity::callback),
+            )
+            .route(
+                "/operator/auth/logout",
+                post(super::operator_identity::logout),
+            )
+            .route(
+                "/ui-assets/operator-login-mode",
+                get(super::operator_identity::mode),
+            )
+            .route(
+                "/internal/v1/operator/identity-link",
+                put(super::operator_identity::link),
+            )
+            .route(
+                "/internal/v1/operator/identity-link/{subject}",
+                axum::routing::delete(super::operator_identity::unlink),
+            );
         if state.config.runtime_profiling_enabled {
             application =
                 application.route("/internal/v1/diagnostics/runtime", get(runtime_diagnostics));

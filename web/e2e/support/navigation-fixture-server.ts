@@ -6,7 +6,7 @@ export function operatorFixturePlugin(fixture: string): Plugin {
     configureServer(server) {
       server.middlewares.use((request, _response, next) => {
         const url = new URL(request.url ?? '/', 'http://fixture.invalid');
-        if (url.pathname === '/operator') request.url = `${fixture}${url.search}`;
+        if (url.pathname === '/operator' || url.pathname === '/') request.url = `${fixture}${url.search}`;
         next();
       });
     },

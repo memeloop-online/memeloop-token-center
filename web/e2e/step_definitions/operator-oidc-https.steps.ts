@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict';
+import { Given, When, Then } from '@cucumber/cucumber';
+import { runtime, tenant, oidcOAuthExchangeCount } from '../support/runtime.js';
+import { manageProviderAccount } from '../support/provider-account-navigation.js';
+import type { DogfoodWorld } from '../support/world.js';
+
+interface Observation { path: string; status: number }
+const evidence = new WeakMap<DogfoodWorld, { epoch?: string; observations: Observation[]; authorizationSent: boolean }>();
+
+Given('the real HTTPS operator root is anonymous', async function (this: DogfoodWorld) {
+  assert.ok(runtime.oidc, 'run this scenario with MTC_E2E_OIDC_FIXTURE=1 and the GHA binary');
+  const page = this.requirePage();
+  const record = { observations: [] as Observation[], authorizationSent: false };
+  evidence.set(this, record);
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.origin === runtime.oidc!.origin && url.pathname.startsWith('/internal/')) {
+      record.authorizationSent ||= Boolean(request.headers().authorization);
+    }
+  });
+  page.on('response', response => {
+    const url = new URL(response.url());
+    if ([runtime.oidc!.origin, new URL(runtime.oidc!.issuer).origin].includes(url.origin)) {
+      record.observations.push({ path: url.pathname, status: response.status() });
+    }
+  });
+  await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+  const response = await page.goto('/');
+  assert.equal(response?.status(), 200);
+  assert.equal(new URL(page.url()).pathname, '/');
+  await page.getByRole('link', { name: 'Sign in', exact: true }).waitFor();
+  assert.equal(record.observations.some(row => row.path === '/authorize'), false, 'login is explicit');
+  const status = await page.evaluate(async () => (await fetch('/operator/auth/session', {
+    credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+  })).status);
+  assert.equal(status, 401);
+});
+
+When('the operator explicitly signs in through the synthetic HTTPS identity provider', async function (this: DogfoodWorld) {
+  const page = this.requirePage();
+  try {
+    await page.getByRole('link', { name: 'Sign in', exact: true }).click();
+    await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
+  } catch { throw new Error('Explicit HTTPS OIDC login did not establish the operator session'); }
+  const url = new URL(page.url());
+  assert.equal(url.origin, runtime.oidc!.origin);
+  assert.equal(url.pathname, '/');
+  assert.ok(url.search === '' || url.search === '?view=overview', 'root navigation permits only the canonical overview query');
+  const record = evidence.get(this)!;
+  assert.ok(record.observations.some(row => row.path === '/authorize' && row.status === 302));
+  assert.ok(record.observations.some(row => row.path === '/operator/auth/callback' && row.status === 303), 'the real MTC callback completed');
+});
+
+Then('the existing scoped accounts remain authorized after reloading', async function (this: DogfoodWorld) {
+  const page = this.requirePage();
+  const record = evidence.get(this)!;
+  for (const reload of [false, true]) {
+    // Both initial navigation and F5 must fetch the real scoped account page.
+    const accountsRead = page.waitForResponse(response => new URL(response.url()).pathname === '/internal/v1/upstreams' && response.request().method() === 'GET');
+    if (reload) await page.reload();
+    else await page.goto('/?view=providers');
+    const response = await accountsRead;
+    assert.equal(response.status(), 200);
+    const accounts = await response.json() as Array<{ id: string }>;
+    assert.ok(accounts.some(account => account.id === runtime.requireSeed().upstreamId));
+    assert.ok(accounts.some(account => account.id === runtime.requireSeed().otherUpstreamId));
+    assert.ok(runtime.oidcOtherAccount);
+    assert.ok(!accounts.some(account => account.id === runtime.oidcOtherAccount!.id));
+    await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
+    const context = await page.evaluate(async () => {
+      const response = await fetch('/operator/auth/session', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
+      return { status: response.status, value: await response.json() as { session_epoch: string } };
+    });
+    assert.equal(context.status, 200);
+    assert.equal(typeof context.value.session_epoch, 'string');
+    if (record.epoch) assert.equal(context.value.session_epoch === record.epoch, true, 'reload preserves the login cycle');
+    record.epoch = context.value.session_epoch;
+    const directory = await page.evaluate(async () => {
+      const response = await fetch('/internal/v1/tenants', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
+      return { status: response.status, epoch: response.headers.get('x-mtc-operator-session-epoch'), tenants: await response.json() as Array<{ external_id: string }> };
+    });
+    assert.equal(directory.status, 200);
+    assert.equal(directory.epoch === record.epoch, true);
+    assert.deepEqual(directory.tenants.map(value => value.external_id), [tenant]);
+    await page.locator(`[data-upstream-id="${runtime.requireSeed().upstreamId}"]`).waitFor();
+    assert.equal(new URL(page.url()).pathname, '/');
+  }
+  assert.equal(record.authorizationSent, false, 'human control requests use cookies without Authorization');
+});
+
+Then('the operator refreshes the synthetic managed account through its existing button', async function (this: DogfoodWorld) {
+  const page = this.requirePage();
+  const account = runtime.oidcOAuthAccount;
+  assert.ok(account, 'the real OAuth start/poll flow seeded the managed account');
+  const path = `/internal/v1/upstreams/${account.id}/oauth/refresh`;
+  const requests: Array<{ idempotencyPresent: boolean; authorizationPresent: boolean }> = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === path && request.method() === 'POST') {
+      requests.push({ idempotencyPresent: Boolean(request.headers()['idempotency-key']), authorizationPresent: Boolean(request.headers().authorization) });
+    }
+  });
+  assert.equal(await oidcOAuthExchangeCount(), 0);
+  const workspace = await manageProviderAccount(page, account.id);
+  const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === path && response.request().method() === 'POST');
+  await workspace.getByRole('button', { name: 'Refresh authorization', exact: true }).click();
+  assert.equal((await refreshed).ok(), true, 'the actual refresh handler accepted the browser session');
+  const accounts = await page.evaluate(async () => {
+    const response = await fetch('/internal/v1/upstreams', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
+    return { status: response.status, values: await response.json() as Array<{ id: string; credential_generation: number }> };
+  });
+  assert.equal(accounts.status, 200);
+  assert.equal(accounts.values.find(value => value.id === account.id)?.credential_generation, account.credential_generation + 1);
+  assert.ok(accounts.values.some(value => value.id === runtime.requireSeed().upstreamId));
+  assert.ok(accounts.values.some(value => value.id === runtime.requireSeed().otherUpstreamId));
+  assert.ok(runtime.oidcOtherAccount);
+  assert.equal(accounts.values.some(value => value.id === runtime.oidcOtherAccount!.id), false);
+  assert.deepEqual(requests, [{ idempotencyPresent: true, authorizationPresent: false }]);
+  assert.equal(await oidcOAuthExchangeCount(), 1);
+  await this.attach(JSON.stringify({ refreshPath: path, applicationPosts: requests.length, supplierExchanges: 1, idempotencyPresent: true, authorizationSent: false, generationAdvanced: true, otherTenantHidden: true }), 'application/json');
+});
+
+Then('signing out revokes the same browser session', async function (this: DogfoodWorld) {
+  const page = this.requirePage();
+  const logout = page.waitForResponse(response => new URL(response.url()).pathname === '/operator/auth/logout');
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  const logoutResponse = await logout;
+  assert.equal(logoutResponse.request().method(), 'POST');
+  assert.equal(logoutResponse.status(), 204);
+  await page.getByRole('link', { name: 'Sign in', exact: true }).waitFor();
+  const statuses = await page.evaluate(async () => Promise.all(['/operator/auth/session', '/internal/v1/tenants', '/internal/v1/upstreams'].map(async path => (
+    await fetch(path, { credentials: 'same-origin', cache: 'no-store', redirect: 'error' })
+  ).status)));
+  assert.deepEqual(statuses, [401, 401, 401]);
+  const record = evidence.get(this)!;
+  assert.equal(record.authorizationSent, false);
+  assert.deepEqual(this.serverErrorPaths, []);
+  assert.equal(this.consoleErrors.includes('OIDC browser page error'), false);
+  // Keep lifecycle-cancelled scope reads as diagnostics. Required responses
+  // above independently prove login, refresh and revocation; logout must still
+  // match the exact POST whose 204 was observed.
+  const expectedAborts = this.failedRequestDetails.filter(({ request, failure }) => {
+    if (failure !== 'net::ERR_ABORTED' || new URL(request.url()).origin !== runtime.oidc!.origin) return false;
+    return request === logoutResponse.request()
+      || (request.method() === 'GET' && new URL(request.url()).pathname === '/operator/auth/session');
+  }).map(({ request, failure }) => `${request.method()} ${new URL(request.url()).pathname}: ${failure}`);
+  assert.deepEqual(this.failedRequests, expectedAborts, 'only cancelled session reads and the response-confirmed logout may abort');
+  await this.attach(JSON.stringify({ observations: record.observations, loginCycleRetained: true, authorizationSent: false, logoutRevoked: true, cancelledScopeReads: expectedAborts.filter(value => value.startsWith('GET ')).length }), 'application/json');
+});

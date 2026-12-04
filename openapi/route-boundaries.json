@@ -3,6 +3,7 @@
   "minimum_openapi_paths": 73,
   "minimum_openapi_operations": 83,
   "rules": [
+    {"name": "operator-browser-oidc", "source_role": "control", "runtime_roles": ["control", "all"], "exposure": "private-only", "authentication": "OIDC code with PKCE, bound state and nonce; same-origin logout", "in_openapi": false, "exact_paths": ["/operator/auth/login", "/operator/auth/callback", "/operator/auth/logout", "/operator/auth/session"]},
     {
       "name": "shared-health-probes",
       "source_role": "common",
@@ -22,11 +23,20 @@
       "exact_paths": ["/ui-assets/{*path}"]
     },
     {
+      "name": "operator-login-mode",
+      "source_role": "control",
+      "runtime_roles": ["control", "all"],
+      "exposure": "private-only",
+      "authentication": "none; only the login method is returned",
+      "in_openapi": true,
+      "exact_paths": ["/ui-assets/operator-login-mode"]
+    },
+    {
       "name": "control-observability",
       "source_role": "control",
       "runtime_roles": ["control", "all"],
       "exposure": "private-only",
-      "authentication": "service credential with metrics:read",
+      "authentication": "service credential or operator browser session with metrics:read",
       "in_openapi": true,
       "exact_paths": ["/version"]
     },
@@ -44,9 +54,9 @@
       "source_role": "control",
       "runtime_roles": ["control", "all"],
       "exposure": "private-only",
-      "authentication": "shell is static; API calls require a service credential",
+      "authentication": "shell is static; human API calls require a service credential or scoped operator browser session",
       "in_openapi": false,
-      "exact_paths": ["/operator"]
+      "exact_paths": ["/", "/operator"]
     },
     {
       "name": "transport-proxy-self-access",
@@ -57,15 +67,16 @@
       "in_openapi": true,
       "exact_paths": ["/internal/v1/transport-proxy-groups/access"]
     },
+    {"name": "machine-control-integrations", "source_role": "control", "runtime_roles": ["control", "all"], "exposure": "private-only", "authentication": "service credential or existing signed subscription webhook policy; browser sessions are rejected", "in_openapi": true, "exact_paths": ["/internal/v1/native-oauth-imports/capabilities", "/internal/v1/native-oauth-imports/kimi-cohort", "/internal/v1/native-oauth-imports/cursor", "/internal/v1/integrations/memeloop-cloud/events", "/internal/v1/integrations/memeloop-cloud/principals/ensure", "/internal/v1/integrations/memeloop-cloud/subscription", "/internal/v1/operator/identity-link", "/internal/v1/operator/identity-link/{subject}"]},
     {
       "name": "control-api",
       "source_role": "control",
       "runtime_roles": ["control", "all"],
       "exposure": "private-only",
-      "authentication": "service credential and operation scope",
+      "authentication": "service credential or operator browser session on explicitly marked human routes, with the existing operation scope",
       "in_openapi": true,
       "path_prefixes": ["/internal/v1/"],
-      "excluded_paths": ["/internal/v1/transport-proxy-groups/access"]
+      "excluded_paths": ["/internal/v1/transport-proxy-groups/access", "/internal/v1/native-oauth-imports/capabilities", "/internal/v1/native-oauth-imports/kimi-cohort", "/internal/v1/native-oauth-imports/cursor", "/internal/v1/integrations/memeloop-cloud/events", "/internal/v1/integrations/memeloop-cloud/principals/ensure", "/internal/v1/integrations/memeloop-cloud/subscription", "/internal/v1/operator/identity-link", "/internal/v1/operator/identity-link/{subject}"]
     },
     {
       "name": "self-service-portal",
