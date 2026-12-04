@@ -317,7 +317,7 @@ pub(in crate::api) async fn callback(
             (now + SESSION_SECONDS).min(claims.exp),
         )
         .await?;
-    let mut response = Redirect::to("/operator").into_response();
+    let mut response = Redirect::to("/").into_response();
     set_cookie(&mut response, COOKIE, &token, SESSION_SECONDS, "Strict")?;
     set_cookie(&mut response, FLOW_COOKIE, "", 0, "Lax")?;
     Ok(response)
@@ -458,9 +458,16 @@ mod tests {
                 "{}::browser_sessions_do_not_authorize_machine_integrations",
                 module_path!().split_once("::").unwrap().1
             );
+            let assets = tempfile::tempdir().unwrap();
+            std::fs::write(
+                assets.path().join("index.html"),
+                "<!doctype html><title>operator fixture</title>",
+            )
+            .unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", &name, "--nocapture"])
                 .env("MTC_OIDC_ROUTING_TEST_CHILD", "1")
+                .env("MTC_WEB_ROOT", assets.path())
                 .env("MTC_OPERATOR_ORIGIN", "https://operator.example.test/")
                 .env("MTC_OPERATOR_OIDC_ISSUER", "https://issuer.example.test/")
                 .env("MTC_OPERATOR_OIDC_CLIENT_ID", "console-fixture")
@@ -534,7 +541,6 @@ mod tests {
             axum::http::Request::builder()
                 .method(method)
                 .uri(path)
-                .header(header::AUTHORIZATION, format!("Bearer {SESSION_MARKER}"))
                 .header(header::COOKIE, format!("{COOKIE}={token}"))
                 .header(header::ORIGIN, "https://operator.example.test")
                 .header("sec-fetch-site", "same-origin")
@@ -553,6 +559,34 @@ mod tests {
                 "human route {path}"
             );
         }
+        for host in ["operator.example.test", "portal.example.test"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::get("/?view=providers")
+                        .header(header::HOST, host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "root serves the SPA directly for {host}"
+            );
+            assert!(!response.headers().contains_key(header::LOCATION));
+        }
+        // An explicit invalid bearer never falls back to a valid browser cookie.
+        let mut invalid = browser("GET", "/internal/v1/tenants", "");
+        invalid.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer mtc:authentik-browser"),
+        );
+        assert_eq!(
+            app.clone().oneshot(invalid).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
         let body = r#"{"tenant_external_id":"route-boundary","principal_external_id":"cloud-person","currency":"USD"}"#;
         let cloud = "/internal/v1/integrations/memeloop-cloud/principals/ensure";
         assert_eq!(
@@ -561,7 +595,7 @@ mod tests {
                 .await
                 .unwrap()
                 .status(),
-            StatusCode::FORBIDDEN
+            StatusCode::UNAUTHORIZED
         );
         let machine = axum::http::Request::post(cloud)
             .header(header::AUTHORIZATION, format!("Bearer {}", principal.token))
@@ -579,7 +613,7 @@ mod tests {
                     .await
                     .unwrap()
                     .status(),
-                StatusCode::FORBIDDEN
+                StatusCode::UNAUTHORIZED
             );
             let machine = axum::http::Request::get(path)
                 .header(header::AUTHORIZATION, format!("Bearer {}", principal.token))

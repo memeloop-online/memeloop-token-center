@@ -1,18 +1,12 @@
 use super::*;
 
-const SESSION_MARKER: &str = "mtc:authentik-browser";
-
 mod oidc;
 use oidc::OidcConfig as AuthentikOperator;
 pub(super) use oidc::{callback, login, logout};
 
-pub(super) fn is_session_marker(value: &str) -> bool {
-    value == SESSION_MARKER
-}
-
 fn browser_request(headers: &HeaderMap, origin: &str) -> bool {
-    // Fetch Metadata and Origin both come from the browser. The marker is
-    // not a credential, and we never accept ingress-supplied identity headers.
+    // Fetch Metadata and Origin come from the browser; ingress identity headers
+    // never establish a session.
     only_header(headers, "sec-fetch-site") == Some("same-origin")
         && (!headers.contains_key(header::ORIGIN) || only_header(headers, "origin") == Some(origin))
 }
@@ -43,21 +37,11 @@ pub(super) async fn authenticate(
     oidc::authenticate(headers, state, &config).await
 }
 
-fn has_login_settings(present: impl Fn(&str) -> bool) -> bool {
-    [
-        "MTC_OPERATOR_ORIGIN",
-        "MTC_OPERATOR_OIDC_CLIENT_ID",
-        "MTC_OPERATOR_OIDC_CLIENT_SECRET",
-        "MTC_OPERATOR_OIDC_ISSUER",
-    ]
-    .iter()
-    .any(|name| present(name))
-}
-
 pub(super) async fn mode() -> Response {
     let unified = AuthentikOperator::configured().is_some();
-    let has_settings = has_login_settings(|name| std::env::var_os(name).is_some());
-    let status = if has_settings && !unified {
+    let operator_origin =
+        AuthentikOperator::configured().map(|config| config.origin.origin().ascii_serialization());
+    let status = if !unified {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::OK
@@ -65,7 +49,7 @@ pub(super) async fn mode() -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({ "unified": unified })),
+        Json(json!({ "unified": unified, "operator_origin": operator_origin })),
     )
         .into_response()
 }
@@ -84,9 +68,6 @@ pub(super) async fn link(
 ) -> Result<StatusCode, AppError> {
     // Link management remains an explicit operation by an existing global
     // credential administrator; a browser session cannot grant other logins.
-    if only_header(&headers, "authorization") == Some("Bearer mtc:authentik-browser") {
-        return Err(AppError::Forbidden);
-    }
     let service = super::auth::require_service(&headers, &state, "service_tokens:write").await?;
     super::auth::require_global_service(&service)?;
     let config = AuthentikOperator::configured().ok_or(AppError::NotFound)?;
@@ -109,9 +90,6 @@ pub(super) async fn unlink(
     headers: HeaderMap,
     Path(subject): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    if only_header(&headers, "authorization") == Some("Bearer mtc:authentik-browser") {
-        return Err(AppError::Forbidden);
-    }
     let service = super::auth::require_service(&headers, &state, "service_tokens:write").await?;
     super::auth::require_global_service(&service)?;
     let config = AuthentikOperator::configured().ok_or(AppError::NotFound)?;
@@ -129,13 +107,6 @@ pub(super) async fn unlink(
 mod tests {
     use super::*;
 
-    #[test]
-    fn secret_only_configuration_is_not_legacy() {
-        assert!(has_login_settings(
-            |name| name == "MTC_OPERATOR_OIDC_CLIENT_SECRET"
-        ));
-        assert!(!has_login_settings(|_| false));
-    }
     #[test]
     fn accepts_only_same_origin_browser_fetch_metadata() {
         let origin = "https://operator.example.test";

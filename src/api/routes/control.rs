@@ -687,6 +687,7 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
         .layer(ConcurrencyLimitLayer::new(CONTROL_IN_FLIGHT_REQUESTS))
         .layer(middleware::from_fn(transport_group_headers));
     Router::new()
+        .route("/", get(super::super::web::control_index))
         .route("/operator", get(operator_index))
         .route(
             "/internal/v1/integrations/memeloop-cloud/subscription",

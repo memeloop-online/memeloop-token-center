@@ -669,13 +669,10 @@ pub(super) async fn authenticated_service(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<AuthenticatedService, AppError> {
-    let provided = bearer(headers).ok_or(AppError::Unauthorized)?;
-    if super::operator_identity::is_session_marker(provided) {
-        if !state.operator_browser_auth {
-            return Err(AppError::Forbidden);
-        }
+    if !headers.contains_key(header::AUTHORIZATION) && state.operator_browser_auth {
         return super::operator_identity::authenticate(headers, state).await;
     }
+    let provided = bearer(headers).ok_or(AppError::Unauthorized)?;
     let bootstrap_enabled = state
         .service_auth_role
         .is_some_and(crate::config::RuntimeRole::serves_control)
