@@ -120,14 +120,6 @@ pub(super) async fn web_asset(
     disk_asset_at_encoded(web_root(), path, headers).await
 }
 
-pub(super) async fn disk_asset(path: String) -> Response {
-    disk_asset_at(web_root(), path).await
-}
-
-pub(super) async fn disk_asset_at(root: PathBuf, path: String) -> Response {
-    disk_asset_at_encoded(root, path, HeaderMap::new()).await
-}
-
 pub(super) async fn disk_asset_at_encoded(
     root: PathBuf,
     path: String,
@@ -151,28 +143,27 @@ pub(super) async fn disk_asset_at_encoded(
     let content_type = mime_guess::from_path(&path).first_or_octet_stream();
     if (path.ends_with(".js") || path.ends_with(".css"))
         && asset_encoding::negotiate(&headers, true) == asset_encoding::Encoding::Gzip
+        && let Some(gzip) = asset_encoding::disk_gzip(&root, &path).await
     {
-        if let Some(gzip) = asset_encoding::disk_gzip(&root, &path).await {
-            let bytes = Bytes::from_owner(SharedEncoding(gzip));
-            let length = bytes.len();
-            let mut response = (
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_str(content_type.as_ref()).unwrap(),
-                )],
-                bytes,
-            )
-                .into_response();
-            response
-                .headers_mut()
-                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-            response.headers_mut().insert(
-                header::CONTENT_LENGTH,
-                HeaderValue::from_str(&length.to_string()).unwrap(),
-            );
-            asset_encoding::merge_vary(response.headers_mut());
-            return response;
-        }
+        let bytes = Bytes::from_owner(SharedEncoding(gzip));
+        let length = bytes.len();
+        let mut response = (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(content_type.as_ref()).unwrap(),
+            )],
+            bytes,
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        response.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_str(&length.to_string()).unwrap(),
+        );
+        asset_encoding::merge_vary(response.headers_mut());
+        return response;
     }
     match tokio::fs::read(root.join(&path)).await {
         Ok(body) => {

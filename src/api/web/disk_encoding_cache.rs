@@ -55,13 +55,15 @@ impl Slot {
         }
     }
 }
+#[cfg(test)]
+type TestGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
 struct Cache {
     entries: Mutex<BTreeMap<Key, Arc<Slot>>>,
     memory: Arc<AtomicUsize>,
     validations: AtomicUsize,
     validators: Arc<Semaphore>,
     #[cfg(test)]
-    gate: Mutex<Option<Arc<(Mutex<bool>, std::sync::Condvar)>>>,
+    gate: Mutex<Option<TestGate>>,
 }
 impl Default for Cache {
     fn default() -> Self {
@@ -164,7 +166,7 @@ async fn get_in(cache: &'static Cache, root: &Path, path: &str) -> Option<Arc<Ve
                     .iter()
                     .find(|(_, slot)| slot.complete())
                     .map(|(key, _)| key.clone());
-                let Some(victim) = victim else { return None };
+                let victim = victim?;
                 entries.remove(&victim);
             }
             let permit = cache.validators.clone().try_acquire_owned().ok()?;

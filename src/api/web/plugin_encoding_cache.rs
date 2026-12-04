@@ -87,13 +87,10 @@ fn lookup_at(digest: &str, raw: Arc<[u8]>, now: std::time::Instant) -> Option<Ar
     while state.entries.len() >= MAX_ENTRIES
         || cache.memory.load(Ordering::Acquire) + reserved > MAX_MEMORY
     {
-        let Some(index) = state
+        let index = state
             .order
             .iter()
-            .position(|key| !matches!(state.entries.get(key), Some(Entry::Pending)))
-        else {
-            return None;
-        };
+            .position(|key| !matches!(state.entries.get(key), Some(Entry::Pending)))?;
         let key = state.order.remove(index).unwrap();
         state.entries.remove(&key);
     }
@@ -237,12 +234,13 @@ mod tests {
             assert!(Arc::ptr_eq(&first, &second));
         }
         let cache = CACHE.get().unwrap();
-        let state = cache.state.lock().unwrap();
-        assert_eq!(state.attempts, 4);
-        assert_eq!(state.running, 0);
-        assert!(state.queue.is_empty());
-        assert!(cache.memory.load(Ordering::Acquire) <= MAX_MEMORY);
-        drop(state);
+        {
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.attempts, 4);
+            assert_eq!(state.running, 0);
+            assert!(state.queue.is_empty());
+            assert!(cache.memory.load(Ordering::Acquire) <= MAX_MEMORY);
+        }
         let slow_http_owner = lookup_or_schedule(&modules[0].0, modules[0].1.clone()).unwrap();
         let charged = cache.memory.load(Ordering::Acquire);
         cache.state.lock().unwrap().entries.remove(&modules[0].0);
