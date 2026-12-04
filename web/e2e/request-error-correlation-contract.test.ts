@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { api, apiDiagnosticMessage, ApiError, streamSse } from '../src/api.js';
+import { api, apiDiagnosticMessage, apiRequestInit, ApiError, streamSse } from '../src/api.js';
 
 const requestId = '01900000-0000-7000-8000-000000000001';
 const labels = { requestId: '关联请求 ID', streamInterrupted: '事件流响应中断或格式无效' };
@@ -93,4 +93,32 @@ test('SSE only classifies body transport termination as recoverable interruption
       },
     );
   } finally { globalThis.fetch = original; }
+});
+
+
+test('operator requests use cookies while portal requests keep their own credential', () => {
+  const signal = new AbortController().signal;
+  const request = apiRequestInit('/internal/v1/requests/query?tenant_external_id=synthetic', 'non-secret-session-scope', {
+    method: 'POST', body: '{}', signal, cache: 'no-store', credentials: 'include', redirect: 'follow',
+    headers: { authorization: 'Bearer must-not-be-sent', Range: 'bytes=0-7' },
+  });
+  assert.equal(new Headers(request.headers).has('Authorization'), false);
+  assert.equal(new Headers(request.headers).get('Range'), 'bytes=0-7');
+  assert.equal(new Headers(request.headers).get('Content-Type'), 'application/json');
+  assert.equal(request.credentials, 'same-origin');
+  assert.equal(request.redirect, 'error');
+  assert.equal(request.signal, signal);
+  assert.equal(request.method, 'POST');
+  assert.equal(request.cache, 'no-store');
+  assert.equal(request.body, '{}');
+  for (const path of ['/self/v1/requests', '/v1/responses']) {
+    assert.equal(new Headers(apiRequestInit(path, 'synthetic-client').headers).get('Authorization'), 'Bearer synthetic-client');
+  }
+});
+
+test('operator transport rejects external and escaped API paths before sending a request', () => {
+  for (const path of ['https://other.invalid/internal/v1/tenants', '//other.invalid/internal/v1/tenants',
+    '/internal/v1/../../../v1/responses', '/internal/v1/%2e%2e/%2e%2e/self/v1/requests', '/internal/v1/\\other', '/not-an-api']) {
+    assert.throws(() => apiRequestInit(path, 'non-secret-session-scope'));
+  }
 });

@@ -25,19 +25,29 @@ export function apiDiagnosticMessage(reason: unknown, fallback: string, labels: 
   return reason.requestId ? `${message} · ${labels.requestId}: ${reason.requestId}` : message;
 }
 
+/** Keep human operator sessions in same-origin cookies; portal credentials stay owner-scoped. */
+export function apiRequestInit(path: string, credential: string, init: RequestInit = {}): RequestInit {
+  if (!path.startsWith('/') || path.startsWith('//') || /[\\\r\n\t]/.test(path)) throw new Error('API requests require a same-origin path');
+  const url = new URL(path, 'https://mtc.invalid');
+  const family = /^\/(internal|self)\/v1(?:\/|$)|^\/(v1)(?:\/|$)/.exec(path);
+  const prefix = family?.[1] ? `/${family[1]}/v1` : family?.[2] ? '/v1' : undefined;
+  if (!prefix || !(url.pathname === prefix || url.pathname.startsWith(`${prefix}/`))) throw new Error('API path escaped its scope');
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  if (prefix === '/internal/v1') {
+    headers.delete('Authorization');
+    return { ...init, headers, credentials: 'same-origin', redirect: 'error' };
+  }
+  headers.set('Authorization', `Bearer ${credential}`);
+  return { ...init, headers };
+}
+
 export async function api<T>(
   path: string,
   credential: string,
   init: RequestInit = {},
 ): Promise<T> {
-  const response = await fetch(path, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${credential}`,
-      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-      ...init.headers,
-    },
-  });
+  const response = await fetch(path, apiRequestInit(path, credential, init));
   const requestId = responseRequestId(response);
   const text = await response.text();
   let body: T | { error?: { code?: string; message?: string; message_en?: string } } = {} as T;
@@ -161,10 +171,7 @@ export async function streamSse<T>(
   onEvent: (message: SseMessage<T>) => void,
   onOpen?: () => void,
 ): Promise<void> {
-  const response = await fetch(path, {
-    headers: { Authorization: `Bearer ${credential}` },
-    signal,
-  });
+  const response = await fetch(path, apiRequestInit(path, credential, { signal }));
   if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status, undefined, responseRequestId(response));
   if (!response.body) throw new Error('浏览器不支持流式响应');
   onOpen?.();

@@ -1,4 +1,4 @@
-import { api, ApiError } from '../api.js';
+import { api, ApiError, apiRequestInit } from '../api.js';
 import type { OperatorUiApiRequestV1, OperatorUiApiStreamV1 } from '../../operator-ui-sdk/index.js';
 
 type SchemaObject = Record<string, unknown>;
@@ -110,11 +110,10 @@ export function createOperatorApiBridge(credential: string, tenantExternalId: st
   }
   async function requestApiStream(request: OperatorUiApiRequestV1): Promise<OperatorUiApiStreamV1> {
     const { path, init } = await prepare(request);
-    const response = await fetch(path, { ...init, headers: {
-      Authorization: `Bearer ${credential}`,
+    const response = await fetch(path, apiRequestInit(path, credential, { ...init, headers: {
       Accept: 'text/event-stream',
       ...(init.body === undefined ? {} : { 'Content-Type': 'application/json' }),
-    } });
+    } }));
     const id = response.headers.get('x-mtc-request-id');
     const requestId = id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id : undefined;
     if (!response.ok) {

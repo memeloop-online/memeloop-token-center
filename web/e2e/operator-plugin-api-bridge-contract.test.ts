@@ -20,7 +20,7 @@ test('plugin bridge pins authentication, tenant, transport and abort signal', as
     });
     assert.deepEqual(result, { ok: true });
     assert.equal(observed!.path, '/internal/v1/resources?tenant_external_id=active-tenant&limit=2');
-    assert.equal((observed!.init.headers as Record<string, string>).Authorization, 'Bearer host-secret');
+    assert.equal(new Headers(observed!.init.headers).has('Authorization'), false);
     assert.deepEqual(JSON.parse(String(observed!.init.body)), { tenant_external_id: 'active-tenant', value: 3 });
     assert.equal(observed!.init.signal, controller.signal);
     assert.equal(observed!.init.redirect, 'error');
@@ -171,7 +171,7 @@ test('stream bridge shares tenant/auth validation and preserves native backpress
     assert.equal(pulls, 0, 'bridge must not eagerly read or buffer the stream');
     assert.equal(result.requestId, '00000000-0000-4000-8000-000000000001');
     assert.equal(observed!.path, '/internal/v1/inference/responses?tenant_external_id=selected');
-    assert.equal((observed!.init.headers as Record<string, string>).Authorization, 'Bearer host-secret');
+    assert.equal(new Headers(observed!.init.headers).has('Authorization'), false);
     assert.equal(observed!.init.signal, controller.signal);
     assert.equal(observed!.init.redirect, 'error');
     assert.equal(observed!.init.credentials, 'same-origin');

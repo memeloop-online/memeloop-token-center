@@ -4,6 +4,7 @@ import test from 'node:test';
 
 import {
   appHref,
+  configureAppRouting,
   isSameAppLocation,
   operatorRouteKeys,
   portalRouteKeys,
@@ -83,3 +84,21 @@ test('application shell preserves native links and provides modal mobile navigat
 
 // Drawer isolation, cleanup, focus containment and live-update stability are
 // exercised through the real DOM in request-lifecycle-browser-contract.test.ts.
+
+
+test('the configured operator origin keeps query navigation and history at root while other origins retain portal', () => {
+  try {
+    configureAppRouting('https://operator.example.test', 'https://operator.example.test');
+    assert.deepEqual(readAppLocation(new URL('https://operator.example.test/?view=sessions')), { surface: 'operator', route: 'sessions' });
+    assert.equal(appHref('operator', 'requests'), '/?view=requests');
+    const href = appHref('operator', 'proxy-groups', { accountId: 'synthetic-account', tenant: 'synthetic-tenant' });
+    assert.equal(href, '/?view=proxy-groups&account=synthetic-account&tenant=synthetic-tenant');
+    assert.deepEqual(readAppLocation(new URL(href, 'https://operator.example.test')), { surface: 'operator', route: 'proxy-groups', context: { accountId: 'synthetic-account', tenant: 'synthetic-tenant' } });
+    configureAppRouting('https://operator.example.test', 'https://portal.example.test');
+    assert.deepEqual(readAppLocation(new URL('https://portal.example.test/?view=sessions')), { surface: 'portal', route: 'sessions' });
+    assert.equal(appHref('portal', 'sessions'), '/portal?view=sessions');
+    for (const origin of ['https://operator.example.test/path', 'https://operator.example.test/?view=providers', 'https://user@operator.example.test']) {
+      assert.throws(() => configureAppRouting(origin, 'https://operator.example.test'));
+    }
+  } finally { configureAppRouting('https://operator.example.test', 'https://portal.example.test'); }
+});

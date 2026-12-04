@@ -62,8 +62,17 @@ export function isPluginRouteKey(value: string): value is PluginRouteKey {
   return pluginRoutePattern.test(value);
 }
 
+let operatorAtRoot = false;
+
+/** Initialize from the server's non-secret origin configuration before mounting navigation. */
+export function configureAppRouting(operatorOrigin: string, currentOrigin: string): void {
+  const configured = new URL(operatorOrigin);
+  if (!['https:', 'http:'].includes(configured.protocol) || configured.origin !== operatorOrigin) throw new Error('Invalid operator origin');
+  operatorAtRoot = configured.origin === currentOrigin;
+}
+
 export function surfaceFromPathname(pathname: string): AppSurface {
-  return pathname === '/operator' || pathname.startsWith('/operator/') ? 'operator' : 'portal';
+  return (operatorAtRoot && pathname === '/') || pathname === '/operator' || pathname.startsWith('/operator/') ? 'operator' : 'portal';
 }
 
 export function readAppLocation(url: Pick<URL, 'pathname' | 'searchParams'>): AppLocation {
@@ -77,13 +86,14 @@ export function readAppLocation(url: Pick<URL, 'pathname' | 'searchParams'>): Ap
 }
 
 /**
- * The Rust server currently exposes exact `/portal` and `/operator` document
- * routes. A `view` query keeps refresh and deep-link behavior real without
- * requiring a catch-all route or leaking any credential into browser history.
+ * The configured operator origin uses `/`; other origins retain portal routes.
+ * A `view` query preserves refresh and deep links without placing authentication
+ * data in browser history.
  */
 export function appHref(surface: AppSurface, route: AppRouteKey, context: ProxyGroupNavigationContext = {}): string {
   if (!routeSets[surface].has(route) && !(surface === 'operator' && isPluginRouteKey(route))) throw new Error(`${route} is not a ${surface} route`);
-  return withProxyGroupNavigationContext(`/${surface}?${new URLSearchParams({ view: route }).toString()}`, context);
+  const path = surface === 'operator' && operatorAtRoot ? '/' : `/${surface}`;
+  return withProxyGroupNavigationContext(`${path}?${new URLSearchParams({ view: route }).toString()}`, context);
 }
 
 export function isSameAppLocation(left: AppLocation, right: AppLocation): boolean {
