@@ -4653,9 +4653,56 @@ async fn original_bodies_recover_after_object_storage_outage(streaming: bool) {
     );
     std::fs::remove_file(&fixture.archive_path).unwrap();
     std::fs::create_dir_all(&fixture.archive_path).unwrap();
+    drain_completed_response_archive(&fixture).await;
+    // This gateway-only fixture has no reaper process. Consume only genuine
+    // receipts for this request through the same verified replay entry point.
+    let key = fixture
+        .state
+        .db
+        .authenticate_key(&fixture.key, fixture.state.config.key_pepper.as_bytes())
+        .await
+        .unwrap();
+    let reservation_id: String = sqlx::query_scalar(
+        "SELECT reservation_id FROM request_records WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(request_id.to_string())
+    .bind(key.tenant_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for receipt_key in fixture.state.archive.source_recovery_keys().await.unwrap() {
+        let receipt = fixture
+            .state
+            .archive
+            .read_source_recovery(&receipt_key)
+            .await
+            .unwrap();
+        if receipt.request_id != request_id {
+            continue;
+        }
+        assert_eq!(receipt.tenant_id, key.tenant_id);
+        assert_eq!(receipt.reservation_id.to_string(), reservation_id);
+        let expected = match receipt.response {
+            Some(crate::response_archive_spool::CaptureTarget::Response) => {
+                original_response.as_bytes().to_vec()
+            }
+            None => serde_json::to_vec(&original_request).unwrap(),
+            _ => panic!("unexpected recovery target for this original"),
+        };
+        assert_eq!(receipt.object.size_bytes, expected.len() as u64);
+        assert_eq!(
+            receipt.object.blake3_digest,
+            blake3::hash(&expected).to_hex().to_string()
+        );
+        fixture
+            .state
+            .db
+            .replay_source_receipt(&receipt_key)
+            .await
+            .unwrap();
+    }
     cancellation::assert_original_response(&fixture, request_id, original_response.as_bytes())
         .await;
-    drain_completed_response_archive(&fixture).await;
     let refs = fixture
         .state
         .db
