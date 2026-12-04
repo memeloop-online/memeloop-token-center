@@ -206,7 +206,7 @@ async fn lookup_until(
             (slot.clone(), false)
         } else {
             while directory.entries.len() >= MAX_KEYS {
-                let victim = releasable(&directory).ok_or(())?;
+                let victim = releasable(&directory, false).ok_or(())?;
                 directory.entries.remove(&victim);
             }
             let slot = Slot::pending();
@@ -224,12 +224,12 @@ async fn lookup_until(
     cache.changed.notify_one();
     slot.wait().await
 }
-fn releasable(directory: &Directory) -> Option<Key> {
+fn releasable(directory: &Directory, for_memory: bool) -> Option<Key> {
     directory.entries.iter().find_map(|(key, slot)| {
         let free = match &*slot.outcome.lock().unwrap() {
             Outcome::Pending => false,
             Outcome::Ready(bytes) => Arc::strong_count(slot) == 1 && Arc::strong_count(bytes) == 1,
-            _ => true,
+            _ => !for_memory,
         };
         free.then(|| key.clone())
     })
@@ -260,7 +260,7 @@ async fn dispatch(cache: &'static Cache) {
                     if directory.running > 0 {
                         break;
                     }
-                    let Some(victim) = releasable(&directory) else {
+                    let Some(victim) = releasable(&directory, true) else {
                         break;
                     };
                     directory.entries.remove(&victim);
@@ -627,6 +627,16 @@ mod tests {
             );
             owners.push(bytes);
         }
+        let absent = Slot::pending();
+        *absent.outcome.lock().unwrap() = Outcome::StableIdentity;
+        cache.directory.lock().unwrap().entries.insert(
+            Key {
+                root: root.path().to_owned(),
+                path: "absence".into(),
+                generation: "fixture".into(),
+            },
+            absent,
+        );
         assert!(
             get_in(cache, root.path(), "assets/app-1234abcd.js")
                 .await
@@ -634,7 +644,7 @@ mod tests {
         );
         assert_eq!(cache.validations.load(Ordering::Relaxed), 0);
         assert_eq!(cache.memory.load(Ordering::Acquire), 5 * MAX_GZIP);
-        assert_eq!(cache.directory.lock().unwrap().entries.len(), 6);
+        assert_eq!(cache.directory.lock().unwrap().entries.len(), 7);
         drop(owners);
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let verified = get_in(cache, root.path(), "assets/app-1234abcd.js")
@@ -645,7 +655,17 @@ mod tests {
             cache.memory.load(Ordering::Acquire),
             4 * MAX_GZIP + verified.bytes.len()
         );
-        assert_eq!(cache.directory.lock().unwrap().entries.len(), 5);
+        assert_eq!(cache.directory.lock().unwrap().entries.len(), 6);
+        assert!(
+            cache
+                .directory
+                .lock()
+                .unwrap()
+                .entries
+                .keys()
+                .any(|key| key.path == "absence"),
+            "zero-byte stable absence is not a victim for working-memory pressure"
+        );
     }
     #[tokio::test]
     async fn cancelled_waiter_keeps_one_detached_validation_and_all_weights() {
