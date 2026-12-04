@@ -1,0 +1,9 @@
+.mtc-page-header { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 16px; min-width: 0; }
+.mtc-page-header-back { flex: 0 0 auto; }
+.mtc-page-header-copy { flex: 1 1 160px; min-width: 0; }
+.mtc-page-header-copy > :is(h1, h2, h3) { margin: 0; font-family: inherit; font-size: 22px; font-weight: 600; overflow-wrap: anywhere; }
+.mtc-page-header-description { margin: 8px 0 0; line-height: 1.6; overflow-wrap: anywhere; }
+.mtc-page-header-actions { display: flex; flex: 0 1 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; margin-inline-start: auto; }
+@media (max-width: 600px) {
+  .mtc-page-header-actions { flex-basis: 100%; margin-inline-start: 0; justify-content: flex-start; }
+}

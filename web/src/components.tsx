@@ -5,7 +5,7 @@ import type { RequestView, StatsBucket } from './types.js';
 import { useI18n } from './i18n.js';
 import { formatCurrency, formatCurrencyDisplay, formatDurationDisplay, formatMetricDisplay, formatMetricNumber, formatMilliseconds, formatNumber } from './format.js';
 import { useAnchoredPopover } from './useAnchoredPopover.js';
-import { DetailTooltip } from './design-system';
+import { Button, DetailTooltip, PageHeader } from './design-system';
 import { RequestStatus } from './RequestStatus';
 import { unnamedSessionName } from './sessionTitles.js';
 import { averageRequestOutputTps, generationRequestOutputTps, nonCachedRequestInput, requestCostCopy, requestCredentialLabel, requestDisplayedCost, requestDurationTooltip, requestFailed, requestIsPending, requestSettlementPending, requestUsageCopy, requestUsageIsActual } from './requestTablePresentation';
@@ -473,9 +473,9 @@ export function DrawerFrame({
   }, []);
   return <div className="drawer-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) onCloseRef.current(); }}>
     <aside className="drawer" ref={drawerRef} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
-      <button className="close" type="button" onClick={() => onCloseRef.current()} aria-label={t('common.close')}>×</button>
-      <span className="eyebrow">{eyebrow}</span>
-      <h2 id={titleId}>{title}</h2>
+      <PageHeader title={title} eyebrow={eyebrow} headingId={titleId} back={
+        <Button className="close" appearance="subtle" onClick={() => onCloseRef.current()}>{t('common.close')}</Button>
+      } />
       <div ref={setPortalMountNode} className="drawer-owned-portals" />
       {portalMountNode && <PortalMountNodeProvider value={portalMountNode}>{children}</PortalMountNodeProvider>}
     </aside>

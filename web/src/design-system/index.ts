@@ -1,3 +1,5 @@
+export { PageHeader } from './PageHeader';
+export type { PageHeaderProps } from './PageHeader';
 export { MtcFluentProvider } from './MtcFluentProvider';
 export { LoadingProgress, LoadingState, PageLoadingRegion } from './loading';
 export type { LoadingLevel, LoadingVariant } from './loading';

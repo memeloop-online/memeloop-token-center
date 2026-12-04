@@ -13,8 +13,6 @@
 .create-journey[data-open='true'] { width: 100%; }
 .create-journey { background: transparent; border: 0; border-radius: 0; box-shadow: none; }
 .management-layout:has(> .create-journey) > article:not(.create-journey) { background: transparent; border: 0; border-radius: 0; box-shadow: none; padding-inline: 0; }
-.journey-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
-.journey-heading h2 { font-family: inherit; font-size: 22px; font-weight: 600; margin: 0; }
 .create-journey > [hidden] { display: none; }
 .create-journey .create-resource-body { padding-inline: 0; }
 .create-journey-description { font-size: 14px; line-height: 1.6; }

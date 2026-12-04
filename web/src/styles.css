@@ -358,15 +358,6 @@ td code {
 .drawer:focus {
   outline:none
 }
-.drawer .close {
-  color:#9ab;
-  background:0 0;
-  border:0;
-  font-size:26px;
-  position:absolute;
-  top:16px;
-  right:18px
-}
 .drawer pre {
   white-space:pre-wrap;
   word-break:break-word;
