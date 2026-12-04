@@ -1,0 +1,117 @@
+// Synthetic, process-local protocol fixture. Never use this IdP outside E2E.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { createServer } from 'node:https';
+import { join } from 'node:path';
+
+export const fixtureSubject = 'synthetic-operator-subject';
+const clientId = 'synthetic-operator-client';
+const clientSecret = 'synthetic-operator-client-secret';
+const opaque = () => randomBytes(32).toString('base64url');
+const encoded = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+const sha256 = value => createHash('sha256').update(value).digest('base64url');
+const listen = (server, port) => new Promise((resolve, reject) => {
+  server.once('error', reject); server.listen(port, '127.0.0.1', resolve);
+});
+const close = server => new Promise(resolve => {
+  server.close(resolve); server.closeAllConnections();
+});
+
+export async function startOidcHttpsFixture({ directory, controlPort, operatorPort = 41741, issuerPort = 41742 }) {
+  // Host cookies ignore ports: localhost and 127.0.0.1 intentionally differ.
+  const origin = `https://localhost:${operatorPort}`;
+  const issuer = `https://127.0.0.1:${issuerPort}/`;
+  const callback = `${origin}/operator/auth/callback`;
+  const tlsDirectory = join(directory, 'oidc-tls');
+  const chromiumHome = join(tlsDirectory, 'chromium-home');
+  const nss = join(chromiumHome, '.pki', 'nssdb');
+  mkdirSync(nss, { recursive: true, mode: 0o700 });
+  const ca = join(tlsDirectory, 'ca.pem');
+  const caKey = join(tlsDirectory, 'ca.key');
+  const leafKey = join(tlsDirectory, 'leaf.key');
+  const leaf = join(tlsDirectory, 'leaf.pem');
+  const csr = join(tlsDirectory, 'leaf.csr');
+  const extensions = join(tlsDirectory, 'leaf.ext');
+  const run = (command, args) => execFileSync(command, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  run('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=MTC synthetic E2E CA', '-keyout', caKey, '-out', ca]);
+  run('openssl', ['req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost', '-keyout', leafKey, '-out', csr]);
+  writeFileSync(extensions, 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n', { mode: 0o600 });
+  run('openssl', ['x509', '-req', '-in', csr, '-CA', ca, '-CAkey', caKey, '-CAcreateserial', '-days', '1', '-extfile', extensions, '-out', leaf]);
+  // A private NSS HOME scopes Chromium trust to this fixture, not the runner user.
+  run('certutil', ['-N', '--empty-password', '-d', `sql:${nss}`]);
+  run('certutil', ['-A', '-d', `sql:${nss}`, '-n', 'MTC synthetic E2E CA', '-t', 'C,,', '-i', ca]);
+  const tls = { key: readFileSync(leafKey), cert: readFileSync(leaf) };
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'synthetic-key', use: 'sig', alg: 'RS256' };
+  const codes = new Map();
+  const receipts = [];
+  const json = (response, status, value) => {
+    response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    response.end(JSON.stringify(value));
+  };
+  const idp = createServer(tls, async (request, response) => {
+    try {
+      const url = new URL(request.url, issuer);
+      receipts.push({ path: url.pathname, method: request.method });
+      if (request.method === 'GET' && url.pathname === '/.well-known/openid-configuration') {
+        return json(response, 200, { issuer, authorization_endpoint: `${issuer}authorize`, token_endpoint: `${issuer}token`, jwks_uri: `${issuer}jwks`, response_types_supported: ['code'], subject_types_supported: ['public'], id_token_signing_alg_values_supported: ['RS256'], code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['client_secret_basic'] });
+      }
+      if (request.method === 'GET' && url.pathname === '/jwks') return json(response, 200, { keys: [jwk] });
+      if (request.method === 'GET' && url.pathname === '/authorize') {
+        const p = url.searchParams;
+        assert.equal(p.get('client_id'), clientId); assert.equal(p.get('redirect_uri'), callback);
+        assert.equal(p.get('response_type'), 'code'); assert.equal(p.get('code_challenge_method'), 'S256');
+        assert.ok(p.get('scope')?.split(' ').includes('openid'));
+        assert.ok(p.get('state')); assert.ok(p.get('nonce')); assert.ok(p.get('code_challenge'));
+        const code = opaque();
+        codes.set(code, { nonce: p.get('nonce'), challenge: p.get('code_challenge'), expires: Date.now() + 60_000 });
+        const target = new URL(callback); target.searchParams.set('code', code); target.searchParams.set('state', p.get('state'));
+        response.writeHead(302, { location: target.href, 'cache-control': 'no-store' }); return response.end();
+      }
+      if (request.method === 'POST' && url.pathname === '/token') {
+        const chunks = []; let size = 0;
+        for await (const chunk of request) { size += chunk.length; assert.ok(size <= 8192); chunks.push(chunk); }
+        const p = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+        assert.equal(request.headers.authorization, `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`);
+        assert.equal(p.get('grant_type'), 'authorization_code'); assert.equal(p.get('redirect_uri'), callback);
+        const flow = codes.get(p.get('code')); codes.delete(p.get('code'));
+        assert.ok(flow && flow.expires > Date.now()); assert.equal(sha256(p.get('code_verifier') ?? ''), flow.challenge);
+        const now = Math.floor(Date.now() / 1000);
+        const claims = { iss: issuer, aud: clientId, sub: fixtureSubject, nonce: flow.nonce, iat: now, exp: now + 300 };
+        const unsigned = `${encoded({ alg: 'RS256', kid: jwk.kid, typ: 'JWT' })}.${encoded(claims)}`;
+        const idToken = `${unsigned}.${sign('RSA-SHA256', Buffer.from(unsigned), privateKey).toString('base64url')}`;
+        return json(response, 200, { token_type: 'Bearer', expires_in: 300, id_token: idToken, access_token: opaque() });
+      }
+      json(response, 404, { error: 'not_found' });
+    } catch { json(response, 400, { error: 'invalid_synthetic_oidc_request' }); }
+  });
+  const operator = createServer(tls, (request, response) => {
+    const proxy = httpRequest({ hostname: '127.0.0.1', port: controlPort, path: request.url, method: request.method, headers: request.headers }, upstream => {
+      response.writeHead(upstream.statusCode, upstream.headers); upstream.pipe(response);
+    });
+    proxy.on('error', () => { if (!response.headersSent) response.writeHead(502); response.end(); });
+    request.pipe(proxy);
+  });
+  await listen(idp, issuerPort);
+  try { await listen(operator, operatorPort); } catch (error) { await close(idp); throw error; }
+  return {
+    origin, issuer, chromiumHome, ca, receipts,
+    environment: { MTC_OPERATOR_ORIGIN: `${origin}/`, MTC_OPERATOR_OIDC_ISSUER: issuer, MTC_OPERATOR_OIDC_CLIENT_ID: clientId, MTC_OPERATOR_OIDC_CLIENT_SECRET: clientSecret, SSL_CERT_FILE: ca, NODE_EXTRA_CA_CERTS: ca },
+    async close() { await Promise.all([close(operator), close(idp)]); },
+  };
+}
+
+// This server-side setup credential never enters a browser context or report.
+export async function seedOidcIdentity({ controlOrigin, bootstrapToken, tenant }) {
+  const call = async (path, method, body) => {
+    const response = await fetch(`${controlOrigin}${path}`, { method, headers: { authorization: `Bearer ${bootstrapToken}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert.ok(response.ok, `synthetic identity setup ${method} ${path}: ${response.status}`);
+    return response.status === 204 ? undefined : response.json();
+  };
+  const principal = await call('/internal/v1/service-tokens', 'POST', { name: 'Synthetic OIDC tenant reader', tenant_external_id: tenant, scopes: ['requests:read', 'providers:read', 'plugins:read', 'schemas:read'] });
+  await call('/internal/v1/operator/identity-link', 'PUT', { subject: fixtureSubject, service_principal_id: principal.service_id });
+  return { subject: fixtureSubject, tenant };
+}

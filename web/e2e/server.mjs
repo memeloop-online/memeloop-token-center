@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
+import { startOidcHttpsFixture } from './support/oidc-https-fixture.mjs';
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repositoryRoot = resolve(webRoot, '..');
@@ -38,6 +39,7 @@ writeFileSync(join(configurablePlugin, 'plugin.json'), JSON.stringify({
   },
 }));
 let application;
+let oidcFixture;
 let stopping = false;
 let stopPromise;
 let comfySequence = 0;
@@ -347,6 +349,7 @@ function stop(exitCode = 0) {
       await waitForApplication(5_000);
     }
     await closingUpstream;
+    await oidcFixture?.close();
     rmSync(testDirectory, { recursive: true, force: true });
     process.exitCode = exitCode;
   })().catch((error) => {
@@ -361,7 +364,13 @@ upstream.on('error', (error) => {
   stop(1);
 });
 
-upstream.listen(mockPort, '127.0.0.1', () => {
+upstream.listen(mockPort, '127.0.0.1', async () => {
+  if (process.env.MTC_E2E_OIDC_FIXTURE === '1') {
+    try {
+      oidcFixture = await startOidcHttpsFixture({ directory: testDirectory, controlPort: Number(listenPort) });
+      process.send?.({ type: 'oidc-fixture', origin: oidcFixture.origin, issuer: oidcFixture.issuer, chromiumHome: oidcFixture.chromiumHome, ca: oidcFixture.ca });
+    } catch { process.stderr.write('synthetic OIDC HTTPS fixture initialization failed (requires openssl and certutil)\n'); await stop(1); return; }
+  }
   process.send?.({ type: 'mock-listening' });
   const prebuiltBinary = process.env.MTC_E2E_BINARY;
   application = spawn(
@@ -373,6 +382,7 @@ upstream.listen(mockPort, '127.0.0.1', () => {
       cwd: repositoryRoot,
       env: {
         ...process.env,
+        ...oidcFixture?.environment,
         MTC_LISTEN: `${listenHost}:${listenPort}`,
         MTC_DATABASE_URL: `sqlite://${join(testDirectory, 'browser.db')}?mode=rwc`,
         MTC_DATABASE_MAX_CONNECTIONS: '2',
