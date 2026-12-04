@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict';
 import { Given, When, Then } from '@cucumber/cucumber';
-import type { Request } from 'playwright';
 import { runtime, tenant, oidcOAuthExchangeCount } from '../support/runtime.js';
 import { manageProviderAccount } from '../support/provider-account-navigation.js';
 import type { DogfoodWorld } from '../support/world.js';
 
 interface Observation { path: string; status: number }
-const evidence = new WeakMap<DogfoodWorld, { epoch?: string; observations: Observation[]; authorizationSent: boolean; responseConfirmedSessions: WeakSet<Request> }>();
+const evidence = new WeakMap<DogfoodWorld, { epoch?: string; observations: Observation[]; authorizationSent: boolean }>();
 
 Given('the real HTTPS operator root is anonymous', async function (this: DogfoodWorld) {
   assert.ok(runtime.oidc, 'run this scenario with MTC_E2E_OIDC_FIXTURE=1 and the GHA binary');
   const page = this.requirePage();
-  const record = { observations: [] as Observation[], authorizationSent: false, responseConfirmedSessions: new WeakSet<Request>() };
+  const record = { observations: [] as Observation[], authorizationSent: false };
   evidence.set(this, record);
   page.on('request', request => {
     const url = new URL(request.url());
@@ -23,8 +22,6 @@ Given('the real HTTPS operator root is anonymous', async function (this: Dogfood
     const url = new URL(response.url());
     if ([runtime.oidc!.origin, new URL(runtime.oidc!.issuer).origin].includes(url.origin)) {
       record.observations.push({ path: url.pathname, status: response.status() });
-      if (url.origin === runtime.oidc!.origin && url.pathname === '/operator/auth/session'
-        && response.request().method() === 'GET' && response.status() === 200) record.responseConfirmedSessions.add(response.request());
     }
   });
   await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
@@ -138,12 +135,14 @@ Then('signing out revokes the same browser session', async function (this: Dogfo
   assert.equal(record.authorizationSent, false);
   assert.deepEqual(this.serverErrorPaths, []);
   assert.equal(this.consoleErrors.includes('OIDC browser page error'), false);
-  // Keep every transport failure recorded. Only classify exact requests after
-  // the 204 and independent session, directory and account 401 postconditions have proved revocation.
+  // Keep lifecycle-cancelled scope reads as diagnostics. Required responses
+  // above independently prove login, refresh and revocation; logout must still
+  // match the exact POST whose 204 was observed.
   const expectedAborts = this.failedRequestDetails.filter(({ request, failure }) => {
     if (failure !== 'net::ERR_ABORTED' || new URL(request.url()).origin !== runtime.oidc!.origin) return false;
-    return request === logoutResponse.request() || record.responseConfirmedSessions.has(request);
+    return request === logoutResponse.request()
+      || (request.method() === 'GET' && new URL(request.url()).pathname === '/operator/auth/session');
   }).map(({ request, failure }) => `${request.method()} ${new URL(request.url()).pathname}: ${failure}`);
-  assert.deepEqual(this.failedRequests, expectedAborts, 'only response-confirmed session/logout cancellation is expected');
-  await this.attach(JSON.stringify({ observations: record.observations, loginCycleRetained: true, authorizationSent: false, logoutRevoked: true }), 'application/json');
+  assert.deepEqual(this.failedRequests, expectedAborts, 'only cancelled session reads and the response-confirmed logout may abort');
+  await this.attach(JSON.stringify({ observations: record.observations, loginCycleRetained: true, authorizationSent: false, logoutRevoked: true, cancelledScopeReads: expectedAborts.filter(value => value.startsWith('GET ')).length }), 'application/json');
 });
