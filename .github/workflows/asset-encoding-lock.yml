@@ -31,6 +31,29 @@ jobs:
       - name: Resolve only missing dependency through ordinary Cargo check
         id: compile
         run: cargo check --bin memeloop-token-center
+      - name: Preserve existing lock graph while adding only compression closure
+        run: |
+          cp Cargo.lock /tmp/asset-encoding-cargo-resolved.lock
+          python3 - <<'PYLOCK'
+          import pathlib, re, tomllib
+          original=pathlib.Path('/tmp/asset-encoding-original.lock').read_text()
+          resolved=pathlib.Path('Cargo.lock').read_text()
+          old=tomllib.loads(original)['package']
+          keys={(p['name'],p['version']) for p in old}
+          additions=[]
+          for block in re.split(r'(?=^\[\[package\]\]$)',resolved,flags=re.M)[1:]:
+              package=tomllib.loads(block)['package'][0]
+              if (package['name'],package['version']) not in keys:
+                  assert package['name'] in {'flate2','miniz_oxide','simd-adler32'}, package['name']
+                  additions.append(block.rstrip())
+          assert len(additions)==3
+          original=original.replace(' "miniz_oxide",',' "miniz_oxide 0.8.9",')
+          start=original.index('name = "memeloop-token-center"')
+          deps=original.index('dependencies = [',start)+len('dependencies = [')
+          original=original[:deps]+'\n "flate2",'+original[deps:]
+          pathlib.Path('Cargo.lock').write_text(original.rstrip()+'\n\n'+'\n\n'.join(additions)+'\n')
+          PYLOCK
+          cargo check --locked --bin memeloop-token-center
       - name: Audit and retain minimal lock delta
         if: always()
         run: |
