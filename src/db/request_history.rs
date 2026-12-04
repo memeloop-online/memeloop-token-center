@@ -1,3 +1,5 @@
+#[path = "../request_history/delivery_pool.rs"]
+mod delivery_pool;
 mod activation;
 mod bootstrap;
 use super::*;

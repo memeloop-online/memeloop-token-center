@@ -172,6 +172,7 @@ async fn initialize_postgres_connection(
 ) -> Result<(), sqlx::Error> {
     let (statement, lock, idle) = match profile {
         ConnectionProfile::Serve => ("0", "0", "30000"),
+        ConnectionProfile::ConversationProjector => ("10000", "1000", "15000"),
         ConnectionProfile::Migration => ("900000", "60000", "300000"),
     };
     sqlx::query("SELECT set_config('application_name', CASE WHEN current_setting('application_name') = '' THEN $1 ELSE current_setting('application_name') END, false), set_config('statement_timeout', $2, false), set_config('lock_timeout', $3, false), set_config('idle_in_transaction_session_timeout', $4, false), set_config('client_connection_check_interval', '1000', false)")
@@ -203,6 +204,7 @@ async fn wait_for_initial_postgres_connection(pool: &AnyPool) -> Result<(), sqlx
 enum ConnectionProfile {
     Serve,
     Migration,
+    ConversationProjector,
 }
 
 pub(crate) use billing::validate_entitlement_operation;
@@ -644,6 +646,18 @@ impl Database {
             .await
     }
 
+    pub(crate) async fn connect_for_conversation_projector(
+        database_url: &str,
+        maximum_connections: u32,
+    ) -> Result<Self, sqlx::Error> {
+        Self::connect_with_profile(
+            database_url,
+            maximum_connections,
+            ConnectionProfile::ConversationProjector,
+        )
+        .await
+    }
+
     pub async fn connect_for_migration(
         database_url: &str,
         maximum_connections: u32,
@@ -680,6 +694,7 @@ impl Database {
         let diagnostics = request_pool::PoolDiagnostics::new(match profile {
             ConnectionProfile::Serve => "serve",
             ConnectionProfile::Migration => "migration",
+            ConnectionProfile::ConversationProjector => "conversation_projector",
         });
         let initialization_diagnostics = diagnostics.clone();
         let release_diagnostics = diagnostics.clone();
@@ -763,6 +778,7 @@ impl Database {
             pool_role: match profile {
                 ConnectionProfile::Serve => "serve",
                 ConnectionProfile::Migration => "migration",
+                ConnectionProfile::ConversationProjector => "conversation_projector",
             },
             backend,
             terminal_projection_enabled: false,

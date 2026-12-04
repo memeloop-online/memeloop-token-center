@@ -220,11 +220,21 @@ impl AppState {
     }
 
     async fn initialize_with_background(
-        config: Config,
+        mut config: Config,
         background: bool,
         runtime_role: Option<config::RuntimeRole>,
         legacy163_startup: bool,
     ) -> Result<Self, InitializationError> {
+        let projector = runtime_role == Some(config::RuntimeRole::ConversationProjector);
+        let background = background && !projector;
+        if projector {
+            // Runtime roles validate the existing schema; migrations belong to
+            // the separately authorized maintenance process.
+            config.run_migrations_on_start = false;
+            config.database_max_connections = config.database_max_connections.min(4);
+            config.database_aux_pool_max_connections =
+                config.database_aux_pool_max_connections.min(1);
+        }
         let transport_proxy_groups = db::TransportProxyGroups::parse(
             &config.transport_proxy_groups,
             config.key_pepper.as_bytes(),
@@ -255,15 +265,24 @@ impl AppState {
                 .map_err(|error| InitializationError::Database(error.into()))?;
             migration_db.close().await;
         }
-        let db = Database::connect_with_max(&config.database_url, config.database_max_connections)
+        let db = if projector {
+            Database::connect_for_conversation_projector(
+                &config.database_url,
+                config.database_max_connections,
+            )
             .await
-            .map_err(|error| InitializationError::Database(error.into()))?
-            .with_terminal_projection_enabled(config.terminal_projection_enabled)
-            .with_auxiliary_pool_max_connections(config.database_aux_pool_max_connections);
+        } else {
+            Database::connect_with_max(&config.database_url, config.database_max_connections).await
+        }
+        .map_err(|error| InitializationError::Database(error.into()))?
+        .with_terminal_projection_enabled(config.terminal_projection_enabled)
+        .with_auxiliary_pool_max_connections(config.database_aux_pool_max_connections);
         let roles = match runtime_role {
             Some(config::RuntimeRole::Gateway) => vec![db::capability::CapabilityRole::Gateway],
             Some(config::RuntimeRole::Control) => vec![db::capability::CapabilityRole::Control],
-            Some(config::RuntimeRole::Worker) => vec![db::capability::CapabilityRole::Worker],
+            Some(config::RuntimeRole::Worker | config::RuntimeRole::ConversationProjector) => {
+                vec![db::capability::CapabilityRole::Worker]
+            }
             Some(config::RuntimeRole::All) => vec![
                 db::capability::CapabilityRole::Gateway,
                 db::capability::CapabilityRole::Control,
@@ -339,8 +358,15 @@ impl AppState {
             archive.clone(),
             background,
         );
-        let plugins = PluginRuntime::load(config.plugin_dir.as_deref(), db.clone())
-            .map_err(|_| InitializationError::Plugin)?;
+        // The projector consumes durable canonical receipts, not application
+        // plugins. A separate process owns plugin activation and refresh.
+        let plugin_dir = if projector {
+            None
+        } else {
+            config.plugin_dir.as_deref()
+        };
+        let plugins =
+            PluginRuntime::load(plugin_dir, db.clone()).map_err(|_| InitializationError::Plugin)?;
         plugins
             .validate_stored_configurations()
             .await
@@ -351,7 +377,11 @@ impl AppState {
             .map_err(|_| InitializationError::Plugin)?;
 
         #[cfg(feature = "experimental-plugin-revisions")]
-        let application_plugins = match config.plugin_inventory_file.as_deref() {
+        let application_plugins = match if projector {
+            None
+        } else {
+            config.plugin_inventory_file.as_deref()
+        } {
             Some(path) => {
                 if !std::path::Path::new(path).is_absolute() {
                     return Err(InitializationError::Plugin);

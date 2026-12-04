@@ -457,6 +457,9 @@ async fn run() -> Result<(), &'static str> {
                             startup.install(api::router_for_role(state.clone(), role));
                             #[cfg(feature = "experimental-plugin-revisions")]
                             let refresh = async {
+                                if role == RuntimeRole::ConversationProjector {
+                                    std::future::pending::<()>().await;
+                                }
                                 let mut ticks =
                                     tokio::time::interval(std::time::Duration::from_secs(5));
                                 ticks.set_missed_tick_behavior(
