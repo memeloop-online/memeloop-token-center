@@ -26,6 +26,13 @@ pub(super) async fn authenticate(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<AuthenticatedService, AppError> {
+    Ok(authenticate_context(headers, state).await?.0)
+}
+
+pub(super) async fn authenticate_context(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<(AuthenticatedService, Uuid), AppError> {
     let config = AuthentikOperator::configured().ok_or(AppError::Unauthorized)?;
     if !browser_request(headers, &config.origin.origin().ascii_serialization())
         || !state
@@ -34,7 +41,7 @@ pub(super) async fn authenticate(
     {
         return Err(AppError::Unauthorized);
     }
-    oidc::authenticate(headers, state, &config).await
+    oidc::authenticate_context(headers, state, &config).await
 }
 
 pub(super) fn operator_origin() -> Option<url::Url> {

@@ -75,26 +75,52 @@ pub(super) async fn list_tenants(
     headers: HeaderMap,
     Query(query): Query<TenantListQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    let service = require_service(&headers, &state, "requests:read").await?;
-    if let Some(scoped_tenant) = service.tenant_external_id {
+    let (service, epoch) = if !headers.contains_key(axum::http::header::AUTHORIZATION)
+        && state.operator_browser_auth
+    {
+        let (service, epoch) =
+            super::operator_identity::authenticate_context(&headers, &state).await?;
+        if !service.allows("requests:read") {
+            return Err(AppError::Forbidden);
+        }
+        (service, Some(epoch))
+    } else {
+        (
+            require_service(&headers, &state, "requests:read").await?,
+            None,
+        )
+    };
+    let tenants = if let Some(scoped_tenant) = service.tenant_external_id {
         let visible = query
             .after_external_id
             .as_deref()
             .is_none_or(|after| scoped_tenant.as_str() > after);
-        return Ok(Json(if visible {
+        if visible {
             vec![crate::model::TenantView {
                 external_id: scoped_tenant,
             }]
         } else {
             Vec::new()
-        }));
-    }
-    Ok(Json(
+        }
+    } else {
         state
             .db
             .list_tenants_page(query.after_external_id.as_deref(), query.limit)
-            .await?,
-    ))
+            .await?
+    };
+    let mut response = Json(tenants).into_response();
+    if let Some(epoch) = epoch {
+        response.headers_mut().insert(
+            "x-mtc-operator-session-epoch",
+            axum::http::HeaderValue::from_str(&epoch.to_string())
+                .map_err(|_| AppError::internal("operator_session_epoch"))?,
+        );
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]

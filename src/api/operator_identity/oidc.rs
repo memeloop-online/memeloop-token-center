@@ -324,12 +324,13 @@ pub(in crate::api) async fn callback(
     set_cookie(&mut response, FLOW_COOKIE, "", 0, "Lax")?;
     Ok(response)
 }
-pub(super) async fn authenticate(
+pub(super) async fn authenticate_context(
     headers: &HeaderMap,
     state: &AppState,
     config: &OidcConfig,
-) -> Result<AuthenticatedService, AppError> {
-    Ok(validated_session(headers, state, config).await?.0)
+) -> Result<(AuthenticatedService, Uuid), AppError> {
+    let (identity, session) = validated_session(headers, state, config).await?;
+    Ok((identity, session.session_epoch))
 }
 
 async fn validated_session(
@@ -593,6 +594,29 @@ mod tests {
                 "human route {path}"
             );
         }
+        for path in [
+            "/internal/v1/tenants",
+            "/internal/v1/tenants?after_external_id=route-boundary&limit=1",
+        ] {
+            let response = app.clone().oneshot(browser("GET", path, "")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()["x-mtc-operator-session-epoch"],
+                session.session_epoch.to_string()
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let machine_directory = axum::http::Request::get("/internal/v1/tenants")
+            .header(header::AUTHORIZATION, format!("Bearer {}", principal.token))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(machine_directory).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            !response
+                .headers()
+                .contains_key("x-mtc-operator-session-epoch")
+        );
         for host in ["operator.example.test", "portal.example.test"] {
             let response = app
                 .clone()
