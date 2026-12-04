@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
-import { gzipRepresentation } from '../build/asset-encodings';
+import { gzipRepresentation } from '../build/asset-encodings.js';
 
 test('fingerprinted JS/CSS gzip decodes once to the exact source digest', () => {
   const source = Buffer.from('export const stable = true;\n'.repeat(1024));
