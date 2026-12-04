@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { resolve, join } from 'node:path';
 import type { Plugin } from 'vite';
 
 // Only the default Vite fingerprint namespace. HTML, maps and arbitrary public
@@ -23,21 +25,27 @@ export function assetEncodings(): Plugin {
     name: 'mtc-fingerprinted-asset-encodings',
     apply: 'build',
     enforce: 'post',
-    generateBundle(_, bundle) {
+    async writeBundle(output, bundle) {
+      // Vite can rewrite chunks after generateBundle (including preload
+      // dependency maps). Encode final written files, never earlier item.code.
+      if (!output.dir) return;
+      const directory = resolve(output.dir);
+      const internal = join(directory, encodingDirectory);
+      await mkdir(internal, { recursive: true });
       const entries: Record<string, NonNullable<ReturnType<typeof gzipRepresentation>>['entry']> = {};
       const emitted = new Set<string>();
       for (const item of Object.values(bundle)) {
-        const source = item.type === 'chunk' ? Buffer.from(item.code)
-          : typeof item.source === 'string' ? Buffer.from(item.source) : item.source;
+        if (!fingerprintedTextAsset.test(item.fileName)) continue;
+        const source = await readFile(join(directory, item.fileName));
         const result = gzipRepresentation(item.fileName, source);
         if (!result) continue;
         entries[item.fileName] = result.entry;
         if (!emitted.has(result.entry.representation)) {
-          this.emitFile({ type: 'asset', fileName: `${encodingDirectory}/${result.entry.representation}`, source: result.gzip });
+          await writeFile(join(internal, result.entry.representation), result.gzip);
           emitted.add(result.entry.representation);
         }
       }
-      this.emitFile({ type: 'asset', fileName: `${encodingDirectory}/manifest.json`, source: JSON.stringify({ version: 1, entries }) });
+      await writeFile(join(internal, 'manifest.json'), JSON.stringify({ version: 1, entries }));
     },
   };
 }
