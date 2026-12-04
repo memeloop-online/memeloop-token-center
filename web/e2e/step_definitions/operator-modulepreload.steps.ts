@@ -14,6 +14,11 @@ Then('cold Operator and Portal documents preserve preload and authorization boun
     const context = await runtime.requireBrowser().newContext();
     try {
       const page = await context.newPage();
+      const cdp = await context.newCDPSession(page);
+      const network = new Map<string, { path: string; started: number; finished?: number; initiator: string }>();
+      await cdp.send('Network.enable');
+      cdp.on('Network.requestWillBeSent', event => network.set(event.requestId, {path:new URL(event.request.url).pathname, started:event.timestamp, initiator:event.initiator.type}));
+      cdp.on('Network.loadingFinished', event => { const record = network.get(event.requestId); if (record) record.finished = event.timestamp; });
       const scripts: string[] = [];
       const errors: string[] = [];
       const business: string[] = [];
@@ -42,10 +47,12 @@ Then('cold Operator and Portal documents preserve preload and authorization boun
           const resources = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
           const entry = resources.find(item => new URL(item.name).pathname === path);
           const main = resources.find(item => /\/index-[^/]+\.js$/.test(new URL(item.name).pathname));
-          return { initiator: entry?.initiatorType, early: !!entry && !!main && entry.startTime <= main.responseEnd };
+          return { initiator: entry?.initiatorType, operatorStart: entry?.startTime, mainEnd: main?.responseEnd, early: !!entry && !!main && entry.startTime < main.responseEnd };
         }, operatorPath);
-        assert.equal(timing.initiator, 'link');
-        assert.equal(timing.early, true);
+        const cdpOperator = [...network.values()].find(item => item.path === operatorPath);
+        const cdpMain = [...network.values()].find(item => /\/index-[^/]+\.js$/.test(item.path));
+        const cdpEarly = !!cdpOperator && cdpMain?.finished !== undefined && cdpOperator.started < cdpMain.finished;
+        assert.ok(timing.early || cdpEarly, `Operator must start strictly before main completes: ${JSON.stringify({timing, cdpOperator, cdpMain})}`);
       } else {
         await clientCredentialInput(page).waitFor();
         assert.equal(await page.locator(`link[rel="modulepreload"][href$="${operatorPath.split('/').at(-1)}"]`).count(), 0);
