@@ -1,0 +1,63 @@
+name: final written Vite asset encoding contract
+on:
+  push:
+    branches: [diagnostic/web-asset-written-build-20261204]
+permissions:
+  contents: read
+concurrency:
+  group: asset-encoding-written-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  final-written-assets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+      - run: npm ci --ignore-scripts --no-audit
+      - run: npm run typecheck
+      - name: Exercise real dynamic-import and lazy-style postprocessing
+        run: node --import tsx --test e2e/asset-encodings-contract.test.ts
+      - run: npm run build
+      - name: Independently verify all representations in the actual application output
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs';
+          import { gzipSync, gunzipSync } from 'node:zlib';
+          import { createHash } from 'node:crypto';
+          const root='dist',internal=`${root}/mtc-internal-encodings`;
+          const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+          const manifest=JSON.parse(readFileSync(`${internal}/manifest.json`));
+          assert.equal(manifest.version,1);
+          const candidates=readdirSync(`${root}/assets`).map(name=>`assets/${name}`).filter(path=>/^assets\/[^/]+-[A-Za-z0-9_-]{8}\.(?:js|css)$/.test(path));
+          const expected=candidates.filter(path=>{const source=readFileSync(`${root}/${path}`);return gzipSync(source,{level:6}).length<source.length;}).sort();
+          assert.deepEqual(Object.keys(manifest.entries).sort(),expected);
+          assert.ok(expected.length>=96,`all real application representations required; observed ${expected.length}`);
+          const reports=[];
+          for(const path of expected){
+            const entry=manifest.entries[path],source=readFileSync(`${root}/${path}`),encoded=readFileSync(`${internal}/${entry.representation}`);
+            const observed={path,actualSourceLength:source.length,actualGzipLength:encoded.length,actualSourceSha256:sha(source),actualGzipSha256:sha(encoded),...entry};
+            assert.equal(source.length,entry.source_length,JSON.stringify(observed));assert.equal(encoded.length,entry.gzip_length,JSON.stringify(observed));
+            assert.equal(sha(source),entry.source_sha256,JSON.stringify(observed));assert.equal(sha(encoded),entry.gzip_sha256,JSON.stringify(observed));
+            assert.deepEqual(gunzipSync(encoded),source,path);reports.push(observed);
+          }
+          mkdirSync('e2e-artifacts/asset-written',{recursive:true});
+          writeFileSync('e2e-artifacts/asset-written/actual-application.json',JSON.stringify({productHead:'0838ca39715b5459e87f3d5a79391250a7f6bd9e',candidates:candidates.length,representations:reports.length,reports},null,2));
+          console.log(`Verified ${reports.length}/${candidates.length} profitable final-file gzip representations, all digests and one-decode byte equality`);
+          JS
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        if: always()
+        with:
+          name: asset-written-build-${{ github.sha }}
+          path: |
+            web/e2e-artifacts/asset-written/
+            web/dist/mtc-internal-encodings/manifest.json
+          if-no-files-found: error
