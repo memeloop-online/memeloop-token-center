@@ -2,6 +2,5 @@
 //! Only a dedicated sandbox worker may call these; a cleared environment and
 //! temporary cwd alone are NOT a filesystem/network isolation boundary.
 pub mod copilot;
-pub mod cursor;
 pub mod process;
 pub mod state;
