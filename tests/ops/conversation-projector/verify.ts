@@ -9,7 +9,20 @@ const control = client('http://127.0.0.1:18081', token);
 const gateway = client('http://127.0.0.1:18080', token);
 const nonce = randomUUID().replaceAll('-', '');
 const tenant = `projector-${nonce}`, model = `${tenant}-model`, session = `${tenant}-session`;
-const sql = (query: string) => execFileSync('docker', ['exec', '--env', `PGPASSWORD=${process.env.E2E_PG_PASSWORD}`, 'image-e2e-postgres', 'psql', '-U', 'token_center', '-d', 'token_center_test', '-Atc', query], { encoding: 'utf8' }).trim();
+const combined = process.env.E2E_COMBINED_HISTORY === '1';
+const sql = (query: string) => combined
+  ? execFileSync('psql', ['-h','127.0.0.1','-U','token_center','-d','token_center_test','-Atc',query], {encoding:'utf8',env:{...process.env,PGPASSWORD:process.env.E2E_PG_PASSWORD}}).trim()
+  : execFileSync('docker', ['exec', '--env', `PGPASSWORD=${process.env.E2E_PG_PASSWORD}`, 'image-e2e-postgres', 'psql', '-U', 'token_center', '-d', 'token_center_test', '-Atc', query], { encoding: 'utf8' }).trim();
+let delivery: ReturnType<typeof spawn> | undefined;
+function startDelivery() {
+  delivery = spawn(process.env.E2E_BINARY!, ['request-history','deliver-incremental','--enabled','--page-size','16'], {env:process.env,stdio:['ignore','inherit','inherit']});
+}
+async function stopDelivery() {
+  const active = delivery; assert(active);
+  active.kill('SIGINT');
+  await Promise.race([new Promise<void>((resolve,reject) => active.once('exit',code => code === 0 ? resolve() : reject(new Error(`delivery exit ${code}`)))), delay(35_000).then(() => {throw new Error('delivery shutdown deadline');})]);
+}
+
 const upstream = await control.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
 const route = await control.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
 await control.post(`/internal/v1/prices/USD/${model}`, { input_per_million: '0.01', output_per_million: '0.02' });
@@ -23,12 +36,14 @@ const turns = [
 ];
 const ids: string[] = [];
 const expectedAnswers: string[] = [];
+const expectedWires: Buffer[] = [];
 for (const messages of turns) {
   const response = await fetch('http://127.0.0.1:18080/v1/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${issued.key}`, 'content-type': 'application/json', 'x-mtc-conversation-id': session }, body: JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } }), signal: AbortSignal.timeout(60_000) });
   if (response.status !== 200) throw new Error(`synthetic gateway status ${response.status}: ${await response.text()}`);
   assert.equal(response.status, 200);
   const body = Buffer.from(await response.arrayBuffer());
   verifyStream(body);
+  expectedWires.push(body);
   expectedAnswers.push(decode(body).split(/\r?\n/).filter(line => line.startsWith('data: ') && line !== 'data: [DONE]').map(line => JSON.parse(line.slice(6))).flatMap(frame => (frame.choices ?? []).map((choice: any) => choice.delta?.content ?? '')).join(''));
   assert(expectedAnswers.at(-1)!.trim().length > 0);
   const id = response.headers.get('x-mtc-request-id')!;
@@ -78,10 +93,19 @@ try {
   const slowStatus = await (await fetch('http://127.0.0.1:19001/__slow__/status')).json();
   assert(slowEntered && smallCompletedWhileSlow, `small object must progress while selected slow object remains in flight: ${JSON.stringify({slowEntered,smallCompletedWhileSlow,slowStatus})}`);
   assert.equal(slowStatus.completed,1, 'slow real-object GET must finish exactly once');
+  if (combined) {
+    assert.equal(sql('SELECT mode FROM request_history_state WHERE id=1'),'clickhouse');
+    assert.equal(sql(`SELECT count(*) FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}') AND projected_at IS NOT NULL`),'2');
+    const beforeDelivery = object((await gateway.request('/self/v1/sessions?limit=100','GET',undefined,issued.key)).raw);
+    assert.equal(beforeDelivery.sessions.length,0,'installed ClickHouse reader must not see undelivered PG-only sessions');
+    startDelivery();
+  }
+
   let rows: any[] = [];
   let cluster = '';
   for (let attempt = 0; attempt < 60; attempt++) {
     assert.equal(projector?.exitCode, null);
+    if (combined) assert.equal(delivery?.exitCode,null);
     const listing = object((await gateway.request('/self/v1/sessions?limit=100', 'GET', undefined, issued.key)).raw);
     for (const entry of listing.sessions ?? []) {
       const detail = object((await gateway.request(`/self/v1/sessions/${segment(entry.session_id)}`, 'GET', undefined, issued.key)).raw);
@@ -115,6 +139,19 @@ try {
     const denied = await fetch(`http://127.0.0.1:18080${path}`, { headers: { authorization: `Bearer ${other.key}` } });
     assert([403,404].includes(denied.status));
   }
+  if (combined) {
+    const firstPath = `/self/v1/sessions/${segment(cluster)}/requests/${ids[0]}/context`;
+    let first: any;
+    for (let attempt=0;attempt<60;attempt++) {
+      first=object((await gateway.request(firstPath,'GET',undefined,issued.key)).raw);
+      if (first.response?.state==='ready') break;
+      await delay(1000);
+    }
+    assert.equal(first.session_id,cluster); assert.equal(first.request_id,ids[0]);
+    assert.equal(first.response?.state,'ready'); assert.equal(first.response.text,expectedAnswers[0]);
+    const denied=await fetch(`http://127.0.0.1:18080${firstPath}`,{headers:{authorization:`Bearer ${other.key}`}});
+    assert([403,404].includes(denied.status));
+  }
   const selected = rows.filter(row => ids.includes(row.request_id));
   assert.equal(selected.length, 2);
   assert.deepEqual([...selected].sort((a,b) => a.created_at - b.created_at || a.request_id.localeCompare(b.request_id)).map(row => row.request_id), ids);
@@ -122,6 +159,7 @@ try {
     for (const side of ['request', 'response']) {
       const archive = await gateway.request(`/self/v1/requests/${id}/archive/${side}`, 'GET', undefined, issued.key);
       assert.equal(archive.status, 200);
+      if (combined && side==='response') assert.deepEqual(archive.raw,expectedWires[ids.indexOf(id)],'raw response must retain the complete provider stream');
       const denied = await fetch(`http://127.0.0.1:18080/self/v1/requests/${id}/archive/${side}`, { headers: { authorization: `Bearer ${other.key}` } });
       assert([403,404].includes(denied.status));
     }
@@ -161,7 +199,24 @@ try {
   assert(!JSON.stringify(selected).includes('data:image/'), 'session listing must not embed image payload');
   const projectionSnapshot = () => sql(`SELECT request_id,projected_at,attempts FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}') ORDER BY request_id`);
   const before = projectionSnapshot();
+  const financialSnapshot = () => sql(`SELECT coalesce(string_agg(to_jsonb(l)::text,E'\n' ORDER BY l.id),'') FROM ledger_entries l WHERE l.source IN (SELECT reservation_id FROM request_records WHERE id IN ('${ids.join("','")}'))`);
+  const financialBefore = financialSnapshot();
+  if (combined) assert.equal(sql(`SELECT count(*) FROM ledger_entries WHERE kind='usage' AND source IN (SELECT reservation_id FROM request_records WHERE id IN ('${ids.join("','")}'))`),'2');
+
   await stop(); start(); await delay(6000); await stop();
+  if (combined) {
+    await stopDelivery(); startDelivery(); await delay(6000);
+    const listing=object((await gateway.request('/self/v1/sessions?limit=100','GET',undefined,issued.key)).raw);
+    const matching=listing.sessions.filter((entry:any)=>entry.session_id===cluster); assert.equal(matching.length,1);
+    const detail=object((await gateway.request(`/self/v1/sessions/${segment(cluster)}`,'GET',undefined,issued.key)).raw);
+    assert.equal(detail.requests.filter((row:any)=>ids.includes(row.request_id)).length,2);
+    for (const [index,id] of ids.entries()) {
+      const current=object((await gateway.request(`/self/v1/sessions/${segment(cluster)}/requests/${id}/context`,'GET',undefined,issued.key)).raw);
+      assert.equal(current.response.text,expectedAnswers[index]);
+    }
+    await stopDelivery();
+    assert.equal(financialSnapshot(),financialBefore,'delivery/restart changed financial receipts');
+  }
   assert.equal(projectionSnapshot(), before, 'restart must not reclaim completed receipts');
   assert.equal(laneSnapshot(), untouched, 'unrelated lanes changed');
   assert.equal(sql("SELECT count(*) FROM session_generated_titles WHERE attempts <> 0 OR state NOT IN ('pending','waiting_config')"), '0', 'title lane ran');
@@ -170,7 +225,8 @@ try {
   const prior = object((await gateway.request(semanticPath, 'GET', undefined, issued.key)).raw);
   assert.equal(prior.status, 'published');
   assert.equal(sql(`SELECT count(*) FROM conversation_observations WHERE request_id IN ('${ids.join("','")}')`), '2');
-  console.log(JSON.stringify({ contract: 'conversation-projector', requests: ids.length, broad_worker_processes: 0, paused_hot_path: 'passed', pg_projection: 'passed', archive_acl: 'passed', restart: 'idempotent', other_lanes: 'unchanged', clickhouse: 'not_exercised' }));
+  console.log(JSON.stringify({ contract: 'conversation-projector', requests: ids.length, broad_worker_processes: 0, paused_hot_path: 'passed', pg_projection: 'passed', archive_acl: 'passed', restart: 'idempotent', other_lanes: 'unchanged', clickhouse: combined ? 'installed_reader_hidden_before_delivery_visible_after' : 'not_exercised' }));
 } finally {
+  if (delivery?.exitCode === null) await stopDelivery();
   if (projector?.exitCode === null) await stop();
 }
