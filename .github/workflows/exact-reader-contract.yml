@@ -901,10 +901,17 @@ jobs:
           toolchain: 1.95.0
       - uses: ./.github/actions/checkout-plugin-examples
       - run: |
-          set -o pipefail
-          git rev-parse HEAD
-          cargo test --locked --lib db::request_pool::tests::postgres_paused_returning_stream_retains_transaction_until_drop_but_execute_commits -- --exact --nocapture 2>&1 | tee /tmp/pg-executor.log
-          grep -F '1 passed; 0 failed' /tmp/pg-executor.log
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 3e32106178d6b45a621e087ba1ae35de34fa2f42
+          test "$(git rev-parse 'HEAD^{tree}')" = e1722a5e5076f5b9cd02cc75e7bf68d694ff4ed2
+          : "${MTC_TEST_POSTGRES_URL:?temporary PostgreSQL fixture required}"
+          a=db::allocation::tests::sqlite_allocation_two_gateways_retry_share_history_and_restart
+          b=db::allocation::tests::postgres_allocation_two_gateways_retry_share_history_and_restart
+          cargo test --locked --lib --color never -- --exact "$a" "$b" --test-threads=1 2>&1 | tee "$RUNNER_TEMP/allocation.log"
+          for name in "$a" "$b"; do
+            grep -Fx "test $name ... ok" "$RUNNER_TEMP/allocation.log"
+          done
+          grep -E '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/allocation.log"
 
   semantic-reader-scope-contract:
     if: inputs.contract == 'semantic-reader-scope'
