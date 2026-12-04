@@ -111,7 +111,7 @@ export async function seedOidcIdentity({ controlOrigin, bootstrapToken, tenant }
     assert.ok(response.ok, `synthetic identity setup ${method} ${path}: ${response.status}`);
     return response.status === 204 ? undefined : response.json();
   };
-  const principal = await call('/internal/v1/service-tokens', 'POST', { name: 'Synthetic OIDC tenant reader', tenant_external_id: tenant, scopes: ['requests:read', 'providers:read', 'plugins:read', 'schemas:read'] });
+  const principal = await call('/internal/v1/service-tokens', 'POST', { name: 'Synthetic OIDC tenant operator', tenant_external_id: tenant, scopes: ['requests:read', 'providers:read', 'plugins:read', 'schemas:read', 'oauth:write'] });
   await call('/internal/v1/operator/identity-link', 'PUT', { subject: fixtureSubject, service_principal_id: principal.service_id });
   return { subject: fixtureSubject, tenant };
 }

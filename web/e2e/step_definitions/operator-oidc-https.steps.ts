@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { Given, When, Then } from '@cucumber/cucumber';
-import { runtime, tenant } from '../support/runtime.js';
+import { runtime, tenant, oidcOAuthExchangeCount } from '../support/runtime.js';
+import { manageProviderAccount } from '../support/provider-account-navigation.js';
 import type { DogfoodWorld } from '../support/world.js';
 
 interface Observation { path: string; status: number }
@@ -83,6 +84,34 @@ Then('the existing scoped accounts remain authorized after reloading', async fun
     assert.equal(new URL(page.url()).pathname, '/');
   }
   assert.equal(record.authorizationSent, false, 'human control requests use cookies without Authorization');
+});
+
+Then('the operator refreshes the synthetic managed account through its existing button', async function (this: DogfoodWorld) {
+  const page = this.requirePage();
+  const account = runtime.oidcOAuthAccount;
+  assert.ok(account, 'the real OAuth start/poll flow seeded the managed account');
+  const path = `/internal/v1/upstreams/${account.id}/oauth/refresh`;
+  const requests: Array<{ idempotencyPresent: boolean; authorizationPresent: boolean }> = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === path && request.method() === 'POST') {
+      requests.push({ idempotencyPresent: Boolean(request.headers()['idempotency-key']), authorizationPresent: Boolean(request.headers().authorization) });
+    }
+  });
+  assert.equal(await oidcOAuthExchangeCount(), 0);
+  const workspace = await manageProviderAccount(page, account.id);
+  const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === path && response.request().method() === 'POST');
+  await workspace.getByRole('button', { name: 'Refresh authorization', exact: true }).click();
+  assert.equal((await refreshed).ok(), true, 'the actual refresh handler accepted the browser session');
+  const accounts = await page.evaluate(async () => {
+    const response = await fetch('/internal/v1/upstreams', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
+    return { status: response.status, values: await response.json() as Array<{ id: string; credential_generation: number }> };
+  });
+  assert.equal(accounts.status, 200);
+  assert.equal(accounts.values.find(value => value.id === account.id)?.credential_generation, account.credential_generation + 1);
+  assert.equal(accounts.values.some(value => value.id === runtime.requireSeed().otherUpstreamId), false);
+  assert.deepEqual(requests, [{ idempotencyPresent: true, authorizationPresent: false }]);
+  assert.equal(await oidcOAuthExchangeCount(), 1);
+  await this.attach(JSON.stringify({ refreshPath: path, applicationPosts: requests.length, supplierExchanges: 1, idempotencyPresent: true, authorizationSent: false, generationAdvanced: true, otherTenantHidden: true }), 'application/json');
 });
 
 Then('signing out revokes the same browser session', async function (this: DogfoodWorld) {

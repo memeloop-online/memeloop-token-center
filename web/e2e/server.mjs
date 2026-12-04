@@ -107,11 +107,30 @@ function databaseContains(needle) {
     .some((entry) => readFileSync(join(testDirectory, entry)).includes(needle));
 }
 
+let oidcOAuthExchanges = 0;
 const upstream = createServer((request, response) => {
   const chunks = [];
   request.on('data', (chunk) => chunks.push(chunk));
   request.on('end', () => {
     const requestUrl = new URL(request.url ?? '/', `http://127.0.0.1:${mockPort}`);
+    if (process.env.MTC_E2E_OIDC_FIXTURE === '1' && requestUrl.pathname.startsWith('/__e2e/oidc-oauth/')) {
+      response.setHeader('content-type', 'application/json');
+      response.setHeader('cache-control', 'no-store');
+      if (request.method === 'GET' && requestUrl.pathname === '/__e2e/oidc-oauth/count') {
+        response.end(JSON.stringify({ exchanges: oidcOAuthExchanges }));
+      } else if (request.method === 'GET' && requestUrl.pathname === '/__e2e/oidc-oauth/poll') {
+        response.end(JSON.stringify({ accessToken: 'synthetic-managed-access-before', refreshToken: 'synthetic-managed-refresh-before', accountId: 'synthetic-managed-account' }));
+      } else if (request.method === 'POST' && requestUrl.pathname === '/__e2e/oidc-oauth/refresh'
+        && request.headers.authorization === 'Bearer synthetic-managed-refresh-before'
+        && Buffer.concat(chunks).toString() === '{}') {
+        oidcOAuthExchanges += 1;
+        response.end(JSON.stringify({ accessToken: 'synthetic-managed-access-after', refreshToken: 'synthetic-managed-refresh-after', accountId: 'synthetic-managed-account' }));
+      } else {
+        response.statusCode = 400;
+        response.end(JSON.stringify({ error: 'invalid_synthetic_oauth_request' }));
+      }
+      return;
+    }
     if (request.method === 'GET' && requestUrl.pathname === '/v1/models') {
       response.writeHead(200, { 'content-type': 'application/json' });
       const filler = Array.from({ length: 205 }, (_, index) => ({ id: `mock-filler-model-${String(index).padStart(3, '0')}` }));
