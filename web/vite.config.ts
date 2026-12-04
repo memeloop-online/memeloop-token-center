@@ -18,7 +18,7 @@ function operatorDocument(): Plugin {
       if (!index.source.includes('</head>')) this.error('Built HTML head is required');
       const href = `${base}${operator.fileName}`;
       if (index.source.includes(`href="${href}"`)) this.error('Operator preload must be inserted exactly once');
-      this.emitFile({ type: 'asset', fileName: 'operator.html', source: index.source.replace('</head>', `  <link rel="modulepreload" crossorigin href="${href}" />\n  </head>`) });
+      this.emitFile({ type: 'asset', fileName: 'operator.html', source: index.source.replace('</head>', `<link rel="modulepreload" crossorigin href="${href}" /></head>`) });
     },
   };
 }

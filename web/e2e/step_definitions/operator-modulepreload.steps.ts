@@ -6,7 +6,7 @@ import { baseURL, runtime } from '../support/runtime.js';
 Then('cold Operator and Portal documents preserve preload and authorization boundaries', async () => {
   const operatorHtml = await (await fetch(new URL('/operator', baseURL))).text();
   const portalHtml = await (await fetch(new URL('/portal', baseURL))).text();
-  const addedLinks = operatorHtml.match(/  <link rel="modulepreload" crossorigin href="[^"]+" \/>\n/g) ?? [];
+  const addedLinks = operatorHtml.match(/<link rel="modulepreload" crossorigin href="[^"]+" \/>/g) ?? [];
   assert.equal(addedLinks.length, 1);
   assert.equal(operatorHtml.replace(addedLinks[0], ''), portalHtml, 'Operator differs only by its generated preload link');
   let operatorPath = '';
