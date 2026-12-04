@@ -9,7 +9,7 @@ const control = client('http://127.0.0.1:18081', token);
 const gateway = client('http://127.0.0.1:18080', token);
 const nonce = randomUUID().replaceAll('-', '');
 const tenant = `projector-${nonce}`, model = `${tenant}-model`, session = `${tenant}-session`;
-const sql = (query: string) => execFileSync('docker', ['exec', '-e', `PGPASSWORD=${process.env.E2E_PG_PASSWORD}`, 'image-e2e-postgres', 'psql', '-U', 'token_center', '-d', 'token_center_test', '-Atc', query], { encoding: 'utf8' }).trim();
+const sql = (query: string) => execFileSync('docker', ['exec', '--env', `PGPASSWORD=${process.env.E2E_PG_PASSWORD}`, 'image-e2e-postgres', 'psql', '-U', 'token_center', '-d', 'token_center_test', '-Atc', query], { encoding: 'utf8' }).trim();
 const upstream = await control.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
 const route = await control.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
 await control.post(`/internal/v1/prices/USD/${model}`, { input_per_million: '0.01', output_per_million: '0.02' });
