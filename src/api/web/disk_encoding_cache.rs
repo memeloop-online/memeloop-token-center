@@ -24,6 +24,7 @@ struct Key {
 enum Outcome {
     Pending,
     Ready(Arc<Verified>),
+    StableIdentity,
     HardFailure,
     Retry(Instant),
 }
@@ -41,14 +42,15 @@ impl Slot {
     fn complete(&self) -> bool {
         !matches!(*self.outcome.lock().unwrap(), Outcome::Pending)
     }
-    async fn wait(&self) -> Option<Arc<Verified>> {
+    async fn wait(&self) -> Result<Option<Arc<Verified>>, ()> {
         loop {
             let notified = self.ready.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             match &*self.outcome.lock().unwrap() {
-                Outcome::Ready(bytes) => return Some(bytes.clone()),
-                Outcome::HardFailure | Outcome::Retry(_) => return None,
+                Outcome::Ready(bytes) => return Ok(Some(bytes.clone())),
+                Outcome::StableIdentity => return Ok(None),
+                Outcome::HardFailure | Outcome::Retry(_) => return Err(()),
                 Outcome::Pending => {}
             }
             notified.await;
@@ -124,17 +126,27 @@ async fn stamp(path: &Path) -> Option<String> {
         Some(format!("{}:{}", metadata.len(), modified.as_nanos()))
     }
 }
-pub(super) async fn get(root: &Path, path: &str) -> Option<Arc<Verified>> {
-    get_in(CACHE.get_or_init(Cache::default), root, path).await
+pub(super) async fn get(root: &Path, path: &str) -> Result<Option<Arc<Verified>>, ()> {
+    lookup_in(CACHE.get_or_init(Cache::default), root, path).await
 }
+#[cfg(test)]
 async fn get_in(cache: &'static Cache, root: &Path, path: &str) -> Option<Arc<Verified>> {
+    lookup_in(cache, root, path).await.ok().flatten()
+}
+async fn lookup_in(
+    cache: &'static Cache,
+    root: &Path,
+    path: &str,
+) -> Result<Option<Arc<Verified>>, ()> {
     if path.len() > 512 || root.as_os_str().len() > 4096 {
-        return None;
+        return Err(());
     }
     let generation = format!(
         "{}:{}",
-        stamp(&root.join("mtc-internal-encodings/manifest.json")).await?,
-        stamp(&root.join(path)).await?
+        stamp(&root.join("mtc-internal-encodings/manifest.json"))
+            .await
+            .ok_or(())?,
+        stamp(&root.join(path)).await.ok_or(())?
     );
     let key = Key {
         root: root.to_owned(),
@@ -166,16 +178,20 @@ async fn get_in(cache: &'static Cache, root: &Path, path: &str) -> Option<Arc<Ve
                     .iter()
                     .find(|(_, slot)| slot.complete())
                     .map(|(key, _)| key.clone());
-                let victim = victim?;
+                let victim = victim.ok_or(())?;
                 entries.remove(&victim);
             }
-            let permit = cache.validators.clone().try_acquire_owned().ok()?;
+            let permit = cache
+                .validators
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ())?;
             cache
                 .memory
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     (used + VERIFY_RESERVATION <= MAX_MEMORY).then_some(used + VERIFY_RESERVATION)
                 })
-                .ok()?;
+                .map_err(|_| ())?;
             let reservation = Reservation {
                 bytes: VERIFY_RESERVATION,
                 memory: cache.memory.clone(),
@@ -202,7 +218,7 @@ async fn get_in(cache: &'static Cache, root: &Path, path: &str) -> Option<Arc<Ve
                 }
             }
             let outcome = match std::panic::catch_unwind(|| verify(&key.root, &key.path)) {
-                Ok(Ok(bytes)) => {
+                Ok(Ok(Some(bytes))) => {
                     let bytes = bytes.into_boxed_slice();
                     cache
                         .memory
@@ -213,6 +229,7 @@ async fn get_in(cache: &'static Cache, root: &Path, path: &str) -> Option<Arc<Ve
                         memory: cache.memory.clone(),
                     }))
                 }
+                Ok(Ok(None)) => Outcome::StableIdentity,
                 Ok(Err(Failure::Content)) => Outcome::HardFailure,
                 Ok(Err(Failure::Io)) | Err(_) => {
                     Outcome::Retry(Instant::now() + Duration::from_secs(1))
@@ -244,7 +261,7 @@ enum Failure {
     Io,
     Content,
 }
-fn verify(root: &Path, path: &str) -> Result<Vec<u8>, Failure> {
+fn verify(root: &Path, path: &str) -> Result<Option<Vec<u8>>, Failure> {
     let directory = root.join("mtc-internal-encodings");
     let manifest: Manifest =
         serde_json::from_slice(&read_bounded(&directory.join("manifest.json"), 128 * 1024)?)
@@ -252,7 +269,10 @@ fn verify(root: &Path, path: &str) -> Result<Vec<u8>, Failure> {
     if manifest.version != 1 || manifest.entries.len() > 512 {
         return Err(Failure::Content);
     }
-    let entry = manifest.entries.get(path).ok_or(Failure::Content)?;
+    // Only a valid immutable manifest can establish permanent absence.
+    let Some(entry) = manifest.entries.get(path) else {
+        return Ok(None);
+    };
     if entry.source_length > MAX_SOURCE
         || entry.gzip_length > MAX_GZIP
         || entry.gzip_length >= entry.source_length
@@ -292,7 +312,7 @@ fn verify(root: &Path, path: &str) -> Result<Vec<u8>, Failure> {
     if length != original.len() || format!("{:x}", hash.finalize()) != digest {
         return Err(Failure::Content);
     }
-    Ok(gzip)
+    Ok(Some(gzip))
 }
 fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>, Failure> {
     use std::io::Read;
@@ -474,19 +494,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn valid_absence_is_cached_but_declared_corruption_is_not_stable_identity() {
+        let root = tempfile::tempdir().unwrap();
+        build(root.path(), &b"export const validity = true;".repeat(1000));
+        std::fs::write(root.path().join("assets/tiny-1234abcd.js"), b"x").unwrap();
+        let cache: &'static Cache = Box::leak(Box::new(Cache::default()));
+        for _ in 0..2 {
+            assert!(matches!(
+                lookup_in(cache, root.path(), "assets/tiny-1234abcd.js").await,
+                Ok(None)
+            ));
+        }
+        assert_eq!(cache.validations.load(Ordering::Relaxed), 1);
+        let manifest: Manifest = serde_json::from_slice(
+            &std::fs::read(root.path().join("mtc-internal-encodings/manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let representation = &manifest.entries["assets/app-1234abcd.js"].representation;
+        std::fs::write(
+            root.path()
+                .join("mtc-internal-encodings")
+                .join(representation),
+            b"corrupt",
+        )
+        .unwrap();
+        assert!(
+            lookup_in(cache, root.path(), "assets/app-1234abcd.js")
+                .await
+                .is_err()
+        );
+        assert_eq!(cache.validations.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
     async fn immutable_generation_verifies_once_and_new_build_invalidates() {
         let root = tempfile::tempdir().unwrap();
         build(root.path(), &b"export const version = 1;".repeat(1000));
-        let first = get(root.path(), "assets/app-1234abcd.js").await.unwrap();
+        let first = get(root.path(), "assets/app-1234abcd.js")
+            .await
+            .unwrap()
+            .unwrap();
         let count = CACHE.get().unwrap().validations.load(Ordering::Relaxed);
-        let second = get(root.path(), "assets/app-1234abcd.js").await.unwrap();
+        let second = get(root.path(), "assets/app-1234abcd.js")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(
             CACHE.get().unwrap().validations.load(Ordering::Relaxed),
             count
         );
         build(root.path(), &b"export const version = 2;".repeat(1000));
-        let changed = get(root.path(), "assets/app-1234abcd.js").await.unwrap();
+        let changed = get(root.path(), "assets/app-1234abcd.js")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!Arc::ptr_eq(&first, &changed));
         assert!(
             CACHE.get().unwrap().memory.load(Ordering::Acquire)

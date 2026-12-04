@@ -76,7 +76,7 @@ pub(super) fn negotiate(headers: &HeaderMap, gzip_available: bool) -> Encoding {
 pub(super) async fn disk_gzip(
     root: &std::path::Path,
     path: &str,
-) -> Option<std::sync::Arc<super::disk_encoding_cache::Verified>> {
+) -> Result<Option<std::sync::Arc<super::disk_encoding_cache::Verified>>, ()> {
     super::disk_encoding_cache::get(root, path).await
 }
 

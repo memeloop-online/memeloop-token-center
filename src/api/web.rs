@@ -10,8 +10,8 @@ impl<T: AsRef<[u8]>> AsRef<[u8]> for SharedEncoding<T> {
     }
 }
 
-fn representation_cache_control(headers: &HeaderMap, encoded: bool) -> &'static str {
-    if !encoded && asset_encoding::negotiate(headers, true) == asset_encoding::Encoding::Gzip {
+fn representation_cache_control(headers: &HeaderMap, stable: bool) -> &'static str {
+    if !stable && asset_encoding::negotiate(headers, true) == asset_encoding::Encoding::Gzip {
         "no-cache"
     } else {
         "public, max-age=31536000, immutable"
@@ -90,6 +90,8 @@ pub(super) async fn web_asset(
         {
             Some(body) => {
                 let gzip = plugin_encoding_cache::lookup_or_schedule(sha256, body.clone());
+                let stable =
+                    gzip.is_some() || plugin_encoding_cache::stable_identity(sha256, body.len());
                 let selected = asset_encoding::negotiate(&headers, gzip.is_some());
                 let mut response = match selected {
                     asset_encoding::Encoding::NotAcceptable => {
@@ -108,7 +110,7 @@ pub(super) async fn web_asset(
                                 (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
                                 (
                                     header::CACHE_CONTROL,
-                                    representation_cache_control(&headers, encoded),
+                                    representation_cache_control(&headers, stable),
                                 ),
                             ],
                             bytes,
@@ -156,10 +158,15 @@ pub(super) async fn disk_asset_at_encoded(
         return StatusCode::NOT_FOUND.into_response();
     }
     let content_type = mime_guess::from_path(&path).first_or_octet_stream();
-    if is_fingerprinted_vite_asset(&path)
+    let representation = if is_fingerprinted_vite_asset(&path)
         && asset_encoding::negotiate(&headers, true) == asset_encoding::Encoding::Gzip
-        && let Some(gzip) = asset_encoding::disk_gzip(&root, &path).await
     {
+        asset_encoding::disk_gzip(&root, &path).await
+    } else {
+        Err(())
+    };
+    let stable_identity = matches!(&representation, Ok(None));
+    if let Ok(Some(gzip)) = representation {
         let bytes = Bytes::from_owner(SharedEncoding(gzip));
         let length = bytes.len();
         let mut response = (
@@ -202,7 +209,9 @@ pub(super) async fn disk_asset_at_encoded(
                 {
                     response = StatusCode::NOT_ACCEPTABLE.into_response();
                 }
-                if asset_encoding::negotiate(&headers, true) == asset_encoding::Encoding::Gzip {
+                if response.status() == StatusCode::OK
+                    && asset_encoding::negotiate(&headers, true) == asset_encoding::Encoding::Gzip
+                {
                     response
                         .headers_mut()
                         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -212,7 +221,10 @@ pub(super) async fn disk_asset_at_encoded(
             if response.status() == StatusCode::OK && is_fingerprinted_vite_asset(&path) {
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
-                    HeaderValue::from_static(representation_cache_control(&headers, false)),
+                    HeaderValue::from_static(representation_cache_control(
+                        &headers,
+                        stable_identity,
+                    )),
                 );
             }
             response
@@ -352,6 +364,52 @@ mod tests {
         .await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert!(!missing.headers().contains_key(header::CACHE_CONTROL));
+    }
+
+    #[tokio::test]
+    async fn valid_manifest_without_variant_is_stable_identity_for_gzip_clients() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("assets")).unwrap();
+        std::fs::create_dir_all(root.path().join("mtc-internal-encodings")).unwrap();
+        std::fs::write(root.path().join("assets/tiny-1234abcd.js"), b"export{};").unwrap();
+        std::fs::write(
+            root.path().join("mtc-internal-encodings/manifest.json"),
+            br#"{"version":1,"entries":{}}"#,
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let response = disk_asset_at_encoded(
+            root.path().into(),
+            "assets/tiny-1234abcd.js".into(),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
+        assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap(),
+            "export{};"
+        );
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, identity;q=0"),
+        );
+        let rejected = disk_asset_at_encoded(
+            root.path().into(),
+            "assets/tiny-1234abcd.js".into(),
+            headers,
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::NOT_ACCEPTABLE);
+        assert!(!rejected.headers().contains_key(header::CACHE_CONTROL));
     }
 
     #[tokio::test]
