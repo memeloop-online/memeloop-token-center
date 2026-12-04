@@ -4583,6 +4583,7 @@ async fn original_bodies_recover_after_object_storage_outage(streaming: bool) {
         "buffered-archive-recovery"
     })
     .await;
+    let retry_gate = crate::archive::retry_test_gate::install(&fixture.state.archive);
     std::fs::remove_dir_all(&fixture.archive_path).unwrap();
     std::fs::write(&fixture.archive_path, b"archive backend unavailable").unwrap();
     let upstream = MockServer::start().await;
@@ -4651,9 +4652,16 @@ async fn original_bodies_recover_after_object_storage_outage(streaming: bool) {
         chunks, 0,
         "new original response must not spill back into legacy SQL"
     );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        retry_gate.entered(false).await;
+        retry_gate.entered(true).await;
+    })
+    .await
+    .expect("both original writers must observe the real storage outage");
     std::fs::remove_file(&fixture.archive_path).unwrap();
     std::fs::create_dir_all(&fixture.archive_path).unwrap();
-    drain_completed_response_archive(&fixture).await;
+    retry_gate.release();
+    fixture.state.db.drain_gateway_persistence_for_test().await;
     // This gateway-only fixture has no reaper process. Consume only genuine
     // receipts for this request through the same verified replay entry point.
     let key = fixture
@@ -4701,6 +4709,7 @@ async fn original_bodies_recover_after_object_storage_outage(streaming: bool) {
             .await
             .unwrap();
     }
+    drain_completed_response_archive(&fixture).await;
     cancellation::assert_original_response(&fixture, request_id, original_response.as_bytes())
         .await;
     let refs = fixture

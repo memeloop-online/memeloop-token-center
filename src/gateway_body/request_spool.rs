@@ -1212,6 +1212,12 @@ async fn recover_fenced_source(
                 tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "fenced staging writer retains original for independent recovery")
             }
         }
+        #[cfg(test)]
+        if let Ok(archive) = database.body_archive()
+            && crate::archive::retry_test_gate::failed(archive, false).await
+        {
+            continue;
+        }
         tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
     }
 }
@@ -1275,6 +1281,12 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                         && !source.archived.load(Ordering::Acquire)
                     {
                         break false;
+                    }
+                    #[cfg(test)]
+                    if let Some(DurableRequestBodies::Archive(archive)) = source.durable.get()
+                        && crate::archive::retry_test_gate::failed(archive, false).await
+                    {
+                        continue;
                     }
                     tokio::select! {
                         biased;
