@@ -1,36 +1,56 @@
-name: Conversation projector contract
+name: Projector delivery ClickHouse reader contract
 on:
   workflow_dispatch:
-    inputs:
-      reason:
-        description: Contract run reason
-        required: false
+  push:
+    branches: [ci/projector-delivery-reader]
   pull_request:
     paths:
       - .github/workflows/conversation-projector.yml
-      - tests/ops/conversation-projector/**
-      - src/worker.rs
-      - src/config.rs
-      - src/lib.rs
-      - src/main.rs
-      - src/db/mod.rs
+      - tests/ops/projector-delivery-reader/**
 permissions:
   contents: read
 jobs:
   exact-image-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      PROJECTOR_SOURCE_SHA: 8de72d98a2b7f2e429eede66445263c55748e276
+      DELIVERY_SOURCE_SHA: 31f1e4ec0e76212d523b9439304fac6c12f2b6ec
+      MTC_REQUEST_HISTORY_URL: http://127.0.0.1:8123
+      E2E_COMBINED_HISTORY: '1'
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: token_center
+          POSTGRES_PASSWORD: token_center
+          POSTGRES_DB: token_center_test
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 20
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8
+        env:
+          CLICKHOUSE_SKIP_USER_SETUP: '1'
+        ports: ['8123:8123']
+        options: --health-cmd "clickhouse-client --query 'SELECT 1'" --health-interval 5s --health-retries 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the two immutable source heads in the assembled tree
+        run: |
+          git merge-base --is-ancestor "$PROJECTOR_SOURCE_SHA" HEAD
+          git merge-base --is-ancestor "$DELIVERY_SOURCE_SHA" HEAD
+          git rev-parse HEAD
+          git rev-parse 'HEAD^{tree}'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
       - name: Install trusted BLAKE3 fixture oracle
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y b3sum
+          sudo apt-get install --no-install-recommends -y b3sum postgresql-client
           b3sum --version
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
@@ -46,7 +66,7 @@ jobs:
         run: |
           service_token=$(openssl rand -hex 32)
           pepper=$(openssl rand -hex 32)
-          pgpass=$(openssl rand -hex 20)
+          pgpass=token_center
           s3pass=$(openssl rand -hex 20)
           echo "::add-mask::$service_token"
           echo "::add-mask::$pepper"
@@ -56,11 +76,6 @@ jobs:
           echo "E2E_KEY_PEPPER=$pepper" >> "$GITHUB_ENV"
           echo "E2E_PG_PASSWORD=$pgpass" >> "$GITHUB_ENV"
           echo "E2E_S3_PASSWORD=$s3pass" >> "$GITHUB_ENV"
-      - name: Start isolated PostgreSQL
-        run: |
-          docker run -d --name image-e2e-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_USER=token_center -e POSTGRES_PASSWORD="$E2E_PG_PASSWORD" -e POSTGRES_DB=token_center_test postgres:16-alpine
-          for n in $(seq 1 60); do docker exec image-e2e-postgres pg_isready -U token_center -d token_center_test && exit 0; sleep 1; done
-          exit 1
       - name: Start isolated synthetic mock
         run: |
           node tests/ops/image-e2e/mock.ts >"$RUNNER_TEMP/mock.log" 2>&1 &
@@ -84,6 +99,7 @@ jobs:
           export MTC_S3_ACCESS_KEY=rustfs-test-fixture MTC_S3_SECRET_KEY="$E2E_S3_PASSWORD"
           export E2E_BINARY="$GITHUB_WORKSPACE/target/debug/memeloop-token-center"
           "$E2E_BINARY" migrate
+          node tests/ops/projector-delivery-reader/install.ts
           MTC_LISTEN=127.0.0.1:18081 "$E2E_BINARY" serve --role control >"$RUNNER_TEMP/control.log" 2>&1 &
           MTC_LISTEN=127.0.0.1:18080 "$E2E_BINARY" serve --role gateway >"$RUNNER_TEMP/gateway.log" 2>&1 &
           for port in 18080 18081; do
@@ -99,7 +115,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         with:
-          name: conversation-projector-${{ github.sha }}
+          name: projector-delivery-reader-${{ github.sha }}
           path: |
             ${{ runner.temp }}/control.log
             ${{ runner.temp }}/gateway.log
