@@ -113,6 +113,37 @@ fn buffered_chat_success_requires_a_complete_json_object() {
         validate_buffered_chat_success(br#"{"error":{"message":"private"}}"#),
         Err("upstream_failed_response")
     );
+    let mut cases: Vec<Vec<u8>> = [
+        br#"{"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}}"#.as_slice(),
+        br#"{"error":null,"error":{"code":"failed"}}"#,
+        br#"{"error":{"code":"failed"},"error":null,"usage":{"prompt_tokens":2,"completion_tokens":3}}"#,
+        br#"{"usage":{"prompt_tokens":2,"prompt_tokens":7,"completion_tokens":3}}"#,
+        br#"{"usage":{"prompt_tokens":-1,"completion_tokens":3}}"#,
+        br#"{"choices":[]}"#,
+        br#"{"error":null} trailing"#,
+        br#"{"unknown":1e400}"#,
+        br#"{"choices":"#,
+        b"[]",
+    ].into_iter().map(<[u8]>::to_vec).collect();
+    cases.push(format!("{{\"unknown\":{}0{}}}", "[".repeat(129), "]".repeat(129)).into_bytes());
+    for body in cases {
+        let previous = validate_buffered_chat_success(&body).map(|()| {
+            response_metadata::extract_buffered_usage_checked(
+                &body,
+                "http-json",
+                Protocol::OpenAiChat,
+            )
+        });
+        match (previous, validate_buffered_chat_usage(&body)) {
+            (Err(previous), Err(next)) => assert_eq!(previous, next),
+            (Ok(ExtractedUsage::Valid(previous)), Ok(ExtractedUsage::Valid(next))) => {
+                assert_eq!(previous, next)
+            }
+            (Ok(ExtractedUsage::Missing), Ok(ExtractedUsage::Missing))
+            | (Ok(ExtractedUsage::Invalid), Ok(ExtractedUsage::Invalid)) => {}
+            _ => panic!("single-parse validation must preserve response and usage classification"),
+        }
+    }
 }
 
 #[test]

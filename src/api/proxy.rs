@@ -603,7 +603,13 @@ async fn finish_non_sse_proxy_response(
         Some(status.as_u16()),
         Some(response_body.len()),
     );
+    let mut validated_chat_usage = None;
     let validation = match protocol {
+        Protocol::OpenAiChat if capture_json_usage && selected_driver == "http-json" => {
+            validate_buffered_chat_usage(&response_body).map(|usage| {
+                validated_chat_usage = Some(usage);
+            })
+        }
         Protocol::OpenAiChat => validate_buffered_chat_success(&response_body),
         Protocol::OpenAiResponses | Protocol::OpenAiResponsesCompact => {
             validate_buffered_responses_success(&response_body)
@@ -657,11 +663,13 @@ async fn finish_non_sse_proxy_response(
         return result;
     }
     let usage = if capture_json_usage {
-        match response_metadata::extract_buffered_usage_checked(
-            &response_body,
-            selected_driver,
-            protocol,
-        ) {
+        match validated_chat_usage.unwrap_or_else(|| {
+            response_metadata::extract_buffered_usage_checked(
+                &response_body,
+                selected_driver,
+                protocol,
+            )
+        }) {
             ExtractedUsage::Valid(usage) => {
                 (usage, crate::model::RequestUsageBasis::ProviderReported)
             }
@@ -2476,6 +2484,16 @@ fn buffered_responses_content_is_valid(content: &Value) -> bool {
 
 fn validate_buffered_chat_success(body: &[u8]) -> Result<(), &'static str> {
     let value: Value = serde_json::from_slice(body).map_err(|_| "upstream_invalid_response")?;
+    validate_buffered_chat_value(&value)
+}
+
+fn validate_buffered_chat_usage(body: &[u8]) -> Result<ExtractedUsage, &'static str> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| "upstream_invalid_response")?;
+    validate_buffered_chat_value(&value)?;
+    Ok(response_metadata::extract_usage_from_value_checked(&value))
+}
+
+fn validate_buffered_chat_value(value: &Value) -> Result<(), &'static str> {
     if !value.is_object() {
         return Err("upstream_invalid_response");
     }
