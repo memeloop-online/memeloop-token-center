@@ -34,7 +34,7 @@ permissions:
   contents: read
 jobs:
   metadata-refresh-contract:
-    if: inputs.contract == 'metadata-refresh'
+    if: inputs.contract == 'metadata-refresh' && inputs.source_revision == 'b01663bacc5c2716556ed78dd53ae4979e5b41a9'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -43,11 +43,11 @@ jobs:
       oci_artifact: ${{ steps.oci.outputs.artifact-id }}
       oci_digest: ${{ steps.oci.outputs.artifact-digest }}
     env:
-      CANDIDATE_SHA: 58f8288be9d57591611d28200978935bbee1e3c1
+      CANDIDATE_SHA: b01663bacc5c2716556ed78dd53ae4979e5b41a9
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 58f8288be9d57591611d28200978935bbee1e3c1
+          ref: b01663bacc5c2716556ed78dd53ae4979e5b41a9
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -57,6 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = 0f1612d0a8dd00c0f9f63fe759ba15fb3a8baec4
           git rev-parse HEAD
           echo "timestamp=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
@@ -98,7 +99,7 @@ jobs:
           printf '%s\n' "$CANDIDATE_SHA" > source.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: stage-smoke-pending-joint58f-sealed-input
+          name: stage-smoke-pending-jointb016-sealed-input
           path: ${{ runner.temp }}/sealed-package/
           if-no-files-found: error
           retention-days: 3
@@ -109,7 +110,7 @@ jobs:
           file: Dockerfile.release
           platforms: linux/amd64
           push: false
-          outputs: type=oci,dest=${{ runner.temp }}/stage-test-oci/service-joint58f.oci.tar
+          outputs: type=oci,dest=${{ runner.temp }}/stage-test-oci/service-jointb016.oci.tar
           build-contexts: |
             release-input=${{ runner.temp }}/sealed-input
           labels: |
@@ -125,7 +126,7 @@ jobs:
           python3 - <<'PY'
           import hashlib,json,os,pathlib,tarfile
           root=pathlib.Path(os.environ['RUNNER_TEMP'])/'stage-test-oci'
-          archive=root/'service-joint58f.oci.tar'
+          archive=root/'service-jointb016.oci.tar'
           with tarfile.open(archive) as tar:
               members={m.name.removeprefix('./'):m for m in tar.getmembers() if m.isfile()}
               def read(name):
@@ -160,19 +161,19 @@ jobs:
           h=hashlib.sha256()
           with archive.open('rb') as f:
               for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
-          (root/'SHA256SUMS').write_text(h.hexdigest()+'  service-joint58f.oci.tar\n')
+          (root/'SHA256SUMS').write_text(h.hexdigest()+'  service-jointb016.oci.tar\n')
           print(json.dumps(evidence))
           PY
           printf '%s\n' smoke_pending > "$RUNNER_TEMP/stage-test-oci/status.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         id: oci
         with:
-          name: stage-smoke-pending-joint58f-verified-oci
+          name: stage-smoke-pending-jointb016-verified-oci
           path: ${{ runner.temp }}/stage-test-oci/
           if-no-files-found: error
           retention-days: 3
 
-  joint58f-native-smoke:
+  jointb016-native-smoke:
     needs: metadata-refresh-contract
     if: inputs.contract == 'metadata-refresh'
     runs-on: ubuntu-latest
@@ -181,7 +182,7 @@ jobs:
       contents: read
       actions: read
     env:
-      CANDIDATE_SHA: 58f8288be9d57591611d28200978935bbee1e3c1
+      CANDIDATE_SHA: b01663bacc5c2716556ed78dd53ae4979e5b41a9
       ARTIFACT_ID: ${{ needs.metadata-refresh-contract.outputs.oci_artifact }}
       SOURCE_RUN_ID: ${{ github.run_id }}
       ARTIFACT_DIGEST: ${{ needs.metadata-refresh-contract.outputs.oci_digest }}
@@ -219,15 +220,15 @@ jobs:
         run: |
           set -euo pipefail
           sudo systemctl start containerd
-          sudo ctr namespaces create joint58f-smoke
+          sudo ctr namespaces create jointb016-smoke
           python3 - <<'PYCODE'
           import gzip,hashlib,io,json,os,pathlib,subprocess,tarfile
-          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'native-smoke'; archive=root/'oci/service-joint58f.oci.tar'
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'native-smoke'; archive=root/'oci/service-jointb016.oci.tar'
           evidence=json.loads((root/'oci/oci-identity.json').read_text())
           if evidence['source']!=os.environ['CANDIDATE_SHA'] or evidence['run']!=os.environ['SOURCE_RUN_ID'] or evidence['platform']!='linux/amd64':raise SystemExit('OCI source/run/platform mismatch')
           def ctr(*args):
-              cmd=['sudo','ctr','-n','joint58f-smoke',*args]
-              if args!=('tasks','start','joint58f-plugin-runtime'):
+              cmd=['sudo','ctr','-n','jointb016-smoke',*args]
+              if args!=('tasks','start','jointb016-plugin-runtime'):
                   return subprocess.check_output(cmd)
               result=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
               if result.returncode:
@@ -277,7 +278,7 @@ jobs:
                   if 'sha256:'+h.hexdigest()!=expected:raise SystemExit('rootfs diff_id mismatch')
           if len(verified)!=evidence['descriptors']:raise SystemExit('same-run original OCI descriptor count mismatch')
           # Preserve the original archive. Derive only a one-child index for a local import name.
-          image='localhost/stage-joint58f-runtime:smoke'
+          image='localhost/stage-jointb016-runtime:smoke'
           derived=root/'native-runtime.oci.tar'
           with tarfile.open(archive) as original, tarfile.open(derived,'w') as output:
               descriptor=None
@@ -305,7 +306,7 @@ jobs:
           drop_caps=['CAP_CHOWN','CAP_DAC_OVERRIDE','CAP_FSETID','CAP_FOWNER','CAP_MKNOD','CAP_NET_RAW','CAP_SETGID','CAP_SETUID','CAP_SETFCAP','CAP_SETPCAP','CAP_NET_BIND_SERVICE','CAP_SYS_CHROOT','CAP_KILL','CAP_AUDIT_WRITE']
           cap_args=[arg for cap in drop_caps for arg in ['--cap-drop',cap]]
           for suffix,args in [('help',['--help']),('plugin-runtime',['verify-plugin-runtime'])]:
-              cid='joint58f-'+suffix
+              cid='jointb016-'+suffix
               temp_args=['--mount','type=tmpfs,src=tmpfs,dst=/tmp,options=rw:nosuid:nodev:noexec:mode=1777:size=16m'] if suffix=='plugin-runtime' else []
               ctr('containers','create','--snapshotter','overlayfs','--read-only','--user','10001:10001',*temp_args,*cap_args,image,cid,'/usr/local/bin/memeloop-token-center',*args)
               info=json.loads(ctr('containers','info',cid))
@@ -329,7 +330,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: stage-joint58f-native-smoke-evidence
+          name: stage-jointb016-native-smoke-evidence
           path: |
             ${{ runner.temp }}/native-smoke/*.json
             ${{ runner.temp }}/native-smoke/*.txt
