@@ -560,23 +560,6 @@ jobs:
           set -euo pipefail
           cargo test --locked --all-features --test first_party_soonest_reset -- --ignored
           cargo test --locked --all-features --lib soonest_reset_real_gateway -- --ignored
-      # Previous default-stack in-process exact test remains visible as a diagnostic.
-      # Its baseline stack overflow is independent of the release HTTP gate above.
-      - name: Diagnose remaining-quota default-stack in-process baseline
-        continue-on-error: true
-        env:
-          MTC_SOONEST_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset
-        run: |
-          set -euo pipefail
-          cargo test --locked --all-features --lib --color never -- --ignored --exact api::proxy::tests::soonest_reset::remaining_quota_real_gateway_keeps_one_session_on_one_account --nocapture 2>&1 | tee "$RUNNER_TEMP/remaining-quota-real-gateway.log"
-      - name: Retain the default-stack baseline diagnostic
-        if: always()
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: remaining-quota-default-stack-${{ github.sha }}
-          path: ${{ runner.temp }}/remaining-quota-real-gateway.log
-          if-no-files-found: warn
-          retention-days: 14
       - name: Retain the tested soonest-reset component
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
