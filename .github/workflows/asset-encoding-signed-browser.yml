@@ -56,7 +56,7 @@ jobs:
           echo a992296e1ddbc6dee7204eb0381e94e0bf167aad > web/e2e-artifacts/asset-encoding/product-head.txt
       - name: Build exact host and browser application
         run: |
-          cargo build --locked --features experimental-plugin-revisions --bin memeloop-token-center
+          cargo build --locked --features experimental-plugin-revisions,plugin-distribution --bin memeloop-token-center
           npm ci --prefix web --ignore-scripts --no-audit
           npm run build --prefix web
           cd web && npx playwright install --with-deps chromium
@@ -71,6 +71,22 @@ jobs:
         run: |
           node scripts/ci/asset-encoding-signed-prepare.mjs
           cd web && node --import tsx e2e/asset-encoding-signed-browser.mts
+      - name: Verify sidecars in the actual final image packaging path
+        run: |
+          image_input="$RUNNER_TEMP/release-input"
+          mkdir -p "$image_input/web" "$image_input/third-party-licenses"
+          cp target/debug/memeloop-token-center target/debug/install-plugin-oci target/debug/cosign "$image_input/"
+          cp target/lib/libgcc_s.so.1 target/lib/libstdc++.so.6 "$image_input/"
+          cp LICENSE THIRD_PARTY_NOTICES.md "$image_input/"
+          cp -a web/dist/. "$image_input/web/"
+          cp vendor/rust_decimal/LICENSE "$image_input/third-party-licenses/rust_decimal-LICENSE"
+          docker build --file Dockerfile.release --build-context "release-input=$image_input" --tag mtc-asset-encoding-final .
+          container=$(docker create mtc-asset-encoding-final)
+          docker cp "$container:/usr/share/memeloop-token-center/web" "$RUNNER_TEMP/final-image-web"
+          docker rm "$container"
+          diff -r web/dist "$RUNNER_TEMP/final-image-web"
+          docker image inspect mtc-asset-encoding-final --format '{{.Id}}' > web/e2e-artifacts/asset-encoding/final-image-id.txt
+          sha256sum "$RUNNER_TEMP/final-image-web/mtc-internal-encodings/manifest.json" > web/e2e-artifacts/asset-encoding/final-image-manifest.sha256
       - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         if: always()
         with:
@@ -89,10 +105,15 @@ jobs:
         run: |
           test -s browser-app/mtc-internal-encodings/manifest.json
           python3 - <<'PY'
-          import pathlib,json
+          import pathlib,json,gzip,hashlib
           root=pathlib.Path('browser-app');internal=root/'mtc-internal-encodings'
           manifest=json.loads((internal/'manifest.json').read_text())
           assert manifest['entries']
-          for entry in manifest['entries'].values():
-              print(entry)
+          for name,entry in manifest['entries'].items():
+              source=(root/name).read_bytes();encoded=(internal/entry['representation']).read_bytes()
+              assert len(source)==entry['source_length'] and len(encoded)==entry['gzip_length']
+              assert hashlib.sha256(source).hexdigest()==entry['source_sha256']
+              assert hashlib.sha256(encoded).hexdigest()==entry['gzip_sha256']
+              assert gzip.decompress(encoded)==source
+          print('Verified transferred browser-app identity/gzip hashes and one-decode equality')
           PY

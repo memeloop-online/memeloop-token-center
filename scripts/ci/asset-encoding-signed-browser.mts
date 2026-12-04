@@ -7,7 +7,7 @@ import { runtime, baseURL } from './support/runtime.js';
 const evidence='e2e-artifacts/asset-encoding'; mkdirSync(evidence,{recursive:true});
 const sha=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
 const original=readFileSync(`${process.env.MTC_SIGNED_PACKAGE}/ui/playground.mjs`);
-assert.ok(sha(original).startsWith('531e520bc'),'fixed published module hash');
+assert.equal(sha(original),'531e520bc9677119eddcd27702b56af42d4b2bc39b40f83e34f7ec3839aa1d4d','fixed published module hash');
 const manifest=JSON.parse(readFileSync(`${process.env.MTC_SIGNED_PACKAGE}/plugin.json`,'utf8'));
 assert.equal(manifest.version,'1.1.4');
 const url=new URL(`/ui-assets/plugins/mtc-text-playground/1.1.4/${encodeURIComponent(`sha256:${sha(original)}`)}/ui/playground.mjs`,baseURL);
@@ -28,9 +28,12 @@ try {
  assert.ok(['review','registered'].includes(job.status),JSON.stringify(job));
  if(job.status==='review')await call(control+'/installations/'+job.id+'/approve',{review_digest:job.review_digest});
  const published=await call(control+'/publish',{inventory_id:job.inventory_id,expected_revision:1});
+ const awaitRuntime=async(revision:number)=>{let status;for(let i=0;i<60;i++){status=await call(control);if(status.runtime?.revision?.revision===revision){assert.equal(status.runtime.error,null);return status;}await new Promise(r=>setTimeout(r,250));}assert.fail(`runtime did not observe revision ${revision}: ${JSON.stringify(status)}`);};
  const head=(await call(control)).current;assert.equal(head.revision,2);
+ const installedRuntime=await awaitRuntime(2);
+ writeFileSync(`${evidence}/runtime-installed.json`,JSON.stringify(installedRuntime,null,2));
  writeFileSync(`${evidence}/activation.json`,JSON.stringify({resolution,job,published,head},null,2));
- const cold=await raw('gzip');assert.equal(cold.status,200);
+ const cold=await raw('gzip');assert.equal(cold.status,200);assert.equal(cold.headers['content-encoding'],undefined,'first module read is identity while encoding runs');
  if(cold.headers['content-encoding']==='gzip')assert.deepEqual(gunzipSync(cold.body),original);
  else {assert.deepEqual(cold.body,original);assert.equal(cold.headers['cache-control'],'no-cache');}
  let warm=await raw('gzip');for(let i=0;i<100&&!warm.headers['content-encoding'];i++){await new Promise(r=>setTimeout(r,50));warm=await raw('gzip');}
@@ -53,10 +56,12 @@ try {
  const active=loaded.find((x:any)=>x.id==='mtc-text-playground');assert.equal(active.version,'1.1.4');assert.ok(active.contributions.operator_ui.every((x:any)=>x.module_sha256===`sha256:${sha(original)}`));
  for(const internal of ['mtc-internal-encodings','.mtc-encodings']) assert.equal((await page.request.get(new URL(`/ui-assets/${internal}/manifest.json`,baseURL).toString())).status(),404);
  assert.deepEqual(inference,[]);
+ const requests=await (await fetch(new URL('/self/v1/requests?limit=1',baseURL),{headers:{Authorization:`Bearer ${runtime.requireSeed().clientCredential}`}})).json();
+ assert.deepEqual(requests,[],'no inference seed or browser call');
  writeFileSync(`${evidence}/signed-browser.json`,JSON.stringify({module_sha256:sha(original),rawBytes:original.length,gzipBytes:warm.body.length,coldEncoding:cold.headers['content-encoding']??'identity',coldCache:cold.headers['cache-control'],active,timing,inference,revisionRetirement:'real uninstall API exercised'},null,2));
  await page.screenshot({path:`${evidence}/playground.png`});
  const retired=await call(control+'/uninstall',{plugin_id:'mtc-text-playground',expected_revision:head.revision});
- assert.equal(retired.revision,head.revision+1);
+ assert.equal(retired.revision,head.revision+1);await awaitRuntime(retired.revision);
  assert.equal((await raw('gzip')).status,404);assert.equal((await raw('identity')).status,404);
  const after=(await call(control)).current;assert.equal(after.revision,3);
  writeFileSync(`${evidence}/retirement.json`,JSON.stringify({retired,after,oldModuleGzip:404,oldModuleIdentity:404},null,2));
