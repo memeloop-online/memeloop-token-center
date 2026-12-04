@@ -5,19 +5,14 @@
 //! from the oldest end, and a cancelled read always drops its in-flight mark.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use uuid::Uuid;
 
-use crate::{
-    config::Config,
-    db::allocation::AllocationSession,
-    model::AuthenticatedKey,
-    AppState,
-};
+use crate::{AppState, config::Config, db::allocation::AllocationSession, model::AuthenticatedKey};
 
 use super::session_preferences::identity;
 
@@ -32,44 +27,52 @@ struct Entry {
     published: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Aged {
-    id: [u8; 32],
+    expires_at: Instant,
     generation: u64,
+    id: [u8; 32],
 }
 
 struct Store {
     entries: HashMap<[u8; 32], Entry>,
-    by_age: VecDeque<Aged>,
+    by_age: BTreeSet<Aged>,
     refreshing: HashSet<[u8; 32]>,
+    next_generation: u64,
 }
 
 impl Store {
+    fn generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.next_generation
+    }
+
     fn release_expired(&mut self, now: Instant) {
         let mut removed = false;
-        while let Some(oldest) = self.by_age.front().copied() {
-            match self.entries.get(&oldest.id) {
-                Some(entry) if entry.generation == oldest.generation && entry.expires_at > now => {
-                    break
-                }
-                Some(entry) if entry.generation == oldest.generation => {
-                    self.by_age.pop_front();
-                    self.entries.remove(&oldest.id);
-                    removed = true;
-                }
-                _ => {
-                    self.by_age.pop_front();
-                }
+        while let Some(oldest) = self.by_age.first().copied() {
+            if oldest.expires_at > now {
+                break;
             }
+            self.by_age.pop_first();
+            self.entries.remove(&oldest.id);
+            removed = true;
         }
         if removed {
             self.shrink();
         }
     }
 
+    fn remove_age(&mut self, id: [u8; 32], entry: Entry) {
+        self.by_age.remove(&Aged {
+            expires_at: entry.expires_at,
+            id,
+            generation: entry.generation,
+        });
+    }
+
     fn renew(&mut self, id: [u8; 32], existing: Entry, expires_at: Instant) {
-        let generation = existing.generation.wrapping_add(1);
-        self.by_age.retain(|aged| aged.id != id);
+        let generation = self.generation();
+        self.remove_age(id, existing);
         self.entries.insert(
             id,
             Entry {
@@ -78,21 +81,19 @@ impl Store {
                 ..existing
             },
         );
-        self.by_age.push_back(Aged { id, generation });
+        self.by_age.insert(Aged {
+            expires_at,
+            id,
+            generation,
+        });
     }
 
     fn evict_oldest(&mut self, capacity: usize) {
         while self.entries.len() >= capacity {
-            let Some(oldest) = self.by_age.pop_front() else {
+            let Some(oldest) = self.by_age.pop_first() else {
                 break;
             };
-            if self
-                .entries
-                .get(&oldest.id)
-                .is_some_and(|entry| entry.generation == oldest.generation)
-            {
-                self.entries.remove(&oldest.id);
-            }
+            self.entries.remove(&oldest.id);
         }
         self.shrink();
     }
@@ -100,9 +101,6 @@ impl Store {
     fn shrink(&mut self) {
         if self.entries.capacity() > self.entries.len().saturating_mul(2).max(8) {
             self.entries.shrink_to_fit();
-        }
-        if self.by_age.capacity() > self.by_age.len().saturating_mul(2).max(8) {
-            self.by_age.shrink_to_fit();
         }
         if self.refreshing.capacity() > self.refreshing.len().saturating_mul(2).max(8) {
             self.refreshing.shrink_to_fit();
@@ -142,8 +140,9 @@ impl SessionAffinity {
             )),
             store: Mutex::new(Store {
                 entries: HashMap::new(),
-                by_age: VecDeque::new(),
+                by_age: BTreeSet::new(),
                 refreshing: HashSet::new(),
+                next_generation: 0,
             }),
         }
     }
@@ -178,10 +177,7 @@ impl SessionAffinity {
             return None;
         };
         store.release_expired(now);
-        store
-            .entries
-            .get(&id)
-            .map(|entry| entry.account_id)
+        store.entries.get(&id).map(|entry| entry.account_id)
     }
 
     pub(crate) fn remember(
@@ -250,7 +246,7 @@ impl SessionAffinity {
             if published && existing.published && existing.observed_at > observed_at {
                 return;
             }
-            if !published && existing.published && existing.account_id != account_id {
+            if !published && existing.published {
                 store.renew(id, existing, now + self.ttl);
                 return;
             }
@@ -264,21 +260,9 @@ impl SessionAffinity {
                 return;
             }
         }
-        let replacing = existing.is_some();
-        let generation = existing
-            .map(|entry| entry.generation.wrapping_add(1))
-            .unwrap_or(1);
-        let published = published
-            || existing.is_some_and(|entry| entry.published && entry.account_id == account_id);
-        let observed_at = if published {
-            existing
-                .map(|entry| entry.observed_at.max(observed_at))
-                .unwrap_or(observed_at)
-        } else {
-            observed_at
-        };
-        if replacing {
-            store.by_age.retain(|aged| aged.id != id);
+        let generation = store.generation();
+        if let Some(existing) = existing {
+            store.remove_age(id, existing);
         } else {
             store.evict_oldest(self.capacity);
             if store.entries.len() >= self.capacity {
@@ -295,7 +279,11 @@ impl SessionAffinity {
                 published,
             },
         );
-        store.by_age.push_back(Aged { id, generation });
+        store.by_age.insert(Aged {
+            expires_at: now + self.ttl,
+            id,
+            generation,
+        });
     }
 
     pub(crate) fn schedule_refresh(
@@ -340,8 +328,7 @@ impl SessionAffinity {
                 },
                 crate::db::unix_millis(),
             );
-            if let Ok(Ok(Some((account, observed_at)))) =
-                tokio::time::timeout(timeout, read).await
+            if let Ok(Ok(Some((account, observed_at)))) = tokio::time::timeout(timeout, read).await
             {
                 if let Ok(account_id) = Uuid::parse_str(&account) {
                     _guard.cache.remember_published(
@@ -411,13 +398,40 @@ mod tests {
         let now = Instant::now();
         let first = Uuid::now_v7();
         let second = Uuid::now_v7();
-        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", first, 10, false, now);
-        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", second, 11, false, now);
+        cache.remember_at(
+            &key,
+            "session",
+            "gpt-6.2-sol",
+            "openai",
+            first,
+            10,
+            false,
+            now,
+        );
+        cache.remember_at(
+            &key,
+            "session",
+            "gpt-6.2-sol",
+            "openai",
+            second,
+            11,
+            false,
+            now,
+        );
         assert_eq!(
             cache.lookup_at(&key, "session", "gpt-6.2-sol", "openai", now),
             Some(second)
         );
-        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", first, 10, false, now);
+        cache.remember_at(
+            &key,
+            "session",
+            "gpt-6.2-sol",
+            "openai",
+            first,
+            10,
+            false,
+            now,
+        );
         assert_eq!(
             cache.lookup_at(&key, "session", "gpt-6.2-sol", "openai", now),
             Some(second)
@@ -464,8 +478,26 @@ mod tests {
         let cache = cache(8, 10);
         let key = key();
         let now = Instant::now();
-        cache.remember_at(&key, "idle", "gpt-6.2-sol", "openai", Uuid::now_v7(), 1, false, now);
-        cache.remember_at(&key, "later", "gpt-6.2-sol", "openai", Uuid::now_v7(), 2, false, now);
+        cache.remember_at(
+            &key,
+            "idle",
+            "gpt-6.2-sol",
+            "openai",
+            Uuid::now_v7(),
+            1,
+            false,
+            now,
+        );
+        cache.remember_at(
+            &key,
+            "later",
+            "gpt-6.2-sol",
+            "openai",
+            Uuid::now_v7(),
+            2,
+            false,
+            now,
+        );
         let after = now + Duration::from_secs(11);
         assert_eq!(
             cache.lookup_at(&key, "later", "gpt-6.2-sol", "openai", after),
@@ -516,7 +548,14 @@ mod tests {
             id,
         };
         drop(guard);
-        assert!(!cache.store.lock().expect("affinity").refreshing.contains(&id));
+        assert!(
+            !cache
+                .store
+                .lock()
+                .expect("affinity")
+                .refreshing
+                .contains(&id)
+        );
     }
 
     #[test]
@@ -526,7 +565,16 @@ mod tests {
         let now = Instant::now();
         let local = Uuid::now_v7();
         let published = Uuid::now_v7();
-        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", local, 30, false, now);
+        cache.remember_at(
+            &key,
+            "session",
+            "gpt-6.2-sol",
+            "openai",
+            local,
+            30,
+            false,
+            now,
+        );
         cache.remember_at(
             &key,
             "session",
@@ -546,6 +594,115 @@ mod tests {
     }
 
     #[test]
+    fn local_success_does_not_hide_the_next_published_version() {
+        for same_account in [false, true] {
+            let cache = cache(8, 60);
+            let key = key();
+            let now = Instant::now();
+            let first = Uuid::now_v7();
+            let second = Uuid::now_v7();
+            cache.remember_at(&key, "session", "model", "openai", first, 10, true, now);
+            let local = if same_account { first } else { Uuid::now_v7() };
+            cache.remember_at(
+                &key,
+                "session",
+                "model",
+                "openai",
+                local,
+                40,
+                false,
+                now + Duration::from_secs(1),
+            );
+            cache.remember_at(
+                &key,
+                "session",
+                "model",
+                "openai",
+                second,
+                20,
+                true,
+                now + Duration::from_secs(2),
+            );
+            assert_eq!(
+                cache.lookup_at(
+                    &key,
+                    "session",
+                    "model",
+                    "openai",
+                    now + Duration::from_secs(2)
+                ),
+                Some(second)
+            );
+            assert_eq!(cache.queued(), 1);
+        }
+    }
+
+    #[test]
+    fn older_published_version_replaces_newer_local_observation_without_inheriting_its_clock() {
+        let cache = cache(8, 60);
+        let key = key();
+        let now = Instant::now();
+        let first = Uuid::now_v7();
+        let second = Uuid::now_v7();
+        cache.remember_at(
+            &key,
+            "session",
+            "model",
+            "openai",
+            Uuid::now_v7(),
+            40,
+            false,
+            now,
+        );
+        cache.remember_at(&key, "session", "model", "openai", first, 10, true, now);
+        cache.remember_at(&key, "session", "model", "openai", second, 20, true, now);
+        assert_eq!(
+            cache.lookup_at(&key, "session", "model", "openai", now),
+            Some(second)
+        );
+        // A delayed older publication cannot replace the actual newest publication.
+        cache.remember_at(&key, "session", "model", "openai", first, 15, true, now);
+        assert_eq!(
+            cache.lookup_at(&key, "session", "model", "openai", now),
+            Some(second)
+        );
+    }
+
+    #[test]
+    fn renewal_keeps_one_expiry_key_and_releases_the_other_expired_entry() {
+        let cache = cache(2, 10);
+        let key = key();
+        let now = Instant::now();
+        let account = Uuid::now_v7();
+        cache.remember_at(&key, "renewed", "model", "openai", account, 10, true, now);
+        cache.remember_at(&key, "idle", "model", "openai", account, 10, true, now);
+        for seconds in 1..=9 {
+            cache.remember_at(
+                &key,
+                "renewed",
+                "model",
+                "openai",
+                account,
+                20 + seconds,
+                false,
+                now + Duration::from_secs(seconds as u64),
+            );
+            assert_eq!(cache.queued(), 2);
+        }
+        let later = now + Duration::from_secs(11);
+        assert_eq!(
+            cache.lookup_at(&key, "idle", "model", "openai", later),
+            None
+        );
+        assert_eq!(
+            cache.lookup_at(&key, "renewed", "model", "openai", later),
+            Some(account)
+        );
+        assert_eq!(cache.queued(), 1);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
     fn later_local_success_keeps_the_published_account() {
         let cache = cache(8, 60);
         let key = key();
@@ -562,7 +719,16 @@ mod tests {
             true,
             now,
         );
-        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", local, 40, false, now);
+        cache.remember_at(
+            &key,
+            "session",
+            "gpt-6.2-sol",
+            "openai",
+            local,
+            40,
+            false,
+            now,
+        );
         assert_eq!(
             cache.lookup_at(&key, "session", "gpt-6.2-sol", "openai", now),
             Some(published)
