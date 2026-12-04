@@ -2,6 +2,10 @@ name: Projector delivery ClickHouse reader contract
 on:
   push:
     branches: [ci/projector-delivery-reader]
+  pull_request:
+    paths:
+      - .github/workflows/projector-delivery-reader.yml
+      - tests/ops/projector-delivery-reader/**
 permissions:
   contents: read
 jobs:
@@ -10,7 +14,7 @@ jobs:
     timeout-minutes: 45
     env:
       PROJECTOR_SOURCE_SHA: 8de72d98a2b7f2e429eede66445263c55748e276
-      DELIVERY_SOURCE_SHA: 9e78d529c3406bf5e47d8939814fccbc99527ac9
+      DELIVERY_SOURCE_SHA: 31f1e4ec0e76212d523b9439304fac6c12f2b6ec
       MTC_REQUEST_HISTORY_URL: http://127.0.0.1:8123
       E2E_COMBINED_HISTORY: '1'
     services:
