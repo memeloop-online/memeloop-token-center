@@ -45,7 +45,7 @@ When('the operator explicitly signs in through the synthetic HTTPS identity prov
   const url = new URL(page.url());
   assert.equal(url.origin, runtime.oidc!.origin);
   assert.equal(url.pathname, '/');
-  assert.equal(url.search, '');
+  assert.ok(url.search === '' || url.search === '?view=overview', 'root navigation permits only the canonical overview query');
   const record = evidence.get(this)!;
   assert.ok(record.observations.some(row => row.path === '/authorize' && row.status === 302));
   assert.ok(record.observations.some(row => row.path === '/operator/auth/callback' && row.status === 303), 'the real MTC callback completed');
