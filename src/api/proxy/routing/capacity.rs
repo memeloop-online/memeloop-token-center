@@ -34,6 +34,7 @@ impl SupplierAdmissionAuthority {
 
 #[cfg(test)]
 mod tests {
+    use super::SupplierAdmissionAuthority;
     #[test]
     fn direct_deepseek_authority_requires_real_official_generation_target() {
         let official = url::Url::parse("https://api.deepseek.com/v1/chat/completions").unwrap();
