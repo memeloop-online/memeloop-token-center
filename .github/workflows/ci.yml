@@ -745,6 +745,7 @@ jobs:
                 DROP TABLE request_identity_claims;'
             fi
             sql "BEGIN; $import168_undo"'
+              DROP TABLE existing_session_archive_anchors;
               DROP INDEX session_routing_terminals_key_pair_idx;
               ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session;
               ALTER TABLE session_routing_terminals DROP COLUMN key_pair_signal;
