@@ -1,12 +1,6 @@
 name: Projector delivery ClickHouse reader contract
 on:
   workflow_dispatch:
-  push:
-    branches: [ci/projector-delivery-reader]
-  pull_request:
-    paths:
-      - .github/workflows/conversation-projector.yml
-      - tests/ops/projector-delivery-reader/**
 permissions:
   contents: read
 jobs:

@@ -7,6 +7,9 @@ const run = (...args: string[]) => execFileSync(binary, ['request-history', ...a
 const sql = (query: string) => execFileSync('psql', ['-h','127.0.0.1','-U','token_center','-d','token_center_test','-Atc',query], {encoding:'utf8',env:{...process.env,PGPASSWORD:process.env.E2E_PG_PASSWORD}}).trim();
 assert.equal(sql('SELECT count(*) FROM request_records'), '0', 'installer is restricted to an empty fixture');
 run('start');
+// Complete the existing installation checkpoints only in this proven-empty DB.
+run('backfill','--page-size','16');
+assert.equal(sql("SELECT count(*) FROM request_history_backfill WHERE done=0"),'0');
 run('drain','--page-size','16');
 const owner = randomUUID();
 run('baseline-source','--owner',owner,'--page-size','16','--max-seconds','120');
