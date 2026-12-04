@@ -836,23 +836,40 @@ impl Database {
                 let _ = SOURCE_BEGIN_BUSY.try_with(|busy| busy.set(true));
             }
         })?;
-        let record_locator = sqlx::query(
+        let (created_at, owned) = match self.backend {
+            DatabaseBackend::Sqlite => {
+                // BEGIN IMMEDIATE already serializes writers. Check the exact
+                // locator-owned row without issuing a no-op record update.
+                let owned = sqlx::query("SELECT r.created_at, r.key_id FROM request_record_locators l JOIN request_records r ON r.id = l.id AND r.tenant_id = l.tenant_id AND r.created_at = l.created_at AND r.key_id = l.key_id WHERE l.id = $1 AND l.tenant_id = $2 AND r.reservation_id = $3 AND r.request_object = $4")
+                    .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string())
+                    .bind(identity.reservation_id.to_string()).bind(locator)
+                    .fetch_optional(&mut *transaction).await?;
+                let Some(owned) = owned else {
+                    return Ok(false);
+                };
+                (owned.try_get::<i64, _>("created_at")?, owned)
+            }
+            DatabaseBackend::PostgreSql => {
+                let record_locator = sqlx::query(
             "SELECT created_at, key_id FROM request_record_locators WHERE id = $1 AND tenant_id = $2",
         )
         .bind(identity.request_id.to_string())
         .bind(identity.tenant_id.to_string())
         .fetch_optional(&mut *transaction)
         .await?;
-        let Some(record_locator) = record_locator else {
-            return Ok(false);
-        };
-        let created_at: i64 = record_locator.try_get("created_at")?;
-        let key_id: String = record_locator.try_get("key_id")?;
-        let owned = sqlx::query("UPDATE request_records SET request_object = request_object WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3 AND request_object = $4 AND created_at = $5 AND key_id = $6 RETURNING key_id")
+                let Some(record_locator) = record_locator else {
+                    return Ok(false);
+                };
+                let created_at: i64 = record_locator.try_get("created_at")?;
+                let key_id: String = record_locator.try_get("key_id")?;
+                let owned = sqlx::query("UPDATE request_records SET request_object = request_object WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3 AND request_object = $4 AND created_at = $5 AND key_id = $6 RETURNING key_id")
             .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(identity.reservation_id.to_string()).bind(locator).bind(created_at).bind(&key_id)
             .fetch_optional(&mut *transaction).await?;
-        let Some(owned) = owned else {
-            return Ok(false);
+                let Some(owned) = owned else {
+                    return Ok(false);
+                };
+                (created_at, owned)
+            }
         };
         let clock = match self.backend {
             DatabaseBackend::PostgreSql => {
