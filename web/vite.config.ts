@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import { assetEncodings, fingerprintedTextAsset } from './build/asset-encodings';
 
 function operatorDocument(): Plugin {
   let base = '';
@@ -40,12 +41,13 @@ export default defineConfig({
       },
       generateBundle(_options, bundle) {
         for (const file of Object.keys(bundle)) {
-          if (/\.(js|css)$/.test(file) && !/^assets\/[^/\\]+-[A-Za-z0-9_-]{8}\.(js|css)$/.test(file)) {
+          if (/\.(js|css)$/.test(file) && !fingerprintedTextAsset.test(file)) {
             this.error(`Script or stylesheet does not match the immutable asset naming contract: ${file}`);
           }
         }
       },
     },
+    assetEncodings(),
   ],
   build: {
     outDir: 'dist',
