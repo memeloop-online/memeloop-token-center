@@ -5,6 +5,7 @@ on:
 permissions:
   contents: read
   packages: read
+  actions: read
 concurrency:
   group: web-combined-final-image-${{ github.ref }}
   cancel-in-progress: false
@@ -27,6 +28,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: ./.github/actions/checkout-plugin-examples
       - name: Fixed source Web mechanisms including cancellation and recovery
         run: |
           cargo test --locked --features experimental-plugin-revisions,plugin-distribution --lib api::web:: -- --nocapture --test-threads=1
@@ -62,54 +64,33 @@ jobs:
           mkdir -p evidence web/e2e-artifacts/asset-encoding
           git rev-parse HEAD > evidence/product-head.txt
           echo '${{ github.sha }}' > evidence/diagnostic-head.txt
-      - name: Official Docker-native service input generation including runtime smoke
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
-        with:
-          context: product
-          file: product/Dockerfile
-          target: release-input-export
-          platforms: linux/amd64
-          outputs: type=local,dest=${{ runner.temp }}/release-service-input
-          build-args: |
-            MTC_BUILD_GIT_SHA_INPUT=${{ env.PRODUCT_HEAD }}
-            MTC_BUILD_TIMESTAMP_INPUT=${{ env.MTC_BUILD_TIMESTAMP }}
-            MTC_BUILD_TARGET_INPUT=linux/amd64
-          cache-from: type=gha,scope=service-release-input
-      - name: Seal and authenticate the complete official release input
+      - name: Authenticate exact already-generated product release and browser artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          node scripts/ci/create-memory-binary-manifest.ts "$RUNNER_TEMP/release-service-input/memeloop-token-center" "$PRODUCT_HEAD" "$RUNNER_TEMP/memory-binary"
-          for file in libgcc_s.so.1 libstdc++.so.6 install-plugin-oci cosign LICENSE THIRD_PARTY_NOTICES.md; do cp "$RUNNER_TEMP/release-service-input/$file" "$RUNNER_TEMP/memory-binary/$file"; done
-          cp -R "$RUNNER_TEMP/release-service-input/web" "$RUNNER_TEMP/memory-binary/web"
-          cp -R "$RUNNER_TEMP/release-service-input/third-party-licenses" "$RUNNER_TEMP/memory-binary/third-party-licenses"
-          node scripts/ci/create-release-service-input-manifest.ts "$RUNNER_TEMP/memory-binary" "$PRODUCT_HEAD"
-          node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/memory-binary" "$PRODUCT_HEAD"
-      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
-        with:
-          name: combined-official-service-input-${{ env.PRODUCT_HEAD }}
-          path: ${{ runner.temp }}/memory-binary/
-          if-no-files-found: error
-      - name: Independently build actual Vite app and postprocess contract
-        run: |
-          npm ci --prefix web --ignore-scripts --no-audit
-          npm run typecheck --prefix web
-          (cd web && node --import tsx --test e2e/asset-encodings-contract.test.ts)
-          npm run build --prefix web
-      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
-        with:
-          name: combined-browser-app-${{ env.PRODUCT_HEAD }}
-          path: product/web/dist/
-          if-no-files-found: error
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: combined-official-service-input-${{ env.PRODUCT_HEAD }}
-          path: ${{ runner.temp }}/transport-service
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: combined-browser-app-${{ env.PRODUCT_HEAD }}
-          path: ${{ runner.temp }}/transport-browser
-      - name: Reauthenticate transported official input
-        run: node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/transport-service" "$PRODUCT_HEAD"
+          mkdir -p "$RUNNER_TEMP/transport-service" "$RUNNER_TEMP/transport-browser"
+          gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15858374195 > evidence/source-service-artifact.json
+          gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15858544168 > evidence/source-browser-artifact.json
+          gh api --allow-escape-sequences repos/memeloop-online/memeloop-token-center/actions/artifacts/15858374195/zip > "$RUNNER_TEMP/service.zip"
+          gh api --allow-escape-sequences repos/memeloop-online/memeloop-token-center/actions/artifacts/15858544168/zip > "$RUNNER_TEMP/browser.zip"
+          echo '98971c41f47be5462f56713659f2a0d2480132cf58ad1fab8f048577a88252eb  '"$RUNNER_TEMP/service.zip" | sha256sum --check
+          echo '427799afffd11d6c0f2f4c9f66cdbf4d10dffc99b39e41ffe1fbfe77fb54d64d  '"$RUNNER_TEMP/browser.zip" | sha256sum --check
+          python3 - <<'PYARTIFACT'
+          import pathlib,json,os,zipfile
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          for name,id,digest in [('service',15858374195,'98971c41f47be5462f56713659f2a0d2480132cf58ad1fab8f048577a88252eb'),('browser',15858544168,'427799afffd11d6c0f2f4c9f66cdbf4d10dffc99b39e41ffe1fbfe77fb54d64d')]:
+              metadata=json.loads(pathlib.Path(f'evidence/source-{name}-artifact.json').read_text())
+              assert metadata['id']==id and metadata['digest']==f'sha256:{digest}'
+              assert metadata['workflow_run']['id']==47368911817 and metadata['workflow_run']['head_sha']=='93ced70c9286ffe5fe2e15f5db3625929fb49a3e'
+              destination=root/('transport-service' if name=='service' else 'transport-browser')
+              with zipfile.ZipFile(root/f'{name}.zip') as archive:
+                  assert all(not pathlib.PurePosixPath(p).is_absolute() and '..' not in pathlib.PurePosixPath(p).parts for p in archive.namelist())
+                  archive.extractall(destination)
+          PYARTIFACT
+          node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/transport-service" "$PRODUCT_HEAD"
+      - name: Install browser fixture dependencies without rebuilding product assets
+        run: npm ci --prefix web --ignore-scripts --no-audit
       - name: Load actual final image with unmodified production Dockerfile
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:

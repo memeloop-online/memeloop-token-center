@@ -97,11 +97,12 @@ try {
    assert.equal(records.filter(event=>!event.cached).length,current==='cold'?1:0,`${current} actual wire Operator fetch count`);
    if(current==='cold'){assert.equal(resources[0].encoded,encoded.body.length);assert.equal(resources[0].decoded,operatorOriginal.length);assert.ok(resources[0].transfer>0);}else assert.equal(resources[0].transfer,0);
    navigation.push({phase:current,resources,records});
+   writeFileSync(`${evidence}/navigation.json`,JSON.stringify(navigation,null,2));
  }
  const portalContext=await runtime.requireBrowser().newContext({locale:'en-US',serviceWorkers:'block'});
  const portal=await portalContext.newPage();const portalRequests:string[]=[];
  portal.on('request',(request:any)=>{if(new URL(request.url()).pathname==='/ui-assets/'+operatorPath)portalRequests.push(request.url());});
- await portal.goto(new URL('/',baseURL).toString());await portal.locator('main').waitFor();await portal.waitForLoadState('load');
+ await portal.goto(new URL('/portal',baseURL).toString());await portal.locator('main').waitFor();await portal.waitForLoadState('load');
  assert.deepEqual(portalRequests,[],'cold Portal must not fetch Operator');
  const portalResources=await portal.evaluate((path:string)=>performance.getEntriesByType('resource').filter(e=>new URL(e.name).pathname===path).length,'/ui-assets/'+operatorPath);assert.equal(portalResources,0);
  navigation.push({phase:'cold-portal',operatorRequests:portalRequests,operatorResources:portalResources});
