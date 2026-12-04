@@ -42,11 +42,11 @@ export function apiRequestInit(path: string, credential: string, init: RequestIn
   return { ...init, headers };
 }
 
-export async function api<T>(
+export async function apiResponse<T>(
   path: string,
   credential: string,
   init: RequestInit = {},
-): Promise<T> {
+): Promise<{ data: T; headers: Headers }> {
   const response = await fetch(path, apiRequestInit(path, credential, init));
   const requestId = responseRequestId(response);
   const text = await response.text();
@@ -62,7 +62,11 @@ export async function api<T>(
     const error = typeof body === 'object' && body && 'error' in body ? body.error : undefined;
     throw new ApiError(error?.message ?? `HTTP ${response.status}`, response.status, error?.code, requestId, error?.message_en);
   }
-  return body as T;
+  return { data: body as T, headers: response.headers };
+}
+
+export async function api<T>(path: string, credential: string, init: RequestInit = {}): Promise<T> {
+  return (await apiResponse<T>(path, credential, init)).data;
 }
 
 const retryableReadStatuses = new Set([502, 503, 504]);

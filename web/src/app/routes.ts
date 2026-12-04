@@ -65,7 +65,8 @@ export function isPluginRouteKey(value: string): value is PluginRouteKey {
 let operatorAtRoot = false;
 
 /** Initialize from the server's non-secret origin configuration before mounting navigation. */
-export function configureAppRouting(operatorOrigin: string, currentOrigin: string): void {
+export function configureAppRouting(operatorOrigin: string | null, currentOrigin: string): void {
+  if (operatorOrigin === null) { operatorAtRoot = false; return; }
   const configured = new URL(operatorOrigin);
   if (!['https:', 'http:'].includes(configured.protocol) || configured.origin !== operatorOrigin) throw new Error('Invalid operator origin');
   operatorAtRoot = configured.origin === currentOrigin;

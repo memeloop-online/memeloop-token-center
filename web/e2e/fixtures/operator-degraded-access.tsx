@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client';
 
+import { AppBootstrap } from '../../src/app/AppBootstrap';
 import { AppShell } from '../../src/app/AppShell';
 import { useAppLocation } from '../../src/app/useAppLocation';
 import { isPluginRouteKey } from '../../src/app/routes';
@@ -23,13 +24,11 @@ interface TenantRecord {
 }
 
 declare global {
-  interface Window { degradedStartup?: { unified: boolean; modeUnavailable: boolean }; degradedFixture: { calls: string[]; mode: Mode }; degradedOidc: { logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; logoutResponses: number; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void } }
+  interface Window { degradedStartup?: { modeUnavailable: boolean }; degradedFixture: { calls: string[]; mode: Mode }; degradedOidc: { logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; logoutResponses: number; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void } }
 }
 
 const parameters = new URLSearchParams(location.search);
-const unified = window.degradedStartup?.unified ?? (parameters.get('unified') === '1');
 const modeUnavailable = window.degradedStartup?.modeUnavailable ?? (parameters.get('login-mode') === 'unavailable');
-const fixtureCredential = 'mts_degraded_fixture_alpha';
 let tenantRecords: TenantRecord[] = [
   { external_id: 'default', status: 'active' },
   { external_id: 'north', status: 'active' },
@@ -38,6 +37,7 @@ let tenantRecords: TenantRecord[] = [
 window.degradedFixture = { calls: [], mode: parameters.get('mode') === 'outage' ? 'outage' : 'ok' };
 let sessionAvailable = parameters.get('session') !== 'anonymous';
 let sessionGeneration = 0;
+const sessionEpoch = () => `00000000-0000-4000-8000-${String(sessionGeneration + 1).padStart(12, '0')}`;
 let releaseLogout: ((status: number) => void) | undefined;
 window.degradedOidc = {
   logoutRequests: [], logoutResponses: 0, deferLogout: false, failLogout: false, networkLogout: false,
@@ -52,15 +52,6 @@ function json(value: unknown, status = 200) {
   });
 }
 
-function credentialOf(init?: RequestInit) {
-  const header = new Headers(init?.headers).get('Authorization') ?? '';
-  return header.replace(/^Bearer\s+/, '');
-}
-
-function credentialTag(credential: string) {
-  return credential ? credential.slice(-5) : '-';
-}
-
 function managementTenant(pathname: string) {
   return decodeURIComponent(pathname.slice('/internal/v1/tenant-management/'.length).split('/')[0] ?? '');
 }
@@ -68,10 +59,12 @@ function managementTenant(pathname: string) {
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
   if (url.pathname === '/ui-assets/operator-login-mode') return modeUnavailable
-    ? new Response(null, { status: 503 }) : Response.json({ unified });
+    ? Response.json({ unified: false, operator_origin: location.origin }, { status: 503 }) : Response.json({ unified: true, operator_origin: location.origin });
   const method = init?.method ?? 'GET';
-  const credential = credentialOf(init);
-  const browserIdentity = unified && credential === 'mtc:authentik-browser' && sessionAvailable;
+  const browserIdentity = sessionAvailable && !new Headers(init?.headers).has('Authorization') && init?.credentials === 'same-origin';
+  if (url.pathname === '/operator/auth/session') return browserIdentity
+    ? Response.json({ session_epoch: sessionEpoch() })
+    : new Response(null, { status: 401 });
   if (url.pathname === '/operator/auth/logout') {
     window.degradedOidc.logoutRequests.push({ method, credentials: init?.credentials, cache: init?.cache, redirect: init?.redirect, authorization: new Headers(init?.headers).has('Authorization') });
     if (window.degradedOidc.networkLogout) throw new TypeError('Synthetic sign-out transport failure');
@@ -82,15 +75,15 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     window.degradedOidc.logoutResponses += 1;
     return new Response(null, { status });
   }
-  window.degradedFixture.calls.push(`${method} ${url.pathname} [${credentialTag(credential)}]`);
+  window.degradedFixture.calls.push(`${method} ${url.pathname} [-]`);
   if (url.pathname === '/internal/v1/tenants') {
-    if (credential !== fixtureCredential && !browserIdentity) return json({ error: { message: 'Credential rejected' } }, 401);
+    if (!browserIdentity) return json({ error: { message: 'Credential rejected' } }, 401);
     if (window.degradedFixture.mode === 'outage') return json({ error: { message: 'Tenant store unavailable' } }, 503);
     if (window.degradedFixture.mode === 'forbidden') return json({ error: { message: 'Operator role revoked' } }, 403);
-    return json(tenantRecords.filter((tenant) => tenant.status === 'active').map(({ external_id }) => ({ external_id })));
+    return Response.json(tenantRecords.filter((tenant) => tenant.status === 'active').map(({ external_id }) => ({ external_id })), { headers: { 'x-mtc-operator-session-epoch': sessionEpoch() } });
   }
   if (url.pathname === '/internal/v1/tenant-management') {
-    if (credential !== fixtureCredential && !browserIdentity) return json({ error: { message: 'Credential rejected' } }, 401);
+    if (!browserIdentity) return json({ error: { message: 'Credential rejected' } }, 401);
     if (window.degradedFixture.mode === 'management-denied') return json({ error: { message: 'Tenant management scope missing' } }, 403);
     if (method === 'GET') return json(tenantRecords);
     if (method === 'POST') {
@@ -101,7 +94,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     }
   }
   if (url.pathname.startsWith('/internal/v1/tenant-management/')) {
-    if (credential !== fixtureCredential && !browserIdentity) return json({ error: { message: 'Credential rejected' } }, 401);
+    if (!browserIdentity) return json({ error: { message: 'Credential rejected' } }, 401);
     const tenantId = managementTenant(url.pathname);
     const action = url.pathname.split('/').at(-1);
     const tenant = tenantRecords.find((value) => value.external_id === tenantId);
@@ -131,10 +124,10 @@ function Fixture() {
   </AppShell>;
 }
 
-if (parameters.get('seeded') !== '0') localStorage.setItem('mtc.operator.service-credential.v1', fixtureCredential);
+if (parameters.get('seeded') !== '0') localStorage.setItem('mtc.operator.service-credential.v1', 'synthetic-retired-secret');
 let root = createRoot(document.getElementById('root')!);
 function renderFixture() {
-  root.render(<I18nProvider><MtcFluentProvider><Fixture /></MtcFluentProvider></I18nProvider>);
+  root.render(<I18nProvider><MtcFluentProvider><AppBootstrap><Fixture /></AppBootstrap></MtcFluentProvider></I18nProvider>);
 }
 function remountFixture() {
   // A new browser identity is observed by a fresh component, after the old

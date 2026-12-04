@@ -52,15 +52,15 @@ function bodyUsesTenant(document: SchemaObject, pathname: string, method: string
   return declaresTenant(document, object(content?.['application/json'])?.schema);
 }
 
-/** Credentials and transport options are owned by the host, never by a plugin request. */
-export function createOperatorApiBridge(credential: string, tenantExternalId: string) {
+/** Cookie transport and UI scope are owned by the host, never by a plugin request. */
+export function createOperatorApiBridge(sessionKey: string, tenantExternalId: string) {
   let discoveredSchema: SchemaObject | undefined;
   async function prepare(request: OperatorUiApiRequestV1): Promise<{ path: string; init: RequestInit }> {
     const { path, signal } = request;
     // Reject ambiguous URL forms before URL normalization can reinterpret them.
-    if (typeof path !== 'string' || (!/^\/(?:internal|self)\/v1\//.test(path) && !/^\/v1\//.test(path))
+    if (typeof path !== 'string' || !/^\/internal\/v1\//.test(path)
       || /[\\\s#]/.test(path)) {
-      throw new Error('API path must be an absolute same-origin API path');
+      throw new Error('API path must be a same-origin /internal/v1/ control path');
     }
     const url = new URL(path, 'https://operator.invalid');
     if (url.origin !== 'https://operator.invalid' || url.username || url.password
@@ -75,11 +75,15 @@ export function createOperatorApiBridge(credential: string, tenantExternalId: st
     if (tenantExternalId) url.searchParams.set('tenant_external_id', tenantExternalId);
     else if (url.searchParams.has('tenant_external_id')) throw new Error('API request cannot replace the active tenant');
     let body = request.body;
+    if (body && typeof body === 'object' && !Array.isArray(body) && Object.hasOwn(body, 'tenant_external_id')) {
+      if (!tenantExternalId) throw new Error('API request cannot replace the active tenant');
+      body = { ...body, tenant_external_id: tenantExternalId };
+    }
     if (url.pathname.startsWith('/internal/v1/') && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
       // The backend's JSON tenant defaults do not consult query parameters. Use
       // the published request schema so global endpoints with strict bodies keep
       // their original contract, while tenant-aware writes cannot default away.
-      const document = discoveredSchema ?? await api<SchemaObject>('/internal/v1/api-schema', credential, {
+      const document = discoveredSchema ?? await api<SchemaObject>('/internal/v1/api-schema', sessionKey, {
         signal, redirect: 'error', credentials: 'same-origin',
       });
       // Cache completed reads only. An aborted discovery must remain retryable.
@@ -90,10 +94,6 @@ export function createOperatorApiBridge(credential: string, tenantExternalId: st
         if (body !== undefined && !object(body)) throw new Error('Tenant-scoped API requests require an object body');
         body = { ...object(body), tenant_external_id: tenantExternalId };
       }
-    }
-    if (body && typeof body === 'object' && !Array.isArray(body) && Object.hasOwn(body, 'tenant_external_id')) {
-      if (!tenantExternalId) throw new Error('API request cannot replace the active tenant');
-      body = { ...body, tenant_external_id: tenantExternalId };
     }
     if ((method === 'GET' || method === 'HEAD') && body !== undefined) throw new Error('Read requests cannot include a body');
     return { path: `${url.pathname}${url.search}`, init: {
@@ -106,11 +106,11 @@ export function createOperatorApiBridge(credential: string, tenantExternalId: st
   }
   async function requestApi<T = unknown>(request: OperatorUiApiRequestV1): Promise<T> {
     const { path, init } = await prepare(request);
-    return api<T>(path, credential, init);
+    return api<T>(path, sessionKey, init);
   }
   async function requestApiStream(request: OperatorUiApiRequestV1): Promise<OperatorUiApiStreamV1> {
     const { path, init } = await prepare(request);
-    const response = await fetch(path, apiRequestInit(path, credential, { ...init, headers: {
+    const response = await fetch(path, apiRequestInit(path, sessionKey, { ...init, headers: {
       Accept: 'text/event-stream',
       ...(init.body === undefined ? {} : { 'Content-Type': 'application/json' }),
     } }));

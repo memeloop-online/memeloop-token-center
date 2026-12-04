@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium, type Page } from 'playwright';
 import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
 import type { ManagedModelSyncResponse } from '../src/types.js';
 import { quotaBatchFixtureResponse } from './support/quota-batch.js';
 
@@ -536,7 +537,7 @@ async function stubProvidersPage(page: Page, options: { denySync?: boolean; deny
       return route.fulfill({ status: 403, json: { error: { message: 'write denied' } } });
     }
     reads.push(url);
-    if (path === '/internal/v1/tenants') return route.fulfill({ json: [
+    if (path === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [
       { external_id: 'fixture-a', name: 'Tenant A' }, { external_id: 'fixture-b', name: 'Tenant B' },
     ] });
     if (path === '/internal/v1/provider-types') return route.fulfill({ json: [{

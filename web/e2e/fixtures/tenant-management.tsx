@@ -1,3 +1,4 @@
+import { operatorFixtureSession, operatorFixtureSessionHeaders } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 
 import { AppShell } from '../../src/app/AppShell';
@@ -45,13 +46,13 @@ function managementTenant(pathname: string) {
 
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
-  if (url.pathname === '/ui-assets/operator-login-mode') return Response.json({ unified: false });
+  if (url.pathname === '/operator/auth/session') return Response.json(operatorFixtureSession);
   const method = init?.method ?? 'GET';
   const call = `${method} ${url.pathname}${url.search}`;
   window.tenantFixture.calls.push(call);
   if (url.pathname === '/internal/v1/tenants') {
     if (scenario === 'denied') return json({ error: { message: 'Tenant access denied' } }, 403);
-    return json(tenantRecords.filter((tenant) => tenant.status === 'active').map(({ external_id }) => ({ external_id })));
+    return Response.json(tenantRecords.filter((tenant) => tenant.status === 'active').map(({ external_id }) => ({ external_id })), { headers: operatorFixtureSessionHeaders });
   }
   if (url.pathname === '/internal/v1/tenant-management') {
     if (scenario === 'management-denied') return json({ error: { message: 'Tenant management denied' } }, 403);
