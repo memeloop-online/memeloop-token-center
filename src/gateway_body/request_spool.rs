@@ -1209,14 +1209,15 @@ async fn recover_fenced_source(
         match attempt {
             Ok(()) => return,
             Err(error) => {
-                tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "fenced staging writer retains original for independent recovery")
+                tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "fenced staging writer retains original for independent recovery");
+                #[cfg(test)]
+                if matches!(error, crate::error::AppError::Storage { .. })
+                    && let Ok(archive) = database.body_archive()
+                    && crate::archive::retry_test_gate::failed(archive, false).await
+                {
+                    continue;
+                }
             }
-        }
-        #[cfg(test)]
-        if let Ok(archive) = database.body_archive()
-            && crate::archive::retry_test_gate::failed(archive, false).await
-        {
-            continue;
         }
         tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
     }
