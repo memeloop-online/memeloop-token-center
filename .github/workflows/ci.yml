@@ -289,6 +289,8 @@ jobs:
         run: node --test tests/load/test-benchmark-memory.ts
       - name: Verify durable archive RSS harness contract
         run: node --test tests/load/test-durable-archive-memory.ts
+      - name: Verify the host's immutable Vite asset response policy
+        run: cargo test --locked --features experimental-plugin-revisions --lib api::web::tests::only_successful_fingerprinted_vite_assets_get_immutable_cache -- --exact
       - run: cargo fmt --all -- --check
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
         run: |
