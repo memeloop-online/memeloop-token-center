@@ -19,14 +19,14 @@ export class DogfoodWorld extends World {
 
   async createBrowserContext(): Promise<void> {
     this.context = await runtime.requireBrowser().newContext({
-      baseURL: baseURL.toString(),
+      baseURL: runtime.oidc?.origin ?? baseURL.toString(),
       viewport: { width: 1280, height: 900 },
     });
     this.page = await this.context.newPage();
     this.page.on('console', (message) => {
-      if (message.type() === 'error') this.consoleErrors.push(message.text());
+      if (message.type() === 'error') this.consoleErrors.push(runtime.oidc ? 'OIDC browser console error' : message.text());
     });
-    this.page.on('pageerror', (error) => this.consoleErrors.push(error.message));
+    this.page.on('pageerror', (error) => this.consoleErrors.push(runtime.oidc ? 'OIDC browser page error' : error.message));
     this.page.on('requestfailed', (request) => {
       const failure = request.failure()?.errorText ?? 'unknown';
       if (failure === 'net::ERR_ABORTED' && this.expectedCredentialSupersessionAborts.delete(request)) return;
@@ -35,7 +35,7 @@ export class DogfoodWorld extends World {
       // Catalog searches and monitoring snapshots cancel superseded reads on
       // query, tenant or page changes; other failures must remain observable.
       if (isExpectedResourceAbort(request.method(), request.url(), failure)) return;
-      this.failedRequests.push(`${request.method()} ${request.url()}: ${failure}`);
+      this.failedRequests.push(`${request.method()} ${new URL(request.url()).pathname}: ${failure}`);
     });
     this.page.on('response', (response) => {
       if (response.status() >= 400 && response.status() < 500) {

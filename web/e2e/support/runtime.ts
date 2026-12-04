@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser } from 'playwright';
+import { seedOidcIdentity } from './oidc-https-fixture.mjs';
 import { ApiError, streamSse } from '../../src/api.js';
 import type { RequestEvent } from '../../src/types.js';
 
@@ -248,6 +249,7 @@ interface JsonRequest {
 class E2ERuntime {
   browser?: Browser;
   seed?: SeedState;
+  oidc?: { origin: string; issuer: string; chromiumHome: string; ca: string };
   private server?: ChildProcess;
   private serverExit?: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
@@ -260,14 +262,32 @@ class E2ERuntime {
       env: { ...process.env, MTC_E2E_SERVICE_TOKEN: bootstrapToken },
       stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
     });
+    const oidcReady = process.env.MTC_E2E_OIDC_FIXTURE === '1' ? new Promise<void>((resolveReady, reject) => {
+      assert.ok(process.env.MTC_E2E_BINARY, 'OIDC browser contract requires the existing GHA-built binary');
+      const onMessage = (message: unknown) => {
+        if (!message || typeof message !== 'object' || !('type' in message) || message.type !== 'oidc-fixture') return;
+        const value = message as Record<string, unknown>;
+        if (![value.origin, value.issuer, value.chromiumHome, value.ca].every(field => typeof field === 'string')) {
+          reject(new Error('Invalid synthetic OIDC runtime metadata')); return;
+        }
+        this.oidc = { origin: value.origin as string, issuer: value.issuer as string, chromiumHome: value.chromiumHome as string, ca: value.ca as string };
+        server.off('message', onMessage); resolveReady();
+      };
+      server.on('message', onMessage);
+      server.once('exit', () => reject(new Error('OIDC fixture exited before HTTPS readiness')));
+      server.once('error', () => reject(new Error('OIDC fixture could not start')));
+    }) : undefined;
     this.server = server;
     this.serverExit = new Promise((resolveExit) => {
       server.once('exit', (code, signal) => resolveExit({ code, signal }));
     });
-    await this.waitUntilMockOwned();
+    await Promise.all([this.waitUntilMockOwned(), oidcReady]);
     await this.waitUntilReady();
     this.seed = await seedThroughHttp();
-    this.browser = await chromium.launch({ headless: true, executablePath: chromium.executablePath() });
+    if (this.oidc) await seedOidcIdentity({ controlOrigin: baseURL.origin, bootstrapToken, tenant });
+    this.browser = await chromium.launch({ headless: true, executablePath: chromium.executablePath(),
+      ...(this.oidc ? { env: { ...process.env, HOME: this.oidc.chromiumHome } } : {}),
+    });
   }
 
   async stop(): Promise<void> {
