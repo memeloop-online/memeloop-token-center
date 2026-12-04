@@ -29,7 +29,8 @@ on:
           - next-release
           - admission-cancel
           - quota-outage
-          - session-affinity-cb8d
+          - deepseek-ec67
+          - archive-d13b
           - conversation-812
           - projection-scheduler-987
           - legacy-archive-bound
@@ -465,7 +466,7 @@ jobs:
           run_exact http_settings::factory::inference_policy_tests::inference_total_deadline_policy_is_cache_isolated_from_control_requests
           run_exact http_settings::factory::inference_policy_tests::inference_preserves_an_explicit_read_inactivity_policy
   admission-quota-contract:
-    if: inputs.contract == 'admission-cancel' || inputs.contract == 'quota-outage' || (inputs.contract == 'session-affinity-cb8d' && inputs.source_revision == 'cb8d2e3d38ef956e1e578d7963a3870f4e18de28')
+    if: inputs.contract == 'admission-cancel' || inputs.contract == 'quota-outage' || (inputs.contract == 'deepseek-ec67' && inputs.source_revision == 'ec67bd2abfd46dae136eb115d6af7722c9038455') || (inputs.contract == 'archive-d13b' && inputs.source_revision == 'd13bc9b7bb2ea16b1afdcc94335c161d1273b338')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -492,16 +493,34 @@ jobs:
           grep -F '1 passed; 0 failed' /tmp/admission-contract.log
           cargo test --locked --lib db::request_pool::tests::cancelled_executor_wait_sends_no_sql_and_closed_pool_is_not_retried -- --exact 2>&1 | tee /tmp/cancel-contract.log
           grep -F '1 passed; 0 failed' /tmp/cancel-contract.log
-      - name: Verify all eleven fixed session affinity contracts
-        if: inputs.contract == 'session-affinity-cb8d'
+      - name: Verify named contracts for this fixed source only
+        if: inputs.contract == 'deepseek-ec67' || inputs.contract == 'archive-d13b'
+        env:
+          PROFILE: ${{ inputs.contract }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = cb8d2e3d38ef956e1e578d7963a3870f4e18de28
-          test "$(git rev-parse 'HEAD^{tree}')" = 393761fc8489dae8403ce6968435baefceab6b08
-          log="$RUNNER_TEMP/session-affinity-cb8d.log"
-          cargo test --locked --all-features --lib --color never api::proxy::session_affinity::tests:: 2>&1 | tee "$log"
-          test "$(grep -Ec '^test api::proxy::session_affinity::tests::[a-z_]+ \.\.\. ok$' "$log")" = 11
-          grep -E '^test result: ok\. 11 passed; 0 failed; 0 ignored;' "$log"
+          case "$PROFILE" in
+            deepseek-ec67)
+              sha=ec67bd2abfd46dae136eb115d6af7722c9038455
+              tree=1edc7c49c09ceeb5720ed93bbb8793ba198a6ceb
+              prefix=api::proxy::tests::supplier_quota::deepseek_admission::
+              cases=(direct_deepseek_concurrency_429_retries_same_once_without_rotating_shared_capacity compatible_relay_does_not_inherit_direct_deepseek_429_recovery direct_deepseek_ambiguous_billing_or_accepted_rejection_never_replays_or_rotates)
+              ;;
+            archive-d13b)
+              sha=d13bc9b7bb2ea16b1afdcc94335c161d1273b338
+              tree=c00e934381f2d8a056e91c3c2dc7673218595147
+              prefix=api::proxy::tests::
+              cases=(buffered_text_response_survives_total_archive_failure_with_durable_pending_bodies streaming_text_delivery_does_not_wait_for_an_unavailable_archive_worker)
+              ;;
+            *) exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$sha"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
+          selectors=("${cases[@]/#/$prefix}")
+          log="$RUNNER_TEMP/$PROFILE.log"
+          cargo test --locked --all-features --lib --color never -- --exact "${selectors[@]}" --test-threads=1 2>&1 | tee "$log"
+          for name in "${selectors[@]}"; do grep -Fx "test $name ... ok" "$log"; done
+          grep -E "^test result: ok\\. ${#selectors[@]} passed; 0 failed; 0 ignored;" "$log"
       - name: Verify quota outage recovery
         if: inputs.contract == 'quota-outage'
         run: |
