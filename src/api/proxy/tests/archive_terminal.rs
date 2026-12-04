@@ -1130,12 +1130,23 @@ async fn consumed_and_discarded_readers_retain_full_capture_with_bounded_backpre
 #[tokio::test]
 async fn original_delivery_reaches_eof_while_object_storage_is_paused() {
     let directory = tempfile::tempdir().unwrap();
-    let state = AppState::initialize(crate::config::Config::for_test(format!(
+    let mut state = AppState::initialize(crate::config::Config::for_test(format!(
         "sqlite://{}?mode=rwc",
         directory.path().join("local-original.db").display(),
     )))
     .await
     .unwrap();
+    state.archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
+    state.db = state.db.clone().with_archive(state.archive.clone());
+    state.persistence_db = state
+        .persistence_db
+        .clone()
+        .with_archive(state.archive.clone());
+    let source_memory = state
+        .persistence
+        .stream_memory
+        .reservation()
+        .shared_budget();
     let identity = crate::db::ArchiveSpoolIdentity {
         tenant_id: Uuid::now_v7(),
         request_id: Uuid::now_v7(),
@@ -1151,14 +1162,25 @@ async fn original_delivery_reaches_eof_while_object_storage_is_paused() {
         headers: HeaderMap::new(),
         version: http::Version::HTTP_11,
         content_length: Some(65 * 1024 * 1024),
-        stream: Box::pin(
-            futures_util::stream::iter(0..1040).then(|index| async move {
-                // Model an asynchronously arriving supplier frame, independently
-                // of archival progress; an all-Ready iterator monopolizes this task.
+        stream: Box::pin(futures_util::stream::iter(0..1040).then(move |index| {
+            let source_memory = source_memory.clone();
+            async move {
+                if index % 16 == 0 {
+                    // Bound only this synthetic supplier's next group, leaving
+                    // actual credit for its per-frame metadata and coalescing.
+                    let next_group = 17 * (64 * 1024 + 256);
+                    loop {
+                        let (used, limit, _, _) = source_memory.snapshot();
+                        if limit.saturating_sub(used) >= next_group {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
                 tokio::task::yield_now().await;
                 Ok(Bytes::from(vec![(index % 251) as u8; 64 * 1024]))
-            }),
-        ),
+            }
+        })),
     }
     .with_original_archive_capture(&state, identity);
     assert_eq!(response.status(), StatusCode::OK);
