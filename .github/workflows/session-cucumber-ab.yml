@@ -19,6 +19,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
@@ -30,7 +31,9 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - name: Build fixed host and browser once
         run: |
-          test "$(git rev-parse HEAD^)" = e2423cc78887251e8a54c240ec9f39e434ddb6f3
+          git fetch --no-tags --depth=1 origin e2423cc78887251e8a54c240ec9f39e434ddb6f3
+          git cat-file -e e2423cc78887251e8a54c240ec9f39e434ddb6f3^{commit}
+          git diff --exit-code e2423cc78887251e8a54c240ec9f39e434ddb6f3 -- src web Cargo.toml Cargo.lock
           cargo build --locked --features experimental-plugin-revisions --bin memeloop-token-center
           cd web
           npm ci --no-audit
