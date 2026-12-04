@@ -75,6 +75,7 @@ async function httpFixture(context: BrowserContext) {
     if (url.pathname === '/internal/v1/plugins/directory-contract/data/health') {
       return route.fulfill({ json: { data: { status: `ready-${generation}` }, partial: false, provenance: { plugin_id: 'directory-contract', endpoint_id: 'health', origin: 'https://example.com', fetched_at: Date.now(), source: 'component', freshness: 'fresh', last_attempt_at: Date.now(), next_attempt_at: Date.now() + 30_000, consecutive_failures: 0 } } });
     }
+    if (url.pathname.startsWith('/internal/v1/plugin-runtime')) return route.fulfill({ status: 403, json: { error: { message: 'Runtime management is outside this directory-read fixture' } } });
     if (url.pathname === '/internal/v1/model-picker-options') return route.fulfill({ json: { contract_version: 'model_picker_projection_v1', data: [], next_cursor: null } });
     if (url.pathname === '/internal/v1/filter-assistant/settings') return route.fulfill({ json: null });
     return route.fulfill({ json: [] });
