@@ -1,8 +1,8 @@
 //! Process-local session affinity.
 //!
-//! The request path only reads this map. A miss schedules one background read,
-//! and a successful response records the account directly. Idle entries leave
-//! from the oldest end, and a cancelled read always drops its in-flight mark.
+//! A hit is served from this map. A miss reads the published routing row before
+//! the account is chosen, then stores that row. Idle entries leave from the
+//! oldest end, and a cancelled read always drops its in-flight mark.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -296,6 +296,41 @@ impl SessionAffinity {
             },
         );
         store.by_age.push_back(Aged { id, generation });
+    }
+
+
+    /// Read the published account before selection. The configured refresh
+    /// timeout bounds the wait; a miss or a timeout leaves the native order.
+    pub(crate) async fn load_published(
+        &self,
+        state: &AppState,
+        key: &AuthenticatedKey,
+        session: &str,
+        model: &str,
+        protocol: &str,
+    ) -> Option<Uuid> {
+        if !self.enabled() {
+            return None;
+        }
+        let read = state.routing_persistence_db.session_affinity_record(
+            AllocationSession {
+                key,
+                session,
+                model,
+                protocol,
+            },
+            crate::db::unix_millis(),
+        );
+        let Ok(Ok(Some((account, observed_at)))) =
+            tokio::time::timeout(self.refresh_timeout, read).await
+        else {
+            return None;
+        };
+        let Ok(account_id) = Uuid::parse_str(&account) else {
+            return None;
+        };
+        self.remember_published(key, session, model, protocol, account_id, observed_at);
+        Some(account_id)
     }
 
     pub(crate) fn schedule_refresh(

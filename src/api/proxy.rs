@@ -1054,27 +1054,22 @@ async fn proxy_with_cancellation_guard(
     let route_preparation = proxy_diagnostics::Phase::new(diagnostic_context, "route_preparation");
     let selection_seed = routing_selection_seed(&key, request_id, &conversation_hints);
     let cached_account = if applied.upstream_account_hint.is_none() {
-        conversation_hints
-            .session_id
-            .as_deref()
-            .and_then(|session| {
-                match state
-                    .session_affinity
-                    .lookup(&key, session, &model, protocol.name())
-                {
-                    Some(account) => Some(account),
-                    None => {
-                        state.session_affinity.schedule_refresh(
-                            &state,
-                            &key,
-                            session,
-                            &model,
-                            protocol.name(),
-                        );
-                        None
-                    }
+        if let Some(session) = conversation_hints.session_id.as_deref() {
+            match state
+                .session_affinity
+                .lookup(&key, session, &model, protocol.name())
+            {
+                Some(account) => Some(account),
+                None => {
+                    state
+                        .session_affinity
+                        .load_published(&state, &key, session, &model, protocol.name())
+                        .await
                 }
-            })
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
