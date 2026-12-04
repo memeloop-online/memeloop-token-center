@@ -18,6 +18,26 @@ async fn wait_for(mut predicate: impl AsyncFnMut() -> bool) {
     .expect("bounded delivery condition");
 }
 
+async fn request_visible(database: &Database, tenant: Uuid, key: Uuid, request: Uuid) -> bool {
+    let detail = database
+        .logical_session_detail(
+            tenant,
+            key,
+            &format!("unlinked:{key}"),
+            crate::db::ConversationDetailFilter {
+                limit: 100,
+                before_created_at: None,
+                before_request_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    detail
+        .requests
+        .iter()
+        .any(|row| row.request.request_id == request)
+}
+
 fn start_delivery(
     database: Database,
     client: ClickHouse,
@@ -39,6 +59,10 @@ fn start_delivery(
 #[tokio::test]
 #[ignore = "requires isolated GHA PostgreSQL and ClickHouse"]
 async fn incremental_delivery_real_services_session_takeover_and_recovery() {
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
     let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
     let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
     let admin = sqlx::PgPool::connect(&postgres).await.unwrap();
@@ -98,9 +122,10 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
         .operator_recent_sessions("history-tenant", filter.clone())
         .await
         .unwrap();
+    assert!(before.iter().all(|session| session.requests == 0));
     assert!(
-        before.is_empty(),
-        "installed ClickHouse reader must not see undelivered PostgreSQL work"
+        !request_visible(&database, key.tenant_id, key.key_id, request).await,
+        "installed reader must not expose the undelivered request ID"
     );
     let pg: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records WHERE id=$1")
         .bind(request.to_string())
@@ -192,15 +217,19 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
         .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
     }
+    eprintln!("delivery acceptance: recover target and await exact request {request}");
     available.store(true, Ordering::Release);
-    wait_for(async || {
-        !database
-            .operator_recent_sessions("history-tenant", filter.clone())
-            .await
-            .unwrap()
-            .is_empty()
-    })
-    .await;
+    wait_for(async || request_visible(&database, key.tenant_id, key.key_id, request).await).await;
+    assert!(
+        !request_visible(
+            &database,
+            newer_key.tenant_id,
+            newer_key.key_id,
+            newer_request
+        )
+        .await,
+        "above-ceiling request ID must remain invisible"
+    );
     assert!(
         database.history_pending_count().await.unwrap() > 0,
         "ceiling must preserve newer and unrelated queued work"
@@ -248,6 +277,9 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
     // readers must expose one request despite replayed inserts.
     sqlx::query("CREATE FUNCTION delivery_reject_ack() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture_ack_interruption'; END $$").execute(&database.pool).await.unwrap();
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER delivery_reject_ack BEFORE DELETE ON request_history_immutable_outbox FOR EACH ROW WHEN (OLD.request_id='{}') EXECUTE FUNCTION delivery_reject_ack()", newer_request))).execute(&database.pool).await.unwrap();
+    eprintln!(
+        "delivery acceptance: inject exact ACK failure and await newer request {newer_request}"
+    );
     let (stop, task) = start_delivery(database.clone(), client.clone());
     let newer_filter = crate::db::LogicalSessionListFilter {
         key_id: Some(newer_key.key_id),
@@ -255,11 +287,13 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
         ..Default::default()
     };
     wait_for(async || {
-        !database
-            .operator_recent_sessions("history-tenant", newer_filter.clone())
-            .await
-            .unwrap()
-            .is_empty()
+        request_visible(
+            &database,
+            newer_key.tenant_id,
+            newer_key.key_id,
+            newer_request,
+        )
+        .await
     })
     .await;
     stop.send(()).unwrap();
@@ -280,6 +314,7 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
         .execute(&database.pool)
         .await
         .unwrap();
+    eprintln!("delivery acceptance: restart and await durable queue ACK");
     let (stop, task) = start_delivery(database.clone(), client);
     wait_for(async || database.history_pending_count().await.unwrap() == 0).await;
     stop.send(()).unwrap();
