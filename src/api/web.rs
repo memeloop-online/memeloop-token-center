@@ -1,4 +1,7 @@
 use super::*;
+mod asset_encoding;
+mod disk_encoding_cache;
+mod plugin_encoding_cache;
 
 pub(super) async fn operator_index() -> Response {
     web_index().await
@@ -42,7 +45,11 @@ pub(super) async fn index_at(root: PathBuf) -> Response {
     response
 }
 
-pub(super) async fn web_asset(State(state): State<AppState>, Path(path): Path<String>) -> Response {
+pub(super) async fn web_asset(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     if let Some((plugin_id, version, sha256, entry)) = plugin_ui_asset_path(&path) {
         let state = match state.pin_application_plugins().await {
             Ok(state) => state,
@@ -52,18 +59,58 @@ pub(super) async fn web_asset(State(state): State<AppState>, Path(path): Path<St
             .plugins
             .operator_ui_module(plugin_id, version, sha256, entry)
         {
-            Some(body) => (
-                [
-                    (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-                    (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                ],
-                Bytes::from_owner(body),
-            )
-                .into_response(),
+            Some(body) => {
+                let gzip = plugin_encoding_cache::lookup_or_schedule(sha256, body.clone());
+                let selected = asset_encoding::negotiate(&headers, gzip.is_some());
+                let mut response = match selected {
+                    asset_encoding::Encoding::NotAcceptable => {
+                        StatusCode::NOT_ACCEPTABLE.into_response()
+                    }
+                    _ => {
+                        let encoded = selected == asset_encoding::Encoding::Gzip;
+                        let bytes = if encoded {
+                            Bytes::from_owner(gzip.unwrap())
+                        } else {
+                            Bytes::from_owner(body)
+                        };
+                        let length = bytes.len();
+                        let mut response = (
+                            [
+                                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                                (
+                                    header::CACHE_CONTROL,
+                                    if !encoded
+                                        && asset_encoding::negotiate(&headers, true)
+                                            == asset_encoding::Encoding::Gzip
+                                    {
+                                        "no-cache"
+                                    } else {
+                                        "public, max-age=31536000, immutable"
+                                    },
+                                ),
+                            ],
+                            bytes,
+                        )
+                            .into_response();
+                        response.headers_mut().insert(
+                            header::CONTENT_LENGTH,
+                            HeaderValue::from_str(&length.to_string()).unwrap(),
+                        );
+                        if encoded {
+                            response
+                                .headers_mut()
+                                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                        }
+                        response
+                    }
+                };
+                asset_encoding::merge_vary(response.headers_mut());
+                response
+            }
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    disk_asset(path).await
+    disk_asset_at_encoded(web_root(), path, headers).await
 }
 
 pub(super) async fn disk_asset(path: String) -> Response {
@@ -71,6 +118,21 @@ pub(super) async fn disk_asset(path: String) -> Response {
 }
 
 pub(super) async fn disk_asset_at(root: PathBuf, path: String) -> Response {
+    disk_asset_at_encoded(root, path, HeaderMap::new()).await
+}
+
+pub(super) async fn disk_asset_at_encoded(
+    root: PathBuf,
+    path: String,
+    headers: HeaderMap,
+) -> Response {
+    if path
+        .split('/')
+        .any(|part| matches!(part, ".mtc-encodings" | "mtc-internal-encodings"))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
     let relative = std::path::Path::new(&path);
     if relative.is_absolute()
         || relative
@@ -80,17 +142,79 @@ pub(super) async fn disk_asset_at(root: PathBuf, path: String) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
     let content_type = mime_guess::from_path(&path).first_or_octet_stream();
-    match tokio::fs::read(root.join(path)).await {
-        Ok(body) => (
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_str(content_type.as_ref())
-                    .unwrap_or(HeaderValue::from_static("application/octet-stream")),
-            )],
-            body,
-        )
-            .into_response(),
+    if (path.ends_with(".js") || path.ends_with(".css"))
+        && asset_encoding::negotiate(&headers, true) == asset_encoding::Encoding::Gzip
+    {
+        if let Some(gzip) = asset_encoding::disk_gzip(&root, &path).await {
+            let bytes = Bytes::from_owner(gzip);
+            let length = bytes.len();
+            let mut response = (
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_str(content_type.as_ref()).unwrap(),
+                )],
+                bytes,
+            )
+                .into_response();
+            response
+                .headers_mut()
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            response.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&length.to_string()).unwrap(),
+            );
+            asset_encoding::merge_vary(response.headers_mut());
+            return response;
+        }
+    }
+    match tokio::fs::read(root.join(&path)).await {
+        Ok(body) => {
+            let body = Bytes::from(body);
+            let mut response = (
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_str(content_type.as_ref())
+                        .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+                )],
+                body.clone(),
+            )
+                .into_response();
+            if path.ends_with(".js") || path.ends_with(".css") {
+                if asset_encoding::negotiate(&headers, false)
+                    == asset_encoding::Encoding::NotAcceptable
+                {
+                    response = StatusCode::NOT_ACCEPTABLE.into_response();
+                }
+                if asset_encoding::negotiate(&headers, true) == asset_encoding::Encoding::Gzip {
+                    response
+                        .headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                }
+                asset_encoding::merge_vary(response.headers_mut());
+            }
+            response
+        }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+pub(super) fn prewarm_plugin_encodings(
+    runtime: &crate::plugin::PluginRuntime,
+    manifests: &[crate::plugin::PluginManifest],
+) {
+    for manifest in manifests {
+        for contribution in &manifest.contributions.operator_ui {
+            let (Some(entry), Some(digest)) =
+                (&contribution.module_entry, &contribution.module_sha256)
+            else {
+                continue;
+            };
+            if let Some(bytes) =
+                runtime.operator_ui_module(&manifest.id, &manifest.version, digest, entry)
+            {
+                plugin_encoding_cache::lookup_or_schedule(digest, bytes);
+            }
+        }
     }
 }
 

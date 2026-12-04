@@ -1,9 +1,10 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { assetEncodings } from './build/asset-encodings';
 
 export default defineConfig({
   base: '/ui-assets/',
-  plugins: [react()],
+  plugins: [react(), assetEncodings()],
   build: {
     outDir: 'dist',
     emptyOutDir: true,

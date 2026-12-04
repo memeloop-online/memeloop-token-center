@@ -94,7 +94,9 @@ fn degraded_router(role: RuntimeRole, code: &'static str, message: &str, root: P
         let root = root.clone();
         move || super::web::index_at(root.clone())
     };
-    let asset = move |Path(path): Path<String>| static_asset(root.clone(), path);
+    let asset = move |Path(path): Path<String>, headers: HeaderMap| {
+        static_asset(root.clone(), path, headers)
+    };
     let mut app = Router::new()
         .route("/livez", get(liveness))
         .route("/healthz", get(deprecated_health))
@@ -112,13 +114,13 @@ fn degraded_router(role: RuntimeRole, code: &'static str, message: &str, root: P
     app
 }
 
-async fn static_asset(root: PathBuf, path: String) -> Response {
+async fn static_asset(root: PathBuf, path: String, headers: HeaderMap) -> Response {
     // Plugin modules require a fully validated runtime and are never served
     // from disk as a substitute for the existing plugin verification path.
     if path.starts_with("plugins/") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    super::web::disk_asset_at(root, path).await
+    super::web::disk_asset_at_encoded(root, path, headers).await
 }
 
 /// Public, fixed health metadata through the already routed asset prefix.
