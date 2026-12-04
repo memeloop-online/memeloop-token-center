@@ -4627,12 +4627,8 @@ async fn original_bodies_recover_after_object_storage_outage(streaming: bool) {
     }
     wait_for_request_settlement(&fixture, 1).await;
     assert!(
-        fixture
-            .state
-            .proxy_archive_stream_permits
-            .available_permits()
-            < crate::PROXY_ARCHIVE_STREAM_CONCURRENCY,
-        "accepted original must retain its bounded writer during the storage outage"
+        fixture.state.persistence.archive_activity_count() > 0,
+        "accepted original must retain its publication responsibility during the storage outage"
     );
     assert!(
         fixture
