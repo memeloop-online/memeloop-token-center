@@ -60,7 +60,10 @@ mod tests {
             "/internal/v1/inference/responses",
         ] {
             let operation = &document["paths"][path]["post"];
-            assert_eq!(operation["x-required-scope"], "keys:write");
+            assert_eq!(
+                operation["x-required-any-scopes"],
+                json!(["keys:write", "inference:execute"])
+            );
             let request = &operation["requestBody"]["content"]["application/json"]["schema"];
             assert_eq!(request["additionalProperties"], false);
             assert_eq!(

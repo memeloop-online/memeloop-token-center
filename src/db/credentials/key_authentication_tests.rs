@@ -234,3 +234,170 @@ async fn diagnostic_authentication_keeps_revocation_generation_and_tenant_checks
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn scoped_inference_identity_sqlite() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("inference-auth.db");
+    let database = Database::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+        .await
+        .unwrap();
+    database.migrate().await.unwrap();
+    assert_scoped_inference_identity(&database).await;
+    database.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the real PostgreSQL fixture in CI"]
+async fn scoped_inference_identity_postgres() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("PostgreSQL fixture required");
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let database = Database::connect(fixture.url()).await.unwrap();
+    database.migrate().await.unwrap();
+    assert_scoped_inference_identity(&database).await;
+    database.close().await;
+    fixture.cleanup().await;
+}
+
+async fn assert_scoped_inference_identity(database: &Database) {
+    let pepper = b"synthetic-scoped-inference-pepper-fixture";
+    let key = database
+        .create_key(
+            CreateKeyInput {
+                tenant_external_id: "identity-tenant".into(),
+                principal_external_id: "identity-member".into(),
+                alias: "identity-key".into(),
+                currency: "USD".into(),
+                policy: KeyPolicy {
+                    allowed_models: vec!["fixture-model".into()],
+                    ..KeyPolicy::default()
+                },
+                initial_balance: Decimal::ONE,
+                idempotency_key: None,
+            },
+            pepper,
+        )
+        .await
+        .unwrap();
+    let issued = database
+        .create_service_token(
+            CreateServiceTokenInput {
+                name: "inference-only".into(),
+                scopes: vec!["inference:execute".into()],
+                tenant_external_id: Some("identity-tenant".into()),
+            },
+            pepper,
+        )
+        .await
+        .unwrap();
+    let service = database
+        .authenticate_service_token(&issued.token, pepper)
+        .await
+        .unwrap();
+    let normal = database.authenticate_key(&key.key, pepper).await.unwrap();
+    sqlx::query("UPDATE key_credentials SET secret_plaintext = NULL WHERE key_id = $1")
+        .bind(key.key_id.to_string())
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let scoped = database
+        .scoped_operator_inference_key(&service, key.key_id)
+        .await
+        .unwrap();
+    assert_eq!(scoped.key_id, normal.key_id);
+    assert_eq!(scoped.account_id, normal.account_id);
+    assert_eq!(scoped.tenant_id, normal.tenant_id);
+    assert_eq!(scoped.principal_id, normal.principal_id);
+    assert_eq!(scoped.credential_generation, normal.credential_generation);
+    assert_eq!(scoped.policy.allowed_models, normal.policy.allowed_models);
+
+    sqlx::query(
+        "UPDATE key_records SET credential_generation = credential_generation + 1 WHERE id = $1",
+    )
+    .bind(key.key_id.to_string())
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        database
+            .scoped_operator_inference_key(&service, key.key_id)
+            .await,
+        Err(AppError::Forbidden)
+    ));
+    sqlx::query(
+        "UPDATE key_records SET credential_generation = credential_generation - 1 WHERE id = $1",
+    )
+    .bind(key.key_id.to_string())
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    // A service identity already authenticated before a scope change or tenant
+    // archive is still fenced by current stored state.
+    sqlx::query("UPDATE service_credentials SET scopes_json = '[\"keys:read\"]' WHERE service_principal_id = $1")
+        .bind(issued.service_id.to_string()).execute(&database.pool).await.unwrap();
+    assert!(matches!(
+        database
+            .scoped_operator_inference_key(&service, key.key_id)
+            .await,
+        Err(AppError::Forbidden)
+    ));
+    sqlx::query("UPDATE service_credentials SET scopes_json = '[\"inference:execute\"]' WHERE service_principal_id = $1")
+        .bind(issued.service_id.to_string()).execute(&database.pool).await.unwrap();
+    assert!(
+        database
+            .scoped_operator_inference_key(&service, key.key_id)
+            .await
+            .is_ok()
+    );
+    let rotated = database
+        .rotate_service_token(issued.service_id, "inference-service-generation", pepper)
+        .await
+        .unwrap();
+    assert!(matches!(
+        database
+            .scoped_operator_inference_key(&service, key.key_id)
+            .await,
+        Err(AppError::Forbidden)
+    ));
+    let service = database
+        .authenticate_service_token(&rotated.token, pepper)
+        .await
+        .unwrap();
+    assert!(
+        database
+            .scoped_operator_inference_key(&service, key.key_id)
+            .await
+            .is_ok()
+    );
+
+    database
+        .set_tenant_archived("identity-tenant", true, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        database
+            .scoped_operator_inference_key(&service, key.key_id)
+            .await,
+        Err(AppError::Forbidden)
+    ));
+    database
+        .set_tenant_archived("identity-tenant", false, None)
+        .await
+        .unwrap();
+    assert!(
+        database
+            .scoped_operator_inference_key(&service, key.key_id)
+            .await
+            .is_ok()
+    );
+    database
+        .set_key_status(key.key_id, "revoked")
+        .await
+        .unwrap();
+    assert!(matches!(
+        database
+            .scoped_operator_inference_key(&service, key.key_id)
+            .await,
+        Err(AppError::Forbidden)
+    ));
+}
