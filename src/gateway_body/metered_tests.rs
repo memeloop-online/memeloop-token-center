@@ -212,9 +212,9 @@ async fn metered_text_full_byte_budget_distinguishes_capture_and_materialization
     let directory = tempfile::tempdir().unwrap();
     let spool = request_spool::RequestSpoolAdmission::new(directory.path().to_owned());
     let budget = memory::ProxyMemoryBudget::new(16 * 1024 * 1024);
-    let held = budget.reservation();
-    assert!(held.try_grow(16 * 1024 * 1024, 1));
     for path in TEXT_ROUTES {
+        let held = budget.reservation();
+        assert!(held.try_grow(16 * 1024 * 1024, 1));
         let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let observed = polled.clone();
         let body = Body::from_stream(futures_util::stream::once(async move {
@@ -222,8 +222,20 @@ async fn metered_text_full_byte_budget_distinguishes_capture_and_materialization
             Ok::<_, Infallible>(bytes::Bytes::from_static(b"{}"))
         }));
         let request = Request::post(path).body(body).unwrap();
-        let result = admit(request, Some(&budget), &spool).await;
-        let admitted = result.unwrap();
+        let mut waiting = Box::pin(admit(request, Some(&budget), &spool));
+        futures_util::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(waiting.as_mut(), context).is_pending());
+            if budget.required_waiters_for_test() > 0 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        assert_eq!(budget.snapshot().0, 16 * 1024 * 1024);
+        drop(held);
+        let admitted = waiting.await.unwrap();
+        assert_eq!(budget.required_waiters_for_test(), 0);
         assert!(polled.load(Ordering::Acquire));
         let source = admitted
             .extensions()
@@ -232,14 +244,16 @@ async fn metered_text_full_byte_budget_distinguishes_capture_and_materialization
             .clone();
         assert_eq!(source.read_all().await.unwrap(), "{}");
         assert_eq!(spool.snapshot().active_files, 1);
-        assert_eq!(budget.snapshot().0, 16 * 1024 * 1024);
+        assert!(
+            budget.snapshot().0 > 0,
+            "the admitted source retains real byte credit"
+        );
         drop(source);
         drop(admitted);
         assert_eq!(spool.snapshot().active_files, 0);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
-        assert_eq!(budget.snapshot().0, 16 * 1024 * 1024);
+        assert_eq!(budget.snapshot().0, 0);
     }
-    drop(held);
     assert_eq!(budget.snapshot().0, 0);
 }
 
