@@ -3,6 +3,13 @@ mod asset_encoding;
 mod disk_encoding_cache;
 mod plugin_encoding_cache;
 
+struct SharedEncoding<T>(std::sync::Arc<T>);
+impl<T: AsRef<[u8]>> AsRef<[u8]> for SharedEncoding<T> {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref().as_ref()
+    }
+}
+
 pub(super) async fn operator_index() -> Response {
     web_index().await
 }
@@ -69,7 +76,7 @@ pub(super) async fn web_asset(
                     _ => {
                         let encoded = selected == asset_encoding::Encoding::Gzip;
                         let bytes = if encoded {
-                            Bytes::from_owner(gzip.unwrap())
+                            Bytes::from_owner(SharedEncoding(gzip.unwrap()))
                         } else {
                             Bytes::from_owner(body)
                         };
@@ -146,7 +153,7 @@ pub(super) async fn disk_asset_at_encoded(
         && asset_encoding::negotiate(&headers, true) == asset_encoding::Encoding::Gzip
     {
         if let Some(gzip) = asset_encoding::disk_gzip(&root, &path).await {
-            let bytes = Bytes::from_owner(gzip);
+            let bytes = Bytes::from_owner(SharedEncoding(gzip));
             let length = bytes.len();
             let mut response = (
                 [(
