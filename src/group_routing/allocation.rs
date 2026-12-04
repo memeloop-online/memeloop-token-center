@@ -2,19 +2,6 @@
 use super::*;
 use serde_json::{Value, json};
 
-/// One request's fixed tenant/session/model/protocol authority, before bucket filtering.
-/// A committed new binding or a reservation conflict invalidates this snapshot.
-#[derive(Default)]
-pub(super) struct RequestPreference {
-    value: Option<Option<(String, u64)>>,
-}
-
-impl RequestPreference {
-    pub(super) fn invalidate(&mut self) {
-        self.value = None;
-    }
-}
-
 pub(super) struct Reservation {
     tenant: Uuid,
     revision: i64,
@@ -33,28 +20,21 @@ impl Reservation {
         session: Uuid,
         input: &GroupRoutingInput,
         session_identity: Option<crate::db::allocation::AllocationSession<'_>>,
-        preference_snapshot: &mut RequestPreference,
     ) -> Result<Self, AppError> {
         let now = crate::db::unix_millis();
         let session = (session != request).then_some(session);
-        if session_identity.is_some_and(|identity| identity.key.tenant_id != tenant) {
-            return Err(AppError::internal("allocation_session_scope"));
-        }
-        let preference = if let Some(preference) = &preference_snapshot.value {
-            preference.clone()
+        let preference = if let Some(identity) = session_identity {
+            if identity.key.tenant_id != tenant {
+                return Err(AppError::internal("allocation_session_scope"));
+            }
+            state
+                .db
+                .allocation_preferred_session(identity, session, now)
+                .await?
+        } else if let Some(session) = session {
+            state.db.allocation_session(tenant, session, now).await?
         } else {
-            let preference = if let Some(identity) = session_identity {
-                state
-                    .db
-                    .allocation_preferred_session(identity, session, now)
-                    .await?
-            } else if let Some(session) = session {
-                state.db.allocation_session(tenant, session, now).await?
-            } else {
-                None
-            };
-            preference_snapshot.value = Some(preference.clone());
-            preference
+            None
         };
         let preferred = preference
             .filter(|(id, generation)| {
