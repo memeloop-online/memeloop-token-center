@@ -1,0 +1,171 @@
+name: fixed combined preload and encoding final-image acceptance
+on:
+  push:
+    branches: [diagnostic/web-combined-final-image-20261204]
+permissions:
+  contents: read
+  packages: read
+concurrency:
+  group: web-combined-final-image-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  PRODUCT_HEAD: 223ef13ac6840ef94fcd42afdb02cc7be06f97f8
+jobs:
+  mechanism:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.PRODUCT_HEAD }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Fixed source Web mechanisms including cancellation and recovery
+        run: cargo test --locked --features experimental-plugin-revisions,plugin-distribution --lib api::web:: -- --nocapture --test-threads=1
+  final-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      MTC_E2E_SERVICE_TOKEN: combined-image-ci-synthetic-bootstrap
+      MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
+    defaults:
+      run:
+        working-directory: product
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: diagnostic
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.PRODUCT_HEAD }}
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Pin unmodified source before any diagnostic overlay
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PRODUCT_HEAD"
+          test -z "$(git status --porcelain)"
+          echo "MTC_BUILD_TIMESTAMP=$(git show -s --format=%cI HEAD)" >> "$GITHUB_ENV"
+          mkdir -p evidence web/e2e-artifacts/asset-encoding
+          git rev-parse HEAD > evidence/product-head.txt
+          echo '${{ github.sha }}' > evidence/diagnostic-head.txt
+      - name: Official Docker-native service input generation including runtime smoke
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: product
+          file: product/Dockerfile
+          target: release-input-export
+          platforms: linux/amd64
+          outputs: type=local,dest=${{ runner.temp }}/release-service-input
+          build-args: |
+            MTC_BUILD_GIT_SHA_INPUT=${{ env.PRODUCT_HEAD }}
+            MTC_BUILD_TIMESTAMP_INPUT=${{ env.MTC_BUILD_TIMESTAMP }}
+            MTC_BUILD_TARGET_INPUT=linux/amd64
+          cache-from: type=gha,scope=service-release-input
+      - name: Seal and authenticate the complete official release input
+        run: |
+          set -euo pipefail
+          node scripts/ci/create-memory-binary-manifest.ts "$RUNNER_TEMP/release-service-input/memeloop-token-center" "$PRODUCT_HEAD" "$RUNNER_TEMP/memory-binary"
+          for file in libgcc_s.so.1 libstdc++.so.6 install-plugin-oci cosign LICENSE THIRD_PARTY_NOTICES.md; do cp "$RUNNER_TEMP/release-service-input/$file" "$RUNNER_TEMP/memory-binary/$file"; done
+          cp -R "$RUNNER_TEMP/release-service-input/web" "$RUNNER_TEMP/memory-binary/web"
+          cp -R "$RUNNER_TEMP/release-service-input/third-party-licenses" "$RUNNER_TEMP/memory-binary/third-party-licenses"
+          node scripts/ci/create-release-service-input-manifest.ts "$RUNNER_TEMP/memory-binary" "$PRODUCT_HEAD"
+          node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/memory-binary" "$PRODUCT_HEAD"
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: combined-official-service-input-${{ env.PRODUCT_HEAD }}
+          path: ${{ runner.temp }}/memory-binary/
+          if-no-files-found: error
+      - name: Independently build actual Vite app and postprocess contract
+        run: |
+          npm ci --prefix web --ignore-scripts --no-audit
+          npm run typecheck --prefix web
+          (cd web && node --import tsx --test e2e/asset-encodings-contract.test.ts)
+          npm run build --prefix web
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: combined-browser-app-${{ env.PRODUCT_HEAD }}
+          path: product/web/dist/
+          if-no-files-found: error
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: combined-official-service-input-${{ env.PRODUCT_HEAD }}
+          path: ${{ runner.temp }}/transport-service
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: combined-browser-app-${{ env.PRODUCT_HEAD }}
+          path: ${{ runner.temp }}/transport-browser
+      - name: Reauthenticate transported official input
+        run: node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/transport-service" "$PRODUCT_HEAD"
+      - name: Load actual final image with unmodified production Dockerfile
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: product
+          file: product/Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: mtc-combined-final:acceptance
+          build-contexts: |
+            release-input=${{ runner.temp }}/transport-service
+          cache-from: type=gha,scope=service
+      - name: Read back all final image sidecars before HTTP
+        run: |
+          set -euo pipefail
+          container=$(docker create mtc-combined-final:acceptance)
+          docker cp "$container:/usr/share/memeloop-token-center/web" "$RUNNER_TEMP/final-image-web"
+          docker rm "$container"
+          docker image inspect mtc-combined-final:acceptance > evidence/final-image.json
+          echo "MTC_DIAGNOSTIC_IMAGE=$(docker image inspect mtc-combined-final:acceptance --format '{{.Id}}')" >> "$GITHUB_ENV"
+          echo "MTC_FINAL_IMAGE_WEB_ROOT=$RUNNER_TEMP/final-image-web" >> "$GITHUB_ENV"
+          echo "MTC_DIAGNOSTIC_EVIDENCE=$GITHUB_WORKSPACE/product/evidence" >> "$GITHUB_ENV"
+          diff -r "$RUNNER_TEMP/transport-service/web" "$RUNNER_TEMP/final-image-web"
+          python3 ../diagnostic/scripts/ci/combined-image-readback.py
+      - name: Authenticate real signed 1.1.4 fixture using pinned official installer
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/signed-packages"
+          echo "MTC_SIGNED_PACKAGE=$RUNNER_TEMP/signed-packages/mtc-text-playground" >> "$GITHUB_ENV"
+          curl --fail --location --retry 3 --max-time 120 https://github.com/memeloop-online/memeloop-token-center-example-plugins/releases/download/mtc-text-playground-44e7ceba27be0d109bc19685155f89acd0d9947e-run-47194672319-1/mtc-text-playground.json -o "$RUNNER_TEMP/playground.json"
+          echo '00b4a949edad84adb164510806e67313d2b8b1ded3d532e5a6487e64a7e67600  '"$RUNNER_TEMP/playground.json" | sha256sum --check
+          docker pull "$MTC_FIXTURE_INSTALLER"
+          test "$(docker image inspect "$MTC_FIXTURE_INSTALLER" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = 1368aae3569989bf268af1c41e2a9c2291f8a36b
+          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m --mount "type=bind,src=$RUNNER_TEMP/signed-packages,dst=/plugins" --entrypoint /usr/local/bin/install-plugin-oci "$MTC_FIXTURE_INSTALLER" ghcr.io/memeloop-online/memeloop-token-center-text-playground-plugin@sha256:2ada0b70c7c130000ee23e86afc672ad8dc31153158e59820311bd554a9ed7ad --plugin-dir /plugins --allowed-source ghcr.io/memeloop-online/memeloop-token-center-text-playground-plugin --cosign-certificate-identity https://github.com/memeloop-online/memeloop-token-center-example-plugins/.github/workflows/publish-playground.yml@refs/heads/master --cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com | tee evidence/official-fixture-install.json
+      - name: Apply diagnostic-only HTTP fixture after all product artifacts are sealed
+        run: |
+          echo "MTC_DIAGNOSTIC_CONTAINER_RECEIPT=$GITHUB_WORKSPACE/product/evidence/container-launch.json" >> "$GITHUB_ENV"
+          echo "MTC_DIAGNOSTIC_BROWSER_SCRIPT=$GITHUB_WORKSPACE/diagnostic/scripts/ci/combined-image-browser.mts" >> "$GITHUB_ENV"
+          MTC_DIAGNOSTIC_BROWSER_SCRIPT="$GITHUB_WORKSPACE/diagnostic/scripts/ci/combined-image-browser.mts" node ../diagnostic/scripts/ci/combined-image-prepare.mjs
+          cd web && npx playwright install --with-deps chromium
+      - name: Same final image real HTTP, Chromium cold/revisit/Portal, signed activation and retirement
+        run: cd web && node --import tsx e2e/combined-image-browser.mts
+      - name: Explicit same-image same-URL temporary sidecar outage and recovery
+        run: node ../diagnostic/scripts/ci/combined-image-transient.mjs
+      - name: Capture actual primary image container and logs
+        if: always()
+        run: |
+          if test -f evidence/container-launch.json; then
+            container=$(node -p 'JSON.parse(require("fs").readFileSync("evidence/container-launch.json")).containerName')
+            docker inspect "$container" > evidence/primary-container-inspect.json || true
+            docker logs "$container" > evidence/primary-container.log 2>&1 || true
+            docker rm --force "$container" || true
+          fi
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        if: always()
+        with:
+          name: combined-final-image-evidence-${{ github.sha }}
+          path: |
+            product/evidence/
+            product/web/e2e-artifacts/asset-encoding/
+          if-no-files-found: error
