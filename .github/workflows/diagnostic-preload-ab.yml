@@ -1,0 +1,59 @@
+name: diagnostic signed playground preload A-B
+on:
+  push:
+    branches: [diag/preload-signed-ab-20261204]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: read
+concurrency:
+  group: diagnostic-preload-signed-ab
+  cancel-in-progress: false
+jobs:
+  signed-ab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Verify official installer revision
+        run: |
+          docker pull "$MTC_FIXTURE_INSTALLER"
+          test "$(docker image inspect "$MTC_FIXTURE_INSTALLER" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = 1368aae3569989bf268af1c41e2a9c2291f8a36b
+          mkdir -p "$RUNNER_TEMP/host-plugin-fixtures"
+      - uses: ./.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/memeloop-token-center-text-playground-plugin
+          digest: sha256:2ada0b70c7c130000ee23e86afc672ad8dc31153158e59820311bd554a9ed7ad
+          workflow: publish-playground.yml
+      - run: npm ci --prefix web --no-audit
+      - run: npm run build --prefix web
+      - run: cd web && npx playwright install --with-deps chromium
+      - run: cargo build --locked --features experimental-plugin-revisions --bin memeloop-token-center
+      - name: Prepare signed package runtime
+        run: node scripts/diagnostics/prepare-preload-ab.mjs
+      - name: Measure cold signed playground without inference
+        working-directory: web
+        run: node --import tsx e2e/preload-signed-ab.mts
+        env:
+          MTC_E2E_BINARY: ${{ github.workspace }}/target/debug/memeloop-token-center
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        if: always()
+        with:
+          name: signed-preload-ab-${{ github.sha }}
+          path: web/e2e-artifacts/preload-signed-ab/
+          retention-days: 30
+          if-no-files-found: warn

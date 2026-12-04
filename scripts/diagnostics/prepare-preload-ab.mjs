@@ -1,0 +1,14 @@
+import { readFileSync, writeFileSync, copyFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+const signed = join(process.env.RUNNER_TEMP, 'host-plugin-fixtures/mtc-text-playground');
+const manifest = JSON.parse(readFileSync(join(signed, 'plugin.json'), 'utf8'));
+if (manifest.version !== '1.1.4') throw new Error('Expected signed 1.1.4');
+const sha = createHash('sha256').update(readFileSync(join(signed, 'ui/playground.mjs'))).digest('hex');
+if (sha !== '531e520bc9677119eddcd27702b56af42d4b2bc39b40f83e34f7ec3839aa1d4d') throw new Error('Signed module digest mismatch');
+let server = readFileSync('web/e2e/server.mjs', 'utf8');
+const anchor = "const configurablePlugin = join(pluginRoot, 'browser-configuration');";
+if (!server.includes(anchor)) throw new Error('Runtime anchor changed');
+server = "import { cpSync } from 'node:fs';\n" + server.replace(anchor, `cpSync(${JSON.stringify(signed)}, join(pluginRoot, 'mtc-text-playground'), {recursive:true});\n${anchor}`);
+writeFileSync('web/e2e/server.mjs', server);
+copyFileSync('scripts/diagnostics/preload-signed-ab.mts', 'web/e2e/preload-signed-ab.mts');
