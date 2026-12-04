@@ -39,6 +39,9 @@ try {
  const burstOperator=burstCold.find((entry:any)=>/^\/ui-assets\/assets\/Operator-[A-Za-z0-9_-]{8}\.js$/.test(entry.path)&&entry.transfer>0&&entry.decoded>0);assert.ok(burstOperator);
  assert.ok(burstWarm.some((entry:any)=>entry.path===burstOperator.path&&entry.transfer===0&&entry.decoded>0),'ordinary warm Operator zero transfer');
  for(const path of burstEntries){assert.ok(burstCold.some((entry:any)=>entry.path===path&&entry.transfer>0&&entry.decoded>0),`ordinary cold bytes ${path}`);assert.ok(burstWarm.some((entry:any)=>entry.path===path&&entry.transfer===0&&entry.decoded>0),`ordinary warm zero transfer ${path}`);}
+ const allColdFingerprints=burstCold.filter((entry:any)=>/^\/ui-assets\/assets\/[^/]+-[A-Za-z0-9_-]{8}\.(?:js|css)$/.test(entry.path));
+ assert.ok(allColdFingerprints.length>=burstEntries.length,'full lazy and entry set observed');
+ for(const entry of allColdFingerprints){assert.ok(entry.transfer>0&&entry.decoded>0,`cold complete fingerprint ${entry.path}`);assert.ok(burstWarm.some((warm:any)=>warm.path===entry.path&&warm.transfer===0&&warm.decoded>0),`all entry and lazy fingerprint warm zero transfer ${entry.path}`);}
  await burstContext.close();page=undefined;
  const root=process.env.MTC_FINAL_IMAGE_WEB_ROOT!;
  const encodings=JSON.parse(readFileSync(`${root}/mtc-internal-encodings/manifest.json`,'utf8'));

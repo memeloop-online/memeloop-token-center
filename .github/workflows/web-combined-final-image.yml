@@ -1,7 +1,7 @@
-name: fixed 1194 ordinary full-entry cache diagnosis
+name: fixed 1195 full-entry and lazy asset final-image acceptance
 on:
   push:
-    branches: [diagnostic/1194-range-final-image-20261204]
+    branches: [diagnostic/1195-admission-final-image-20261204]
 permissions:
   contents: read
   packages: read
@@ -10,8 +10,8 @@ concurrency:
   group: web-combined-final-image-${{ github.ref }}
   cancel-in-progress: false
 env:
-  PRODUCT_HEAD: bd198563fa730c28cadbe10c3ff137542535d8bd
-  SEALED_REVISION: e6c7beed2d6e17d7709bfba519cabab8ad00e7fa
+  PRODUCT_HEAD: 77ac669c0141b63adafad25d6d332fa44913959c
+  SEALED_REVISION: 3af1ca58205c8bc7dfc03e73a0bfcfbf84de2f68
 jobs:
   final-image:
     runs-on: ubuntu-24.04
@@ -45,7 +45,7 @@ jobs:
           mkdir -p evidence web/e2e-artifacts/asset-encoding
           git fetch --no-tags origin "$SEALED_REVISION"
           test "$(git rev-parse FETCH_HEAD^{tree})" = "$(git rev-parse HEAD^{tree})"
-          test "$(git show -s --format=%P FETCH_HEAD)" = "204971be106683deef7f9fbc5dcac36564c1cfe8 $PRODUCT_HEAD"
+          test "$(git show -s --format=%P FETCH_HEAD)" = "6ea1627326880032f6253a0a34153e6592fae048 $PRODUCT_HEAD"
           git show -s --format='%H %P %T' FETCH_HEAD > evidence/sealed-source-identity.txt
           git rev-parse HEAD > evidence/product-head.txt
           echo '${{ github.sha }}' > evidence/diagnostic-head.txt
@@ -57,7 +57,7 @@ jobs:
           python3 - <<'PYARTIFACT'
           import pathlib,json,os,zipfile,subprocess,time,hashlib
           root=pathlib.Path(os.environ['RUNNER_TEMP'])
-          run_id=47391362783
+          run_id=47414784540
           api=lambda path: json.loads(subprocess.check_output(['gh','api',f'repos/memeloop-online/memeloop-token-center/{path}'],text=True))
           source_run=api(f'actions/runs/{run_id}')
           assert source_run['head_sha']==os.environ['PRODUCT_HEAD'] and source_run['path']=='.github/workflows/ci.yml'
