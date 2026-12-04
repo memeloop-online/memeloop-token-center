@@ -884,7 +884,7 @@ jobs:
             MTC_BUILD_TIMESTAMP_INPUT=${{ steps.release-input.outputs.timestamp }}
             MTC_BUILD_TARGET_INPUT=${{ steps.release-input.outputs.target }}
           cache-from: type=gha,scope=service-release-input
-          cache-to: type=gha,mode=max,scope=service-release-input
+          cache-to: type=gha,mode=max,scope=service-release-input,ignore-error=true
       - name: Seal the binary identity for same-run acceptance
         run: >-
           node scripts/ci/create-memory-binary-manifest.ts
