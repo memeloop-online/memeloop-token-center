@@ -53,7 +53,7 @@ jobs:
           docker rm "$container"
           sha256sum "$MTC_SIGNED_PACKAGE/ui/playground.mjs" target/debug/install-plugin-oci target/debug/cosign | tee web/e2e-artifacts/asset-encoding/package-and-runtime.sha256
           git rev-parse HEAD > web/e2e-artifacts/asset-encoding/diagnostic-head.txt
-          echo a992296e1ddbc6dee7204eb0381e94e0bf167aad > web/e2e-artifacts/asset-encoding/product-head.txt
+          echo 191e3a4782c4cbe45bf10227e20d6b6bb66e66c2 > web/e2e-artifacts/asset-encoding/product-head.txt
       - name: Build exact host and browser application
         run: |
           cargo build --locked --features experimental-plugin-revisions,plugin-distribution --bin memeloop-token-center
