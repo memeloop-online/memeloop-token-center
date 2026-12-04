@@ -10,12 +10,12 @@ on:
         description: Bounded browser contract set
         required: true
         type: choice
-        options: [request-observation]
+        options: [control-kimi-workspace]
 permissions:
   contents: read
 jobs:
   web:
-    if: inputs.contract == 'request-observation' && inputs.source_revision == 'db3017dbe605495a1a323ade06935bdf4ca17792'
+    if: inputs.contract == 'control-kimi-workspace' && inputs.source_revision == '1ddf3403df0744dfd730a4edad1ecb754204f5bf'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -24,10 +24,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: db3017dbe605495a1a323ade06935bdf4ca17792
+          ref: 1ddf3403df0744dfd730a4edad1ecb754204f5bf
           persist-credentials: false
       - name: Verify fixed browser source
-        run: test "$(git rev-parse HEAD)" = db3017dbe605495a1a323ade06935bdf4ca17792
+        run: test "$(git rev-parse HEAD)" = 1ddf3403df0744dfd730a4edad1ecb754204f5bf
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
@@ -46,15 +46,16 @@ jobs:
       - name: Install Chromium for bounded browser contracts
         if: github.event_name == 'workflow_dispatch'
         run: npx playwright install --with-deps chromium
-      - name: Verify one same-request observation contract
+      - name: Verify control account recovery and stale generation handling
         run: |
           set -euo pipefail
-          name='one request retains terminal usage, session, exit and TPS across sparse events and a late REST response'
-          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-reporter=tap --test-name-pattern="^${name}$" e2e/request-lifecycle-browser-contract.test.ts 2>&1 | tee session-detail-contract.log
+          name='account recovery uses the production shell and workspace with contained Fluent controls'
+          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-reporter=tap e2e/kimi-account-workspace-browser-contract.test.ts 2>&1 | tee session-detail-contract.log
           grep -Ex "ok [0-9]+ - ${name}" session-detail-contract.log
           grep -Fx '# pass 1' session-detail-contract.log
           grep -Fx '# fail 0' session-detail-contract.log
           grep -Fx '# cancelled 0' session-detail-contract.log
+          grep -Fx '# skipped 0' session-detail-contract.log
       - name: Retain actual browser evidence
         if: always() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
