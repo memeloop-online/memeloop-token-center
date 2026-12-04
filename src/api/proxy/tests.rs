@@ -4692,8 +4692,14 @@ async fn original_bodies_recover_after_object_storage_outage(streaming: bool) {
     std::fs::remove_file(&fixture.archive_path).unwrap();
     std::fs::create_dir_all(&fixture.archive_path).unwrap();
     retry_gate.release();
-    fixture.state.db.drain_gateway_persistence_for_test().await;
-    fixture.state.persistence.drain_for_test().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            drain_archive_capture(&fixture),
+            fixture.state.responses_request_spool.drain_uploads(),
+        );
+    })
+    .await
+    .expect("original writers must complete handoff before recovery receipts are listed");
     // This gateway-only fixture has no reaper process. Consume only genuine
     // receipts for this request through the same verified replay entry point.
     let key = fixture
