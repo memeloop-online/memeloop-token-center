@@ -24,13 +24,11 @@ pub(super) async fn command(
         ));
     }
     // Connect only; the existing exporter validates target authority. No migrations or broad Worker.
-    let database = Database::connect_with_max(&dedicated_url(&config.database_url)?, 1)
+    let database = Database::connect_with_max(&config.database_url, 1)
         .await?
+        .history_delivery_pool()
         .with_archive(crate::archive::ArchiveStore::from_config(config).await?);
-    let lease = database
-        .clone()
-        .with_auxiliary_pool_max_connections(1)
-        .independent_persistence_pool();
+    let lease = database.history_delivery_pool();
     let client = ClickHouse::from_env_role(
         database
             .http_clients
@@ -105,28 +103,6 @@ fn next_delay(previous: Duration, attempted: usize, acked: usize) -> Duration {
     }
 }
 
-pub(crate) fn dedicated_url(input: &str) -> Result<String, HistoryError> {
-    let mut url = url::Url::parse(input)
-        .map_err(|_| HistoryError::Invalid("invalid delivery PostgreSQL URL"))?;
-    let pairs: Vec<_> = url
-        .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    let mut options = String::new();
-    url.set_query(None);
-    for (key, value) in pairs {
-        if key == "options" {
-            options.push_str(&value);
-            options.push(' ');
-        } else {
-            url.query_pairs_mut().append_pair(&key, &value);
-        }
-    }
-    options.push_str("-cstatement_timeout=15000 -clock_timeout=1000");
-    url.query_pairs_mut().append_pair("options", &options);
-    Ok(url.into())
-}
-
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -145,19 +121,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dedicated_limits_preserve_schema_options_and_no_ack_backs_off() {
-        let result =
-            dedicated_url("postgres://localhost/history?options=-csearch_path%3Dfixture").unwrap();
-        let url = url::Url::parse(&result).unwrap();
-        let options = url
-            .query_pairs()
-            .find(|(key, _)| key == "options")
-            .unwrap()
-            .1
-            .into_owned();
-        assert!(options.contains("-csearch_path=fixture"));
-        assert!(options.contains("-cstatement_timeout=15000"));
-        assert!(options.contains("-clock_timeout=1000"));
+    fn no_ack_backs_off() {
         assert_eq!(
             next_delay(Duration::from_secs(1), 1, 0),
             Duration::from_secs(2)

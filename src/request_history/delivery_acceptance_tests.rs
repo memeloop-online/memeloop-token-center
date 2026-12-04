@@ -27,13 +27,8 @@ fn start_delivery(
 ) {
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
-        let source = database
-            .with_auxiliary_pool_max_connections(1)
-            .independent_persistence_pool();
-        let lease = source
-            .clone()
-            .with_auxiliary_pool_max_connections(1)
-            .independent_persistence_pool();
+        let source = database.history_delivery_pool();
+        let lease = source.history_delivery_pool();
         crate::request_history::delivery::run_until(&source, &lease, &client, 1, stopped).await;
         lease.close().await;
         source.close().await;
@@ -69,6 +64,13 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
     )
     .unwrap();
     client.initialize().await.unwrap();
+    // Only the isolated fixture installs its existing baseline/read protocol.
+    let (_, baseline_request, _) = seed(&database).await;
+    finish(&database, baseline_request).await;
+    while !database.history_backfill_done().await.unwrap() {
+        database.history_backfill_page(16).await.unwrap();
+    }
+
     // Fixture-only installation of the existing reader before new work exists.
     crate::request_history::migration::drain(&database, &client, 16)
         .await
@@ -324,15 +326,21 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
 #[tokio::test]
 #[ignore = "requires GHA PostgreSQL"]
 async fn incremental_delivery_real_services_connection_limits() {
-    let url = crate::request_history::delivery::dedicated_url(
-        &std::env::var("MTC_TEST_POSTGRES_URL").unwrap(),
-    )
-    .unwrap();
-    let source = Database::connect_with_max(&url, 1).await.unwrap();
-    let lease = source
-        .clone()
-        .with_auxiliary_pool_max_connections(1)
-        .independent_persistence_pool();
+    let source = Database::connect_with_max(&std::env::var("MTC_TEST_POSTGRES_URL").unwrap(), 1)
+        .await
+        .unwrap()
+        .history_delivery_pool();
+    let lease = source.history_delivery_pool();
+    let ordinary = Database::connect_with_max(&std::env::var("MTC_TEST_POSTGRES_URL").unwrap(), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SHOW statement_timeout")
+            .fetch_one(&ordinary.pool)
+            .await
+            .unwrap(),
+        "0"
+    );
     for pool in [&source.pool, &lease.pool] {
         assert_eq!(
             sqlx::query_scalar::<_, String>("SHOW statement_timeout")
@@ -349,6 +357,22 @@ async fn incremental_delivery_real_services_connection_limits() {
             "1s"
         );
         assert!(pool.size() <= 1);
+        pool.acquire().await.unwrap().close().await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SHOW statement_timeout")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            "15s",
+            "replacement socket keeps bounded timeout"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SHOW lock_timeout")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            "1s"
+        );
     }
     let mut held = source.pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(11901190)")
@@ -364,6 +388,7 @@ async fn incremental_delivery_real_services_connection_limits() {
     );
     assert!(started.elapsed() < Duration::from_secs(5));
     held.rollback().await.unwrap();
+    ordinary.close().await;
     lease.close().await;
     source.close().await;
 }
