@@ -1,0 +1,30 @@
+name: fixed 1194 bounded static admission mechanisms
+on:
+  push:
+    branches: [diagnostic/1194-admission-mechanism-20261204]
+permissions:
+  contents: read
+concurrency:
+  group: static-admission-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  mechanism:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: be959c3a8b80adfa8497bf316c81654bb1dd31e1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: ./.github/actions/checkout-plugin-examples
+      - name: Fixed source all Web mechanisms including FIFO, deadlines, cancellation and owner memory
+        run: |
+          cargo test --locked --features experimental-plugin-revisions,plugin-distribution --lib api::web:: -- --nocapture --test-threads=1
