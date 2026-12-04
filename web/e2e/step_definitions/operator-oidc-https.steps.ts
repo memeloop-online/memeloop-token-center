@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
 import { Given, When, Then } from '@cucumber/cucumber';
+import type { Request } from 'playwright';
 import { runtime, tenant, oidcOAuthExchangeCount } from '../support/runtime.js';
 import { manageProviderAccount } from '../support/provider-account-navigation.js';
 import type { DogfoodWorld } from '../support/world.js';
 
 interface Observation { path: string; status: number }
-const evidence = new WeakMap<DogfoodWorld, { epoch?: string; observations: Observation[]; authorizationSent: boolean }>();
+const evidence = new WeakMap<DogfoodWorld, { epoch?: string; observations: Observation[]; authorizationSent: boolean; responseConfirmedSessions: WeakSet<Request> }>();
 
 Given('the real HTTPS operator root is anonymous', async function (this: DogfoodWorld) {
   assert.ok(runtime.oidc, 'run this scenario with MTC_E2E_OIDC_FIXTURE=1 and the GHA binary');
   const page = this.requirePage();
-  const record = { observations: [] as Observation[], authorizationSent: false };
+  const record = { observations: [] as Observation[], authorizationSent: false, responseConfirmedSessions: new WeakSet<Request>() };
   evidence.set(this, record);
   page.on('request', request => {
     const url = new URL(request.url());
@@ -22,6 +23,8 @@ Given('the real HTTPS operator root is anonymous', async function (this: Dogfood
     const url = new URL(response.url());
     if ([runtime.oidc!.origin, new URL(runtime.oidc!.issuer).origin].includes(url.origin)) {
       record.observations.push({ path: url.pathname, status: response.status() });
+      if (url.origin === runtime.oidc!.origin && url.pathname === '/operator/auth/session'
+        && response.request().method() === 'GET' && response.status() === 200) record.responseConfirmedSessions.add(response.request());
     }
   });
   await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
@@ -123,16 +126,24 @@ Then('signing out revokes the same browser session', async function (this: Dogfo
   const page = this.requirePage();
   const logout = page.waitForResponse(response => new URL(response.url()).pathname === '/operator/auth/logout');
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
-  assert.equal((await logout).status(), 204);
+  const logoutResponse = await logout;
+  assert.equal(logoutResponse.request().method(), 'POST');
+  assert.equal(logoutResponse.status(), 204);
   await page.getByRole('link', { name: 'Sign in', exact: true }).waitFor();
-  const statuses = await page.evaluate(async () => Promise.all(['/operator/auth/session', '/internal/v1/tenants'].map(async path => (
+  const statuses = await page.evaluate(async () => Promise.all(['/operator/auth/session', '/internal/v1/tenants', '/internal/v1/upstreams'].map(async path => (
     await fetch(path, { credentials: 'same-origin', cache: 'no-store', redirect: 'error' })
   ).status)));
-  assert.deepEqual(statuses, [401, 401]);
+  assert.deepEqual(statuses, [401, 401, 401]);
   const record = evidence.get(this)!;
   assert.equal(record.authorizationSent, false);
   assert.deepEqual(this.serverErrorPaths, []);
   assert.equal(this.consoleErrors.includes('OIDC browser page error'), false);
-  assert.deepEqual(this.failedRequests, []);
+  // Keep every transport failure recorded. Only classify exact requests after
+  // the 204 and independent session, directory and account 401 postconditions have proved revocation.
+  const expectedAborts = this.failedRequestDetails.filter(({ request, failure }) => {
+    if (failure !== 'net::ERR_ABORTED' || new URL(request.url()).origin !== runtime.oidc!.origin) return false;
+    return request === logoutResponse.request() || record.responseConfirmedSessions.has(request);
+  }).map(({ request, failure }) => `${request.method()} ${new URL(request.url()).pathname}: ${failure}`);
+  assert.deepEqual(this.failedRequests, expectedAborts, 'only response-confirmed session/logout cancellation is expected');
   await this.attach(JSON.stringify({ observations: record.observations, loginCycleRetained: true, authorizationSent: false, logoutRevoked: true }), 'application/json');
 });

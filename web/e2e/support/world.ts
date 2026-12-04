@@ -10,6 +10,7 @@ export class DogfoodWorld extends World {
   readonly expectedCredentialSupersessionAborts = new WeakSet<Request>();
   readonly consoleErrors: string[] = [];
   readonly failedRequests: string[] = [];
+  readonly failedRequestDetails: Array<{ request: Request; failure: string }> = [];
   readonly serverErrorPaths: string[] = [];
   readonly clientErrorPaths: string[] = [];
 
@@ -35,6 +36,7 @@ export class DogfoodWorld extends World {
       // Catalog searches and monitoring snapshots cancel superseded reads on
       // query, tenant or page changes; other failures must remain observable.
       if (isExpectedResourceAbort(request.method(), request.url(), failure)) return;
+      this.failedRequestDetails.push({ request, failure });
       this.failedRequests.push(`${request.method()} ${new URL(request.url()).pathname}: ${failure}`);
     });
     this.page.on('response', (response) => {
