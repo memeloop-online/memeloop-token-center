@@ -902,16 +902,18 @@ jobs:
       - uses: ./.github/actions/checkout-plugin-examples
       - run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 3e32106178d6b45a621e087ba1ae35de34fa2f42
-          test "$(git rev-parse 'HEAD^{tree}')" = e1722a5e5076f5b9cd02cc75e7bf68d694ff4ed2
+          test "$(git rev-parse HEAD)" = fab40844be61813185e7cc07b2f7d8b67d8ae2fc
+          test "$(git rev-parse 'HEAD^{tree}')" = 02e17736c692169c6857c33b8d9265b451df6feb
           : "${MTC_TEST_POSTGRES_URL:?temporary PostgreSQL fixture required}"
-          a=db::allocation::tests::sqlite_allocation_two_gateways_retry_share_history_and_restart
-          b=db::allocation::tests::postgres_allocation_two_gateways_retry_share_history_and_restart
-          cargo test --locked --lib --color never -- --exact "$a" "$b" --test-threads=1 2>&1 | tee "$RUNNER_TEMP/allocation.log"
-          for name in "$a" "$b"; do
-            grep -Fx "test $name ... ok" "$RUNNER_TEMP/allocation.log"
+          a=db::gateway_persistence::tests::source_binding::sqlite_source_binding_requires_the_exact_locator_owned_row
+          b=db::gateway_persistence::tests::source_binding::postgres_source_binding_uses_owned_partition_and_preserves_replay
+          cargo test --locked --lib --color never "$a" -- --exact 2>&1 | tee "$RUNNER_TEMP/source-binding-sqlite.log"
+          cargo test --locked --lib --color never "$b" -- --exact --ignored 2>&1 | tee "$RUNNER_TEMP/source-binding-postgres.log"
+          grep -Fx "test $a ... ok" "$RUNNER_TEMP/source-binding-sqlite.log"
+          grep -Fx "test $b ... ok" "$RUNNER_TEMP/source-binding-postgres.log"
+          for log in "$RUNNER_TEMP/source-binding-sqlite.log" "$RUNNER_TEMP/source-binding-postgres.log"; do
+            grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
           done
-          grep -E '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/allocation.log"
 
   semantic-reader-scope-contract:
     if: inputs.contract == 'semantic-reader-scope'
