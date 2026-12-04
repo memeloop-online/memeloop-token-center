@@ -245,6 +245,10 @@ pub async fn run_for_role_until_shutdown(
     shutdown: watch::Receiver<bool>,
     oauth_shutdown: watch::Receiver<bool>,
 ) {
+    if role == crate::config::RuntimeRole::PluginCollector {
+        run_plugin_collector_until_shutdown(state, shutdown).await;
+        return;
+    }
     let delivery = async {
         run_periodic(Duration::from_secs(1), shutdown.clone(), || {
             state.upstream_quota.oauth_rejections.flush(&state)
@@ -773,6 +777,37 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         roles,
         OAuthRefreshRoles {
             roles: oauth_refresh_roles,
+            stop: oauth_stop,
+            shutdown: oauth_shutdown,
+            grace: OAUTH_REFRESH_SHUTDOWN_GRACE,
+        },
+        role_stop,
+        shutdown,
+        SHUTDOWN_GRACE,
+        blocking_tasks,
+    )
+    .await;
+}
+
+/// Dedicated collector uses the same refresh, lease, retry and bounded shutdown
+/// machinery as the combined worker, without starting other producers.
+async fn run_plugin_collector_until_shutdown(state: AppState, shutdown: watch::Receiver<bool>) {
+    let (role_stop, role_shutdown) = watch::channel(false);
+    let (oauth_stop, oauth_shutdown) = watch::channel(false);
+    let blocking_tasks = BlockingTasks::new();
+    let collector_blocking = blocking_tasks.clone();
+    let mut roles = JoinSet::new();
+    roles.spawn(async move {
+        run_periodic(PLUGIN_SERVICE_DATA_INTERVAL, role_shutdown.clone(), || {
+            refresh_plugin_service_data(&state, &role_shutdown, &collector_blocking)
+        })
+        .await;
+        "plugin_service_data"
+    });
+    supervise_roles_with_early_oauth_shutdown(
+        roles,
+        OAuthRefreshRoles {
+            roles: JoinSet::new(),
             stop: oauth_stop,
             shutdown: oauth_shutdown,
             grace: OAUTH_REFRESH_SHUTDOWN_GRACE,
@@ -2409,3 +2444,148 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod plugin_collector_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn plugin_collector_postgres_initializes_with_only_declared_privileges() {
+        let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let database = crate::db::Database::connect(&database_url).await.unwrap();
+        database.migrate().await.unwrap();
+        let admin = sqlx::AnyPool::connect(&database_url).await.unwrap();
+        // DDL identifiers/password use UUID hex; grant names are binary constants.
+        let role = format!("collector_{}", Uuid::now_v7().simple());
+        let password = Uuid::now_v7().simple().to_string();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE ROLE {role} LOGIN PASSWORD '{password}'"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "GRANT USAGE ON SCHEMA public TO {role}"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        for requirement in crate::db::capability::permissions::requirements(
+            crate::db::capability::CapabilityRole::PluginCollector,
+        ) {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "GRANT {} ON {} TO {role}",
+                requirement.operations.join(","),
+                requirement.table
+            )))
+            .execute(&admin)
+            .await
+            .unwrap();
+        }
+        let mut restricted = url::Url::parse(&database_url).unwrap();
+        restricted.set_username(&role).unwrap();
+        restricted.set_password(Some(&password)).unwrap();
+        let restricted_pool = sqlx::AnyPool::connect(restricted.as_str()).await.unwrap();
+        let mut config = crate::config::Config::for_test(restricted.to_string());
+        config.run_migrations_on_start = false;
+        let state = Box::pin(AppState::initialize_for_role(
+            config,
+            crate::config::RuntimeRole::PluginCollector,
+        ))
+        .await
+        .unwrap();
+        assert!(!state.pending_terminals.background_started_for_test());
+        let can_update: bool =
+            sqlx::query_scalar("SELECT has_table_privilege('request_records','UPDATE')")
+                .fetch_one(&restricted_pool)
+                .await
+                .unwrap();
+        assert!(!can_update);
+        state.db.close().await;
+        drop(state);
+        restricted_pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP OWNED BY {role}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dedicated_plugin_collector_persists_synthetic_component_snapshot_and_stops() {
+        use crate::plugin::service_data::tests::{service_data_component, service_data_manifest};
+        let directory = tempfile::tempdir().unwrap();
+        let plugins = directory.path().join("plugins");
+        let package = plugins.join("service-data-fixture");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("collector.wasm"), service_data_component(0, 0)).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            serde_json::to_vec(&service_data_manifest()).unwrap(),
+        )
+        .unwrap();
+        let mut config = crate::config::Config::for_test(format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("collector.db").display()
+        ));
+        config.plugin_dir = Some(plugins.display().to_string());
+        let state = Box::pin(AppState::initialize_for_role(
+            config,
+            crate::config::RuntimeRole::PluginCollector,
+        ))
+        .await
+        .unwrap();
+        assert!(!state.pending_terminals.background_started_for_test());
+        let pinned = state.clone().pin_application_plugins().await.unwrap();
+        let revision = pinned.application_plugin_revision().unwrap_or(0);
+        let target = pinned.plugins.service_data_targets().unwrap().remove(0);
+        let (stop, shutdown) = watch::channel(false);
+        let (_oauth_stop, oauth_shutdown) = watch::channel(false);
+        let task = tokio::spawn(Box::pin(run_for_role_until_shutdown(
+            state.clone(),
+            crate::config::RuntimeRole::PluginCollector,
+            shutdown,
+            oauth_shutdown,
+        )));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let snapshot = state
+                    .db
+                    .plugin_service_data_snapshot(
+                        revision,
+                        &target.plugin_id,
+                        &target.endpoint.id,
+                        &target.endpoint_revision,
+                    )
+                    .await
+                    .unwrap();
+                if let Some(snapshot) = snapshot
+                    && let Some(data) = snapshot.data_json
+                {
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&data).unwrap()["status"],
+                        "healthy"
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!task.is_finished());
+        stop.send(true).unwrap();
+        tokio::time::timeout(SHUTDOWN_GRACE + Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "experimental-plugin-revisions"))]
+mod plugin_collector_process_tests;
