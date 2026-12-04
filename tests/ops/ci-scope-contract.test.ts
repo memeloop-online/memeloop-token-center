@@ -214,6 +214,7 @@ test('publisher admits only successful required jobs and scope-authorized skips'
   for (const condition of [
     "needs.changes.result == 'success'", "needs.memory-binary.result == 'success'",
     "needs.web.result == 'success' || (needs.changes.outputs.web == 'false' && needs.web.result == 'skipped')",
+    "needs.signed-host-contracts.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.signed-host-contracts.result == 'skipped')",
     "needs.rust.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.rust.result == 'skipped')",
     "needs.migration-smoke.result == 'success' || (needs.changes.outputs.migration == 'false' && needs.migration-smoke.result == 'skipped')",
     "needs.memory-acceptance.result == 'success' || (needs.changes.outputs.memory_acceptance == 'false' && needs.memory-acceptance.result == 'skipped')",
