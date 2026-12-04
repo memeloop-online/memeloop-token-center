@@ -18,7 +18,6 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       MTC_E2E_SERVICE_TOKEN: asset-encoding-ci-synthetic-bootstrap
       MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
-      MTC_SIGNED_PACKAGE: ${{ runner.temp }}/signed-packages/mtc-text-playground
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -32,6 +31,8 @@ jobs:
           node-version: 24.18.0
       - name: Verify exact descriptor and install with official verifier
         run: |
+          export MTC_SIGNED_PACKAGE="$RUNNER_TEMP/signed-packages/mtc-text-playground"
+          echo "MTC_SIGNED_PACKAGE=$MTC_SIGNED_PACKAGE" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/signed-packages" web/e2e-artifacts/asset-encoding target/debug target/lib
           curl --fail --location --retry 3 --max-time 120 https://github.com/memeloop-online/memeloop-token-center-example-plugins/releases/download/mtc-text-playground-44e7ceba27be0d109bc19685155f89acd0d9947e-run-47194672319-1/mtc-text-playground.json -o "$RUNNER_TEMP/playground.json"
           echo '00b4a949edad84adb164510806e67313d2b8b1ded3d532e5a6487e64a7e67600  '"$RUNNER_TEMP/playground.json" | sha256sum --check
