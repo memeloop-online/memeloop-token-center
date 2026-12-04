@@ -1,0 +1,1 @@
+module.exports = {default:{paths:['e2e/features/dogfood.feature:111'],import:['e2e/tsx-register.js','e2e/support/world.ts','e2e/support/hooks.ts','e2e/step_definitions/**/*.ts','e2e/diagnostics/session-ab-observe.ts'],format:['progress',`json:e2e-artifacts/session-ab/${process.env.MTC_AB_ARM}-cucumber.json`],order:'defined',parallel:0,publish:false,retry:0,strict:true}};
