@@ -6,7 +6,7 @@ import type { Plugin } from 'vite';
 
 // Only the default Vite fingerprint namespace. HTML, maps and arbitrary public
 // files never enter this representation set.
-export const fingerprintedTextAsset = /^assets\/[^/]+-[A-Za-z0-9_-]{8}\.(?:js|css)$/;
+export const fingerprintedTextAsset = /^assets\/[^/\\]+-[A-Za-z0-9_-]{8}\.(?:js|css)$/;
 export const encodingDirectory = 'mtc-internal-encodings';
 
 export function gzipRepresentation(name: string, source: Uint8Array) {
