@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) async fn operator_index() -> Response {
-    web_index().await
+    operator_index_at(web_root()).await
 }
 
 pub(super) async fn portal_index() -> Response {
@@ -19,7 +19,21 @@ async fn web_index() -> Response {
 }
 
 pub(super) async fn index_at(root: PathBuf) -> Response {
-    let mut response = match tokio::fs::read(root.join("index.html")).await {
+    document_response(tokio::fs::read(root.join("index.html")).await)
+}
+
+pub(super) async fn operator_index_at(root: PathBuf) -> Response {
+    let document = match tokio::fs::read(root.join("operator.html")).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tokio::fs::read(root.join("index.html")).await
+        }
+        result => result,
+    };
+    document_response(document)
+}
+
+fn document_response(document: std::io::Result<Vec<u8>>) -> Response {
+    let mut response = match document {
         Ok(body) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response(),
         Err(error) => {
             tracing::error!(%error, "built web application is unavailable");
@@ -145,5 +159,27 @@ mod tests {
         ] {
             assert!(plugin_ui_asset_path(&path).is_none(), "accepted {path}");
         }
+    }
+}
+
+#[cfg(test)]
+mod operator_document_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn operator_document_falls_back_for_legacy_assets_and_preserves_missing_asset_headers() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.html"), "legacy shell").unwrap();
+        let response = operator_index_at(root.path().to_owned()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(response.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+        assert_eq!(to_bytes(response.into_body(), 4096).await.unwrap(), "legacy shell");
+        std::fs::remove_file(root.path().join("index.html")).unwrap();
+        let response = operator_index_at(root.path().to_owned()).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(response.headers().contains_key(header::CONTENT_SECURITY_POLICY));
     }
 }

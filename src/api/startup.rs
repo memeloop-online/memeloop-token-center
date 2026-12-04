@@ -94,6 +94,10 @@ fn degraded_router(role: RuntimeRole, code: &'static str, message: &str, root: P
         let root = root.clone();
         move || super::web::index_at(root.clone())
     };
+    let operator_index = {
+        let root = root.clone();
+        move || super::web::operator_index_at(root.clone())
+    };
     let asset = move |Path(path): Path<String>| static_asset(root.clone(), path);
     let mut app = Router::new()
         .route("/livez", get(liveness))
@@ -104,7 +108,7 @@ fn degraded_router(role: RuntimeRole, code: &'static str, message: &str, root: P
         .route("/ui-assets/{*path}", get(asset))
         .fallback(unavailable);
     if role.serves_control() {
-        app = app.route("/operator", get(index.clone()));
+        app = app.route("/operator", get(operator_index));
     }
     if role.serves_gateway() {
         app = app.route("/portal", get(index));
