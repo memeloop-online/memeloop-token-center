@@ -873,6 +873,18 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                 && let Some(session_id) = conversation.hints.session_id.as_deref()
             {
                 let (model_route_id, upstream_account_id) = upstream_attempt.route_assignment();
+                if (200..400).contains(&classification.status_code)
+                    && classification.error_code.unwrap_or("").is_empty()
+                {
+                    background_state.session_affinity.remember(
+                        &conversation.key,
+                        session_id,
+                        &public_model,
+                        protocol.name(),
+                        upstream_account_id,
+                        observed_at,
+                    );
+                }
                 background_state.session_preferences.observe(
                     &background_state,
                     crate::db::SessionRoutingTerminalInput {
@@ -889,9 +901,16 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                     },
                 );
                 let database = background_state.routing_persistence_db.clone();
+                let affinity = background_state.session_affinity.clone();
                 let key = conversation.key.clone();
                 let session_id = session_id.to_owned();
                 let public_model = public_model.clone();
+                let protocol_name = protocol.name().to_owned();
+                let affinity_refresh_timeout = std::time::Duration::from_millis(u64::from(
+                    background_state
+                        .config
+                        .session_affinity_refresh_timeout_millis,
+                ));
                 background_state
                     .routing_persistence
                     .submit(8192, async move {
@@ -901,7 +920,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                                 request_id,
                                 explicit_session_id: &session_id,
                                 model: &public_model,
-                                protocol: protocol.name(),
+                                protocol: &protocol_name,
                                 status_code: classification.status_code,
                                 error_code: classification.error_code,
                                 model_route_id: Some(model_route_id),
@@ -909,9 +928,42 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                                 observed_at,
                             },
                         );
-                        tokio::time::timeout(SESSION_ROUTING_TERMINAL_PUBLISH_TIMEOUT, evidence)
+                        let published = tokio::time::timeout(
+                            SESSION_ROUTING_TERMINAL_PUBLISH_TIMEOUT,
+                            evidence,
+                        )
+                        .await
+                        .map_err(|_| AppError::internal("streaming_site_1"))?;
+                        if (200..400).contains(&classification.status_code)
+                            && classification.error_code.unwrap_or("").is_empty()
+                        {
+                            if let Ok(Ok(Some((account, published_at)))) = tokio::time::timeout(
+                                affinity_refresh_timeout,
+                                database.session_affinity_record(
+                                    crate::db::allocation::AllocationSession {
+                                        key: &key,
+                                        session: &session_id,
+                                        model: &public_model,
+                                        protocol: &protocol_name,
+                                    },
+                                    crate::db::unix_millis(),
+                                ),
+                            )
                             .await
-                            .map_err(|_| AppError::internal("streaming_site_1"))?
+                            {
+                                if let Ok(account_id) = uuid::Uuid::parse_str(&account) {
+                                    affinity.remember(
+                                        &key,
+                                        &session_id,
+                                        &public_model,
+                                        &protocol_name,
+                                        account_id,
+                                        published_at,
+                                    );
+                                }
+                            }
+                        }
+                        published
                     });
             }
             waits.terminal(transport_error.unwrap_or("completed"));

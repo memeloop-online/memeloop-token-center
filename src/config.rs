@@ -193,6 +193,15 @@ pub struct Config {
     pub quota_observation_interval_millis: u32,
     pub quota_observation_batch_limit: u32,
     pub quota_observation_timeout_millis: u32,
+    /// Maximum remembered sessions on this process. Zero disables the map.
+    #[serde(default = "default_session_affinity_capacity")]
+    pub session_affinity_capacity: u32,
+    /// Idle time after the last successful observation before the entry is released.
+    #[serde(default = "default_session_affinity_ttl_seconds")]
+    pub session_affinity_ttl_seconds: u64,
+    /// Bound for one background affinity read. The request path does not wait.
+    #[serde(default = "default_session_affinity_refresh_timeout_millis")]
+    pub session_affinity_refresh_timeout_millis: u32,
     pub run_migrations_on_start: bool,
     pub key_pepper: String,
     pub service_token: String,
@@ -491,6 +500,18 @@ impl Config {
                 "MTC_QUOTA_OBSERVATION_TIMEOUT_MILLIS",
                 10_000,
             )?,
+            session_affinity_capacity: env_u32(
+                "MTC_SESSION_AFFINITY_CAPACITY",
+                default_session_affinity_capacity(),
+            )?,
+            session_affinity_ttl_seconds: env_u64(
+                "MTC_SESSION_AFFINITY_TTL_SECONDS",
+                default_session_affinity_ttl_seconds(),
+            )?,
+            session_affinity_refresh_timeout_millis: env_u32(
+                "MTC_SESSION_AFFINITY_REFRESH_TIMEOUT_MILLIS",
+                default_session_affinity_refresh_timeout_millis(),
+            )?,
             run_migrations_on_start: env_bool("MTC_RUN_MIGRATIONS_ON_START", true),
             key_pepper,
             service_token,
@@ -593,6 +614,10 @@ impl Config {
             quota_observation_interval_millis: 10_000,
             quota_observation_batch_limit: 4,
             quota_observation_timeout_millis: 10_000,
+            session_affinity_capacity: default_session_affinity_capacity(),
+            session_affinity_ttl_seconds: default_session_affinity_ttl_seconds(),
+            session_affinity_refresh_timeout_millis:
+                default_session_affinity_refresh_timeout_millis(),
             run_migrations_on_start: true,
             key_pepper: "test-pepper-must-have-at-least-32-bytes".to_owned(),
             service_token: "test-service-token".to_owned(),
@@ -812,6 +837,18 @@ pub enum ConfigError {
 
 fn default_database_aux_pool_max_connections() -> u32 {
     2
+}
+
+fn default_session_affinity_capacity() -> u32 {
+    4_096
+}
+
+fn default_session_affinity_ttl_seconds() -> u64 {
+    3_600
+}
+
+fn default_session_affinity_refresh_timeout_millis() -> u32 {
+    2_000
 }
 
 #[cfg(test)]

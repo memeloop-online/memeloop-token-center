@@ -102,6 +102,7 @@ pub struct AppState {
     pub(crate) routing_persistence: Arc<api::proxy::persistence::Persistence>,
     pub(crate) routing_persistence_db: Database,
     pub(crate) session_preferences: Arc<api::proxy::session_preferences::SessionPreferences>,
+    pub(crate) session_affinity: Arc<api::proxy::session_affinity::SessionAffinity>,
     pub archive: ArchiveStore,
     pub http: http_settings::HttpClient,
     pub(crate) codex_clients: Arc<codex_clients::CodexClients>,
@@ -324,6 +325,9 @@ impl AppState {
             return Err(InitializationError::Plugin);
         }
 
+        let session_affinity = Arc::new(api::proxy::session_affinity::SessionAffinity::from_config(
+            &config,
+        ));
         let transport_proxy_groups =
             Arc::new(transport_proxy_groups.with_http_clients(http_clients.clone()));
         if background {
@@ -345,6 +349,7 @@ impl AppState {
             routing_persistence: Arc::new(api::proxy::persistence::Persistence::default()),
             routing_persistence_db,
             session_preferences: Arc::default(),
+            session_affinity,
             archive,
             providers,
             plugins,

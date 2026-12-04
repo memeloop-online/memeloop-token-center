@@ -49,6 +49,7 @@ pub(crate) mod persistence;
 mod request_source;
 mod response_metadata;
 mod routing;
+pub(crate) mod session_affinity;
 pub(crate) mod session_preferences;
 mod sse_capture;
 mod streaming;
@@ -1052,6 +1053,31 @@ async fn proxy_with_cancellation_guard(
     preparation.finish("completed", None, Some(request_body_length));
     let route_preparation = proxy_diagnostics::Phase::new(diagnostic_context, "route_preparation");
     let selection_seed = routing_selection_seed(&key, request_id, &conversation_hints);
+    let cached_account = if applied.upstream_account_hint.is_none() {
+        conversation_hints
+            .session_id
+            .as_deref()
+            .and_then(|session| {
+                match state
+                    .session_affinity
+                    .lookup(&key, session, &model, protocol.name())
+                {
+                    Some(account) => Some(account),
+                    None => {
+                        state.session_affinity.schedule_refresh(
+                            &state,
+                            &key,
+                            session,
+                            &model,
+                            protocol.name(),
+                        );
+                        None
+                    }
+                }
+            })
+    } else {
+        None
+    };
     let avoid_route_account = session_route_account_to_avoid(
         &state,
         &key,
@@ -1059,7 +1085,7 @@ async fn proxy_with_cancellation_guard(
         &conversation_hints,
         &model,
         protocol.name(),
-        applied.upstream_account_hint,
+        applied.upstream_account_hint.or(cached_account),
     );
     let candidate_query =
         proxy_diagnostics::Phase::new(diagnostic_context, "authorized_candidate_query");
@@ -1071,11 +1097,12 @@ async fn proxy_with_cancellation_guard(
             &model,
             protocol.name(),
             RouteSelectionOptions {
-                upstream_account_hint: applied.upstream_account_hint,
+                upstream_account_hint: applied.upstream_account_hint.or(cached_account),
                 avoid_route_account,
-                // Native weighted rendezvous balances requests, including within
-                // a session. Session affinity is opt-in through a group policy;
-                // its stable seed is still passed to group_routing::prepare.
+                // Native weighted rendezvous balances requests that have no
+                // remembered session. A process-local cache supplies the hint for a
+                // session that already succeeded; group routing still receives the
+                // stable session seed.
                 selection_seed: request_id,
             },
             pinned_account.is_some(),
@@ -1184,6 +1211,9 @@ async fn proxy_with_cancellation_guard(
             }),
         )
         .await?;
+        if let Some(account) = cached_account {
+            place_sticky_account_first(&mut candidates, account);
+        }
         strategy.finish("completed", None, None);
         if state.group_routing.is_some() {
             // Release the previous plan before building its replacement.
@@ -3825,6 +3855,21 @@ fn routing_selection_seed(
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
     Uuid::from_bytes(bytes)
+}
+
+fn place_sticky_account_first(
+    candidates: &mut Vec<crate::provider::AuthorizedUpstreamCandidate>,
+    account: Uuid,
+) {
+    if let Some(index) = candidates
+        .iter()
+        .position(|candidate| candidate.account_id == account)
+    {
+        if index != 0 {
+            let chosen = candidates.remove(index);
+            candidates.insert(0, chosen);
+        }
+    }
 }
 
 fn session_route_account_to_avoid(

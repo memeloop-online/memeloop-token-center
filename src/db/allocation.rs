@@ -103,6 +103,28 @@ impl Database {
         }))
     }
 
+    /// Latest successful session terminal, including its observation time.
+    /// Callers use this off the request path to refresh an in-memory affinity cache.
+    pub(crate) async fn session_affinity_record(
+        &self,
+        identity: AllocationSession<'_>,
+        now: i64,
+    ) -> Result<Option<(String, i64)>, AppError> {
+        let row = sqlx::query(
+            "SELECT upstream_account_id, observed_at FROM session_routing_terminals WHERE tenant_id=$1 AND principal_id=$2 AND key_id=$3 AND explicit_session_id=$4 AND model=$5 AND protocol=$6 AND expires_at>$7 AND status_code>=200 AND status_code<400 AND COALESCE(error_code,'')='' AND upstream_account_id IS NOT NULL ORDER BY observed_at DESC, request_id DESC LIMIT 1",
+        )
+            .bind(identity.key.tenant_id.to_string())
+            .bind(identity.key.principal_id.to_string())
+            .bind(identity.key.key_id.to_string())
+            .bind(identity.session)
+            .bind(identity.model)
+            .bind(identity.protocol)
+            .bind(now)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|row| (row.get("upstream_account_id"), row.get("observed_at"))))
+    }
+
     /// New-session selections share a revision fence. Established sessions append their request count.
     pub(crate) async fn allocation_reserve(
         &self,
