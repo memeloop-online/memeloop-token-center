@@ -37,6 +37,13 @@ const turns = [
 const ids: string[] = [];
 const expectedAnswers: string[] = [];
 const expectedWires: Buffer[] = [];
+async function clickHouseNativeCount() {
+  const endpoint = new URL(process.env.MTC_REQUEST_HISTORY_URL!);
+  assert.equal(endpoint.hostname,'127.0.0.1','joint proof is restricted to the disposable loopback ClickHouse');
+  const response = await fetch(endpoint,{method:'POST',body:`SELECT count() FROM request_history_v1 FINAL WHERE source='native' AND deleted=0 AND request_id IN ('${ids.join("','")}') FORMAT TabSeparated`});
+  assert.equal(response.status,200);
+  return (await response.text()).trim();
+}
 for (const messages of turns) {
   const response = await fetch('http://127.0.0.1:18080/v1/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${issued.key}`, 'content-type': 'application/json', 'x-mtc-conversation-id': session }, body: JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } }), signal: AbortSignal.timeout(60_000) });
   if (response.status !== 200) throw new Error(`synthetic gateway status ${response.status}: ${await response.text()}`);
@@ -96,8 +103,13 @@ try {
   if (combined) {
     assert.equal(sql('SELECT mode FROM request_history_state WHERE id=1'),'clickhouse');
     assert.equal(sql(`SELECT count(*) FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}') AND projected_at IS NOT NULL`),'2');
-    const beforeDelivery = object((await gateway.request('/self/v1/sessions?limit=100','GET',undefined,issued.key)).raw);
-    assert.equal(beforeDelivery.sessions.length,0,'installed ClickHouse reader must not see undelivered PG-only sessions');
+    const pendingCluster = sql(`SELECT DISTINCT conversation_cluster_id FROM request_records WHERE id IN ('${ids.join("','")}')`);
+    assert.match(pendingCluster,/^[0-9a-f-]{36}$/);
+    // PG may expose the session directory before CH has any request snapshots.
+    const beforeDelivery = object((await gateway.request(`/self/v1/sessions/${segment(pendingCluster)}`,'GET',undefined,issued.key)).raw);
+    assert.equal(beforeDelivery.session_id,pendingCluster);
+    assert.equal(beforeDelivery.requests.filter((row:any)=>ids.includes(row.request_id)).length,0,'installed ClickHouse detail reader must not see undelivered request IDs');
+    assert.equal(await clickHouseNativeCount(),'0','both native IDs must be absent from ClickHouse before delivery');
     startDelivery();
   }
 
@@ -154,6 +166,7 @@ try {
   }
   const selected = rows.filter(row => ids.includes(row.request_id));
   assert.equal(selected.length, 2);
+  if (combined) assert.equal(await clickHouseNativeCount(),'2','both native IDs must exist after incremental delivery');
   assert.deepEqual([...selected].sort((a,b) => a.created_at - b.created_at || a.request_id.localeCompare(b.request_id)).map(row => row.request_id), ids);
   for (const id of ids) {
     for (const side of ['request', 'response']) {
@@ -215,6 +228,7 @@ try {
       assert.equal(current.response.text,expectedAnswers[index]);
     }
     await stopDelivery();
+    assert.equal(await clickHouseNativeCount(),'2','delivery restart duplicated native identities');
     assert.equal(financialSnapshot(),financialBefore,'delivery/restart changed financial receipts');
   }
   assert.equal(projectionSnapshot(), before, 'restart must not reclaim completed receipts');
