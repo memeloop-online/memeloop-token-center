@@ -201,7 +201,22 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
   const editing = workspace?.kind === 'settings' ? workspace.account : undefined;
   const rotating = workspace?.kind === 'rotation' ? workspace.account : undefined;
   const reauthorizing = workspace?.kind === 'reauthorization' ? workspace.account : undefined;
-  const detailAccount = workspace?.kind === 'account' ? values.find(account => account.id === workspace.account.id && account.updated_at > workspace.account.updated_at) ?? workspace.account : undefined;
+  const detailSnapshot = workspace?.kind === 'account' ? workspace.account : undefined;
+  const detailRead = detailSnapshot && values.find(account => account.id === detailSnapshot.id);
+  const detailBase = detailSnapshot && detailRead && (detailRead.credential_generation > detailSnapshot.credential_generation
+    || (detailRead.credential_generation === detailSnapshot.credential_generation && detailRead.updated_at > detailSnapshot.updated_at))
+    ? detailRead : detailSnapshot;
+  // Refresh diagnostics can change without changing the account version. Keep saved
+  // account fields, and accept only current-generation, non-older action projections.
+  const detailAccount = detailBase && detailRead && detailRead.credential_generation === detailBase.credential_generation && detailRead.updated_at >= detailBase.updated_at
+    && (detailRead.oauth_refresh !== detailBase.oauth_refresh || detailRead.can_refresh !== detailBase.can_refresh)
+    ? { ...detailBase, oauth_refresh: detailRead.oauth_refresh, can_refresh: detailRead.can_refresh }
+    : detailBase;
+  // Retain the accepted version while this detail stays open, so a late list cannot
+  // roll back a newer generation or a newer account receipt. Editors keep snapshots.
+  if (workspace?.kind === 'account' && detailAccount && detailAccount !== workspace.account) {
+    setWorkspaceState({ ...workspace, account: detailAccount });
+  }
   const providerWorkspaceOpen = workspace?.kind === 'create';
   const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, writeTenant]);
   const [method, setMethod] = useState<'direct' | 'authorization'>('direct');

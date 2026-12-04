@@ -8,6 +8,8 @@ import { chromium } from 'playwright';
 import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
 import { manageProviderAccount } from './support/provider-account-navigation.js';
 import { quotaBatchFixtureResponse, quotaReadFixtureResponse } from './support/quota-batch.js';
+import type { OAuthRefreshStatus } from '../src/operator/providerAccountState.js';
+import type { UpstreamAccount } from '../src/types.js';
 import type { UpstreamQuotaSnapshot } from '../src/operator/upstreamQuota.js';
 
 test('account recovery uses the production shell and workspace with contained Fluent controls', { timeout: 120_000 }, async () => {
@@ -22,8 +24,8 @@ test('account recovery uses the production shell and workspace with contained Fl
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'zh-CN'));
     const now = Date.now();
-    const renewal = { credential_generation: 3, access_state: 'expired', refresh_state: 'outcome_unknown', failure_class: 'network', reauthorization_required: false, automatic_refresh_paused: true };
-    const accounts = [
+    const renewal: OAuthRefreshStatus = { credential_generation: 3, access_state: 'expired', refresh_state: 'outcome_unknown', failure_class: 'network', reauthorization_required: false, automatic_refresh_paused: true };
+    const accounts: UpstreamAccount[] = [
       { id: 'kimi-0142', name: 'Kimi 0142', driver: 'kimi-oauth', oauth_refresh: renewal },
       { id: 'kimi-7021', name: 'Kimi 7021', driver: 'kimi-oauth', oauth_refresh: { ...renewal, failure_class: 'local_persistence' } },
       { id: 'codex-recovery', name: 'Codex 主账号', driver: 'openai-codex', oauth_refresh: undefined },
@@ -135,6 +137,53 @@ test('account recovery uses the production shell and workspace with contained Fl
     await workspace.getByRole('button', { name: '上次操作详情', exact: true }).click();
     await workspace.getByText(/本次操作锁定已解除，上次重置结果仍未知/).waitFor();
     await page.screenshot({ path: join(artifacts, 'kimi-workspace-released-dark-390.png'), fullPage: true });
+    const detail = await manageProviderAccount(page, 'kimi-0142');
+    const refresh = detail.getByRole('button', { name: '刷新授权', exact: true });
+    const resume = detail.getByRole('button', { name: '完成凭据保存', exact: true });
+    const readActions = async () => {
+      const response = page.waitForResponse(response => new URL(response.url()).pathname === '/internal/v1/upstreams' && response.request().method() === 'GET');
+      await detail.getByRole('button', { name: '检查授权状态', exact: true }).click();
+      await response;
+    };
+    // The detail stays open: lease/pending transitions do not bump updated_at.
+    for (const actions of [['refresh'], ['resume_local'], [], ['refresh']]) {
+      accounts[0] = { ...accounts[0], oauth_refresh: { ...renewal, allowed_actions: actions } };
+      await readActions();
+      await (actions.includes('refresh') ? refresh : actions.includes('resume_local') ? resume : detail.getByRole('button', { name: '检查授权状态', exact: true })).waitFor();
+      await page.waitForFunction(({ refreshExpected, resumeExpected }) => {
+        const buttons = [...document.querySelectorAll('#provider-details-kimi-0142 button')];
+        return buttons.some(button => button.textContent?.trim() === '刷新授权') === refreshExpected
+          && buttons.some(button => button.textContent?.trim() === '完成凭据保存') === resumeExpected;
+      }, { refreshExpected: actions.includes('refresh'), resumeExpected: actions.includes('resume_local') });
+    }
+    // Legacy fallback is part of the same accepted action projection.
+    accounts[0] = { ...accounts[0], oauth_refresh: undefined, can_refresh: false };
+    await readActions();
+    await refresh.waitFor({ state: 'hidden' });
+    accounts[0] = { ...accounts[0], can_refresh: true };
+    await readActions();
+    await refresh.waitFor();
+    // Keep the same detail open: a new generation wins even at the same timestamp.
+    accounts[0] = { ...accounts[0], credential_generation: 4, updated_at: 3, oauth_refresh: { ...renewal, credential_generation: 4, allowed_actions: [] } };
+    await readActions();
+    await refresh.waitFor({ state: 'hidden' });
+    accounts[0] = { ...accounts[0], credential_generation: 3, updated_at: 4, oauth_refresh: { ...renewal, allowed_actions: ['refresh'] } };
+    await readActions();
+    await page.waitForFunction(() => [...document.querySelectorAll('#provider-details-kimi-0142 button')].some(button => button.textContent?.trim() === '检查授权状态' && !button.hasAttribute('disabled')));
+    assert.equal(await refresh.count(), 0, 'an older generation cannot restore an action on the pinned detail');
+    // Within the accepted generation, newer timestamps win and older reads cannot undo them.
+    accounts[0] = { ...accounts[0], credential_generation: 4, updated_at: 5, oauth_refresh: { ...renewal, credential_generation: 4, allowed_actions: ['resume_local'] } };
+    await readActions();
+    await resume.waitFor();
+    accounts[0] = { ...accounts[0], updated_at: 4, oauth_refresh: { ...renewal, credential_generation: 4, allowed_actions: ['refresh'] } };
+    await readActions();
+    await page.waitForFunction(() => [...document.querySelectorAll('#provider-details-kimi-0142 button')].some(button => button.textContent?.trim() === '检查授权状态' && !button.hasAttribute('disabled')));
+    assert.equal(await resume.count(), 1, 'same-generation older timestamps cannot replace accepted actions');
+    assert.equal(await refresh.count(), 0);
+    accounts[0] = { ...accounts[0], updated_at: 5, oauth_refresh: { ...renewal, credential_generation: 4, allowed_actions: ['refresh'] } };
+    await readActions();
+    await refresh.waitFor();
+    assert.equal(await resume.count(), 0, 'equal-version accepted reads still update action projections');
     assert.deepEqual(unexpected, []);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await server.close(); }
