@@ -1,78 +1,210 @@
 import assert from 'node:assert/strict';
+import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { chromium } from 'playwright';
-import { createServer } from 'vite';
+import { chromium, type BrowserContext, type Page } from 'playwright';
+import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
+import { operatorFixturePlugin } from './support/navigation-fixture-server.js';
 import { localChromiumExecutable } from './support/browser-executable.js';
 
-declare global {
-  interface Window {
-    directoryFixture: { calls: string[]; release: (path: string, status?: number) => void };
+// Synthetic HTTP identities and modules exercise real React consumers. This is
+// intentionally separate from official installer / signed-package acceptance.
+const epoch = (generation: number) => `00000000-0000-4000-8000-${String(generation).padStart(12, '0')}`;
+const pluginRoute = 'plugin--directory-contract--workspace';
+function manifest(generation: number) {
+  return [{ id: 'directory-contract', version: '1.0.0', wit_version: '0.2.0', capabilities: [], contributions: {
+    operator_ui: [{ id: 'workspace', slot: 'operator.sidebar.tab', category: { id: 'monitoring' }, route: 'workspace', label: `Directory workspace ${generation}`, icon: 'plug', renderer: 'component_v1', module_entry: 'assets/operator-ui.mjs', module_sha256: `sha256:${'a'.repeat(64)}`, component_id: 'workspace' }],
+    service_data: [{ id: 'health' }],
+  } }];
+}
+const moduleSource = `export function activateOperatorUi({ React, defineOperatorUiPackage }) {
+  function Workspace({ api, tenantExternalId }) {
+    const [status, setStatus] = React.useState('pending');
+    React.useEffect(() => {
+      const controller = new AbortController();
+      api.loadServiceData('health', controller.signal).then(value => setStatus(value.data.status), () => setStatus('failed'));
+      return () => controller.abort();
+    }, [api]);
+    return React.createElement('div', { 'data-testid': 'directory-workspace' }, React.createElement('span', null, tenantExternalId + ':' + status));
   }
+  return defineOperatorUiPackage({ apiVersion: 'operator-ui-package-v1', pluginId: 'directory-contract', compatiblePluginVersions: ['1.0.0'], components: { workspace: Workspace } });
+}`;
+function deferred() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
+}
+async function httpFixture(context: BrowserContext) {
+  const state = {
+    generation: 1, signedIn: true, directoryStatus: 200, directoryMismatch: false, emptyDirectory: false,
+    holdTenants: undefined as ReturnType<typeof deferred> | undefined,
+    holdDirectory: undefined as ReturnType<typeof deferred> | undefined,
+    calls: [] as Array<{ path: string; generation: number; tenant: string | null; authorization: boolean }>,
+    modules: 0,
+  };
+  await context.route('**/ui-assets/operator-login-mode', route => route.fulfill({ json: { unified: true, operator_origin: new URL(route.request().url()).origin } }));
+  await context.route('**/operator/auth/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    state.calls.push({ path, generation: state.generation, tenant: null, authorization: Boolean(route.request().headers().authorization) });
+    if (path.endsWith('/logout')) { state.signedIn = false; return route.fulfill({ status: 204 }); }
+    return route.fulfill(state.signedIn ? { json: { session_epoch: epoch(state.generation) } } : { status: 401 });
+  });
+  await context.route('**/ui-assets/plugins/**', async route => {
+    state.modules++;
+    await route.fulfill({ contentType: 'text/javascript', body: moduleSource });
+  });
+  await context.route('**/internal/v1/**', async route => {
+    const url = new URL(route.request().url());
+    const generation = state.generation;
+    state.calls.push({ path: url.pathname, generation, tenant: url.searchParams.get('tenant_external_id'), authorization: Boolean(route.request().headers().authorization) });
+    const headers = { 'x-mtc-operator-session-epoch': epoch(generation) };
+    if (url.pathname === '/internal/v1/tenants') {
+      const gate = state.holdTenants;
+      state.holdTenants = undefined;
+      await gate?.promise;
+      return route.fulfill({ headers, json: [{ external_id: `alpha-${generation}` }, { external_id: `north-${generation}` }] });
+    }
+    if (url.pathname === '/internal/v1/plugins') {
+      const gate = state.holdDirectory;
+      state.holdDirectory = undefined;
+      const status = state.directoryStatus;
+      const mismatch = state.directoryMismatch;
+      await gate?.promise;
+      return route.fulfill({ status, headers: mismatch ? { 'x-mtc-operator-session-epoch': epoch(generation + 1) } : headers, json: status === 200 ? (state.emptyDirectory ? [] : manifest(generation)) : { error: { message: 'Directory denied' } } });
+    }
+    if (url.pathname === '/internal/v1/plugins/directory-contract/data/health') {
+      return route.fulfill({ json: { data: { status: `ready-${generation}` }, partial: false, provenance: { plugin_id: 'directory-contract', endpoint_id: 'health', origin: 'https://example.com', fetched_at: Date.now(), source: 'component', freshness: 'fresh', last_attempt_at: Date.now(), next_attempt_at: Date.now() + 30_000, consecutive_failures: 0 } } });
+    }
+    if (url.pathname === '/internal/v1/model-picker-options') return route.fulfill({ json: { contract_version: 'model_picker_projection_v1', data: [], next_cursor: null } });
+    if (url.pathname === '/internal/v1/filter-assistant/settings') return route.fulfill({ json: null });
+    return route.fulfill({ json: [] });
+  });
+  return state;
+}
+const catalogCalls = (state: Awaited<ReturnType<typeof httpFixture>>) => state.calls.filter(call => call.path === '/internal/v1/plugins').length;
+async function observed(predicate: () => boolean) {
+  for (let count = 0; count < 400; count++) {
+    if (predicate()) return;
+    await pause(25);
+  }
+  assert.fail('Expected bounded HTTP fixture observation');
+}
+async function painted(page: Page) {
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
 }
 
-test('real Operator gates prefetched directory on tenants and keeps core usable while directory waits', { timeout: 120_000 }, async context => {
+test('session directory handoff reaches actual shell, module and tenant-scoped bridge consumers', { timeout: 240_000 }, async context => {
   const executablePath = await localChromiumExecutable();
   if (!executablePath) {
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
     return context.skip('Chromium required');
   }
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', plugins: [operatorFixturePlugin('/e2e/fixtures/operator-directory.html')], server: { host: '127.0.0.1', port: 0 } });
   await server.listen();
   const address = server.httpServer?.address();
   assert.ok(address && typeof address !== 'string');
   const browser = await chromium.launch({ executablePath, headless: true });
+  const url = (view = pluginRoute) => `http://127.0.0.1:${address.port}/operator?view=${view}`;
   try {
-    for (const held of ['tenants', 'plugins']) {
-      const page = await browser.newPage({ locale: 'en-US' });
-      await page.addInitScript(({ held }) => {
-        localStorage.setItem('mtc-locale', 'en');
-        let epoch = '';
-        const pending = new Map<string, (status: number) => void>();
-        const fixture = window.directoryFixture = { calls: [] as string[], release: (path: string, status = 200) => { pending.get(path)?.(status); pending.delete(path); } };
-        let installed = window.fetch.bind(window);
-        Object.defineProperty(window, 'fetch', {
-          configurable: true,
-          get: () => installed,
-          set: (delegate: typeof fetch) => {
-            installed = async (input, init) => {
-              const path = new URL(String(input), location.origin).pathname;
-              fixture.calls.push(path);
-              const response = await delegate(input, init);
-              if (path === '/operator/auth/session' && response.ok) epoch = (await response.clone().json()).session_epoch;
-              const responseEpoch = epoch;
-              if (path === `/internal/v1/${held}`) {
-                const status = await new Promise<number>(resolve => pending.set(path, resolve));
-                if (status !== 200) return new Response(null, { status });
-              }
-              if (path === '/internal/v1/plugins') {
-                const headers = new Headers(response.headers);
-                headers.set('x-mtc-operator-session-epoch', responseEpoch);
-                return new Response(await response.text(), { status: response.status, headers });
-              }
-              return response;
-            };
-          },
-        });
-      }, { held });
-      await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-degraded-access.html?view=plugin--fixture--missing`);
-      await page.waitForFunction(() => window.directoryFixture.calls.includes('/internal/v1/plugins') && window.directoryFixture.calls.includes('/internal/v1/tenants'));
-      assert.equal(await page.evaluate(() => window.directoryFixture.calls.filter(path => path === '/internal/v1/plugins').length), 1);
-      if (held === 'tenants') {
-        assert.equal(await page.getByText('This page is not in the current extension directory.', { exact: true }).count(), 0);
-        assert.deepEqual(await page.evaluate(() => window.directoryFixture.calls.filter(path => path.includes('ui-modules') || path.includes('/plugins/'))), []);
-        await page.evaluate(() => window.directoryFixture.release('/internal/v1/tenants'));
-        await page.getByText('This page is not in the current extension directory.', { exact: true }).waitFor();
-      } else {
-        await page.getByText('Loading extension pages…', { exact: true }).waitFor();
-        // Tenant-validated shell is mounted even while the directory is pending.
-        await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
-        await page.evaluate(() => window.directoryFixture.release('/internal/v1/plugins', 403));
-        await page.getByText('The extension directory is unavailable. Try again.', { exact: false }).waitFor();
-        assert.equal(await page.getByRole('button', { name: 'Sign out', exact: true }).count(), 1);
-      }
-      assert.equal(await page.evaluate(() => window.directoryFixture.calls.filter(path => path === '/internal/v1/plugins').length), 1);
-      await page.close();
+    for (const scenario of ['tenant-gate', 'directory-gate', 'refresh-scope', 'logout-late', 'two-tabs', 'epoch-mismatch', 'directory-denied', 'directory-empty']) {
+      await context.test(scenario, async () => {
+        const session = await browser.newContext({ locale: 'en-US' });
+        await session.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+        const state = await httpFixture(session);
+        const gate = deferred();
+        if (scenario === 'tenant-gate') state.holdTenants = gate;
+        if (['directory-gate', 'logout-late', 'two-tabs'].includes(scenario)) state.holdDirectory = gate;
+        if (scenario === 'epoch-mismatch') state.directoryMismatch = true;
+        if (scenario === 'directory-denied') state.directoryStatus = 403;
+        if (scenario === 'directory-empty') state.emptyDirectory = true;
+        const page = await session.newPage();
+        try {
+          await page.goto(url());
+          // HTTP request counters are observed outside React; no production state is written.
+          if (scenario === 'tenant-gate') {
+            await observed(() => catalogCalls(state) === 1);
+            assert.equal(catalogCalls(state), 1);
+            assert.equal(await page.getByRole('link', { name: 'Directory workspace 1', exact: true }).count(), 0);
+            assert.equal(state.modules, 0);
+            assert.equal(state.calls.some(call => call.path.includes('/data/')), false);
+            gate.release();
+            await page.getByTestId('directory-workspace').getByText('alpha-1:ready-1', { exact: true }).waitFor();
+          } else if (scenario === 'directory-gate') {
+            await page.getByText('Loading extension pages…', { exact: true }).waitFor();
+            await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
+            assert.equal(state.modules, 0);
+            assert.equal(catalogCalls(state), 1);
+            // Core navigation and tenant UI work before the directory resolves.
+            await page.getByRole('link', { name: 'Identity management', exact: true }).click();
+            await page.locator('.tenant-picker select').selectOption('north-1');
+            gate.release();
+            await page.getByRole('link', { name: 'Directory workspace 1', exact: true }).click();
+            await page.getByTestId('directory-workspace').getByText('north-1:ready-1', { exact: true }).waitFor();
+          } else if (scenario === 'refresh-scope') {
+            await page.getByTestId('directory-workspace').getByText('alpha-1:ready-1', { exact: true }).waitFor();
+            assert.equal(catalogCalls(state), 1);
+            await page.locator('.tenant-picker select').selectOption('north-1');
+            await page.getByTestId('directory-workspace').getByText('north-1:ready-1', { exact: true }).waitFor();
+            assert.deepEqual(state.calls.filter(call => call.path.endsWith('/data/health')).map(call => call.tenant), ['alpha-1', 'north-1']);
+            assert.equal(catalogCalls(state), 1, 'tenant selection does not reload a session-wide directory');
+            await Promise.all([page.waitForResponse('**/internal/v1/tenants'), page.evaluate(() => window.dispatchEvent(new Event('focus')))]);
+            await painted(page);
+            assert.equal(catalogCalls(state), 1, 'same-epoch validation does not reload directory');
+            await page.getByRole('link', { name: 'Plugins', exact: true }).click();
+            await Promise.all([page.waitForResponse('**/internal/v1/plugins'), page.getByRole('button', { name: 'Refresh plugin catalog', exact: true }).click()]);
+            assert.equal(catalogCalls(state), 2);
+            state.directoryStatus = 403;
+            await Promise.all([page.waitForResponse('**/internal/v1/plugins'), page.getByRole('button', { name: 'Refresh plugin catalog', exact: true }).click()]);
+            assert.equal(catalogCalls(state), 3);
+            await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
+          } else if (scenario === 'logout-late') {
+            await page.getByText('Loading extension pages…', { exact: true }).waitFor();
+            await Promise.all([page.waitForResponse('**/operator/auth/logout'), page.getByRole('button', { name: 'Sign out', exact: true }).click()]);
+            gate.release();
+            await painted(page);
+            assert.equal(state.modules, 0);
+            assert.equal(await page.getByRole('link', { name: 'Directory workspace 1', exact: true }).count(), 0);
+          } else if (scenario === 'two-tabs') {
+            await page.getByText('Loading extension pages…', { exact: true }).waitFor();
+            const other = await session.newPage();
+            await other.goto(url('tenants'));
+            await Promise.all([other.waitForResponse('**/operator/auth/logout'), other.getByRole('button', { name: 'Sign out', exact: true }).click()]);
+            // Shared-cookie revocation is observed through the existing focus revalidation.
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+            await observed(() => state.calls.filter(call => call.path === '/operator/auth/session').length >= 3);
+            await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor({ state: 'hidden' });
+            state.generation = 2; state.signedIn = true;
+            await other.goto(url('tenants'));
+            await other.getByRole('link', { name: 'Directory workspace 2', exact: true }).waitFor();
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+            await page.getByTestId('directory-workspace').getByText('alpha-2:ready-2', { exact: true }).waitFor();
+            gate.release();
+            await painted(page);
+            assert.equal(await page.getByRole('link', { name: 'Directory workspace 1', exact: true }).count(), 0);
+            assert.equal(await page.getByTestId('directory-workspace').textContent(), 'alpha-2:ready-2');
+            assert.equal(state.calls.filter(call => call.path.endsWith('/data/health') && call.generation === 1).length, 0);
+          } else if (scenario === 'directory-denied' || scenario === 'directory-empty') {
+            await page.getByText(scenario === 'directory-denied' ? 'The extension directory is unavailable. Try again.' : 'This page is not in the current extension directory.', { exact: false }).waitFor();
+            await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
+            assert.equal(catalogCalls(state), 1);
+            assert.equal(state.modules, 0);
+            if (scenario === 'directory-denied') {
+              state.directoryStatus = 200;
+              await page.getByRole('button', { name: 'Retry', exact: true }).click();
+              await page.getByTestId('directory-workspace').getByText('alpha-1:ready-1', { exact: true }).waitFor();
+              assert.equal(catalogCalls(state), 2, 'explicit retry performs one new checked read');
+            }
+          } else {
+            await observed(() => catalogCalls(state) === 2);
+            await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor({ state: 'hidden' });
+            await painted(page);
+            assert.equal(state.modules, 0);
+            assert.equal(await page.getByRole('link', { name: 'Directory workspace 1', exact: true }).count(), 0);
+            assert.ok(state.calls.filter(call => call.path === '/operator/auth/session').length <= 2, 'mismatch recovery remains bounded');
+          }
+          assert.equal(state.calls.some(call => call.authorization), false, 'all consumers use the same browser session');
+        } finally { gate.release(); await session.close(); }
+      });
     }
   } finally { await browser.close(); await server.close(); }
 });
