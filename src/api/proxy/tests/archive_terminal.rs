@@ -1151,9 +1151,14 @@ async fn original_delivery_reaches_eof_while_object_storage_is_paused() {
         headers: HeaderMap::new(),
         version: http::Version::HTTP_11,
         content_length: Some(65 * 1024 * 1024),
-        stream: Box::pin(futures_util::stream::iter(
-            (0..1040).map(|index| Ok(Bytes::from(vec![(index % 251) as u8; 64 * 1024]))),
-        )),
+        stream: Box::pin(
+            futures_util::stream::iter(0..1040).then(|index| async move {
+                // Model an asynchronously arriving supplier frame, independently
+                // of archival progress; an all-Ready iterator monopolizes this task.
+                tokio::task::yield_now().await;
+                Ok(Bytes::from(vec![(index % 251) as u8; 64 * 1024]))
+            }),
+        ),
     }
     .with_original_archive_capture(&state, identity);
     assert_eq!(response.status(), StatusCode::OK);
