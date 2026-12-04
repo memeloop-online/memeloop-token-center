@@ -31,6 +31,10 @@ pub fn router_for_role(mut state: AppState, role: RuntimeRole) -> Router {
             )
             .route("/operator/auth/login", get(super::operator_identity::login))
             .route(
+                "/operator/auth/session",
+                get(super::operator_identity::session_context),
+            )
+            .route(
                 "/operator/auth/callback",
                 get(super::operator_identity::callback),
             )

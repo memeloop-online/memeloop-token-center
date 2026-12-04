@@ -17,7 +17,7 @@ pub(super) struct OidcConfig {
 
 impl OidcConfig {
     pub(super) fn configured() -> Option<Self> {
-        let origin = url::Url::parse(&std::env::var("MTC_OPERATOR_ORIGIN").ok()?).ok()?;
+        let origin = super::operator_origin()?;
         let issuer = url::Url::parse(&std::env::var("MTC_OPERATOR_OIDC_ISSUER").ok()?).ok()?;
         let client_id = std::env::var("MTC_OPERATOR_OIDC_CLIENT_ID").ok()?;
         let client_secret = std::env::var("MTC_OPERATOR_OIDC_CLIENT_SECRET").ok()?;
@@ -157,6 +157,7 @@ struct Flow {
 }
 #[derive(Serialize, Deserialize)]
 struct Session {
+    session_epoch: Uuid,
     issuer: String,
     subject: String,
     principal: Uuid,
@@ -296,6 +297,7 @@ pub(in crate::api) async fn callback(
         .authenticate_operator_identity(config.issuer.as_str(), &claims.sub)
         .await?;
     let session = Session {
+        session_epoch: Uuid::new_v4(),
         issuer: config.issuer.to_string(),
         subject: claims.sub.clone(),
         link_id: state
@@ -327,6 +329,14 @@ pub(super) async fn authenticate(
     state: &AppState,
     config: &OidcConfig,
 ) -> Result<AuthenticatedService, AppError> {
+    Ok(validated_session(headers, state, config).await?.0)
+}
+
+async fn validated_session(
+    headers: &HeaderMap,
+    state: &AppState,
+    config: &OidcConfig,
+) -> Result<(AuthenticatedService, Session), AppError> {
     let token = cookie(headers, COOKIE)?;
     let raw = state
         .db
@@ -354,7 +364,30 @@ pub(super) async fn authenticate(
     {
         return Err(AppError::Unauthorized);
     }
-    Ok(identity)
+    Ok((identity, session))
+}
+
+pub(in crate::api) async fn session_context(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let result = async {
+        let config = OidcConfig::configured().ok_or(AppError::Unauthorized)?;
+        if !browser_request(&headers, &config.origin.origin().ascii_serialization()) {
+            return Err(AppError::Unauthorized);
+        }
+        let (_, session) = validated_session(&headers, &state, &config).await?;
+        Ok::<_, AppError>(Json(json!({ "session_epoch": session.session_epoch })).into_response())
+    }
+    .await;
+    let mut response = match result {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 pub(in crate::api) async fn logout(
     State(state): State<AppState>,
@@ -516,6 +549,7 @@ mod tests {
             .await
             .unwrap();
         let session = Session {
+            session_epoch: Uuid::new_v4(),
             issuer: issuer.into(),
             subject: subject.into(),
             principal: principal.service_id,
@@ -625,6 +659,41 @@ mod tests {
                 "machine route {path}"
             );
         }
+        let mut epochs = Vec::new();
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(browser("GET", "/operator/auth/session", ""))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value.as_object().unwrap().len(), 1);
+            let epoch = value["session_epoch"].as_str().unwrap();
+            assert_eq!(Uuid::parse_str(epoch).unwrap(), session.session_epoch);
+            assert_ne!(epoch, token);
+            epochs.push(epoch.to_owned());
+        }
+        assert_eq!(epochs[0], epochs[1], "F5 keeps the login cycle");
+        assert_eq!(
+            app.clone()
+                .oneshot(browser("POST", "/operator/auth/logout", ""))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            app.oneshot(browser("GET", "/operator/auth/session", ""))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
     #[test]
     fn client_secret_basic_encodes_reserved_characters() {

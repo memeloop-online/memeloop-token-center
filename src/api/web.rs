@@ -9,10 +9,7 @@ pub(super) async fn control_index(headers: HeaderMap) -> Response {
 }
 
 fn operator_host(headers: &HeaderMap) -> bool {
-    let Some(origin) = std::env::var("MTC_OPERATOR_ORIGIN")
-        .ok()
-        .and_then(|value| url::Url::parse(&value).ok())
-    else {
+    let Some(origin) = super::operator_identity::operator_origin() else {
         return false;
     };
     let mut hosts = headers.get_all(header::HOST).iter();

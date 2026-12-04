@@ -2,7 +2,7 @@ use super::*;
 
 mod oidc;
 use oidc::OidcConfig as AuthentikOperator;
-pub(super) use oidc::{callback, login, logout};
+pub(super) use oidc::{callback, login, logout, session_context};
 
 fn browser_request(headers: &HeaderMap, origin: &str) -> bool {
     // Fetch Metadata and Origin come from the browser; ingress identity headers
@@ -37,11 +37,31 @@ pub(super) async fn authenticate(
     oidc::authenticate(headers, state, &config).await
 }
 
+pub(super) fn operator_origin() -> Option<url::Url> {
+    let origin = url::Url::parse(&std::env::var("MTC_OPERATOR_ORIGIN").ok()?).ok()?;
+    (origin.scheme() == "https"
+        && origin.host_str().is_some()
+        && origin.path() == "/"
+        && origin.username().is_empty()
+        && origin.password().is_none()
+        && origin.query().is_none()
+        && origin.fragment().is_none())
+    .then_some(origin)
+}
+
 pub(super) async fn mode() -> Response {
     let unified = AuthentikOperator::configured().is_some();
-    let operator_origin =
-        AuthentikOperator::configured().map(|config| config.origin.origin().ascii_serialization());
-    let status = if !unified {
+    let operator_origin = operator_origin().map(|origin| origin.origin().ascii_serialization());
+    let status = if !unified
+        && [
+            "MTC_OPERATOR_ORIGIN",
+            "MTC_OPERATOR_OIDC_CLIENT_ID",
+            "MTC_OPERATOR_OIDC_CLIENT_SECRET",
+            "MTC_OPERATOR_OIDC_ISSUER",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::OK
