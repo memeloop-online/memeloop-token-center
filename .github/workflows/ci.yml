@@ -494,8 +494,12 @@ jobs:
         env:
           MTC_SOONEST_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset
         run: |
+          set -euo pipefail
           cargo test --locked --all-features --test first_party_soonest_reset -- --ignored
           cargo test --locked --all-features --lib soonest_reset_real_gateway -- --ignored
+          cargo test --locked --all-features --lib --color never -- --ignored --exact api::proxy::tests::soonest_reset::remaining_quota_real_gateway_keeps_one_session_on_one_account | tee "$RUNNER_TEMP/remaining-quota-real-gateway.log"
+          grep -Fx 'test api::proxy::tests::soonest_reset::remaining_quota_real_gateway_keeps_one_session_on_one_account ... ok' "$RUNNER_TEMP/remaining-quota-real-gateway.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/remaining-quota-real-gateway.log"
       - name: Retain the tested soonest-reset component
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
