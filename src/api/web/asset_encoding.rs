@@ -73,6 +73,32 @@ pub(super) fn negotiate(headers: &HeaderMap, gzip_available: bool) -> Encoding {
     }
 }
 
+pub(super) async fn disk_gzip(
+    root: &std::path::Path,
+    path: &str,
+) -> Option<std::sync::Arc<super::disk_encoding_cache::Verified>> {
+    super::disk_encoding_cache::get(root, path).await
+}
+
+pub(super) fn merge_vary(headers: &mut HeaderMap) {
+    if headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            value.split(',').any(|part| {
+                part.trim() == "*" || part.trim().eq_ignore_ascii_case("Accept-Encoding")
+            })
+        })
+    {
+        return;
+    }
+    headers.append(
+        header::VARY,
+        http::HeaderValue::from_static("Accept-Encoding"),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,30 +172,4 @@ mod tests {
         assert_eq!(negotiate(&headers, true), Encoding::Identity);
         assert_eq!(negotiate(&HeaderMap::new(), true), Encoding::Identity);
     }
-}
-
-pub(super) async fn disk_gzip(
-    root: &std::path::Path,
-    path: &str,
-) -> Option<std::sync::Arc<super::disk_encoding_cache::Verified>> {
-    super::disk_encoding_cache::get(root, path).await
-}
-
-pub(super) fn merge_vary(headers: &mut HeaderMap) {
-    if headers
-        .get_all(header::VARY)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .any(|value| {
-            value.split(',').any(|part| {
-                part.trim() == "*" || part.trim().eq_ignore_ascii_case("Accept-Encoding")
-            })
-        })
-    {
-        return;
-    }
-    headers.append(
-        header::VARY,
-        http::HeaderValue::from_static("Accept-Encoding"),
-    );
 }
