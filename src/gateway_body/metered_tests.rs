@@ -98,8 +98,9 @@ async fn responses_frame_budget_and_spool_owner_release_independently() {
     let spool = request_spool::RequestSpoolAdmission::new(directory.path().to_owned());
     for path in ["/v1/responses", "/v1/responses/compact"] {
         let budget = memory::ProxyMemoryBudget::new(128 * 1024);
+        let archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
         let durable_spool = request_spool::RequestSpoolAdmission::new(directory.path().to_owned())
-            .with_archive(crate::archive::ArchiveStore::single_put_memory_transport_for_test());
+            .with_archive(archive.clone());
         let large = vec![b'x'; 256 * 1024];
         assert!(large.len() > budget.snapshot().1);
         let spilled = admit(
@@ -114,6 +115,29 @@ async fn responses_frame_budget_and_spool_owner_release_independently() {
             .get::<Arc<request_spool::RequestSpool>>()
             .unwrap();
         assert!(owner.upload_outcome().await);
+        let staging =
+            request_spool::request_body_staging_key(owner.object_locator().unwrap()).unwrap();
+        let segment_prefix = format!("{}/carrier-", staging.canonical_prefix());
+        let segments = owner.carrier().unwrap().object_segments_for_test();
+        assert!(
+            !segments.is_empty(),
+            "the pressure source must contain actual spilled segments"
+        );
+        for segment in segments {
+            let suffix = segment
+                .object_locator
+                .strip_prefix(&segment_prefix)
+                .unwrap();
+            assert!(uuid::Uuid::parse_str(suffix).is_ok());
+            assert!(segment.size_bytes > 0 && segment.size_bytes <= 64 * 1024);
+            let bytes = archive.get(&segment.object_locator).await.unwrap();
+            assert_eq!(bytes.len() as u64, segment.size_bytes);
+            assert_eq!(
+                blake3::hash(&bytes).to_hex().as_str(),
+                segment.blake3_digest
+            );
+            assert!(bytes.iter().all(|byte| *byte == b'x'));
+        }
         assert_eq!(owner.read_all().await.unwrap().as_ref(), large.as_slice());
         assert!(
             budget.snapshot().0 > 0,
@@ -169,6 +193,7 @@ async fn responses_frame_budget_and_spool_owner_release_independently() {
         drop(owner);
         assert_eq!(budget.snapshot().0, 0);
         assert_eq!(spool.snapshot().active_files, 0);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 }
 
