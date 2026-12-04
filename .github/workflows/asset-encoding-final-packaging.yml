@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      SOURCE_REVISION: 970963a9fc77ab87eea0f0e8edd6b3bf4fa983f7
+      SOURCE_REVISION: 8a5b6f3a044474cfc3a72753e0a15476b5f7df2f
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -27,19 +27,19 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p evidence "$RUNNER_TEMP/service-input" "$RUNNER_TEMP/browser-app"
-          gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15844711377 > evidence/service-artifact.json
-          gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15843695539 > evidence/browser-artifact.json
-          gh api --allow-escape-sequences repos/memeloop-online/memeloop-token-center/actions/artifacts/15844711377/zip > "$RUNNER_TEMP/service.zip"
-          gh api --allow-escape-sequences repos/memeloop-online/memeloop-token-center/actions/artifacts/15843695539/zip > "$RUNNER_TEMP/browser.zip"
-          echo '1237c6ec4797834c2e0bf354f769e6ef1b1e6beb2e5b0ffa2755162fa10bdf5a  '"$RUNNER_TEMP/service.zip" | sha256sum --check
-          echo 'e2c6a31f76d48b54e14f93fd75292b28fe7a5b50115061068d87f638568c3667  '"$RUNNER_TEMP/browser.zip" | sha256sum --check
+          gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15849488888 > evidence/service-artifact.json
+          gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15848936180 > evidence/browser-artifact.json
+          gh api --allow-escape-sequences repos/memeloop-online/memeloop-token-center/actions/artifacts/15849488888/zip > "$RUNNER_TEMP/service.zip"
+          gh api --allow-escape-sequences repos/memeloop-online/memeloop-token-center/actions/artifacts/15848936180/zip > "$RUNNER_TEMP/browser.zip"
+          echo 'b93d64ab269e720718f3f38b6de0bc39d0959fcf80abeb6e4ceba2433e6d45dd  '"$RUNNER_TEMP/service.zip" | sha256sum --check
+          echo '743d5909b279c835b33227aee1885ae3d318f375b0bdeac1e6304385ed83d517  '"$RUNNER_TEMP/browser.zip" | sha256sum --check
           python3 - <<'PY'
           import pathlib,json,os,zipfile
           root=pathlib.Path(os.environ['RUNNER_TEMP'])
-          for name,id,digest in [('service',15844711377,'1237c6ec4797834c2e0bf354f769e6ef1b1e6beb2e5b0ffa2755162fa10bdf5a'),('browser',15843695539,'e2c6a31f76d48b54e14f93fd75292b28fe7a5b50115061068d87f638568c3667')]:
+          for name,id,digest in [('service',15849488888,'b93d64ab269e720718f3f38b6de0bc39d0959fcf80abeb6e4ceba2433e6d45dd'),('browser',15848936180,'743d5909b279c835b33227aee1885ae3d318f375b0bdeac1e6304385ed83d517')]:
               metadata=json.loads(pathlib.Path(f'evidence/{name}-artifact.json').read_text())
               assert metadata['id']==id and metadata['digest']==f'sha256:{digest}'
-              assert metadata['workflow_run']['id']==47338705032 and metadata['workflow_run']['head_sha']=='191e3a4782c4cbe45bf10227e20d6b6bb66e66c2'
+              assert metadata['workflow_run']['id']==47348204755 and metadata['workflow_run']['head_sha']=='0838ca39715b5459e87f3d5a79391250a7f6bd9e'
               destination=root/('service-input' if name=='service' else 'browser-app')
               with zipfile.ZipFile(root/f'{name}.zip') as archive:
                   assert all(not pathlib.PurePosixPath(p).is_absolute() and '..' not in pathlib.PurePosixPath(p).parts for p in archive.namelist())
@@ -71,18 +71,20 @@ jobs:
           temp=pathlib.Path(os.environ['RUNNER_TEMP']);reports={}
           for name,root in [('service-input',temp/'service-input/web'),('browser-app',temp/'browser-app'),('final-image',temp/'final-image-web')]:
               internal=root/'mtc-internal-encodings';manifest=json.loads((internal/'manifest.json').read_text())
-              assert manifest['version']==1 and manifest['entries']
+              assert manifest['version']==1 and len(manifest['entries'])>=96, (name, len(manifest['entries']))
               report=[]
-              for path,entry in manifest['entries'].items():
+              for path,entry in sorted(manifest['entries'].items()):
                   source=(root/path).read_bytes();encoded=(internal/entry['representation']).read_bytes()
-                  assert len(source)==entry['source_length'] and len(encoded)==entry['gzip_length']
-                  assert hashlib.sha256(source).hexdigest()==entry['source_sha256']
-                  assert hashlib.sha256(encoded).hexdigest()==entry['gzip_sha256']
-                  assert gzip.decompress(encoded)==source
+                  observed={'root':name,'path':path,'actual_source_length':len(source),'actual_gzip_length':len(encoded),'actual_source_sha256':hashlib.sha256(source).hexdigest(),'actual_gzip_sha256':hashlib.sha256(encoded).hexdigest(),'expected':entry}
+                  pathlib.Path('evidence/latest-observation.json').write_text(json.dumps(observed,indent=2))
+                  assert len(source)==entry['source_length'] and len(encoded)==entry['gzip_length'], observed
+                  assert hashlib.sha256(source).hexdigest()==entry['source_sha256'], observed
+                  assert hashlib.sha256(encoded).hexdigest()==entry['gzip_sha256'], observed
+                  assert gzip.decompress(encoded)==source, observed
                   report.append({'path':path,**entry})
               reports[name]=report
           assert reports['service-input']==reports['final-image']==reports['browser-app']
-          pathlib.Path('evidence/sidecar-readback.json').write_text(json.dumps({'product_head':'191e3a4782c4cbe45bf10227e20d6b6bb66e66c2','merge_revision':os.environ['SOURCE_REVISION'],'source_run':47338705032,'artifacts':[15844711377,15843695539],'reports':reports},indent=2))
+          pathlib.Path('evidence/sidecar-readback.json').write_text(json.dumps({'product_head':'0838ca39715b5459e87f3d5a79391250a7f6bd9e','merge_revision':os.environ['SOURCE_REVISION'],'source_run':47348204755,'artifacts':[15849488888,15848936180],'reports':reports},indent=2))
           print('Verified all identity/gzip digests, one-decode equality, and exact representation manifest across official service input, browser-app and actual final image')
           PY
       - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
