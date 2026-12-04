@@ -952,7 +952,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                             .await
                             {
                                 if let Ok(account_id) = uuid::Uuid::parse_str(&account) {
-                                    affinity.remember(
+                                    affinity.remember_published(
                                         &key,
                                         &session_id,
                                         &public_model,

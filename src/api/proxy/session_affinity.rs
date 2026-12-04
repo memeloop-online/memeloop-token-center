@@ -21,11 +21,15 @@ use crate::{
 
 use super::session_preferences::identity;
 
+#[derive(Clone, Copy)]
 struct Entry {
     account_id: Uuid,
     observed_at: i64,
     expires_at: Instant,
     generation: u64,
+    /// The account came from the published routing row. A later local success
+    /// may renew the idle time, but it does not replace this account.
+    published: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +65,20 @@ impl Store {
         if removed {
             self.shrink();
         }
+    }
+
+    fn renew(&mut self, id: [u8; 32], existing: Entry, expires_at: Instant) {
+        let generation = existing.generation.wrapping_add(1);
+        self.by_age.retain(|aged| aged.id != id);
+        self.entries.insert(
+            id,
+            Entry {
+                expires_at,
+                generation,
+                ..existing
+            },
+        );
+        self.by_age.push_back(Aged { id, generation });
     }
 
     fn evict_oldest(&mut self, capacity: usize) {
@@ -182,6 +200,28 @@ impl SessionAffinity {
             protocol,
             account_id,
             observed_at,
+            false,
+            Instant::now(),
+        );
+    }
+
+    pub(crate) fn remember_published(
+        &self,
+        key: &AuthenticatedKey,
+        session: &str,
+        model: &str,
+        protocol: &str,
+        account_id: Uuid,
+        observed_at: i64,
+    ) {
+        self.remember_at(
+            key,
+            session,
+            model,
+            protocol,
+            account_id,
+            observed_at,
+            true,
             Instant::now(),
         );
     }
@@ -194,6 +234,7 @@ impl SessionAffinity {
         protocol: &str,
         account_id: Uuid,
         observed_at: i64,
+        published: bool,
         now: Instant,
     ) {
         if !self.enabled() {
@@ -204,16 +245,37 @@ impl SessionAffinity {
             return;
         };
         store.release_expired(now);
-        let replacing = store.entries.contains_key(&id);
-        let generation = match store.entries.get(&id) {
-            Some(existing) if existing.observed_at > observed_at => return,
-            Some(existing)
-                if existing.observed_at == observed_at && existing.account_id == account_id =>
+        let existing = store.entries.get(&id).copied();
+        if let Some(existing) = existing {
+            if published && existing.published && existing.observed_at > observed_at {
+                return;
+            }
+            if !published && existing.published && existing.account_id != account_id {
+                store.renew(id, existing, now + self.ttl);
+                return;
+            }
+            if !published && existing.observed_at > observed_at {
+                return;
+            }
+            if existing.observed_at == observed_at
+                && existing.account_id == account_id
+                && existing.published == published
             {
                 return;
             }
-            Some(existing) => existing.generation.wrapping_add(1),
-            None => 1,
+        }
+        let replacing = existing.is_some();
+        let generation = existing
+            .map(|entry| entry.generation.wrapping_add(1))
+            .unwrap_or(1);
+        let published = published
+            || existing.is_some_and(|entry| entry.published && entry.account_id == account_id);
+        let observed_at = if published {
+            existing
+                .map(|entry| entry.observed_at.max(observed_at))
+                .unwrap_or(observed_at)
+        } else {
+            observed_at
         };
         if replacing {
             store.by_age.retain(|aged| aged.id != id);
@@ -230,6 +292,7 @@ impl SessionAffinity {
                 observed_at,
                 expires_at: now + self.ttl,
                 generation,
+                published,
             },
         );
         store.by_age.push_back(Aged { id, generation });
@@ -281,7 +344,7 @@ impl SessionAffinity {
                 tokio::time::timeout(timeout, read).await
             {
                 if let Ok(account_id) = Uuid::parse_str(&account) {
-                    _guard.cache.remember(
+                    _guard.cache.remember_published(
                         &owned_key,
                         &session,
                         &model,
@@ -348,13 +411,13 @@ mod tests {
         let now = Instant::now();
         let first = Uuid::now_v7();
         let second = Uuid::now_v7();
-        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", first, 10, now);
-        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", second, 11, now);
+        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", first, 10, false, now);
+        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", second, 11, false, now);
         assert_eq!(
             cache.lookup_at(&key, "session", "gpt-6.2-sol", "openai", now),
             Some(second)
         );
-        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", first, 10, now);
+        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", first, 10, false, now);
         assert_eq!(
             cache.lookup_at(&key, "session", "gpt-6.2-sol", "openai", now),
             Some(second)
@@ -370,7 +433,16 @@ mod tests {
         let now = Instant::now();
         let actual = Uuid::now_v7();
         let published = Uuid::now_v7();
-        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", actual, 20, now);
+        cache.remember_at(
+            &key,
+            "session",
+            "gpt-6.2-sol",
+            "openai",
+            actual,
+            20,
+            false,
+            now,
+        );
         cache.remember_at(
             &key,
             "session",
@@ -378,6 +450,7 @@ mod tests {
             "openai",
             published,
             20,
+            false,
             now,
         );
         assert_eq!(
@@ -391,8 +464,8 @@ mod tests {
         let cache = cache(8, 10);
         let key = key();
         let now = Instant::now();
-        cache.remember_at(&key, "idle", "gpt-6.2-sol", "openai", Uuid::now_v7(), 1, now);
-        cache.remember_at(&key, "later", "gpt-6.2-sol", "openai", Uuid::now_v7(), 2, now);
+        cache.remember_at(&key, "idle", "gpt-6.2-sol", "openai", Uuid::now_v7(), 1, false, now);
+        cache.remember_at(&key, "later", "gpt-6.2-sol", "openai", Uuid::now_v7(), 2, false, now);
         let after = now + Duration::from_secs(11);
         assert_eq!(
             cache.lookup_at(&key, "later", "gpt-6.2-sol", "openai", after),
@@ -410,9 +483,9 @@ mod tests {
         let oldest = Uuid::now_v7();
         let middle = Uuid::now_v7();
         let newest = Uuid::now_v7();
-        cache.remember_at(&key, "a", "gpt-6.2-sol", "openai", oldest, 1, now);
-        cache.remember_at(&key, "b", "gpt-6.2-sol", "openai", middle, 2, now);
-        cache.remember_at(&key, "c", "gpt-6.2-sol", "openai", newest, 3, now);
+        cache.remember_at(&key, "a", "gpt-6.2-sol", "openai", oldest, 1, false, now);
+        cache.remember_at(&key, "b", "gpt-6.2-sol", "openai", middle, 2, false, now);
+        cache.remember_at(&key, "c", "gpt-6.2-sol", "openai", newest, 3, false, now);
         assert_eq!(
             cache.lookup_at(&key, "a", "gpt-6.2-sol", "openai", now),
             None
@@ -444,5 +517,57 @@ mod tests {
         };
         drop(guard);
         assert!(!cache.store.lock().expect("affinity").refreshing.contains(&id));
+    }
+
+    #[test]
+    fn published_account_overrides_a_newer_local_choice() {
+        let cache = cache(8, 60);
+        let key = key();
+        let now = Instant::now();
+        let local = Uuid::now_v7();
+        let published = Uuid::now_v7();
+        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", local, 30, false, now);
+        cache.remember_at(
+            &key,
+            "session",
+            "gpt-6.2-sol",
+            "openai",
+            published,
+            10,
+            true,
+            now,
+        );
+        assert_eq!(
+            cache.lookup_at(&key, "session", "gpt-6.2-sol", "openai", now),
+            Some(published)
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.queued(), 1);
+    }
+
+    #[test]
+    fn later_local_success_keeps_the_published_account() {
+        let cache = cache(8, 60);
+        let key = key();
+        let now = Instant::now();
+        let published = Uuid::now_v7();
+        let local = Uuid::now_v7();
+        cache.remember_at(
+            &key,
+            "session",
+            "gpt-6.2-sol",
+            "openai",
+            published,
+            10,
+            true,
+            now,
+        );
+        cache.remember_at(&key, "session", "gpt-6.2-sol", "openai", local, 40, false, now);
+        assert_eq!(
+            cache.lookup_at(&key, "session", "gpt-6.2-sol", "openai", now),
+            Some(published)
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.queued(), 1);
     }
 }
