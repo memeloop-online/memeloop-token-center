@@ -28,7 +28,8 @@ jobs:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - name: Fixed source Web mechanisms including cancellation and recovery
-        run: cargo test --locked --features experimental-plugin-revisions,plugin-distribution --lib api::web:: -- --nocapture --test-threads=1
+        run: |
+          cargo test --locked --features experimental-plugin-revisions,plugin-distribution --lib api::web:: -- --nocapture --test-threads=1
   final-image:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
