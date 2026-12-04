@@ -132,22 +132,27 @@ test('operator writes require the current verified scope and stop after it is su
   const original = globalThis.fetch;
   let posts = 0;
   globalThis.fetch = async () => { posts += 1; return Response.json({}); };
-  const oldOwner = {}, nextOwner = {};
+  // The server login remains the same; each mounted UI owns a different key.
+  const serverEpoch = '00000000-0000-4000-8000-000000000001';
+  const oldScope = { owner: {}, key: 'old-instance', serverEpoch };
+  const nextScope = { owner: {}, key: 'new-instance', serverEpoch };
+  const oldOwner = oldScope.owner, nextOwner = nextScope.owner;
   const write = (key: string) => api('/internal/v1/tenant-management', key, { method: 'POST', body: '{}' });
   try {
-    await assert.rejects(write('old'), /not confirmed/);
+    await assert.rejects(write(oldScope.key), /not confirmed/);
     registerOperatorSessionWrites(oldOwner, 'Session not confirmed');
-    await assert.rejects(write('old'), /not confirmed/);
-    setOperatorSessionWrites(oldOwner, 'old');
-    await write('old');
+    await assert.rejects(write(oldScope.key), /not confirmed/);
+    setOperatorSessionWrites(oldOwner, oldScope.key);
+    await write(oldScope.key);
     setOperatorSessionWrites(oldOwner);
-    await assert.rejects(write('old'), /not confirmed/);
+    await assert.rejects(write(oldScope.key), /not confirmed/);
     registerOperatorSessionWrites(nextOwner, 'Session not confirmed');
-    setOperatorSessionWrites(nextOwner, 'new');
+    setOperatorSessionWrites(nextOwner, nextScope.key);
     setOperatorSessionWrites(oldOwner);
-    await assert.rejects(write('old'), /not confirmed/);
+    await assert.rejects(write(oldScope.key), /not confirmed/);
+    assert.equal(oldScope.serverEpoch, nextScope.serverEpoch);
     assert.equal(posts, 1, 'suspended and old callbacks never fetch');
-    await write('new');
+    await write(nextScope.key);
     assert.equal(posts, 2, 'only an explicit operation under the new scope is sent');
   } finally { setOperatorSessionWrites(nextOwner); globalThis.fetch = original; }
 });

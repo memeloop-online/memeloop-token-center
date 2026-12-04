@@ -8,8 +8,10 @@ import type { TenantView } from '../../types';
 type ScopeStatus = { kind: 'authenticating' | 'ready' | 'disconnected' }
   | { kind: 'failed' | 'unavailable'; message: string };
 interface ScopeState {
-  /** Non-secret server session epoch, used only to discard old UI state. */
+  /** Instance-owned in-memory key; never sent to the server. */
   sessionKey: string;
+  /** Server login epoch, also used by same-tab reload snapshots. */
+  sessionEpoch: string;
   validated: boolean;
   tenant: string;
   tenants: TenantView[];
@@ -18,7 +20,7 @@ interface ScopeState {
 
 class OperatorSessionChangedError extends Error {}
 
-const emptyScope = (): ScopeState => ({ sessionKey: '', validated: false, tenant: '', tenants: [], status: { kind: 'disconnected' } });
+const emptyScope = (): ScopeState => ({ sessionKey: '', sessionEpoch: '', validated: false, tenant: '', tenants: [], status: { kind: 'disconnected' } });
 
 async function readSession(signal: AbortSignal): Promise<string> {
   const response = await fetch('/operator/auth/session', { signal, cache: 'no-store', credentials: 'same-origin', redirect: 'error' });
@@ -69,22 +71,23 @@ export function useOperatorScope() {
     if (!stateRef.current.validated) update({ ...stateRef.current, status: { kind: 'authenticating' } });
     const owns = () => request === sequence.current && !controller.signal.aborted;
     try {
-      const sessionKey = await readSession(controller.signal);
+      const sessionEpoch = await readSession(controller.signal);
       if (!owns()) return;
-      if (stateRef.current.sessionKey !== sessionKey) {
+      if (stateRef.current.sessionEpoch !== sessionEpoch) {
         identityEpoch.current += 1;
-        update({ ...emptyScope(), sessionKey, tenant: readRememberedOperatorTenant(), status: { kind: 'authenticating' } });
+        update({ ...emptyScope(), sessionKey: crypto.randomUUID(), sessionEpoch, tenant: readRememberedOperatorTenant(), status: { kind: 'authenticating' } });
       }
+      const sessionKey = stateRef.current.sessionKey;
       const tenants = await loadAllControlPages<TenantView>('/internal/v1/tenants', controller.signal, async (path, signal) => {
         const response = await apiResponse<TenantView[]>(path, '', { signal });
-        if (response.headers.get('x-mtc-operator-session-epoch') !== sessionKey) throw new OperatorSessionChangedError('Operator session changed');
+        if (response.headers.get('x-mtc-operator-session-epoch') !== sessionEpoch) throw new OperatorSessionChangedError('Operator session changed');
         return response.data;
       }, t('common.connectionFailed'));
       if (!owns()) return;
       const tenant = tenantForCredential(tenants, stateRef.current.tenant);
       rememberOperatorTenant(tenant);
       setOperatorSessionWrites(writeOwner.current, sessionKey);
-      update({ sessionKey, validated: true, tenants, tenant, status: { kind: 'ready' } });
+      update({ sessionKey, sessionEpoch, validated: true, tenants, tenant, status: { kind: 'ready' } });
     } catch (reason) {
       if (!owns()) return;
       if (reason instanceof OperatorSessionChangedError) {
@@ -151,7 +154,7 @@ export function useOperatorScope() {
   return {
     ...state,
     revalidating,
-    loginCycle: state.validated && state.status.kind === 'ready' && state.tenants.some(tenant => tenant.external_id === state.tenant) ? state.sessionKey : undefined,
+    loginCycle: state.validated && state.status.kind === 'ready' && state.tenants.some(tenant => tenant.external_id === state.tenant) ? state.sessionEpoch : undefined,
     activeSessionKey: state.validated ? state.sessionKey : '',
     writeTenant: state.tenant,
     authenticating: state.status.kind === 'authenticating',

@@ -8,11 +8,14 @@ declare global {
   interface Window {
     loginCycleFixture: {
       calls: number;
+      writeCalls: number;
+      write: () => Promise<unknown>;
+      previousWrite: () => Promise<unknown>;
       mismatchedPages: boolean;
       publishedCounts: number[];
       pageCalls: Array<{ cursor: string | null; authorization: boolean; signal: AbortSignal | null }>;
       release: (status: number) => void;
-      invoke: (action: 'refresh' | 'logout') => void;
+      invoke: (action: 'refresh' | 'logout' | 'remount') => void;
       state: { sessionKey: string; validated: boolean; status: string; cycle?: string; tenant: string; count: number };
     };
   }
@@ -56,6 +59,20 @@ test('cookie session discovery commits all 101 tenants only after the last page 
         assert.deepEqual(await page.evaluate(() => ({ count: window.loginCycleFixture.state.count, tenant: window.loginCycleFixture.state.tenant, cycle: window.loginCycleFixture.state.cycle })), {
           count: 101, tenant: 'tenant-100', cycle: '00000000-0000-4000-8000-000000000001',
         });
+        const old = await page.evaluate(() => window.loginCycleFixture.state);
+        await page.evaluate(() => window.loginCycleFixture.invoke('remount'));
+        await page.waitForFunction(() => window.loginCycleFixture.calls === 4);
+        await page.evaluate(() => window.loginCycleFixture.release(200));
+        await page.waitForFunction(() => window.loginCycleFixture.state.status === 'ready');
+        const next = await page.evaluate(() => window.loginCycleFixture.state);
+        assert.equal(next.cycle, old.cycle, 'the same browser login survives component remount');
+        assert.notEqual(next.sessionKey, old.sessionKey, 'a new component owns a new in-memory send key');
+        assert.equal(await page.evaluate(async () => {
+          try { await window.loginCycleFixture.previousWrite(); return false; } catch { return true; }
+        }), true);
+        assert.equal(await page.evaluate(() => window.loginCycleFixture.writeCalls), 0, 'the unmounted component callback never fetches even under the same server epoch');
+        await page.evaluate(() => window.loginCycleFixture.write());
+        assert.equal(await page.evaluate(() => window.loginCycleFixture.writeCalls), 1, 'the new component may explicitly submit');
       } else if (outcome === 'failure') {
         await page.waitForFunction(() => window.loginCycleFixture.state.status === 'unavailable');
         assert.deepEqual(await page.evaluate(() => ({ count: window.loginCycleFixture.state.count, validated: window.loginCycleFixture.state.validated })), { count: 0, validated: false });
