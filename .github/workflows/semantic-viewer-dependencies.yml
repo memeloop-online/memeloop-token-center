@@ -15,7 +15,7 @@ permissions:
   contents: read
 jobs:
   web:
-    if: inputs.contract == 'control-kimi-workspace' && inputs.source_revision == '1ddf3403df0744dfd730a4edad1ecb754204f5bf'
+    if: inputs.contract == 'control-kimi-workspace' && inputs.source_revision == '004e5d8958830eae2a0e9e019df8382874acb206'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -24,10 +24,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 1ddf3403df0744dfd730a4edad1ecb754204f5bf
+          ref: 004e5d8958830eae2a0e9e019df8382874acb206
           persist-credentials: false
       - name: Verify fixed browser source
-        run: test "$(git rev-parse HEAD)" = 1ddf3403df0744dfd730a4edad1ecb754204f5bf
+        run: test "$(git rev-parse HEAD)" = 004e5d8958830eae2a0e9e019df8382874acb206
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
