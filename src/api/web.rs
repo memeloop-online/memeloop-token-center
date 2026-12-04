@@ -174,12 +174,23 @@ mod operator_document_tests {
         let response = operator_index_at(root.path().to_owned()).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        assert!(response.headers().contains_key(header::CONTENT_SECURITY_POLICY));
-        assert_eq!(to_bytes(response.into_body(), 4096).await.unwrap(), "legacy shell");
+        assert!(
+            response
+                .headers()
+                .contains_key(header::CONTENT_SECURITY_POLICY)
+        );
+        assert_eq!(
+            to_bytes(response.into_body(), 4096).await.unwrap(),
+            "legacy shell"
+        );
         std::fs::remove_file(root.path().join("index.html")).unwrap();
         let response = operator_index_at(root.path().to_owned()).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        assert!(response.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+        assert!(
+            response
+                .headers()
+                .contains_key(header::CONTENT_SECURITY_POLICY)
+        );
     }
 }
