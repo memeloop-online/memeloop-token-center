@@ -1179,11 +1179,17 @@ async fn original_delivery_reaches_eof_while_object_storage_is_paused() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        state.persistence.stream_memory.snapshot().0,
-        crate::response_archive_spool::RAW_STREAM_MEMORY_BYTES
-            / crate::PROXY_ARCHIVE_STREAM_CONCURRENCY,
-        "the original complete capture envelope remains charged while storage is paused",
+    assert!(
+        state.persistence.archive_activity_count() > 0,
+        "the paused writer retains its original publication responsibility",
+    );
+    assert!(
+        !state
+            .archive
+            .raw_capture_failed(identity.tenant_id, identity.request_id, "response")
+            .await
+            .unwrap(),
+        "a paused publication is not a failed capture",
     );
     release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(20), state.drain_proxy_tasks())
@@ -1214,6 +1220,8 @@ async fn original_delivery_reaches_eof_while_object_storage_is_paused() {
     }
     assert_eq!(archived, count);
     assert_eq!(restored.finalize(), delivered.finalize());
+    assert_eq!(state.persistence.archive_activity_count(), 0);
+    assert_eq!(state.persistence.upload_workspace.snapshot().0, 0);
     assert_eq!(state.persistence.stream_memory.snapshot().0, 0);
     assert_eq!(
         state.proxy_archive_stream_permits.available_permits(),
