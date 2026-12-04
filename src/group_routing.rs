@@ -528,6 +528,9 @@ async fn prepare_inner(
     let mut policies = BTreeMap::new();
     let mut ranks = BTreeMap::new();
     let mut next_rank = 0usize;
+    // This scope is fixed for the whole preparation call. Filter the shared
+    // authority separately against each bucket's authorized generation/health.
+    let mut preference_snapshot = allocation::RequestPreference::default();
     for ((_, group_id), members) in buckets {
         // A broken strategy does not demote its high-priority group behind
         // healthy lower-priority plugins. Reserve native order first, and
@@ -653,6 +656,7 @@ async fn prepare_inner(
                         selection_seed,
                         &input,
                         session_identity,
+                        &mut preference_snapshot,
                     )
                     .await?;
                     read_phase.finish("returned");
@@ -718,6 +722,9 @@ async fn prepare_inner(
                         });
                         return Ok(plan);
                     }
+                    // Commit may install a binding, or conflict with a concurrent
+                    // decision. Either way the next decision must read fresh.
+                    preference_snapshot.invalidate();
                     let committed = reservation.commit(state, selected).await?;
                     commit_phase.finish(if committed { "committed" } else { "conflict" });
                     if !committed {
