@@ -342,6 +342,28 @@ async fn remaining_quota_contract(release_http: bool) {
     if !release_http {
         fixture.state.plugins = quota_plugin(&fixture);
     }
+    // Gateway roles intentionally reject bootstrap credentials. Use a normal
+    // persisted identity with only the existing metrics:read scope for probes.
+    let metrics_token = if release_http {
+        Some(
+            fixture
+                .state
+                .db
+                .create_service_token(
+                    crate::db::CreateServiceTokenInput {
+                        name: "release-http-overlap-probe".into(),
+                        scopes: vec!["metrics:read".into()],
+                        tenant_external_id: None,
+                    },
+                    fixture.state.config.key_pepper.as_bytes(),
+                )
+                .await
+                .unwrap()
+                .token,
+        )
+    } else {
+        None
+    };
     let mut release = if release_http {
         Some({
             let temporary_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -543,7 +565,7 @@ async fn remaining_quota_contract(release_http: bool) {
     .await
     .unwrap();
     let active_before = if let Some((_, client, chat)) = &release {
-        Some(release_active_requests(client, chat).await)
+        Some(release_active_requests(client, chat, metrics_token.as_deref().unwrap()).await)
     } else {
         None
     };
@@ -554,7 +576,7 @@ async fn remaining_quota_contract(release_http: bool) {
         if let Some((_, client, chat)) = &release {
             let overlap = tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    let active = release_active_requests(client, chat).await;
+                    let active = release_active_requests(client, chat, metrics_token.as_deref().unwrap()).await;
                     let dispatch = high.received_requests().await.unwrap().len()
                         + low.received_requests().await.unwrap().len();
                     if active > active_before.unwrap() || dispatch == dispatch_before + 1 {
@@ -718,14 +740,9 @@ async fn remaining_quota_contract(release_http: bool) {
     pool.close().await;
 }
 
-async fn release_active_requests(client: &reqwest::Client, chat: &str) -> i64 {
+async fn release_active_requests(client: &reqwest::Client, chat: &str, token: &str) -> i64 {
     let url = chat.replace("/v1/chat/completions", "/metrics");
-    let response = client
-        .get(url)
-        .bearer_auth("diagnostic-synthetic-service-token-not-a-credential")
-        .send()
-        .await
-        .unwrap();
+    let response = client.get(url).bearer_auth(token).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let metrics = response.text().await.unwrap();
     metrics
