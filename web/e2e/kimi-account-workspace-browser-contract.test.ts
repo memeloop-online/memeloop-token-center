@@ -29,7 +29,7 @@ test('account recovery uses the production shell and workspace with contained Fl
       { id: 'kimi-7021', name: 'Kimi 7021', driver: 'kimi-oauth', oauth_refresh: { ...renewal, failure_class: 'local_persistence' } },
       { id: 'codex-recovery', name: 'Codex 主账号', driver: 'openai-codex', oauth_refresh: undefined },
     ].map(account => ({ ...account, tenant_id: 'fixture-tenant', tenant_external_id: 'fixture-a', status: 'active', auth_kind: 'oauth', connection_method: 'oauth', credential_generation: 3, credential_expires_at: account.driver === 'kimi-oauth' ? now - 1000 : now + 3600_000, can_refresh: true, can_rotate: false, can_reauthorize: true, can_update_transport_proxy: true, route_count: 0, config: {}, created_at: 1, updated_at: 3 }));
-    const eligible = accounts.map(account => ({ id: account.id, tenant: account.tenant_external_id, driver: account.driver }));
+    const eligible = accounts.map(account => ({ id: account.id, tenant: 'fixture-a', driver: account.driver }));
     const providers = ['kimi-oauth', 'openai-codex'].map(driver => ({ id: driver, display_name: driver === 'kimi-oauth' ? 'Kimi' : 'OpenAI Codex', source: 'builtin', protocols: ['openai'], modalities: ['text'], config_schema: { type: 'object', properties: {} }, credential_schema: { type: 'object', properties: { type: { const: 'oauth' } } }, oauth_adapter: { flow_kind: driver === 'kimi-oauth' ? 'kimi_device' : 'openai_device' } }));
     const snapshot = (value: UpstreamQuotaSnapshot): UpstreamQuotaSnapshot => value.provider === 'openai-codex' ? {
       ...value,
