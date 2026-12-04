@@ -35,6 +35,10 @@ jobs:
         if: always()
         run: |
           mkdir -p asset-encoding-lock
+          cp Cargo.lock asset-encoding-lock/Cargo.lock
+          sha256sum Cargo.lock > asset-encoding-lock/Cargo.lock.sha256
+          git rev-parse HEAD > asset-encoding-lock/generator-head.txt
+          git diff -- Cargo.lock > asset-encoding-lock/lock.diff
           python3 - <<'PY'
           import pathlib, tomllib
           before=tomllib.loads(pathlib.Path('/tmp/asset-encoding-original.lock').read_text())
@@ -59,7 +63,7 @@ jobs:
               current=refs(new[k],new)
               if p['name']=='memeloop-token-center':
                   assert previous<=current and {d[0] for d in current-previous}=={'flate2'}
-              else: assert previous==current, k
+              else: assert previous==current, (k, previous-current, current-previous)
           frontier=[k for k in added if k[0]=='flate2']
           closure=set()
           while frontier:
@@ -70,10 +74,6 @@ jobs:
           assert added<=closure, 'unrelated added packages'
           print('Verified all existing versions/checksums/resolved dependencies unchanged; added only flate2 and its required backend closure')
           PY
-          cp Cargo.lock asset-encoding-lock/Cargo.lock
-          sha256sum Cargo.lock > asset-encoding-lock/Cargo.lock.sha256
-          git rev-parse HEAD > asset-encoding-lock/generator-head.txt
-          git diff -- Cargo.lock > asset-encoding-lock/lock.diff
       - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         if: always()
         with:
