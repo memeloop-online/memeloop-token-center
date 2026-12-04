@@ -48,6 +48,7 @@ fn allocation_refresh_error(stage: &'static str, error: sqlx::Error) -> AppError
 }
 
 impl Database {
+    #[cfg(test)]
     pub(crate) async fn allocation_revision(&self, tenant: Uuid) -> Result<i64, AppError> {
         Ok(
             sqlx::query_scalar(
@@ -315,6 +316,7 @@ impl Database {
         Ok((revision, usage))
     }
 
+    #[cfg(test)]
     pub(crate) async fn allocation_usage(
         &self,
         tenant: Uuid,
@@ -770,9 +772,9 @@ mod tests {
             .bind(backlog_tenant.to_string()).bind(now/HOUR_MS).execute(&restarted.pool).await.unwrap();
         let started = std::time::Instant::now();
         for _ in 0..32 {
-            let usage = tokio::time::timeout(
+            let (_, usage) = tokio::time::timeout(
                 std::time::Duration::from_millis(25),
-                restarted.allocation_usage(backlog_tenant, &accounts, now),
+                restarted.allocation_revision_and_usage(backlog_tenant, &accounts, now),
             )
             .await
             .expect("compact history stays inside allocation budget with 25000 pending requests")
