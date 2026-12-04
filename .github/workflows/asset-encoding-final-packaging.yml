@@ -1,0 +1,93 @@
+name: fixed asset encoding artifact and final image readback
+on:
+  push:
+    branches: [diagnostic/web-asset-final-packaging-20261204]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: asset-encoding-final-packaging-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  final-readback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SOURCE_REVISION: 970963a9fc77ab87eea0f0e8edd6b3bf4fa983f7
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+      - name: Download and authenticate the exact ordinary-CI service and browser artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence "$RUNNER_TEMP/service-input" "$RUNNER_TEMP/browser-app"
+          gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15844711377 > evidence/service-artifact.json
+          gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15843695539 > evidence/browser-artifact.json
+          gh api --allow-escape-sequences repos/memeloop-online/memeloop-token-center/actions/artifacts/15844711377/zip > "$RUNNER_TEMP/service.zip"
+          gh api --allow-escape-sequences repos/memeloop-online/memeloop-token-center/actions/artifacts/15843695539/zip > "$RUNNER_TEMP/browser.zip"
+          echo '1237c6ec4797834c2e0bf354f769e6ef1b1e6beb2e5b0ffa2755162fa10bdf5a  '"$RUNNER_TEMP/service.zip" | sha256sum --check
+          echo 'e2c6a31f76d48b54e14f93fd75292b28fe7a5b50115061068d87f638568c3667  '"$RUNNER_TEMP/browser.zip" | sha256sum --check
+          python3 - <<'PY'
+          import pathlib,json,os,zipfile
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          for name,id,digest in [('service',15844711377,'1237c6ec4797834c2e0bf354f769e6ef1b1e6beb2e5b0ffa2755162fa10bdf5a'),('browser',15843695539,'e2c6a31f76d48b54e14f93fd75292b28fe7a5b50115061068d87f638568c3667')]:
+              metadata=json.loads(pathlib.Path(f'evidence/{name}-artifact.json').read_text())
+              assert metadata['id']==id and metadata['digest']==f'sha256:{digest}'
+              assert metadata['workflow_run']['id']==47338705032 and metadata['workflow_run']['head_sha']=='191e3a4782c4cbe45bf10227e20d6b6bb66e66c2'
+              destination=root/('service-input' if name=='service' else 'browser-app')
+              with zipfile.ZipFile(root/f'{name}.zip') as archive:
+                  assert all(not pathlib.PurePosixPath(p).is_absolute() and '..' not in pathlib.PurePosixPath(p).parts for p in archive.namelist())
+                  archive.extractall(destination)
+          PY
+          node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/service-input" "$SOURCE_REVISION"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Assemble the actual final image using the ordinary production Dockerfile
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: asset-encoding-final:readback
+          build-contexts: |
+            release-input=${{ runner.temp }}/service-input
+          cache-from: type=gha,scope=service
+      - name: Read back and verify every sidecar from image and independently transferred browser-app
+        run: |
+          set -euo pipefail
+          container=$(docker create asset-encoding-final:readback)
+          docker cp "$container:/usr/share/memeloop-token-center/web" "$RUNNER_TEMP/final-image-web"
+          docker rm "$container"
+          docker image inspect asset-encoding-final:readback > evidence/final-image.json
+          diff -r "$RUNNER_TEMP/service-input/web" "$RUNNER_TEMP/final-image-web"
+          python3 - <<'PY'
+          import pathlib,json,gzip,hashlib,os
+          temp=pathlib.Path(os.environ['RUNNER_TEMP']);reports={}
+          for name,root in [('service-input',temp/'service-input/web'),('browser-app',temp/'browser-app'),('final-image',temp/'final-image-web')]:
+              internal=root/'mtc-internal-encodings';manifest=json.loads((internal/'manifest.json').read_text())
+              assert manifest['version']==1 and manifest['entries']
+              report=[]
+              for path,entry in manifest['entries'].items():
+                  source=(root/path).read_bytes();encoded=(internal/entry['representation']).read_bytes()
+                  assert len(source)==entry['source_length'] and len(encoded)==entry['gzip_length']
+                  assert hashlib.sha256(source).hexdigest()==entry['source_sha256']
+                  assert hashlib.sha256(encoded).hexdigest()==entry['gzip_sha256']
+                  assert gzip.decompress(encoded)==source
+                  report.append({'path':path,**entry})
+              reports[name]=report
+          assert reports['service-input']==reports['final-image']==reports['browser-app']
+          pathlib.Path('evidence/sidecar-readback.json').write_text(json.dumps({'product_head':'191e3a4782c4cbe45bf10227e20d6b6bb66e66c2','merge_revision':os.environ['SOURCE_REVISION'],'source_run':47338705032,'artifacts':[15844711377,15843695539],'reports':reports},indent=2))
+          print('Verified all identity/gzip digests, one-decode equality, and exact representation manifest across official service input, browser-app and actual final image')
+          PY
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        if: always()
+        with:
+          name: asset-encoding-final-readback-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error
