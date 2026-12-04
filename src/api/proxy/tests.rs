@@ -4662,6 +4662,7 @@ async fn original_bodies_recover_after_object_storage_outage(streaming: bool) {
     std::fs::create_dir_all(&fixture.archive_path).unwrap();
     retry_gate.release();
     fixture.state.db.drain_gateway_persistence_for_test().await;
+    fixture.state.persistence.drain_for_test().await;
     // This gateway-only fixture has no reaper process. Consume only genuine
     // receipts for this request through the same verified replay entry point.
     let key = fixture
