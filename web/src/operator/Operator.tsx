@@ -349,6 +349,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
       return <button id={`operator-tab-${item.domId}`} role="tab" aria-selected={selected} aria-controls={`operator-panel-${item.domId}`} tabIndex={selected ? 0 : -1} key={item.route} className={selected ? 'active' : ''} onClick={() => navigate(item.route)} onKeyDown={(event) => changeRouteByKeyboard(event, item.route)}>{item.route === 'tenants' ? identityCopy(locale).title : item.route === 'proxy-groups' ? transportProxyGroupCopy(locale).pageTitle : t(item.label)}</button>;
     })}</nav>}
     {scope.sessionKey && <div className="console-context"><Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button></div>}
+    {scope.revalidating && scope.validated && <div className="notice" role="status">{t('operator.sessionRevalidating')}</div>}
     {scope.error && <div className="notice error" role="alert">{scope.error}</div>}
     {scope.serviceFault && <div className="notice error" role="alert">{scope.serviceFault}<Button appearance="secondary" onClick={scope.retry} disabled={scope.authenticating || scope.signingOut}>{t('common.retry')}</Button></div>}
     <section id={`operator-panel-${pageId(activeRoute)}`} role="tabpanel" aria-labelledby={showNavigation ? `operator-tab-${pageId(activeRoute)}` : undefined} tabIndex={0}>

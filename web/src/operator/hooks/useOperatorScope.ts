@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ApiError, apiResponse, apiDiagnosticMessage } from '../../api';
+import { ApiError, apiResponse, apiDiagnosticMessage, registerOperatorSessionWrites, setOperatorSessionWrites } from '../../api';
 import { loadAllControlPages } from '../../controlListPages';
 import { clearLegacyOperatorCredential, readRememberedOperatorTenant, rememberOperatorTenant, tenantForCredential } from '../../credentialStorage';
 import { useI18n } from '../../i18n';
@@ -34,6 +34,8 @@ export function useOperatorScope() {
   const [state, setState] = useState<ScopeState>(() => ({ ...emptyScope(), tenant: readRememberedOperatorTenant(), status: { kind: 'authenticating' } }));
   const stateRef = useRef(state);
   const sequence = useRef(0);
+  const writeOwner = useRef({});
+  const [revalidating, setRevalidating] = useState(true);
   const identityEpoch = useRef(0);
   const scopeRead = useRef<AbortController | null>(null);
   const signOutRead = useRef<AbortController | null>(null);
@@ -42,6 +44,8 @@ export function useOperatorScope() {
   stateRef.current = state;
   function update(next: ScopeState) { stateRef.current = next; setState(next); }
   function clearLocal() {
+    setOperatorSessionWrites(writeOwner.current);
+    setRevalidating(false);
     scopeRead.current?.abort();
     sequence.current += 1;
     identityEpoch.current += 1;
@@ -55,6 +59,8 @@ export function useOperatorScope() {
 
   async function refreshTenants(allowSessionRefresh = true) {
     if (signOutRead.current) return;
+    setOperatorSessionWrites(writeOwner.current);
+    setRevalidating(true);
     scopeRead.current?.abort();
     const controller = new AbortController();
     scopeRead.current = controller;
@@ -77,6 +83,7 @@ export function useOperatorScope() {
       if (!owns()) return;
       const tenant = tenantForCredential(tenants, stateRef.current.tenant);
       rememberOperatorTenant(tenant);
+      setOperatorSessionWrites(writeOwner.current, sessionKey);
       update({ sessionKey, validated: true, tenants, tenant, status: { kind: 'ready' } });
     } catch (reason) {
       if (!owns()) return;
@@ -91,15 +98,17 @@ export function useOperatorScope() {
         identityEpoch.current += 1;
         update({ ...stateRef.current, validated: false, tenants: [], tenant: '', status: { kind: 'failed', message: t('operator.sessionNotLinked') } });
       } else update({ ...stateRef.current, status: { kind: 'unavailable', message: outageMessage(reason) } });
-    } finally { if (scopeRead.current === controller) scopeRead.current = null; }
+    } finally { if (scopeRead.current === controller) { scopeRead.current = null; setRevalidating(false); } }
   }
 
   useEffect(() => {
+    registerOperatorSessionWrites(writeOwner.current, t('operator.sessionRevalidating'));
     clearLegacyOperatorCredential();
     void refreshTenants();
     const revalidate = () => { void refreshTenants(); };
     window.addEventListener('focus', revalidate);
     return () => {
+      setOperatorSessionWrites(writeOwner.current);
       scopeRead.current?.abort();
       signOutRead.current?.abort();
       sequence.current += 1;
@@ -113,6 +122,7 @@ export function useOperatorScope() {
   async function signOut() {
     const sessionKey = stateRef.current.sessionKey;
     if (!sessionKey || signOutRead.current) return;
+    setOperatorSessionWrites(writeOwner.current);
     scopeRead.current?.abort();
     sequence.current += 1;
     const epoch = identityEpoch.current;
@@ -140,6 +150,7 @@ export function useOperatorScope() {
 
   return {
     ...state,
+    revalidating,
     loginCycle: state.validated && state.status.kind === 'ready' && state.tenants.some(tenant => tenant.external_id === state.tenant) ? state.sessionKey : undefined,
     activeSessionKey: state.validated ? state.sessionKey : '',
     writeTenant: state.tenant,

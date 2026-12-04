@@ -25,6 +25,15 @@ export function apiDiagnosticMessage(reason: unknown, fallback: string, labels: 
   return reason.requestId ? `${message} · ${labels.requestId}: ${reason.requestId}` : message;
 }
 
+// This UI fence never authorizes a request; the server still validates its cookie.
+let operatorWrites: { owner: object; sessionKey?: string; message: string } | undefined;
+export function registerOperatorSessionWrites(owner: object, message: string): void {
+  operatorWrites = { owner, message };
+}
+export function setOperatorSessionWrites(owner: object, sessionKey?: string): void {
+  if (operatorWrites?.owner === owner) operatorWrites.sessionKey = sessionKey;
+}
+
 /** Keep human operator sessions in same-origin cookies; portal credentials stay owner-scoped. */
 export function apiRequestInit(path: string, credential: string, init: RequestInit = {}): RequestInit {
   if (!path.startsWith('/') || path.startsWith('//') || /[\\\r\n\t]/.test(path)) throw new Error('API requests require a same-origin path');
@@ -35,6 +44,8 @@ export function apiRequestInit(path: string, credential: string, init: RequestIn
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   if (prefix === '/internal/v1') {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes((init.method ?? 'GET').toUpperCase())
+      && (!operatorWrites?.sessionKey || operatorWrites.sessionKey !== credential)) throw new Error(operatorWrites?.message ?? 'Operator session is not confirmed');
     headers.delete('Authorization');
     return { ...init, headers, credentials: 'same-origin', redirect: 'error' };
   }

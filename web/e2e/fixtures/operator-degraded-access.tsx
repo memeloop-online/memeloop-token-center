@@ -24,7 +24,7 @@ interface TenantRecord {
 }
 
 declare global {
-  interface Window { degradedStartup?: { modeUnavailable: boolean }; degradedFixture: { calls: string[]; mode: Mode }; degradedOidc: { logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; logoutResponses: number; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void } }
+  interface Window { degradedStartup?: { modeUnavailable: boolean }; degradedFixture: { calls: string[]; mode: Mode }; degradedOidc: { sessionRequests: number; deferSession: boolean; releaseSession: (status: number) => void; switchSession: () => void; logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; logoutResponses: number; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void } }
 }
 
 const parameters = new URLSearchParams(location.search);
@@ -38,8 +38,12 @@ window.degradedFixture = { calls: [], mode: parameters.get('mode') === 'outage' 
 let sessionAvailable = parameters.get('session') !== 'anonymous';
 let sessionGeneration = 0;
 const sessionEpoch = () => `00000000-0000-4000-8000-${String(sessionGeneration + 1).padStart(12, '0')}`;
+let releaseSession: ((status: number) => void) | undefined;
 let releaseLogout: ((status: number) => void) | undefined;
 window.degradedOidc = {
+  sessionRequests: 0, deferSession: false,
+  releaseSession: status => { if (!releaseSession) throw new Error('No pending session read'); releaseSession(status); releaseSession = undefined; },
+  switchSession: () => { sessionAvailable = true; sessionGeneration += 1; tenantRecords = [{ external_id: 'replacement', status: 'active' }]; },
   logoutRequests: [], logoutResponses: 0, deferLogout: false, failLogout: false, networkLogout: false,
   releaseLogout: status => { if (!releaseLogout) throw new Error('No pending sign-out'); releaseLogout(status); releaseLogout = undefined; },
   replaceSession: () => { sessionAvailable = true; sessionGeneration += 1; tenantRecords = [{ external_id: 'replacement', status: 'active' }]; remountFixture(); },
@@ -62,9 +66,16 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     ? Response.json({ unified: false, operator_origin: location.origin }, { status: 503 }) : Response.json({ unified: true, operator_origin: location.origin });
   const method = init?.method ?? 'GET';
   const browserIdentity = sessionAvailable && !new Headers(init?.headers).has('Authorization') && init?.credentials === 'same-origin';
-  if (url.pathname === '/operator/auth/session') return browserIdentity
-    ? Response.json({ session_epoch: sessionEpoch() })
-    : new Response(null, { status: 401 });
+  if (url.pathname === '/operator/auth/session') {
+    window.degradedOidc.sessionRequests += 1;
+    const epoch = sessionEpoch();
+    let status = browserIdentity ? 200 : 401;
+    if (window.degradedOidc.deferSession) {
+      window.degradedOidc.deferSession = false;
+      status = await new Promise<number>(resolve => { releaseSession = resolve; });
+    }
+    return status === 200 ? Response.json({ session_epoch: epoch }) : new Response(null, { status });
+  }
   if (url.pathname === '/operator/auth/logout') {
     window.degradedOidc.logoutRequests.push({ method, credentials: init?.credentials, cache: init?.cache, redirect: init?.redirect, authorization: new Headers(init?.headers).has('Authorization') });
     if (window.degradedOidc.networkLogout) throw new TypeError('Synthetic sign-out transport failure');

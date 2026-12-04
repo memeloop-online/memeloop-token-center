@@ -11,7 +11,7 @@ declare global {
   interface Window {
     degradedStartup?: { modeUnavailable: boolean };
     degradedFixture: { calls: string[]; mode: 'ok' | 'outage' | 'forbidden' | 'management-denied' };
-    degradedOidc: { logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; logoutResponses: number; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void };
+    degradedOidc: { sessionRequests: number; deferSession: boolean; releaseSession: (status: number) => void; switchSession: () => void; logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; logoutResponses: number; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void };
   }
 }
 
@@ -337,5 +337,35 @@ test('a late sign-out response from an unmounted console cannot clear a replacem
     assert.equal(await page.locator('.tenant-manager').count(), 1);
     await tenantRow(page, 'replacement').waitFor();
     assert.equal(await page.getByRole('link', { name: 'Sign in', exact: true }).count(), 0);
+  } finally { await browser.close(); await server.close(); }
+});
+
+test('session revalidation blocks old-draft writes and an unknown identity cannot resume them', { timeout: 60_000 }, async context => {
+  const executablePath = await requireChromium(context);
+  if (!executablePath) return;
+  const { server, browser, page, port } = await openFixture(executablePath);
+  try {
+    for (const outcome of ['replacement', 'unknown'] as const) {
+      await openTenantManager(page, port);
+      await page.getByLabel('Tenant ID', { exact: true }).fill('old-session-draft');
+      const before = await page.evaluate(() => window.degradedOidc.sessionRequests);
+      await page.evaluate(() => { window.degradedOidc.deferSession = true; window.dispatchEvent(new Event('focus')); });
+      await page.waitForFunction(count => window.degradedOidc.sessionRequests === count, before + 1);
+      await page.getByRole('button', { name: 'Add tenant', exact: true }).click();
+      await page.locator('.tenant-manager').getByRole('alert').filter({ hasText: 'Changes cannot be submitted yet' }).waitFor();
+      assert.equal((await fixtureCalls(page)).filter(call => call === 'POST /internal/v1/tenant-management [-]').length, 0);
+      assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), 'old-session-draft');
+      if (outcome === 'replacement') {
+        await page.evaluate(() => { window.degradedOidc.switchSession(); window.degradedOidc.releaseSession(200); });
+        await tenantRow(page, 'replacement').waitFor();
+        assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), '', 'the new identity never receives the old identity draft');
+      } else {
+        await page.evaluate(() => window.degradedOidc.releaseSession(503));
+        await page.getByRole('alert').filter({ hasText: 'temporarily unavailable' }).waitFor();
+        await page.getByRole('button', { name: 'Add tenant', exact: true }).click();
+        assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), 'old-session-draft');
+      }
+      assert.equal((await fixtureCalls(page)).filter(call => call === 'POST /internal/v1/tenant-management [-]').length, 0, 'blocked writes are never replayed');
+    }
   } finally { await browser.close(); await server.close(); }
 });

@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { beforeEach, afterEach } from 'node:test';
+import { activateOperatorFixtureSession } from './support/operator-session-fixture.js';
 import { createOperatorApiBridge } from '../src/plugins/operatorApiBridge.js';
+
+let releaseSession: () => void;
+beforeEach(() => { releaseSession = activateOperatorFixtureSession('credential'); });
+afterEach(() => releaseSession());
 
 test('plugin bridge pins authentication, tenant, transport and abort signal', async () => {
   const originalFetch = globalThis.fetch;
@@ -14,7 +19,7 @@ test('plugin bridge pins authentication, tenant, transport and abort signal', as
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
   try {
-    const result = await createOperatorApiBridge('synthetic-session-scope', 'active-tenant')({
+    const result = await createOperatorApiBridge('credential', 'active-tenant')({
       path: '/internal/v1/resources?%74enant_external_id=other&tenant_external_id=third&limit=2',
       method: 'POST', body: { tenant_external_id: 'other', value: 3 }, signal: controller.signal,
     });
@@ -29,7 +34,7 @@ test('plugin bridge pins authentication, tenant, transport and abort signal', as
 });
 
 test('plugin bridge rejects URL escapes before invoking the host session API', async () => {
-  const request = createOperatorApiBridge('synthetic-session-scope', 'tenant');
+  const request = createOperatorApiBridge('credential', 'tenant');
   for (const path of [
     'https://evil.invalid/v1/models', '//evil.invalid/v1/models', '/v1/../logout',
     '/v1/%2e%2e/logout', '/v1/\\evil.invalid', '/v1/models#fragment',
@@ -165,7 +170,7 @@ test('stream bridge shares tenant/auth validation and preserves native backpress
     return new Response(nativeBody, { headers: { 'content-type': 'text/event-stream; charset=utf-8', 'x-mtc-request-id': '00000000-0000-4000-8000-000000000001' } });
   };
   try {
-    const api = createOperatorApiBridge('synthetic-session-scope', 'selected');
+    const api = createOperatorApiBridge('credential', 'selected');
     const result = await api.requestApiStream({ path: '/internal/v1/inference/responses?tenant_external_id=other', method: 'POST', body: { key_id: 'chosen', request: { stream: true } }, signal: controller.signal });
     assert.equal(result.body, nativeBody);
     assert.equal(pulls, 0, 'bridge must not eagerly read or buffer the stream');
@@ -189,7 +194,7 @@ test('stream bridge shares tenant/auth validation and preserves native backpress
 test('stream bridge preserves RBAC errors, aborts and rejects JSON success without buffering it', async () => {
   const originalFetch = globalThis.fetch;
   try {
-    const request = createOperatorApiBridge('synthetic-session-scope', 'selected').requestApiStream;
+    const request = createOperatorApiBridge('credential', 'selected').requestApiStream;
     globalThis.fetch = async () => new Response(JSON.stringify({ error: { code: 'forbidden', message: 'Forbidden' } }), { status: 403 });
     await assert.rejects(request({ path: '/internal/v1/resources' }), (e: unknown) => e instanceof Error && 'status' in e && e.status === 403);
     let cancelled = false;
