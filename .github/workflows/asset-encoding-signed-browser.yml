@@ -1,0 +1,97 @@
+name: signed asset encoding browser acceptance
+on:
+  push:
+    branches: [diagnostic/web-asset-signed-browser-20261204]
+permissions:
+  contents: read
+  packages: read
+concurrency:
+  group: signed-asset-encoding-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  signed-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      MTC_E2E_SERVICE_TOKEN: asset-encoding-ci-synthetic-bootstrap
+      MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
+      MTC_SIGNED_PACKAGE: ${{ runner.temp }}/signed-packages/mtc-text-playground
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+      - name: Verify exact descriptor and install with official verifier
+        run: |
+          mkdir -p "$RUNNER_TEMP/signed-packages" web/e2e-artifacts/asset-encoding target/debug target/lib
+          curl --fail --location --retry 3 --max-time 120 https://github.com/memeloop-online/memeloop-token-center-example-plugins/releases/download/mtc-text-playground-44e7ceba27be0d109bc19685155f89acd0d9947e-run-47194672319-1/mtc-text-playground.json -o "$RUNNER_TEMP/playground.json"
+          echo '00b4a949edad84adb164510806e67313d2b8b1ded3d532e5a6487e64a7e67600  '"$RUNNER_TEMP/playground.json" | sha256sum --check
+          docker pull "$MTC_FIXTURE_INSTALLER"
+          test "$(docker image inspect "$MTC_FIXTURE_INSTALLER" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = 1368aae3569989bf268af1c41e2a9c2291f8a36b
+          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+            --mount "type=bind,src=$RUNNER_TEMP/signed-packages,dst=/plugins" \
+            --entrypoint /usr/local/bin/install-plugin-oci "$MTC_FIXTURE_INSTALLER" \
+            ghcr.io/memeloop-online/memeloop-token-center-text-playground-plugin@sha256:2ada0b70c7c130000ee23e86afc672ad8dc31153158e59820311bd554a9ed7ad \
+            --plugin-dir /plugins --allowed-source ghcr.io/memeloop-online/memeloop-token-center-text-playground-plugin \
+            --cosign-certificate-identity https://github.com/memeloop-online/memeloop-token-center-example-plugins/.github/workflows/publish-playground.yml@refs/heads/master \
+            --cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com | tee web/e2e-artifacts/asset-encoding/installation.json
+          container=$(docker create "$MTC_FIXTURE_INSTALLER")
+          docker cp "$container:/usr/local/bin/install-plugin-oci" target/debug/install-plugin-oci
+          docker cp "$container:/usr/local/bin/cosign" target/debug/cosign
+          docker cp "$container:/usr/local/lib/." target/lib/
+          docker rm "$container"
+          sha256sum "$MTC_SIGNED_PACKAGE/ui/playground.mjs" target/debug/install-plugin-oci target/debug/cosign | tee web/e2e-artifacts/asset-encoding/package-and-runtime.sha256
+          git rev-parse HEAD > web/e2e-artifacts/asset-encoding/diagnostic-head.txt
+          echo a992296e1ddbc6dee7204eb0381e94e0bf167aad > web/e2e-artifacts/asset-encoding/product-head.txt
+      - name: Build exact host and browser application
+        run: |
+          cargo build --locked --features experimental-plugin-revisions --bin memeloop-token-center
+          npm ci --prefix web --ignore-scripts --no-audit
+          npm run build --prefix web
+          cd web && npx playwright install --with-deps chromium
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: signed-encoding-browser-app-${{ github.sha }}
+          path: web/dist/
+          if-no-files-found: error
+      - name: Same-host real signed install, approval, activation, Chromium and retirement
+        env:
+          MTC_E2E_BINARY: ${{ github.workspace }}/target/debug/memeloop-token-center
+        run: |
+          node scripts/ci/asset-encoding-signed-prepare.mjs
+          cd web && node --import tsx e2e/asset-encoding-signed-browser.mts
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        if: always()
+        with:
+          name: signed-encoding-browser-evidence-${{ github.sha }}
+          path: web/e2e-artifacts/asset-encoding/
+          if-no-files-found: error
+  transferred-browser-app:
+    needs: signed-browser
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: signed-encoding-browser-app-${{ github.sha }}
+          path: browser-app
+      - name: Check actual transferred internal representations
+        run: |
+          test -s browser-app/mtc-internal-encodings/manifest.json
+          python3 - <<'PY'
+          import pathlib,json
+          root=pathlib.Path('browser-app');internal=root/'mtc-internal-encodings'
+          manifest=json.loads((internal/'manifest.json').read_text())
+          assert manifest['entries']
+          for entry in manifest['entries'].values():
+              print(entry)
+          PY
