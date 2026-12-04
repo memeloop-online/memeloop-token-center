@@ -466,7 +466,7 @@ jobs:
           run_exact http_settings::factory::inference_policy_tests::inference_total_deadline_policy_is_cache_isolated_from_control_requests
           run_exact http_settings::factory::inference_policy_tests::inference_preserves_an_explicit_read_inactivity_policy
   admission-quota-contract:
-    if: inputs.contract == 'admission-cancel' || inputs.contract == 'quota-outage' || (inputs.contract == 'deepseek-ec67' && inputs.source_revision == 'ec67bd2abfd46dae136eb115d6af7722c9038455') || (inputs.contract == 'archive-d13b' && inputs.source_revision == 'd13bc9b7bb2ea16b1afdcc94335c161d1273b338')
+    if: inputs.contract == 'admission-cancel' || inputs.contract == 'quota-outage' || (inputs.contract == 'deepseek-ec67' && inputs.source_revision == '6c0dbb824addab1d11d1ca9fe639ffa7db0c5bb9') || (inputs.contract == 'archive-d13b' && inputs.source_revision == 'd13bc9b7bb2ea16b1afdcc94335c161d1273b338')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -501,8 +501,8 @@ jobs:
           set -euo pipefail
           case "$PROFILE" in
             deepseek-ec67)
-              sha=ec67bd2abfd46dae136eb115d6af7722c9038455
-              tree=1edc7c49c09ceeb5720ed93bbb8793ba198a6ceb
+              sha=6c0dbb824addab1d11d1ca9fe639ffa7db0c5bb9
+              tree=5b82349ba848ecde95ff77e636f680b1aabd1de6
               prefix=api::proxy::tests::supplier_quota::deepseek_admission::
               cases=(direct_deepseek_concurrency_429_retries_same_once_without_rotating_shared_capacity compatible_relay_does_not_inherit_direct_deepseek_429_recovery direct_deepseek_ambiguous_billing_or_accepted_rejection_never_replays_or_rotates)
               ;;
