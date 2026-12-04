@@ -18,6 +18,28 @@ const assertVary=(headers:any)=>{const dimensions=String(headers.vary).split(','
 let page:any; const events:any[]=[]; const calls:any[]=[];
 try {
  await runtime.start();
+ // Diagnose the exact ordinary full-entry contract before any raw probe warms the host.
+ const burstContext=await runtime.requireBrowser().newContext({locale:'en-US',serviceWorkers:'block'});
+ page=await burstContext.newPage();let burstPhase='cold';const burstHeaders:any[]=[];
+ page.on('response',(response:any)=>{const path=new URL(response.url()).pathname;if(/^\/ui-assets\/assets\/[^/]+-[A-Za-z0-9_-]{8}\.(?:js|css)$/.test(path)&&burstHeaders.length<128){const headers=response.headers();burstHeaders.push({phase:burstPhase,path,status:response.status(),headers:Object.fromEntries(['cache-control','content-encoding','content-length','vary','content-type'].map(name=>[name,headers[name]??null]))});}});
+ const burstTimings=()=>page.evaluate(()=>performance.getEntriesByType('resource').map(entry=>{const timing=entry as PerformanceResourceTiming;return {path:new URL(timing.name).pathname,transfer:timing.transferSize,encoded:timing.encodedBodySize,decoded:timing.decodedBodySize};}));
+ const burstColdDocument=await page.goto(new URL('/operator?asset-cache=cold',baseURL).toString());
+ const burstEntries=await page.locator('script[type="module"][src], link[rel="stylesheet"][href]').evaluateAll((elements:Element[])=>elements.map(element=>new URL(element.getAttribute('src')??element.getAttribute('href')!,location.href).pathname));
+ await page.locator('form.operator-credential').waitFor({state:'visible'});
+ const burstCold=await burstTimings();burstPhase='warm';
+ const burstWarmDocument=await page.goto(new URL('/operator?asset-cache=warm',baseURL).toString());
+ await page.locator('form.operator-credential').waitFor({state:'visible'});
+ const burstWarm=await burstTimings();
+ const burstReceipt={productHead:process.env.PRODUCT_HEAD,entries:burstEntries,headers:burstHeaders,cold:burstCold,warm:burstWarm,documents:[burstColdDocument?.headers()['cache-control'],burstWarmDocument?.headers()['cache-control']]};
+ writeFileSync(`${evidence}/ordinary-full-entry-burst.json`,JSON.stringify(burstReceipt,null,2));
+ console.log('Bounded ordinary entry cache evidence',JSON.stringify(burstReceipt));
+ assert.equal(burstColdDocument?.status(),200);assert.equal(burstWarmDocument?.status(),200);
+ assert.deepEqual(burstReceipt.documents,['no-store','no-store']);
+ assert.ok(burstEntries.some((path:string)=>path.endsWith('.js')));assert.ok(burstEntries.some((path:string)=>path.endsWith('.css')));
+ const burstOperator=burstCold.find((entry:any)=>/^\/ui-assets\/assets\/Operator-[A-Za-z0-9_-]{8}\.js$/.test(entry.path)&&entry.transfer>0&&entry.decoded>0);assert.ok(burstOperator);
+ assert.ok(burstWarm.some((entry:any)=>entry.path===burstOperator.path&&entry.transfer===0&&entry.decoded>0),'ordinary warm Operator zero transfer');
+ for(const path of burstEntries){assert.ok(burstCold.some((entry:any)=>entry.path===path&&entry.transfer>0&&entry.decoded>0),`ordinary cold bytes ${path}`);assert.ok(burstWarm.some((entry:any)=>entry.path===path&&entry.transfer===0&&entry.decoded>0),`ordinary warm zero transfer ${path}`);}
+ await burstContext.close();page=undefined;
  const root=process.env.MTC_FINAL_IMAGE_WEB_ROOT!;
  const encodings=JSON.parse(readFileSync(`${root}/mtc-internal-encodings/manifest.json`,'utf8'));
  const targets=readdirSync(`${root}/assets`).filter(name=>/^.+-[A-Za-z0-9_-]{8}\.(?:js|css)$/.test(name)).map(name=>'assets/'+name);
