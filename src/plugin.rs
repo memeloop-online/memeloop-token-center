@@ -27,6 +27,7 @@ use crate::{
 pub mod application;
 pub(crate) mod background_actions;
 mod configuration;
+pub(crate) mod image_wire;
 /// Experimental lifecycle primitives; application integration is separately
 /// host-opted-in through `application` and never enabled by the production binary.
 #[cfg(feature = "experimental-plugin-revisions")]
@@ -172,6 +173,9 @@ pub struct PluginContributions {
     pub background_actions: Option<background_actions::BackgroundActionContribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_shim: Option<WireShimContribution>,
+    /// Loaded from the package's optional, signed image-wire.json asset.
+    #[serde(skip)]
+    pub(crate) image_wire: BTreeMap<String, image_wire::ImageWire>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2222,8 +2226,9 @@ pub fn validate_plugin_package(directory: &Path) -> Result<PluginManifest, AppEr
     // Validate the source document before Serde applies defaults. The checked-in
     // schema is authoritative for required and unknown fields.
     crate::schema::validate_instance(&manifest_schema, &manifest_value)?;
-    let manifest: PluginManifest = serde_json::from_value(manifest_value)
+    let mut manifest: PluginManifest = serde_json::from_value(manifest_value)
         .map_err(|_| AppError::BadRequest("plugin manifest shape is invalid".into()))?;
+    image_wire::load_contributions(directory, &mut manifest)?;
     validate_manifest(&manifest)?;
     for provider in &manifest.contributions.providers {
         let mut provider = provider.clone();

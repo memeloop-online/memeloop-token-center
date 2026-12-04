@@ -141,11 +141,10 @@ async fn image_idempotency_replay_response_inner(
     }
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum ImageResponseFormat {
     OpenAi,
     ResponsesTool,
-    Antigravity,
+    Projected(crate::plugin::image_wire::ImageProjection),
 }
 
 pub(super) enum SynchronousImageUpstreamRequest {
@@ -461,7 +460,7 @@ pub(super) async fn execute_synchronous_image_request(
         return Ok(replayed_image_failure(request_id, "idempotency_claim_lost"));
     }
     let result = match response_format {
-        ImageResponseFormat::ResponsesTool | ImageResponseFormat::Antigravity => {
+        ImageResponseFormat::ResponsesTool | ImageResponseFormat::Projected(_) => {
             finish_responses_tool_image(context, upstream_status, response_bytes, response_format)
                 .await
         }
@@ -981,7 +980,9 @@ async fn finish_responses_tool_image(
         return fail_image_request(context, &error_code).await;
     }
     let parsed = match match response_format {
-        ImageResponseFormat::Antigravity => super::antigravity_image::parse(&bytes),
+        ImageResponseFormat::Projected(projection) => {
+            super::projected_image::parse(&bytes, &projection)
+        }
         _ => super::responses_tool_image::parse_responses_tool_image(&bytes),
     } {
         Ok(parsed) => parsed,

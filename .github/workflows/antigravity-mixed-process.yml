@@ -1,0 +1,98 @@
+name: Antigravity mixed process PostgreSQL contract
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - scripts/ci/antigravity-mixed/**
+      - src/api/generation/synchronous_entry.rs
+      - src/api/generation/synchronous_image.rs
+      - src/db/generation/synchronous/**
+      - .github/workflows/antigravity-mixed-process.yml
+permissions:
+  contents: read
+jobs:
+  dual-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: contract
+          POSTGRES_PASSWORD: local-contract
+          POSTGRES_DB: antigravity_contract
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      MTC_OLD_SHA: b33a83db65035a196157958d30c81e62b8985493
+      MTC_NEW_SHA: d6e7d177954f8226f6ad7a17c2ef1fb4b2c4eac4
+      MTC_OLD_HOST: ${{ github.workspace }}/.mixed-old-host
+      MTC_NEW_HOST: ${{ github.workspace }}/.mixed-new-host
+      MTC_MIXED_STATE: ${{ github.workspace }}/.mixed-state
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_TEST_DEBUG: 0
+      MTC_DUAL_HOST_DATABASE_URL: postgres://contract:local-contract@localhost:5432/antigravity_contract
+      MTC_IMAGE_WIRE_PACKAGE: ${{ github.workspace }}/.image-package/plugin-sources/google-antigravity
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: memeloop-online/memeloop-token-center-example-plugins
+          ref: 3f59c434d5ce3ed24fe76ba6a950deccb266ae03
+          path: .image-package
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: memeloop-online/memeloop-token-center-example-plugins
+          ref: 9a32b55bf339647bccb5dc2278c852c87e3b0648
+          path: .plugin-examples
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.95.0
+      - name: Record pinned package checksums
+        run: |
+          test "$(git -C .image-package rev-parse HEAD)" = 3f59c434d5ce3ed24fe76ba6a950deccb266ae03
+          sha256sum "$MTC_IMAGE_WIRE_PACKAGE/plugin.json" "$MTC_IMAGE_WIRE_PACKAGE/image-wire.json"
+      - name: Prepare and compile the two fixed host adapters
+        run: |
+          mkdir -p "$MTC_MIXED_STATE"
+          git fetch --depth=1 origin "$MTC_OLD_SHA" "$MTC_NEW_SHA"
+          # Retained helper binaries are valid only while these production
+          # request, package and settlement paths match the current PR head.
+          git diff --exit-code "$MTC_NEW_SHA" HEAD -- src/api/generation src/db/generation src/plugin.rs src/plugin src/provider ':!src/api/generation/synchronous_entry.rs'
+          python3 - <<'PYCODE'
+          import os, subprocess
+          path = 'src/api/generation/synchronous_entry.rs'
+          def production(ref):
+              return subprocess.check_output(['git', 'show', f'{ref}:{path}']).split(b'#[cfg(test)]', 1)[0]
+          assert production(os.environ['MTC_NEW_SHA']) == production('HEAD'), 'candidate image entry path changed'
+          PYCODE
+          git worktree add "$MTC_OLD_HOST" "$MTC_OLD_SHA"
+          git worktree add "$MTC_NEW_HOST" "$MTC_NEW_SHA"
+          for HOST in "$MTC_OLD_HOST" "$MTC_NEW_HOST"; do
+            cp -a .plugin-examples "$HOST/.plugin-examples"
+            cp scripts/ci/antigravity-mixed/host-adapter.rs "$HOST/src/api/generation/mixed_process_adapter.rs"
+            python3 - "$HOST" <<'PYCODE'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1], 'src/api/generation/synchronous_entry.rs')
+          text = p.read_text()
+          text = text.replace('mod tests {', 'mod tests {\n    mod mixed_process_adapter { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/api/generation/mixed_process_adapter.rs")); }', 1)
+          p.write_text(text)
+          PYCODE
+            (cd "$HOST" && cargo test --locked --lib antigravity_mixed_process_adapter --no-run)
+          done
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - name: Exercise actual old and new host processes
+        run: node --experimental-strip-types scripts/ci/antigravity-mixed/runner.ts
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        if: success()
+        with:
+          name: antigravity-mixed-process-${{ github.sha }}
+          path: ${{ github.workspace }}/.mixed-state/proof.json
+          include-hidden-files: true
+          if-no-files-found: error

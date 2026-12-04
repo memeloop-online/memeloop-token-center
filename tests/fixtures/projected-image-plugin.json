@@ -1,0 +1,55 @@
+{
+  "id": "fixture-image-wire",
+  "version": "1.0.0",
+  "wit_version": "0.2.0",
+  "wasm": null,
+  "capabilities": [],
+  "contributions": {
+    "providers": [
+      {
+        "id": "fixture-image-wire",
+        "display_name": "Fixture images",
+        "protocols": [
+          "generation"
+        ],
+        "modalities": [
+          "image"
+        ],
+        "config_schema": {
+          "type": "object",
+          "properties": {
+            "base_url": {
+              "type": "string",
+              "format": "uri"
+            },
+            "network_scope": {
+              "const": "public"
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "request_headers": {
+              "type": "object",
+              "writeOnly": true
+            }
+          },
+          "$defs": {
+            "image-wire-asset": {
+              "const": "sha256:78b1f22cb92b0db74ffd1ed8c64463621e0c1a20c5bca59d85d2315bceaacd9d"
+            }
+          }
+        },
+        "credential_schema": {
+          "type": "object"
+        },
+        "oauth_adapter": {
+          "api_version": "oauth-adapter-v1",
+          "flow_kind": "authorization_code_pkce",
+          "login_url": "https://oauth.example.com/authorize",
+          "poll_url": "https://oauth.example.com/token",
+          "refresh_url": "https://oauth.example.com/token"
+        }
+      }
+    ]
+  }
+}
