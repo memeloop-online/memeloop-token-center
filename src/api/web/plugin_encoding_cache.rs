@@ -189,7 +189,10 @@ struct BoundedOutput(Vec<u8>);
 impl Write for BoundedOutput {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > MAX_GZIP.saturating_sub(self.0.len()) {
-            return Err(std::io::Error::other("static gzip budget"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "static gzip budget",
+            ));
         }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -207,8 +210,18 @@ fn compress_result(raw: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
         BoundedOutput(Vec::with_capacity(MAX_GZIP)),
         flate2::Compression::new(6),
     );
-    writer.write_all(raw)?;
-    let output = writer.finish()?.0;
+    if let Err(error) = writer.write_all(raw) {
+        return if error.kind() == std::io::ErrorKind::FileTooLarge {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    let output = match writer.finish() {
+        Ok(output) => output.0,
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => return Ok(None),
+        Err(error) => return Err(error),
+    };
     Ok((output.len() < raw.len()).then_some(output))
 }
 
