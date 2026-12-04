@@ -140,7 +140,9 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
     let gate = available.clone();
     let forwarded = endpoint.clone();
     let proxy = axum::Router::new().fallback(axum::routing::any(
-        move |query: axum::extract::RawQuery, body: axum::body::Bytes| {
+        move |query: axum::extract::RawQuery,
+              headers: axum::http::HeaderMap,
+              body: axum::body::Bytes| {
             let gate = gate.clone();
             let endpoint = forwarded.clone();
             async move {
@@ -153,6 +155,17 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
                         endpoint.trim_end_matches('/'),
                         query.0.unwrap_or_default()
                     ))
+                    .header(
+                        "X-ClickHouse-Database",
+                        headers.get("X-ClickHouse-Database").unwrap().clone(),
+                    )
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .unwrap()
+                            .clone(),
+                    )
                     .body(body)
                     .send()
                     .await
@@ -188,6 +201,7 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
             .unwrap();
     assert!(newer_revision > fence["ceiling"].as_i64().unwrap());
     let pending = database.history_pending_count().await.unwrap();
+    let gated_identity = gated.clone();
     let (stop, task) = start_delivery(database.clone(), gated);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(database.history_pending_count().await.unwrap(), pending);
@@ -219,6 +233,11 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
     }
     eprintln!("delivery acceptance: recover target and await exact request {request}");
     available.store(true, Ordering::Release);
+    assert_eq!(
+        gated_identity.target_identity().await.unwrap(),
+        client.target_identity().await.unwrap(),
+        "recovered fault proxy must retain the installed database and target authority"
+    );
     wait_for(async || request_visible(&database, key.tenant_id, key.key_id, request).await).await;
     assert!(
         !request_visible(
