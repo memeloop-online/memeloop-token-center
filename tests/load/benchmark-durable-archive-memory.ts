@@ -670,6 +670,10 @@ export async function run(binary: string, output: string): Promise<boolean> {
                 const requestPersistence = requestPersistenceEvidence(metricsText);
                 const requestGaps = Number(successfulGaps?.request_gaps);
                 const responseGaps = Number(successfulGaps?.response_gaps);
+                drainEvidence.archive_gap_counters = {
+                  request_failed: requestPersistence.failed, response_failed: persistence.failed,
+                  successful_request_gaps: requestGaps, successful_response_gaps: responseGaps,
+                };
                 recordArchiveEvidence();
                 if (archiveGapBaseline) {
                   assertArchiveReplayGapEvidence(requestGaps, responseGaps, requestPersistence, persistence, archiveGapBaseline);
