@@ -313,12 +313,13 @@ async fn cancelled_unsealed_capture_releases_source_while_upload_resources_remai
                     .unwrap(),
             )
         };
+        let upload_capacity = state.persistence.upload_workspace.snapshot().1;
         let upload_memory = if wait_for_memory {
             Some(
                 state
                     .persistence
-                    .stream_memory
-                    .temporary_wait(crate::response_archive_spool::RAW_STREAM_MEMORY_BYTES, 1)
+                    .upload_workspace
+                    .temporary_wait(upload_capacity, 1)
                     .await
                     .unwrap(),
             )
@@ -343,15 +344,10 @@ async fn cancelled_unsealed_capture_releases_source_while_upload_resources_remai
         let source = capture.local_source_owner_for_test();
         assert!(source.upgrade().is_some());
         if wait_for_memory {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while state.proxy_archive_stream_permits.available_permits()
-                    == crate::PROXY_ARCHIVE_STREAM_CONCURRENCY
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            assert_eq!(
+                state.persistence.upload_workspace.snapshot().0,
+                upload_capacity
+            );
         }
         drop(capture);
         // The contested resource remains held throughout cancellation/fencing.
@@ -379,13 +375,10 @@ async fn cancelled_unsealed_capture_releases_source_while_upload_resources_remai
                 .unwrap()
                 .is_none()
         );
+        assert_eq!(state.persistence.stream_memory.snapshot().0, 0);
         assert_eq!(
-            state.persistence.stream_memory.snapshot().0,
-            if wait_for_memory {
-                crate::response_archive_spool::RAW_STREAM_MEMORY_BYTES
-            } else {
-                0
-            }
+            state.persistence.upload_workspace.snapshot().0,
+            if wait_for_memory { upload_capacity } else { 0 }
         );
         assert_eq!(
             state.proxy_archive_stream_permits.available_permits(),
@@ -398,6 +391,14 @@ async fn cancelled_unsealed_capture_releases_source_while_upload_resources_remai
         drop(upload_memory);
         drop(permits);
         assert_eq!(state.persistence.stream_memory.snapshot().0, 0);
+        assert_eq!(state.persistence.upload_workspace.snapshot().0, 0);
+        let available_again = state
+            .persistence
+            .upload_workspace
+            .temporary(upload_capacity)
+            .unwrap();
+        drop(available_again);
+        assert_eq!(state.persistence.upload_workspace.snapshot().0, 0);
         assert_eq!(
             state.proxy_archive_stream_permits.available_permits(),
             crate::PROXY_ARCHIVE_STREAM_CONCURRENCY
