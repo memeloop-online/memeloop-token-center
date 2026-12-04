@@ -250,6 +250,7 @@ class E2ERuntime {
   browser?: Browser;
   seed?: SeedState;
   oidcOAuthAccount?: { id: string; credential_generation: number };
+  oidcOtherAccount?: { id: string; tenant_external_id: string };
   oidc?: { origin: string; issuer: string; chromiumHome: string; ca: string };
   private server?: ChildProcess;
   private serverExit?: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
@@ -287,6 +288,23 @@ class E2ERuntime {
     this.seed = await seedThroughHttp();
     if (this.oidc) {
       await seedOidcIdentity({ controlOrigin: baseURL.origin, bootstrapToken, tenant });
+      // The shared secondary upstream belongs to tenant A for routing tests.
+      // Seed an actual tenant B account only for this isolation scenario.
+      this.oidcOtherAccount = await requestJson<{ id: string; tenant_external_id: string }>('/internal/v1/upstreams', {
+        method: 'POST', credential: bootstrapToken,
+        body: {
+          tenant_external_id: 'default', name: 'Synthetic OIDC other tenant account', driver: 'http-json',
+          config: { base_url: `http://127.0.0.1:${mockPort}` },
+          credential: { type: 'api_key', value: 'synthetic-other-tenant-not-a-secret' },
+        },
+      });
+      assert.equal(this.oidcOtherAccount.tenant_external_id, 'default');
+      assert.notEqual(this.oidcOtherAccount.tenant_external_id, tenant);
+      const scopedAccounts = await requestJson<Array<{ id: string; tenant_external_id: string }>>(`/internal/v1/upstreams?tenant_external_id=${encodeURIComponent(tenant)}`, { credential: bootstrapToken });
+      for (const id of [this.seed.upstreamId, this.seed.otherUpstreamId]) {
+        assert.ok(scopedAccounts.some(account => account.id === id && account.tenant_external_id === tenant));
+        assert.notEqual(this.oidcOtherAccount.id, id);
+      }
       const mockOrigin = `http://127.0.0.1:${mockPort}`;
       const login = await requestJson<{ session_token: string }>('/internal/v1/oauth/cursor/start', {
         method: 'POST', credential: bootstrapToken,

@@ -63,7 +63,9 @@ Then('the existing scoped accounts remain authorized after reloading', async fun
     assert.equal(response.status(), 200);
     const accounts = await response.json() as Array<{ id: string }>;
     assert.ok(accounts.some(account => account.id === runtime.requireSeed().upstreamId));
-    assert.ok(!accounts.some(account => account.id === runtime.requireSeed().otherUpstreamId));
+    assert.ok(accounts.some(account => account.id === runtime.requireSeed().otherUpstreamId));
+    assert.ok(runtime.oidcOtherAccount);
+    assert.ok(!accounts.some(account => account.id === runtime.oidcOtherAccount!.id));
     await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
     const context = await page.evaluate(async () => {
       const response = await fetch('/operator/auth/session', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
@@ -108,7 +110,10 @@ Then('the operator refreshes the synthetic managed account through its existing 
   });
   assert.equal(accounts.status, 200);
   assert.equal(accounts.values.find(value => value.id === account.id)?.credential_generation, account.credential_generation + 1);
-  assert.equal(accounts.values.some(value => value.id === runtime.requireSeed().otherUpstreamId), false);
+  assert.ok(accounts.values.some(value => value.id === runtime.requireSeed().upstreamId));
+  assert.ok(accounts.values.some(value => value.id === runtime.requireSeed().otherUpstreamId));
+  assert.ok(runtime.oidcOtherAccount);
+  assert.equal(accounts.values.some(value => value.id === runtime.oidcOtherAccount!.id), false);
   assert.deepEqual(requests, [{ idempotencyPresent: true, authorizationPresent: false }]);
   assert.equal(await oidcOAuthExchangeCount(), 1);
   await this.attach(JSON.stringify({ refreshPath: path, applicationPosts: requests.length, supplierExchanges: 1, idempotencyPresent: true, authorizationSent: false, generationAdvanced: true, otherTenantHidden: true }), 'application/json');
