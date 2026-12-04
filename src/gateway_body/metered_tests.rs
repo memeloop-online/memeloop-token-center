@@ -98,11 +98,14 @@ async fn responses_frame_budget_and_spool_owner_release_independently() {
     let spool = request_spool::RequestSpoolAdmission::new(directory.path().to_owned());
     for path in ["/v1/responses", "/v1/responses/compact"] {
         let budget = memory::ProxyMemoryBudget::new(128 * 1024);
+        let durable_spool = request_spool::RequestSpoolAdmission::new(directory.path().to_owned())
+            .with_archive(crate::archive::ArchiveStore::single_put_memory_transport_for_test());
         let large = vec![b'x'; 256 * 1024];
+        assert!(large.len() > budget.snapshot().1);
         let spilled = admit(
             Request::post(path).body(Body::from(large.clone())).unwrap(),
             Some(&budget),
-            &spool,
+            &durable_spool,
         )
         .await
         .unwrap();
@@ -110,14 +113,35 @@ async fn responses_frame_budget_and_spool_owner_release_independently() {
             .extensions()
             .get::<Arc<request_spool::RequestSpool>>()
             .unwrap();
+        assert!(owner.upload_outcome().await);
         assert_eq!(owner.read_all().await.unwrap().as_ref(), large.as_slice());
-        assert!(!owner.upload_outcome().await);
-        assert_eq!(budget.snapshot().0, 0);
-        assert_eq!(spool.snapshot().active_files, 1);
+        assert!(
+            budget.snapshot().0 > 0,
+            "the live source still owns its metadata credit"
+        );
+        assert_eq!(durable_spool.snapshot().active_files, 1);
         drop(spilled);
+        durable_spool.drain_uploads().await;
         assert_eq!(budget.snapshot().0, 0);
-        assert_eq!(spool.snapshot().used_bytes, 0);
-        assert_eq!(spool.snapshot().active_files, 0);
+        assert_eq!(durable_spool.snapshot().used_bytes, 0);
+        assert_eq!(durable_spool.snapshot().active_files, 0);
+        let small = admit(
+            Request::post(path).body(Body::from("{}")).unwrap(),
+            Some(&budget),
+            &durable_spool,
+        )
+        .await
+        .unwrap();
+        let small_owner = small
+            .extensions()
+            .get::<Arc<request_spool::RequestSpool>>()
+            .unwrap();
+        assert!(small_owner.upload_outcome().await);
+        assert_eq!(small_owner.read_all().await.unwrap(), "{}");
+        drop(small);
+        durable_spool.drain_uploads().await;
+        assert_eq!(budget.snapshot().0, 0);
+        assert_eq!(durable_spool.snapshot().active_files, 0);
         let budget = memory::ProxyMemoryBudget::new(1024 * 1024);
         let admitted = admit(
             Request::post(path).body(Body::from("{}")).unwrap(),
@@ -141,6 +165,7 @@ async fn responses_frame_budget_and_spool_owner_release_independently() {
         reservation.release_rejected_request();
         assert_eq!(budget.snapshot().0, metadata_bytes);
         assert_eq!(owner.read_all().await.unwrap(), "{}");
+        assert!(!owner.upload_outcome().await);
         drop(owner);
         assert_eq!(budget.snapshot().0, 0);
         assert_eq!(spool.snapshot().active_files, 0);
