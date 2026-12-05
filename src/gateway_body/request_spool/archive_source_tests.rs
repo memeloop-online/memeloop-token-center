@@ -171,7 +171,16 @@ async fn late_request_capture_retires_source_metadata_without_rebinding_after_co
         }
     })
     .await
-    .expect("verified original releases RAM before metadata slot");
+    .unwrap_or_else(|_| {
+        let residency = &source.shared.residency;
+        panic!(
+            "verified original must release RAM before metadata slot: used_bytes={} durable_settled={} metadata_owner={} parsed_owner={}",
+            budget.snapshot().0,
+            residency.durable_settled.load(Ordering::Acquire),
+            residency.metadata.lock().unwrap().is_some(),
+            source.shared.parsed_json.lock().unwrap().is_some(),
+        );
+    });
     assert!(database.try_request_source_completion().is_none());
     assert_eq!(source.read_all().await.unwrap(), body);
     drop(completion_slots);
@@ -581,7 +590,15 @@ async fn failed_source_retries_the_original_bytes_without_releasing_their_budget
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "failed source must release RAM after retry: used_bytes={} entered_writes={} completed_writes={} staged_present={}",
+            budget.snapshot().0,
+            store.entered_writes.load(Ordering::Acquire),
+            store.writes.load(Ordering::Acquire),
+            store.objects.lock().unwrap().contains_key(&locator),
+        );
+    });
     assert_eq!(
         store.objects.lock().unwrap().get(&locator),
         Some(&Bytes::from(vec![b'x'; 128 * 1024]))
