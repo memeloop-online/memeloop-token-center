@@ -225,6 +225,7 @@ async fn postgres_frozen_operational_events_preserve_identity_and_order_on_repla
     let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
     let db = Database::connect(isolated.url()).await.unwrap();
     db.migrate().await.unwrap();
+    db.history_start().await.unwrap();
     let now = unix_millis();
     let started = draft(now);
     let mut finished = started.clone();
@@ -258,6 +259,48 @@ async fn postgres_frozen_operational_events_preserve_identity_and_order_on_repla
         .await
         .unwrap();
     interrupted.rollback().await.unwrap();
+    // Keep the started revision and discard only the finished revision, so
+    // this exercises rollback after the first immutable envelope was inserted.
+    let mut rejected = db.pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION fixture_skip_finished_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.source = 'event' AND EXISTS (
+                SELECT 1 FROM request_events
+                WHERE event_id = NEW.request_id AND event_kind = 'finished'
+            ) THEN RETURN NULL;
+            END IF;
+            RETURN NEW;
+        END; $$;
+        CREATE TRIGGER fixture_skip_finished_revision BEFORE INSERT ON request_history_export
+        FOR EACH ROW EXECUTE FUNCTION fixture_skip_finished_revision();",
+    )
+    .execute(&mut *rejected)
+    .await
+    .unwrap();
+    let error = FrozenOperationalEvents::publish(&mut rejected, &envelope, identity)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        AppError::Storage {
+            code: "history_operational_event_revision_missing",
+            ..
+        }
+    ));
+    rejected.rollback().await.unwrap();
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM request_events WHERE request_id=$1),
+                (SELECT COUNT(*) FROM request_event_locators WHERE request_id=$1),
+                (SELECT COUNT(*) FROM request_history_export WHERE source='event'),
+                (SELECT COUNT(*) FROM request_history_immutable_outbox WHERE source='event')",
+    )
+    .bind(identity.2)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0, 0, 0));
+
     let mut replay = db.pool.begin().await.unwrap();
     FrozenOperationalEvents::publish(&mut replay, &envelope, identity)
         .await
@@ -274,4 +317,34 @@ async fn postgres_frozen_operational_events_preserve_identity_and_order_on_repla
         events,
         vec![("started".into(), 0, 0, 0), ("finished".into(), 0, 0, 0)]
     );
+
+    let rows: Vec<(String, String, i64, i64, String)> = sqlx::query_as(
+        "SELECT e.event_kind,e.event_id,e.event_at,x.revision,o.snapshot
+         FROM request_events e
+         JOIN request_history_export x ON x.source='event' AND x.request_id=e.event_id AND x.created_at=e.event_at
+         JOIN request_history_immutable_outbox o ON o.revision=x.revision AND o.source=x.source AND o.request_id=x.request_id
+         WHERE e.request_id=$1 ORDER BY e.event_at,e.event_id",
+    )
+    .bind(identity.2)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].3 < rows[1].3);
+    let frozen: Value = serde_json::from_str(&envelope).unwrap();
+    assert_eq!(frozen["mode"], "shadow");
+    for (kind, event_id, event_at, revision, snapshot) in rows {
+        let snapshot: Value = serde_json::from_str(&snapshot).unwrap();
+        let mut payload = frozen[kind.as_str()]["capture"][0].clone();
+        let object = payload.as_object_mut().unwrap();
+        object.insert("event_id".into(), event_id.clone().into());
+        object.insert("event_at".into(), event_at.into());
+        assert_eq!(snapshot["payload"], payload);
+        assert_eq!(snapshot["archive_identity"], frozen[kind.as_str()]["capture"][1]);
+        assert_eq!(snapshot["revision"], revision);
+        assert_eq!(snapshot["originals"]["event"]["request_id"], identity.2);
+        assert_eq!(snapshot["originals"]["event"]["event_id"], event_id);
+    }
+    db.close().await;
+    isolated.cleanup().await;
 }
