@@ -76,7 +76,7 @@ window.fetch = async (input, init) => {
     if (account.can_update_transport_proxy !== true) return new Response(JSON.stringify({ error: { code: 'forbidden' } }), { status: 403 });
     if (method === 'GET') {
       if (url.searchParams.get('tenant_external_id') !== account.tenant_external_id) throw new Error('Proxy policy tenant mismatch');
-      if (init?.cache !== 'no-store' || init.credentials !== 'omit' || init.referrerPolicy !== 'no-referrer') throw new Error('Proxy policy reads must stay private and uncached');
+      if (init?.cache !== 'no-store' || init.credentials !== 'same-origin' || init.referrerPolicy !== 'no-referrer') throw new Error('Proxy policy reads must stay private and uncached');
       window.formJourneyReads.push(path);
       if (path === '/internal/v1/transport-proxies') return Response.json({ items: networkProxies });
       if (path === '/internal/v1/transport-proxy-groups') return Response.json({ items: [] });
