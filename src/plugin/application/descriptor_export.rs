@@ -168,6 +168,19 @@ impl ApplicationPlugins {
             inventories,
         };
         let descriptor_digest = descriptor.digest()?;
+        if !directory_evidence.is_empty() {
+            #[cfg(all(test, target_os = "linux"))]
+            let checkpoint = destination_root.to_owned();
+            run_export_worker(move |_, _| {
+                #[cfg(all(test, target_os = "linux"))]
+                crate::plugin::descriptor_assets::test_hooks::path_checkpoint(&checkpoint);
+                directory_evidence
+                    .verify()
+                    .map_err(|_| AppError::Conflict("plugin export authority changed".into()))
+            })
+            .await?;
+        }
+        // Compare authority after every potentially queued directory check.
         let current_inventory = self.read_export_inventory().await?;
         if serde_json::to_value(&inventory)
             .map_err(|_| AppError::internal("descriptor_export_export_descriptor_1"))?
@@ -176,14 +189,6 @@ impl ApplicationPlugins {
             || self.db.plugin_descriptor_authority_snapshot().await? != before
         {
             return Err(AppError::Conflict("plugin export authority changed".into()));
-        }
-        if !directory_evidence.is_empty() {
-            run_export_worker(move |_, _| {
-                directory_evidence
-                    .verify()
-                    .map_err(|_| AppError::Conflict("plugin export authority changed".into()))
-            })
-            .await?;
         }
         Ok(PluginDescriptorExport {
             descriptor,

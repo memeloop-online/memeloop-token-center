@@ -204,14 +204,14 @@ pub(super) mod test_hooks {
     };
 
     type Hook = Box<dyn FnOnce() + Send>;
-    static PACKAGE_HOOKS: LazyLock<Mutex<BTreeMap<PathBuf, Hook>>> =
+    static PATH_CHECKPOINTS: LazyLock<Mutex<BTreeMap<PathBuf, Hook>>> =
         LazyLock::new(|| Mutex::new(BTreeMap::new()));
     static UNSUPPORTED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
     #[cfg(feature = "experimental-plugin-revisions")]
-    pub(crate) fn on_package_open(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
+    pub(crate) fn on_path_checkpoint(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
         assert!(
-            PACKAGE_HOOKS
+            PATH_CHECKPOINTS
                 .lock()
                 .unwrap()
                 .insert(path, Box::new(hook))
@@ -219,8 +219,8 @@ pub(super) mod test_hooks {
         );
     }
 
-    pub(crate) fn package_opened(path: &Path) {
-        let hook = PACKAGE_HOOKS.lock().unwrap().remove(path);
+    pub(crate) fn path_checkpoint(path: &Path) {
+        let hook = PATH_CHECKPOINTS.lock().unwrap().remove(path);
         if let Some(hook) = hook {
             hook();
         }

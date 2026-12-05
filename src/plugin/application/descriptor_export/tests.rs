@@ -274,7 +274,7 @@ fn install_directory_swap(trigger: &Path, victim: &Path, replacement: &Path) {
     let trigger = std::fs::canonicalize(trigger).unwrap();
     let victim = victim.to_owned();
     let replacement = replacement.to_owned();
-    crate::plugin::descriptor_assets::test_hooks::on_package_open(trigger, move || {
+    crate::plugin::descriptor_assets::test_hooks::on_path_checkpoint(trigger, move || {
         std::fs::rename(&victim, replacement.with_extension("prior")).unwrap();
         std::fs::rename(&replacement, &victim).unwrap();
     });
@@ -980,6 +980,55 @@ async fn head_changes_during_export(state: &AppState, destination: &Path) {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     export(state, Some("empty"), 1).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn descriptor_export_conflicts_when_db_head_changes_during_final_directory_verification() {
+    let (directory, state) = fixture().await;
+    register_empty(&state, "empty").await;
+    let (entered, entering) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    crate::plugin::descriptor_assets::test_hooks::on_path_checkpoint(
+        directory.path().to_owned(),
+        move || {
+            entered.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(10)).unwrap();
+        },
+    );
+    let caller = state.clone();
+    let exporting = tokio::spawn(async move {
+        call(
+            &caller,
+            &caller.config.service_token,
+            json!({"inventory_id":"empty", "expected_revision":0}),
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), entering)
+        .await
+        .unwrap()
+        .unwrap();
+    let publication = tokio::time::timeout(
+        Duration::from_secs(2),
+        state.db.publish_application_plugin(
+            "empty",
+            0,
+            "initial",
+            "during-final-directory-check",
+            "during-final-directory-check",
+            "bootstrap",
+        ),
+    )
+    .await;
+    release.send(()).unwrap();
+    publication
+        .expect("directory verification must not hold the DB writer")
+        .unwrap();
+    let (status, _) = exporting.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT);
+    export(&state, Some("empty"), 1).await;
 }
 
 #[tokio::test]

@@ -959,7 +959,7 @@ impl PluginRuntime {
                 .transpose()?;
             #[cfg(all(test, target_os = "linux"))]
             if checked_assets.is_some() {
-                descriptor_assets::test_hooks::package_opened(&directory);
+                descriptor_assets::test_hooks::path_checkpoint(&directory);
             }
             let read_asset = |child: &str, maximum: u64, label: &'static str| {
                 #[cfg(target_os = "linux")]
