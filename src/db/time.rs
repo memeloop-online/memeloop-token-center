@@ -26,7 +26,12 @@ pub(crate) fn parse_rfc3339_millis(value: &str) -> Option<i64> {
 }
 
 pub(crate) fn parse_rfc2822_millis(value: &str) -> Option<i64> {
-    parse_millis(value, &::time::format_description::well_known::Rfc2822)
+    let at = ::time::OffsetDateTime::parse(value, &::time::format_description::well_known::Rfc2822)
+        .ok()?;
+    let millis = i64::try_from(at.unix_timestamp_nanos().div_euclid(1_000_000)).ok()?;
+    // RFC 2822 has no fractional seconds. time represents second 60 as the
+    // preceding second's last nanosecond; chrono advanced to the next second.
+    millis.checked_add(i64::from(at.nanosecond() == 999_999_999))
 }
 
 fn parse_millis(value: &str, format: &impl ::time::parsing::Parsable) -> Option<i64> {
@@ -96,6 +101,19 @@ pub(crate) fn format_legacy_stats_day(epoch_day: i64) -> Option<String> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn rfc2822_millis_preserves_legacy_leap_second_boundary() {
+        assert_eq!(
+            parse_rfc2822_millis("Sat, 31 Dec 2016 23:59:59 GMT"),
+            Some(1_483_228_799_000)
+        );
+        assert_eq!(
+            parse_rfc2822_millis("Sat, 31 Dec 2016 23:59:60 GMT"),
+            Some(1_483_228_800_000)
+        );
+        assert_eq!(parse_rfc2822_millis("Sat, 31 Dec 2016 23:59:61 GMT"), None);
+    }
 
     #[test]
     fn rfc3339_millis_preserves_legacy_leap_second_fraction() {
