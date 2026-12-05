@@ -1,0 +1,106 @@
+name: Operator directory same-runner baseline comparison
+on:
+  push:
+    branches: [diagnostic/1196-directory-ab-20261205]
+permissions:
+  contents: read
+jobs:
+  directory-ab-chromium:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ed3002f92eb0772a7252120dc94bc6b871ca52b4
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 3b378dd9da826bb407ddfe61916a6b57b35f636e
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+          cache: npm
+          cache-dependency-path: candidate/web/package-lock.json
+      - name: Record pinned sources and identical old assertions
+        shell: bash
+        run: |
+          mkdir -p receipts
+          git -C baseline rev-parse HEAD | tee receipts/baseline-sha.txt
+          git -C candidate rev-parse HEAD | tee receipts/candidate-sha.txt
+          test "$(git -C baseline rev-parse HEAD)" = ed3002f92eb0772a7252120dc94bc6b871ca52b4
+          test "$(git -C candidate rev-parse HEAD)" = 3b378dd9da826bb407ddfe61916a6b57b35f636e
+          for file in managed-model-sync-browser-contract.test.ts operator-degraded-access-browser-contract.test.ts app-typography-browser-contract.test.ts operator-login-cycle-browser-contract.test.ts; do
+            cmp "baseline/web/e2e/$file" "candidate/web/e2e/$file"
+          done
+          # Both versions consume the same authenticated response metadata. Assertions stay intact.
+          for file in support/operator-session-fixture.ts operator-plugin-component-browser-contract.test.ts operator-plugin-projection-browser-contract.test.ts plugin-page-progressive-browser-contract.test.ts; do
+            diff -u "baseline/web/e2e/$file" "candidate/web/e2e/$file" >> receipts/shared-fixture-overlay.diff || test "$?" = 1
+            cp "candidate/web/e2e/$file" "baseline/web/e2e/$file"
+          done
+          for root in baseline candidate; do
+            (cd "$root/web" && sha256sum package-lock.json e2e/managed-model-sync-browser-contract.test.ts e2e/operator-degraded-access-browser-contract.test.ts e2e/app-typography-browser-contract.test.ts e2e/operator-login-cycle-browser-contract.test.ts e2e/operator-plugin-component-browser-contract.test.ts e2e/operator-plugin-projection-browser-contract.test.ts e2e/plugin-page-progressive-browser-contract.test.ts e2e/support/operator-session-fixture.ts) > "receipts/$root-test-inputs.sha256"
+          done
+          cmp receipts/baseline-test-inputs.sha256 receipts/candidate-test-inputs.sha256
+      - name: Prepare both pinned applications with official Web commands
+        shell: bash
+        run: |
+          for root in baseline candidate; do
+            (cd "$root/web" && npm ci --no-audit && npm run typecheck && npm run build)
+          done
+      - name: Install official Chromium driver once for this runner
+        working-directory: candidate/web
+        timeout-minutes: 15
+        run: npx playwright install --with-deps chromium
+      - name: Baseline affected old browser contracts
+        id: baseline
+        continue-on-error: true
+        working-directory: baseline/web
+        env:
+          MTC_REQUIRE_BROWSER: '1'
+        run: |
+          set -o pipefail
+          node --import tsx --test --test-reporter=spec --test-concurrency=1 e2e/managed-model-sync-browser-contract.test.ts e2e/operator-degraded-access-browser-contract.test.ts e2e/app-typography-browser-contract.test.ts e2e/operator-plugin-component-browser-contract.test.ts e2e/operator-plugin-projection-browser-contract.test.ts e2e/plugin-page-progressive-browser-contract.test.ts e2e/operator-login-cycle-browser-contract.test.ts 2>&1 | tee ../../receipts/baseline-old-contracts.log
+      - name: Candidate identical affected old browser contracts
+        id: candidate
+        if: ${{ !cancelled() && steps.baseline.outcome != 'skipped' }}
+        continue-on-error: true
+        working-directory: candidate/web
+        env:
+          MTC_REQUIRE_BROWSER: '1'
+        run: |
+          set -o pipefail
+          node --import tsx --test --test-reporter=spec --test-concurrency=1 e2e/managed-model-sync-browser-contract.test.ts e2e/operator-degraded-access-browser-contract.test.ts e2e/app-typography-browser-contract.test.ts e2e/operator-plugin-component-browser-contract.test.ts e2e/operator-plugin-projection-browser-contract.test.ts e2e/plugin-page-progressive-browser-contract.test.ts e2e/operator-login-cycle-browser-contract.test.ts 2>&1 | tee ../../receipts/candidate-old-contracts.log
+      - name: Candidate complete directory contracts and refresh phase receipts
+        id: directory
+        if: ${{ !cancelled() && steps.baseline.outcome != 'skipped' }}
+        continue-on-error: true
+        working-directory: candidate/web
+        env:
+          MTC_REQUIRE_BROWSER: '1'
+        run: |
+          set -o pipefail
+          node --import tsx --test --test-reporter=spec --test-concurrency=1 e2e/operator-directory-attempt-contract.test.ts e2e/operator-directory-browser-contract.test.ts e2e/operator-empty-tenant-bootstrap-browser-contract.test.ts e2e/operator-routing-contract.test.ts 2>&1 | tee ../../receipts/candidate-directory-contracts.log
+      - name: Preserve independent outcomes without waiving failures
+        if: always()
+        env:
+          BASELINE: ${{ steps.baseline.outcome }}
+          CANDIDATE: ${{ steps.candidate.outcome }}
+          DIRECTORY: ${{ steps.directory.outcome }}
+        run: |
+          mkdir -p receipts
+          printf 'baseline=%s\ncandidate=%s\ndirectory=%s\n' "$BASELINE" "$CANDIDATE" "$DIRECTORY" | tee receipts/outcomes.txt >> "$GITHUB_STEP_SUMMARY"
+          test "$BASELINE" = success && test "$CANDIDATE" = success && test "$DIRECTORY" = success
+      - name: Retain full A/B logs, fixture hashes and browser screenshots
+        if: always()
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: operator-directory-ab-${{ github.sha }}
+          path: |
+            receipts/
+            baseline/web/e2e-artifacts/
+            candidate/web/e2e-artifacts/
+          retention-days: 3
+          if-no-files-found: warn
