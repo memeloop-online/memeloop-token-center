@@ -185,6 +185,77 @@ async fn register_single_package(state: &AppState, directory: &Path) -> Preinsta
     entry
 }
 
+#[tokio::test]
+async fn descriptor_export_reuses_only_equal_bytes_and_revalidates_every_grant() {
+    let (directory, state) = fixture().await;
+    let source = register_single_package(&state, directory.path()).await;
+    let authority = state.application_plugins.as_ref().unwrap();
+
+    let duplicate_root = directory.path().join("equal-bytes");
+    std::fs::create_dir(&duplicate_root).unwrap();
+    for filename in ["plugin.json", "plugin.wasm", ".mtc-oci-install.json"] {
+        std::fs::copy(source.root.join(filename), duplicate_root.join(filename)).unwrap();
+    }
+    let mut duplicate = source.clone();
+    duplicate.root = duplicate_root;
+    let (first, compilation) = authority
+        .load_export_inventory(&source, None)
+        .await
+        .unwrap();
+    assert_eq!(compilation.stats.compiled, 1);
+    let (second, compilation) = authority
+        .load_export_inventory(&duplicate, Some(compilation))
+        .await
+        .unwrap();
+    assert_eq!(compilation.stats.compiled, 1);
+    assert_eq!(compilation.stats.reused, 1);
+    assert_eq!(first.package_identities(), second.package_identities());
+    drop((first, second));
+
+    // A valid custom section changes the package identity without changing its ABI.
+    let wasm = duplicate.root.join("plugin.wasm");
+    let mut bytes = std::fs::read(&wasm).unwrap();
+    bytes.extend_from_slice(&[0, 2, 1, b'x']);
+    std::fs::write(&wasm, bytes).unwrap();
+    let updated = PluginRuntime::load(duplicate.root.to_str(), state.db.clone()).unwrap();
+    let new_identity = updated
+        .package_identities()
+        .remove("export-fixture")
+        .unwrap();
+    let previous_grants = duplicate.grants.clone();
+    duplicate.grants.get_mut("export-fixture").unwrap()[0].identity = new_identity.clone();
+    let (third, compilation) = authority
+        .load_export_inventory(&duplicate, Some(compilation))
+        .await
+        .unwrap();
+    assert_eq!(compilation.stats.compiled, 2);
+    assert_eq!(compilation.stats.reused, 1);
+    assert_eq!(third.package_identities()["export-fixture"], new_identity);
+    drop((third, updated));
+
+    installation::append_inventory_file(
+        Path::new(state.config.plugin_inventory_file.as_ref().unwrap()),
+        "equal-bytes",
+        &duplicate,
+    )
+    .await
+    .unwrap();
+    let response = export(&state, Some("single"), 0).await;
+    assert_eq!(
+        response["descriptor"]["inventories"]["equal-bytes"]["packages"]["export-fixture"],
+        serde_json::to_value(new_identity).unwrap()
+    );
+
+    // These exact bytes are already cached, but the old grant must still fail.
+    duplicate.grants = previous_grants;
+    assert!(matches!(
+        authority
+            .load_export_inventory(&duplicate, Some(compilation))
+            .await,
+        Err(AppError::Forbidden)
+    ));
+}
+
 #[cfg(feature = "plugin-distribution")]
 #[tokio::test]
 async fn descriptor_export_single_package_source_matches_strict_container_target() {

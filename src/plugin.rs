@@ -818,6 +818,14 @@ impl PluginRuntime {
         root: Option<&str>,
         database: Option<Database>,
     ) -> Result<Self, AppError> {
+        Self::load_packages(root, database, None)
+    }
+
+    fn load_packages(
+        root: Option<&str>,
+        database: Option<Database>,
+        mut compilation: Option<&mut DescriptorCompilation>,
+    ) -> Result<Self, AppError> {
         let Some(root) = root else {
             return Ok(Self::default());
         };
@@ -828,24 +836,16 @@ impl PluginRuntime {
             ));
         }
 
-        let mut engine_config = WasmtimeConfig::new();
-        engine_config.wasm_component_model(true);
-        engine_config.consume_fuel(true);
-        engine_config.epoch_interruption(true);
-        let engine = Engine::new(&engine_config)
-            .map_err(|_| plugin_runtime_failure("engine_initialization"))?;
-        let epoch_engine = engine.clone();
-        let epoch_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(PLUGIN_EPOCH_TICK);
-            loop {
-                interval.tick().await;
-                epoch_engine.increment_epoch();
-            }
-        });
+        let engine = match compilation.as_deref() {
+            Some(compilation) => compilation.engine.clone(),
+            None => plugin_engine()?,
+        };
         #[cfg(feature = "experimental-plugin-revisions")]
-        let epoch_task = Arc::new(EpochTask(epoch_task));
+        let epoch_task = compilation
+            .is_none()
+            .then(|| Arc::new(EpochTask(spawn_plugin_epoch_timer(&engine))));
         #[cfg(not(feature = "experimental-plugin-revisions"))]
-        drop(epoch_task); // Preserve the default loader's detached epoch timer.
+        drop(spawn_plugin_epoch_timer(&engine)); // Preserve the default loader's detached epoch timer.
         let http = database
             .as_ref()
             .map(|database| database.http_clients.clone())
@@ -898,14 +898,13 @@ impl PluginRuntime {
                     .as_ref()
                     .map(|bytes| format!("sha256:{:x}", Sha256::digest(bytes)));
                 // Compile exactly the bytes that were hashed, never reopen a path.
-                let component = component_bytes
-                    .as_ref()
-                    .map(|bytes| {
-                        Component::new(&engine, bytes).map_err(|_| {
-                            AppError::BadRequest("plugin component cannot be compiled".into())
-                        })
-                    })
-                    .transpose()?;
+                let component = match (component_bytes, component_sha256.as_deref()) {
+                    (Some(bytes), Some(digest)) => Some(match compilation.as_deref_mut() {
+                        Some(compilation) => compilation.compile(digest, bytes)?,
+                        None => compile_plugin_component(&engine, &bytes)?,
+                    }),
+                    _ => None,
+                };
                 (component, component_sha256)
             };
             let routing_fingerprint = plugin_configuration_schema_digest(&serde_json::json!({
@@ -1038,8 +1037,17 @@ impl PluginRuntime {
             execution_timeout: PLUGIN_EXECUTION_TIMEOUT,
             fuel: PLUGIN_FUEL,
             #[cfg(feature = "experimental-plugin-revisions")]
-            _epoch_task: Some(epoch_task),
+            _epoch_task: epoch_task,
         })
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    fn load_for_descriptor(
+        root: &str,
+        database: Database,
+        compilation: &mut DescriptorCompilation,
+    ) -> Result<Self, AppError> {
+        Self::load_packages(Some(root), Some(database), Some(compilation))
     }
 
     pub fn provider_types(&self) -> Vec<ProviderType> {
@@ -1903,6 +1911,105 @@ fn validate_plugin_http_headers(
         validated.push((name, value));
     }
     Ok(validated)
+}
+
+fn plugin_engine() -> Result<Engine, AppError> {
+    let mut config = WasmtimeConfig::new();
+    config.wasm_component_model(true);
+    config.consume_fuel(true);
+    config.epoch_interruption(true);
+    Engine::new(&config).map_err(|_| plugin_runtime_failure("engine_initialization"))
+}
+
+fn spawn_plugin_epoch_timer(engine: &Engine) -> tokio::task::JoinHandle<()> {
+    let engine = engine.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(PLUGIN_EPOCH_TICK);
+        loop {
+            interval.tick().await;
+            engine.increment_epoch();
+        }
+    })
+}
+
+fn compile_plugin_component(engine: &Engine, bytes: &[u8]) -> Result<Component, AppError> {
+    Component::new(engine, bytes)
+        .map_err(|_| AppError::BadRequest("plugin component cannot be compiled".into()))
+}
+
+/// Only descriptor generation uses this pool. No guest runs on this engine.
+struct DescriptorCompilation {
+    engine: Engine,
+    entries: BTreeMap<String, CachedDescriptorComponent>,
+    retained_bytes: usize,
+    stats: DescriptorCompilationStats,
+}
+
+struct CachedDescriptorComponent {
+    bytes: Vec<u8>,
+    component: Component,
+    _retention: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DescriptorCompilationStats {
+    compiled: usize,
+    reused: usize,
+    compile_time: Duration,
+}
+
+impl DescriptorCompilation {
+    #[cfg(feature = "experimental-plugin-revisions")]
+    fn new() -> Result<Self, AppError> {
+        Ok(Self {
+            engine: plugin_engine()?,
+            entries: BTreeMap::new(),
+            retained_bytes: 0,
+            stats: DescriptorCompilationStats::default(),
+        })
+    }
+
+    fn compile(&mut self, digest: &str, bytes: Vec<u8>) -> Result<Component, AppError> {
+        const MAX_ENTRIES: usize = 16;
+        const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
+
+        // A shared byte budget bounds retention even while competing exports
+        // each wait for their next inventory's existing compilation permit.
+        static RETENTION: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_RETAINED_BYTES)));
+
+        if let Some(previous) = self.entries.get(digest)
+            && previous.bytes == bytes
+        {
+            self.stats.reused += 1;
+            return Ok(previous.component.clone());
+        }
+        let started = Instant::now();
+        let component = compile_plugin_component(&self.engine, &bytes);
+        self.stats.compile_time += started.elapsed();
+        self.stats.compiled += 1;
+        let component = component?;
+        let image = component.image_range();
+        let cost = bytes
+            .capacity()
+            .saturating_add(image.end.addr() - image.start.addr());
+        if self.entries.len() < MAX_ENTRIES
+            && cost <= MAX_RETAINED_BYTES.saturating_sub(self.retained_bytes)
+            && !self.entries.contains_key(digest)
+            && let Ok(retention) = RETENTION.clone().try_acquire_many_owned(cost as u32)
+        {
+            self.retained_bytes += cost;
+            self.entries.insert(
+                digest.to_owned(),
+                CachedDescriptorComponent {
+                    bytes,
+                    component: component.clone(),
+                    _retention: retention,
+                },
+            );
+        }
+        Ok(component)
+    }
 }
 
 fn epoch_deadline_ticks(timeout: Duration) -> u64 {

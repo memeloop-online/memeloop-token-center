@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     path::{Component, Path},
     sync::{Arc, LazyLock},
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use super::{
 };
 use crate::{
     error::AppError,
-    plugin::{PluginRuntime, lifecycle, plugin_configuration_schema_digest},
+    plugin::{DescriptorCompilation, PluginRuntime, lifecycle, plugin_configuration_schema_digest},
     provider::ProviderCatalog,
 };
 
@@ -88,9 +89,12 @@ impl ApplicationPlugins {
             return Err(AppError::Forbidden);
         }
         let mut inventories = BTreeMap::new();
+        let mut compilation = None;
         for (inventory_id, source) in &inventory {
             validate_inventory_id(inventory_id)?;
-            let runtime = self.load_export_inventory(source).await?;
+            let (runtime, next_compilation) =
+                self.load_export_inventory(source, compilation).await?;
+            compilation = Some(next_compilation);
             let mut providers = ProviderCatalog::builtins();
             providers.extend(runtime.provider_types())?;
             let identity_digest = plugin_configuration_schema_digest(&serde_json::json!({
@@ -114,6 +118,15 @@ impl ApplicationPlugins {
                     identity_digest,
                     contract_digest,
                 },
+            );
+        }
+        if let Some(compilation) = compilation {
+            tracing::debug!(
+                retained_unique_components = compilation.entries.len(),
+                compiled_components = compilation.stats.compiled,
+                reused_components = compilation.stats.reused,
+                retained_bytes = compilation.retained_bytes,
+                "plugin descriptor export component reuse"
             );
         }
         let descriptor = PluginInventoryDescriptor {
@@ -183,18 +196,29 @@ impl ApplicationPlugins {
     async fn load_export_inventory(
         &self,
         entry: &PreinstalledInventory,
-    ) -> Result<PluginRuntime, AppError> {
+        compilation: Option<DescriptorCompilation>,
+    ) -> Result<(PluginRuntime, DescriptorCompilation), AppError> {
         let entry = entry.clone();
         if !entry.root.is_absolute() {
             return Err(AppError::Forbidden);
         }
         let db = self.db.clone();
+        let admission_started = Instant::now();
         let permit = tokio::time::timeout(ADMISSION_WAIT, EXPORT_PERMITS.clone().acquire_owned())
             .await
-            .map_err(|_| AppError::capacity_error("plugin_export_capacity"))?
+            .map_err(|_| {
+                tracing::warn!(
+                    phase = "admission_timeout",
+                    queue_ms = admission_started.elapsed().as_millis() as u64,
+                    "plugin descriptor export capacity"
+                );
+                AppError::capacity_error("plugin_export_capacity")
+            })?
             .map_err(|_| AppError::internal("descriptor_export_load_export_inventory_1"))?;
         #[cfg(test)]
         let gate = self.compile_gate.lock().unwrap().take();
+        let admission_ms = admission_started.elapsed().as_millis() as u64;
+        let dispatched = Instant::now();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             #[cfg(test)]
@@ -204,19 +228,49 @@ impl ApplicationPlugins {
                     .recv()
                     .map_err(|_| AppError::internal("descriptor_export_load_export_inventory_2"))?;
             }
-            let metadata = std::fs::symlink_metadata(&entry.root)
-                .map_err(|_| AppError::internal("descriptor_export_load_export_inventory_3"))?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(AppError::Forbidden);
-            }
-            let root = entry.root.to_str().ok_or(AppError::Forbidden)?;
-            let runtime = PluginRuntime::load(Some(root), db).map_err(|_| AppError::Forbidden)?;
-            lifecycle::validate_grants(&runtime, &entry.grants)?;
-            Ok::<_, AppError>(runtime)
+            let worker_queue_ms = dispatched.elapsed().as_millis() as u64;
+            let started = Instant::now();
+            let mut compilation = match compilation {
+                Some(compilation) => compilation,
+                None => DescriptorCompilation::new().map_err(|_| AppError::Forbidden)?,
+            };
+            let previous = compilation.stats;
+            let runtime = (|| {
+                let metadata = std::fs::symlink_metadata(&entry.root)
+                    .map_err(|_| AppError::internal("descriptor_export_load_export_inventory_3"))?;
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err(AppError::Forbidden);
+                }
+                let root = entry.root.to_str().ok_or(AppError::Forbidden)?;
+                let runtime = PluginRuntime::load_for_descriptor(root, db, &mut compilation)
+                    .map_err(|_| AppError::Forbidden)?;
+                lifecycle::validate_grants(&runtime, &entry.grants)?;
+                Ok(runtime)
+            })();
+            let compile_time = compilation.stats.compile_time - previous.compile_time;
+            tracing::debug!(
+                admission_ms,
+                worker_queue_ms,
+                read_verify_ms = started.elapsed().saturating_sub(compile_time).as_millis() as u64,
+                compile_ms = compile_time.as_millis() as u64,
+                compiled_components = compilation.stats.compiled - previous.compiled,
+                reused_components = compilation.stats.reused - previous.reused,
+                verified = runtime.is_ok(),
+                "plugin descriptor export inventory load"
+            );
+            runtime.map(|runtime| (runtime, compilation))
         });
         tokio::time::timeout(COMPILATION_DEADLINE, task)
             .await
-            .map_err(|_| AppError::capacity_error("plugin_export_capacity"))?
+            .map_err(|_| {
+                tracing::warn!(
+                    phase = "load_timeout",
+                    admission_ms,
+                    load_ms = dispatched.elapsed().as_millis() as u64,
+                    "plugin descriptor export capacity"
+                );
+                AppError::capacity_error("plugin_export_capacity")
+            })?
             .map_err(|_| AppError::internal("descriptor_export_load_export_inventory_4"))?
     }
 }
