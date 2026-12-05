@@ -165,8 +165,12 @@ async fn late_request_capture_retires_source_metadata_without_rebinding_after_co
     store.resume_writes_for_test(archive.clone());
     release.send(()).unwrap();
     assert!(source.upload_outcome().await);
+    let residency = &source.shared.residency;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while budget.snapshot().0 != 0 {
+        while !residency.durable_settled.load(Ordering::Acquire)
+            || residency.metadata.lock().unwrap().is_some()
+            || budget.snapshot().0 != REQUEST_SPOOL_CHUNK_BYTES
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -182,7 +186,22 @@ async fn late_request_capture_retires_source_metadata_without_rebinding_after_co
         );
     });
     assert!(database.try_request_source_completion().is_none());
+    // The parser independently owns one quantum until its consumer takes it.
+    let parse_memory = budget.reservation();
+    let parsed = source
+        .take_captured_json(&parse_memory, body.len(), 0)
+        .expect("durable handoff must preserve an unconsumed parse")
+        .unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    );
+    assert_eq!(budget.snapshot().0, REQUEST_SPOOL_CHUNK_BYTES);
+    drop(parsed);
+    drop(parse_memory);
+    assert_eq!(budget.snapshot().0, 0);
     assert_eq!(source.read_all().await.unwrap(), body);
+    assert_eq!(budget.snapshot().0, 0);
     drop(completion_slots);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
