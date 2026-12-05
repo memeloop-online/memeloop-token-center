@@ -339,7 +339,8 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
     const postgres = Math.max(...migrationVersions('common'), ...migrationVersions('postgres'));
     assert.equal(sqlite, postgres);
     has('default', `memeloop.io/schema-generation: "v${sqlite}"`);
-    count('default', 'image: "ghcr.io/memeloop-online/memeloop-token-center:v0.1.3"', 4);
+    const chartAppVersion = parseAllDocuments(read('charts/memeloop-token-center/Chart.yaml'))[0]!.toJSON().appVersion;
+    count('default', `image: "ghcr.io/memeloop-online/memeloop-token-center:v${chartAppVersion}"`, 4);
     count('digest', `image: "ghcr.io/memeloop-online/memeloop-token-center@${reviewed}"`, 4); lacks('digest', 'must-not-render');
     for (const deployment of parseAllDocuments(output.retainedWorker!).map(document => document.toJSON() as RuntimeDeployment).filter(document => document?.kind === 'Deployment')) {
       const role = deployment.spec.template.metadata.labels['app.kubernetes.io/component'];
