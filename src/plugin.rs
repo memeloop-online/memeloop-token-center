@@ -1941,7 +1941,8 @@ fn compile_plugin_component(engine: &Engine, bytes: &[u8]) -> Result<Component, 
 struct DescriptorCompilation {
     engine: Engine,
     entries: BTreeMap<String, CachedDescriptorComponent>,
-    retained_bytes: usize,
+    charged_retained_bytes: usize,
+    retention: Arc<tokio::sync::Semaphore>,
     stats: DescriptorCompilationStats,
 }
 
@@ -1960,24 +1961,18 @@ struct DescriptorCompilationStats {
 
 impl DescriptorCompilation {
     #[cfg(feature = "experimental-plugin-revisions")]
-    fn new() -> Result<Self, AppError> {
+    fn new(retention: Arc<tokio::sync::Semaphore>) -> Result<Self, AppError> {
         Ok(Self {
             engine: plugin_engine()?,
             entries: BTreeMap::new(),
-            retained_bytes: 0,
+            charged_retained_bytes: 0,
+            retention,
             stats: DescriptorCompilationStats::default(),
         })
     }
 
     fn compile(&mut self, digest: &str, bytes: Vec<u8>) -> Result<Component, AppError> {
         const MAX_ENTRIES: usize = 16;
-        const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
-
-        // A shared byte budget bounds retention even while competing exports
-        // each wait for their next inventory's existing compilation permit.
-        static RETENTION: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-            std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_RETAINED_BYTES)));
-
         if let Some(previous) = self.entries.get(digest)
             && previous.bytes == bytes
         {
@@ -1994,11 +1989,11 @@ impl DescriptorCompilation {
             .capacity()
             .saturating_add(image.end.addr() - image.start.addr());
         if self.entries.len() < MAX_ENTRIES
-            && cost <= MAX_RETAINED_BYTES.saturating_sub(self.retained_bytes)
             && !self.entries.contains_key(digest)
-            && let Ok(retention) = RETENTION.clone().try_acquire_many_owned(cost as u32)
+            && let Ok(cost) = u32::try_from(cost)
+            && let Ok(retention) = self.retention.clone().try_acquire_many_owned(cost)
         {
-            self.retained_bytes += cost;
+            self.charged_retained_bytes += cost as usize;
             self.entries.insert(
                 digest.to_owned(),
                 CachedDescriptorComponent {
