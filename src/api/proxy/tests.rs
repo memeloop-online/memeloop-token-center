@@ -2957,10 +2957,9 @@ async fn send_codex_route_to_endpoint(
         .unwrap();
     codex_transport::with_test_endpoint(
         endpoint,
-        router_for_role(fixture.state.clone(), RuntimeRole::Gateway).oneshot(request),
+        send_proxy_test_request(fixture.state.clone(), request),
     )
     .await
-    .unwrap()
 }
 
 async fn truncated_sse_upstream_endpoint(
