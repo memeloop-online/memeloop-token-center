@@ -245,7 +245,7 @@ async fn cancelled_descriptor_export_holds_reuse_slot_until_blocking_load_exits(
     let (_directory, state) = fixture().await;
     register_empty(&state, "empty").await;
     let authority = state.application_plugins.as_ref().unwrap().clone();
-    let source = authority.inventory.read().await["empty"].clone();
+    let source = authority.read_export_inventory().await.unwrap()["empty"].clone();
     let slots = Arc::new(Semaphore::new(1));
     let budget = Arc::new(Semaphore::new(0));
     let context = ExportCompilation::try_reserve(&slots, &budget);
