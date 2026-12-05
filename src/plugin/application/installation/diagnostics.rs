@@ -5,6 +5,11 @@ use std::time::Instant;
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
     Attempt,
+    AttemptWindow,
+    PrepareWindow,
+    PackageWindow,
+    ReviewWindow,
+    ReviewFinalize,
     StoragePrepare,
     InstallerDownloadVerify,
     CheckpointRead,
@@ -22,6 +27,11 @@ impl Phase {
     fn name(self) -> &'static str {
         match self {
             Self::Attempt => "attempt",
+            Self::AttemptWindow => "attempt_window",
+            Self::PrepareWindow => "prepare_window",
+            Self::PackageWindow => "package_window",
+            Self::ReviewWindow => "review_window",
+            Self::ReviewFinalize => "review_finalize",
             Self::StoragePrepare => "storage_prepare",
             Self::InstallerDownloadVerify => "installer_download_verify",
             Self::CheckpointRead => "checkpoint_read",
@@ -34,6 +44,49 @@ impl Phase {
             Self::LeaseRenew => "lease_renew",
             Self::FinishDb => "finish_db",
         }
+    }
+}
+
+pub(super) enum Checkpoint {
+    Reused,
+    Mismatch,
+    Computed,
+    Persisted,
+}
+
+pub(super) fn checkpoint(outcome: Checkpoint, completed_packages: usize) {
+    let checkpoint_outcome = match outcome {
+        Checkpoint::Reused => "reused",
+        Checkpoint::Mismatch => "mismatch",
+        Checkpoint::Computed => "computed",
+        Checkpoint::Persisted => "persisted",
+    };
+    tracing::info!(
+        checkpoint_outcome,
+        completed_packages,
+        "plugin installation checkpoint"
+    );
+}
+
+// A timeout/transport failure cannot prove whether COMMIT was acknowledged.
+// Only a typed stale owner or explicit database rejection is conclusive.
+pub(super) fn finish_failure(error: &AppError) -> &'static str {
+    match error {
+        AppError::Conflict(_) => "stale_attempt",
+        AppError::DatabaseUnavailable(crate::error::DatabaseFailure::StorageFull) => {
+            "database_failed"
+        }
+        AppError::Internal {
+            code: "database_operation_failed",
+            facts,
+        } if matches!(
+            facts.kind,
+            Some("database" | "query_cancelled" | "lock_unavailable" | "database_busy")
+        ) =>
+        {
+            "database_failed"
+        }
+        _ => "result_unconfirmed",
     }
 }
 
@@ -100,7 +153,7 @@ pub(super) async fn observe<T>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::{
         io::Write,
@@ -124,6 +177,41 @@ mod tests {
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
         }
+    }
+
+    pub(crate) fn capture() -> (impl tracing::Subscriber + Send + Sync, Arc<Mutex<Vec<u8>>>) {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Capture(bytes.clone()))
+            .finish();
+        (subscriber, bytes)
+    }
+
+    #[test]
+    fn finish_distinguishes_stale_database_rejection_and_unconfirmed_commit() {
+        assert_eq!(
+            finish_failure(&AppError::Conflict("private".into())),
+            "stale_attempt"
+        );
+        assert_eq!(
+            finish_failure(&AppError::internal_kind(
+                "database_operation_failed",
+                "database"
+            )),
+            "database_failed"
+        );
+        assert_eq!(
+            finish_failure(&AppError::internal_kind("database_operation_failed", "io")),
+            "result_unconfirmed"
+        );
+        assert_eq!(
+            finish_failure(&AppError::DatabaseUnavailable(
+                crate::error::DatabaseFailure::Unavailable
+            )),
+            "result_unconfirmed"
+        );
     }
 
     #[test]
@@ -154,6 +242,14 @@ mod tests {
                     "private-path credential upstream-response manifest client-controlled".into(),
                 )));
             }
+            for outcome in [
+                Checkpoint::Reused,
+                Checkpoint::Mismatch,
+                Checkpoint::Computed,
+                Checkpoint::Persisted,
+            ] {
+                checkpoint(outcome, 1);
+            }
             Observation::start(Phase::FinishDb).result(&Ok::<(), AppError>(()));
             Observation::start(Phase::FinishDb).deadline();
             drop(Observation::start(Phase::InstallerDownloadVerify));
@@ -164,6 +260,10 @@ mod tests {
         assert_eq!(output.matches("elapsed_ms=").count(), 15);
         assert_eq!(output.matches("category=\"conflict\"").count(), 12);
         for expected in [
+            "checkpoint_outcome=\"reused\"",
+            "checkpoint_outcome=\"mismatch\"",
+            "checkpoint_outcome=\"computed\"",
+            "checkpoint_outcome=\"persisted\"",
             "outcome=\"success\"",
             "outcome=\"failure\"",
             "outcome=\"timeout\"",
@@ -183,5 +283,40 @@ mod tests {
         ] {
             assert!(!output.contains(private));
         }
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use tracing::instrument::WithSubscriber;
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_review_window_reports_deadline_and_drops_owned_phase() {
+        let (subscriber, bytes) = super::tests::capture();
+        let result = super::super::bounded_install_phase(
+            Phase::ReviewWindow,
+            super::super::STORAGE_DEADLINE,
+            observe(
+                Phase::RuntimeLoad,
+                std::future::pending::<Result<(), AppError>>(),
+            ),
+        )
+        .with_subscriber(subscriber)
+        .await;
+        assert!(matches!(result, Err(AppError::Capacity { .. })));
+        let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains("phase=\"review_window\"")
+                    && line.contains("outcome=\"timeout\""))
+        );
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains("phase=\"runtime_load\"")
+                    && line.contains("outcome=\"cancelled\""))
+        );
     }
 }

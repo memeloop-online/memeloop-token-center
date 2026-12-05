@@ -2,9 +2,10 @@
 //! review receipt, never filesystem paths, registry credentials or signing keys.
 use super::*;
 mod diagnostics;
-use diagnostics::{Observation, Phase, observe};
+use diagnostics::{Checkpoint, Observation, Phase, checkpoint, finish_failure, observe};
 use std::{collections::BTreeSet, process::Stdio};
 use tokio::io::AsyncReadExt;
+use tracing::Instrument;
 
 // A complete inventory can contain sixteen packages. Each package can contain
 // 64 layers plus config/manifest and up to eight signature-key attempts. Bound
@@ -474,44 +475,49 @@ impl ApplicationPlugins {
             let authority = self.clone();
             let id = record.id.clone();
             let attempt_id = record.attempt_id.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let attempt_deadline =
-                    PACKAGE_DEADLINE * input.packages.len() as u32 + STORAGE_DEADLINE * 2;
-                let mut attempt = Observation::start(Phase::Attempt);
-                let work = bounded_install_phase(
-                    attempt_deadline,
-                    authority.perform_install(&id, &attempt_id, &input, &policy),
-                );
-                let result = authority
-                    .with_installation_lease(&id, &attempt_id, work)
+            let span = tracing::info_span!("plugin_installation", attempt_id = %attempt_id, package_count = input.packages.len(), completed_packages = record.completed_packages);
+            tokio::spawn(
+                async move {
+                    let _permit = permit;
+                    let attempt_deadline =
+                        PACKAGE_DEADLINE * input.packages.len() as u32 + STORAGE_DEADLINE * 2;
+                    let mut attempt = Observation::start(Phase::Attempt);
+                    let work = bounded_install_phase(
+                        Phase::AttemptWindow,
+                        attempt_deadline,
+                        authority.perform_install(&id, &attempt_id, &input, &policy),
+                    );
+                    let result = authority
+                        .with_installation_lease(&id, &attempt_id, work)
+                        .await;
+                    attempt.result(&result);
+                    let review = result.ok();
+                    let mut finish = Observation::start(Phase::FinishDb);
+                    let finished = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        authority.db.finish_plugin_installation(
+                            &id,
+                            &attempt_id,
+                            review
+                                .as_ref()
+                                .map(|(digest, value)| (digest.as_str(), value)),
+                        ),
+                    )
                     .await;
-                attempt.result(&result);
-                let review = result.ok();
-                let mut finish = Observation::start(Phase::FinishDb);
-                let finished = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    authority.db.finish_plugin_installation(
-                        &id,
-                        &attempt_id,
-                        review
-                            .as_ref()
-                            .map(|(digest, value)| (digest.as_str(), value)),
-                    ),
-                )
-                .await;
-                let finish_outcome = match &finished {
-                    Ok(Ok(())) if review.is_some() => "review_ready",
-                    Ok(Ok(())) => "failed_recorded",
-                    Ok(Err(_)) => "database_failed",
-                    Err(_) => "database_timeout",
-                };
-                tracing::info!(finish_outcome, "plugin installation finish");
-                match finished {
-                    Ok(result) => finish.result(&result),
-                    Err(_) => finish.deadline(),
+                    let finish_outcome = match &finished {
+                        Ok(Ok(())) if review.is_some() => "review_ready",
+                        Ok(Ok(())) => "failed_recorded",
+                        Ok(Err(error)) => finish_failure(error),
+                        Err(_) => "result_unconfirmed",
+                    };
+                    tracing::info!(finish_outcome, "plugin installation finish");
+                    match finished {
+                        Ok(result) => finish.result(&result),
+                        Err(_) => finish.deadline(),
+                    }
                 }
-            });
+                .instrument(span),
+            );
         }
         Ok(record)
     }
@@ -533,7 +539,7 @@ impl ApplicationPlugins {
             .await?;
         let (trust, mut checkpoints) = observe(
             Phase::StoragePrepare,
-            bounded_install_phase(STORAGE_DEADLINE, async {
+            bounded_install_phase(Phase::PrepareWindow, STORAGE_DEADLINE, async {
                 let trust = trust_digest(policy).await?;
                 tokio::fs::create_dir_all(&policy.plugin_root)
                     .await
@@ -572,15 +578,24 @@ impl ApplicationPlugins {
             .await?;
         }
         for reference in &input.packages {
-            bounded_install_phase(PACKAGE_DEADLINE, async {
-                if let Some(checkpoint) = checkpoints.get(reference)
-                    && observe(
+            bounded_install_phase(Phase::PackageWindow, PACKAGE_DEADLINE, async {
+                if let Some(saved) = checkpoints.get(reference) {
+                    let matches = observe(
                         Phase::CheckpointRead,
-                        checkpoint_matches(&inventory_root, reference, &trust, checkpoint),
+                        checkpoint_matches(&inventory_root, reference, &trust, saved),
                     )
-                    .await?
-                {
-                    return Ok(());
+                    .await?;
+                    checkpoint(
+                        if matches {
+                            Checkpoint::Reused
+                        } else {
+                            Checkpoint::Mismatch
+                        },
+                        checkpoints.len(),
+                    );
+                    if matches {
+                        return Ok(());
+                    }
                 }
                 observe(Phase::InstallerDownloadVerify, async {
                     let mut command = crate::plugin_runtime_companions::plugin_installer_command()
@@ -663,23 +678,25 @@ impl ApplicationPlugins {
                     Ok(())
                 })
                 .await?;
-                let checkpoint = observe(
+                let computed = observe(
                     Phase::CheckpointRead,
                     package_checkpoint(&inventory_root, reference, &trust),
                 )
                 .await?;
-                checkpoints.insert(reference.clone(), checkpoint);
+                checkpoint(Checkpoint::Computed, checkpoints.len());
+                checkpoints.insert(reference.clone(), computed);
                 observe(
                     Phase::CheckpointWrite,
                     self.db
                         .checkpoint_plugin_installation(operation_id, attempt_id, &checkpoints),
                 )
                 .await?;
+                checkpoint(Checkpoint::Persisted, checkpoints.len());
                 Ok(())
             })
             .await?;
         }
-        bounded_install_phase(STORAGE_DEADLINE, async {
+        bounded_install_phase(Phase::ReviewWindow, STORAGE_DEADLINE, async {
             // Install into this fresh attempt before copying the base. Only IDs
             // from successfully signature-verified packages may replace grants;
             // release metadata and the requested repository name are not IDs.
@@ -720,16 +737,19 @@ impl ApplicationPlugins {
                 )
                 .await?;
             }
-            let digest = review_digest(&runtime, &trust)?;
-            let review = json!({"plugins":runtime.manifests()});
-            if serde_json::to_vec(&review)
-                .map_err(|_| AppError::internal("installation_site_2"))?
-                .len()
-                > 4 * 1024 * 1024
-            {
-                return Err(AppError::Forbidden);
-            }
-            Ok((digest, review))
+            observe(Phase::ReviewFinalize, async {
+                let digest = review_digest(&runtime, &trust)?;
+                let review = json!({"plugins":runtime.manifests()});
+                if serde_json::to_vec(&review)
+                    .map_err(|_| AppError::internal("installation_site_2"))?
+                    .len()
+                    > 4 * 1024 * 1024
+                {
+                    return Err(AppError::Forbidden);
+                }
+                Ok((digest, review))
+            })
+            .await
         })
         .await
     }
@@ -1015,12 +1035,21 @@ fn allow_missing_plugin_root<T>(result: std::io::Result<T>) -> Result<Option<T>,
 }
 
 async fn bounded_install_phase<T>(
+    window: Phase,
     deadline: Duration,
     work: impl std::future::Future<Output = Result<T, AppError>>,
 ) -> Result<T, AppError> {
-    tokio::time::timeout(deadline, work)
-        .await
-        .map_err(|_| AppError::capacity_error("plugin_installation_capacity"))?
+    let mut observation = Observation::start(window);
+    match tokio::time::timeout(deadline, work).await {
+        Ok(result) => {
+            observation.result(&result);
+            result
+        }
+        Err(_) => {
+            observation.deadline();
+            Err(AppError::capacity_error("plugin_installation_capacity"))
+        }
+    }
 }
 
 async fn run_with_lease<T, R: std::future::Future<Output = Result<(), AppError>>>(
@@ -1990,6 +2019,10 @@ while [ "$#" -gt 0 ]; do
 done
 source=${reference%@sha256:*}
 digest=${reference##*@}
+# Controlled failure used by the lifecycle entrypoint assertions below.
+case "$digest" in
+    sha256:bbbb*) printf '%s\n' 'private-lifecycle-sentinel /secret/path credential upstream-response' >&2; exit 91 ;;
+esac
 name=${source##*/}
 printf '%s\n%s\n%s\n' "$reference" "$identity" "$issuer" >> "$root/worker-arguments"
 package="$root/mtc-attempt-$attempt/$name"
@@ -2083,6 +2116,88 @@ printf '{"format_version":1,"source":"%s","digest":"%s","signature_policy":"cosi
                 .completed_packages,
             2
         );
+        state
+            .db
+            .finish_plugin_installation(&record.id, &record.attempt_id, None)
+            .await
+            .unwrap();
+        let revision = state
+            .db
+            .optional_application_plugin_head()
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let (subscriber, bytes) = diagnostics::tests::capture();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let source = policy.allowed_sources.iter().next().unwrap();
+        let bad = format!("{source}@sha256:{}", "b".repeat(64));
+        let good = format!("{source}@sha256:{}", "a".repeat(64));
+        let mut attempts = Vec::new();
+        for (expected_complete, packages) in [(0, vec![bad.clone()]), (1, vec![good, bad])] {
+            let record = authority
+                .install(
+                    InstallPluginRequest {
+                        inventory_id: format!("diagnostic-{expected_complete}"),
+                        packages,
+                        release_resolution_id: None,
+                        release_descriptor_sha256: None,
+                        network: None,
+                    },
+                    &format!("diagnostic-key-{expected_complete}"),
+                    "bootstrap",
+                )
+                .await
+                .unwrap();
+            let terminal = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let terminal = state.db.plugin_installation(&record.id).await.unwrap();
+                    if terminal.status != "installing" {
+                        break terminal;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(terminal.status, "failed");
+            assert_eq!(terminal.completed_packages, expected_complete);
+            attempts.push(terminal.attempt_id);
+        }
+        assert_ne!(attempts[0], attempts[1]);
+        assert_eq!(
+            state
+                .db
+                .optional_application_plugin_head()
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            revision
+        );
+        let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        for attempt in attempts {
+            assert!(output.contains(&attempt));
+        }
+        assert_eq!(
+            output.matches("finish_outcome=\"failed_recorded\"").count(),
+            2
+        );
+        assert!(output.contains("checkpoint_outcome=\"computed\""));
+        assert!(output.contains("checkpoint_outcome=\"persisted\" completed_packages=1"));
+        for secret in [
+            "private-lifecycle-sentinel",
+            "/secret/path",
+            "credential",
+            "upstream-response",
+            "ghcr.io/example",
+            "diagnostic-key",
+        ] {
+            assert!(
+                !output.contains(secret),
+                "private installation input reached lifecycle logs"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2842,13 +2957,11 @@ printf '{"format_version":1,"source":"%s","digest":"%s","signature_policy":"cosi
                 .unwrap()
                 .contains(&new.attempt_id)
         );
-        assert!(
-            state
-                .db
-                .renew_plugin_installation(&old.id, &old.attempt_id)
-                .await
-                .is_err()
-        );
+        let lease = run_with_lease(std::future::pending::<Result<(), AppError>>(), || {
+            state.db.renew_plugin_installation(&old.id, &old.attempt_id)
+        })
+        .await;
+        assert!(lease.is_err());
         assert!(
             state
                 .db
@@ -3623,7 +3736,7 @@ printf '{"format_version":1,"source":"%s","digest":"%s","signature_policy":"cosi
         let renewals = AtomicUsize::new(0);
         // This represents a successful installer followed by a checkpoint
         // read/DB write that never resolves, not a pending subprocess.
-        let package = bounded_install_phase(PACKAGE_DEADLINE, async {
+        let package = bounded_install_phase(Phase::PackageWindow, PACKAGE_DEADLINE, async {
             std::future::ready(Ok::<(), AppError>(())).await?;
             std::future::pending::<Result<(), AppError>>().await
         });
@@ -3639,6 +3752,7 @@ printf '{"format_version":1,"source":"%s","digest":"%s","signature_policy":"cosi
         assert_eq!(renewals.load(Ordering::SeqCst), stopped);
         assert!(
             bounded_install_phase(
+                Phase::ReviewWindow,
                 STORAGE_DEADLINE,
                 std::future::pending::<Result<(), AppError>>()
             )
@@ -3669,6 +3783,7 @@ printf '{"format_version":1,"source":"%s","digest":"%s","signature_policy":"cosi
                 &old.id,
                 &old.attempt_id,
                 bounded_install_phase(
+                    Phase::PrepareWindow,
                     Duration::from_millis(1),
                     std::future::pending::<Result<(), AppError>>(),
                 ),
