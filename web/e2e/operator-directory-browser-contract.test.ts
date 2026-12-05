@@ -152,7 +152,7 @@ test('session directory handoff reaches actual shell, module and tenant-scoped b
             context.diagnostic(`${scenario}: switched tenant component is ready`);
             assert.deepEqual(state.calls.filter(call => call.path.endsWith('/data/health')).map(call => call.tenant), ['alpha-1', 'north-1']);
             assert.equal(catalogCalls(state), 1, 'tenant selection does not reload a session-wide directory');
-            await Promise.all([page.waitForResponse('**/internal/v1/tenants'), page.evaluate(() => window.dispatchEvent(new Event('focus')))]);
+            await Promise.all([page.waitForResponse(response => new URL(response.url()).pathname === '/internal/v1/tenants'), page.evaluate(() => window.dispatchEvent(new Event('focus')))]);
             await painted(page);
             assert.equal(catalogCalls(state), 1, 'same-epoch validation does not reload directory');
             context.diagnostic(`${scenario}: verified core and tenant bridge; opening catalog`);
@@ -163,7 +163,7 @@ test('session directory handoff reaches actual shell, module and tenant-scoped b
             assert.equal(catalogCalls(state), 2);
             if (scenario === 'refresh-epoch-absent') {
               await page.getByRole('alert').filter({ hasText: 'The extension directory is unavailable.' }).waitFor();
-              assert.equal(state.calls.filter(call => call.path === '/operator/auth/session').length, 1, 'missing directory contract never revalidates identity');
+              assert.equal(state.calls.filter(call => call.path === '/operator/auth/session').length, 2, 'only initial discovery and the explicit focus revalidation occur; missing directory contract adds none');
               assert.equal(await page.getByRole('link', { name: 'Directory workspace 999', exact: true }).count(), 0);
               await page.getByRole('link', { name: 'Directory workspace 1', exact: true }).click();
               await page.getByTestId('directory-workspace').getByText('north-1:ready-1', { exact: true }).waitFor();
