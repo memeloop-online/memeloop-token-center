@@ -13,10 +13,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: dev-operator-authentik-build-${{ inputs.crate_layer_digest != '' && 'harbor' || 'crates-io' }}
+  group: control-0d5-image-inputs-${{ inputs.crate_layer_digest != '' && 'harbor' || 'crates-io' }}
   cancel-in-progress: true
 env:
-  REVISION: 326462ce89810fd587bc0ebd9ad38634f6817af2
+  REVISION: 0d5b8d932b9dfc1be8ad47de3e39588bc327445b
+  SOURCE_TREE: ae223225c807f8215f208f6d8a915069db1cd55f
 jobs:
   runtime:
     runs-on: k3s-staging-runner
@@ -30,6 +31,7 @@ jobs:
         run: |
           test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
           test "$(git rev-parse HEAD)" = "$REVISION"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
           rustc --version || true
           cargo --version || true
           docker version --format '{{.Client.Version}} {{.Server.Version}}' || true
@@ -110,6 +112,8 @@ jobs:
         with:
           node-version: 24.18.0
       - run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
           npm ci
           node tests/ops/check-openapi-contract.ts
       - working-directory: web
