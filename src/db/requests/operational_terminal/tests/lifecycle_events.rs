@@ -154,6 +154,7 @@ async fn lifecycle_events_contract(fixture: Fixture) {
         fixture.key.tenant_id,
         fixture.key.key_id,
         true,
+        false,
     )
     .await
     .unwrap();

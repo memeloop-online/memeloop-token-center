@@ -19,6 +19,31 @@ pub(super) fn terminal_claim_eligibility(
     )
 }
 
+pub(super) async fn try_fence_operational_events_in_transaction(
+    transaction: &mut Transaction<'_, Any>,
+    request_id: &str,
+) -> Result<bool, AppError> {
+    if transaction.as_mut().backend_name() == "PostgreSQL" {
+        let locked = sqlx::query("SELECT q.id FROM request_records q JOIN request_record_locators l ON l.id=q.id AND l.created_at=q.created_at AND l.tenant_id=q.tenant_id AND l.key_id=q.key_id WHERE l.id=$1 FOR UPDATE OF q SKIP LOCKED")
+            .bind(request_id).fetch_optional(&mut **transaction).await?;
+        if locked.is_none() {
+            let live: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM request_records q JOIN request_record_locators l ON l.id=q.id AND l.created_at=q.created_at AND l.tenant_id=q.tenant_id AND l.key_id=q.key_id WHERE l.id=$1",
+            ).bind(request_id).fetch_one(&mut **transaction).await?;
+            if live != 0 {
+                return Ok(false);
+            }
+        }
+    }
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1",
+    )
+    .bind(request_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    Ok(pending == 0)
+}
+
 pub(super) async fn enqueue_unknown_terminal_projection_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
@@ -84,9 +109,15 @@ impl Database {
         }
         let deferred = self.deferred_operational_events();
         let candidates = if deferred {
-            "SELECT id, created_at, tenant_id, key_id FROM request_records WHERE started_event_pending=1
+            "SELECT id, created_at, tenant_id, key_id FROM (
+                SELECT id, created_at, tenant_id, key_id FROM request_records
+                WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32
+             ) starts
              UNION
-             SELECT request_id, request_created_at, tenant_id, key_id FROM proxy_operational_terminals WHERE finished_event_pending=1
+             SELECT request_id, request_created_at, tenant_id, key_id FROM (
+                SELECT request_id, request_created_at, tenant_id, key_id FROM proxy_operational_terminals
+                WHERE finished_event_pending=1 ORDER BY request_created_at,request_id LIMIT 32
+             ) finishes
              ORDER BY created_at,id LIMIT 32"
         } else {
             "SELECT id,created_at,tenant_id,key_id FROM request_records WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32"
@@ -254,24 +285,12 @@ impl Database {
         let mut transaction = self.begin_write_transaction().await?;
         let request_id = request_id.to_string();
         let owner = lease_owner.to_string();
-        if self.deferred_operational_events() {
-            // The acceptance path locks the request before touching its outbox.
-            // Serialize here before acquiring the statistics or outbox lock.
-            if matches!(self.backend, DatabaseBackend::PostgreSql) {
-                sqlx::query("SELECT q.id FROM request_records q JOIN request_record_locators l ON l.id=q.id AND l.created_at=q.created_at AND l.tenant_id=q.tenant_id AND l.key_id=q.key_id WHERE l.id=$1 FOR UPDATE OF q")
-                    .bind(&request_id).fetch_optional(&mut *transaction).await?;
-            }
-            let pending: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1",
-            )
-            .bind(&request_id)
-            .fetch_one(&mut *transaction)
-            .await?;
-            if pending != 0 {
-                transaction.commit().await?;
-                self.release_terminal_projection_lease(&request_id, &owner).await?;
-                return Ok(false);
-            }
+        if self.deferred_operational_events()
+            && !try_fence_operational_events_in_transaction(&mut transaction, &request_id).await?
+        {
+            transaction.rollback().await?;
+            self.release_terminal_projection_lease(&request_id, &owner).await?;
+            return Ok(false);
         }
         timings.enter(ProjectionStage::StatsGate);
         lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
