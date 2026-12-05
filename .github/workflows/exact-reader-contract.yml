@@ -29,7 +29,7 @@ on:
           - next-release
           - admission-cancel
           - quota-outage
-          - e791-symbol-frames
+          - 9694-frame-size
           - conversation-812
           - projection-scheduler-987
           - legacy-archive-bound
@@ -911,7 +911,7 @@ jobs:
             grep -F '1 passed; 0 failed' /tmp/semantic-reader-scope.log
           done
   release-nine-contract:
-    if: github.ref == 'refs/heads/ci/e791-symbol-frames-20261205' && inputs.contract == 'e791-symbol-frames' && inputs.source_revision == 'e791b8fd1ae6242db1bc1e821c6c1858ceb6bc5b'
+    if: github.ref == 'refs/heads/ci/e791-symbol-frames-20261205' && inputs.contract == '9694-frame-size' && inputs.source_revision == '9694e7a348e3f7e018abf29a35b9a3f801893ead'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -993,8 +993,8 @@ jobs:
         run: |
           set -euo pipefail
           command -v gdb
-          test "$(git rev-parse HEAD)" = e791b8fd1ae6242db1bc1e821c6c1858ceb6bc5b
-          test "$(git rev-parse 'HEAD^{tree}')" = c7c8949ac3b7353225d8b2dd84ee4e88e8c526ec
+          test "$(git rev-parse HEAD)" = 9694e7a348e3f7e018abf29a35b9a3f801893ead
+          test "$(git rev-parse 'HEAD^{tree}')" = b167b65b2097bb786464f63b4ab21c46a64ace7f
           test -z "${RUST_MIN_STACK+x}"
           ulimit -c 0
           cargo test --locked --all-features --lib --no-run --message-format=json > "$RUNNER_TEMP/e791-build.jsonl"
@@ -1008,6 +1008,27 @@ jobs:
           listing=subprocess.check_output([elf,'--list','--exact',name],text=True)
           assert listing.splitlines().count(name+': test')==1
           commands=['set print frame-arguments none','set print entry-values no','set pagination off','set disable-randomization off','handle SIGSEGV stop print nopass','handle SIGABRT stop print nopass','run','bt 120']
+          frame_script="""import gdb,re
+          frame=gdb.newest_frame()
+          previous=None
+          for index in range(64):
+              if frame is None: break
+              try:
+                  sp=int(frame.read_register('sp'))
+                  print('SAFE_SP frame=%d function=%s sp=%d delta=%s' % (index,frame.name() or 'unknown',sp,'unknown' if previous is None else str(sp-previous)))
+                  previous=sp
+              except Exception:
+                  print('SAFE_SP frame=%d value=unknown' % index)
+              frame=frame.older()
+          try:
+              output=gdb.execute('disassemble',to_string=True)
+              for line in output.splitlines():
+                  if re.search(r'(sub|add|and).*%[er]sp|[sp]ub.*rsp|__rust_probestack',line):
+                      print('SAFE_ASM '+re.sub(r'0x[0-9a-fA-F]+','<address>',line))
+          except Exception:
+              print('SAFE_ASM unknown')
+          """
+          commands+=['python exec('+repr(frame_script)+')']
           args=['gdb','-nx','-batch']
           for command in commands: args+=['-ex',command]
           args+=['--args',elf,'--exact',name,'--nocapture','--test-threads=1']
@@ -1017,6 +1038,8 @@ jobs:
               print('diagnostic_result=timeout');raise SystemExit(1)
           lines=result.stdout.splitlines()
           signal=next((re.search(r'received signal (SIGSEGV|SIGABRT)',x).group(1) for x in lines if re.search(r'received signal (SIGSEGV|SIGABRT)',x)),None)
+          for line in lines:
+              if line.startswith(('SAFE_SP ','SAFE_ASM ')): print(line)
           safe=[]
           for line in lines:
               if re.match(r'^#\d+\s',line):
