@@ -280,11 +280,8 @@ impl ApplicationPlugins {
                     return Err(AppError::Forbidden);
                 }
                 let root = entry.root.to_str().ok_or(AppError::Forbidden)?;
-                let runtime = match compiler {
-                    Some(compiler) => PluginRuntime::load_for_descriptor(root, db, compiler),
-                    None => PluginRuntime::load(Some(root), db),
-                }
-                .map_err(|_| AppError::Forbidden)?;
+                let runtime = PluginRuntime::load_for_descriptor(root, db, compiler)
+                    .map_err(|_| AppError::Forbidden)?;
                 lifecycle::validate_grants(&runtime, &entry.grants)?;
                 Ok(runtime)
             })();

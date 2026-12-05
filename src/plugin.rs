@@ -27,6 +27,8 @@ use crate::{
 pub mod application;
 pub(crate) mod background_actions;
 mod configuration;
+#[cfg(target_os = "linux")]
+mod descriptor_assets;
 /// Experimental lifecycle primitives; application integration is separately
 /// host-opted-in through `application` and never enabled by the production binary.
 #[cfg(feature = "experimental-plugin-revisions")]
@@ -818,13 +820,14 @@ impl PluginRuntime {
         root: Option<&str>,
         database: Option<Database>,
     ) -> Result<Self, AppError> {
-        Self::load_packages(root, database, None)
+        Self::load_packages(root, database, None, false)
     }
 
     fn load_packages(
         root: Option<&str>,
         database: Option<Database>,
         mut compilation: Option<&mut DescriptorCompilation>,
+        descriptor_export: bool,
     ) -> Result<Self, AppError> {
         let Some(root) = root else {
             return Ok(Self::default());
@@ -851,14 +854,50 @@ impl PluginRuntime {
             .map(|database| database.http_clients.clone())
             .unwrap_or_default()
             .handle(crate::http_settings::HttpPurpose::Plugin);
+        #[cfg(target_os = "linux")]
+        let asset_root = if descriptor_export {
+            descriptor_assets::ExportAssetRoot::try_open(root)?
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let hardened_assets = asset_root.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let hardened_assets = {
+            let _ = descriptor_export;
+            false
+        };
         let canonical_root =
             fs::canonicalize(root).map_err(|_| plugin_runtime_failure("directory_resolution"))?;
-        let directories = plugin_directories(&canonical_root)?;
+        let directories = if hardened_assets {
+            discover_plugin_directories(&canonical_root, false)?
+        } else {
+            plugin_directories(&canonical_root)?
+        };
 
         let mut plugins = Vec::new();
         let mut providers = Vec::new();
         for directory in directories {
-            let mut manifest = validate_plugin_package(&directory)?;
+            #[cfg(target_os = "linux")]
+            let checked_assets = asset_root
+                .as_ref()
+                .map(|root| {
+                    let relative = directory
+                        .strip_prefix(&canonical_root)
+                        .map_err(|_| AppError::Forbidden)?;
+                    root.package(relative)
+                })
+                .transpose()?;
+            let read_asset = |child: &str, maximum: u64, label: &'static str| {
+                #[cfg(target_os = "linux")]
+                if let Some(assets) = &checked_assets {
+                    return assets.read(&directory, child, maximum);
+                }
+                let path = safe_child(&directory, child)?;
+                require_file_size(&path, maximum, label)?;
+                read_identity_bytes(&path, maximum)
+            };
+            let mut manifest = validate_plugin_package_with_assets(&directory, !hardened_assets)?;
             if plugins
                 .iter()
                 .any(|loaded: &LoadedPlugin| loaded.manifest.id == manifest.id)
@@ -882,16 +921,12 @@ impl PluginRuntime {
                 }
                 providers.push(provider);
             }
-            let ui_modules = load_operator_ui_modules(&directory, &mut manifest)?;
+            let ui_modules = load_operator_ui_modules(&mut manifest, read_asset)?;
             let (component, component_sha256) = {
                 let component_bytes = manifest
                     .wasm
                     .as_deref()
-                    .map(|wasm| {
-                        let wasm_path = safe_child(&directory, wasm)?;
-                        require_file_size(&wasm_path, PLUGIN_COMPONENT_BYTES, "plugin component")?;
-                        read_identity_bytes(&wasm_path, PLUGIN_COMPONENT_BYTES)
-                    })
+                    .map(|wasm| read_asset(wasm, PLUGIN_COMPONENT_BYTES, "plugin component"))
                     .transpose()?;
                 use sha2::{Digest, Sha256};
                 let component_sha256 = component_bytes
@@ -1045,9 +1080,9 @@ impl PluginRuntime {
     fn load_for_descriptor(
         root: &str,
         database: Database,
-        compilation: &mut DescriptorCompilation,
+        compilation: Option<&mut DescriptorCompilation>,
     ) -> Result<Self, AppError> {
-        Self::load_packages(Some(root), Some(database), Some(compilation))
+        Self::load_packages(Some(root), Some(database), compilation, true)
     }
 
     pub fn provider_types(&self) -> Vec<ProviderType> {
@@ -2015,6 +2050,13 @@ fn epoch_deadline_ticks(timeout: Duration) -> u64 {
 }
 
 fn plugin_directories(root: &Path) -> Result<Vec<PathBuf>, AppError> {
+    discover_plugin_directories(root, true)
+}
+
+fn discover_plugin_directories(
+    root: &Path,
+    canonicalize_entries: bool,
+) -> Result<Vec<PathBuf>, AppError> {
     if root.join("plugin.json").is_file() {
         return Ok(vec![root.to_path_buf()]);
     }
@@ -2036,10 +2078,13 @@ fn plugin_directories(root: &Path) -> Result<Vec<PathBuf>, AppError> {
             ));
         }
         if file_type.is_dir() {
-            directories.push(
-                fs::canonicalize(entry.path())
-                    .map_err(|_| plugin_runtime_failure("package_directory_resolution"))?,
-            );
+            let path = entry.path();
+            directories.push(if canonicalize_entries {
+                fs::canonicalize(path)
+                    .map_err(|_| plugin_runtime_failure("package_directory_resolution"))?
+            } else {
+                path
+            });
         }
     }
     directories.sort();
@@ -2307,6 +2352,13 @@ fn register_wire_shim_host_imports(linker: &mut Linker<HostState>) -> Result<(),
 /// runtime uses at startup. Distribution installers call this before making a
 /// staged package visible.
 pub fn validate_plugin_package(directory: &Path) -> Result<PluginManifest, AppError> {
+    validate_plugin_package_with_assets(directory, true)
+}
+
+fn validate_plugin_package_with_assets(
+    directory: &Path,
+    precheck_assets: bool,
+) -> Result<PluginManifest, AppError> {
     let manifest_path = directory.join("plugin.json");
     if !manifest_path.is_file() {
         return Err(AppError::BadRequest(
@@ -2332,22 +2384,24 @@ pub fn validate_plugin_package(directory: &Path) -> Result<PluginManifest, AppEr
         provider.source = format!("plugin:{}@{}", manifest.id, manifest.version);
         validate_provider_contribution(&manifest.id, &provider)?;
     }
-    if let Some(wasm) = manifest.wasm.as_deref() {
-        let wasm_path = safe_child(directory, wasm)?;
-        require_file_size(&wasm_path, PLUGIN_COMPONENT_BYTES, "plugin component")?;
-    }
-    for entry in manifest
-        .contributions
-        .operator_ui
-        .iter()
-        .filter_map(|contribution| contribution.module_entry.as_deref())
-    {
-        let module_path = safe_child(directory, entry)?;
-        require_file_size(
-            &module_path,
-            PLUGIN_UI_MODULE_BYTES,
-            "plugin operator UI module",
-        )?;
+    if precheck_assets {
+        if let Some(wasm) = manifest.wasm.as_deref() {
+            let wasm_path = safe_child(directory, wasm)?;
+            require_file_size(&wasm_path, PLUGIN_COMPONENT_BYTES, "plugin component")?;
+        }
+        for entry in manifest
+            .contributions
+            .operator_ui
+            .iter()
+            .filter_map(|contribution| contribution.module_entry.as_deref())
+        {
+            let module_path = safe_child(directory, entry)?;
+            require_file_size(
+                &module_path,
+                PLUGIN_UI_MODULE_BYTES,
+                "plugin operator UI module",
+            )?;
+        }
     }
     Ok(manifest)
 }
@@ -2811,8 +2865,8 @@ fn validate_loaded_operator_ui_contributions(plugins: &[LoadedPlugin]) -> Result
 }
 
 fn load_operator_ui_modules(
-    directory: &Path,
     manifest: &mut PluginManifest,
+    read_asset: impl Fn(&str, u64, &'static str) -> Result<Vec<u8>, AppError>,
 ) -> Result<BTreeMap<String, Arc<[u8]>>, AppError> {
     use sha2::{Digest, Sha256};
 
@@ -2824,9 +2878,8 @@ fn load_operator_ui_modules(
         let bytes = if let Some(bytes) = modules.get(entry) {
             bytes.clone()
         } else {
-            let path = safe_child(directory, entry)?;
-            require_file_size(&path, PLUGIN_UI_MODULE_BYTES, "plugin operator UI module")?;
-            let bytes: Arc<[u8]> = read_identity_bytes(&path, PLUGIN_UI_MODULE_BYTES)?.into();
+            let bytes: Arc<[u8]> =
+                read_asset(entry, PLUGIN_UI_MODULE_BYTES, "plugin operator UI module")?.into();
             modules.insert(entry.to_owned(), bytes.clone());
             bytes
         };
