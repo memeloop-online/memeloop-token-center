@@ -44,8 +44,10 @@ mod tests {
     use super::*;
     #[test]
     fn captured_identity_preserves_provenance_without_confirming_shared_sessions() {
-        let mut hints = ConversationHints::default();
-        hints.session_id = Some("thread-a".into());
+        let mut hints = ConversationHints {
+            session_id: Some("thread-a".into()),
+            ..Default::default()
+        };
         assert!(captured_identity(&hints).is_none());
         hints.labels.insert(
             "mtc_session_identity_source".into(),

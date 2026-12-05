@@ -130,6 +130,8 @@ pub enum RuntimeRole {
     Gateway,
     Control,
     Worker,
+    /// Bounded durable conversation projection without other worker lanes.
+    ConversationProjector,
     #[default]
     All,
 }

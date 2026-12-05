@@ -1754,3 +1754,6 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
     }
     admin.close().await;
 }
+
+#[path = "delivery_acceptance_tests.rs"]
+mod delivery_acceptance_tests;

@@ -65,7 +65,7 @@ async fn owned_enqueued_source(
     serde_json::from_slice(&raw).unwrap()
 }
 
-async fn assert_financial_settled_once(fixture: &CodexRouteFixture, request_id: Uuid) {
+pub(super) async fn assert_financial_settled_once(fixture: &CodexRouteFixture, request_id: Uuid) {
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let row = sqlx::query(
         "SELECT r.status, (SELECT COUNT(*) FROM usage_reservations x WHERE x.id = q.reservation_id) AS reservations, (SELECT COUNT(*) FROM ledger_entries l WHERE l.source = q.reservation_id) AS ledger FROM request_records q JOIN usage_reservations r ON r.id = q.reservation_id WHERE q.id = $1",
@@ -403,6 +403,32 @@ async fn buffered_http_json_preserves_original_bytes_without_financial_ack() {
         .await
         .unwrap();
     assert_eq!(delivered.as_ref(), original.as_slice());
+    let response_memory = format!(
+        "memeloop_token_center_component_memory_bytes{{component=\"response_buffer\"}} {}",
+        original.len()
+    );
+    assert!(
+        fixture
+            .state
+            .metrics
+            .render(&crate::metrics::RuntimeMetrics::default())
+            .lines()
+            .any(|line| line == response_memory),
+        "delivered bytes still own their response diagnostic guard"
+    );
+    drop(delivered);
+    assert!(
+        fixture
+            .state
+            .metrics
+            .render(&crate::metrics::RuntimeMetrics::default())
+            .lines()
+            .any(|line| line
+                == "memeloop_token_center_component_memory_bytes{component=\"response_buffer\"} 0"),
+        "blocked financial writer must not retain delivered HTTP bytes"
+    );
+    // Parsed projection evidence retains its own accounting until it is durable.
+    // The total pool therefore need not be empty when HTTP ownership ends.
     drop(held);
     let (_, receipt) = wait_for_receipt(&fixture).await;
     assert_eq!(receipt["usage"]["input_tokens"], 3);

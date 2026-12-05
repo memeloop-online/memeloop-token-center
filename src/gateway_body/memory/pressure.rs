@@ -89,6 +89,11 @@ impl AllocationPool {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::gateway_body) fn required_waiters_for_test(&self) -> usize {
+        self.state.lock().unwrap().waiters
+    }
+
     pub(in crate::gateway_body) fn available_permits(&self) -> usize {
         self.semaphore.available_permits()
     }

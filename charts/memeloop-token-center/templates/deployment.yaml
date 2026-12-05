@@ -181,7 +181,7 @@ spec:
             - name: http
               containerPort: 8080
           env:
-            {{- include "memeloop-token-center.env" $ | nindent 12 }}
+            {{- include "memeloop-token-center.env" (dict "root" $ "role" $role) | nindent 12 }}
             {{- if $spoolRole }}
             - name: MTC_RESPONSES_REQUEST_SPOOL_PATH
               value: /var/lib/memeloop-token-center/request-spool

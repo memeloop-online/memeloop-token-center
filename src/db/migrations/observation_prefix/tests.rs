@@ -52,6 +52,7 @@ async fn conversion_contract(url: &str) {
             .execute(&database.pool).await.unwrap();
         historical_requests.push((request, key.tenant_id, empty));
     }
+    crate::db::migrations::remove_post153_fixture_schema(&database).await;
     sqlx::query("DROP TABLE proxy_operational_terminals")
         .execute(&database.pool)
         .await

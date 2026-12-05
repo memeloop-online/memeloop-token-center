@@ -17,6 +17,19 @@ mod archive_readiness_tests;
 
 use projection_retry::ConversationContentError;
 
+struct ExactRebuildClaim<'a> {
+    tenant_id: Uuid,
+    key_id: Uuid,
+    request_id: Uuid,
+    expected_projected_at: Option<i64>,
+    request_locator: &'a str,
+    response_locator: &'a str,
+    lease_owner: Uuid,
+    prepared_snapshot: Option<&'a str>,
+    previous_lease_owner: Option<Uuid>,
+    reviewed_identity_and_expiry: Option<(i64, i64)>,
+}
+
 // Candidate selection reads at most 50 observations. Persisting the complete
 // atom list for a near-limit request would otherwise let one ordinary request
 // make the next request materialize hundreds of MiB of JSON. The full Merkle
@@ -463,7 +476,7 @@ impl Database {
         if prepared_snapshot.is_some() || previous_lease_owner.is_some() {
             return Ok(false);
         }
-        self.claim_exact_session_body_rebuild_inner(
+        self.claim_exact_session_body_rebuild_inner(ExactRebuildClaim {
             tenant_id,
             key_id,
             request_id,
@@ -473,13 +486,17 @@ impl Database {
             lease_owner,
             prepared_snapshot,
             previous_lease_owner,
-            None,
-        )
+            reviewed_identity_and_expiry: None,
+        })
         .await
     }
 
     /// Resume only the non-empty prepared snapshot and expired owner reviewed
     /// by maintenance inspection. The original request/response remain intact.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The external maintenance client uses this public entry point; internal claim handling uses ExactRebuildClaim."
+    )]
     pub async fn claim_reviewed_session_body_rebuild(
         &self,
         tenant_id: Uuid,
@@ -493,33 +510,35 @@ impl Database {
         expected_created_at: i64,
         expected_lease_expires_at: i64,
     ) -> Result<bool, AppError> {
-        self.claim_exact_session_body_rebuild_inner(
+        self.claim_exact_session_body_rebuild_inner(ExactRebuildClaim {
             tenant_id,
             key_id,
             request_id,
-            None,
+            expected_projected_at: None,
             request_locator,
             response_locator,
             lease_owner,
-            Some(prepared_snapshot),
-            Some(previous_lease_owner),
-            Some((expected_created_at, expected_lease_expires_at)),
-        )
+            prepared_snapshot: Some(prepared_snapshot),
+            previous_lease_owner: Some(previous_lease_owner),
+            reviewed_identity_and_expiry: Some((expected_created_at, expected_lease_expires_at)),
+        })
         .await
     }
 
     async fn claim_exact_session_body_rebuild_inner(
         &self,
-        tenant_id: Uuid,
-        key_id: Uuid,
-        request_id: Uuid,
-        expected_projected_at: Option<i64>,
-        request_locator: &str,
-        response_locator: &str,
-        lease_owner: Uuid,
-        prepared_snapshot: Option<&str>,
-        previous_lease_owner: Option<Uuid>,
-        reviewed_identity_and_expiry: Option<(i64, i64)>,
+        ExactRebuildClaim {
+            tenant_id,
+            key_id,
+            request_id,
+            expected_projected_at,
+            request_locator,
+            response_locator,
+            lease_owner,
+            prepared_snapshot,
+            previous_lease_owner,
+            reviewed_identity_and_expiry,
+        }: ExactRebuildClaim<'_>,
     ) -> Result<bool, AppError> {
         let now = unix_millis();
         let mut transaction = self.begin_write_transaction().await?;
@@ -1652,6 +1671,7 @@ impl Database {
         .map_err(Into::into)
     }
 
+    #[cfg(test)]
     async fn record_conversation_observation_with_snapshot_in_transaction(
         &self,
         transaction: &mut Transaction<'_, Any>,

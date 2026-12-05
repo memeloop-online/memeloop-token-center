@@ -22,6 +22,70 @@ fn draft(now: i64) -> EventDraft {
 
 #[tokio::test]
 #[ignore = "requires CI PostgreSQL"]
+async fn postgres_history_off_locked_export_does_not_stop_independent_sse_commits() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect(isolated.url()).await.unwrap();
+    db.migrate().await.unwrap();
+    let mode: String = sqlx::query_scalar("SELECT mode FROM request_history_state WHERE id=1")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(mode, "off");
+    let mut gate = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE request_history_export IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let now = unix_millis();
+    let mut previous = None;
+    for _ in 0..2 {
+        let draft = draft(now);
+        let request = draft.request_id.clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut tx = db.pool.begin().await.unwrap();
+            let event = draft.prepare(&mut tx).await.unwrap();
+            assert_eq!(
+                PreparedEventCapture::publish(&mut tx, Some(event), now)
+                    .await
+                    .unwrap(),
+                1
+            );
+            tx.commit().await.unwrap();
+        })
+        .await
+        .expect("unrelated export maintenance must not stall the shared SSE cursor in off mode");
+        let cursor: (i64, String) = sqlx::query_as("SELECT e.event_at,e.event_id FROM request_events e JOIN request_event_locators l ON l.id=e.event_id AND l.request_id=e.request_id WHERE e.request_id=$1")
+            .bind(request).fetch_one(&db.pool).await.unwrap();
+        assert!(previous.as_ref().is_none_or(|p| p < &cursor));
+        previous = Some(cursor);
+    }
+    gate.rollback().await.unwrap();
+    let moved = draft(now);
+    let moved_id = moved.request_id.clone();
+    let mut old_tx = db.pool.begin().await.unwrap();
+    let moved = moved.prepare(&mut old_tx).await.unwrap();
+    old_tx.commit().await.unwrap();
+    sqlx::query("UPDATE request_history_state SET mode='shadow' WHERE id=1")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut new_tx = db.pool.begin().await.unwrap();
+    assert!(
+        PreparedEventCapture::publish(&mut new_tx, Some(moved), now)
+            .await
+            .is_err()
+    );
+    new_tx.commit().await.unwrap();
+    let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM request_events WHERE request_id=$1),(SELECT COUNT(*) FROM request_event_locators WHERE request_id=$1)")
+        .bind(moved_id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(counts, (0, 0));
+    db.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CI PostgreSQL"]
 async fn postgres_slow_event_preparation_preserves_cursor_progress_originals_and_rollback() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
     let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;

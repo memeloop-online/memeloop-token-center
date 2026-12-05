@@ -1,5 +1,7 @@
 #[cfg(test)]
 pub(crate) mod multipart_test_gate;
+#[cfg(test)]
+pub(crate) mod retry_test_gate;
 use std::{sync::Arc, time::Duration};
 
 use object_store::ObjectStore;
@@ -36,6 +38,7 @@ mod quota_reset_receipts;
 mod raw_cache;
 mod raw_capture;
 mod raw_reader_authority;
+pub(crate) mod request_source_recovery;
 #[cfg(test)]
 mod single_put_test_transport;
 mod write_observation;
@@ -57,6 +60,7 @@ pub(crate) mod semantic_reader;
 mod semantic_view;
 pub(crate) use semantic_publication::SemanticBindingProof;
 pub use semantic_publication::{SemanticArchiveAuthority, SemanticPublication};
+pub(crate) use semantic_view::SemanticViewPage;
 mod session_projection;
 mod staging;
 mod supplier_summary;

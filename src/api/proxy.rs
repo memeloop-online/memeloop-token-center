@@ -577,7 +577,7 @@ async fn finish_non_sse_proxy_response(
     let response_body = match buffered_carrier::read(
         upstream,
         MAX_PROXY_RESPONSE_BODY,
-        &buffered_request,
+        buffered_request,
         buffered_request.state,
         false,
     )
@@ -603,7 +603,13 @@ async fn finish_non_sse_proxy_response(
         Some(status.as_u16()),
         Some(response_body.len()),
     );
+    let mut validated_chat_usage = None;
     let validation = match protocol {
+        Protocol::OpenAiChat if capture_json_usage && selected_driver == "http-json" => {
+            validate_buffered_chat_usage(&response_body).map(|usage| {
+                validated_chat_usage = Some(usage);
+            })
+        }
         Protocol::OpenAiChat => validate_buffered_chat_success(&response_body),
         Protocol::OpenAiResponses | Protocol::OpenAiResponsesCompact => {
             validate_buffered_responses_success(&response_body)
@@ -657,11 +663,13 @@ async fn finish_non_sse_proxy_response(
         return result;
     }
     let usage = if capture_json_usage {
-        match response_metadata::extract_buffered_usage_checked(
-            &response_body,
-            selected_driver,
-            protocol,
-        ) {
+        match validated_chat_usage.unwrap_or_else(|| {
+            response_metadata::extract_buffered_usage_checked(
+                &response_body,
+                selected_driver,
+                protocol,
+            )
+        }) {
             ExtractedUsage::Valid(usage) => {
                 (usage, crate::model::RequestUsageBasis::ProviderReported)
             }
@@ -1876,7 +1884,16 @@ async fn proxy_with_cancellation_guard(
                 })
                 .await;
         }
-        let disposition = if model_rejected {
+        let shared_supplier_limit = result.as_ref().is_ok_and(|response| {
+            response.admission_authority
+                == Some(routing::SupplierAdmissionAuthority::DirectDeepSeek)
+                && response.response.status() == StatusCode::TOO_MANY_REQUESTS
+        });
+        let disposition = if shared_supplier_limit {
+            // Distinct keys/user_id are not evidence of independent supplier
+            // capacity. Preserve the actual rejection after the one retry.
+            routing::outcome::FailoverDisposition::Stop
+        } else if model_rejected {
             routing::outcome::FailoverDisposition::ModelRejected
         } else {
             routing::failover_disposition(
@@ -2476,6 +2493,16 @@ fn buffered_responses_content_is_valid(content: &Value) -> bool {
 
 fn validate_buffered_chat_success(body: &[u8]) -> Result<(), &'static str> {
     let value: Value = serde_json::from_slice(body).map_err(|_| "upstream_invalid_response")?;
+    validate_buffered_chat_value(&value)
+}
+
+fn validate_buffered_chat_usage(body: &[u8]) -> Result<ExtractedUsage, &'static str> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| "upstream_invalid_response")?;
+    validate_buffered_chat_value(&value)?;
+    Ok(response_metadata::extract_usage_from_value_checked(&value))
+}
+
+fn validate_buffered_chat_value(value: &Value) -> Result<(), &'static str> {
     if !value.is_object() {
         return Err("upstream_invalid_response");
     }
@@ -2936,30 +2963,35 @@ async fn execute_component_provider(
                 selected
             });
     let mut egress_recorder = None;
-    let upstream_result = async {
-        let (client, prepared) = upstream_request.build_split();
-        let mut prepared = prepared?;
-        body_consumption.attach(&mut prepared);
-        egress_recorder = routing::codex::egress::AttemptRecorder::begin_http(
-            request.state,
-            route,
-            request.request_id,
-            1,
-            selected_egress,
-            body_consumption,
-        );
-        IndependentProbeTarget::dispatched(route);
-        let send_observation = proxy_diagnostics::UpstreamSend::start(
-            proxy_diagnostics::Context::for_request(request.request_id),
-            1,
-            1,
-        );
-        let response = client.execute(prepared).await?;
-        send_observation.headers_available(response.status().as_u16());
-        IndependentProbeTarget::response(response.status());
-        Ok::<_, reqwest::Error>(response)
-    }
-    .await;
+    let (client, prepared) = upstream_request.build_split();
+    let upstream_result = match prepared {
+        Err(error) => Err(error),
+        Ok(mut prepared) => {
+            body_consumption.attach(&mut prepared);
+            egress_recorder = routing::codex::egress::AttemptRecorder::begin_http(
+                request.state,
+                route,
+                request.request_id,
+                1,
+                selected_egress,
+                body_consumption,
+            );
+            IndependentProbeTarget::dispatched(route);
+            let send_observation = proxy_diagnostics::UpstreamSend::start(
+                proxy_diagnostics::Context::for_request(request.request_id),
+                1,
+                1,
+            );
+            match client.execute(prepared).await {
+                Err(error) => Err(error),
+                Ok(response) => {
+                    send_observation.headers_available(response.status().as_u16());
+                    IndependentProbeTarget::response(response.status());
+                    Ok(response)
+                }
+            }
+        }
+    };
     if let Some(conversation) = request.conversation.as_ref() {
         conversation.release_working_copies(&request.memory);
     } else {
@@ -3629,7 +3661,7 @@ async fn finish_buffered_request_before_deadline(
         }
         Err(error) => return Err(error),
     };
-    let _response_buffer = request
+    let response_buffer = request
         .state
         .metrics
         .memory_usage(crate::metrics::MemoryComponent::ResponseBuffer, body.len());
@@ -3644,6 +3676,21 @@ async fn finish_buffered_request_before_deadline(
             .own_response_bytes(body)
             .ok_or_else(|| AppError::capacity_error("upstream_response_memory_capacity"))?;
     }
+    // Keep both the payload permit and its diagnostic guard with the actual
+    // HTTP bytes, rather than the unrelated financial acknowledgement.
+    struct BufferedResponseBytes {
+        bytes: Bytes,
+        _memory: crate::metrics::MemoryUsageGuard,
+    }
+    impl AsRef<[u8]> for BufferedResponseBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    body = Bytes::from_owner(BufferedResponseBytes {
+        bytes: body,
+        _memory: response_buffer,
+    });
     let stored_response = format!("gap://{request_id}/response");
     let routing_session_id = request
         .conversation
@@ -3684,7 +3731,7 @@ async fn finish_buffered_request_before_deadline(
     .with_supplier_summary(&body);
     request.state.pending_terminals.submit_with_preparation(
         snapshot,
-        (body.clone(), request.memory.clone(), _response_buffer),
+        (),
         conversation
             .as_ref()
             .map(|conversation| conversation.terminal_receipt_seed(response_id.as_deref())),

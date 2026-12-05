@@ -26,6 +26,11 @@ type BucketMember = (
 type StrategyBuckets = BTreeMap<(std::cmp::Reverse<i32>, String), Vec<BucketMember>>;
 type CandidateKey = (Uuid, Uuid, i64);
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static ALLOCATION_READ_WAIT_FOR_TEST: Duration;
+}
+
 /// Snapshot diagnostics deliberately exclude policy, identity and SQL data.
 /// Drop records interruption when the enclosing preparation budget expires.
 struct SnapshotPhase {
@@ -632,16 +637,9 @@ async fn prepare_inner(
                 })
                 .collect::<Vec<_>>()
         });
-        let allocation_deadline =
-            hook_deadline.min(tokio::time::Instant::now() + Duration::from_millis(25));
         let uses_allocation = state
             .plugins
             .group_routing_uses_allocation_context(&plugin_id);
-        let execution_deadline = if uses_allocation {
-            allocation_deadline
-        } else {
-            hook_deadline
-        };
         let result = async {
             for attempt in 0..2 {
                 let reservation = if uses_allocation {
@@ -701,7 +699,7 @@ async fn prepare_inner(
                         .ok_or_else(|| AppError::internal("allocation_healthy_candidate"))?;
                     let commit_phase = SnapshotPhase::new(request_id, "group_allocation_commit");
                     if reservation.preferred.is_some() {
-                        let count_deadline = execution_deadline
+                        let count_deadline = hook_deadline
                             .min(tokio::time::Instant::now() + Duration::from_millis(5));
                         let counted = matches!(
                             tokio::time::timeout_at(
@@ -731,7 +729,7 @@ async fn prepare_inner(
             }
             Err(AppError::internal("allocation_contention"))
         };
-        let result = tokio::time::timeout_at(execution_deadline, result)
+        let result = tokio::time::timeout_at(hook_deadline, result)
             .await
             .map_err(|_| AppError::internal("group_routing_site_1"))
             .and_then(|result| result);

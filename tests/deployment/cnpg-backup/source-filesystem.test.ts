@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { cnpgIndex, fixtureImage } from '../../../scripts/ci/fixture-image.ts';
 import { execFileSync } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
@@ -92,9 +93,8 @@ test('reconciled source expansion follows the same bound volume rather than the 
   assert.throws(() => verifySourceBinding(smaller.pod, smaller.claim, smaller.persistent, smaller.cluster));
 });
 
-test('same CNPG image executes the exact stat shell and kills only its timed-out metadata group', { timeout: 240_000 }, context => {
-  const image = 'ghcr.io/cloudnative-pg/postgresql@sha256:b1deeed2aa998b2f381e39c5cadb9ec06127708c8bd62965743af19abf21628f';
-  execFileSync('docker', ['pull', image], { timeout: 180_000, stdio: ['ignore', 'pipe', 'pipe'] });
+test('same CNPG image executes the exact stat shell and kills only its timed-out metadata group', { timeout: 240_000 }, async context => {
+  const image = await fixtureImage(cnpgIndex);
   const docker = (args: string[], input?: string) => execFileSync('docker', args, { input, encoding: 'utf8', timeout: 30_000, stdio: ['pipe', 'pipe', 'pipe'] });
   const container = docker(['run', '-d', '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--user=26:26', '--tmpfs', '/tmp:rw,exec,size=16m,uid=26,gid=26', '--tmpfs', '/scratch:rw,size=128m,uid=26,gid=26', '--tmpfs', `${sourceFilesystem.mount}:rw,size=32m,uid=26,gid=26`, '--env', `PGDATA=${sourceFilesystem.pgdata}`, '--entrypoint=/bin/sleep', image, '180']).trim();
   context.after(() => docker(['rm', '-f', container]));

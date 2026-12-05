@@ -14914,6 +14914,7 @@
         ],
         "operationId": "listOwnLogicalConversations",
         "summary": "List inferred logical conversation clusters",
+        "description": "Continue a page by passing the last cluster's updated_at and cluster_id as before_updated_at and before_cluster_id.",
         "security": [
           {
             "clientBearer": []
@@ -14926,7 +14927,6 @@
             "schema": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 100,
               "default": 50
             }
           },
@@ -15048,7 +15048,7 @@
         ],
         "operationId": "listOwnLogicalSessions",
         "summary": "List recent and active sessions for the authenticated stable key",
-        "description": "Credential rotation retains the same stable key identity and history.",
+        "description": "Credential rotation retains the same stable key identity and history. Continue a page with the response's next_cursor fields.",
         "security": [
           {
             "clientBearer": []
@@ -15061,7 +15061,6 @@
             "schema": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 100,
               "default": 50
             }
           },
