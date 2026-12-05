@@ -10,6 +10,7 @@ on:
         required: true
         type: choice
         options:
+          - control-60e606-five
           - request-events-997
           - request-readmodel-994
           - request-carrier-958
@@ -36,6 +37,111 @@ on:
 permissions:
   contents: read
 jobs:
+  control-60e606-five:
+    if: github.ref == 'refs/heads/ci/control-60e606-five-20261205' && inputs.contract == 'control-60e606-five' && inputs.source_revision == '60e606f7eae26cc4ef93d884614ba7c59e312607'
+    timeout-minutes: 55
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: memeloop_token_center_test
+          POSTGRES_USER: token_center
+          POSTGRES_PASSWORD: token_center
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U token_center -d memeloop_token_center_test"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 60e606f7eae26cc4ef93d884614ba7c59e312607
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.18.0
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: 1.95.0
+          components: rustfmt
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Verify fixed Control source
+        run: test "$(git rev-parse HEAD)" = 60e606f7eae26cc4ef93d884614ba7c59e312607
+      - run: npm ci --ignore-scripts --no-audit
+      - run: npm run typecheck
+      - run: cargo fmt --all -- --check
+      - uses: ./.github/actions/checkout-plugin-examples
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+      - name: Install pinned Kubernetes schema validator
+        run: |
+          curl --fail --location --retry 3 \
+            https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            --output /tmp/kubeconform.tar.gz
+          echo '95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  /tmp/kubeconform.tar.gz' \
+            | sha256sum --check
+          tar -xzf /tmp/kubeconform.tar.gz -C /tmp kubeconform
+      - name: Lint, render, reject invalid values, and validate Kubernetes resources
+        env:
+          KUBECONFORM_BIN: /tmp/kubeconform
+        run: node --test tests/ops/helm-packaging-contract.test.ts tests/ops/archive-budget-rollout.test.ts
+      - name: Install PostgreSQL and SQLite clients for migration acceptance
+        timeout-minutes: 15
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          # Limit this invocation, not the runner's global APT configuration.
+          # Missing official sources fail closed; signature/hash checks stay on.
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_sources[@]}" -o Acquire::Retries=3 -o DPkg::Lock::Timeout=60 update
+          sudo apt-get "${apt_sources[@]}" -o Acquire::Retries=3 -o DPkg::Lock::Timeout=60 \
+            install --yes --no-install-recommends postgresql-client sqlite3
+      - name: SQLite migration and replay smoke test
+        env:
+          MTC_KEY_PEPPER: ci-key-pepper-with-more-than-thirty-two-bytes
+          MTC_SERVICE_TOKEN: ci-bootstrap-token-not-for-production
+          MTC_ARCHIVE_BACKEND: filesystem
+          MTC_ARCHIVE_PATH: /tmp/mtc-sqlite-migration-smoke-archive
+        run: |
+          database="$RUNNER_TEMP/migration-smoke.sqlite"
+          export MTC_DATABASE_URL="sqlite://$database?mode=rwc"
+          cargo run --locked --bin memeloop-token-center -- migrate
+          # Reapply 160 on the disposable current catalog without rolling back later migrations.
+          ledger() { sqlite3 "$database" 'SELECT version, name, applied_at FROM schema_migrations ORDER BY version'; }
+          test "$(sqlite3 "$database" 'SELECT max(version) FROM schema_migrations')" = 169
+          untouched="$(sqlite3 "$database" 'SELECT version, name, applied_at FROM schema_migrations WHERE version <> 160 ORDER BY version')"
+          sqlite3 "$database" 'DROP TABLE request_history_activation; DELETE FROM schema_migrations WHERE version = 160;'
+          test "$(sqlite3 "$database" 'SELECT count(*) FROM schema_migrations WHERE version = 160')" = 0
+          cargo run --locked --bin memeloop-token-center -- migrate
+          test "$(sqlite3 "$database" 'SELECT count(*) FROM schema_migrations WHERE version = 160')" = 1
+          test "$(sqlite3 "$database" 'SELECT phase FROM request_history_activation WHERE id = 1')" = legacy
+          test "$(sqlite3 "$database" 'SELECT version, name, applied_at FROM schema_migrations WHERE version <> 160 ORDER BY version')" = "$untouched"
+          first_ledger="$(ledger)"
+          cargo run --locked --bin memeloop-token-center -- migrate
+          test "$(ledger)" = "$first_ledger"
+      - name: PostgreSQL migration and replay smoke test
+        env:
+          MTC_DATABASE_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
+          MTC_KEY_PEPPER: ci-key-pepper-with-more-than-thirty-two-bytes
+          MTC_SERVICE_TOKEN: ci-bootstrap-token-not-for-production
+          MTC_ARCHIVE_BACKEND: filesystem
+          MTC_ARCHIVE_PATH: /tmp/mtc-migration-smoke-archive
+        run: |
+          cargo run --locked --bin memeloop-token-center -- migrate
+          # Reapply 160 on the disposable current catalog without rolling back later migrations.
+          query() { psql -X --no-psqlrc -v ON_ERROR_STOP=1 "$MTC_DATABASE_URL" -qAt -c "$1"; }
+          ledger() { query 'SELECT version, name, applied_at FROM schema_migrations ORDER BY version'; }
+          test "$(query 'SELECT max(version) FROM schema_migrations')" = 169
+          untouched="$(query 'SELECT version, name, applied_at FROM schema_migrations WHERE version <> 160 ORDER BY version')"
+          query 'DROP TABLE request_history_activation; DELETE FROM schema_migrations WHERE version = 160;'
+          test "$(query 'SELECT count(*) FROM schema_migrations WHERE version = 160')" = 0
+          cargo run --locked --bin memeloop-token-center -- migrate
+          test "$(query 'SELECT count(*) FROM schema_migrations WHERE version = 160')" = 1
+          test "$(query 'SELECT phase FROM request_history_activation WHERE id = 1')" = legacy
+          test "$(query 'SELECT version, name, applied_at FROM schema_migrations WHERE version <> 160 ORDER BY version')" = "$untouched"
+          first_ledger="$(ledger)"
+          cargo run --locked --bin memeloop-token-center -- migrate
+          test "$(ledger)" = "$first_ledger"
   request-readmodel-web-contract:
     if: inputs.contract == 'request-readmodel-994'
     runs-on: ubuntu-24.04
