@@ -28,10 +28,17 @@ interface SessionObservation {
   detailRequests: string[];
   baselineSessionListRequests: number;
   baselineSessionSummaryRequests: number;
+  traceStart: number;
+  refreshTrace: { at: number; kind: 'list' | 'summary' | 'baseline' | 'release' | 'ready'; status?: number }[];
 }
 
 const observations = new WeakMap<DogfoodWorld, SessionObservation>();
 const sharedCreatedAt = Date.UTC(2026, 7, 21, 12);
+
+function recordSessionRefresh(observation: SessionObservation, kind: SessionObservation['refreshTrace'][number]['kind'], status?: number) {
+  observation.refreshTrace.push({ at: Math.round(performance.now() - observation.traceStart), kind, ...(status === undefined ? {} : { status }) });
+  if (observation.refreshTrace.length > 24) observation.refreshTrace.shift();
+}
 
 function conversationRequest(index: number, currency: 'USD' | 'CNY') {
   return {
@@ -134,14 +141,20 @@ When('管理员打开实时会话聚合', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const observation: SessionObservation = {
     liveRequests: [], sessionListRequests: [], sessionSummaryRequests: [], detailRequests: [],
-    baselineSessionListRequests: 0, baselineSessionSummaryRequests: 0,
+    baselineSessionListRequests: 0, baselineSessionSummaryRequests: 0, traceStart: performance.now(), refreshTrace: [],
   };
   observations.set(this, observation);
   page.on('request', (request) => {
     const url = new URL(request.url());
-    if (url.pathname === '/internal/v1/sessions') observation.sessionListRequests.push(url.toString());
-    else if (url.pathname === '/internal/v1/sessions/summaries') observation.sessionSummaryRequests.push(url.toString());
+    if (url.pathname === '/internal/v1/sessions') { observation.sessionListRequests.push(url.toString()); recordSessionRefresh(observation, 'list'); }
+    else if (url.pathname === '/internal/v1/sessions/summaries') { observation.sessionSummaryRequests.push(url.toString()); recordSessionRefresh(observation, 'summary'); }
     else if (/^\/internal\/v1\/sessions\/[^/]+$/.test(url.pathname)) observation.detailRequests.push(url.toString());
+  });
+  page.on('response', response => {
+    const url = new URL(response.url());
+    if (url.origin !== baseURL.origin) return;
+    if (url.pathname === '/internal/v1/sessions') recordSessionRefresh(observation, 'list', response.status());
+    else if (url.pathname === '/internal/v1/sessions/summaries') recordSessionRefresh(observation, 'summary', response.status());
   });
   await openAppRoute(page, 'operator', 'sessions');
   await visible(page.getByRole('heading', { name: '最近会话与未关联请求', exact: true }));
@@ -251,15 +264,35 @@ When('连续新请求进入活跃状态并分别完成为成功和错误', async
   const seed = runtime.requireSeed();
   const controls = page.locator('.session-controls');
   await controls.getByLabel('会话状态').selectOption('active');
+  const configuredPage = page.waitForRequest(request => {
+    const url = new URL(request.url());
+    return request.method() === 'GET' && url.origin === baseURL.origin
+      && url.pathname === '/internal/v1/sessions' && url.searchParams.get('tenant_external_id') === tenant
+      && url.searchParams.get('state') === 'active';
+  });
   await controls.getByRole('button', { name: '应用筛选', exact: true }).click();
+  const configuredResponse = await (await configuredPage).response();
+  assert.ok(configuredResponse, 'the configured active read must complete');
+  assert.equal(configuredResponse.status(), 200);
+  assert.equal(await configuredResponse.finished(), null);
+  const configured = await configuredResponse.json() as { generated_at: number; sessions: unknown[] };
+  assert.ok(Number.isFinite(configured.generated_at));
+  assert.equal(configured.sessions.length, 0, 'the active baseline must precede the four business requests');
+  await page.waitForFunction(generatedAt => {
+    const count = document.querySelector('.session-result-count')?.textContent ?? '';
+    const apply = document.querySelector<HTMLButtonElement>('.session-controls button[type="submit"]');
+    return count.includes('已显示 0 项') && count.includes(new Date(generatedAt).toLocaleString('zh-CN')) && apply && !apply.disabled;
+  }, configured.generated_at);
   await page.getByRole('checkbox', { name: '自动刷新', exact: true }).check();
   const cadence = page.getByRole('slider', { name: '刷新节奏', exact: true });
   await cadence.press('Home');
   assert.equal(await cadence.inputValue(), '0');
   assert.equal(await cadence.getAttribute('aria-valuetext'), '实时');
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   const observation = observations.get(this)!;
   observation.baselineSessionListRequests = observation.sessionListRequests.length;
   observation.baselineSessionSummaryRequests = observation.sessionSummaryRequests.length;
+  recordSessionRefresh(observation, 'baseline');
   const sendCall = (index: number) => fetch(new URL('/v1/chat/completions', page.url()), {
     method: 'POST',
     headers: {
@@ -302,6 +335,7 @@ When('连续新请求进入活跃状态并分别完成为成功和错误', async
     await activeCard.waitFor({ state: 'visible', timeout: 8_000 });
     activeSessionConfirmed = true;
   } finally {
+    recordSessionRefresh(observation, 'release');
     const released = await releaseSessionFixture();
     if (activeSessionConfirmed) assert.equal(released, 4, 'the four gated live session requests must be released after the active projection is visible');
   }
@@ -360,6 +394,7 @@ Then('连续事件期间会话计数有界前进且活跃筛选移除已完成�
   const sessionReadyRequests = observation.sessionReadyRequests;
   assert.ok(sessionReadyRequests, 'session-ready request observation must cover the live calls');
   const ready = await sessionReadyRequests;
+  recordSessionRefresh(observation, 'ready');
   assert.equal(
     ready.requestIds.size,
     4,
@@ -373,7 +408,7 @@ Then('连续事件期间会话计数有界前进且活跃筛选移除已完成�
   const listRefreshes = observation.sessionListRequests.length - observation.baselineSessionListRequests;
   const summaryRefreshes = observation.sessionSummaryRequests.length - observation.baselineSessionSummaryRequests;
   assert.ok(listRefreshes + summaryRefreshes >= 1 && listRefreshes + summaryRefreshes <= 6,
-    `continuous event refresh count was not bounded: lists=${listRefreshes}, summaries=${summaryRefreshes}`);
+    `continuous event refresh count was not bounded: lists=${listRefreshes}, summaries=${summaryRefreshes}, trace=${JSON.stringify(observation.refreshTrace)}`);
   assert.ok(summaryRefreshes <= 4,
     `continuous events must not issue an unbounded summary read per lifecycle event: ${summaryRefreshes}`);
   assert.match(await page.locator('.session-result-count').textContent() ?? '', /0/);

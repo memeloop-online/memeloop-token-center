@@ -313,12 +313,13 @@ async fn cancelled_unsealed_capture_releases_source_while_upload_resources_remai
                     .unwrap(),
             )
         };
+        let upload_capacity = state.persistence.upload_workspace.snapshot().1;
         let upload_memory = if wait_for_memory {
             Some(
                 state
                     .persistence
-                    .stream_memory
-                    .temporary_wait(crate::response_archive_spool::RAW_STREAM_MEMORY_BYTES, 1)
+                    .upload_workspace
+                    .temporary_wait(upload_capacity, 1)
                     .await
                     .unwrap(),
             )
@@ -343,15 +344,10 @@ async fn cancelled_unsealed_capture_releases_source_while_upload_resources_remai
         let source = capture.local_source_owner_for_test();
         assert!(source.upgrade().is_some());
         if wait_for_memory {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while state.proxy_archive_stream_permits.available_permits()
-                    == crate::PROXY_ARCHIVE_STREAM_CONCURRENCY
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            assert_eq!(
+                state.persistence.upload_workspace.snapshot().0,
+                upload_capacity
+            );
         }
         drop(capture);
         // The contested resource remains held throughout cancellation/fencing.
@@ -379,13 +375,10 @@ async fn cancelled_unsealed_capture_releases_source_while_upload_resources_remai
                 .unwrap()
                 .is_none()
         );
+        assert_eq!(state.persistence.stream_memory.snapshot().0, 0);
         assert_eq!(
-            state.persistence.stream_memory.snapshot().0,
-            if wait_for_memory {
-                crate::response_archive_spool::RAW_STREAM_MEMORY_BYTES
-            } else {
-                0
-            }
+            state.persistence.upload_workspace.snapshot().0,
+            if wait_for_memory { upload_capacity } else { 0 }
         );
         assert_eq!(
             state.proxy_archive_stream_permits.available_permits(),
@@ -398,6 +391,14 @@ async fn cancelled_unsealed_capture_releases_source_while_upload_resources_remai
         drop(upload_memory);
         drop(permits);
         assert_eq!(state.persistence.stream_memory.snapshot().0, 0);
+        assert_eq!(state.persistence.upload_workspace.snapshot().0, 0);
+        let available_again = state
+            .persistence
+            .upload_workspace
+            .temporary(upload_capacity)
+            .unwrap();
+        drop(available_again);
+        assert_eq!(state.persistence.upload_workspace.snapshot().0, 0);
         assert_eq!(
             state.proxy_archive_stream_permits.available_permits(),
             crate::PROXY_ARCHIVE_STREAM_CONCURRENCY
@@ -1129,12 +1130,23 @@ async fn consumed_and_discarded_readers_retain_full_capture_with_bounded_backpre
 #[tokio::test]
 async fn original_delivery_reaches_eof_while_object_storage_is_paused() {
     let directory = tempfile::tempdir().unwrap();
-    let state = AppState::initialize(crate::config::Config::for_test(format!(
+    let mut state = AppState::initialize(crate::config::Config::for_test(format!(
         "sqlite://{}?mode=rwc",
         directory.path().join("local-original.db").display(),
     )))
     .await
     .unwrap();
+    state.archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
+    state.db = state.db.clone().with_archive(state.archive.clone());
+    state.persistence_db = state
+        .persistence_db
+        .clone()
+        .with_archive(state.archive.clone());
+    let source_memory = state
+        .persistence
+        .stream_memory
+        .reservation()
+        .shared_budget();
     let identity = crate::db::ArchiveSpoolIdentity {
         tenant_id: Uuid::now_v7(),
         request_id: Uuid::now_v7(),
@@ -1150,9 +1162,25 @@ async fn original_delivery_reaches_eof_while_object_storage_is_paused() {
         headers: HeaderMap::new(),
         version: http::Version::HTTP_11,
         content_length: Some(65 * 1024 * 1024),
-        stream: Box::pin(futures_util::stream::iter(
-            (0..1040).map(|index| Ok(Bytes::from(vec![(index % 251) as u8; 64 * 1024]))),
-        )),
+        stream: Box::pin(futures_util::stream::iter(0..1040).then(move |index| {
+            let source_memory = source_memory.clone();
+            async move {
+                if index % 16 == 0 {
+                    // Bound only this synthetic supplier's next group, leaving
+                    // actual credit for its per-frame metadata and coalescing.
+                    let next_group = 17 * (64 * 1024 + 256);
+                    loop {
+                        let (used, limit, _, _) = source_memory.snapshot();
+                        if limit.saturating_sub(used) >= next_group {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
+                tokio::task::yield_now().await;
+                Ok(Bytes::from(vec![(index % 251) as u8; 64 * 1024]))
+            }
+        })),
     }
     .with_original_archive_capture(&state, identity);
     assert_eq!(response.status(), StatusCode::OK);
@@ -1179,11 +1207,17 @@ async fn original_delivery_reaches_eof_while_object_storage_is_paused() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        state.persistence.stream_memory.snapshot().0,
-        crate::response_archive_spool::RAW_STREAM_MEMORY_BYTES
-            / crate::PROXY_ARCHIVE_STREAM_CONCURRENCY,
-        "the original complete capture envelope remains charged while storage is paused",
+    assert!(
+        state.persistence.archive_activity_count() > 0,
+        "the paused writer retains its original publication responsibility",
+    );
+    assert!(
+        !state
+            .archive
+            .raw_capture_failed(identity.tenant_id, identity.request_id, "response")
+            .await
+            .unwrap(),
+        "a paused publication is not a failed capture",
     );
     release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(20), state.drain_proxy_tasks())
@@ -1214,6 +1248,8 @@ async fn original_delivery_reaches_eof_while_object_storage_is_paused() {
     }
     assert_eq!(archived, count);
     assert_eq!(restored.finalize(), delivered.finalize());
+    assert_eq!(state.persistence.archive_activity_count(), 0);
+    assert_eq!(state.persistence.upload_workspace.snapshot().0, 0);
     assert_eq!(state.persistence.stream_memory.snapshot().0, 0);
     assert_eq!(
         state.proxy_archive_stream_permits.available_permits(),

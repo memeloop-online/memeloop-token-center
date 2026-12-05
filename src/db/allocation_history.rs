@@ -441,9 +441,17 @@ impl Database {
             }
             query.execute(&mut *tx).await?;
         }
-        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM (SELECT 1 FROM group_allocation_history_receipts WHERE tenant_id=$1 LIMIT 1) q")
-            .bind(tenant.to_string()).fetch_one(&mut *tx).await?;
-        let bootstrap_pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM (SELECT 1 FROM group_allocation_history_receipts WHERE tenant_id=$1 AND bootstrap=1 LIMIT 1) q").bind(tenant.to_string()).fetch_one(&mut *tx).await?;
+        // Both probes observe the same transaction snapshot after the exact receipt
+        // deletion. Keep each bounded to one row while sharing one round trip.
+        let pending_state = sqlx::query(
+            "SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM group_allocation_history_receipts WHERE tenant_id=$1 LIMIT 1) q) AS pending,
+                    (SELECT COUNT(*) FROM (SELECT 1 FROM group_allocation_history_receipts WHERE tenant_id=$1 AND bootstrap=1 LIMIT 1) q) AS bootstrap_pending",
+        )
+        .bind(tenant.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        let pending: i64 = pending_state.try_get("pending")?;
+        let bootstrap_pending: i64 = pending_state.try_get("bootstrap_pending")?;
         let scanned = state.try_get::<i64, _>("scanned")? != 0;
         let ready = state.try_get::<i64, _>("ready")? != 0 || (scanned && bootstrap_pending == 0);
         if ready {

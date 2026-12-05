@@ -598,6 +598,7 @@ impl Database {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn publish_proxy_started_event(
         &self,
         identity: ArchiveSpoolIdentity,
@@ -1728,8 +1729,7 @@ impl Database {
                     input.tenant_id,
                     input.reservation.key_id,
                     input.reservation.id,
-                    None,
-                    true,
+                    (None, super::owner::TerminalLockScope::Pending),
                 )
                 .await?;
             if let Some(result) =
@@ -2450,6 +2450,13 @@ pub(crate) async fn allocate_request_event_cursor(
     key_id: &str,
     request_id: &str,
 ) -> Result<RequestEventCursor, AppError> {
+    lock_request_event_cursor(transaction).await?;
+    allocate_request_event_cursor_after_lock(transaction, now, tenant_id, key_id, request_id).await
+}
+
+pub(crate) async fn lock_request_event_cursor(
+    transaction: &mut Transaction<'_, Any>,
+) -> Result<(), AppError> {
     if transaction.as_mut().backend_name() == "PostgreSQL" {
         // One fixed namespace/key pair serializes the global SSE cursor until
         // the caller commits. It is deliberately independent of tenant data.
@@ -2460,6 +2467,17 @@ pub(crate) async fn allocate_request_event_cursor(
             .await?;
     }
 
+    Ok(())
+}
+
+/// The caller must retain the ordering lock in this same transaction.
+pub(crate) async fn allocate_request_event_cursor_after_lock(
+    transaction: &mut Transaction<'_, Any>,
+    now: i64,
+    tenant_id: &str,
+    key_id: &str,
+    request_id: &str,
+) -> Result<RequestEventCursor, AppError> {
     let last = sqlx::query(
         "SELECT event_at, event_id FROM request_events ORDER BY event_at DESC, event_id DESC LIMIT 1",
     )
@@ -2599,23 +2617,6 @@ pub(crate) async fn claim_request_event_locator(
     }
 }
 
-pub(crate) async fn record_request_started_in_transaction(
-    transaction: &mut Transaction<'_, Any>,
-    request: &NewRequest,
-    now: i64,
-) -> Result<(), AppError> {
-    insert_request_started_record_in_transaction(transaction, request, now).await?;
-    publish_request_started_in_transaction(transaction, request, now).await
-}
-
-pub(crate) async fn publish_request_started_in_transaction(
-    transaction: &mut Transaction<'_, Any>,
-    request: &NewRequest,
-    now: i64,
-) -> Result<(), AppError> {
-    publish_request_started_with_obligation_in_transaction(transaction, request, now, false).await
-}
-
 pub(crate) async fn publish_request_started_with_obligation_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request: &NewRequest,
@@ -2688,6 +2689,7 @@ async fn insert_request_started_record_with_model_in_transaction(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn publish_pending_started_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
@@ -3036,15 +3038,11 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
         ),
         None => None,
     };
-    crate::db::history_immutable_outbox::PreparedEventCapture::publish(
+    let (_, inserted) = crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
         tx,
         pending_started,
-        completed_at,
-    )
-    .await?;
-    let inserted = crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-        tx,
         prepared,
+        completed_at,
         completed_at,
     )
     .await?;

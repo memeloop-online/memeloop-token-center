@@ -130,6 +130,7 @@ async fn delayed_complete403_body_fails_over_only_for_definite_quota() {
 
 #[tokio::test]
 async fn explicit403_quota_fails_over_avoids_failed_model_and_recovers_only_from_real_probe() {
+    eprintln!("quota403 phase=entry");
     assert_quota_failover_and_real_probe_recovery(
         ResponseTemplate::new(403).set_body_json(json!({
             "error": {"code":"insufficient_user_quota", "type":"new_api_error",
@@ -156,6 +157,7 @@ async fn assert_quota_failover_and_real_probe_recovery(
     rejection: ResponseTemplate,
     upstream_status: u16,
 ) {
+    eprintln!("quota403 phase=fixture_start");
     let exhausted = MockServer::start().await;
     let healthy = MockServer::start().await;
     let unauthorized = MockServer::start().await;
@@ -185,6 +187,38 @@ async fn assert_quota_failover_and_real_probe_recovery(
         ],
     )
     .await;
+    eprintln!("quota403 phase=fixture_ready");
+    // Use the real TCP server task boundary instead of polling the Gateway
+    // router inside the multi-phase client fixture's future.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let gateway = router_for_role(fixture.state.clone(), RuntimeRole::Gateway);
+    let server = tokio::spawn(async move { axum::serve(listener, gateway).await.unwrap() });
+    struct StopGateway(tokio::task::AbortHandle);
+    impl Drop for StopGateway {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _stop_gateway = StopGateway(server.abort_handle());
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let send_chat = || async {
+        let response = client.post(&gateway_url).bearer_auth(&fixture.key)
+            .json(&json!({"model":fixture.model,"messages":[{"role":"user","content":"probe"}],"stream":false}))
+            .send().await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let mut response = Response::new(Body::from_stream(response.bytes_stream()));
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        response
+    };
     let tenant = "resilient-explicit403-quota";
     let account = fixture.accounts[0];
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
@@ -234,8 +268,9 @@ async fn assert_quota_failover_and_real_probe_recovery(
         "upstream-health-probe", &account.to_string(),
         &serde_json::to_vec(&json!({"enabled":true,"billing_key_id":fixture.key_id,"interval_seconds":3600,"model":null,"prompt":"Reply with ok."})).unwrap(),
     ).await.unwrap();
-    for _ in 0..2 {
-        let response = send_resilient_chat(&fixture, None, false).await;
+    for attempt in 0..2 {
+        eprintln!("quota403 phase=chat_start attempt={attempt}");
+        let response = send_chat().await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
@@ -246,6 +281,7 @@ async fn assert_quota_failover_and_real_probe_recovery(
         assert!(!String::from_utf8_lossy(&bytes).contains("quota-canary"));
         fixture.state.routing_persistence.drain_for_test().await;
     }
+    eprintln!("quota403 phase=chat_evidence");
     let evidence = sqlx::query("SELECT upstream_model,failure_kind,reset_at FROM upstream_supplier_availability WHERE upstream_account_id=$1")
         .bind(account.to_string()).fetch_one(&pool).await.unwrap();
     assert_eq!(evidence.get::<String, _>("upstream_model"), "upstream-0");
@@ -298,7 +334,32 @@ async fn assert_quota_failover_and_real_probe_recovery(
             .iter()
             .map(|candidate| candidate.account_id)
             .collect::<Vec<_>>(),
-        vec![fixture.accounts[1]]
+        // An unknown reset remains recoverable, not permanently excluded.
+        // An explicit hint may inspect it but cannot add the unauthorized account.
+        vec![account, fixture.accounts[1]]
+    );
+    let ordinary = fixture
+        .state
+        .db
+        .list_authorized_upstream_candidates_with_hint(
+            fixture.key_id,
+            identity.tenant_id,
+            &fixture.model,
+            "openai",
+            crate::db::RouteSelectionOptions {
+                upstream_account_hint: None,
+                ..selection
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ordinary
+            .iter()
+            .map(|candidate| candidate.account_id)
+            .collect::<Vec<_>>(),
+        vec![fixture.accounts[1], account],
+        "ordinary routing prefers healthy capacity while retaining recoverable evidence"
     );
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -335,6 +396,7 @@ async fn assert_quota_failover_and_real_probe_recovery(
         .expect(1)
         .mount(&exhausted)
         .await;
+    eprintln!("quota403 phase=failed_probe_start");
     let failed_probe = crate::api::upstreams::run_upstream_service_probe(
         &fixture.state,
         account,
@@ -342,6 +404,7 @@ async fn assert_quota_failover_and_real_probe_recovery(
         Some("upstream-0"),
     )
     .await;
+    eprintln!("quota403 phase=failed_probe_returned");
     assert_eq!(failed_probe["status"], "unhealthy", "{failed_probe}");
     assert_eq!(failed_probe["error_code"], "quota_exhausted");
     assert_eq!(failed_probe["upstream_status"], upstream_status);
@@ -360,6 +423,7 @@ async fn assert_quota_failover_and_real_probe_recovery(
         })))
         .expect(1).mount(&exhausted).await;
     tokio::time::sleep(Duration::from_millis(2)).await;
+    eprintln!("quota403 phase=recovery_probe_start");
     let probe = crate::api::upstreams::run_upstream_service_probe(
         &fixture.state,
         account,
@@ -367,6 +431,7 @@ async fn assert_quota_failover_and_real_probe_recovery(
         Some("upstream-0"),
     )
     .await;
+    eprintln!("quota403 phase=recovery_probe_returned");
     assert_eq!(probe["status"], "healthy", "{probe}");
     assert_eq!(probe["actual_model"], "upstream-0");
     assert_eq!(probe["upstream_status"], 200);
@@ -390,7 +455,8 @@ async fn assert_quota_failover_and_real_probe_recovery(
         .expect(1)
         .mount(&exhausted)
         .await;
-    let response = send_resilient_chat(&fixture, None, false).await;
+    eprintln!("quota403 phase=recovered_chat_start");
+    let response = send_chat().await;
     assert_eq!(response.status(), StatusCode::OK);
     let _ = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
         .await
@@ -398,6 +464,8 @@ async fn assert_quota_failover_and_real_probe_recovery(
     exhausted.verify().await;
     healthy.verify().await;
     unauthorized.verify().await;
+    server.abort();
+    let _ = server.await;
     pool.close().await;
 }
 

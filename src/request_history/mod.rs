@@ -1,6 +1,7 @@
 pub(crate) mod allocation;
 mod clickhouse;
 mod contract;
+pub(crate) mod delivery;
 pub(crate) mod event_original;
 pub mod migration;
 mod monitoring;

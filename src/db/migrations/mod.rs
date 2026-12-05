@@ -897,7 +897,14 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         name: "exact_import_receipt",
         sql: include_str!("../../../migrations/sqlite/0168_exact_import_receipt.sql"),
     },
+    EXISTING_SESSION_ANCHOR,
 ];
+
+const EXISTING_SESSION_ANCHOR: Migration = Migration {
+    version: 169,
+    name: "existing_session_archive_anchor",
+    sql: include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql"),
+};
 
 pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1760,6 +1767,7 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         name: "exact_import_receipt",
         sql: include_str!("../../../migrations/postgres/0168_exact_import_receipt.sql"),
     },
+    EXISTING_SESSION_ANCHOR,
 ];
 
 pub(super) async fn validate_started_capability(
@@ -1936,7 +1944,7 @@ impl Database {
                 ));
             }
         } else {
-            self.install_schema_track(super::capability::SchemaTrack::Linear168)?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear169)?;
         }
         Ok(())
     }
@@ -2229,6 +2237,75 @@ fn is_default_partition_overlap(error: &sqlx::Error) -> bool {
         sqlx::Error::Database(database_error)
             if database_error.code().as_deref() == Some("23514")
     )
+}
+
+#[cfg(test)]
+async fn remove_post153_fixture_schema(database: &Database) {
+    // These isolated fixtures replay migrations after deleting their ledger.
+    // Remove later schema in dependency order, preserving real migration DDL.
+    sqlx::query("DROP TABLE existing_session_archive_anchors")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let import_guards: &[&'static str] = if matches!(database.backend, DatabaseBackend::PostgreSql)
+    {
+        &[
+            "DROP TRIGGER request_locator_exact_import_guard ON request_record_locators",
+            "DROP TRIGGER unlinked_exact_import_insert_guard ON session_archive_unlinked_requests",
+            "DROP TRIGGER unlinked_exact_import_update_guard ON session_archive_unlinked_requests",
+            "DROP FUNCTION guard_native_exact_import_identity()",
+            "DROP FUNCTION guard_unlinked_exact_import_identity()",
+        ]
+    } else {
+        &[
+            "DROP TRIGGER request_locator_exact_import_guard",
+            "DROP TRIGGER unlinked_exact_import_insert_guard",
+            "DROP TRIGGER unlinked_exact_import_update_guard",
+        ]
+    };
+    for &statement in import_guards {
+        sqlx::query(statement)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
+    for statement in [
+        "DROP TABLE exact_import_receipts",
+        "DROP TABLE request_identity_claims",
+        "DROP INDEX session_routing_terminals_key_pair_idx",
+        "ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session",
+        "ALTER TABLE session_routing_terminals DROP COLUMN key_pair_signal",
+        "ALTER TABLE session_routing_terminals DROP COLUMN key_credential_generation",
+        "ALTER TABLE session_routing_terminals DROP COLUMN upstream_credential_generation",
+        "ALTER TABLE session_routing_terminals DROP COLUMN upstream_transport_revision",
+        "ALTER TABLE session_routing_terminals DROP COLUMN upstream_model",
+        "ALTER TABLE session_routing_terminals DROP COLUMN key_endpoint",
+        "DROP TABLE upstream_oauth_rejected_generations",
+        "DROP TABLE request_history_activation",
+        "DROP TABLE request_history_baseline_chunks",
+        "DROP TABLE request_history_baseline_runs",
+        "DROP INDEX request_records_started_pending",
+        "ALTER TABLE request_records DROP COLUMN started_event_pending",
+        "DROP INDEX request_records_orphan_settled_candidates",
+        "ALTER TABLE upstream_supplier_availability DROP COLUMN capacity_scope",
+        "ALTER TABLE upstream_quota_observations DROP COLUMN observed_at",
+        "ALTER TABLE upstream_quota_observations DROP COLUMN started_at",
+        "ALTER TABLE request_history_backfill DROP COLUMN after_created_at",
+        "ALTER TABLE request_history_backfill DROP COLUMN legacy_after_id",
+        "DROP TABLE request_history_delivery_control",
+        "DROP TABLE request_history_identities",
+        "DROP TABLE request_history_immutable_outbox",
+        "ALTER TABLE archive_staging_attempts DROP COLUMN backend_identity",
+        "DROP TABLE group_allocation_history_hours",
+        "DROP TABLE group_allocation_history_contributions",
+        "DROP TABLE group_allocation_history_receipts",
+        "DROP TABLE group_allocation_history_state",
+    ] {
+        sqlx::query(statement)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
 }
 
 #[cfg(test)]

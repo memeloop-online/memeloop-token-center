@@ -4,13 +4,16 @@ use crate::db::UpstreamFailureKind;
 mod admission;
 mod anthropic;
 mod candidates;
+mod capacity;
 mod clock;
 pub(super) mod codex;
 mod compact_file;
 pub(super) mod diagnostics;
 mod http;
 #[cfg(test)]
-pub(super) use http::{with_failed_probe_preparation, with_native_kimi_mock_target};
+pub(super) use http::{
+    with_direct_deepseek_mock_target, with_failed_probe_preparation, with_native_kimi_mock_target,
+};
 #[cfg(test)]
 mod component_workspace_tests;
 pub(super) mod kimi;
@@ -19,6 +22,7 @@ mod kimi_workspace_tests;
 mod oauth_rejection;
 pub(super) mod outcome;
 mod policy;
+pub(super) use capacity::SupplierAdmissionAuthority;
 pub(super) use policy::PreExecutionRecovery;
 #[cfg(test)]
 pub(super) use policy::test_preexecution_wait;
@@ -567,9 +571,12 @@ pub(super) async fn send_proxy_route(
         let mut result =
             http::send_reqwest_proxy_route(state, headers, protocol, request_id, route, attempt)
                 .await?;
-        if route.route.driver != crate::oauth::managed::kimi::PROVIDER_DRIVER
-            || result.response.status() != StatusCode::FORBIDDEN
-        {
+        let kimi = route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
+            && result.response.status() == StatusCode::FORBIDDEN;
+        let deepseek = result.admission_authority
+            == Some(SupplierAdmissionAuthority::DirectDeepSeek)
+            && result.response.status() == StatusCode::TOO_MANY_REQUESTS;
+        if !kimi && !deepseek {
             return Ok(result);
         }
         let retry_at =
@@ -580,8 +587,11 @@ pub(super) async fn send_proxy_route(
                 // supplier's delay to our fallback interval.
                 codex::quota::RetryAfter::Unusable => return Ok(result),
             };
-        let (response, _, _, rejected_before_execution) =
-            codex::quota::inspect_supplier_quota(result.response).await;
+        let (response, _, _, rejected_before_execution) = if deepseek {
+            codex::quota::inspect_deepseek_admission(result.response).await
+        } else {
+            codex::quota::inspect_supplier_quota(result.response).await
+        };
         result.response = response;
         if !rejected_before_execution {
             return Ok(result);
@@ -603,17 +613,24 @@ pub(super) async fn send_proxy_route(
             return Ok(result);
         }
         if let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity) {
-            drop(result.response.with_discarded_attempt_capture(
-                state,
-                identity,
-                crate::archive::RawResponseAttempt {
-                    outbound_attempt: attempt,
-                    subattempt: 1,
-                    upstream_account_id: route.route.account_id,
-                    model_route_id: route.route.route_id,
-                    status_code: StatusCode::FORBIDDEN.as_u16(),
-                },
-            ));
+            drop(
+                result.response.with_discarded_attempt_capture(
+                    state,
+                    identity,
+                    crate::archive::RawResponseAttempt {
+                        outbound_attempt: attempt,
+                        subattempt: 1,
+                        upstream_account_id: route.route.account_id,
+                        model_route_id: route.route.route_id,
+                        status_code: if deepseek {
+                            StatusCode::TOO_MANY_REQUESTS
+                        } else {
+                            StatusCode::FORBIDDEN
+                        }
+                        .as_u16(),
+                    },
+                ),
+            );
         }
         attempt = attempt.saturating_add(1);
     }
@@ -661,8 +678,11 @@ mod compact_bridge_tests {
         state.proxy_memory_budget = std::sync::Arc::new(ProxyMemoryBudget::new(256 * 1024));
         state.responses_request_spool = RequestSpoolAdmission::new(directory.path().to_owned())
             .with_memory_store(MemoryObjectStore::new());
+        let request_id = Uuid::now_v7();
+        let tenant_id = Uuid::now_v7();
         let memory = state.proxy_memory_budget.reservation();
         let original = Bytes::from(vec![b'x'; 128 * 1024]);
+        eprintln!("route_workspace_phase=capture");
         let source = state
             .responses_request_spool
             .capture_with_memory(
@@ -671,15 +691,36 @@ mod compact_bridge_tests {
                 Some(original.len()),
                 Some(&memory),
                 0,
-                Some("route-workspace-reclaim"),
+                Some(&request_id.to_string()),
             )
             .await
             .unwrap();
+        eprintln!("route_workspace_phase=staging_ack");
         assert!(source.upload_outcome().await);
         assert!(state.proxy_memory_budget.temporary(192 * 1024).is_err());
+        eprintln!("route_workspace_phase=typed_publication");
+        // A staging ACK alone does not authorize dropping the carrier's RAM.
+        // Use the same typed publication and verified handoff as archival completion.
+        let object = state
+            .archive
+            .put_tenant_content(tenant_id, original.clone())
+            .await
+            .unwrap();
+        state
+            .archive
+            .publish_raw_capture(tenant_id, request_id, "request", &object)
+            .await
+            .unwrap();
+        source
+            .carrier()
+            .unwrap()
+            .handoff_verified_publication(state.archive.clone(), object)
+            .unwrap();
+        eprintln!("route_workspace_phase=handoff_complete");
         let workspace = route_temporary_memory(&state, 192 * 1024).unwrap();
-        assert_eq!(source.read_all().await.unwrap(), original);
         drop(workspace);
+        assert_eq!(source.read_all().await.unwrap(), original);
+        eprintln!("route_workspace_phase=readback_complete");
         drop(source);
         drop(memory);
         assert_eq!(state.proxy_memory_budget.snapshot().0, 0);

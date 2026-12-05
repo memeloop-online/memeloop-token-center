@@ -57,25 +57,27 @@ async fn settled(fixture: &CodexRouteFixture, status: i64) {
 }
 
 async fn streaming(version: http::Version, cancel: bool, silence: bool) {
+    protocol_stage(version, "stream_fixture");
     let fixture = codex_route_fixture("protocol-stream").await;
     super::ha_policy::set_policy(
         &fixture,
         json!({"http_protocol": account_protocol(version)}),
     )
     .await;
+    protocol_stage(version, "stream_peer_setup");
     let mut peer = Peer::for_account(&fixture, version).await;
     fixture
         .state
         .codex_clients
         .install_test_client(peer.client.clone());
-    let send = send_codex_route_to_endpoint(
+    let mut send = Box::pin(send_codex_route_to_endpoint(
         &fixture,
         peer.endpoint(),
         "/v1/responses",
         json!({"model":fixture.model,"input":"protocol contract","stream":true,
             "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}),
-    );
-    tokio::pin!(send);
+    ));
+    protocol_stage(version, "stream_await_post");
     let (post, early_response) = tokio::select! {
         post = peer.post() => (post, None),
         response = &mut send => {
@@ -148,6 +150,7 @@ async fn streaming(version: http::Version, cancel: bool, silence: bool) {
         assert!(last_progress.elapsed() <= Duration::from_secs(25));
         assert!(progress_count - initial_progress >= 18);
     }
+    protocol_stage(version, "stream_await_settlement");
     if cancel {
         drop(body);
         settled(&fixture, 499).await;
@@ -181,6 +184,7 @@ async fn streaming(version: http::Version, cancel: bool, silence: bool) {
 }
 
 async fn compact(version: http::Version) {
+    protocol_stage(version, "fixture");
     let fixture = codex_route_fixture("protocol-compact").await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let mut config: Value = serde_json::from_str(
@@ -200,6 +204,7 @@ async fn compact(version: http::Version) {
         .await
         .unwrap();
     pool.close().await;
+    protocol_stage(version, "peer_setup");
     let mut peer = Peer::for_account(&fixture, version).await;
     fixture
         .state
@@ -212,33 +217,48 @@ async fn compact(version: http::Version) {
         json!({"model":fixture.model,"input":[{"role":"user","content":"summarize"},{"type":"compaction_trigger"}],"stream":false}),
     );
     tokio::pin!(send);
+    protocol_stage(version, "await_post");
     let post = tokio::select! {
         post = peer.post() => post,
         _ = &mut send => panic!("must reach peer before response"),
     };
+    protocol_stage(version, "deadline_window");
     tokio::select! {
         _ = tokio::time::sleep(Duration::from_secs(3)) => {},
         _ = &mut send => panic!("compact must outlive failover and transport deadlines"),
     }
+    protocol_stage(version, "emit_created");
     emit(&post, CREATED).await;
+    protocol_stage(version, "emit_complete");
     complete(post).await;
+    protocol_stage(version, "await_response");
     let response = send.await;
     assert_eq!(response.status(), StatusCode::OK);
+    protocol_stage(version, "read_body");
     let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
         .await
         .unwrap();
     assert!(std::str::from_utf8(&body).unwrap().contains("cutover-ok"));
+    protocol_stage(version, "await_settlement");
     settled(&fixture, 200).await;
     assert_eq!(peer.posts.load(Ordering::SeqCst), 1);
+    protocol_stage(version, "contract_complete");
+}
+
+fn protocol_stage(version: http::Version, phase: &'static str) {
+    eprintln!("native_tls_socks_contract version={version:?} phase={phase}");
 }
 
 #[tokio::test]
 async fn native_tls_socks_h1_h2_stream_tool_cancel_and_compact_contract() {
     for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
         tokio::time::timeout(Duration::from_secs(60), async {
-            streaming(version, false, false).await;
-            streaming(version, true, false).await;
-            compact(version).await;
+            protocol_stage(version, "stream_complete_begin");
+            Box::pin(streaming(version, false, false)).await;
+            protocol_stage(version, "stream_cancel_begin");
+            Box::pin(streaming(version, true, false)).await;
+            protocol_stage(version, "compact_begin");
+            Box::pin(compact(version)).await;
         })
         .await
         .expect("bounded native protocol contract");

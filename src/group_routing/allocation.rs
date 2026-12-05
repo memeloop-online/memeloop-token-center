@@ -21,6 +21,10 @@ impl Reservation {
         input: &GroupRoutingInput,
         session_identity: Option<crate::db::allocation::AllocationSession<'_>>,
     ) -> Result<Self, AppError> {
+        #[cfg(test)]
+        if let Ok(delay) = super::ALLOCATION_READ_WAIT_FOR_TEST.try_with(|delay| *delay) {
+            tokio::time::sleep(delay).await;
+        }
         let now = crate::db::unix_millis();
         let session = (session != request).then_some(session);
         let preference = if let Some(identity) = session_identity {
@@ -59,14 +63,16 @@ impl Reservation {
         if input.quota_context.is_none() {
             return Err(AppError::internal("allocation_quota_context_unavailable"));
         }
-        let revision = state.db.allocation_revision(tenant).await?;
         let identities: BTreeMap<_, _> = input
             .candidates
             .iter()
             .map(|row| (row.account_id.clone(), row.generation))
             .collect();
         let ids: Vec<_> = identities.keys().cloned().collect();
-        let usage = state.db.allocation_usage(tenant, &ids, now).await?;
+        let (revision, usage) = state
+            .db
+            .allocation_revision_and_usage(tenant, &ids, now)
+            .await?;
         let mut usage_by_account: BTreeMap<&str, Vec<_>> = BTreeMap::new();
         for row in &usage {
             usage_by_account

@@ -167,7 +167,14 @@ async fn completion_orders(database: &Database) {
                             .unwrap()
                     );
                 }
-                assert_counts(database, request_id, reservation.id, 1).await;
+                assert_counts_for_event(
+                    database,
+                    request_id,
+                    reservation.id,
+                    1,
+                    if deferred { "projected" } else { "finished" },
+                )
+                .await;
                 let row = sqlx::query("SELECT response_object, status_code, error_code, input_tokens, output_tokens, cost_micros FROM request_records WHERE id = $1")
                     .bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
                 assert_eq!(row.get::<String, _>("response_object"), expected);
