@@ -333,13 +333,9 @@ impl Database {
             None => None,
         };
         timings.enter(ProjectionStage::EventPublish);
-        crate::db::history_immutable_outbox::PreparedEventCapture::publish(&mut transaction, pending_started, now).await?;
-        crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-            &mut transaction,
-            prepared,
-            task.try_get("completed_at")?,
-        )
-        .await?;
+        crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
+            &mut transaction, pending_started, prepared, now, task.try_get("completed_at")?,
+        ).await?;
         timings.enter(ProjectionStage::Commit);
         transaction.commit().await?;
         Ok(true)

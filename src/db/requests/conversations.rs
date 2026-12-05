@@ -2630,15 +2630,11 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         ),
         None => None,
     };
-    crate::db::history_immutable_outbox::PreparedEventCapture::publish(
+    let (_, inserted) = crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
         transaction,
         pending_started,
-        unix_millis(),
-    )
-    .await?;
-    let inserted = crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-        transaction,
         prepared,
+        unix_millis(),
         unix_millis(),
     )
     .await?;
