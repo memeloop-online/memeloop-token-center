@@ -1,6 +1,8 @@
 //! Global operator installation. HTTP supplies artifact references and an exact
 //! review receipt, never filesystem paths, registry credentials or signing keys.
 use super::*;
+mod diagnostics;
+use diagnostics::{Observation, Phase, observe};
 use std::{collections::BTreeSet, process::Stdio};
 use tokio::io::AsyncReadExt;
 
@@ -211,7 +213,11 @@ impl ApplicationPlugins {
             .installation_plugin_release_resolution(key_hash, actor)
             .await?;
         if let Some(resolution) = &resolution {
-            self.verify_installation_base(resolution).await?;
+            observe(
+                Phase::BaseValidation,
+                self.verify_installation_base(resolution),
+            )
+            .await?;
             let release = &resolution.release;
             // Operator confirmation authorizes exactly this source, immutable
             // artifact and signer for this installation. Never mutate host policy.
@@ -472,6 +478,7 @@ impl ApplicationPlugins {
                 let _permit = permit;
                 let attempt_deadline =
                     PACKAGE_DEADLINE * input.packages.len() as u32 + STORAGE_DEADLINE * 2;
+                let mut attempt = Observation::start(Phase::Attempt);
                 let work = bounded_install_phase(
                     attempt_deadline,
                     authority.perform_install(&id, &attempt_id, &input, &policy),
@@ -479,8 +486,10 @@ impl ApplicationPlugins {
                 let result = authority
                     .with_installation_lease(&id, &attempt_id, work)
                     .await;
+                attempt.result(&result);
                 let review = result.ok();
-                let _ = tokio::time::timeout(
+                let mut finish = Observation::start(Phase::FinishDb);
+                let finished = tokio::time::timeout(
                     Duration::from_secs(10),
                     authority.db.finish_plugin_installation(
                         &id,
@@ -491,6 +500,17 @@ impl ApplicationPlugins {
                     ),
                 )
                 .await;
+                let finish_outcome = match &finished {
+                    Ok(Ok(())) if review.is_some() => "review_ready",
+                    Ok(Ok(())) => "failed_recorded",
+                    Ok(Err(_)) => "database_failed",
+                    Err(_) => "database_timeout",
+                };
+                tracing::info!(finish_outcome, "plugin installation finish");
+                match finished {
+                    Ok(result) => finish.result(&result),
+                    Err(_) => finish.deadline(),
+                }
             });
         }
         Ok(record)
@@ -511,128 +531,150 @@ impl ApplicationPlugins {
             .db
             .installation_plugin_release_resolution(&record.idempotency_hash, &record.actor)
             .await?;
-        let (trust, mut checkpoints) = bounded_install_phase(STORAGE_DEADLINE, async {
-            let trust = trust_digest(policy).await?;
-            tokio::fs::create_dir_all(&policy.plugin_root)
+        let (trust, mut checkpoints) = observe(
+            Phase::StoragePrepare,
+            bounded_install_phase(STORAGE_DEADLINE, async {
+                let trust = trust_digest(policy).await?;
+                tokio::fs::create_dir_all(&policy.plugin_root)
+                    .await
+                    .map_err(|_| AppError::internal("installation_perform_install_1"))?;
+                let parent = tokio::fs::symlink_metadata(&policy.plugin_root)
+                    .await
+                    .map_err(|_| AppError::internal("installation_perform_install_2"))?;
+                if !parent.is_dir() || parent.file_type().is_symlink() {
+                    return Err(AppError::Forbidden);
+                }
+                let claim_root = inventory_root.clone();
+                let owner = attempt_id.to_owned();
+                let permit = tokio::time::timeout(
+                    ADMISSION_WAIT,
+                    INSTALL_STORAGE_PERMITS.clone().acquire_owned(),
+                )
                 .await
-                .map_err(|_| AppError::internal("installation_perform_install_1"))?;
-            let parent = tokio::fs::symlink_metadata(&policy.plugin_root)
+                .map_err(|_| AppError::capacity_error("plugin_installation_capacity"))?
+                .map_err(|_| AppError::internal("installation_perform_install_3"))?;
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    claim_inventory_root(&claim_root, &owner)
+                })
                 .await
-                .map_err(|_| AppError::internal("installation_perform_install_2"))?;
-            if !parent.is_dir() || parent.file_type().is_symlink() {
-                return Err(AppError::Forbidden);
-            }
-            let claim_root = inventory_root.clone();
-            let owner = attempt_id.to_owned();
-            let permit = tokio::time::timeout(
-                ADMISSION_WAIT,
-                INSTALL_STORAGE_PERMITS.clone().acquire_owned(),
-            )
-            .await
-            .map_err(|_| AppError::capacity_error("plugin_installation_capacity"))?
-            .map_err(|_| AppError::internal("installation_perform_install_3"))?;
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                claim_inventory_root(&claim_root, &owner)
-            })
-            .await
-            .map_err(|_| AppError::internal("installation_perform_install_4"))??;
-            let checkpoints = self.db.plugin_installation(operation_id).await?.checkpoints;
-            Ok((trust, checkpoints))
-        })
+                .map_err(|_| AppError::internal("installation_perform_install_4"))??;
+                let checkpoints = self.db.plugin_installation(operation_id).await?.checkpoints;
+                Ok((trust, checkpoints))
+            }),
+        )
         .await?;
         if let Some(resolution) = &resolution {
-            self.verify_installation_base(resolution).await?;
+            observe(
+                Phase::BaseValidation,
+                self.verify_installation_base(resolution),
+            )
+            .await?;
         }
         for reference in &input.packages {
             bounded_install_phase(PACKAGE_DEADLINE, async {
                 if let Some(checkpoint) = checkpoints.get(reference)
-                    && checkpoint_matches(&inventory_root, reference, &trust, checkpoint).await?
+                    && observe(
+                        Phase::CheckpointRead,
+                        checkpoint_matches(&inventory_root, reference, &trust, checkpoint),
+                    )
+                    .await?
                 {
                     return Ok(());
                 }
-                let mut command = crate::plugin_runtime_companions::plugin_installer_command()
-                    .map_err(|_| AppError::internal("installation_perform_install_5"))?;
-                command
-                    .arg(reference)
-                    .arg("--plugin-dir")
-                    .arg(&policy.plugin_root)
-                    .arg("--publication-attempt-id")
-                    .arg(attempt_id)
-                    .stdin(if policy.ephemeral_proxy_credentials.is_some() {
-                        Stdio::piped()
-                    } else {
-                        Stdio::null()
-                    })
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true);
-                for source in &policy.allowed_sources {
-                    command.arg("--allowed-source").arg(source);
-                }
-                policy.apply_signer(reference, &mut command)?;
-                policy.apply_egress(&mut command)?;
-                if let Some(credentials) = policy.credentials_for(reference) {
-                    credentials.apply(&mut command);
-                }
-                let mut child = command.spawn().map_err(|_| {
-                    tracing::warn!(stage = "installer_spawn", "plugin installation failed");
-                    AppError::internal("installation_perform_install_1")
-                })?;
-                if let Some((username, password)) = &policy.ephemeral_proxy_credentials {
-                    use tokio::io::AsyncWriteExt;
-                    let mut stdin = child
-                        .stdin
-                        .take()
-                        .ok_or(AppError::internal("installation_perform_install_2"))?;
-                    let payload =
-                        serde_json::to_vec(&json!({"username":username,"password":password}))
-                            .map_err(|_| AppError::internal("installation_perform_install_6"))?;
-                    stdin
-                        .write_all(&payload)
-                        .await
-                        .map_err(|_| AppError::internal("installation_perform_install_7"))?;
-                    stdin
-                        .shutdown()
-                        .await
-                        .map_err(|_| AppError::internal("installation_perform_install_8"))?;
-                }
-                let mut stderr = child
-                    .stderr
-                    .take()
-                    .ok_or(AppError::internal("installation_perform_install_3"))?;
-                let capture = async {
-                    use tokio::io::AsyncReadExt;
-                    let mut captured = Vec::new();
-                    let mut buffer = [0u8; 4096];
-                    loop {
-                        let count = stderr.read(&mut buffer).await?;
-                        if count == 0 {
-                            break;
-                        }
-                        let retain = count.min((64 * 1024usize).saturating_sub(captured.len()));
-                        captured.extend_from_slice(&buffer[..retain]);
+                observe(Phase::InstallerDownloadVerify, async {
+                    let mut command = crate::plugin_runtime_companions::plugin_installer_command()
+                        .map_err(|_| AppError::internal("installation_perform_install_5"))?;
+                    command
+                        .arg(reference)
+                        .arg("--plugin-dir")
+                        .arg(&policy.plugin_root)
+                        .arg("--publication-attempt-id")
+                        .arg(attempt_id)
+                        .stdin(if policy.ephemeral_proxy_credentials.is_some() {
+                            Stdio::piped()
+                        } else {
+                            Stdio::null()
+                        })
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true);
+                    for source in &policy.allowed_sources {
+                        command.arg("--allowed-source").arg(source);
                     }
-                    Ok::<_, std::io::Error>(captured)
-                };
-                // Drain concurrently (bounded retained bytes) without an orphan
-                // task. Existing phase timeout drops/kills this owned child.
-                let (status, captured) = tokio::join!(child.wait(), capture);
-                let status = status.map_err(|_| AppError::internal("installation_site_1"))?;
-                if !status.success() {
-                    log_installer_diagnostics(&captured.unwrap_or_default());
-                    tracing::warn!(
-                        stage = "installer_exit",
-                        exit_code = status.code(),
-                        "plugin installation failed"
-                    );
-                    return Err(AppError::internal("installation_perform_install_4"));
-                }
-                let checkpoint = package_checkpoint(&inventory_root, reference, &trust).await?;
+                    policy.apply_signer(reference, &mut command)?;
+                    policy.apply_egress(&mut command)?;
+                    if let Some(credentials) = policy.credentials_for(reference) {
+                        credentials.apply(&mut command);
+                    }
+                    let mut child = command.spawn().map_err(|_| {
+                        tracing::warn!(stage = "installer_spawn", "plugin installation failed");
+                        AppError::internal("installation_perform_install_1")
+                    })?;
+                    if let Some((username, password)) = &policy.ephemeral_proxy_credentials {
+                        use tokio::io::AsyncWriteExt;
+                        let mut stdin = child
+                            .stdin
+                            .take()
+                            .ok_or(AppError::internal("installation_perform_install_2"))?;
+                        let payload =
+                            serde_json::to_vec(&json!({"username":username,"password":password}))
+                                .map_err(|_| AppError::internal("installation_perform_install_6"))?;
+                        stdin
+                            .write_all(&payload)
+                            .await
+                            .map_err(|_| AppError::internal("installation_perform_install_7"))?;
+                        stdin
+                            .shutdown()
+                            .await
+                            .map_err(|_| AppError::internal("installation_perform_install_8"))?;
+                    }
+                    let mut stderr = child
+                        .stderr
+                        .take()
+                        .ok_or(AppError::internal("installation_perform_install_3"))?;
+                    let capture = async {
+                        use tokio::io::AsyncReadExt;
+                        let mut captured = Vec::new();
+                        let mut buffer = [0u8; 4096];
+                        loop {
+                            let count = stderr.read(&mut buffer).await?;
+                            if count == 0 {
+                                break;
+                            }
+                            let retain = count.min((64 * 1024usize).saturating_sub(captured.len()));
+                            captured.extend_from_slice(&buffer[..retain]);
+                        }
+                        Ok::<_, std::io::Error>(captured)
+                    };
+                    // Drain concurrently (bounded retained bytes) without an orphan
+                    // task. Existing phase timeout drops/kills this owned child.
+                    let (status, captured) = tokio::join!(child.wait(), capture);
+                    let status = status.map_err(|_| AppError::internal("installation_site_1"))?;
+                    if !status.success() {
+                        log_installer_diagnostics(&captured.unwrap_or_default());
+                        tracing::warn!(
+                            stage = "installer_exit",
+                            exit_code = status.code(),
+                            "plugin installation failed"
+                        );
+                        return Err(AppError::internal("installation_perform_install_4"));
+                    }
+                    Ok(())
+                })
+                .await?;
+                let checkpoint = observe(
+                    Phase::CheckpointRead,
+                    package_checkpoint(&inventory_root, reference, &trust),
+                )
+                .await?;
                 checkpoints.insert(reference.clone(), checkpoint);
-                self.db
-                    .checkpoint_plugin_installation(operation_id, attempt_id, &checkpoints)
-                    .await?;
+                observe(
+                    Phase::CheckpointWrite,
+                    self.db
+                        .checkpoint_plugin_installation(operation_id, attempt_id, &checkpoints),
+                )
+                .await?;
                 Ok(())
             })
             .await?;
@@ -641,29 +683,42 @@ impl ApplicationPlugins {
             // Install into this fresh attempt before copying the base. Only IDs
             // from successfully signature-verified packages may replace grants;
             // release metadata and the requested repository name are not IDs.
-            let retained = retained_after_verified_packages(
-                resolution
-                    .as_ref()
-                    .and_then(|value| value.retained.as_ref()),
-                &input.packages,
-                &checkpoints,
-                &inventory_root,
-                &trust,
+            let retained = observe(
+                Phase::RetainSelection,
+                retained_after_verified_packages(
+                    resolution
+                        .as_ref()
+                        .and_then(|value| value.retained.as_ref()),
+                    &input.packages,
+                    &checkpoints,
+                    &inventory_root,
+                    &trust,
+                ),
             )
             .await?;
             if let Some(retained) = &retained {
-                super::retained_installation::retain_approved_installations(
-                    retained,
-                    &inventory_root,
+                observe(
+                    Phase::RetainCopy,
+                    super::retained_installation::retain_approved_installations(
+                        retained,
+                        &inventory_root,
+                    ),
                 )
                 .await?;
             }
-            let runtime = self.review_runtime(inventory_root).await?;
+            let runtime = observe(Phase::RuntimeLoad, self.review_runtime(inventory_root)).await?;
             if let Some(retained) = &retained {
-                super::retained_installation::verify_retained_grants(retained, &runtime)?;
+                observe(Phase::GrantValidation, async {
+                    super::retained_installation::verify_retained_grants(retained, &runtime)
+                })
+                .await?;
             }
             if let Some(resolution) = &resolution {
-                self.verify_installation_base(resolution).await?;
+                observe(
+                    Phase::BaseValidation,
+                    self.verify_installation_base(resolution),
+                )
+                .await?;
             }
             let digest = review_digest(&runtime, &trust)?;
             let review = json!({"plugins":runtime.manifests()});
@@ -806,7 +861,11 @@ impl ApplicationPlugins {
                     grants.insert(id.clone(), versions.clone());
                 }
             }
-            self.verify_installation_base(resolution).await?;
+            observe(
+                Phase::BaseValidation,
+                self.verify_installation_base(resolution),
+            )
+            .await?;
         }
         let entry = PreinstalledInventory { root, grants };
         let path = self.inventory_file.clone().ok_or(AppError::Forbidden)?;
@@ -975,8 +1034,12 @@ async fn run_with_lease<T, R: std::future::Future<Output = Result<(), AppError>>
         tokio::select! {
             result = &mut work => return result,
             _ = renewal.tick() => {
-                tokio::time::timeout(Duration::from_secs(10), renew())
-                    .await.map_err(|_| AppError::capacity_error("plugin_installation_capacity"))??;
+                let mut observation = Observation::start(Phase::LeaseRenew);
+                let result = tokio::time::timeout(Duration::from_secs(10), renew()).await;
+                match result {
+                    Ok(result) => { observation.result(&result); result?; }
+                    Err(_) => { observation.deadline(); return Err(AppError::capacity_error("plugin_installation_capacity")); }
+                }
             }
         }
     }
@@ -3473,6 +3536,85 @@ printf '{"format_version":1,"source":"%s","digest":"%s","signature_policy":"cosi
         assert_eq!(retry.completed_packages, 0);
         assert!(retry.checkpoints.is_empty());
         assert_ne!(active.attempt_id, retry.attempt_id);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_diagnostics_preserve_real_checkpoint_runtime_and_finish_failures() {
+        let (directory, state, record, _) = fixture().await;
+        let authority = state.application_plugins.as_ref().unwrap();
+        let missing = directory.path().join("private-missing-tree");
+        assert!(
+            observe(
+                Phase::CheckpointRead,
+                package_checkpoint(&missing, "ghcr.io/example/new@sha256:invalid", "trust")
+            )
+            .await
+            .is_err()
+        );
+        std::fs::create_dir_all(&missing).unwrap();
+        std::fs::write(missing.join("plugin.json"), b"not-json-private-manifest").unwrap();
+        assert!(
+            observe(Phase::RuntimeLoad, authority.review_runtime(missing))
+                .await
+                .is_err()
+        );
+        let retained = PreinstalledInventory {
+            root: directory.path().join("private-retained-root"),
+            grants: BTreeMap::from([("private-client-id".into(), vec![])]),
+        };
+        assert!(matches!(
+            observe(
+                Phase::RetainCopy,
+                super::super::retained_installation::retain_approved_installations(
+                    &retained,
+                    directory.path(),
+                )
+            )
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+        let runtime = authority
+            .review_runtime(directory.path().join("private-install-root/baseline"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            observe(Phase::GrantValidation, async {
+                super::super::retained_installation::verify_retained_grants(&retained, &runtime)
+            })
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+        // A stale owner cannot finish this installation, even with observation enabled.
+        let stale = observe(
+            Phase::FinishDb,
+            state
+                .db
+                .finish_plugin_installation(&record.id, "not-the-attempt-owner", None),
+        )
+        .await;
+        assert!(stale.is_err());
+        assert_eq!(
+            state
+                .db
+                .plugin_installation(&record.id)
+                .await
+                .unwrap()
+                .status,
+            "review"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lifecycle_diagnostics_preserve_lease_failure_and_work_cancellation() {
+        let result = run_with_lease(
+            observe(
+                Phase::InstallerDownloadVerify,
+                std::future::pending::<Result<(), AppError>>(),
+            ),
+            || std::future::ready(Err(AppError::Forbidden)),
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::Forbidden)));
     }
 
     #[tokio::test(start_paused = true)]
