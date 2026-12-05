@@ -39,13 +39,47 @@ pub(super) async fn provider_types(
     Ok(Json(state.providers.list().to_vec()))
 }
 
+// Preserve explicit bearer precedence and each endpoint's existing scope.
+async fn require_directory_service(
+    headers: &HeaderMap,
+    state: &AppState,
+    scope: &str,
+) -> Result<(AuthenticatedService, Option<Uuid>), AppError> {
+    if !headers.contains_key(axum::http::header::AUTHORIZATION) && state.operator_browser_auth {
+        let (service, epoch) =
+            super::operator_identity::authenticate_context(headers, state).await?;
+        if !service.allows(scope) {
+            return Err(AppError::Forbidden);
+        }
+        Ok((service, Some(epoch)))
+    } else {
+        Ok((require_service(headers, state, scope).await?, None))
+    }
+}
+
+fn directory_response(value: impl IntoResponse, epoch: Option<Uuid>) -> Result<Response, AppError> {
+    let mut response = value.into_response();
+    if let Some(epoch) = epoch {
+        response.headers_mut().insert(
+            "x-mtc-operator-session-epoch",
+            axum::http::HeaderValue::from_str(&epoch.to_string())
+                .map_err(|_| AppError::internal("operator_session_epoch"))?,
+        );
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    Ok(response)
+}
+
 pub(super) async fn plugin_manifests(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, AppError> {
-    require_service(&headers, &state, "plugins:read").await?;
+    let (_, epoch) = require_directory_service(&headers, &state, "plugins:read").await?;
     let state = state.pin_application_plugins().await?;
-    Ok(Json(state.plugins.manifests()))
+    directory_response(Json(state.plugins.manifests()), epoch)
 }
 
 pub(super) async fn configuration_schemas(
@@ -75,21 +109,7 @@ pub(super) async fn list_tenants(
     headers: HeaderMap,
     Query(query): Query<TenantListQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    let (service, epoch) = if !headers.contains_key(axum::http::header::AUTHORIZATION)
-        && state.operator_browser_auth
-    {
-        let (service, epoch) =
-            super::operator_identity::authenticate_context(&headers, &state).await?;
-        if !service.allows("requests:read") {
-            return Err(AppError::Forbidden);
-        }
-        (service, Some(epoch))
-    } else {
-        (
-            require_service(&headers, &state, "requests:read").await?,
-            None,
-        )
-    };
+    let (service, epoch) = require_directory_service(&headers, &state, "requests:read").await?;
     let tenants = if let Some(scoped_tenant) = service.tenant_external_id {
         let visible = query
             .after_external_id
@@ -108,19 +128,7 @@ pub(super) async fn list_tenants(
             .list_tenants_page(query.after_external_id.as_deref(), query.limit)
             .await?
     };
-    let mut response = Json(tenants).into_response();
-    if let Some(epoch) = epoch {
-        response.headers_mut().insert(
-            "x-mtc-operator-session-epoch",
-            axum::http::HeaderValue::from_str(&epoch.to_string())
-                .map_err(|_| AppError::internal("operator_session_epoch"))?,
-        );
-        response.headers_mut().insert(
-            axum::http::header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("no-store"),
-        );
-    }
-    Ok(response)
+    directory_response(Json(tenants), epoch)
 }
 
 #[derive(Debug, Deserialize)]
