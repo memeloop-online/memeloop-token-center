@@ -911,7 +911,7 @@ jobs:
             grep -F '1 passed; 0 failed' /tmp/semantic-reader-scope.log
           done
   release-nine-contract:
-    if: github.ref == 'refs/heads/ci/pr1179-059-nine-20261205' && inputs.contract == 'release-059-nine' && inputs.source_revision == '0590062ecc6d451505663d27567f0d8733d0e1d3'
+    if: github.ref == 'refs/heads/ci/pr1179-059-nine-20261205' && inputs.contract == 'release-059-nine' && inputs.source_revision == 'e791b8fd1ae6242db1bc1e821c6c1858ceb6bc5b'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -981,21 +981,22 @@ jobs:
           echo '69fd061eb91cd089f98320ce4710f228789f1dd7134785ae7711114135bc8ede  plugin.wasm' | sha256sum -c -
           test -n "$MTC_TEST_POSTGRES_URL"
           curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE incremental_delivery_acceptance'
-      - name: Compile one libtest and collect six remaining contracts independently
+      - name: Compile one libtest and collect seven remaining contracts independently
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 0590062ecc6d451505663d27567f0d8733d0e1d3
-          test "$(git rev-parse 'HEAD^{tree}')" = 65c18df87b8de7b0e05e0abbca124c604736abdd
+          test "$(git rev-parse HEAD)" = e791b8fd1ae6242db1bc1e821c6c1858ceb6bc5b
+          test "$(git rev-parse 'HEAD^{tree}')" = c7c8949ac3b7353225d8b2dd84ee4e88e8c526ec
           export MTC_SOONEST_RESET_PACKAGE="$RUNNER_TEMP/host-plugin-fixtures/mtc-soonest-reset"
           test -n "$MTC_TEST_POSTGRES_URL"
           test -z "${RUST_MIN_STACK+x}"
           ulimit -c 0
-          evidence="$RUNNER_TEMP/release-six"
+          evidence="$RUNNER_TEMP/release-seven"
           mkdir -p "$evidence"
           cargo test --locked --all-features --lib --no-run --message-format=json > "$evidence/build.jsonl"
           elf=$(python3 -c 'import json,sys; rows=[json.loads(x) for x in open(sys.argv[1])]; paths={x["executable"] for x in rows if x.get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and "lib" in x.get("target",{}).get("kind",[])}; assert len(paths)==1, "expected one libtest executable"; print(paths.pop())' "$evidence/build.jsonl")
           test -x "$elf"
           ordinary=(
+            api::proxy::tests::buffered_responses_incomplete::buffered_incomplete_preserves_http_and_settles_only_valid_actual_usage_once
             api::proxy::tests::chat_sse_usage::settlement::chat_usage_only_terminal_is_archived_and_settled_once
             api::proxy::tests::group_routing::gateway_component_without_configured_strategy_dispatches_healthy_account
           )
@@ -1020,12 +1021,12 @@ jobs:
           }
           for name in "${ordinary[@]}"; do run_one "$name" ordinary; done
           for name in "${ignored[@]}"; do run_one "$name" ignored; done
-          test "$index" -eq 6
+          test "$index" -eq 7
           test "$failures" -eq 0
       - name: Preserve each named process result
         if: always()
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         with:
-          name: release-059-six-results
-          path: ${{ runner.temp }}/release-six/
+          name: release-e791-seven-results
+          path: ${{ runner.temp }}/release-seven/
           if-no-files-found: warn
