@@ -2,9 +2,9 @@
   "schema_version": 1,
   "branch": "fix/control-proxy-group-cookie-20261205",
   "production_base": "326462ce89810fd587bc0ebd9ad38634f6817af2",
-  "candidate_sha": "ec585edcef0ef34f50cbc71568cc1da0cc8109e4",
-  "candidate_tree": "4464ded7121b078450224439c6885291c54ee9c3",
-  "delta_sha256": "a0f38967a0b8dfc54620b4d3a03c23cdea66ff3bb4f9b0d458cca2d9ae3c7a6d",
+  "candidate_sha": "25b0985434e050bf467c67a1f3aba0ad4ea6ce61",
+  "candidate_tree": "e1dd1a5b660235d6e0d6a8a25813a55b9c0ee6ee",
+  "delta_sha256": "48ca130b058e8132687aba2d280e1441bb47f7f786889fe8109532c9d5c7f0d7",
   "allowed_paths": [
     "openapi/openapi.json",
     "openapi/openapi.yaml",
