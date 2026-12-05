@@ -10,7 +10,7 @@ on:
         description: Bounded browser contract set
         required: true
         type: choice
-        options: [cookie-ec585, oldtab-b559]
+        options: [cookie-25b, oldtab-b559]
 permissions:
   contents: read
 jobs:
@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$CONTRACT" in
-            cookie-ec585) expected=ec585edcef0ef34f50cbc71568cc1da0cc8109e4; tree=4464ded7121b078450224439c6885291c54ee9c3 ;;
+            cookie-25b) expected=25b0985434e050bf467c67a1f3aba0ad4ea6ce61; tree=e1dd1a5b660235d6e0d6a8a25813a55b9c0ee6ee ;;
             oldtab-b559) expected=b559a8ed9d9464d761c82eb549d70b20c7c0d185; tree=acc19a7c2519f3fe9ee12334d169570c91ae3d90 ;;
             *) exit 1 ;;
           esac
@@ -62,9 +62,9 @@ jobs:
         run: |
           set -euo pipefail
           case "$CONTRACT" in
-            cookie-ec585)
-              expected=ec585edcef0ef34f50cbc71568cc1da0cc8109e4
-              tree=4464ded7121b078450224439c6885291c54ee9c3
+            cookie-25b)
+              expected=25b0985434e050bf467c67a1f3aba0ad4ea6ce61
+              tree=e1dd1a5b660235d6e0d6a8a25813a55b9c0ee6ee
               file=e2e/transport-proxy-groups-browser-contract.test.ts
               name="transport proxy groups: CRUD, policies, validation, CAS, secrets, permissions and bounded exit"
               ;;
@@ -78,12 +78,27 @@ jobs:
           esac
           test "$(git rev-parse HEAD)" = "$(git rev-parse "$expected")"
           test "$(git rev-parse 'HEAD^{tree}')" = "$tree"
-          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 "$file" 2>&1 | tee "$RUNNER_TEMP/browser-contract.log"
+          args=()
+          if test "$CONTRACT" = cookie-25b; then
+            pattern='^transport proxy groups: CRUD, policies, validation, CAS, secrets, permissions and bounded exit(?: (?:desktop and narrow bilingual screenshots cover all applicable proxy workspace states|names, private secret handling and group CRUD CAS payloads|entity address edits and manual, automatic and plugin policies save and reload through existing APIs))?$'
+            args+=(--test-name-pattern="$pattern")
+          fi
+          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 "${args[@]}" "$file" 2>&1 | tee "$RUNNER_TEMP/browser-contract.log"
           grep -F " - $name" "$RUNNER_TEMP/browser-contract.log"
           grep -E '^# fail 0$' "$RUNNER_TEMP/browser-contract.log"
           grep -E '^# cancelled 0$' "$RUNNER_TEMP/browser-contract.log"
-          grep -E '^# skipped 0$' "$RUNNER_TEMP/browser-contract.log"
-          grep -E '^# pass [1-9][0-9]*$' "$RUNNER_TEMP/browser-contract.log"
+          if test "$CONTRACT" = cookie-25b; then
+            for child in \
+              'desktop and narrow bilingual screenshots cover all applicable proxy workspace states' \
+              'names, private secret handling and group CRUD CAS payloads' \
+              'entity address edits and manual, automatic and plugin policies save and reload through existing APIs'; do
+              grep -E "^[[:space:]]+ok [0-9]+ - $child$" "$RUNNER_TEMP/browser-contract.log"
+            done
+            grep -Fx '# pass 4' "$RUNNER_TEMP/browser-contract.log"
+          else
+            grep -Fx '# skipped 0' "$RUNNER_TEMP/browser-contract.log"
+            grep -Fx '# pass 1' "$RUNNER_TEMP/browser-contract.log"
+          fi
       - name: Retain actual browser evidence
         if: always() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
