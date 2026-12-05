@@ -1327,7 +1327,7 @@ mod tests {
 
     #[tokio::test]
     async fn published_handoff_preserves_old_readers_and_releases_only_real_ram_owners() {
-        let archive = ArchiveStore::memory_for_test();
+        let archive = ArchiveStore::single_put_memory_transport_for_test();
         let tenant = uuid::Uuid::now_v7();
         let request = uuid::Uuid::now_v7();
         let memory = Arc::new(ProxyMemoryBudget::new(256 * 1024));
