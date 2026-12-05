@@ -1016,7 +1016,10 @@ jobs:
                   line=re.sub(r'\([^)]*\)','()',line)
                   safe.append(line)
           if signal:
-              assert safe,'signal captured without symbolic frames'
+              if not any('memeloop_token_center::' in frame for frame in safe):
+                  print('diagnostic_result=unresolved signal='+signal)
+                  print('\n'.join(safe))
+                  raise SystemExit(1)
               print('diagnostic_result=signal_captured signal='+signal)
               print('\n'.join(safe))
           elif 'exited normally' in result.stdout:
