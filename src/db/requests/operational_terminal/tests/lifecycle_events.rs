@@ -380,12 +380,10 @@ async fn postgres_deferred_operational_terminal_commits_while_cursor_is_locked()
 }
 
 async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
-    sqlx::raw_sql(include_str!(
-        "../../../../../migrations/common/0170_operational_terminal_event_obligation.sql"
-    ))
-    .execute(&fixture.database.pool)
-    .await
-    .unwrap();
+    sqlx::raw_sql(include_str!("staged_event_obligation.sql"))
+        .execute(&fixture.database.pool)
+        .await
+        .unwrap();
     fixture.database.deferred_operational_events_test = true;
     let db = &fixture.database;
     let id = fixture.claim.request_id;
