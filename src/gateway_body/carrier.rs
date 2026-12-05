@@ -1405,6 +1405,7 @@ mod tests {
         let previous = memory.reservation();
         let encoded = br#"{"input":"normalized"}"#.to_vec();
         assert!(previous.try_reserve_json_shape(encoded.capacity(), 8));
+        assert!(previous.try_extend_normalized_envelope(encoded.capacity()));
         let source = BodyCarrier::adopt_normalized(
             encoded,
             &previous,

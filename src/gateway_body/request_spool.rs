@@ -1712,7 +1712,7 @@ mod tests {
     #[tokio::test]
     async fn pressure_spills_to_typed_objects_without_touching_the_body_directory() {
         let directory = tempfile::tempdir().unwrap();
-        let archive = crate::archive::ArchiveStore::memory_for_test();
+        let archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
         let admission = RequestSpoolAdmission::new(directory.path().join("must-not-exist"))
             .with_archive(archive);
         let budget = crate::gateway_body::memory::ProxyMemoryBudget::new(128 * 1024);
