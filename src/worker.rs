@@ -1511,6 +1511,7 @@ async fn archive_session_body_with_lease(
         .renew_session_body_archive(lease_owner, request_id)
         .await?
     {
+        tracing::debug!(%request_id, %lease_owner, stage = "archive_initial_renew_false", "conversation projection stage");
         return Ok(false);
     }
     let archive =
@@ -1523,7 +1524,10 @@ async fn archive_session_body_with_lease(
             biased;
             result = &mut archive => return result,
             _ = heartbeat.tick() => {
-                if !state.db.renew_session_body_archive(lease_owner, request_id).await? { return Ok(false); }
+                if !state.db.renew_session_body_archive(lease_owner, request_id).await? {
+                    tracing::debug!(%request_id, %lease_owner, stage = "archive_heartbeat_renew_false", "conversation projection stage");
+                    return Ok(false);
+                }
             }
         }
     }
@@ -1560,6 +1564,7 @@ async fn archive_session_body_with_result(
             .renew_session_body_archive(lease_owner, request_id)
             .await?
         {
+            tracing::debug!(%request_id, %lease_owner, stage = "raw_response_renew_false", "conversation projection stage");
             return Ok(false);
         }
         if !state
@@ -1573,6 +1578,7 @@ async fn archive_session_body_with_result(
             )
             .await?
         {
+            tracing::debug!(%request_id, %lease_owner, stage = "raw_response_bind_false", "conversation projection stage");
             return Ok(false);
         }
         locators.response = Some(response.object_locator);
@@ -1596,6 +1602,7 @@ async fn archive_session_body_with_result(
             .renew_session_body_archive(lease_owner, request_id)
             .await?
         {
+            tracing::debug!(%request_id, %lease_owner, stage = "raw_request_renew_false", "conversation projection stage");
             return Ok(false);
         }
         if !state
@@ -1609,6 +1616,7 @@ async fn archive_session_body_with_result(
             )
             .await?
         {
+            tracing::debug!(%request_id, %lease_owner, stage = "raw_request_bind_false", "conversation projection stage");
             return Ok(false);
         }
         locators.request = request.object_locator;
