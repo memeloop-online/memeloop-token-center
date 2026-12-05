@@ -29,7 +29,7 @@ on:
           - next-release
           - admission-cancel
           - quota-outage
-          - release-059-nine
+          - release-9694-three
           - conversation-812
           - projection-scheduler-987
           - legacy-archive-bound
@@ -911,7 +911,7 @@ jobs:
             grep -F '1 passed; 0 failed' /tmp/semantic-reader-scope.log
           done
   release-nine-contract:
-    if: github.ref == 'refs/heads/ci/pr1179-059-nine-20261205' && inputs.contract == 'release-059-nine' && inputs.source_revision == 'e791b8fd1ae6242db1bc1e821c6c1858ceb6bc5b'
+    if: github.ref == 'refs/heads/ci/release-9694-three-20261205' && inputs.contract == 'release-9694-three' && inputs.source_revision == '9694e7a348e3f7e018abf29a35b9a3f801893ead'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -956,41 +956,15 @@ jobs:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - uses: ./.github/actions/checkout-plugin-examples
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: 8d6a8bfc947eed756529a2aba8951fefa82cea57
-          path: fixture-loader
-          persist-credentials: false
-      - name: Verify existing signed fixture installer
+      - name: Compile one libtest and collect three repaired contracts independently
         run: |
           set -euo pipefail
-          docker pull "$MTC_FIXTURE_INSTALLER"
-          test "$(docker image inspect "$MTC_FIXTURE_INSTALLER" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$MTC_FIXTURE_INSTALLER_REVISION"
-          mkdir "$RUNNER_TEMP/host-plugin-fixtures"
-      - name: Install the existing signed Soonest Reset fixture
-        uses: ./fixture-loader/.github/actions/install-signed-host-fixture
-        with:
-          source: ghcr.io/memeloop-online/mtc-soonest-reset
-          digest: sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d
-          workflow: publish-examples.yml
-      - name: Verify fixture bytes and isolated service availability
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/host-plugin-fixtures/mtc-soonest-reset"
-          echo 'a49bc7a5e44955c61e57672b605e01797f78be352e9164bbf8f3ec0078ec84a5  plugin.json' | sha256sum -c -
-          echo '69fd061eb91cd089f98320ce4710f228789f1dd7134785ae7711114135bc8ede  plugin.wasm' | sha256sum -c -
-          test -n "$MTC_TEST_POSTGRES_URL"
-          curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE incremental_delivery_acceptance'
-      - name: Compile one libtest and collect seven remaining contracts independently
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = e791b8fd1ae6242db1bc1e821c6c1858ceb6bc5b
-          test "$(git rev-parse 'HEAD^{tree}')" = c7c8949ac3b7353225d8b2dd84ee4e88e8c526ec
-          export MTC_SOONEST_RESET_PACKAGE="$RUNNER_TEMP/host-plugin-fixtures/mtc-soonest-reset"
+          test "$(git rev-parse HEAD)" = 9694e7a348e3f7e018abf29a35b9a3f801893ead
+          test "$(git rev-parse 'HEAD^{tree}')" = b167b65b2097bb786464f63b4ab21c46a64ace7f
           test -n "$MTC_TEST_POSTGRES_URL"
           test -z "${RUST_MIN_STACK+x}"
           ulimit -c 0
-          evidence="$RUNNER_TEMP/release-seven"
+          evidence="$RUNNER_TEMP/release-three"
           mkdir -p "$evidence"
           cargo test --locked --all-features --lib --no-run --message-format=json > "$evidence/build.jsonl"
           elf=$(python3 -c 'import json,sys; rows=[json.loads(x) for x in open(sys.argv[1])]; paths={x["executable"] for x in rows if x.get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and "lib" in x.get("target",{}).get("kind",[])}; assert len(paths)==1, "expected one libtest executable"; print(paths.pop())' "$evidence/build.jsonl")
@@ -999,12 +973,6 @@ jobs:
             api::proxy::tests::buffered_responses_incomplete::buffered_incomplete_preserves_http_and_settles_only_valid_actual_usage_once
             api::proxy::tests::chat_sse_usage::settlement::chat_usage_only_terminal_is_archived_and_settled_once
             api::proxy::tests::group_routing::gateway_component_without_configured_strategy_dispatches_healthy_account
-          )
-          ignored=(
-            api::proxy::tests::soonest_reset::soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_health
-            db::request_history::tests::delivery_acceptance_tests::incremental_delivery_real_services_session_takeover_and_recovery
-            db::history_immutable_outbox::event_capture::tests::postgres_history_off_locked_export_does_not_stop_independent_sse_commits
-            db::history_immutable_outbox::event_capture::tests::postgres_slow_event_preparation_preserves_cursor_progress_originals_and_rollback
           )
           failures=0
           index=0
@@ -1020,13 +988,12 @@ jobs:
             if test "$rc" -ne 0 || ! grep -Fx "test $name ... ok" "$log" || ! grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then failures=$((failures+1)); fi
           }
           for name in "${ordinary[@]}"; do run_one "$name" ordinary; done
-          for name in "${ignored[@]}"; do run_one "$name" ignored; done
-          test "$index" -eq 7
+          test "$index" -eq 3
           test "$failures" -eq 0
       - name: Preserve each named process result
         if: always()
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         with:
-          name: release-e791-seven-results
-          path: ${{ runner.temp }}/release-seven/
+          name: release-9694-three-results
+          path: ${{ runner.temp }}/release-three/
           if-no-files-found: warn
