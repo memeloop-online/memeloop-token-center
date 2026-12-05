@@ -34,7 +34,7 @@ permissions:
   contents: read
 jobs:
   metadata-refresh-contract:
-    if: inputs.contract == 'metadata-refresh' && inputs.source_revision == '42c3c0fcca84644a2bd446b30c6ff60ae0ffdf3e' && github.ref == 'refs/heads/ci/control42c3-stage-only-20261205'
+    if: inputs.contract == 'metadata-refresh' && inputs.source_revision == 'a12c98471b8d0583556a1569106c3e4367df1851' && github.ref == 'refs/heads/ci/control-a12c-stage-only-20261205'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -44,11 +44,11 @@ jobs:
       oci_artifact: ${{ steps.oci.outputs.artifact-id }}
       oci_digest: ${{ steps.oci.outputs.artifact-digest }}
     env:
-      CANDIDATE_SHA: 42c3c0fcca84644a2bd446b30c6ff60ae0ffdf3e
+      CANDIDATE_SHA: a12c98471b8d0583556a1569106c3e4367df1851
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 42c3c0fcca84644a2bd446b30c6ff60ae0ffdf3e
+          ref: a12c98471b8d0583556a1569106c3e4367df1851
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -58,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
-          test "$(git rev-parse 'HEAD^{tree}')" = d4832e13ac1c1cc36933635db38d45eb5a89af81
+          test "$(git rev-parse 'HEAD^{tree}')" = 1abb15af45664d40a4d2056ed94cd7003d39e3a3
           git rev-parse HEAD
           echo "timestamp=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
@@ -68,14 +68,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/input-download" "$RUNNER_TEMP/stage-test-oci"
-          gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15953723893 > "$RUNNER_TEMP/input-download/artifact.json"
-          gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15953723893/zip > "$RUNNER_TEMP/input-download/input.zip"
+          gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15958503006 > "$RUNNER_TEMP/input-download/artifact.json"
+          gh api repos/memeloop-online/memeloop-token-center/actions/artifacts/15958503006/zip > "$RUNNER_TEMP/input-download/input.zip"
           python3 - <<'INPUT'
           import hashlib,json,os,pathlib,stat,zipfile
           root=pathlib.Path(os.environ['RUNNER_TEMP']);source=os.environ['CANDIDATE_SHA']
           metadata=json.loads((root/'input-download/artifact.json').read_text())
-          expected='sha256:e15f7d77854d24d1a551d16dc1090d8329897874e235819dc719ef02ec40feae'
-          if metadata['id']!=15953723893 or metadata['workflow_run']['id']!=47570330685 or metadata['expired'] or metadata['name']!='memory-binary-'+source or metadata['digest']!=expected:raise SystemExit('fixed input artifact identity mismatch')
+          expected='sha256:29331dd35da633292558d8f062139faff542a177c6e71be6a0fceb2aa105bf0c'
+          if metadata['id']!=15958503006 or metadata['workflow_run']['id']!=47579837777 or metadata['expired'] or metadata['name']!='memory-binary-'+source or metadata['digest']!=expected:raise SystemExit('fixed input artifact identity mismatch')
           raw=(root/'input-download/input.zip').read_bytes()
           if 'sha256:'+hashlib.sha256(raw).hexdigest()!=expected:raise SystemExit('fixed input ZIP digest mismatch')
           output=root/'sealed-input';output.mkdir()
@@ -84,7 +84,7 @@ jobs:
                   path=pathlib.PurePosixPath(entry.filename)
                   if path.is_absolute() or '..' in path.parts or stat.S_ISLNK(entry.external_attr>>16):raise SystemExit('unsafe input archive entry')
               z.extractall(output)
-          (root/'stage-test-oci/input-receipt.json').write_text(json.dumps({'source':source,'source_run':47570330685,'artifact_id':15953723893,'artifact_zip_digest':expected,'purpose':'stage-test-only'},indent=2)+'\n')
+          (root/'stage-test-oci/input-receipt.json').write_text(json.dumps({'source':source,'source_run':47579837777,'artifact_id':15958503006,'artifact_zip_digest':expected,'purpose':'stage-test-only'},indent=2)+'\n')
           INPUT
           node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/sealed-input" "$CANDIDATE_SHA"
           cp "$RUNNER_TEMP/sealed-input/memory-binary.json" "$RUNNER_TEMP/sealed-input/release-service-input.json" "$RUNNER_TEMP/stage-test-oci/"
@@ -98,7 +98,7 @@ jobs:
           printf '%s\n' "$CANDIDATE_SHA" > source.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: stage-smoke-pending-control163-42c3-sealed-input
+          name: stage-smoke-pending-control163-a12c-sealed-input
           path: ${{ runner.temp }}/sealed-package/
           if-no-files-found: error
           retention-days: 3
@@ -109,7 +109,7 @@ jobs:
           file: Dockerfile.release
           platforms: linux/amd64
           push: false
-          outputs: type=oci,dest=${{ runner.temp }}/stage-test-oci/service-control163-42c3.oci.tar
+          outputs: type=oci,dest=${{ runner.temp }}/stage-test-oci/service-control163-a12c.oci.tar
           build-contexts: |
             release-input=${{ runner.temp }}/sealed-input
           labels: |
@@ -125,7 +125,7 @@ jobs:
           python3 - <<'PY'
           import hashlib,json,os,pathlib,tarfile
           root=pathlib.Path(os.environ['RUNNER_TEMP'])/'stage-test-oci'
-          archive=root/'service-control163-42c3.oci.tar'
+          archive=root/'service-control163-a12c.oci.tar'
           with tarfile.open(archive) as tar:
               members={m.name.removeprefix('./'):m for m in tar.getmembers() if m.isfile()}
               def read(name):
@@ -160,19 +160,19 @@ jobs:
           h=hashlib.sha256()
           with archive.open('rb') as f:
               for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
-          (root/'SHA256SUMS').write_text(h.hexdigest()+'  service-control163-42c3.oci.tar\n')
+          (root/'SHA256SUMS').write_text(h.hexdigest()+'  service-control163-a12c.oci.tar\n')
           print(json.dumps(evidence))
           PY
           printf '%s\n' smoke_pending > "$RUNNER_TEMP/stage-test-oci/status.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         id: oci
         with:
-          name: stage-smoke-pending-control163-42c3-verified-oci
+          name: stage-smoke-pending-control163-a12c-verified-oci
           path: ${{ runner.temp }}/stage-test-oci/
           if-no-files-found: error
           retention-days: 3
 
-  control163-42c3-native-smoke:
+  control163-a12c-native-smoke:
     needs: metadata-refresh-contract
     if: inputs.contract == 'metadata-refresh'
     runs-on: ubuntu-latest
@@ -181,7 +181,7 @@ jobs:
       contents: read
       actions: read
     env:
-      CANDIDATE_SHA: 42c3c0fcca84644a2bd446b30c6ff60ae0ffdf3e
+      CANDIDATE_SHA: a12c98471b8d0583556a1569106c3e4367df1851
       ARTIFACT_ID: ${{ needs.metadata-refresh-contract.outputs.oci_artifact }}
       SOURCE_RUN_ID: ${{ github.run_id }}
       ARTIFACT_DIGEST: ${{ needs.metadata-refresh-contract.outputs.oci_digest }}
@@ -219,15 +219,15 @@ jobs:
         run: |
           set -euo pipefail
           sudo systemctl start containerd
-          sudo ctr namespaces create control163-42c3-smoke
+          sudo ctr namespaces create control163-a12c-smoke
           python3 - <<'PYCODE'
           import gzip,hashlib,io,json,os,pathlib,subprocess,tarfile
-          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'native-smoke'; archive=root/'oci/service-control163-42c3.oci.tar'
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'native-smoke'; archive=root/'oci/service-control163-a12c.oci.tar'
           evidence=json.loads((root/'oci/oci-identity.json').read_text())
           if evidence['source']!=os.environ['CANDIDATE_SHA'] or evidence['run']!=os.environ['SOURCE_RUN_ID'] or evidence['platform']!='linux/amd64':raise SystemExit('OCI source/run/platform mismatch')
           def ctr(*args):
-              cmd=['sudo','ctr','-n','control163-42c3-smoke',*args]
-              if args!=('tasks','start','control163-42c3-plugin-runtime'):
+              cmd=['sudo','ctr','-n','control163-a12c-smoke',*args]
+              if args!=('tasks','start','control163-a12c-plugin-runtime'):
                   return subprocess.check_output(cmd)
               result=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
               if result.returncode:
@@ -277,7 +277,7 @@ jobs:
                   if 'sha256:'+h.hexdigest()!=expected:raise SystemExit('rootfs diff_id mismatch')
           if len(verified)!=evidence['descriptors']:raise SystemExit('same-run original OCI descriptor count mismatch')
           # Preserve the original archive. Derive only a one-child index for a local import name.
-          image='localhost/stage-control163-42c3-runtime:smoke'
+          image='localhost/stage-control163-a12c-runtime:smoke'
           derived=root/'native-runtime.oci.tar'
           with tarfile.open(archive) as original, tarfile.open(derived,'w') as output:
               descriptor=None
@@ -305,7 +305,7 @@ jobs:
           drop_caps=['CAP_CHOWN','CAP_DAC_OVERRIDE','CAP_FSETID','CAP_FOWNER','CAP_MKNOD','CAP_NET_RAW','CAP_SETGID','CAP_SETUID','CAP_SETFCAP','CAP_SETPCAP','CAP_NET_BIND_SERVICE','CAP_SYS_CHROOT','CAP_KILL','CAP_AUDIT_WRITE']
           cap_args=[arg for cap in drop_caps for arg in ['--cap-drop',cap]]
           for suffix,args in [('help',['--help']),('plugin-runtime',['verify-plugin-runtime'])]:
-              cid='control163-42c3-'+suffix
+              cid='control163-a12c-'+suffix
               temp_args=['--mount','type=tmpfs,src=tmpfs,dst=/tmp,options=rw:nosuid:nodev:noexec:mode=1777:size=16m'] if suffix=='plugin-runtime' else []
               ctr('containers','create','--snapshotter','overlayfs','--read-only','--user','10001:10001',*temp_args,*cap_args,image,cid,'/usr/local/bin/memeloop-token-center',*args)
               info=json.loads(ctr('containers','info',cid))
@@ -329,7 +329,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: stage-control163-42c3-native-smoke-evidence
+          name: stage-control163-a12c-native-smoke-evidence
           path: |
             ${{ runner.temp }}/native-smoke/*.json
             ${{ runner.temp }}/native-smoke/*.txt
