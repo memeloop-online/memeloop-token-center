@@ -1276,30 +1276,34 @@ async fn anthropic_messages_forwards_sse_ping_and_tool_stream_fixture() {
     upstream.verify().await;
 }
 
+fn send_proxy_test_request(
+    state: AppState,
+    request: Request<Body>,
+) -> impl std::future::Future<Output = Response> {
+    Box::pin(async move {
+        router_for_role(state, RuntimeRole::Gateway)
+            .oneshot(request)
+            .await
+            .unwrap()
+    })
+}
+
 async fn send_response_usage_request(fixture: &CodexRouteFixture, body: &Value) -> Response {
-    router_for_role(fixture.state.clone(), RuntimeRole::Gateway)
-        .oneshot(
-            Request::post("/v1/responses")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, format!("Bearer {}", fixture.key))
-                .body(Body::from(serde_json::to_vec(body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+    let request = Request::post("/v1/responses")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", fixture.key))
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap();
+    send_proxy_test_request(fixture.state.clone(), request).await
 }
 
 async fn send_chat_usage_request(fixture: &CodexRouteFixture, body: &Value) -> Response {
-    router_for_role(fixture.state.clone(), RuntimeRole::Gateway)
-        .oneshot(
-            Request::post("/v1/chat/completions")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, format!("Bearer {}", fixture.key))
-                .body(Body::from(serde_json::to_vec(body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+    let request = Request::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", fixture.key))
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap();
+    send_proxy_test_request(fixture.state.clone(), request).await
 }
 
 #[tokio::test]
@@ -1484,21 +1488,17 @@ async fn send_resilient_chat(
     if let Some(session_id) = session_id {
         request = request.header("x-mtc-conversation-id", session_id);
     }
-    router_for_role(fixture.state.clone(), RuntimeRole::Gateway)
-        .oneshot(
-            request
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "model": fixture.model,
-                        "messages": [{"role": "user", "content": "probe"}],
-                        "stream": stream
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+    let request = request
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "model": fixture.model,
+                "messages": [{"role": "user", "content": "probe"}],
+                "stream": stream
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    send_proxy_test_request(fixture.state.clone(), request).await
 }
 
 fn successful_chat_response() -> ResponseTemplate {
