@@ -27,6 +27,7 @@ on:
           - next-release
           - admission-cancel
           - quota-outage
+          - control-pg163-26eb
           - conversation-812
           - projection-scheduler-987
           - legacy-archive-bound
@@ -851,3 +852,65 @@ jobs:
             cargo test --locked --lib "db::session_reading::tests::${backend}_semantic_revision_uses_authorized_request_scope" -- --exact --nocapture 2>&1 | tee /tmp/semantic-reader-scope.log
             grep -F '1 passed; 0 failed' /tmp/semantic-reader-scope.log
           done
+  control-pg163-contract:
+    if: github.ref == 'refs/heads/ci/control-26eb-pg163-20261205' && inputs.contract == 'control-pg163-26eb' && inputs.source_revision == '26ebdd7251c6e10324213f802d5472c99cd60af4'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/token_center_test
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: token_center
+          POSTGRES_PASSWORD: token_center
+          POSTGRES_DB: token_center_test
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.source_revision }}
+          persist-credentials: false
+      - name: Verify reviewed source and test-only delta
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 26ebdd7251c6e10324213f802d5472c99cd60af4
+          test "$(git rev-parse 'HEAD^{tree}')" = ef81639801a526b6dbcc09d0532a3a98ba425697
+          test -n "$MTC_TEST_POSTGRES_URL"
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: ./.github/actions/checkout-plugin-examples
+      - name: Initialize this runner isolated PostgreSQL to existing schema163
+        run: |
+          set -euo pipefail
+          service_token=$(openssl rand -hex 32)
+          pepper=$(openssl rand -hex 32)
+          echo "::add-mask::$service_token"
+          echo "::add-mask::$pepper"
+          docker run --rm --network host \
+            -e MTC_DATABASE_URL="$MTC_TEST_POSTGRES_URL" \
+            -e MTC_KEY_PEPPER="$pepper" -e MTC_SERVICE_TOKEN="$service_token" \
+            -e MTC_ARCHIVE_BACKEND=filesystem \
+            ghcr.io/memeloop-online/memeloop-token-center@sha256:18db7198ca41a501ca9165881b04bfe97218a144ef607d0c8dba8c4b0530be5d migrate
+          pg=$(docker ps --filter ancestor=postgres:16-alpine --format '{{.ID}}')
+          test -n "$pg"
+          test "$(docker exec -e PGPASSWORD=token_center "$pg" psql -U token_center -d token_center_test -Atqc 'SELECT max(version)::text || chr(58) || count(*) FILTER (WHERE version=163)::text FROM schema_migrations')" = 163:1
+      - name: Verify Control HTTP CAS over isolated PG163
+        run: |
+          set -euo pipefail
+          name=control_http_pg163_refresh_cas_and_local_recovery
+          log="$RUNNER_TEMP/control-pg163.log"
+          cargo test --locked --all-features --test control_oauth_pg163_http --color never -- --ignored --exact "$name" 2>&1 | tee "$log"
+          grep -Fx "test $name ... ok" "$log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+      - name: Verify existing native Kimi dispatch certainty contract
+        run: |
+          set -euo pipefail
+          name=oauth::managed::kimi::tests::refresh_disconnects_before_and_after_headers_are_not_replayed
+          log="$RUNNER_TEMP/control-kimi.log"
+          cargo test --locked --all-features --lib --color never -- --exact "$name" 2>&1 | tee "$log"
+          grep -Fx "test $name ... ok" "$log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
