@@ -347,8 +347,17 @@ impl Database {
         issuer: &str,
         subject: &str,
     ) -> Result<AuthenticatedService, AppError> {
+        let (identity, _, _) = self.bound_operator_identity(issuer, subject).await?;
+        Ok(identity)
+    }
+
+    pub(crate) async fn bound_operator_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<(AuthenticatedService, String, String), AppError> {
         let row = sqlx::query(
-            "SELECT p.id, p.credential_generation, c.scopes_json, c.tenant_external_id FROM operator_identity_links l JOIN service_principals p ON p.id = l.service_principal_id AND p.status = 'active' JOIN service_credentials c ON c.service_principal_id = p.id AND c.generation = p.credential_generation AND c.revoked_at IS NULL LEFT JOIN tenants t ON t.external_id = c.tenant_external_id WHERE l.issuer = $1 AND l.subject = $2 AND (c.tenant_external_id IS NULL OR t.status = 'active')",
+            "SELECT p.id, p.name, l.link_id, p.credential_generation, c.scopes_json, c.tenant_external_id FROM operator_identity_links l JOIN service_principals p ON p.id = l.service_principal_id AND p.status = 'active' JOIN service_credentials c ON c.service_principal_id = p.id AND c.generation = p.credential_generation AND c.revoked_at IS NULL LEFT JOIN tenants t ON t.external_id = c.tenant_external_id WHERE l.issuer = $1 AND l.subject = $2 AND (c.tenant_external_id IS NULL OR t.status = 'active')",
         )
         .bind(issuer)
         .bind(subject)
@@ -359,12 +368,13 @@ impl Database {
         let scopes: Vec<String> =
             serde_json::from_str(&payload).map_err(|_| AppError::Forbidden)?;
         validate_service_scopes(&scopes).map_err(|_| AppError::Forbidden)?;
-        Ok(AuthenticatedService {
+        let identity = AuthenticatedService {
             service_id: Some(parse_uuid(row.try_get("id")?)?),
             credential_generation: Some(row.try_get("credential_generation")?),
             scopes,
             tenant_external_id: row.try_get("tenant_external_id")?,
-        })
+        };
+        Ok((identity, row.try_get("name")?, row.try_get("link_id")?))
     }
 
     pub(crate) async fn link_operator_identity(

@@ -329,7 +329,7 @@ pub(super) async fn authenticate_context(
     state: &AppState,
     config: &OidcConfig,
 ) -> Result<(AuthenticatedService, Uuid), AppError> {
-    let (identity, session) = validated_session(headers, state, config).await?;
+    let (identity, session, _) = validated_session(headers, state, config).await?;
     Ok((identity, session.session_epoch))
 }
 
@@ -337,7 +337,7 @@ async fn validated_session(
     headers: &HeaderMap,
     state: &AppState,
     config: &OidcConfig,
-) -> Result<(AuthenticatedService, Session), AppError> {
+) -> Result<(AuthenticatedService, Session, String), AppError> {
     let token = cookie(headers, COOKIE)?;
     let raw = state
         .db
@@ -351,21 +351,17 @@ async fn validated_session(
     if session.issuer != config.issuer.as_str() {
         return Err(AppError::Unauthorized);
     }
-    let identity = state
+    let (identity, display_name, link_id) = state
         .db
-        .authenticate_operator_identity(&session.issuer, &session.subject)
+        .bound_operator_identity(&session.issuer, &session.subject)
         .await?;
-    if state
-        .db
-        .operator_identity_link_id(&session.issuer, &session.subject)
-        .await?
-        != session.link_id
+    if link_id != session.link_id
         || identity.service_id != Some(session.principal)
         || identity.credential_generation != Some(session.generation)
     {
         return Err(AppError::Unauthorized);
     }
-    Ok((identity, session))
+    Ok((identity, session, display_name))
 }
 
 pub(in crate::api) async fn session_context(
@@ -377,8 +373,20 @@ pub(in crate::api) async fn session_context(
         if !browser_request(&headers, &config.origin.origin().ascii_serialization()) {
             return Err(AppError::Unauthorized);
         }
-        let (_, session) = validated_session(&headers, &state, &config).await?;
-        Ok::<_, AppError>(Json(json!({ "session_epoch": session.session_epoch })).into_response())
+        let (identity, session, display_name) = validated_session(&headers, &state, &config).await?;
+        let authorization_scope = if identity.tenant_external_id.is_some() {
+            "tenant"
+        } else {
+            "global"
+        };
+        Ok::<_, AppError>(
+            Json(json!({
+                "session_epoch": session.session_epoch,
+                "display_name": display_name,
+                "authorization_scope": authorization_scope,
+            }))
+            .into_response(),
+        )
     }
     .await;
     let mut response = match result {
@@ -571,6 +579,7 @@ mod tests {
             )
             .await
             .unwrap();
+        let db = state.db.clone();
         let app = crate::api::router_for_role(state, crate::config::RuntimeRole::Control);
         let browser = |method: &str, path: &str, body: &str| {
             axum::http::Request::builder()
@@ -683,6 +692,14 @@ mod tests {
                 "machine route {path}"
             );
         }
+        let no_cookie = axum::http::Request::get("/operator/auth/session")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(no_cookie).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
         let mut epochs = Vec::new();
         for _ in 0..2 {
             let response = app
@@ -696,7 +713,14 @@ mod tests {
                 .await
                 .unwrap();
             let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(value.as_object().unwrap().len(), 1);
+            assert_eq!(
+                value,
+                json!({
+                    "session_epoch": session.session_epoch,
+                    "display_name": "interactive and machine boundary fixture",
+                    "authorization_scope": "global",
+                })
+            );
             let epoch = value["session_epoch"].as_str().unwrap();
             assert_eq!(Uuid::parse_str(epoch).unwrap(), session.session_epoch);
             assert_ne!(epoch, token);
@@ -711,6 +735,33 @@ mod tests {
                 .status(),
             StatusCode::NO_CONTENT
         );
+        assert_eq!(
+            app.clone()
+                .oneshot(browser("GET", "/operator/auth/session", ""))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        db.save_operator_session(
+            &format!("session:{}", digest(&token)),
+            &serde_json::to_string(&session).unwrap(),
+            crate::db::unix_millis() / 1000 + 900,
+        )
+        .await
+        .unwrap();
+        db.unlink_operator_identity(issuer, subject).await.unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(browser("GET", "/operator/auth/session", ""))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        db.link_operator_identity(issuer, subject, principal.service_id)
+            .await
+            .unwrap();
         assert_eq!(
             app.oneshot(browser("GET", "/operator/auth/session", ""))
                 .await
