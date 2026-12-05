@@ -10,6 +10,7 @@ on:
         required: true
         type: choice
         options:
+          - release-metadata-016
           - arc-helm168
           - arc-duration-compat
           - request-events-997
@@ -909,3 +910,29 @@ jobs:
             cargo test --locked --lib "db::session_reading::tests::${backend}_semantic_revision_uses_authorized_request_scope" -- --exact --nocapture 2>&1 | tee /tmp/semantic-reader-scope.log
             grep -F '1 passed; 0 failed' /tmp/semantic-reader-scope.log
           done
+
+  release-metadata-only:
+    if: github.ref == 'refs/heads/ci/release-metadata-016-20261205' && inputs.contract == 'release-metadata-016' && inputs.source_revision == '0b24b060b284e90e59e34ae989c5de6aca81d6d7'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.source_revision }}
+          persist-credentials: false
+      - name: Verify fixed source and tree
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 0b24b060b284e90e59e34ae989c5de6aca81d6d7
+          test "$(git rev-parse 'HEAD^{tree}')" = c87b6c6e6aa183285c39bf638201e8774f26e8e5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+      - name: Verify only release metadata synchronization
+        run: |
+          set -euo pipefail
+          node --test --test-reporter=tap --test-name-pattern='^release version stays synchronized across product metadata$' tests/ops/github-release-assets-contract.test.ts 2>&1 | tee "$RUNNER_TEMP/release-metadata.log"
+          grep -E '^ok [0-9]+ - release version stays synchronized across product metadata$' "$RUNNER_TEMP/release-metadata.log"
+          grep -Fx '# pass 1' "$RUNNER_TEMP/release-metadata.log"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/release-metadata.log"
+          grep -Fx '# cancelled 0' "$RUNNER_TEMP/release-metadata.log"
