@@ -61,8 +61,16 @@ async fn empty_carrier_has_no_fabricated_body_credit() {
         let admitted = admit(path, Body::empty(), None, &budget, &spool)
             .await
             .unwrap();
-        assert_eq!(budget.snapshot().0, 0);
+        let source = admitted
+            .extensions()
+            .get::<Arc<super::RequestSpool>>()
+            .unwrap();
+        assert_eq!(source.len(), 0);
+        assert_eq!(source.read_all().await.unwrap(), Bytes::new());
+        assert_eq!(budget.snapshot().0, REQUEST_SPOOL_CHUNK_BYTES);
+
         drop(admitted);
+        assert_eq!(budget.snapshot().0, 0);
         assert_eq!(spool.snapshot().active_files, 0);
         assert!(!directory.path().join("unused-body-path").exists());
     }

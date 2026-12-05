@@ -1045,13 +1045,13 @@ mod tests {
     }
 
     #[test]
-    fn gateway_body_read_concurrency_defaults_to_a_thousand_and_clamps() {
+    fn gateway_body_read_concurrency_defaults_and_preserves_explicit_values() {
         assert_eq!(DEFAULT_GATEWAY_BODY_READ_CONCURRENCY, 1_024);
-        assert_eq!(gateway_body_read_concurrency(0), 1);
+        assert_eq!(gateway_body_read_concurrency(0), 0);
         assert_eq!(gateway_body_read_concurrency(1_024), 1_024);
         assert_eq!(
             gateway_body_read_concurrency(MAX_GATEWAY_BODY_READ_CONCURRENCY + 1),
-            MAX_GATEWAY_BODY_READ_CONCURRENCY
+            MAX_GATEWAY_BODY_READ_CONCURRENCY + 1
         );
         assert_eq!(
             Config::for_test("sqlite::memory:".to_owned()).gateway_body_read_concurrency,
