@@ -1,6 +1,8 @@
 //! Global operator installation. HTTP supplies artifact references and an exact
 //! review receipt, never filesystem paths, registry credentials or signing keys.
 use super::*;
+mod checkpoint_budget;
+use checkpoint_budget::CHECKPOINT_DEADLINE;
 mod diagnostics;
 use diagnostics::{Checkpoint, Observation, Phase, checkpoint, finish_failure, observe};
 use std::{collections::BTreeSet, process::Stdio};
@@ -479,8 +481,9 @@ impl ApplicationPlugins {
             tokio::spawn(
                 async move {
                     let _permit = permit;
-                    let attempt_deadline =
-                        PACKAGE_DEADLINE * input.packages.len() as u32 + STORAGE_DEADLINE * 2;
+                    let attempt_deadline = (PACKAGE_DEADLINE + CHECKPOINT_DEADLINE)
+                        * input.packages.len() as u32
+                        + STORAGE_DEADLINE * 2;
                     let mut attempt = Observation::start(Phase::Attempt);
                     let work = bounded_install_phase(
                         Phase::AttemptWindow,
@@ -718,8 +721,9 @@ impl ApplicationPlugins {
                 .await?;
                 checkpoint(Checkpoint::Computed, checkpoints.len());
                 checkpoints.insert(reference.clone(), computed);
-                observe(
+                bounded_install_phase(
                     Phase::CheckpointWrite,
+                    STORAGE_DEADLINE,
                     self.db
                         .checkpoint_plugin_installation(operation_id, attempt_id, &checkpoints),
                 )
@@ -729,23 +733,24 @@ impl ApplicationPlugins {
             })
             .await?;
         }
+        let retained = observe(
+            Phase::RetainSelection,
+            retained_after_verified_packages(
+                resolution
+                    .as_ref()
+                    .and_then(|value| value.retained.as_ref()),
+                &input.packages,
+                &checkpoints,
+                &inventory_root,
+                &trust,
+            ),
+        )
+        .await?;
+
         bounded_install_phase(Phase::ReviewWindow, STORAGE_DEADLINE, async {
             // Install into this fresh attempt before copying the base. Only IDs
             // from successfully signature-verified packages may replace grants;
             // release metadata and the requested repository name are not IDs.
-            let retained = observe(
-                Phase::RetainSelection,
-                retained_after_verified_packages(
-                    resolution
-                        .as_ref()
-                        .and_then(|value| value.retained.as_ref()),
-                    &input.packages,
-                    &checkpoints,
-                    &inventory_root,
-                    &trust,
-                ),
-            )
-            .await?;
             if let Some(retained) = &retained {
                 observe(
                     Phase::RetainCopy,
@@ -1550,83 +1555,75 @@ async fn package_checkpoint(
     let root = root.to_owned();
     let reference = reference.to_owned();
     let trust = trust.to_owned();
-    let mut admission = Observation::start(Phase::CheckpointPermit);
-    let permit = tokio::time::timeout(
-        ADMISSION_WAIT,
-        INSTALL_STORAGE_PERMITS.clone().acquire_owned(),
+    checkpoint_budget::scan(
+        INSTALL_STORAGE_PERMITS.clone(),
+        CHECKPOINT_DEADLINE,
+        move |control| read_package_checkpoint(&root, &reference, &trust, control),
     )
     .await
-    .map_err(|_| AppError::capacity_error("plugin_installation_capacity"))
-    .and_then(|result| result.map_err(|_| AppError::internal("installation_package_checkpoint_1")));
-    admission.result(&permit);
-    let permit = permit?;
-    let span = tracing::Span::current();
-    let task = tokio::task::spawn_blocking(move || {
-        let _entered = span.enter();
-        let _permit = permit;
-        let mut scan = Observation::start(Phase::CheckpointScan);
-        let result = (|| {
-            use std::io::Read;
-            let (source, digest) = reference.rsplit_once('@').ok_or(AppError::Forbidden)?;
-            let mut found = None;
-            let mut count = 0;
-            for entry in std::fs::read_dir(&root)
-                .map_err(|_| AppError::internal("installation_package_checkpoint_2"))?
-            {
-                let entry =
-                    entry.map_err(|_| AppError::internal("installation_package_checkpoint_3"))?;
-                if entry.file_name().to_string_lossy().starts_with('.') {
-                    continue;
-                }
-                count += 1;
-                if count > 16 {
-                    return Err(AppError::Forbidden);
-                }
-                let path = entry.path();
-                let metadata = std::fs::symlink_metadata(&path)
-                    .map_err(|_| AppError::internal("installation_package_checkpoint_4"))?;
-                if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                    return Err(AppError::Forbidden);
-                }
-                let mut receipt = Vec::new();
-                std::fs::File::open(path.join(".mtc-oci-install.json"))
-                    .map_err(|_| AppError::Forbidden)?
-                    .take(16385)
-                    .read_to_end(&mut receipt)
-                    .map_err(|_| AppError::internal("installation_package_checkpoint_5"))?;
-                if receipt.len() > 16384 {
-                    return Err(AppError::Forbidden);
-                }
-                let receipt: super::super::PluginInstallProvenance =
-                    serde_json::from_slice(&receipt).map_err(|_| AppError::Forbidden)?;
-                if receipt.source != source
-                    || receipt.digest != digest
-                    || !matches!(
-                        receipt.signature_policy.as_str(),
-                        "cosign-public-key" | "cosign-keyless"
-                    )
-                {
-                    continue;
-                }
-                let manifest = super::super::validate_plugin_package(&path)?;
-                if entry.file_name() != std::ffi::OsStr::new(&manifest.id) || found.is_some() {
-                    return Err(AppError::Forbidden);
-                }
-                found = Some(PackageCheckpoint {
-                    trust_digest: trust.clone(),
-                    plugin_id: manifest.id,
-                    tree_digest: package_tree_digest(&path)?,
-                });
-            }
-            found.ok_or(AppError::Forbidden)
-        })();
-        scan.result(&result);
-        result
-    });
-    tokio::time::timeout(STORAGE_DEADLINE, task)
-        .await
-        .map_err(|_| AppError::capacity_error("plugin_installation_capacity"))?
-        .map_err(|_| AppError::internal("installation_package_checkpoint_6"))?
+}
+
+fn read_package_checkpoint(
+    root: &std::path::Path,
+    reference: &str,
+    trust: &str,
+    control: &checkpoint_budget::ScanControl,
+) -> Result<PackageCheckpoint, AppError> {
+    use std::io::Read;
+    let (source, digest) = reference.rsplit_once('@').ok_or(AppError::Forbidden)?;
+    let mut found = None;
+    let mut count = 0;
+    for entry in std::fs::read_dir(&root)
+        .map_err(|_| AppError::internal("installation_package_checkpoint_2"))?
+    {
+        control.check()?;
+        let entry = entry.map_err(|_| AppError::internal("installation_package_checkpoint_3"))?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        count += 1;
+        if count > 16 {
+            return Err(AppError::Forbidden);
+        }
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|_| AppError::internal("installation_package_checkpoint_4"))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(AppError::Forbidden);
+        }
+        let mut receipt = Vec::new();
+        std::fs::File::open(path.join(".mtc-oci-install.json"))
+            .map_err(|_| AppError::Forbidden)?
+            .take(16385)
+            .read_to_end(&mut receipt)
+            .map_err(|_| AppError::internal("installation_package_checkpoint_5"))?;
+        if receipt.len() > 16384 {
+            return Err(AppError::Forbidden);
+        }
+        let receipt: super::super::PluginInstallProvenance =
+            serde_json::from_slice(&receipt).map_err(|_| AppError::Forbidden)?;
+        if receipt.source != source
+            || receipt.digest != digest
+            || !matches!(
+                receipt.signature_policy.as_str(),
+                "cosign-public-key" | "cosign-keyless"
+            )
+        {
+            continue;
+        }
+        control.check()?;
+        let manifest = super::super::validate_plugin_package(&path)?;
+        control.check()?;
+        if entry.file_name() != std::ffi::OsStr::new(&manifest.id) || found.is_some() {
+            return Err(AppError::Forbidden);
+        }
+        found = Some(PackageCheckpoint {
+            trust_digest: trust.to_owned(),
+            plugin_id: manifest.id,
+            tree_digest: package_tree_digest_with_check(&path, &|| control.check())?,
+        });
+    }
+    found.ok_or(AppError::Forbidden)
 }
 
 async fn checkpoint_matches(
@@ -1642,7 +1639,15 @@ async fn checkpoint_matches(
     Ok(actual.plugin_id == checkpoint.plugin_id && actual.tree_digest == checkpoint.tree_digest)
 }
 
+#[cfg(test)]
 fn package_tree_digest(root: &std::path::Path) -> Result<String, AppError> {
+    package_tree_digest_with_check(root, &|| Ok(()))
+}
+
+fn package_tree_digest_with_check(
+    root: &std::path::Path,
+    check: &impl Fn() -> Result<(), AppError>,
+) -> Result<String, AppError> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let mut pending = vec![PathBuf::new()];
@@ -1650,6 +1655,7 @@ fn package_tree_digest(root: &std::path::Path) -> Result<String, AppError> {
     let mut entries = 0;
     let mut total = 0;
     while let Some(relative) = pending.pop() {
+        check()?;
         let path = root.join(&relative);
         let metadata = std::fs::symlink_metadata(&path)
             .map_err(|_| AppError::internal("installation_package_tree_digest_1"))?;
@@ -1660,6 +1666,7 @@ fn package_tree_digest(root: &std::path::Path) -> Result<String, AppError> {
             for entry in std::fs::read_dir(path)
                 .map_err(|_| AppError::internal("installation_package_tree_digest_2"))?
             {
+                check()?;
                 let entry =
                     entry.map_err(|_| AppError::internal("installation_package_tree_digest_3"))?;
                 entries += 1;
@@ -1678,9 +1685,11 @@ fn package_tree_digest(root: &std::path::Path) -> Result<String, AppError> {
             let mut hash = Sha256::new();
             let mut buffer = [0u8; 65536];
             loop {
+                check()?;
                 let count = file
                     .read(&mut buffer)
                     .map_err(|_| AppError::internal("installation_package_tree_digest_5"))?;
+                check()?;
                 if count == 0 {
                     break;
                 }
@@ -1695,6 +1704,7 @@ fn package_tree_digest(root: &std::path::Path) -> Result<String, AppError> {
             return Err(AppError::Forbidden);
         }
     }
+    check()?;
     super::super::plugin_configuration_schema_digest(&json!(files))
 }
 
@@ -1853,6 +1863,7 @@ pub(super) async fn append_inventory_file(
 
 #[cfg(test)]
 mod tests {
+    include!("installation/checkpoint_budget_tests.rs");
     #[tokio::test]
     async fn installation_proxy_secret_refs_are_review_bound_and_not_http_inputs() {
         let mut value = source_signer_policy();
