@@ -12,13 +12,13 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { apiRequest, MIB, processMemory, seed } from "./benchmark-memory.ts";
+import { apiRequest, MIB, nativeAllocatorEnvironment, processMemory, seed } from "./benchmark-memory.ts";
+export { nativeAllocatorEnvironment, NATIVE_MMAP_THRESHOLD_BYTES } from "./benchmark-memory.ts";
 
 // This gate measures an independent process, not a cgroup. Keep 64MiB of
 // explicit pod/runtime headroom within the declared 512MiB deployment budget.
 const LIMIT_MIB = 448;
 const CHUNK = 64 * 1024;
-export const NATIVE_MMAP_THRESHOLD_BYTES = 64 * 1024;
 type Result = { status: number; bytes: number; sha256: string; requestId?: string; retryAfter?: string; transportClosed?: boolean };
 type Plan = { prefix: Buffer; fillBytes: number; suffix: Buffer; bytes: number; path?: string };
 type PendingReceipt = {
@@ -156,10 +156,6 @@ function pendingReceipt(directory: string, receiptId: string): PendingReceipt | 
     }
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   return undefined;
-}
-
-export function nativeAllocatorEnvironment(): NodeJS.ProcessEnv {
-  return { GLIBC_TUNABLES: `glibc.malloc.mmap_threshold=${NATIVE_MMAP_THRESHOLD_BYTES}` };
 }
 
 export function responsesInputPlan(bytes: number): Plan {
