@@ -1,0 +1,155 @@
+name: Wasmtime signed host pair diagnostic
+
+on:
+  push:
+    branches: [diagnostic/wasmtime-48-0-11-signed-host-pair-20261205]
+
+permissions:
+  contents: read
+
+jobs:
+  release-gateway:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: parent
+            revision: 6ea1627326880032f6253a0a34153e6592fae048
+            wasmtime: 48.0.10
+          - host: candidate
+            revision: 035d24ba4857b84427d5c9d8cfd39ba944e46a37
+            wasmtime: 48.0.11
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      HOST_REVISION: ${{ matrix.revision }}
+      WASMTIME_VERSION: ${{ matrix.wasmtime }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.95.0
+      - name: Build the fixed source with production features and an empty target
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/host-target"
+          test "$(git rev-parse HEAD)" = "$HOST_REVISION"
+          test ! -e "$CARGO_TARGET_DIR"
+          sed -n '/^name = "wasmtime"$/ { n; p; q; }' Cargo.lock | grep -Fx "version = \"$WASMTIME_VERSION\""
+          cargo build --locked --release --features experimental-plugin-revisions,plugin-distribution --bin memeloop-token-center
+          git diff --exit-code
+          mkdir "$RUNNER_TEMP/gateway-export"
+          install -m 0555 "$CARGO_TARGET_DIR/release/memeloop-token-center" "$RUNNER_TEMP/gateway-export/gateway"
+          git rev-parse HEAD > "$RUNNER_TEMP/gateway-export/source-revision"
+          cd "$RUNNER_TEMP/gateway-export"
+          sha256sum gateway source-revision | tee SHA256SUMS
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: wasmtime-signed-host-gateway-${{ matrix.host }}
+          path: ${{ runner.temp }}/gateway-export/
+          if-no-files-found: error
+          retention-days: 7
+
+  signed-host-pair:
+    needs: release-gateway
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
+      MTC_FIXTURE_INSTALLER_REVISION: 1368aae3569989bf268af1c41e2a9c2291f8a36b
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 6ea1627326880032f6253a0a34153e6592fae048
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: diagnostic
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 8d6a8bfc947eed756529a2aba8951fefa82cea57
+          path: fixture-loader
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-plugin-examples
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.95.0
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: wasmtime-signed-host-gateway-*
+          path: ${{ runner.temp }}/gateways
+      - name: Verify both release binaries and the original official installer
+        run: |
+          set -euo pipefail
+          parent="$RUNNER_TEMP/gateways/wasmtime-signed-host-gateway-parent/gateway"
+          candidate="$RUNNER_TEMP/gateways/wasmtime-signed-host-gateway-candidate/gateway"
+          verify_gateway() (
+            cd "$(dirname "$1")"
+            test "$(cat source-revision)" = "$2"
+            sha256sum --check SHA256SUMS
+            chmod 0555 gateway
+          )
+          verify_gateway "$parent" 6ea1627326880032f6253a0a34153e6592fae048
+          verify_gateway "$candidate" 035d24ba4857b84427d5c9d8cfd39ba944e46a37
+          ! cmp -s "$parent" "$candidate"
+          printf 'MTC_PARENT_GATEWAY_BINARY=%s\nMTC_CANDIDATE_GATEWAY_BINARY=%s\n' "$parent" "$candidate" >> "$GITHUB_ENV"
+          docker pull "$MTC_FIXTURE_INSTALLER"
+          revision=$(docker image inspect "$MTC_FIXTURE_INSTALLER" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+          test "$revision" = "$MTC_FIXTURE_INSTALLER_REVISION"
+          mkdir "$RUNNER_TEMP/host-plugin-fixtures"
+      - name: Verify signer and install immutable Soonest Reset package
+        uses: ./fixture-loader/.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/mtc-soonest-reset
+          digest: sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d
+          workflow: publish-examples.yml
+      - name: Pin the installed inventory bytes for the entire pair
+        working-directory: ${{ runner.temp }}/host-plugin-fixtures
+        run: |
+          set -euo pipefail
+          printf '%s\n' \
+            'a49bc7a5e44955c61e57672b605e01797f78be352e9164bbf8f3ec0078ec84a5  mtc-soonest-reset/plugin.json' \
+            '69fd061eb91cd089f98320ce4710f228789f1dd7134785ae7711114135bc8ede  mtc-soonest-reset/plugin.wasm' | sha256sum --check
+          test -z "$(find . -type l -print -quit)"
+          find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/signed-inventory.sha256"
+          chmod -R a-w .
+      - name: Drive parent, candidate, then parent over loopback against one inventory and database
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/driver-target"
+          export MTC_SOONEST_RESET_PACKAGE="$RUNNER_TEMP/host-plugin-fixtures/mtc-soonest-reset"
+          test -z "${RUST_MIN_STACK+x}"
+          test "$(git rev-parse HEAD)" = 6ea1627326880032f6253a0a34153e6592fae048
+          test "$(git -C diagnostic rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C fixture-loader rev-parse HEAD)" = 8d6a8bfc947eed756529a2aba8951fefa82cea57
+          harness=.github/diagnostics/wasmtime-signed-host-pair.rs
+          sha256sum "diagnostic/$harness"
+          printf '\n' >> src/api/proxy/tests/soonest_reset.rs
+          cat "diagnostic/$harness" >> src/api/proxy/tests/soonest_reset.rs
+          test "$(git diff --name-only)" = src/api/proxy/tests/soonest_reset.rs
+          cargo test --locked --features experimental-plugin-revisions,plugin-distribution --lib -- \
+            --ignored --exact --nocapture api::proxy::tests::soonest_reset::wasmtime_signed_release_host_pair \
+            2>&1 | tee "$RUNNER_TEMP/host-pair.log"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/host-pair.log"
+          cd "$RUNNER_TEMP/host-plugin-fixtures"
+          find . -type f -print0 | sort -z | xargs -0 sha256sum | cmp "$RUNNER_TEMP/signed-inventory.sha256" -
+      - name: Retain the complete diagnostic log
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: wasmtime-signed-host-pair-evidence
+          path: |
+            ${{ runner.temp }}/host-pair.log
+            ${{ runner.temp }}/signed-inventory.sha256
+          if-no-files-found: ignore
+          retention-days: 14
