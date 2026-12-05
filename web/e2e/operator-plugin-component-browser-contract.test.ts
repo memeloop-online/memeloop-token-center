@@ -98,7 +98,7 @@ test('an installed runtime module renders without rebuilding MTC and failures st
     await page.route('**/internal/v1/**', async (route) => {
       const url = new URL(route.request().url());
       if (url.pathname === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [{ external_id: 'alpha' }] });
-      if (url.pathname === '/internal/v1/plugins') return route.fulfill({ json: [{
+      if (url.pathname === '/internal/v1/plugins') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [{
         id: 'component-dashboard', version: '1.0.0', wit_version: '0.2.0', capabilities: [],
         contributions: {
           operator_ui: [

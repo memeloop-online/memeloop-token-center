@@ -71,7 +71,11 @@ export function useOperatorScope() {
     if (stateRef.current.sessionKey !== sessionKey || stateRef.current.sessionEpoch !== sessionEpoch) {
       throw new DOMException('Directory identity superseded', 'AbortError');
     }
-    if (response.headers.get('x-mtc-operator-session-epoch') !== sessionEpoch) {
+    const responseEpoch = response.headers.get('x-mtc-operator-session-epoch');
+    // An unavailable response-identity contract proves nothing about the
+    // tenant-validated session. Reject all directory data without signing out.
+    if (!responseEpoch) throw new Error(t('operator.directoryFailed'));
+    if (responseEpoch !== sessionEpoch) {
       clearLocal();
       // One recovery attempt, using the existing bounded session discovery path.
       if (!directoryRecovery.current) { directoryRecovery.current = true; void refreshTenants(false); }

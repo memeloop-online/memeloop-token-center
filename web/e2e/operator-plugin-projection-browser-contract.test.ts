@@ -21,7 +21,7 @@ test('real Operator route authenticates projection reads and discards prior tena
     await page.route('**/internal/v1/**', async (route) => {
       const url = new URL(route.request().url());
       if (url.pathname === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [{ external_id: 'alpha' }, { external_id: 'beta' }] });
-      if (url.pathname === '/internal/v1/plugins') return route.fulfill({ json: [{
+      if (url.pathname === '/internal/v1/plugins') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [{
         id: 'dashboard', version: '1.0.0', wit_version: '0.2.0',
         capabilities: [{ kind: 'http', allowed_origins: ['https://example.com'] }],
         contributions: {

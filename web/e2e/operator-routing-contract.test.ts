@@ -40,9 +40,11 @@ test('sessions are a first-class operator route and all page keys are explicit',
   assert.match(operator, /onModeChange=\{\(mode\) => navigate\(mode\)\}/);
 });
 
-test('credential authentication discovers only tenants before a page mounts', () => {
+test('session authentication gates page resources while read-only directory prefetch accompanies tenants', () => {
   assert.match(scope, /loadAllControlPages<TenantView>\('\/internal\/v1\/tenants', controller\.signal/);
-  assert.doesNotMatch(scope, /provider-types|plugins|upstreams|requests|schemas/);
+  assert.match(scope, /if \(initialIdentity && allowSessionRefresh\) directoryAttempt\.start/);
+  assert.match(scope, /if \(initialIdentity\) directoryAttempt\.authorize\(sessionKey\)/);
+  assert.doesNotMatch(scope, /'\/internal\/v1\/(?:provider-types|upstreams|requests|schemas)'/);
 });
 
 test('operator restores an allowed tenant and otherwise selects an explicit tenant', () => {
@@ -58,7 +60,7 @@ test('mutation scopes remain explicit and shared local filters retain their pref
   // user-driven transitions are covered by the actual workspace browser test.
   assert.match(resourceListStatusFilter, /return window\.localStorage\.getItem\(key\) === 'all' \? 'all' : 'normal';/);
   assert.match(resourceListStatusFilter, /useState<ResourceListStatusSelection>\(\(\) => readSelection\(storageKey\)\)/);
-  assert.match(scope, /const writeTenant = state\.tenant;/);
+  assert.match(scope, /writeTenant: state\.tenant/);
   assert.doesNotMatch(operator, /<option value="">/);
 });
 
