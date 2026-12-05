@@ -635,7 +635,8 @@ export async function execute(args: Arguments): Promise<[number, Obj]> {
     const state = new MockState(); mock = createMockServer(state); await new Promise<void>((done, reject) => { mock!.once("error", reject); mock!.listen(0, "127.0.0.1", done); }); const mockAddress = mock.address(); if (!mockAddress || typeof mockAddress === "string") throw new PrerequisiteFailure("mock server has no port"); const mockUrl = `http://127.0.0.1:${mockAddress.port}`;
     const ports = Object.fromEntries(await Promise.all(["control", "gateway", "worker"].map(async (role) => [role, await freePort()]))) as Record<string, number>; const urls = Object.fromEntries(Object.entries(ports).map(([role, port]) => [role, `http://127.0.0.1:${port}`])) as Record<string, string>;
     const nativeAllocatorEnv = nativeAllocatorEnvironment();
-    for (const role of ["control", "gateway", "worker"]) { const log = `${temporary}/${role}.log`; children[role] = startRole(binary, role, ports[role]!, { ...environment, ...nativeAllocatorEnv }, log); attachLog(children[role]!, log); }
+    Object.assign(environment, nativeAllocatorEnv);
+    for (const role of ["control", "gateway", "worker"]) { const log = `${temporary}/${role}.log`; children[role] = startRole(binary, role, ports[role]!, environment, log); attachLog(children[role]!, log); }
     await Promise.all(["control", "gateway", "worker"].map((role) => waitReady(urls[role]!, children[role]!, `${temporary}/${role}.log`)));
     const key = await seed(urls.control!, urls.gateway!, serviceToken, mockUrl); await smallChat(urls.gateway!, key); await smallChat(urls.gateway!, key); await smallChat(urls.gateway!, key); await delay(1000);
     // Gateway metrics require a real scoped DB identity; bootstrap credentials
