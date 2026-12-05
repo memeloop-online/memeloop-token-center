@@ -217,3 +217,61 @@ async fn postgres_slow_event_preparation_preserves_cursor_progress_originals_and
     database.close().await;
     isolated.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires CI PostgreSQL"]
+async fn postgres_frozen_operational_events_preserve_identity_and_order_on_replay() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect(isolated.url()).await.unwrap();
+    db.migrate().await.unwrap();
+    let now = unix_millis();
+    let started = draft(now);
+    let mut finished = started.clone();
+    finished.event_kind = "finished".into();
+    finished.status_code = Some(200);
+    finished.duration_ms = Some(1);
+    let mut accept = db.pool.begin().await.unwrap();
+    let prepared_started = started.clone().prepare(&mut accept).await.unwrap();
+    let prepared_finished = finished.prepare(&mut accept).await.unwrap();
+    let envelope =
+        FrozenOperationalEvents::freeze(&mut accept, Some(prepared_started), prepared_finished)
+            .await
+            .unwrap();
+    accept.commit().await.unwrap();
+    let identity = (
+        started.tenant_id.as_str(),
+        started.key_id.as_str(),
+        started.request_id.as_str(),
+    );
+    let mut interrupted = db.pool.begin().await.unwrap();
+    assert!(
+        FrozenOperationalEvents::publish(
+            &mut interrupted,
+            &envelope,
+            (identity.0, identity.1, "wrong")
+        )
+        .await
+        .is_err()
+    );
+    FrozenOperationalEvents::publish(&mut interrupted, &envelope, identity)
+        .await
+        .unwrap();
+    interrupted.rollback().await.unwrap();
+    let mut replay = db.pool.begin().await.unwrap();
+    FrozenOperationalEvents::publish(&mut replay, &envelope, identity)
+        .await
+        .unwrap();
+    replay.commit().await.unwrap();
+    let events: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT event_kind,input_tokens,output_tokens,cost_micros FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
+    )
+    .bind(identity.2)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        vec![("started".into(), 0, 0, 0), ("finished".into(), 0, 0, 0)]
+    );
+}
