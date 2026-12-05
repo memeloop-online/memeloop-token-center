@@ -538,7 +538,7 @@ test('transport proxy groups: CRUD, policies, validation, CAS, secrets, permissi
       await page.getByText(/代理组配置已保存/).waitFor();
       await assertWorkspaceFocus(page);
       await page.getByRole('button', { name: '编辑 研发出口组', exact: true }).click();
-      assert.equal(await page.getByLabel('替换代理地址（留空保留原值）', { exact: true }).inputValue(), '');
+      assert.equal(await page.getByRole('dialog', { name: '编辑 研发出口组', exact: true }).getByLabel('私网代理地址', { exact: true }).inputValue(), privateProxySecret, 'the saved authenticated address remains directly editable');
       await page.getByRole('textbox', { name: /^代理组名称\s*\*?$/ }).fill('共享出口组');
       await page.getByRole('button', { name: '保存代理组', exact: true }).click();
       await page.getByRole('button', { name: '编辑 共享出口组', exact: true }).waitFor();
@@ -761,7 +761,7 @@ test('transport proxy groups: CRUD, policies, validation, CAS, secrets, permissi
       const policies = page.locator('.network-proxy-policy-workspace');
       await policies.getByRole('button', { name: '研发订阅', exact: true }).click();
       await policies.getByText(new RegExp(copy.policyLegacy)).waitFor();
-      await policies.getByLabel(fieldLabel(copy.targetProxy)).selectOption({ label: 'CSIL' });
+      await policies.getByLabel(fieldLabel(copy.targetProxy)).selectOption(csilProxy.id);
       await policies.getByRole('button', { name: copy.savePolicy, exact: true }).click();
       await policies.getByText(copy.policySaved, { exact: true }).waitFor();
       await captureNavigationIdentity(page, 'proxy-groups', 'account-policy-manual', 'zh-CN');
