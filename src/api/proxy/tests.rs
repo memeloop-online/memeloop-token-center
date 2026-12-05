@@ -767,6 +767,10 @@ async fn codex_route_fixture_with_database(
     }
 }
 
+async fn initialize_proxy_fixture(config: Config) -> AppState {
+    Box::pin(AppState::initialize(config)).await.unwrap()
+}
+
 async fn response_usage_fixture(
     label: &str,
     upstream: &MockServer,
@@ -942,7 +946,7 @@ async fn response_usage_fixture_with_uri_contract_driver_model_config_and_creden
     let mut config = Config::for_test(database_url.clone());
     config.archive_backend = ArchiveBackend::Filesystem;
     config.archive_path = Some(archive_path.display().to_string());
-    let state = AppState::initialize(config).await.unwrap();
+    let state = initialize_proxy_fixture(config).await;
     let tenant = format!("compatibility-route-{label}");
     let model = public_model.to_owned();
     let mut upstream_config = json!({
@@ -1380,7 +1384,7 @@ async fn resilient_route_fixture(
     let mut config = Config::for_test(database_url.clone());
     config.archive_backend = ArchiveBackend::Filesystem;
     config.archive_path = Some(directory.path().join("archive").display().to_string());
-    let state = AppState::initialize(config).await.unwrap();
+    let state = initialize_proxy_fixture(config).await;
     let tenant = format!("resilient-{label}");
     let model = format!("resilient-model-{label}");
     let mut routes = Vec::new();
