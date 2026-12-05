@@ -98,10 +98,9 @@ export function createStagingMock() {
           await event("response.created",{response:{...complete,status:"in_progress",output:[]}});
           await event("response.output_item.added",{output_index:0,item:{...item,status:"in_progress",content:[]}});
           await event("response.content_part.added",{item_id:item.id,output_index:0,content_index:0,part:{type:"output_text",text:"",annotations:[]}});
-          for(let offset=0;offset<text.length&&!response.destroyed;offset+=4096){await event("response.output_text.delta",{item_id:item.id,output_index:0,content_index:0,delta:text.slice(offset,offset+4096)});if(body.benchmark?.delay_ms)await delay(Number(body.benchmark.delay_ms));}
+          for(let offset=0;offset<text.length&&!response.destroyed;offset+=4096){await event("response.output_text.delta",{item_id:item.id,output_index:0,content_index:0,delta:text.slice(offset,offset+4096)});if(isOverload && pending)pending.deltaSent=true;if(body.benchmark?.delay_ms)await delay(Number(body.benchmark.delay_ms));}
           if(response.destroyed)return;
           if (isOverload) {
-            if (pending) pending.deltaSent = true;
             const released = await heldPromise!;
             if (released && !response.destroyed) { await event("response.failed", { response: { id: complete.id, object: "response", status: "failed", model: body.model, error: { code: "server_is_overloaded", message: "at capacity" } } }); response.end(); }
             else if (!response.destroyed) response.destroy();

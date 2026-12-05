@@ -171,8 +171,17 @@ test("responses capacity failure waits for acknowledged delta without replay", a
     assert.equal(response.status, 200);
     assert(response.body);
     const reader = response.body.getReader(); const decoder = new TextDecoder(); let text = "";
-    while (!text.includes("event: response.output_text.delta")) { const chunk = await reader.read(); assert(!chunk.done); text += decoder.decode(chunk.value, {stream:true}); }
-    assert.match(text, /synthetic output/);
+    let delta: string | undefined;
+    while (delta === undefined) {
+      const chunk = await reader.read(); assert(!chunk.done); text += decoder.decode(chunk.value, {stream:true});
+      for (const frame of text.split("\n\n").slice(0, -1)) {
+        if (!frame.startsWith("event: response.output_text.delta\n")) continue;
+        const data = frame.split("\n").find(line => line.startsWith("data: "));
+        assert(data); const parsed = JSON.parse(data.slice(6)) as {delta?:unknown};
+        if (typeof parsed.delta === "string" && parsed.delta.length > 0) delta = parsed.delta;
+      }
+    }
+    assert.equal(delta, "synthetic output");
     assert.equal((await fetch(`${controlUrl}/release`, {method:"POST",headers:{"x-mock-case-token":"wrong"}})).status, 403);
     assert.equal((await fetch(`${controlUrl}/release`, {method:"POST",headers:{"x-mock-case-token":token}})).status, 204);
     for (;;) { const chunk = await reader.read(); if (chunk.done) break; text += decoder.decode(chunk.value, {stream:true}); }
