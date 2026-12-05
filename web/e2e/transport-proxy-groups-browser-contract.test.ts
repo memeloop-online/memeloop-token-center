@@ -392,7 +392,9 @@ test('transport proxy groups: CRUD, policies, validation, CAS, secrets, permissi
         assert.equal(await page.locator('.proxy-groups-page').evaluate(element => getComputedStyle(element).borderTopWidth), '0px');
         await page.getByRole('button', { name: copy.edit('Research exits'), exact: true }).click();
         await page.getByRole('dialog', { name: copy.edit('Research exits'), exact: true }).waitFor();
-        assert.equal(await page.getByLabel(copy.replaceAddress, { exact: true }).getAttribute('placeholder'), 'socks5h://10.20.30.40:1080');
+        const editAddress = page.getByRole('dialog', { name: copy.edit('Research exits'), exact: true }).getByLabel(copy.address, { exact: true });
+        assert.equal(await editAddress.inputValue(), '', 'a redacted authenticated address stays blank so editing preserves the existing secret');
+        assert.equal(await editAddress.getAttribute('placeholder'), 'socks5h://mihomo.egress.svc:1080');
         await captureNavigationIdentity(page, 'proxy-groups', 'edit-address', locale);
         await page.getByRole('button', { name: copy.cancelEdit, exact: true }).click();
         await page.locator('.app-confirm-dialog button').last().click();
