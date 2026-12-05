@@ -1007,7 +1007,7 @@ jobs:
           name='api::proxy::tests::buffered_responses_incomplete::buffered_incomplete_preserves_http_and_settles_only_valid_actual_usage_once'
           listing=subprocess.check_output([elf,'--list','--exact',name],text=True)
           assert listing.splitlines().count(name+': test')==1
-          commands=['set print frame-arguments none','set print entry-values no','set pagination off','set disable-randomization off','handle SIGSEGV stop print nopass','handle SIGABRT stop print nopass','run','bt 20']
+          commands=['set print frame-arguments none','set print entry-values no','set pagination off','set disable-randomization off','handle SIGSEGV stop print nopass','handle SIGABRT stop print nopass','run','bt 120']
           args=['gdb','-nx','-batch']
           for command in commands: args+=['-ex',command]
           args+=['--args',elf,'--exact',name,'--nocapture','--test-threads=1']
@@ -1023,13 +1023,23 @@ jobs:
                   line=re.sub(r'0x[0-9a-fA-F]+','<address>',line)
                   line=re.sub(r'\([^)]*\)','()',line)
                   safe.append(line)
+          project_indices=[index for index,frame in enumerate(safe) if 'memeloop_token_center::' in frame]
+          selected=set(range(min(5,len(safe))))
+          if project_indices:
+              first=project_indices[0]
+              selected.update(range(max(0,first-4),min(len(safe),first+5)))
+          rendered=[frame for index,frame in enumerate(safe) if index in selected]
+          for index in project_indices:
+              if index not in selected:
+                  rendered.append(re.sub(r'^#\d+\s+(?:<address>\s+in\s+)?','',safe[index]).split(' at ')[0])
+          print('captured_frame_count='+str(len(safe)))
           if signal:
               if not any('memeloop_token_center::' in frame for frame in safe):
                   print('diagnostic_result=unresolved signal='+signal)
-                  print('\n'.join(safe))
+                  print('\n'.join(rendered))
                   raise SystemExit(1)
               print('diagnostic_result=signal_captured signal='+signal)
-              print('\n'.join(safe))
+              print('\n'.join(rendered))
           elif 'exited normally' in result.stdout:
               print('diagnostic_result=normal_exit')
           else:
