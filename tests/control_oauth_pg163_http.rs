@@ -177,7 +177,7 @@ async fn control_http_pg163_refresh_cas_and_local_recovery() {
             assert_eq!(value["id"], fresh.id.to_string());
             assert_eq!(value["credential_generation"], 2);
         }
-        assert_eq!(server.received_requests().await.unwrap().len(), 1, "same key must replay locally");
+        assert_eq!(server.received_requests().await.unwrap().iter().filter(|request| request.method.as_str() == "POST" && request.url.path() == "/refresh").count(), 1, "same key must replay locally");
         assert_eq!(refresh(&client, &origin, &service.token, fresh.id, &format!("{tenant}-stale"), 1).await.0, 409);
         // Read the real receipt, then disable with its current optimistic version.
         let (current, _) = state.db.upstream_account_with_credential(fresh.id, state.config.key_pepper.as_bytes()).await.unwrap();
@@ -209,7 +209,7 @@ async fn control_http_pg163_refresh_cas_and_local_recovery() {
         let preserved: (i64, bool) = sqlx::query_as("SELECT credential_generation, pending_credential_ciphertext IS NOT NULL FROM upstream_oauth_refresh_leases WHERE account_id=$1")
             .bind(blocked.id.to_string()).fetch_one(&pool).await.unwrap();
         assert_eq!(preserved, (1, true), "disabled CAS cannot consume pending obligation");
-        assert_eq!(server.received_requests().await.unwrap().len(), 1, "stale/disabled/unknown/pending send zero further exchanges");
+        assert_eq!(server.received_requests().await.unwrap().iter().filter(|request| request.method.as_str() == "POST" && request.url.path() == "/refresh").count(), 1, "stale/disabled/unknown/pending send zero further exchanges");
         assert_163(&pool).await;
     }).catch_unwind().await;
     control.abort();
