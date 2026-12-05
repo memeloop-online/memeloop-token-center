@@ -25,7 +25,7 @@ test('account recovery uses the production shell and workspace with contained Fl
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'zh-CN'));
     const now = Date.now();
     const renewal: OAuthRefreshStatus = { credential_generation: 3, access_state: 'expired', refresh_state: 'outcome_unknown', failure_class: 'network', reauthorization_required: false, automatic_refresh_paused: true };
-    const accounts: UpstreamAccount[] = [
+    const accounts: Array<UpstreamAccount & { tenant_external_id: string }> = [
       { id: 'kimi-0142', name: 'Kimi 0142', driver: 'kimi-oauth', oauth_refresh: renewal },
       { id: 'kimi-7021', name: 'Kimi 7021', driver: 'kimi-oauth', oauth_refresh: { ...renewal, failure_class: 'local_persistence' } },
       { id: 'codex-recovery', name: 'Codex 主账号', driver: 'openai-codex', oauth_refresh: undefined },
