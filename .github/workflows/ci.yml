@@ -632,16 +632,19 @@ jobs:
           database="$RUNNER_TEMP/migration-smoke.sqlite"
           export MTC_DATABASE_URL="sqlite://$database?mode=rwc"
           cargo run --locked --bin memeloop-token-center -- migrate
-          # Recreate schema 159, removing only activation metadata.
+          # Reapply 160 on the disposable current catalog without rolling back later migrations.
+          ledger() { sqlite3 "$database" 'SELECT version, name, applied_at FROM schema_migrations ORDER BY version'; }
+          test "$(sqlite3 "$database" 'SELECT max(version) FROM schema_migrations')" = 169
+          untouched="$(sqlite3 "$database" 'SELECT version, name, applied_at FROM schema_migrations WHERE version <> 160 ORDER BY version')"
           sqlite3 "$database" 'DROP TABLE request_history_activation; DELETE FROM schema_migrations WHERE version = 160;'
-          test "$(sqlite3 "$database" 'SELECT max(version) FROM schema_migrations')" = 159
+          test "$(sqlite3 "$database" 'SELECT count(*) FROM schema_migrations WHERE version = 160')" = 0
           cargo run --locked --bin memeloop-token-center -- migrate
-          test "$(sqlite3 "$database" 'SELECT max(version) FROM schema_migrations')" = 160
-          first_count="$(sqlite3 "$database" 'SELECT count(*) FROM schema_migrations')"
+          test "$(sqlite3 "$database" 'SELECT count(*) FROM schema_migrations WHERE version = 160')" = 1
+          test "$(sqlite3 "$database" 'SELECT phase FROM request_history_activation WHERE id = 1')" = legacy
+          test "$(sqlite3 "$database" 'SELECT version, name, applied_at FROM schema_migrations WHERE version <> 160 ORDER BY version')" = "$untouched"
+          first_ledger="$(ledger)"
           cargo run --locked --bin memeloop-token-center -- migrate
-          second_count="$(sqlite3 "$database" 'SELECT count(*) FROM schema_migrations')"
-          test "$first_count" -gt 0
-          test "$second_count" = "$first_count"
+          test "$(ledger)" = "$first_ledger"
       - name: PostgreSQL migration and replay smoke test
         env:
           MTC_DATABASE_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
@@ -651,18 +654,20 @@ jobs:
           MTC_ARCHIVE_PATH: /tmp/mtc-migration-smoke-archive
         run: |
           cargo run --locked --bin memeloop-token-center -- migrate
-          # Exercise upgrade from 159, then replay migration 160 unchanged.
-          psql -X --no-psqlrc -v ON_ERROR_STOP=1 "$MTC_DATABASE_URL" -c 'DROP TABLE request_history_activation; DELETE FROM schema_migrations WHERE version = 160;'
-          test "$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" -c 'SELECT max(version) FROM schema_migrations')" = 159
+          # Reapply 160 on the disposable current catalog without rolling back later migrations.
+          query() { psql -X --no-psqlrc -v ON_ERROR_STOP=1 "$MTC_DATABASE_URL" -qAt -c "$1"; }
+          ledger() { query 'SELECT version, name, applied_at FROM schema_migrations ORDER BY version'; }
+          test "$(query 'SELECT max(version) FROM schema_migrations')" = 169
+          untouched="$(query 'SELECT version, name, applied_at FROM schema_migrations WHERE version <> 160 ORDER BY version')"
+          query 'DROP TABLE request_history_activation; DELETE FROM schema_migrations WHERE version = 160;'
+          test "$(query 'SELECT count(*) FROM schema_migrations WHERE version = 160')" = 0
           cargo run --locked --bin memeloop-token-center -- migrate
-          test "$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" -c 'SELECT max(version) FROM schema_migrations')" = 160
-          first_count="$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" \
-            -c 'SELECT count(*) FROM schema_migrations')"
+          test "$(query 'SELECT count(*) FROM schema_migrations WHERE version = 160')" = 1
+          test "$(query 'SELECT phase FROM request_history_activation WHERE id = 1')" = legacy
+          test "$(query 'SELECT version, name, applied_at FROM schema_migrations WHERE version <> 160 ORDER BY version')" = "$untouched"
+          first_ledger="$(ledger)"
           cargo run --locked --bin memeloop-token-center -- migrate
-          second_count="$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" \
-            -c 'SELECT count(*) FROM schema_migrations')"
-          test "$first_count" -gt 0
-          test "$second_count" = "$first_count"
+          test "$(ledger)" = "$first_ledger"
       - name: Seed 100k-row observability scale fixture
         env:
           PGHOST: 127.0.0.1
