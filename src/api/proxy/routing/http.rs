@@ -1650,9 +1650,10 @@ mod tests {
         assert_eq!(diagnostic.transport_revision, 42);
         assert_eq!(diagnostic.failure_kind, "preparation");
         assert_eq!(diagnostic.failure_stage, "destination_rejected");
+        // The queue accepts both the diagnostic and the terminal probe completion.
         assert!(
             state.routing_persistence.render_routing().contains(
-                "memeloop_token_center_routing_persistence_total{outcome=\"accepted\"} 1\n"
+                "memeloop_token_center_routing_persistence_total{outcome=\"accepted\"} 2\n"
             )
         );
         pool.close().await;

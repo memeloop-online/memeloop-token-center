@@ -5003,6 +5003,40 @@ async fn codex_streaming_truncated_upstream_ends_with_a_safe_sse_error_frame() {
     assert_eq!(rows[0].billing.cost, None);
 }
 
+fn assert_codex_supplier_failure_terminal(rendered: &str) {
+    let mut failed = None;
+    for frame in rendered.split("\n\n").filter(|frame| !frame.is_empty()) {
+        let event = frame.lines().find_map(|line| line.strip_prefix("event: "));
+        let data = frame.lines().find_map(|line| line.strip_prefix("data: "));
+        let Some(data) = data else {
+            assert!(frame.lines().all(|line| line.starts_with(':')));
+            continue;
+        };
+        assert_ne!(data, "[DONE]");
+        let payload: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_ne!(event, Some("response.completed"));
+        assert_ne!(payload["type"], "response.completed");
+        if event == Some("response.failed") || payload["type"] == "response.failed" {
+            assert_eq!(event, Some("response.failed"));
+            assert_eq!(payload["type"], "response.failed");
+            assert!(
+                failed.replace(payload).is_none(),
+                "duplicate failure terminal"
+            );
+        } else {
+            assert_ne!(event, Some("error"));
+            assert_ne!(payload["type"], "error");
+            assert_ne!(event, Some("response.incomplete"));
+            assert_ne!(payload["type"], "response.incomplete");
+        }
+    }
+    let failed = failed.expect("missing failure terminal");
+    assert_eq!(failed["response"]["status"], "failed");
+    assert_eq!(failed["response"]["error"]["message"], "provider-secret");
+    assert!(!rendered.contains("\"token\""));
+    assert!(!rendered.contains("secret-token"));
+}
+
 #[tokio::test]
 async fn codex_streaming_natural_failure_then_truncation_emits_one_error_terminal() {
     let fixture = codex_route_fixture("streaming-failure-then-truncation").await;
@@ -5024,9 +5058,7 @@ async fn codex_streaming_natural_failure_then_truncation_emits_one_error_termina
         .await
         .expect("a post-terminal upstream error must still close the body cleanly");
     let rendered = String::from_utf8(body.to_vec()).unwrap();
-    assert_eq!(rendered.matches("event: response.failed").count(), 1);
-    assert_eq!(rendered.matches("upstream request failed").count(), 1);
-    assert!(rendered.contains("provider-secret"));
+    assert_codex_supplier_failure_terminal(&rendered);
 
     accepted.await.unwrap();
     let receipt = cancellation::single_unknown_receipt(&fixture).await;
@@ -5343,10 +5375,9 @@ async fn codex_retry_streaming_failure_is_redacted_and_records_failed_terminal()
     .expect("redacted stream must complete with real database work")
     .unwrap();
     let rendered = String::from_utf8(body.to_vec()).unwrap();
-    assert!(rendered.contains("upstream request failed"));
-    for secret in ["provider-secret", "secret-token"] {
-        assert!(!rendered.contains(secret));
-    }
+    assert_codex_supplier_failure_terminal(&rendered);
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    upstream.verify().await;
     let receipt = cancellation::assert_single_unknown_receipt(
         &fixture,
         502,
