@@ -17,25 +17,22 @@ use wiremock::{
     matchers::{method, path},
 };
 
-const TABLES: &[&str] = &[
-    "schema_migrations",
-    "tenants",
-    "upstream_accounts",
-    "upstream_credentials",
-    "upstream_oauth_refresh_leases",
-    "credential_rotation_replays",
-    "service_principals",
-    "service_credentials",
+const SNAPSHOT_QUERIES: &[&str] = &[
+    "SELECT COALESCE(jsonb_agg(v ORDER BY v::text), '[]'::jsonb)::text FROM (SELECT to_jsonb(t) AS v FROM schema_migrations t) records",
+    "SELECT COALESCE(jsonb_agg(v ORDER BY v::text), '[]'::jsonb)::text FROM (SELECT to_jsonb(t) AS v FROM tenants t) records",
+    "SELECT COALESCE(jsonb_agg(v ORDER BY v::text), '[]'::jsonb)::text FROM (SELECT to_jsonb(t) AS v FROM upstream_accounts t) records",
+    "SELECT COALESCE(jsonb_agg(v ORDER BY v::text), '[]'::jsonb)::text FROM (SELECT to_jsonb(t) AS v FROM upstream_credentials t) records",
+    "SELECT COALESCE(jsonb_agg(v ORDER BY v::text), '[]'::jsonb)::text FROM (SELECT to_jsonb(t) AS v FROM upstream_oauth_refresh_leases t) records",
+    "SELECT COALESCE(jsonb_agg(v ORDER BY v::text), '[]'::jsonb)::text FROM (SELECT to_jsonb(t) AS v FROM credential_rotation_replays t) records",
+    "SELECT COALESCE(jsonb_agg(v ORDER BY v::text), '[]'::jsonb)::text FROM (SELECT to_jsonb(t) AS v FROM service_principals t) records",
+    "SELECT COALESCE(jsonb_agg(v ORDER BY v::text), '[]'::jsonb)::text FROM (SELECT to_jsonb(t) AS v FROM service_credentials t) records",
 ];
 
 async fn snapshot(pool: &PgPool) -> Vec<String> {
     let mut result = Vec::new();
-    for table in TABLES {
-        // Fixed table allowlist; compare privately without printing credential data.
-        let query = format!(
-            "SELECT COALESCE(jsonb_agg(v ORDER BY v::text), '[]'::jsonb)::text FROM (SELECT to_jsonb(t) AS v FROM {table} t) records"
-        );
-        result.push(sqlx::query_scalar(&query).fetch_one(pool).await.unwrap());
+    for &query in SNAPSHOT_QUERIES {
+        // Compare complete fixed-table snapshots privately without printing credentials.
+        result.push(sqlx::query_scalar(query).fetch_one(pool).await.unwrap());
     }
     result
 }
