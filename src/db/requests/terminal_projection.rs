@@ -136,11 +136,26 @@ impl Database {
                     .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
                     .fetch_optional(&mut *transaction).await?;
                 if locked.is_none() {
-                    continue;
+                    // A frozen receipt survives pruning of its request partition.
+                    // Keep skipping a busy live row; a missing row has no writer
+                    // to serialize with and the receipt CAS protects publication.
+                    if !deferred {
+                        continue;
+                    }
+                    let still_live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4")
+                        .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
+                        .fetch_one(&mut *transaction).await?;
+                    if still_live != 0 {
+                        continue;
+                    }
                 }
             }
             if deferred {
-                let envelope: Option<String> = sqlx::query_scalar("SELECT finished_event_envelope_json FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1")
+                let envelope_query = match self.backend {
+                    DatabaseBackend::PostgreSql => "SELECT finished_event_envelope_json FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1 FOR UPDATE SKIP LOCKED",
+                    DatabaseBackend::Sqlite => "SELECT finished_event_envelope_json FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1",
+                };
+                let envelope: Option<String> = sqlx::query_scalar(envelope_query)
                     .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
                     .fetch_optional(&mut *transaction).await?;
                 if let Some(envelope) = envelope {
