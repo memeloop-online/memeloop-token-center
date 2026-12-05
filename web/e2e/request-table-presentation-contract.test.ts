@@ -124,6 +124,7 @@ test('terminal cause survives SSE reconciliation and legacy events never erase r
   const reading = requestViewFromEvent({ ...started, event_at: 3001, in_flight_stage: 'upstream_response_body' }, waitingRow)!;
   const invalidStage = requestViewFromEvent({ ...started, event_at: 3002, in_flight_stage: 'delivery_prepared' as never }, reading)!;
   assert.equal(invalidStage.in_flight_stage, 'upstream_response_body');
+  assert.equal(requestViewFromEvent(started, { ...waitingRow, in_flight_stage: null })?.in_flight_stage, null, 'a sparse event preserves an explicitly recorded null');
   assert.equal(requestStatusCopy(invalidStage, 'en').label, requestStatusCopy(reading, 'en').label);
   const merged = mergeLiveRequestEvents([restRow], new Map([[restRow.request_id, archive]]), true);
   assert.equal(merged[0]?.terminal_cause_code, 'upstream_read_timeout');
