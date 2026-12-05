@@ -99,24 +99,50 @@ impl PreparedEventCapture {
         prepared: Option<Self>,
         now: i64,
     ) -> Result<u64, AppError> {
-        let Some(prepared) = prepared else {
-            return Ok(0);
-        };
-        // A prepared draft may have outlived its original transaction. Freeze
-        // off again in the publishing transaction, before taking the global cursor.
-        if prepared.capture.is_none() && locked_capture_mode(tx).await? != "off" {
+        Self::publish_pair(tx, None, prepared, now, now)
+            .await
+            .map(|(_, second)| second)
+    }
+
+    pub async fn publish_pair(
+        tx: &mut Transaction<'_, Any>,
+        first: Option<Self>,
+        second: Option<Self>,
+        first_now: i64,
+        second_now: i64,
+    ) -> Result<(u64, u64), AppError> {
+        if first.is_none() && second.is_none() {
+            return Ok((0, 0));
+        }
+        // Validate every moved off-mode draft before taking the global cursor.
+        // One transaction-level mode lock protects the entire ordered pair.
+        if first
+            .iter()
+            .chain(second.iter())
+            .any(|prepared| prepared.capture.is_none())
+            && locked_capture_mode(tx).await? != "off"
+        {
             return Err(AppError::storage("history_event_capture_mode_changed"));
         }
-        let cursor = crate::db::allocate_request_event_cursor(
-            tx,
-            now,
-            &prepared.draft.tenant_id,
-            &prepared.draft.key_id,
-            &prepared.draft.request_id,
-        )
-        .await?;
-        prepared.insert(tx, &cursor).await?;
-        Ok(1)
+        crate::db::requests::lock_request_event_cursor(tx).await?;
+        let mut inserted = [0, 0];
+        for (position, (prepared, now)) in [(first, first_now), (second, second_now)]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(prepared) = prepared else { continue };
+            let cursor = crate::db::requests::allocate_request_event_cursor_after_lock(
+                tx,
+                now,
+                &prepared.draft.tenant_id,
+                &prepared.draft.key_id,
+                &prepared.draft.request_id,
+            )
+            .await?;
+            prepared.insert(tx, &cursor).await?;
+            inserted[position] = 1;
+        }
+        Ok((inserted[0], inserted[1]))
     }
     async fn insert(
         mut self,
