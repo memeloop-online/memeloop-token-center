@@ -1,0 +1,62 @@
+name: Operator directory targeted Chromium diagnostic
+on:
+  push:
+    branches: [diagnostic/1196-directory-20261205]
+permissions:
+  contents: read
+jobs:
+  directory-chromium:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      # Same pinned checkout / Node / Chromium setup as ordinary ci.yml Web.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Verify exact product source and record diagnostic revision
+        run: |
+          test "$(git rev-parse HEAD^)" = 7907c9c9723b9fa83ec7bf1af36402aac15e5a5a
+          test -z "$(git diff --name-only HEAD^ HEAD -- web src Cargo.lock)"
+          git rev-parse HEAD HEAD^
+      - run: npm ci --no-audit
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Install the Chromium driver used by ordinary Web contracts
+        timeout-minutes: 15
+        run: npx playwright install --with-deps chromium
+      - name: Directory attempts, ten browser scenarios and affected consumer regressions
+        env:
+          MTC_REQUIRE_BROWSER: '1'
+        run: |
+          set -o pipefail
+          node --import tsx --test --test-reporter=spec --test-concurrency=1 \
+            e2e/operator-directory-attempt-contract.test.ts \
+            e2e/operator-directory-browser-contract.test.ts \
+            e2e/operator-empty-tenant-bootstrap-browser-contract.test.ts \
+            e2e/operator-plugin-component-browser-contract.test.ts \
+            e2e/operator-plugin-projection-browser-contract.test.ts \
+            e2e/plugin-page-progressive-browser-contract.test.ts \
+            e2e/operator-routing-contract.test.ts \
+            e2e/operator-login-cycle-browser-contract.test.ts \
+            e2e/operator-degraded-access-browser-contract.test.ts \
+            e2e/app-typography-browser-contract.test.ts \
+            e2e/managed-model-sync-browser-contract.test.ts \
+            2>&1 | tee /tmp/operator-directory-contracts.log
+      - name: Retain exact contract output and existing browser screenshots
+        if: always()
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: operator-directory-diagnostic-${{ github.sha }}
+          path: |
+            /tmp/operator-directory-contracts.log
+            web/e2e-artifacts/
+          retention-days: 3
+          if-no-files-found: warn
