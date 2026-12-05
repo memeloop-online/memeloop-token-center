@@ -1528,7 +1528,7 @@ async fn out_of_order_explicit_session_merges_without_reversing_admission_ancest
     // Native ancestry follows admission time even when asynchronous observation
     // timestamps arrive out of order. The first request was admitted first;
     // moving its observation into the future must not reverse that ancestry.
-    let future_observed_at = chrono::Utc::now().timestamp_millis() + 60_000;
+    let future_observed_at = memeloop_token_center::db::unix_millis() + 60_000;
     sqlx::query("UPDATE conversation_observations SET created_at = $1 WHERE request_id = $2")
         .bind(future_observed_at)
         .bind(future_request.to_string())

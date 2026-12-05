@@ -4,7 +4,6 @@ mod allocation_history;
 mod history_immutable_outbox;
 mod quota_observations;
 
-use chrono::{Days, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -149,6 +148,10 @@ pub(crate) use session_projection::{
     rebuild_request_session_projection_in_transaction, reclassify_request_session_in_transaction,
 };
 pub use time::unix_millis;
+pub(crate) use time::{
+    format_rfc3339_millis, format_utc_day, parse_rfc2822_millis, parse_rfc3339_millis,
+    utc_day_from_millis,
+};
 pub(crate) use upstream_quota_reset::{PrepareQuotaReset, QuotaResetClaim, QuotaResetOperation};
 use validation::*;
 
