@@ -129,6 +129,18 @@ impl MemoryObjectStore {
 }
 
 impl DurableRequestBodies {
+    #[cfg(test)]
+    async fn wait_failed_retry_fixture(&self) -> bool {
+        let archive = match self {
+            Self::Archive(archive) => Some(archive.clone()),
+            Self::Memory(store) => store.backing.lock().unwrap().clone(),
+        };
+        match archive {
+            Some(archive) => crate::archive::retry_test_gate::failed(&archive, false).await,
+            None => false,
+        }
+    }
+
     async fn put(&self, key: &str, body: Bytes) -> Result<(), ()> {
         match self {
             Self::Archive(archive) => archive.put(key, body).await.map_err(|_| ()),
@@ -1284,8 +1296,8 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                         break false;
                     }
                     #[cfg(test)]
-                    if let Some(DurableRequestBodies::Archive(archive)) = source.durable.get()
-                        && crate::archive::retry_test_gate::failed(archive, false).await
+                    if let Some(store) = source.durable.get()
+                        && store.wait_failed_retry_fixture().await
                     {
                         continue;
                     }
