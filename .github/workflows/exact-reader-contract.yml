@@ -29,7 +29,7 @@ on:
           - next-release
           - admission-cancel
           - quota-outage
-          - release-059-nine
+          - e791-symbol-frames
           - conversation-812
           - projection-scheduler-987
           - legacy-archive-bound
@@ -911,7 +911,7 @@ jobs:
             grep -F '1 passed; 0 failed' /tmp/semantic-reader-scope.log
           done
   release-nine-contract:
-    if: github.ref == 'refs/heads/ci/pr1179-059-nine-20261205' && inputs.contract == 'release-059-nine' && inputs.source_revision == 'e791b8fd1ae6242db1bc1e821c6c1858ceb6bc5b'
+    if: github.ref == 'refs/heads/ci/e791-symbol-frames-20261205' && inputs.contract == 'e791-symbol-frames' && inputs.source_revision == 'e791b8fd1ae6242db1bc1e821c6c1858ceb6bc5b'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -981,52 +981,46 @@ jobs:
           echo '69fd061eb91cd089f98320ce4710f228789f1dd7134785ae7711114135bc8ede  plugin.wasm' | sha256sum -c -
           test -n "$MTC_TEST_POSTGRES_URL"
           curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE incremental_delivery_acceptance'
-      - name: Compile one libtest and collect seven remaining contracts independently
+      - name: Compile the original libtest and capture bounded symbolic frames
         run: |
           set -euo pipefail
+          command -v gdb
           test "$(git rev-parse HEAD)" = e791b8fd1ae6242db1bc1e821c6c1858ceb6bc5b
           test "$(git rev-parse 'HEAD^{tree}')" = c7c8949ac3b7353225d8b2dd84ee4e88e8c526ec
-          export MTC_SOONEST_RESET_PACKAGE="$RUNNER_TEMP/host-plugin-fixtures/mtc-soonest-reset"
-          test -n "$MTC_TEST_POSTGRES_URL"
           test -z "${RUST_MIN_STACK+x}"
           ulimit -c 0
-          evidence="$RUNNER_TEMP/release-seven"
-          mkdir -p "$evidence"
-          cargo test --locked --all-features --lib --no-run --message-format=json > "$evidence/build.jsonl"
-          elf=$(python3 -c 'import json,sys; rows=[json.loads(x) for x in open(sys.argv[1])]; paths={x["executable"] for x in rows if x.get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and "lib" in x.get("target",{}).get("kind",[])}; assert len(paths)==1, "expected one libtest executable"; print(paths.pop())' "$evidence/build.jsonl")
-          test -x "$elf"
-          ordinary=(
-            api::proxy::tests::buffered_responses_incomplete::buffered_incomplete_preserves_http_and_settles_only_valid_actual_usage_once
-            api::proxy::tests::chat_sse_usage::settlement::chat_usage_only_terminal_is_archived_and_settled_once
-            api::proxy::tests::group_routing::gateway_component_without_configured_strategy_dispatches_healthy_account
-          )
-          ignored=(
-            api::proxy::tests::soonest_reset::soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_health
-            db::request_history::tests::delivery_acceptance_tests::incremental_delivery_real_services_session_takeover_and_recovery
-            db::history_immutable_outbox::event_capture::tests::postgres_history_off_locked_export_does_not_stop_independent_sse_commits
-            db::history_immutable_outbox::event_capture::tests::postgres_slow_event_preparation_preserves_cursor_progress_originals_and_rollback
-          )
-          failures=0
-          index=0
-          run_one() {
-            local name="$1" mode="$2" rc=0
-            index=$((index+1))
-            local log="$evidence/case-$index.log"
-            local args=(--exact "$name" --test-threads=1)
-            if test "$mode" = ignored; then args+=(--ignored); fi
-            "$elf" "${args[@]}" > "$log" 2>&1 || rc=$?
-            cat "$log"
-            printf 'case=%s mode=%s exit_code=%s\n' "$name" "$mode" "$rc" | tee -a "$evidence/exit-codes.txt"
-            if test "$rc" -ne 0 || ! grep -Fx "test $name ... ok" "$log" || ! grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then failures=$((failures+1)); fi
-          }
-          for name in "${ordinary[@]}"; do run_one "$name" ordinary; done
-          for name in "${ignored[@]}"; do run_one "$name" ignored; done
-          test "$index" -eq 7
-          test "$failures" -eq 0
-      - name: Preserve each named process result
-        if: always()
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
-        with:
-          name: release-e791-seven-results
-          path: ${{ runner.temp }}/release-seven/
-          if-no-files-found: warn
+          cargo test --locked --all-features --lib --no-run --message-format=json > "$RUNNER_TEMP/e791-build.jsonl"
+          python3 - <<'PYCODE'
+          import json,os,re,subprocess,pathlib
+          rows=[json.loads(x) for x in open(os.environ['RUNNER_TEMP']+'/e791-build.jsonl')]
+          paths={x['executable'] for x in rows if x.get('reason')=='compiler-artifact' and x.get('executable') and x.get('profile',{}).get('test') and 'lib' in x.get('target',{}).get('kind',[])}
+          assert len(paths)==1
+          elf=paths.pop()
+          name='api::proxy::tests::buffered_responses_incomplete::buffered_incomplete_preserves_http_and_settles_only_valid_actual_usage_once'
+          listing=subprocess.check_output([elf,'--list','--exact',name],text=True)
+          assert listing.splitlines().count(name+': test')==1
+          commands=['set print frame-arguments none','set print entry-values no','set pagination off','set disable-randomization off','handle SIGSEGV stop print nopass','handle SIGABRT stop print nopass','run','bt 20']
+          args=['gdb','-nx','-batch']
+          for command in commands: args+=['-ex',command]
+          args+=['--args',elf,'--exact',name,'--nocapture','--test-threads=1']
+          try:
+              result=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=180)
+          except subprocess.TimeoutExpired:
+              print('diagnostic_result=timeout');raise SystemExit(1)
+          lines=result.stdout.splitlines()
+          signal=next((re.search(r'received signal (SIGSEGV|SIGABRT)',x).group(1) for x in lines if re.search(r'received signal (SIGSEGV|SIGABRT)',x)),None)
+          safe=[]
+          for line in lines:
+              if re.match(r'^#\d+\s',line):
+                  line=re.sub(r'0x[0-9a-fA-F]+','<address>',line)
+                  line=re.sub(r'\([^)]*\)','()',line)
+                  safe.append(line)
+          if signal:
+              assert safe,'signal captured without symbolic frames'
+              print('diagnostic_result=signal_captured signal='+signal)
+              print('\n'.join(safe))
+          elif 'exited normally' in result.stdout:
+              print('diagnostic_result=normal_exit')
+          else:
+              print('diagnostic_result=unknown debugger_exit='+str(result.returncode));raise SystemExit(1)
+          PYCODE
