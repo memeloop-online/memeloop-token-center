@@ -165,7 +165,29 @@ pub(super) mod tests {
     struct Capture(Arc<Mutex<Vec<u8>>>);
     impl Write for Capture {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            let mut captured = self.0.lock().unwrap();
+            captured.extend_from_slice(bytes);
+            // Diagnostic ref only: retain captured test events for a closed-field
+            // CI filter. This is not present in the product branch.
+            if bytes.ends_with(b"\n")
+                && let Ok(path) = std::env::var("MTC_INSTALL_PHASE_RAW_RECEIPT")
+                && let Some(line) = captured
+                    .split(|byte| *byte == b'\n')
+                    .rev()
+                    .find(|line| !line.is_empty())
+                && let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+            {
+                let thread = std::thread::current();
+                let _ = writeln!(
+                    file,
+                    "{}\t{}",
+                    thread.name().unwrap_or("unknown"),
+                    String::from_utf8_lossy(line)
+                );
+            }
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
