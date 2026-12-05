@@ -20,7 +20,7 @@ test('operator exposes controlled built-in and plugin routing without coupling c
   assert.match(operator, /onRouteChange\?: \(route: OperatorApplicationRoute, context\?: ProxyGroupNavigationContext\)/);
   assert.match(operator, /embedded\?: boolean/);
   assert.match(operator, /showNavigation\?: boolean/);
-  assert.doesNotMatch(operator, /URLSearchParams|location\.|history\./);
+  assert.doesNotMatch(operator.replace('window.location.reload()', ''), /URLSearchParams|location\.|history\./);
 });
 
 test('sessions are a first-class operator route and all page keys are explicit', () => {

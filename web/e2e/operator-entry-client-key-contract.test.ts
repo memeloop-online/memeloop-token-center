@@ -73,13 +73,20 @@ test('tenant selection never masquerades as recovery; only a successful read rec
   assert.match(scope, /return \{ \.\.\.state, tenants: action\.tenants, tenant: action\.tenant, status: \{ kind: 'ready' \} \};/);
 });
 
-test('only a definitive 401 or 403, or an explicit user clear, removes the remembered credential', () => {
-  const clearSites = [...scope.matchAll(/clearRememberedCredential\('operator'\)/g)].map((match) => match.index ?? 0);
-  assert.equal(clearSites.length, 4, '401 and 403 rejections in authenticate and refresh, plus the explicit clear control');
-  for (const at of clearSites) {
-    const context = scope.slice(Math.max(0, at - 640), at);
-    assert.ok(/reason\.status === 401|reason\.status === 403|function clearCredential/.test(context), 'every clearing site follows a definitive rejection or the explicit clear control');
-  }
+test('remembered credentials clear after a definitive rejection, explicit clear or unified login transition', () => {
+  const clear = /clearRememberedCredential\('operator'\)/g;
+  assert.equal([...scope.matchAll(clear)].length, 5);
+  const authenticate = scope.slice(scope.indexOf('async function authenticate'), scope.indexOf('function clearCredential'));
+  const rejected401 = authenticate.indexOf('reason.status === 401');
+  const rejected403 = authenticate.indexOf('reason.status === 403');
+  const outage = authenticate.indexOf("type: 'authentication-unavailable'", rejected403);
+  assert.ok(rejected401 >= 0 && rejected403 > rejected401 && outage > rejected403);
+  assert.equal([...authenticate.slice(rejected401, rejected403).matchAll(clear)].length, 1);
+  assert.equal([...authenticate.slice(rejected403, outage).matchAll(clear)].length, 1);
+  assert.match(scope, /if \(settings\.unified\) \{\s*clearRememberedCredential\('operator'\);\s*dispatch\(\{ type: 'clear' \}\)/);
+  assert.match(scope, /function clearCredential\(\) \{\s*sequence.current \+= 1;\s*clearRememberedCredential\('operator'\)/);
+  const refresh = scope.slice(scope.indexOf('async function refreshTenants'));
+  assert.match(refresh, /if \(reason instanceof ApiError && reason\.status === 401\) \{\s*clearRememberedCredential\('operator'\)/);
 });
 
 test('a network, 502, 503 or database outage preserves the session, page and draft', () => {
