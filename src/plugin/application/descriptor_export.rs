@@ -18,7 +18,10 @@ use super::{
 };
 use crate::{
     error::AppError,
-    plugin::{DescriptorCompilation, PluginRuntime, lifecycle, plugin_configuration_schema_digest},
+    plugin::{
+        DescriptorCompilation, PluginRuntime, descriptor_phase_timing, lifecycle,
+        plugin_configuration_schema_digest,
+    },
     provider::ProviderCatalog,
 };
 
@@ -114,10 +117,11 @@ impl ApplicationPlugins {
         }
         let mut inventories = BTreeMap::new();
         let mut compilation = ExportCompilation::try_reserve(&REUSE_SLOTS, &RETENTION_BUDGET);
-        for (inventory_id, source) in &inventory {
+        for (index, (inventory_id, source)) in inventory.iter().enumerate() {
             validate_inventory_id(inventory_id)?;
-            let (runtime, next_compilation) =
-                self.load_export_inventory(source, compilation).await?;
+            let (runtime, next_compilation) = self
+                .load_export_inventory_at(source, compilation, index + 1)
+                .await?;
             compilation = next_compilation;
             let mut providers = ProviderCatalog::builtins();
             providers.extend(runtime.provider_types())?;
@@ -221,10 +225,20 @@ impl ApplicationPlugins {
         Ok(incoming)
     }
 
+    #[cfg(test)]
     async fn load_export_inventory(
         &self,
         entry: &PreinstalledInventory,
+        compilation: Option<ExportCompilation>,
+    ) -> Result<(PluginRuntime, Option<ExportCompilation>), AppError> {
+        self.load_export_inventory_at(entry, compilation, 1).await
+    }
+
+    async fn load_export_inventory_at(
+        &self,
+        entry: &PreinstalledInventory,
         mut compilation: Option<ExportCompilation>,
+        inventory_ordinal: usize,
     ) -> Result<(PluginRuntime, Option<ExportCompilation>), AppError> {
         let entry = entry.clone();
         if !entry.root.is_absolute() {
@@ -260,21 +274,28 @@ impl ApplicationPlugins {
             }
             let worker_queue_ms = dispatched.elapsed().as_millis() as u64;
             let started = Instant::now();
-            let compiler = match compilation.as_mut() {
-                Some(context) => {
-                    if context.compiler.is_none() {
-                        context.compiler = Some(
-                            DescriptorCompilation::new(context.retention.clone())
-                                .map_err(|_| AppError::Forbidden)?,
-                        );
+            let previous = compilation.as_ref().map(|context| {
+                context
+                    .compiler
+                    .as_ref()
+                    .map(|compiler| compiler.stats)
+                    .unwrap_or_default()
+            });
+            let runtime = descriptor_phase_timing::inventory(inventory_ordinal, || {
+                let compiler = match compilation.as_mut() {
+                    Some(context) => {
+                        if context.compiler.is_none() {
+                            context.compiler = Some(
+                                DescriptorCompilation::new(context.retention.clone())
+                                    .map_err(|_| AppError::Forbidden)?,
+                            );
+                        }
+                        context.compiler.as_mut()
                     }
-                    context.compiler.as_mut()
-                }
-                None => None,
-            };
-            let previous = compiler.as_ref().map(|compiler| compiler.stats);
-            let runtime = (|| {
-                let metadata = std::fs::symlink_metadata(&entry.root)
+                    None => None,
+                };
+                let metadata = descriptor_phase_timing::Phase::Path
+                    .measure(|| std::fs::symlink_metadata(&entry.root))
                     .map_err(|_| AppError::internal("descriptor_export_load_export_inventory_3"))?;
                 if !metadata.is_dir() || metadata.file_type().is_symlink() {
                     return Err(AppError::Forbidden);
@@ -285,9 +306,10 @@ impl ApplicationPlugins {
                     None => PluginRuntime::load(Some(root), db),
                 }
                 .map_err(|_| AppError::Forbidden)?;
-                lifecycle::validate_grants(&runtime, &entry.grants)?;
+                descriptor_phase_timing::Phase::Abi
+                    .measure(|| lifecycle::validate_grants(&runtime, &entry.grants))?;
                 Ok(runtime)
-            })();
+            });
             let stats = compilation
                 .as_ref()
                 .and_then(|context| context.compiler.as_ref())

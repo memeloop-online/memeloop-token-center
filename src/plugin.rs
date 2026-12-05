@@ -27,6 +27,8 @@ use crate::{
 pub mod application;
 pub(crate) mod background_actions;
 mod configuration;
+mod descriptor_phase_timing;
+use descriptor_phase_timing::Phase;
 /// Experimental lifecycle primitives; application integration is separately
 /// host-opted-in through `application` and never enabled by the production binary.
 #[cfg(feature = "experimental-plugin-revisions")]
@@ -673,11 +675,14 @@ struct PluginHttpDiagnostic {
 
 fn read_identity_bytes(path: &Path, maximum: u64) -> Result<Vec<u8>, AppError> {
     use std::io::Read;
-    let file = fs::File::open(path).map_err(|_| plugin_runtime_failure("package_read"))?;
-    let mut bytes = Vec::new();
-    file.take(maximum + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| plugin_runtime_failure("package_read"))?;
+    let bytes = descriptor_phase_timing::read(|| {
+        let file = fs::File::open(path).map_err(|_| plugin_runtime_failure("package_read"))?;
+        let mut bytes = Vec::new();
+        file.take(maximum + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| plugin_runtime_failure("package_read"))?;
+        Ok::<_, AppError>(bytes)
+    })?;
     if bytes.len() as u64 > maximum {
         return Err(AppError::BadRequest(
             "plugin file exceeds size limit".into(),
@@ -830,7 +835,7 @@ impl PluginRuntime {
             return Ok(Self::default());
         };
         let root = Path::new(root);
-        if !root.is_dir() {
+        if !Phase::Path.measure(|| root.is_dir()) {
             return Err(AppError::BadRequest(
                 "plugin directory does not exist".into(),
             ));
@@ -851,9 +856,11 @@ impl PluginRuntime {
             .map(|database| database.http_clients.clone())
             .unwrap_or_default()
             .handle(crate::http_settings::HttpPurpose::Plugin);
-        let canonical_root =
-            fs::canonicalize(root).map_err(|_| plugin_runtime_failure("directory_resolution"))?;
-        let directories = plugin_directories(&canonical_root)?;
+        let directories = Phase::Path.measure(|| {
+            let canonical_root = fs::canonicalize(root)
+                .map_err(|_| plugin_runtime_failure("directory_resolution"))?;
+            plugin_directories(&canonical_root)
+        })?;
 
         let mut plugins = Vec::new();
         let mut providers = Vec::new();
@@ -894,9 +901,11 @@ impl PluginRuntime {
                     })
                     .transpose()?;
                 use sha2::{Digest, Sha256};
-                let component_sha256 = component_bytes
-                    .as_ref()
-                    .map(|bytes| format!("sha256:{:x}", Sha256::digest(bytes)));
+                let component_sha256 = component_bytes.as_ref().map(|bytes| {
+                    Phase::Cpu.input(bytes.len(), || {
+                        format!("sha256:{:x}", Sha256::digest(bytes))
+                    })
+                });
                 // Compile exactly the bytes that were hashed, never reopen a path.
                 let component = match (component_bytes, component_sha256.as_deref()) {
                     (Some(bytes), Some(digest)) => Some(match compilation.as_deref_mut() {
@@ -907,84 +916,102 @@ impl PluginRuntime {
                 };
                 (component, component_sha256)
             };
-            let routing_fingerprint = plugin_configuration_schema_digest(&serde_json::json!({
-                "manifest": manifest, "component_sha256": component_sha256,
-            }))?;
-            let service_data_component = if manifest
-                .contributions
-                .service_data
-                .iter()
-                .any(|endpoint| endpoint.component_adapter.is_some())
-            {
-                let component = component.as_ref().ok_or_else(|| {
-                    AppError::BadRequest(format!(
-                        "plugin {} needs a component for service data",
-                        manifest.id
-                    ))
-                })?;
-                let mut linker = Linker::new(&engine);
-                service_data_component::ServiceDataPlugin::add_to_linker::<_, HasSelf<_>>(
-                    &mut linker,
-                    |state| state,
-                )
-                .map_err(|_| plugin_runtime_failure("service_data_linker_configuration"))?;
-                let instance_pre = linker.instantiate_pre(component).map_err(|_| {
-                    AppError::BadRequest(format!(
-                        "plugin {} service data component has an incompatible ABI",
-                        manifest.id
-                    ))
-                })?;
-                Some(
-                    service_data_component::ServiceDataPluginPre::new(instance_pre).map_err(
-                        |_| {
-                            AppError::BadRequest(format!(
-                                "plugin {} service data component has an incompatible ABI",
-                                manifest.id
-                            ))
-                        },
-                    )?,
-                )
-            } else {
-                None
-            };
-            let routing_component =
-                routing::prepare_component(&engine, &manifest, component.as_ref())?;
-            let background_action_component =
-                background_actions::prepare_component(&engine, &manifest, component.as_ref())?;
-            let wire_shim_component = if manifest.contributions.wire_shim.is_some() {
-                let component = component
-                    .as_ref()
-                    .ok_or(AppError::internal("plugin_site_1"))?;
-                let mut linker = Linker::<HostState>::new(&engine);
-                register_wire_shim_host_imports(&mut linker)
-                    .map_err(|_| plugin_runtime_failure("wire_shim_linker_configuration"))?;
-                let instance_pre = linker.instantiate_pre(component).map_err(|_| {
-                    AppError::BadRequest(format!(
-                        "plugin {} wire shim imports or ABI are incompatible",
-                        manifest.id
-                    ))
-                })?;
-                Some(
-                    wire_shim_component::WireShimPluginPre::new(instance_pre).map_err(|_| {
+            let routing_fingerprint = Phase::Cpu.measure(|| {
+                plugin_configuration_schema_digest(&serde_json::json!({
+                    "manifest": manifest, "component_sha256": component_sha256,
+                }))
+            })?;
+            let (
+                service_data_component,
+                background_action_component,
+                routing_component,
+                wire_shim_component,
+            ) = Phase::Abi.measure(|| {
+                let service_data_component = if manifest
+                    .contributions
+                    .service_data
+                    .iter()
+                    .any(|endpoint| endpoint.component_adapter.is_some())
+                {
+                    let component = component.as_ref().ok_or_else(|| {
                         AppError::BadRequest(format!(
-                            "plugin {} wire shim ABI is incompatible",
+                            "plugin {} needs a component for service data",
                             manifest.id
                         ))
-                    })?,
-                )
-            } else {
-                None
-            };
+                    })?;
+                    let mut linker = Linker::new(&engine);
+                    service_data_component::ServiceDataPlugin::add_to_linker::<_, HasSelf<_>>(
+                        &mut linker,
+                        |state| state,
+                    )
+                    .map_err(|_| plugin_runtime_failure("service_data_linker_configuration"))?;
+                    let instance_pre = linker.instantiate_pre(component).map_err(|_| {
+                        AppError::BadRequest(format!(
+                            "plugin {} service data component has an incompatible ABI",
+                            manifest.id
+                        ))
+                    })?;
+                    Some(
+                        service_data_component::ServiceDataPluginPre::new(instance_pre).map_err(
+                            |_| {
+                                AppError::BadRequest(format!(
+                                    "plugin {} service data component has an incompatible ABI",
+                                    manifest.id
+                                ))
+                            },
+                        )?,
+                    )
+                } else {
+                    None
+                };
+                let routing_component =
+                    routing::prepare_component(&engine, &manifest, component.as_ref())?;
+                let background_action_component =
+                    background_actions::prepare_component(&engine, &manifest, component.as_ref())?;
+                let wire_shim_component = if manifest.contributions.wire_shim.is_some() {
+                    let component = component
+                        .as_ref()
+                        .ok_or(AppError::internal("plugin_site_1"))?;
+                    let mut linker = Linker::<HostState>::new(&engine);
+                    register_wire_shim_host_imports(&mut linker)
+                        .map_err(|_| plugin_runtime_failure("wire_shim_linker_configuration"))?;
+                    let instance_pre = linker.instantiate_pre(component).map_err(|_| {
+                        AppError::BadRequest(format!(
+                            "plugin {} wire shim imports or ABI are incompatible",
+                            manifest.id
+                        ))
+                    })?;
+                    Some(
+                        wire_shim_component::WireShimPluginPre::new(instance_pre).map_err(
+                            |_| {
+                                AppError::BadRequest(format!(
+                                    "plugin {} wire shim ABI is incompatible",
+                                    manifest.id
+                                ))
+                            },
+                        )?,
+                    )
+                } else {
+                    None
+                };
+                Ok::<_, AppError>((
+                    service_data_component,
+                    background_action_component,
+                    routing_component,
+                    wire_shim_component,
+                ))
+            })?;
             #[cfg(feature = "experimental-plugin-revisions")]
             let identity = {
                 let receipt_path = directory.join(".mtc-oci-install.json");
-                let provenance = if receipt_path.exists() {
+                let provenance = if Phase::Path.measure(|| receipt_path.exists()) {
                     let path = safe_child(&directory, ".mtc-oci-install.json")?;
-                    Some(
-                        serde_json::from_slice(&read_identity_bytes(&path, 16 * 1024)?).map_err(
-                            |_| AppError::BadRequest("invalid plugin install receipt".into()),
-                        )?,
-                    )
+                    let bytes = read_identity_bytes(&path, 16 * 1024)?;
+                    Some(Phase::Cpu.input(bytes.len(), || {
+                        serde_json::from_slice(&bytes).map_err(|_| {
+                            AppError::BadRequest("invalid plugin install receipt".into())
+                        })
+                    })?)
                 } else {
                     None
                 };
@@ -993,18 +1020,21 @@ impl PluginRuntime {
                     provenance,
                 }
             };
-            let configuration_validator = manifest
-                .contributions
-                .configuration
-                .as_ref()
-                .map(|configuration| crate::schema::compile(&configuration.schema))
-                .transpose()?;
-            let routing_validator = manifest
-                .contributions
-                .group_routing
-                .as_ref()
-                .map(|routing| crate::schema::compile(&routing.schema))
-                .transpose()?;
+            let (configuration_validator, routing_validator) = Phase::Cpu.measure(|| {
+                let configuration_validator = manifest
+                    .contributions
+                    .configuration
+                    .as_ref()
+                    .map(|configuration| crate::schema::compile(&configuration.schema))
+                    .transpose()?;
+                let routing_validator = manifest
+                    .contributions
+                    .group_routing
+                    .as_ref()
+                    .map(|routing| crate::schema::compile(&routing.schema))
+                    .transpose()?;
+                Ok::<_, AppError>((configuration_validator, routing_validator))
+            })?;
             plugins.push(LoadedPlugin {
                 manifest,
                 component,
@@ -1020,7 +1050,7 @@ impl PluginRuntime {
                 identity,
             });
         }
-        validate_loaded_operator_ui_contributions(&plugins)?;
+        Phase::Cpu.measure(|| validate_loaded_operator_ui_contributions(&plugins))?;
         // Manifest ordering belongs only to the explicit revision contract.
         // Default builds retain the existing sorted-directory precedence.
         #[cfg(feature = "experimental-plugin-revisions")]
@@ -1933,7 +1963,8 @@ fn spawn_plugin_epoch_timer(engine: &Engine) -> tokio::task::JoinHandle<()> {
 }
 
 fn compile_plugin_component(engine: &Engine, bytes: &[u8]) -> Result<Component, AppError> {
-    Component::new(engine, bytes)
+    Phase::Compile
+        .input(bytes.len(), || Component::new(engine, bytes))
         .map_err(|_| AppError::BadRequest("plugin component cannot be compiled".into()))
 }
 
@@ -2308,30 +2339,33 @@ fn register_wire_shim_host_imports(linker: &mut Linker<HostState>) -> Result<(),
 /// staged package visible.
 pub fn validate_plugin_package(directory: &Path) -> Result<PluginManifest, AppError> {
     let manifest_path = directory.join("plugin.json");
-    if !manifest_path.is_file() {
+    if !Phase::Path.measure(|| manifest_path.is_file()) {
         return Err(AppError::BadRequest(
             "plugin package has no plugin.json".into(),
         ));
     }
     require_file_size(&manifest_path, PLUGIN_MANIFEST_BYTES, "plugin manifest")?;
-    let manifest_bytes =
-        fs::read(&manifest_path).map_err(|_| plugin_runtime_failure("manifest_read"))?;
-    let manifest_value: Value = serde_json::from_slice(&manifest_bytes)
-        .map_err(|_| AppError::BadRequest("plugin manifest is invalid JSON".into()))?;
-    let manifest_schema: Value =
-        serde_json::from_str(include_str!("../schemas/plugin-manifest.schema.json"))
-            .map_err(|_| AppError::internal("plugin_validate_plugin_package_1"))?;
-    // Validate the source document before Serde applies defaults. The checked-in
-    // schema is authoritative for required and unknown fields.
-    crate::schema::validate_instance(&manifest_schema, &manifest_value)?;
-    let manifest: PluginManifest = serde_json::from_value(manifest_value)
-        .map_err(|_| AppError::BadRequest("plugin manifest shape is invalid".into()))?;
-    validate_manifest(&manifest)?;
-    for provider in &manifest.contributions.providers {
-        let mut provider = provider.clone();
-        provider.source = format!("plugin:{}@{}", manifest.id, manifest.version);
-        validate_provider_contribution(&manifest.id, &provider)?;
-    }
+    let manifest_bytes = descriptor_phase_timing::read(|| fs::read(&manifest_path))
+        .map_err(|_| plugin_runtime_failure("manifest_read"))?;
+    let manifest = Phase::Cpu.input(manifest_bytes.len(), || {
+        let manifest_value: Value = serde_json::from_slice(&manifest_bytes)
+            .map_err(|_| AppError::BadRequest("plugin manifest is invalid JSON".into()))?;
+        let manifest_schema: Value =
+            serde_json::from_str(include_str!("../schemas/plugin-manifest.schema.json"))
+                .map_err(|_| AppError::internal("plugin_validate_plugin_package_1"))?;
+        // Validate the source document before Serde applies defaults. The checked-in
+        // schema is authoritative for required and unknown fields.
+        crate::schema::validate_instance(&manifest_schema, &manifest_value)?;
+        let manifest: PluginManifest = serde_json::from_value(manifest_value)
+            .map_err(|_| AppError::BadRequest("plugin manifest shape is invalid".into()))?;
+        validate_manifest(&manifest)?;
+        for provider in &manifest.contributions.providers {
+            let mut provider = provider.clone();
+            provider.source = format!("plugin:{}@{}", manifest.id, manifest.version);
+            validate_provider_contribution(&manifest.id, &provider)?;
+        }
+        Ok::<_, AppError>(manifest)
+    })?;
     if let Some(wasm) = manifest.wasm.as_deref() {
         let wasm_path = safe_child(directory, wasm)?;
         require_file_size(&wasm_path, PLUGIN_COMPONENT_BYTES, "plugin component")?;
@@ -2830,7 +2864,9 @@ fn load_operator_ui_modules(
             modules.insert(entry.to_owned(), bytes.clone());
             bytes
         };
-        contribution.module_sha256 = Some(format!("sha256:{:x}", Sha256::digest(bytes.as_ref())));
+        contribution.module_sha256 = Some(Phase::Cpu.input(bytes.len(), || {
+            format!("sha256:{:x}", Sha256::digest(bytes.as_ref()))
+        }));
     }
     Ok(modules)
 }
@@ -3212,33 +3248,36 @@ fn config_schema_declares_responses_transport(schema: &Value) -> bool {
 }
 
 fn safe_child(root: &Path, child: &str) -> Result<PathBuf, AppError> {
-    let child = Path::new(child);
-    if child.is_absolute()
-        || child.components().any(|component| {
-            matches!(
-                component,
-                PathComponent::ParentDir | PathComponent::RootDir | PathComponent::Prefix(_)
-            )
-        })
-    {
-        return Err(AppError::BadRequest(
-            "plugin wasm path must stay inside its package".into(),
-        ));
-    }
-    let canonical_root =
-        fs::canonicalize(root).map_err(|_| plugin_runtime_failure("package_resolution"))?;
-    let canonical_child = fs::canonicalize(root.join(child))
-        .map_err(|_| plugin_runtime_failure("component_resolution"))?;
-    if !canonical_child.starts_with(&canonical_root) {
-        return Err(AppError::BadRequest(
-            "plugin wasm path must stay inside its package".into(),
-        ));
-    }
-    Ok(canonical_child)
+    Phase::Path.measure(|| {
+        let child = Path::new(child);
+        if child.is_absolute()
+            || child.components().any(|component| {
+                matches!(
+                    component,
+                    PathComponent::ParentDir | PathComponent::RootDir | PathComponent::Prefix(_)
+                )
+            })
+        {
+            return Err(AppError::BadRequest(
+                "plugin wasm path must stay inside its package".into(),
+            ));
+        }
+        let canonical_root =
+            fs::canonicalize(root).map_err(|_| plugin_runtime_failure("package_resolution"))?;
+        let canonical_child = fs::canonicalize(root.join(child))
+            .map_err(|_| plugin_runtime_failure("component_resolution"))?;
+        if !canonical_child.starts_with(&canonical_root) {
+            return Err(AppError::BadRequest(
+                "plugin wasm path must stay inside its package".into(),
+            ));
+        }
+        Ok(canonical_child)
+    })
 }
 
 fn require_file_size(path: &Path, maximum: u64, kind: &str) -> Result<(), AppError> {
-    let length = fs::metadata(path)
+    let length = Phase::Path
+        .measure(|| fs::metadata(path))
         .map_err(|_| plugin_runtime_failure("file_metadata"))?
         .len();
     if length > maximum {
