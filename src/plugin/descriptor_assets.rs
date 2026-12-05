@@ -7,7 +7,7 @@ use std::{
 
 use rustix::{
     fd::{AsRawFd, OwnedFd},
-    fs::{Mode, OFlags, ResolveFlags, open, openat2},
+    fs::{Mode, OFlags, ResolveFlags, fstat, open, openat2},
     io::Errno,
 };
 
@@ -17,26 +17,37 @@ pub(super) struct ExportAssetRoot(OwnedFd);
 
 impl ExportAssetRoot {
     pub(super) fn try_open(root: &Path) -> Result<Option<Self>, AppError> {
-        let root = open(
-            root,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| AppError::Forbidden)?;
-
-        // Probe before skipping manifest prechecks. No other open failure may
-        // re-enable the legacy path.
-        match openat2(
-            &root,
-            ".",
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-        ) {
+        let fd = open_directory(root)?;
+        let probe = || {
+            openat2(
+                &fd,
+                ".",
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            )
+        };
+        #[cfg(test)]
+        let result = if test_hooks::take_unsupported_probe(root) {
+            Err(Errno::NOSYS)
+        } else {
+            probe()
+        };
+        #[cfg(not(test))]
+        let result = probe();
+        match result {
             Ok(pinned) => Ok(Some(Self(pinned))),
             Err(Errno::NOSYS) => Ok(None),
             Err(_) => Err(AppError::Forbidden),
         }
+    }
+
+    pub(super) fn discovery_path(&self) -> std::path::PathBuf {
+        descriptor_path(&self.0)
+    }
+
+    pub(super) fn stamp(&self, path: &Path) -> Result<DirectoryStamp, AppError> {
+        DirectoryStamp::new(&self.0, path)
     }
 
     pub(super) fn package(&self, relative: &Path) -> Result<PackageAssets, AppError> {
@@ -60,6 +71,23 @@ impl ExportAssetRoot {
 pub(super) struct PackageAssets(OwnedFd);
 
 impl PackageAssets {
+    pub(super) fn stamp(&self, path: &Path) -> Result<DirectoryStamp, AppError> {
+        DirectoryStamp::new(&self.0, path)
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    pub(super) fn read_install_receipt(
+        &self,
+        directory: &Path,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        const NAME: &str = ".mtc-oci-install.json";
+        match rustix::fs::statat(&self.0, NAME, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => self.read(directory, NAME, 16 * 1024).map(Some),
+            Err(Errno::NOENT) => Ok(None),
+            Err(_) => Err(AppError::Forbidden),
+        }
+    }
+
     pub(super) fn read(
         &self,
         directory: &Path,
@@ -85,8 +113,8 @@ impl PackageAssets {
             // inside the package. Preserve those targets by resolving names
             // first, then reopening strictly beneath the pinned directory.
             Err(Errno::XDEV) => {
-                let package_path = fs::read_link(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
-                    .map_err(|_| AppError::Forbidden)?;
+                let package_path =
+                    fs::read_link(descriptor_path(&self.0)).map_err(|_| AppError::Forbidden)?;
                 if package_path != directory {
                     return Err(AppError::Forbidden);
                 }
@@ -119,6 +147,92 @@ impl PackageAssets {
             Mode::empty(),
             ResolveFlags::BENEATH | resolve,
         )
+    }
+}
+
+fn descriptor_path(fd: &OwnedFd) -> std::path::PathBuf {
+    format!("/proc/self/fd/{}", fd.as_raw_fd()).into()
+}
+
+fn open_directory(path: &Path) -> Result<OwnedFd, AppError> {
+    open(
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| AppError::Forbidden)
+}
+
+pub(super) struct DirectoryStamp {
+    path: std::path::PathBuf,
+    stat: rustix::fs::Stat,
+}
+
+impl DirectoryStamp {
+    fn new(fd: &OwnedFd, path: &Path) -> Result<Self, AppError> {
+        Ok(Self {
+            path: path.to_owned(),
+            stat: fstat(fd).map_err(|_| AppError::Forbidden)?,
+        })
+    }
+
+    pub(super) fn verify(&self) -> Result<(), AppError> {
+        let current = rustix::fs::lstat(&self.path).map_err(|_| AppError::Forbidden)?;
+        if (
+            self.stat.st_dev,
+            self.stat.st_ino,
+            self.stat.st_ctime,
+            self.stat.st_ctime_nsec,
+        ) != (
+            current.st_dev,
+            current.st_ino,
+            current.st_ctime,
+            current.st_ctime_nsec,
+        ) {
+            return Err(AppError::Forbidden);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_hooks {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        path::{Path, PathBuf},
+        sync::{LazyLock, Mutex},
+    };
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static PACKAGE_HOOKS: LazyLock<Mutex<BTreeMap<PathBuf, Hook>>> =
+        LazyLock::new(|| Mutex::new(BTreeMap::new()));
+    static UNSUPPORTED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    pub(crate) fn on_package_open(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
+        assert!(
+            PACKAGE_HOOKS
+                .lock()
+                .unwrap()
+                .insert(path, Box::new(hook))
+                .is_none()
+        );
+    }
+
+    pub(crate) fn package_opened(path: &Path) {
+        let hook = PACKAGE_HOOKS.lock().unwrap().remove(path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    pub(crate) fn unsupported_probe(path: PathBuf) {
+        assert!(UNSUPPORTED.lock().unwrap().insert(path));
+    }
+
+    pub(crate) fn take_unsupported_probe(path: &Path) -> bool {
+        UNSUPPORTED.lock().unwrap().remove(path)
     }
 }
 
@@ -176,6 +290,31 @@ mod tests {
         fs::create_dir(directory.join("not-regular")).unwrap();
         assert!(matches!(
             assets.read(&directory, "not-regular", 64),
+            Err(AppError::Forbidden)
+        ));
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    #[test]
+    fn descriptor_asset_optional_receipt_rejects_present_broken_or_nonregular_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let assets = ExportAssetRoot::try_open(&root)
+            .unwrap()
+            .unwrap()
+            .package(Path::new("."))
+            .unwrap();
+        let receipt = root.join(".mtc-oci-install.json");
+        assert!(assets.read_install_receipt(&root).unwrap().is_none());
+        symlink("missing-receipt", &receipt).unwrap();
+        assert!(matches!(
+            assets.read_install_receipt(&root),
+            Err(AppError::Forbidden)
+        ));
+        fs::remove_file(&receipt).unwrap();
+        fs::create_dir(&receipt).unwrap();
+        assert!(matches!(
+            assets.read_install_receipt(&root),
             Err(AppError::Forbidden)
         ));
     }

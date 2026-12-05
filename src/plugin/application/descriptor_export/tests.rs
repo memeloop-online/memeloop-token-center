@@ -269,6 +269,112 @@ async fn cancelled_descriptor_export_holds_reuse_slot_until_blocking_load_exits(
         .unwrap();
 }
 
+#[cfg(target_os = "linux")]
+fn install_directory_swap(trigger: &Path, victim: &Path, replacement: &Path) {
+    let trigger = std::fs::canonicalize(trigger).unwrap();
+    let victim = victim.to_owned();
+    let replacement = replacement.to_owned();
+    crate::plugin::descriptor_assets::test_hooks::on_package_open(trigger, move || {
+        std::fs::rename(&victim, replacement.with_extension("prior")).unwrap();
+        std::fs::rename(&replacement, &victim).unwrap();
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn copy_export_package(source: &Path, destination: &Path) {
+    std::fs::create_dir(destination).unwrap();
+    for name in ["plugin.json", "plugin.wasm", ".mtc-oci-install.json"] {
+        std::fs::copy(source.join(name), destination.join(name)).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn descriptor_export_rejects_directory_replaced_after_pinning() {
+    let (directory, state) = fixture().await;
+    let package = register_nonempty(&state, directory.path()).await;
+    let replacement = directory.path().join("replacement");
+    copy_export_package(&package, &replacement);
+    install_directory_swap(&package, &package, &replacement);
+    let (status, _) = call(
+        &state,
+        &state.config.service_token,
+        json!({"expected_revision":0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The replacement contains identical bytes and passes when observed as a fresh generation.
+    export(&state, Some("release"), 0).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn descriptor_export_rechecks_earlier_directory_after_loading_later_inventory() {
+    let (directory, state) = fixture().await;
+    let package = register_nonempty(&state, directory.path()).await;
+    let authority = state.application_plugins.as_ref().unwrap();
+    let later = directory.path().join("later");
+    let replacement = directory.path().join("replacement");
+    copy_export_package(&package, &later);
+    copy_export_package(&package, &replacement);
+    let mut entry = authority.read_export_inventory().await.unwrap()["release"].clone();
+    entry.root = later.clone();
+    installation::append_inventory_file(
+        Path::new(state.config.plugin_inventory_file.as_ref().unwrap()),
+        "zz-later",
+        &entry,
+    )
+    .await
+    .unwrap();
+    // Replace the earlier inventory root without changing its registered path or bytes.
+    let root = package.parent().unwrap();
+    let replacement_root = directory.path().join("replacement-root");
+    std::fs::create_dir(&replacement_root).unwrap();
+    std::fs::rename(
+        replacement,
+        replacement_root.join(package.file_name().unwrap()),
+    )
+    .unwrap();
+    install_directory_swap(&later, root, &replacement_root);
+    let (status, _) = call(
+        &state,
+        &state.config.service_token,
+        json!({"expected_revision":0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    export(&state, Some("release"), 0).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn descriptor_export_enosys_preserves_legacy_validation_and_output() {
+    use crate::plugin::descriptor_assets::test_hooks::unsupported_probe;
+    use std::os::unix::fs::symlink;
+
+    let (directory, state) = fixture().await;
+    let package = register_nonempty(&state, directory.path()).await;
+    let authority = state.application_plugins.as_ref().unwrap();
+    let source = authority.read_export_inventory().await.unwrap()["release"].clone();
+    let secured = export(&state, Some("release"), 0).await;
+    unsupported_probe(source.root.clone());
+    let legacy = export(&state, Some("release"), 0).await;
+    assert_eq!(secured, legacy);
+
+    let wasm = package.join("plugin.wasm");
+    let outside = directory.path().join("outside.wasm");
+    std::fs::rename(&wasm, &outside).unwrap();
+    symlink(&outside, &wasm).unwrap();
+    unsupported_probe(source.root.clone());
+    let (status, _) = call(
+        &state,
+        &state.config.service_token,
+        json!({"expected_revision":0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn descriptor_export_reuses_only_equal_bytes_and_revalidates_every_grant() {
     let (directory, state) = fixture().await;
