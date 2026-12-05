@@ -40,46 +40,92 @@ async fn postgres_history_off_locked_export_does_not_stop_independent_sse_commit
     let now = unix_millis();
     let mut previous = None;
     for _ in 0..2 {
-        let draft = draft(now);
-        let request = draft.request_id.clone();
+        let first = draft(now);
+        let request = first.request_id.clone();
+        let mut second = draft(now);
+        second.tenant_id = first.tenant_id.clone();
+        second.key_id = first.key_id.clone();
+        second.request_id = request.clone();
+        second.event_kind = "finished".into();
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut tx = db.pool.begin().await.unwrap();
-            let event = draft.prepare(&mut tx).await.unwrap();
+            let first = first.prepare(&mut tx).await.unwrap();
+            let second = second.prepare(&mut tx).await.unwrap();
             assert_eq!(
-                PreparedEventCapture::publish(&mut tx, Some(event), now)
+                PreparedEventCapture::publish_pair(&mut tx, Some(first), Some(second), now, now)
                     .await
                     .unwrap(),
-                1
+                (1, 1)
             );
             tx.commit().await.unwrap();
         })
         .await
-        .expect("unrelated export maintenance must not stall the shared SSE cursor in off mode");
-        let cursor: (i64, String) = sqlx::query_as("SELECT e.event_at,e.event_id FROM request_events e JOIN request_event_locators l ON l.id=e.event_id AND l.request_id=e.request_id WHERE e.request_id=$1")
-            .bind(request).fetch_one(&db.pool).await.unwrap();
-        assert!(previous.as_ref().is_none_or(|p| p < &cursor));
-        previous = Some(cursor);
+        .expect("unrelated export maintenance must not stall paired SSE commits in off mode");
+        let cursors: Vec<(i64, String, String)> = sqlx::query_as("SELECT e.event_at,e.event_id,e.event_kind FROM request_events e JOIN request_event_locators l ON l.id=e.event_id AND l.request_id=e.request_id WHERE e.request_id=$1 ORDER BY e.event_at,e.event_id")
+            .bind(request).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(cursors.len(), 2);
+        assert_eq!(cursors[0].2, "started");
+        assert_eq!(cursors[1].2, "finished");
+        for (at, id, _) in cursors {
+            let cursor = (at, id);
+            assert!(previous.as_ref().is_none_or(|p| p < &cursor));
+            previous = Some(cursor);
+        }
     }
+    let rolled_back = draft(now);
+    let rollback_id = rolled_back.request_id.clone();
+    let mut rollback = db.pool.begin().await.unwrap();
+    let first = rolled_back.prepare(&mut rollback).await.unwrap();
+    let mut second = draft(now);
+    second.request_id = rollback_id.clone();
+    second.tenant_id = first.draft.tenant_id.clone();
+    second.key_id = first.draft.key_id.clone();
+    let second = second.prepare(&mut rollback).await.unwrap();
+    assert_eq!(
+        PreparedEventCapture::publish_pair(&mut rollback, Some(first), Some(second), now, now)
+            .await
+            .unwrap(),
+        (1, 1)
+    );
+    rollback.rollback().await.unwrap();
+    let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM request_events WHERE request_id=$1),(SELECT COUNT(*) FROM request_event_locators WHERE request_id=$1)")
+        .bind(rollback_id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(counts, (0, 0));
     gate.rollback().await.unwrap();
-    let moved = draft(now);
-    let moved_id = moved.request_id.clone();
+    let first = draft(now);
+    let first_id = first.request_id.clone();
+    let second = draft(now);
+    let second_id = second.request_id.clone();
     let mut old_tx = db.pool.begin().await.unwrap();
-    let moved = moved.prepare(&mut old_tx).await.unwrap();
+    let first = first.prepare(&mut old_tx).await.unwrap();
+    let second = second.prepare(&mut old_tx).await.unwrap();
     old_tx.commit().await.unwrap();
     sqlx::query("UPDATE request_history_state SET mode='shadow' WHERE id=1")
         .execute(&db.pool)
         .await
         .unwrap();
+    // A moved pair must reject before waiting on the cursor or inserting its first row.
+    let mut cursor_gate = db.pool.begin().await.unwrap();
+    crate::db::requests::lock_request_event_cursor(&mut cursor_gate)
+        .await
+        .unwrap();
     let mut new_tx = db.pool.begin().await.unwrap();
     assert!(
-        PreparedEventCapture::publish(&mut new_tx, Some(moved), now)
-            .await
-            .is_err()
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            PreparedEventCapture::publish_pair(&mut new_tx, Some(first), Some(second), now, now)
+        )
+        .await
+        .expect("changed mode must reject before the cursor gate")
+        .is_err()
     );
     new_tx.commit().await.unwrap();
-    let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM request_events WHERE request_id=$1),(SELECT COUNT(*) FROM request_event_locators WHERE request_id=$1)")
-        .bind(moved_id).fetch_one(&db.pool).await.unwrap();
-    assert_eq!(counts, (0, 0));
+    cursor_gate.rollback().await.unwrap();
+    for request in [first_id, second_id] {
+        let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM request_events WHERE request_id=$1),(SELECT COUNT(*) FROM request_event_locators WHERE request_id=$1)")
+            .bind(request).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(counts, (0, 0));
+    }
     db.close().await;
     isolated.cleanup().await;
 }
