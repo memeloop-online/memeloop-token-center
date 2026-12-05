@@ -366,3 +366,124 @@ async fn postgres_started_preparation_wait_never_holds_global_cursor() {
     worker.await.unwrap().unwrap();
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn sqlite_deferred_operational_terminal_orders_lifecycle_events() {
+    deferred_operational_terminal_contract(Fixture::sqlite().await).await;
+}
+
+#[tokio::test]
+async fn postgres_deferred_operational_terminal_commits_while_cursor_is_locked() {
+    if let Some(fixture) = Fixture::postgres().await {
+        deferred_operational_terminal_contract(fixture).await;
+    }
+}
+
+async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
+    sqlx::raw_sql(include_str!(
+        "../../../../../migrations/common/0170_operational_terminal_event_obligation.sql"
+    ))
+    .execute(&fixture.database.pool)
+    .await
+    .unwrap();
+    fixture.database.deferred_operational_events_test = true;
+    let db = &fixture.database;
+    let id = fixture.claim.request_id;
+    let mut gate = if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        let mut tx = db.begin_write_transaction().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+            .bind(0x4d54_4345_i32)
+            .bind(1_i32)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        Some(tx)
+    } else {
+        None
+    };
+    let receipt = Uuid::now_v7();
+    let terminal = fixture.operational(499);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fixture.record(receipt, &terminal),
+    )
+    .await
+    .expect("execution receipt commits with the global observation cursor held")
+    .unwrap();
+    fixture.record(receipt, &terminal).await.unwrap();
+    fixture.assert_unsettled().await;
+
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT finished_event_pending FROM proxy_operational_terminals WHERE request_id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 1);
+    assert!(matches!(
+        db.history_refresh().await,
+        Err(crate::request_history::HistoryError::Changed)
+    ));
+
+    // Simulate a worker that obtained its lease just before acceptance.
+    let owner = Uuid::now_v7();
+    sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=$1,lease_expires_at=$2 WHERE request_id=$3")
+        .bind(owner.to_string()).bind(unix_millis()+60_000).bind(id.to_string())
+        .execute(&db.pool).await.unwrap();
+    assert!(
+        !db.project_claimed_terminal_projection_task(owner, id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.claim_terminal_projection_tasks(owner, 32)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    if let Some(tx) = gate.take() {
+        db.publish_pending_proxy_started_events().await.unwrap();
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT finished_event_pending FROM proxy_operational_terminals WHERE request_id=$1",
+        )
+        .bind(id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 1);
+        tx.rollback().await.unwrap();
+    }
+
+    db.publish_pending_proxy_started_events().await.unwrap();
+    fixture.record(receipt, &terminal).await.unwrap();
+    db.publish_pending_proxy_started_events().await.unwrap();
+    assert_eq!(
+        db.claim_terminal_projection_tasks(owner, 32).await.unwrap(),
+        vec![id]
+    );
+    assert!(
+        db.project_claimed_terminal_projection_task(owner, id)
+            .await
+            .unwrap()
+    );
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
+    )
+    .bind(id.to_string())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, ["started", "finished", "projected"]);
+    let receipt_state: (i64, Option<String>, i64) = sqlx::query_as(
+        "SELECT finished_event_pending,finished_event_envelope_json,
+                (SELECT COUNT(*) FROM ledger_entries WHERE source=o.reservation_id)
+         FROM proxy_operational_terminals o WHERE request_id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(receipt_state, (0, None, 0));
+    fixture.close().await;
+}

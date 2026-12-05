@@ -203,7 +203,14 @@ impl Database {
     /// The producer is inert until the deployment gate recognizes the
     /// migration. Older workers do not fence deferred operational events.
     pub(crate) fn deferred_operational_events(&self) -> bool {
-        false
+        #[cfg(test)]
+        {
+            self.deferred_operational_events_test
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     pub(crate) fn legacy163_mode(&self) -> Result<bool, sqlx::Error> {
