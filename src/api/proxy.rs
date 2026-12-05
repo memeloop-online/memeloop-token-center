@@ -2963,30 +2963,35 @@ async fn execute_component_provider(
                 selected
             });
     let mut egress_recorder = None;
-    let upstream_result = async {
-        let (client, prepared) = upstream_request.build_split();
-        let mut prepared = prepared?;
-        body_consumption.attach(&mut prepared);
-        egress_recorder = routing::codex::egress::AttemptRecorder::begin_http(
-            request.state,
-            route,
-            request.request_id,
-            1,
-            selected_egress,
-            body_consumption,
-        );
-        IndependentProbeTarget::dispatched(route);
-        let send_observation = proxy_diagnostics::UpstreamSend::start(
-            proxy_diagnostics::Context::for_request(request.request_id),
-            1,
-            1,
-        );
-        let response = client.execute(prepared).await?;
-        send_observation.headers_available(response.status().as_u16());
-        IndependentProbeTarget::response(response.status());
-        Ok::<_, reqwest::Error>(response)
-    }
-    .await;
+    let (client, prepared) = upstream_request.build_split();
+    let upstream_result = match prepared {
+        Err(error) => Err(error),
+        Ok(mut prepared) => {
+            body_consumption.attach(&mut prepared);
+            egress_recorder = routing::codex::egress::AttemptRecorder::begin_http(
+                request.state,
+                route,
+                request.request_id,
+                1,
+                selected_egress,
+                body_consumption,
+            );
+            IndependentProbeTarget::dispatched(route);
+            let send_observation = proxy_diagnostics::UpstreamSend::start(
+                proxy_diagnostics::Context::for_request(request.request_id),
+                1,
+                1,
+            );
+            match client.execute(prepared).await {
+                Err(error) => Err(error),
+                Ok(response) => {
+                    send_observation.headers_available(response.status().as_u16());
+                    IndependentProbeTarget::response(response.status());
+                    Ok(response)
+                }
+            }
+        }
+    };
     if let Some(conversation) = request.conversation.as_ref() {
         conversation.release_working_copies(&request.memory);
     } else {

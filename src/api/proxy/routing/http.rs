@@ -347,42 +347,50 @@ where
             "upstream send failed before response headers"
         );
     };
-    let upstream_result = async {
-        let (client, request) = request.build_split();
-        let mut request = request?;
-        request_body.attach(&mut request);
-        egress_recorder = super::codex::egress::AttemptRecorder::begin_http(
-            state,
-            &route.route,
-            request_id,
-            outbound_attempt,
-            selected,
-            request_body,
-        );
-        IndependentProbeTarget::dispatched(&route.route);
-        let account_bearer =
-            super::oauth_rejection::uses_account_bearer(request.headers(), &route.route.credential);
-        let send_observation = proxy_diagnostics::UpstreamSend::start(
-            proxy_diagnostics::Context::for_request(request_id),
-            outbound_attempt,
-            1,
-        );
-        let response = client.execute(request).await.inspect_err(|error| {
-            observe_error(Some(error));
-        })?;
-        send_observation.headers_available(response.status().as_u16());
-        super::oauth_rejection::observe(
-            state,
-            route.route.account_id,
-            route.route.credential_generation,
-            response.status(),
-            account_bearer,
-        )
-        .await;
-        IndependentProbeTarget::response(response.status());
-        Ok(response)
+    let (client, prepared) = request.build_split();
+    let upstream_result = match prepared {
+        Err(error) => Err(error),
+        Ok(mut request) => {
+            request_body.attach(&mut request);
+            egress_recorder = super::codex::egress::AttemptRecorder::begin_http(
+                state,
+                &route.route,
+                request_id,
+                outbound_attempt,
+                selected,
+                request_body,
+            );
+            IndependentProbeTarget::dispatched(&route.route);
+            let account_bearer = super::oauth_rejection::uses_account_bearer(
+                request.headers(),
+                &route.route.credential,
+            );
+            let send_observation = proxy_diagnostics::UpstreamSend::start(
+                proxy_diagnostics::Context::for_request(request_id),
+                outbound_attempt,
+                1,
+            );
+            match client.execute(request).await {
+                Err(error) => {
+                    observe_error(Some(&error));
+                    Err(error)
+                }
+                Ok(response) => {
+                    send_observation.headers_available(response.status().as_u16());
+                    super::oauth_rejection::observe(
+                        state,
+                        route.route.account_id,
+                        route.route.credential_generation,
+                        response.status(),
+                        account_bearer,
+                    )
+                    .await;
+                    IndependentProbeTarget::response(response.status());
+                    Ok(response)
+                }
+            }
+        }
     }
-    .await
     .map_err(classify_reqwest_send_error);
     state.metrics.observe_upstream(
         &route.route.driver,
