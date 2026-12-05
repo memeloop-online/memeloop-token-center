@@ -13,6 +13,8 @@ pub(super) enum Phase {
     StoragePrepare,
     InstallerDownloadVerify,
     CheckpointRead,
+    CheckpointPermit,
+    CheckpointScan,
     CheckpointWrite,
     RetainSelection,
     RetainCopy,
@@ -34,6 +36,8 @@ impl Phase {
             Self::ReviewFinalize => "review_finalize",
             Self::StoragePrepare => "storage_prepare",
             Self::InstallerDownloadVerify => "installer_download_verify",
+            Self::CheckpointPermit => "checkpoint_permit",
+            Self::CheckpointScan => "checkpoint_scan",
             Self::CheckpointRead => "checkpoint_read",
             Self::CheckpointWrite => "checkpoint_write",
             Self::RetainSelection => "retain_selection",
@@ -212,6 +216,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn companion_protocol_discards_untrusted_lines_and_retains_attempt_correlation() {
+        let (subscriber, bytes) = capture();
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(
+                "plugin_installation",
+                attempt_id = "019b0000-0000-7000-8000-000000000001",
+                initial_completed_packages = 0
+            );
+            let _entered = span.enter();
+            companion_line(
+                b"MTC_DIAGNOSTIC_FINAL_FSYNC_START",
+                std::time::Duration::from_millis(7),
+            );
+            companion_line(
+                b"private-path credential upstream-response",
+                std::time::Duration::ZERO,
+            );
+            checkpoint(Checkpoint::Persisted, 1);
+        });
+        let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("installer_final_directory_fsync"));
+        assert!(text.contains("elapsed_ms=7"));
+        assert!(text.contains("019b0000-0000-7000-8000-000000000001"));
+        assert!(text.contains("checkpoint_outcome=\"persisted\" completed_packages=1"));
+        assert!(!text.contains("private-path"));
+        assert!(!text.contains("credential"));
+    }
+
+    #[test]
     fn finish_distinguishes_stale_database_rejection_and_unconfirmed_commit() {
         assert_eq!(
             finish_failure(&AppError::Conflict("private".into())),
@@ -341,4 +374,21 @@ mod timeout_tests {
                     && line.contains("outcome=\"cancelled\""))
         );
     }
+}
+
+// Diagnostic companion protocol is closed and bounded by the parent reader.
+// Never forward arbitrary stderr, package names, or paths.
+pub(super) fn companion_line(line: &[u8], elapsed: std::time::Duration) {
+    let event = match line {
+        b"MTC_DIAGNOSTIC_FINAL_FSYNC_START" => "start",
+        b"MTC_DIAGNOSTIC_FINAL_FSYNC_SUCCESS" => "success",
+        b"MTC_DIAGNOSTIC_FINAL_FSYNC_FAILURE" => "failure",
+        _ => return,
+    };
+    tracing::info!(
+        phase = "installer_final_directory_fsync",
+        elapsed_ms = elapsed.as_millis().min(u64::MAX as u128) as u64,
+        event,
+        "plugin installation diagnostic"
+    );
 }

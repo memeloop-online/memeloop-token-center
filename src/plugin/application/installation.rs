@@ -475,7 +475,7 @@ impl ApplicationPlugins {
             let authority = self.clone();
             let id = record.id.clone();
             let attempt_id = record.attempt_id.clone();
-            let span = tracing::info_span!("plugin_installation", attempt_id = %attempt_id, package_count = input.packages.len(), completed_packages = record.completed_packages);
+            let span = tracing::info_span!("plugin_installation", attempt_id = %attempt_id, package_count = input.packages.len(), initial_completed_packages = record.completed_packages);
             tokio::spawn(
                 async move {
                     let _permit = permit;
@@ -649,13 +649,34 @@ impl ApplicationPlugins {
                         .take()
                         .ok_or(AppError::internal("installation_perform_install_3"))?;
                     let capture = async {
+                        let started = std::time::Instant::now();
                         use tokio::io::AsyncReadExt;
                         let mut captured = Vec::new();
+                        let mut diagnostic_line = Vec::with_capacity(128);
                         let mut buffer = [0u8; 4096];
                         loop {
                             let count = stderr.read(&mut buffer).await?;
                             if count == 0 {
+                                tracing::info!(
+                                    phase = "installer_stderr_eof",
+                                    elapsed_ms =
+                                        started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                                    event = "finish",
+                                    outcome = "success",
+                                    "plugin installation diagnostic"
+                                );
                                 break;
+                            }
+                            for byte in &buffer[..count] {
+                                if *byte == b'\n' {
+                                    diagnostics::companion_line(
+                                        &diagnostic_line,
+                                        started.elapsed(),
+                                    );
+                                    diagnostic_line.clear();
+                                } else if diagnostic_line.len() < 256 {
+                                    diagnostic_line.push(*byte);
+                                }
                             }
                             let retain = count.min((64 * 1024usize).saturating_sub(captured.len()));
                             captured.extend_from_slice(&buffer[..retain]);
@@ -664,7 +685,19 @@ impl ApplicationPlugins {
                     };
                     // Drain concurrently (bounded retained bytes) without an orphan
                     // task. Existing phase timeout drops/kills this owned child.
-                    let (status, captured) = tokio::join!(child.wait(), capture);
+                    let wait = async {
+                        let started = std::time::Instant::now();
+                        let result = child.wait().await;
+                        tracing::info!(
+                            phase = "installer_child_wait",
+                            elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                            event = "finish",
+                            outcome = if result.is_ok() { "success" } else { "failure" },
+                            "plugin installation diagnostic"
+                        );
+                        result
+                    };
+                    let (status, captured) = tokio::join!(wait, capture);
                     let status = status.map_err(|_| AppError::internal("installation_site_1"))?;
                     if !status.success() {
                         log_installer_diagnostics(&captured.unwrap_or_default());
@@ -1517,68 +1550,78 @@ async fn package_checkpoint(
     let root = root.to_owned();
     let reference = reference.to_owned();
     let trust = trust.to_owned();
+    let mut admission = Observation::start(Phase::CheckpointPermit);
     let permit = tokio::time::timeout(
         ADMISSION_WAIT,
         INSTALL_STORAGE_PERMITS.clone().acquire_owned(),
     )
     .await
-    .map_err(|_| AppError::capacity_error("plugin_installation_capacity"))?
-    .map_err(|_| AppError::internal("installation_package_checkpoint_1"))?;
+    .map_err(|_| AppError::capacity_error("plugin_installation_capacity"))
+    .and_then(|result| result.map_err(|_| AppError::internal("installation_package_checkpoint_1")));
+    admission.result(&permit);
+    let permit = permit?;
+    let span = tracing::Span::current();
     let task = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
         let _permit = permit;
-        use std::io::Read;
-        let (source, digest) = reference.rsplit_once('@').ok_or(AppError::Forbidden)?;
-        let mut found = None;
-        let mut count = 0;
-        for entry in std::fs::read_dir(&root)
-            .map_err(|_| AppError::internal("installation_package_checkpoint_2"))?
-        {
-            let entry =
-                entry.map_err(|_| AppError::internal("installation_package_checkpoint_3"))?;
-            if entry.file_name().to_string_lossy().starts_with('.') {
-                continue;
-            }
-            count += 1;
-            if count > 16 {
-                return Err(AppError::Forbidden);
-            }
-            let path = entry.path();
-            let metadata = std::fs::symlink_metadata(&path)
-                .map_err(|_| AppError::internal("installation_package_checkpoint_4"))?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(AppError::Forbidden);
-            }
-            let mut receipt = Vec::new();
-            std::fs::File::open(path.join(".mtc-oci-install.json"))
-                .map_err(|_| AppError::Forbidden)?
-                .take(16385)
-                .read_to_end(&mut receipt)
-                .map_err(|_| AppError::internal("installation_package_checkpoint_5"))?;
-            if receipt.len() > 16384 {
-                return Err(AppError::Forbidden);
-            }
-            let receipt: super::super::PluginInstallProvenance =
-                serde_json::from_slice(&receipt).map_err(|_| AppError::Forbidden)?;
-            if receipt.source != source
-                || receipt.digest != digest
-                || !matches!(
-                    receipt.signature_policy.as_str(),
-                    "cosign-public-key" | "cosign-keyless"
-                )
+        let mut scan = Observation::start(Phase::CheckpointScan);
+        let result = (|| {
+            use std::io::Read;
+            let (source, digest) = reference.rsplit_once('@').ok_or(AppError::Forbidden)?;
+            let mut found = None;
+            let mut count = 0;
+            for entry in std::fs::read_dir(&root)
+                .map_err(|_| AppError::internal("installation_package_checkpoint_2"))?
             {
-                continue;
+                let entry =
+                    entry.map_err(|_| AppError::internal("installation_package_checkpoint_3"))?;
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                count += 1;
+                if count > 16 {
+                    return Err(AppError::Forbidden);
+                }
+                let path = entry.path();
+                let metadata = std::fs::symlink_metadata(&path)
+                    .map_err(|_| AppError::internal("installation_package_checkpoint_4"))?;
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err(AppError::Forbidden);
+                }
+                let mut receipt = Vec::new();
+                std::fs::File::open(path.join(".mtc-oci-install.json"))
+                    .map_err(|_| AppError::Forbidden)?
+                    .take(16385)
+                    .read_to_end(&mut receipt)
+                    .map_err(|_| AppError::internal("installation_package_checkpoint_5"))?;
+                if receipt.len() > 16384 {
+                    return Err(AppError::Forbidden);
+                }
+                let receipt: super::super::PluginInstallProvenance =
+                    serde_json::from_slice(&receipt).map_err(|_| AppError::Forbidden)?;
+                if receipt.source != source
+                    || receipt.digest != digest
+                    || !matches!(
+                        receipt.signature_policy.as_str(),
+                        "cosign-public-key" | "cosign-keyless"
+                    )
+                {
+                    continue;
+                }
+                let manifest = super::super::validate_plugin_package(&path)?;
+                if entry.file_name() != std::ffi::OsStr::new(&manifest.id) || found.is_some() {
+                    return Err(AppError::Forbidden);
+                }
+                found = Some(PackageCheckpoint {
+                    trust_digest: trust.clone(),
+                    plugin_id: manifest.id,
+                    tree_digest: package_tree_digest(&path)?,
+                });
             }
-            let manifest = super::super::validate_plugin_package(&path)?;
-            if entry.file_name() != std::ffi::OsStr::new(&manifest.id) || found.is_some() {
-                return Err(AppError::Forbidden);
-            }
-            found = Some(PackageCheckpoint {
-                trust_digest: trust.clone(),
-                plugin_id: manifest.id,
-                tree_digest: package_tree_digest(&path)?,
-            });
-        }
-        found.ok_or(AppError::Forbidden)
+            found.ok_or(AppError::Forbidden)
+        })();
+        scan.result(&result);
+        result
     });
     tokio::time::timeout(STORAGE_DEADLINE, task)
         .await

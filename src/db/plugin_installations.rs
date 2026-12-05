@@ -201,6 +201,11 @@ impl Database {
         let now = unix_millis();
         let changed = sqlx::query("UPDATE application_plugin_installations SET checkpoints_json=$1, updated_at=$2 WHERE id=$3 AND attempt_id=$4 AND status='installing' AND lease_until > $2 AND EXISTS (SELECT 1 FROM application_plugin_install_lock WHERE scope='global' AND operation_id=$4 AND lease_until > $2)")
             .bind(encoded).bind(now).bind(id).bind(attempt).execute(&self.pool).await?.rows_affected();
+        tracing::info!(
+            phase = "checkpoint_db_update",
+            affected_rows = changed,
+            "plugin installation diagnostic"
+        );
         if changed != 1 {
             return Err(AppError::Conflict("installation attempt changed".into()));
         }

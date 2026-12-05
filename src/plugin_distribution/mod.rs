@@ -825,7 +825,7 @@ async fn install_plugin_oci_with_verifier(
         },
     )
     .await?;
-    sync_directory(&staging_path).await?;
+    sync_directory(&staging_path, false).await?;
 
     let target = options.plugin_root.join(&package.id);
     let publication_root = options.plugin_root.clone();
@@ -862,7 +862,7 @@ async fn install_plugin_oci_with_verifier(
         }
         Err(error) => return Err(error),
     }
-    sync_directory(&options.plugin_root).await?;
+    sync_directory(&options.plugin_root, true).await?;
 
     Ok(InstalledPlugin {
         id: package.id,
@@ -1527,14 +1527,29 @@ async fn write_receipt(
         .map_err(|_| PluginDistributionError::Storage)
 }
 
-async fn sync_directory(path: &Path) -> Result<(), PluginDistributionError> {
+async fn sync_directory(
+    path: &Path,
+    final_publication: bool,
+) -> Result<(), PluginDistributionError> {
     let directory = tokio::fs::File::open(path)
         .await
         .map_err(|_| PluginDistributionError::Storage)?;
-    directory
-        .sync_all()
-        .await
-        .map_err(|_| PluginDistributionError::Storage)
+    // Diagnostic build only: emit no path or package-derived strings.
+    if final_publication {
+        eprintln!("MTC_DIAGNOSTIC_FINAL_FSYNC_START");
+    }
+    let result = directory.sync_all().await;
+    if final_publication {
+        eprintln!(
+            "{}",
+            if result.is_ok() {
+                "MTC_DIAGNOSTIC_FINAL_FSYNC_SUCCESS"
+            } else {
+                "MTC_DIAGNOSTIC_FINAL_FSYNC_FAILURE"
+            }
+        );
+    }
+    result.map_err(|_| PluginDistributionError::Storage)
 }
 
 struct StagingGuard {

@@ -39,7 +39,8 @@ jobs:
       - name: Verify exact product and dependency overlay
         run: |
           git merge-base --is-ancestor 33d1376c33dcbd2747639bc0ae26310e6d2bbca5 HEAD
-          test -z "$(git diff --name-only 33d1376c33dcbd2747639bc0ae26310e6d2bbca5 HEAD -- src ':!src/plugin/application/installation/diagnostics.rs')"
+          unexpected=$(git diff --name-only 33d1376c33dcbd2747639bc0ae26310e6d2bbca5 HEAD -- src | rg -v '^(src/plugin/application/installation.rs|src/plugin/application/installation/diagnostics.rs|src/plugin_distribution/mod.rs|src/db/plugin_installations.rs)$' || true)
+          test -z "$unexpected"
           echo '19b52b1e0e9a14626d4223f81cc599ba1a8ec7ac509a90b69dc2d27763bcc659  Cargo.lock' | sha256sum --check --strict
           echo 'd1a9041080621e5800433288da281f2a3326dd630cc44dfd2b6200d5fbb74316  Cargo.toml' | sha256sum --check --strict
           mkdir -p receipts
@@ -75,12 +76,12 @@ jobs:
           import json, os, re
           from pathlib import Path
           root = Path(os.environ['RECEIPT_ROOT'])
-          phases = set('attempt attempt_window prepare_window package_window review_window review_finalize storage_prepare installer_download_verify checkpoint_read checkpoint_write retain_selection retain_copy runtime_load grant_validation base_validation lease_renew finish_db'.split())
+          phases = set('attempt attempt_window prepare_window package_window review_window review_finalize storage_prepare installer_download_verify checkpoint_read checkpoint_write retain_selection retain_copy runtime_load grant_validation base_validation lease_renew finish_db checkpoint_permit checkpoint_scan checkpoint_db_update installer_child_wait installer_stderr_eof installer_final_directory_fsync'.split())
           events=[]
           raw=root/'installer-phase-raw.log'
           for line in raw.read_text().splitlines() if raw.exists() else []:
               test, _, text=line.partition('\t')
-              kind = ('real_install_entry' if test.endswith('source_keyless_worker_selects_two_exact_signers') else 'shared_window' if test.endswith('shared_review_window_reports_deadline_and_drops_owned_phase') else 'redaction_contract' if test.endswith('fixed_phase_terminal_records_never_format_private_error_contents') else None)
+              kind = ('real_install_entry' if test.endswith('source_keyless_worker_selects_two_exact_signers') else 'shared_window' if test.endswith('shared_review_window_reports_deadline_and_drops_owned_phase') else 'redaction_contract' if test.endswith('fixed_phase_terminal_records_never_format_private_error_contents') else 'companion_contract' if test.endswith('companion_protocol_discards_untrusted_lines_and_retains_attempt_correlation') else None)
               if kind is None: continue
               fields={}
               for key in ('phase','event','outcome','checkpoint_outcome','finish_outcome','category'):
@@ -89,9 +90,11 @@ jobs:
               if fields.get('phase') and fields['phase'] not in phases: continue
               allowed={'start','finish','success','failure','timeout','cancelled','reused','mismatch','computed','persisted','review_ready','failed_recorded','stale_attempt','database_failed','result_unconfirmed','ok','forbidden','conflict','deadline','future_dropped','installation_perform_install_4','plugin_installation_capacity'}
               if any(value not in allowed for key,value in fields.items() if key!='phase'): continue
-              for key in ('elapsed_ms','completed_packages','package_count'):
+              for key in ('elapsed_ms','completed_packages','initial_completed_packages','package_count','affected_rows'):
                   match=re.search(r'\b'+key+r'=(\d+)\b',text)
                   if match: fields[key]=int(match.group(1))
+              attempt=re.search(r'\battempt_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b',text)
+              if attempt: fields['attempt_id']=attempt.group(1)
               if fields:
                   fields['fixture']=kind
                   events.append(fields)
@@ -114,3 +117,78 @@ jobs:
           path: receipts/
           retention-days: 3
           if-no-files-found: error
+
+  isolated-service-input:
+    needs: installer-fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.18.0
+      - id: release-input
+        name: Resolve Docker-native release binary identity
+        run: |
+          echo "timestamp=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
+          echo 'target=linux/amd64' >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build, runtime-smoke, and export the exact Docker-native service input
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile
+          target: release-input-export
+          platforms: linux/amd64
+          outputs: type=local,dest=${{ runner.temp }}/release-service-input
+          build-args: |
+            MTC_BUILD_GIT_SHA_INPUT=${{ github.sha }}
+            MTC_BUILD_TIMESTAMP_INPUT=${{ steps.release-input.outputs.timestamp }}
+            MTC_BUILD_TARGET_INPUT=${{ steps.release-input.outputs.target }}
+          cache-from: type=gha,scope=installer-diagnostic-service-input
+          cache-to: type=gha,mode=max,scope=installer-diagnostic-service-input
+      - name: Seal the binary identity for same-run acceptance
+        run: >-
+          node scripts/ci/create-memory-binary-manifest.ts
+          "$RUNNER_TEMP/release-service-input/memeloop-token-center"
+          "$GITHUB_SHA"
+          "$RUNNER_TEMP/memory-binary"
+      - name: Copy the Docker-native runtime libraries into the sealed artifact
+        run: |
+          install -m 0644 "$RUNNER_TEMP/release-service-input/libgcc_s.so.1" \
+            "$RUNNER_TEMP/memory-binary/libgcc_s.so.1"
+          install -m 0644 "$RUNNER_TEMP/release-service-input/libstdc++.so.6" \
+            "$RUNNER_TEMP/memory-binary/libstdc++.so.6"
+          install -m 0555 "$RUNNER_TEMP/release-service-input/install-plugin-oci" \
+            "$RUNNER_TEMP/memory-binary/install-plugin-oci"
+          install -m 0555 "$RUNNER_TEMP/release-service-input/cosign" \
+            "$RUNNER_TEMP/memory-binary/cosign"
+          install -m 0644 "$RUNNER_TEMP/release-service-input/LICENSE" \
+            "$RUNNER_TEMP/memory-binary/LICENSE"
+          install -m 0644 "$RUNNER_TEMP/release-service-input/THIRD_PARTY_NOTICES.md" \
+            "$RUNNER_TEMP/memory-binary/THIRD_PARTY_NOTICES.md"
+          cp -R "$RUNNER_TEMP/release-service-input/web" \
+            "$RUNNER_TEMP/memory-binary/web"
+          cp -R "$RUNNER_TEMP/release-service-input/third-party-licenses" \
+            "$RUNNER_TEMP/memory-binary/third-party-licenses"
+      - name: Seal the complete Docker-native service release input
+        run: >-
+          node scripts/ci/create-release-service-input-manifest.ts
+          "$RUNNER_TEMP/memory-binary"
+          "$GITHUB_SHA"
+      - name: Verify sealed exact diagnostic identity
+        run: >-
+          node scripts/ci/verify-release-service-input.ts
+          "$RUNNER_TEMP/memory-binary"
+          "$GITHUB_SHA"
+      - name: Normalize exported binary permissions for artifact transport
+        run: chmod 0644 "$RUNNER_TEMP/memory-binary/memeloop-token-center"
+      - name: Upload the exact-revision memory acceptance binary
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: isolated-installer-service-input-${{ github.sha }}
+          path: ${{ runner.temp }}/memory-binary/
+          if-no-files-found: error
+          retention-days: 1
