@@ -310,32 +310,40 @@ async fn real_s3_small_spill_compares_previous_multipart_at_same_distribution_an
 }
 
 #[tokio::test]
-async fn single_put_payload_keeps_workspace_until_last_sdk_clone_is_dropped() {
+async fn single_put_payload_keeps_source_credit_until_last_transport_clone_is_dropped() {
+    let archive = ArchiveStore::memory_for_test();
     let upload = Arc::new(crate::api::proxy::persistence::Persistence::default());
+    let (carrier, memory) = source(&archive, 4096, upload.clone(), key()).await;
     let workspace = upload
         .multipart_workspace(crate::api::proxy::persistence::WorkspaceRole::CarrierSpill)
         .await
         .unwrap();
-    let original = Bytes::from(vec![b'x'; 4096]);
-    let pointer = original.as_ptr();
-    let payload = Bytes::from_owner(WorkspaceWrite {
-        bytes: original.clone(),
-        _workspace: Some(workspace),
-    });
+    let attempt = carrier
+        .prepare_offload(Some(workspace))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        &attempt.transport,
+        spill::SpillTransport::SinglePut
+    ));
+    assert_eq!(upload.upload_workspace.snapshot().0, 0);
+    let pointer = attempt.bytes.as_ptr();
+    let transport_clone = attempt.bytes.clone();
     assert_eq!(
-        payload.as_ptr(),
+        transport_clone.as_ptr(),
         pointer,
         "payload must retain original allocation"
     );
-    let sdk_clone = payload.clone();
-    drop(payload);
+    drop(attempt);
+    drop(carrier);
     assert!(
-        upload.upload_workspace.snapshot().0 > 0,
-        "cancelled caller cannot release an SDK-owned envelope"
+        memory.snapshot().0 >= 4096,
+        "cancelled caller cannot release transport-owned source credit"
     );
-    drop(sdk_clone);
-    assert_eq!(upload.upload_workspace.snapshot().0, 0);
-    assert_eq!(original, Bytes::from(vec![b'x'; 4096]));
+    assert_eq!(transport_clone, Bytes::from(vec![b'x'; 4096]));
+    drop(transport_clone);
+    assert_eq!(memory.snapshot().0, 0);
 }
 
 /// Isolate HTTP range round-trip cost before changing the production reader.

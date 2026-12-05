@@ -146,18 +146,6 @@ pub(crate) struct BodyCarrier {
     readers: std::sync::atomic::AtomicUsize,
 }
 
-// The SDK may retain a body clone after a cancelled upload future. Its
-// envelope follows those exact Bytes until the final network owner releases it.
-struct WorkspaceWrite {
-    bytes: Bytes,
-    _workspace: Option<Arc<dyn Send + Sync>>,
-}
-impl AsRef<[u8]> for WorkspaceWrite {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
 enum ResourceWake {
     Memory(OwnedSemaphorePermit),
     Workspace(Arc<crate::api::proxy::persistence::WorkspaceGuard>),
@@ -685,19 +673,27 @@ impl BodyCarrier {
         let Segment::Ram(bytes) = self.segments[index].lock().unwrap().clone() else {
             unreachable!()
         };
-        let workspace = match prepaid {
-            Some(workspace) => Some(workspace),
-            None => self
-                .workspace
-                .as_ref()
-                .map(|owner| {
-                    owner
-                        .try_multipart_workspace(
-                            crate::api::proxy::persistence::WorkspaceRole::CarrierSpill,
-                        )
-                        .map_err(|_| AppError::storage("carrier_workspace_unavailable"))
-                })
-                .transpose()?,
+        // Reclassify the current generation under the spill lock. A waiter
+        // may have acquired a multipart envelope for a previous segment.
+        let transport = if spill::needs_multipart(&bytes) {
+            let workspace = match prepaid {
+                Some(workspace) => Some(workspace),
+                None => self
+                    .workspace
+                    .as_ref()
+                    .map(|owner| {
+                        owner
+                            .try_multipart_workspace(
+                                crate::api::proxy::persistence::WorkspaceRole::CarrierSpill,
+                            )
+                            .map_err(|_| AppError::storage("carrier_workspace_unavailable"))
+                    })
+                    .transpose()?,
+            };
+            spill::SpillTransport::Multipart(workspace)
+        } else {
+            drop(prepaid);
+            spill::SpillTransport::SinglePut
         };
         let locator = format!(
             "{}/carrier-{}",
@@ -717,7 +713,7 @@ impl BodyCarrier {
             bytes,
             owner,
             locator,
-            workspace,
+            transport,
             guard: _owner,
         }))
     }
