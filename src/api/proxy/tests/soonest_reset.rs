@@ -206,6 +206,104 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
             )
             .is_none()
     );
+    // Exercise the real allocation read/plan/commit after a controlled wait.
+    // The established healthy account must survive past the former 25ms cut,
+    // while a wait exceeding the single request budget retains native order.
+    let saved_snapshot = fixture.state.group_routing.clone();
+    let session = Uuid::now_v7();
+    assert!(
+        fixture
+            .state
+            .db
+            .allocation_reserve(
+                group.tenant_id,
+                None,
+                Uuid::now_v7(),
+                Some(session),
+                (
+                    &fixture.accounts[1].to_string(),
+                    preferred_generation as u64
+                ),
+                unix_millis(),
+            )
+            .await
+            .unwrap()
+    );
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    let financial_before = sqlx::query("SELECT (SELECT COUNT(*) FROM ledger_entries) AS ledgers,(SELECT COUNT(*) FROM usage_reservations) AS reservations")
+        .fetch_one(&pool).await.unwrap();
+    let ledgers_before: i64 = financial_before.get("ledgers");
+    let reservations_before: i64 = financial_before.get("reservations");
+    for (delay, completes) in [
+        (Duration::from_millis(50), true),
+        (Duration::from_secs(1), false),
+    ] {
+        let request = Uuid::now_v7();
+        let mut current = candidates.clone();
+        current.sort_by_key(|candidate| candidate.account_id != fixture.accounts[0]);
+        let native_order = current.clone();
+        let started = tokio::time::Instant::now();
+        crate::group_routing::ALLOCATION_READ_WAIT_FOR_TEST
+            .scope(
+                delay,
+                crate::group_routing::prepare(
+                    &mut fixture.state,
+                    group.tenant_id,
+                    session,
+                    request,
+                    started + Duration::from_secs(5),
+                    &mut current,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        if completes {
+            assert!(
+                elapsed >= delay,
+                "the known allocation wait must actually elapse"
+            );
+            assert!(elapsed < Duration::from_millis(250));
+            assert_eq!(current[0].account_id, fixture.accounts[1]);
+            assert!(fixture.state.group_routing.is_some());
+        } else {
+            assert!(elapsed >= Duration::from_millis(250));
+            assert!(
+                elapsed < delay,
+                "the caller's five seconds cannot replenish the hook budget"
+            );
+            assert_eq!(current, native_order);
+            assert!(fixture.state.group_routing.is_none());
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_allocation_reservations WHERE tenant_id=$1 AND request_id=$2")
+            .bind(group.tenant_id.to_string()).bind(request.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            count,
+            i64::from(completes),
+            "only the successful selection reserves once"
+        );
+        let charges: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records WHERE id=$1")
+            .bind(request.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            charges, 0,
+            "preparation must not dispatch a business request"
+        );
+    }
+    let financial_after = sqlx::query("SELECT (SELECT COUNT(*) FROM ledger_entries) AS ledgers,(SELECT COUNT(*) FROM usage_reservations) AS reservations")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(financial_after.get::<i64, _>("ledgers"), ledgers_before);
+    assert_eq!(
+        financial_after.get::<i64, _>("reservations"),
+        reservations_before
+    );
+    assert!(native.received_requests().await.unwrap().is_empty());
+    assert!(preferred.received_requests().await.unwrap().is_empty());
+    pool.close().await;
+    fixture.state.group_routing = saved_snapshot;
     let response = send_resilient_chat(&fixture, None, false).await;
     assert_eq!(response.status(), StatusCode::OK);
     let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
