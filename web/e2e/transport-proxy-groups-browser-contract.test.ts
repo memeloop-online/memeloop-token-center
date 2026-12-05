@@ -62,7 +62,7 @@ async function installFixture(page: Page, allowed = true, locale = 'zh-CN', tab:
         || url.pathname === '/internal/v1/transport-proxy-strategies' || url.pathname === '/internal/v1/upstream-concurrency'
         || url.pathname.endsWith('/transport-proxy-selection');
       if (entityApi) {
-        state.policies.push(init?.cache === 'no-store' && init?.credentials === 'omit' && init?.referrerPolicy === 'no-referrer');
+        state.policies.push(init?.cache === 'no-store' && init?.credentials === 'same-origin' && init?.referrerPolicy === 'no-referrer');
         if (!state.allowed) return new Response(JSON.stringify({ error: { code: 'forbidden', message: secret } }), { status: 403 });
         if (method === 'GET') {
           if (url.searchParams.get('tenant_external_id') !== 'fixture') throw new Error('missing entity read tenant');
@@ -140,7 +140,7 @@ async function installFixture(page: Page, allowed = true, locale = 'zh-CN', tab:
         }));
       }
       if (!url.pathname.includes('transport-proxy-group')) return previousFetch(input, init);
-      state.policies.push(init?.cache === 'no-store' && init?.credentials === 'omit' && init?.referrerPolicy === 'no-referrer');
+      state.policies.push(init?.cache === 'no-store' && init?.credentials === 'same-origin' && init?.referrerPolicy === 'no-referrer');
       if (url.pathname === '/internal/v1/transport-proxy-groups/access') {
         if (method !== 'GET' || url.search) throw new Error('capability must read the credential scope, not the selected tenant');
         state.accessReads += 1;
@@ -222,7 +222,7 @@ async function installFixture(page: Page, allowed = true, locale = 'zh-CN', tab:
     strategies: networkProxyStrategies, concurrency: concurrencySnapshot, observations: proxyObservations(csilProxy) });
   const probe = await page.evaluate(async () => {
     const response = await window.fetch('/internal/v1/transport-proxy-groups/access', {
-      cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer',
+      cache: 'no-store', credentials: 'same-origin', referrerPolicy: 'no-referrer',
     });
     const body = await response.json();
     return { status: response.status, canManage: body.can_manage };
@@ -340,6 +340,38 @@ test('transport proxy groups: CRUD, policies, validation, CAS, secrets, permissi
     return page;
   }
   try {
+    await context.test('same-origin proxy requests carry browser cookies without granting management permission; missing cookies fail and explicit Bearer remains intact', async () => {
+      const page = await browser.newPage();
+      try {
+        await page.route(`${origin}/cookie-contract`, route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Cookie transport contract</title>' }));
+        const receipts: Array<{ cookie: boolean; browser: boolean; bearer: boolean }> = [];
+        await page.route(`${origin}/internal/v1/transport-proxy-groups/access`, async route => {
+          const headers = await route.request().allHeaders();
+          const cookie = headers.cookie?.split(';').some(value => value.trim() === 'fixture-session=synthetic') ?? false;
+          const browser = headers.authorization === 'Bearer mtc:authentik-browser';
+          const bearer = headers.authorization === 'Bearer mts_fixture_service';
+          receipts.push({ cookie, browser, bearer });
+          await route.fulfill({ status: cookie && browser || bearer ? 200 : 401, contentType: 'application/json', body: JSON.stringify(cookie && browser || bearer ? { can_manage: false } : { error: { code: 'unauthorized', message: 'Unauthorized' } }) });
+        });
+        await page.context().addCookies([{ name: 'fixture-session', value: 'synthetic', url: origin, httpOnly: true, sameSite: 'Lax' }]);
+        await page.goto(`${origin}/cookie-contract`);
+        const request = (credential: string) => page.evaluate(async credential => {
+          const modulePath = '/src/operator/transportProxyGroups.ts';
+          const { transportProxyRequest } = await import(/* @vite-ignore */ modulePath);
+          try { return { status: 200, value: await transportProxyRequest('/internal/v1/transport-proxy-groups/access', credential) }; }
+          catch (error) { return { status: (error as { status: number }).status }; }
+        }, credential);
+        assert.deepEqual(await request('mtc:authentik-browser'), { status: 200, value: { can_manage: false } });
+        await page.context().clearCookies();
+        assert.deepEqual(await request('mtc:authentik-browser'), { status: 401 });
+        assert.deepEqual(await request('mts_fixture_service'), { status: 200, value: { can_manage: false } });
+        assert.deepEqual(receipts, [
+          { cookie: true, browser: true, bearer: false },
+          { cookie: false, browser: true, bearer: false },
+          { cookie: false, browser: false, bearer: true },
+        ]);
+      } finally { await page.close(); }
+    });
     await context.test('desktop and narrow bilingual screenshots cover all applicable proxy workspace states', async () => {
       for (const locale of ['zh-CN', 'en']) {
         const copy = transportProxyGroupCopy(locale);

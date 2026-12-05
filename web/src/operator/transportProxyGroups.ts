@@ -43,7 +43,7 @@ export interface TransportProxyBinding {
 }
 
 export const transportProxyGroupsPath = '/internal/v1/transport-proxy-groups';
-export const transportProxyRequestPolicy = { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' } as const;
+export const transportProxyRequestPolicy = { cache: 'no-store', credentials: 'same-origin', referrerPolicy: 'no-referrer' } as const;
 export const transportProxyWaitMilliseconds = 15_000;
 
 export function transportProxyFailureKind(reason: unknown): 'validation' | 'conflict' | 'denied' | 'unknown' {
