@@ -281,6 +281,11 @@ export function mergeRequestObservations<T extends RequestView>(incoming: T, pre
   };
 }
 
+function observedInFlightStage(row?: Pick<RequestView, 'in_flight_stage'>) {
+  if (!row || row.in_flight_stage == null) return row?.in_flight_stage;
+  return recordedInFlightStage(row) ?? undefined;
+}
+
 export function requestViewFromEvent(event: RequestEvent, previous?: RequestView): RequestView | undefined {
   // A terminal event's time is not its receipt time. Retained legacy events
   // without a request record must wait for history rather than invent a date.
@@ -310,9 +315,7 @@ export function requestViewFromEvent(event: RequestEvent, previous?: RequestView
     archive_state: mergeArchiveState(previous?.archive_state, event),
     session_context: mergeSessionContext(previous?.session_context, event),
   };
-  const eventStage = event.in_flight_stage;
-  const normalizedStage = eventStage == null ? eventStage : recordedInFlightStage(event) ?? undefined;
-  const inFlightStage = observedValue(normalizedStage, previous ? recordedInFlightStage(previous) : undefined, authoritative && eventStage == null);
+  const inFlightStage = observedValue(observedInFlightStage(event), observedInFlightStage(previous), authoritative);
   if (inFlightStage !== undefined) request.in_flight_stage = inFlightStage;
   if (event.operational_terminal !== undefined) request.operational_terminal = event.operational_terminal;
   const supplierError = observedValue(event.supplier_error, previous?.supplier_error, authoritative);
