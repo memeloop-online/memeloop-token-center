@@ -1,7 +1,7 @@
 import { registerOperatorSessionWrites, setOperatorSessionWrites } from '../../src/api.js';
 
 /** Public synthetic identity; these values never authorize a deployed service. */
-export const operatorFixtureSession = { session_epoch: '00000000-0000-4000-8000-000000000001' };
+export const operatorFixtureSession = { session_epoch: '00000000-0000-4000-8000-000000000001', display_name: 'Synthetic browser operator', authorization_scope: 'global' };
 export const operatorFixtureSessionHeaders = { 'x-mtc-operator-session-epoch': operatorFixtureSession.session_epoch };
 
 /** Explicit UI scope for isolated component contracts, not server authentication. */

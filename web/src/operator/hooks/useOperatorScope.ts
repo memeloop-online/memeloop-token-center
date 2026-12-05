@@ -7,11 +7,14 @@ import type { TenantView } from '../../types';
 
 type ScopeStatus = { kind: 'authenticating' | 'ready' | 'disconnected' }
   | { kind: 'failed' | 'unavailable'; message: string };
+type SessionDisplay = { displayName: string; authorizationScope: 'global' | 'tenant' };
+
 interface ScopeState {
   /** Instance-owned in-memory key; never sent to the server. */
   sessionKey: string;
   /** Server login epoch, also used by same-tab reload snapshots. */
   sessionEpoch: string;
+  sessionDisplay?: SessionDisplay;
   validated: boolean;
   tenant: string;
   tenants: TenantView[];
@@ -22,13 +25,19 @@ class OperatorSessionChangedError extends Error {}
 
 const emptyScope = (): ScopeState => ({ sessionKey: '', sessionEpoch: '', validated: false, tenant: '', tenants: [], status: { kind: 'disconnected' } });
 
-async function readSession(signal: AbortSignal): Promise<string> {
+async function readSession(signal: AbortSignal): Promise<{ sessionEpoch: string; sessionDisplay?: SessionDisplay }> {
   const response = await fetch('/operator/auth/session', { signal, cache: 'no-store', credentials: 'same-origin', redirect: 'error' });
   if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status);
   const value: unknown = await response.json();
   if (!value || typeof value !== 'object' || !('session_epoch' in value) || typeof value.session_epoch !== 'string'
     || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.session_epoch)) throw new Error('Invalid operator session');
-  return value.session_epoch;
+  const sessionEpoch = value.session_epoch;
+  const displayName = 'display_name' in value ? value.display_name : undefined;
+  const authorizationScope = 'authorization_scope' in value ? value.authorization_scope : undefined;
+  const sessionDisplay = typeof displayName === 'string' && displayName.trim()
+    && (authorizationScope === 'global' || authorizationScope === 'tenant')
+    ? { displayName, authorizationScope } satisfies SessionDisplay : undefined;
+  return { sessionEpoch, sessionDisplay };
 }
 
 export function useOperatorScope() {
@@ -71,7 +80,7 @@ export function useOperatorScope() {
     if (!stateRef.current.validated) update({ ...stateRef.current, status: { kind: 'authenticating' } });
     const owns = () => request === sequence.current && !controller.signal.aborted;
     try {
-      const sessionEpoch = await readSession(controller.signal);
+      const { sessionEpoch, sessionDisplay } = await readSession(controller.signal);
       if (!owns()) return;
       if (stateRef.current.sessionEpoch !== sessionEpoch) {
         identityEpoch.current += 1;
@@ -87,7 +96,7 @@ export function useOperatorScope() {
       const tenant = tenantForCredential(tenants, stateRef.current.tenant);
       rememberOperatorTenant(tenant);
       setOperatorSessionWrites(writeOwner.current, sessionKey);
-      update({ sessionKey, sessionEpoch, validated: true, tenants, tenant, status: { kind: 'ready' } });
+      update({ sessionKey, sessionEpoch, sessionDisplay, validated: true, tenants, tenant, status: { kind: 'ready' } });
     } catch (reason) {
       if (!owns()) return;
       if (reason instanceof OperatorSessionChangedError) {
@@ -99,7 +108,7 @@ export function useOperatorScope() {
         clearLocal();
       } else if (reason instanceof ApiError && reason.status === 403) {
         identityEpoch.current += 1;
-        update({ ...stateRef.current, validated: false, tenants: [], tenant: '', status: { kind: 'failed', message: t('operator.sessionNotLinked') } });
+        update({ ...stateRef.current, sessionDisplay: undefined, validated: false, tenants: [], tenant: '', status: { kind: 'failed', message: t('operator.sessionNotLinked') } });
       } else update({ ...stateRef.current, status: { kind: 'unavailable', message: outageMessage(reason) } });
     } finally { if (scopeRead.current === controller) { scopeRead.current = null; setRevalidating(false); } }
   }

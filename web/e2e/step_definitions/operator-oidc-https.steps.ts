@@ -4,6 +4,9 @@ import { runtime, tenant, oidcOAuthExchangeCount } from '../support/runtime.js';
 import { manageProviderAccount } from '../support/provider-account-navigation.js';
 import type { DogfoodWorld } from '../support/world.js';
 
+const sessionDisplayName = 'Synthetic OIDC tenant operator';
+const tenantScopeLabel = 'Access scope: Current tenant';
+
 interface Observation { path: string; status: number }
 const evidence = new WeakMap<DogfoodWorld, { epoch?: string; observations: Observation[]; authorizationSent: boolean }>();
 
@@ -29,6 +32,7 @@ Given('the real HTTPS operator root is anonymous', async function (this: Dogfood
   assert.equal(response?.status(), 200);
   assert.equal(new URL(page.url()).pathname, '/');
   await page.getByRole('link', { name: 'Sign in', exact: true }).waitFor();
+  assert.equal(await page.locator('.operator-session-display').count(), 0);
   assert.equal(record.observations.some(row => row.path === '/authorize'), false, 'login is explicit');
   const status = await page.evaluate(async () => (await fetch('/operator/auth/session', {
     credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -67,6 +71,9 @@ Then('the existing scoped accounts remain authorized after reloading', async fun
     assert.ok(runtime.oidcOtherAccount);
     assert.ok(!accounts.some(account => account.id === runtime.oidcOtherAccount!.id));
     await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
+    const identity = page.locator('.operator-session-display');
+    await identity.getByText(sessionDisplayName, { exact: true }).waitFor();
+    await identity.getByText(tenantScopeLabel, { exact: true }).waitFor();
     const context = await page.evaluate(async () => {
       const response = await fetch('/operator/auth/session', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
       return { status: response.status, value: await response.json() as { session_epoch: string } };
@@ -127,6 +134,8 @@ Then('signing out revokes the same browser session', async function (this: Dogfo
   assert.equal(logoutResponse.request().method(), 'POST');
   assert.equal(logoutResponse.status(), 204);
   await page.getByRole('link', { name: 'Sign in', exact: true }).waitFor();
+  assert.equal(await page.locator('.operator-session-display').count(), 0);
+  assert.equal(await page.getByText(sessionDisplayName, { exact: true }).count(), 0);
   const statuses = await page.evaluate(async () => Promise.all(['/operator/auth/session', '/internal/v1/tenants', '/internal/v1/upstreams'].map(async path => (
     await fetch(path, { credentials: 'same-origin', cache: 'no-store', redirect: 'error' })
   ).status)));
