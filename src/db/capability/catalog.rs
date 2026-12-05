@@ -200,6 +200,12 @@ impl Database {
             .map_err(|_| drift("concurrent schema verification; retry initialization"))
     }
 
+    /// The producer is inert until the deployment gate recognizes the
+    /// migration. Older workers do not fence deferred operational events.
+    pub(crate) fn deferred_operational_events(&self) -> bool {
+        false
+    }
+
     pub(crate) fn legacy163_mode(&self) -> Result<bool, sqlx::Error> {
         self.schema_track
             .get()

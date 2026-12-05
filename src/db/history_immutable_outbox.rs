@@ -5,7 +5,7 @@ use sqlx::{Column, ValueRef};
 
 mod event_capture;
 mod summary_batch;
-pub(crate) use event_capture::{EventDraft, PreparedEventCapture};
+pub(crate) use event_capture::{EventDraft, FrozenOperationalEvents, PreparedEventCapture};
 pub(super) use summary_batch::SummaryBatch;
 
 /// Preserve the original scalar types rather than coercing unknown money to zero.

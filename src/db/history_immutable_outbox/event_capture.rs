@@ -1,6 +1,6 @@
 use super::*;
 
-async fn locked_capture_mode(tx: &mut Transaction<'_, Any>) -> Result<String, AppError> {
+pub(super) async fn locked_capture_mode(tx: &mut Transaction<'_, Any>) -> Result<String, AppError> {
     let sql = if tx.as_mut().backend_name() == "PostgreSQL" {
         "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE"
     } else {
@@ -104,6 +104,11 @@ pub(crate) struct FrozenOperationalEvents {
 }
 
 impl FrozenOperationalEvents {
+    pub(crate) async fn lock_mode(tx: &mut Transaction<'_, Any>) -> Result<(), AppError> {
+        locked_capture_mode(tx).await?;
+        Ok(())
+    }
+
     pub(crate) async fn freeze(
         tx: &mut Transaction<'_, Any>,
         started: Option<PreparedEventCapture>,

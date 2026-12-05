@@ -73,17 +73,52 @@ impl Database {
         if self.legacy163_mode()? {
             return Ok(());
         }
-        let rows = sqlx::query("SELECT id FROM request_records WHERE started_event_pending = 1 ORDER BY created_at, id LIMIT 32")
-            .fetch_all(&self.pool).await?;
+        let deferred = self.deferred_operational_events();
+        let candidates = if deferred {
+            "SELECT id, created_at, tenant_id, key_id FROM request_records WHERE started_event_pending=1
+             UNION
+             SELECT request_id, request_created_at, tenant_id, key_id FROM proxy_operational_terminals WHERE finished_event_pending=1
+             ORDER BY created_at,id LIMIT 32"
+        } else {
+            "SELECT id,created_at,tenant_id,key_id FROM request_records WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32"
+        };
+        let rows = sqlx::query(candidates).fetch_all(&self.pool).await?;
         for row in rows {
             let id: String = row.try_get("id")?;
+            let created_at: i64 = row.try_get("created_at")?;
+            let tenant_id: String = row.try_get("tenant_id")?;
+            let key_id: String = row.try_get("key_id")?;
             let mut transaction = self.begin_write_transaction().await?;
             if matches!(self.backend, DatabaseBackend::PostgreSql) {
-                // Never wait behind a terminal owner, or hold its row while
+                // Never wait behind a terminal owner or hold its row while
                 // waiting for the global observation cursor.
-                let locked = sqlx::query("SELECT id FROM request_records WHERE id = $1 AND started_event_pending = 1 FOR UPDATE SKIP LOCKED")
-                    .bind(&id).fetch_optional(&mut *transaction).await?;
+                let locked = sqlx::query("SELECT id FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE SKIP LOCKED")
+                    .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
+                    .fetch_optional(&mut *transaction).await?;
                 if locked.is_none() {
+                    continue;
+                }
+            }
+            if deferred {
+                let envelope: Option<String> = sqlx::query_scalar("SELECT finished_event_envelope_json FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1")
+                    .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
+                    .fetch_optional(&mut *transaction).await?;
+                if let Some(envelope) = envelope {
+                    let identity = (tenant_id.as_str(), key_id.as_str(), id.as_str());
+                    use crate::db::history_immutable_outbox::FrozenOperationalEvents;
+                    FrozenOperationalEvents::lock_mode(&mut transaction).await?;
+                    if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
+                        transaction.rollback().await?;
+                        continue;
+                    }
+                    FrozenOperationalEvents::publish(&mut transaction, &envelope, identity).await?;
+                    let acknowledged = sqlx::query("UPDATE proxy_operational_terminals SET finished_event_pending=0,finished_event_envelope_json=NULL WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1")
+                        .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
+                        .execute(&mut *transaction).await?;
+                    if acknowledged.rows_affected() != 1 {
+                        return Err(AppError::storage("history_operational_event_ack_conflict"));
+                    }
+                    transaction.commit().await?;
                     continue;
                 }
             }
