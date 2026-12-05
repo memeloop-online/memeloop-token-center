@@ -4,9 +4,18 @@ use super::terminal_timings::{ProjectionStage, TerminalProjectionTimings};
 pub(super) const TERMINAL_CLAIM_TTL_MILLIS: i64 = 300_000;
 
 // Bind positions are selected by the two in-process callers, never input SQL.
-pub(super) fn terminal_claim_eligibility(owner_parameter: usize, now_parameter: usize) -> String {
+pub(super) fn terminal_claim_eligibility(
+    owner_parameter: usize,
+    now_parameter: usize,
+    deferred_operational_events: bool,
+) -> String {
+    let operational_gate = if deferred_operational_events {
+        " AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=terminal_projection_outbox.request_id AND o.request_created_at=terminal_projection_outbox.created_at AND o.tenant_id=terminal_projection_outbox.tenant_id AND o.key_id=terminal_projection_outbox.key_id AND o.finished_event_pending=1)"
+    } else {
+        ""
+    };
     format!(
-        "projected_at IS NULL AND (lease_owner IS NULL OR lease_owner <> ${owner_parameter}) AND (lease_expires_at IS NULL OR lease_expires_at <= ${now_parameter})"
+        "projected_at IS NULL AND (lease_owner IS NULL OR lease_owner <> ${owner_parameter}) AND (lease_expires_at IS NULL OR lease_expires_at <= ${now_parameter}){operational_gate}"
     )
 }
 
@@ -191,7 +200,7 @@ impl Database {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
             DatabaseBackend::Sqlite => "",
         };
-        let eligibility = terminal_claim_eligibility(1, 3);
+        let eligibility = terminal_claim_eligibility(1, 3, self.deferred_operational_events());
         let statement = format!(
             "UPDATE terminal_projection_outbox SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE {eligibility} ORDER BY completed_at, request_id LIMIT $4{suffix}) RETURNING request_id"
         );
@@ -243,12 +252,31 @@ impl Database {
         }
         timings.enter(ProjectionStage::TxBegin);
         let mut transaction = self.begin_write_transaction().await?;
+        let request_id = request_id.to_string();
+        let owner = lease_owner.to_string();
+        if self.deferred_operational_events() {
+            // The acceptance path locks the request before touching its outbox.
+            // Serialize here before acquiring the statistics or outbox lock.
+            if matches!(self.backend, DatabaseBackend::PostgreSql) {
+                sqlx::query("SELECT q.id FROM request_records q JOIN request_record_locators l ON l.id=q.id AND l.created_at=q.created_at AND l.tenant_id=q.tenant_id AND l.key_id=q.key_id WHERE l.id=$1 FOR UPDATE OF q")
+                    .bind(&request_id).fetch_optional(&mut *transaction).await?;
+            }
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1",
+            )
+            .bind(&request_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if pending != 0 {
+                transaction.commit().await?;
+                self.release_terminal_projection_lease(&request_id, &owner).await?;
+                return Ok(false);
+            }
+        }
         timings.enter(ProjectionStage::StatsGate);
         lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
         timings.enter(ProjectionStage::OutboxClaim);
         let now = unix_millis();
-        let request_id = request_id.to_string();
-        let owner = lease_owner.to_string();
         let claimed = sqlx::query(
             "UPDATE terminal_projection_outbox SET lease_owner = lease_owner WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 RETURNING tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at",
         )
@@ -367,6 +395,13 @@ impl Database {
             ),
             None => None,
         };
+        if self.deferred_operational_events()
+            && !super::lifecycle::try_request_event_cursor(&mut transaction).await?
+        {
+            transaction.rollback().await?;
+            self.release_terminal_projection_lease(&request_id, &owner).await?;
+            return Ok(false);
+        }
         timings.enter(ProjectionStage::EventPublish);
         crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
             &mut transaction, pending_started, prepared, now, task.try_get("completed_at")?,
@@ -377,6 +412,19 @@ impl Database {
         }.await;
         timings.finish(result.is_err());
         (result, timings)
+    }
+
+    async fn release_terminal_projection_lease(
+        &self,
+        request_id: &str,
+        owner: &str,
+    ) -> Result<(), AppError> {
+        sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=NULL,lease_expires_at=NULL WHERE request_id=$1 AND lease_owner=$2 AND projected_at IS NULL")
+            .bind(request_id)
+            .bind(owner)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn project_terminal_account_receipt(
