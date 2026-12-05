@@ -1212,7 +1212,7 @@ async fn proxy_with_cancellation_guard(
     let primary = route_plan.primary_route();
     // Freeze before reservation and archive work: later candidates/reloads may
     // change account transport settings, never replenish the request budget.
-    let mut attempt_budget = routing::RequestAttemptBudget::from_primary(primary, request_id)?;
+    let attempt_budget = routing::RequestAttemptBudget::from_primary(primary, request_id)?;
     let route_preparation_recovery_wait_deadline =
         attempt_budget.recovery_wait_deadline(state.config.upstream_health);
     if let Some(mut candidates) = strategy_candidates {
@@ -1258,20 +1258,10 @@ async fn proxy_with_cancellation_guard(
             .await?;
         }
     }
-    let request_context = ProxyRequestContext {
-        state: &state,
-        key: &key,
-        model: &model,
-        protocol,
-        request_id,
-        request_json: &request_json,
-        request_memory: Some(&memory),
-        codex_multi_agent_v2_request,
-    };
     let primary = route_plan.primary_route();
     let upstream_account_id = Some(primary.account_id);
     let model_route_id = Some(primary.route_id);
-    let mut dispatch_permit = if route_plan.primary.is_codex() {
+    let dispatch_permit = if route_plan.primary.is_codex() {
         match state
             .codex_clients
             .acquire_dispatch(primary, &state.metrics)
@@ -1420,7 +1410,7 @@ async fn proxy_with_cancellation_guard(
         crate::gateway_body::memory::CAPTURE_MEMORY_WEIGHT,
     );
     drop(body);
-    let mut buffered_request = BufferedRequest {
+    let buffered_request = BufferedRequest {
         archive_write_scope: Some(crate::archive::TrustedArchiveWriteScope::from(&key)),
         session_preference: conversation.as_ref().and_then(|conversation| {
             Some(session_preferences::identity(
@@ -1517,6 +1507,68 @@ async fn proxy_with_cancellation_guard(
         )
         .await;
     }
+    Box::pin(dispatch_admitted_proxy_request(
+        &state,
+        &headers,
+        &key,
+        &model,
+        &price,
+        protocol,
+        request_id,
+        diagnostic_context,
+        request_json,
+        codex_multi_agent_v2_request,
+        buffered_request,
+        cancellation,
+        primary,
+        remaining_candidates,
+        output_choice_count,
+        upstream_account_id,
+        model_route_id,
+        attempt_budget,
+        recovery_wait_deadline,
+        dispatch_permit,
+        requested_native_stream,
+        request_body_length,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_admitted_proxy_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    key: &AuthenticatedKey,
+    model: &str,
+    price: &crate::model::ModelPrice,
+    protocol: Protocol,
+    request_id: Uuid,
+    diagnostic_context: proxy_diagnostics::Context,
+    request_json: Value,
+    codex_multi_agent_v2_request: bool,
+    mut buffered_request: BufferedRequest<'_>,
+    cancellation: &mut lifecycle::CancellationGuard,
+    primary: PlannedProxyRoute,
+    remaining_candidates: std::vec::IntoIter<AuthorizedUpstreamCandidate>,
+    output_choice_count: i64,
+    upstream_account_id: Option<Uuid>,
+    model_route_id: Option<Uuid>,
+    mut attempt_budget: routing::RequestAttemptBudget,
+    recovery_wait_deadline: tokio::time::Instant,
+    mut dispatch_permit: Option<crate::codex_clients::DispatchPermit>,
+    requested_native_stream: bool,
+    request_body_length: usize,
+) -> Result<Response, AppError> {
+    let request_context = ProxyRequestContext {
+        state,
+        key,
+        model,
+        protocol,
+        request_id,
+        request_json: &request_json,
+        request_memory: Some(&buffered_request.memory),
+        codex_multi_agent_v2_request,
+    };
     let mut planned_candidate = Some(primary);
     let mut route_candidates = remaining_candidates;
     let mut assigned_route = (
@@ -1546,7 +1598,7 @@ async fn proxy_with_cancellation_guard(
         let selection = proxy_diagnostics::Phase::new(diagnostic_context, "candidate_selection");
         let selected = match next_sendable_proxy_route(NextSendableProxyRouteInput {
             request: request_context,
-            price: &price,
+            price,
             reservation: &mut buffered_request.reservation,
             input_token_ceiling: &mut buffered_request.input_token_ceiling,
             output_token_ceiling: &mut buffered_request.output_token_ceiling,
@@ -1696,8 +1748,8 @@ async fn proxy_with_cancellation_guard(
                         reservation_id: buffered_request.reservation.id,
                     },
                     send_proxy_route(
-                        &state,
-                        &headers,
+                        state,
+                        headers,
                         protocol,
                         request_id,
                         &active_route,
@@ -1725,7 +1777,7 @@ async fn proxy_with_cancellation_guard(
                     routing::classify_supplier_quota(result.response).await;
                 if response.status() == StatusCode::TOO_MANY_REQUESTS || evidence.exhausted {
                     publish_supplier_quota(
-                        &state,
+                        state,
                         &active_route.route,
                         request_id,
                         observed_at,
@@ -1740,7 +1792,7 @@ async fn proxy_with_cancellation_guard(
                 let evidence =
                     routing::quota_evidence(result.response.headers(), None, observed_at);
                 publish_supplier_quota(
-                    &state,
+                    state,
                     &active_route.route,
                     request_id,
                     observed_at,
@@ -1748,7 +1800,7 @@ async fn proxy_with_cancellation_guard(
                 );
                 result.response = observe_quota_body(
                     result.response,
-                    &state,
+                    state,
                     &active_route.route,
                     request_id,
                     observed_at,
@@ -1759,7 +1811,7 @@ async fn proxy_with_cancellation_guard(
                 let observed_at = unix_millis();
                 let kind = result.preoutput_quota.take().map(|(kind, evidence)| {
                     publish_supplier_quota(
-                        &state,
+                        state,
                         &active_route.route,
                         request_id,
                         observed_at,
@@ -1942,7 +1994,7 @@ async fn proxy_with_cancellation_guard(
                 // if the next candidate fails local admission. The immutable
                 // attempt root is independent of the final response root.
                 let response = discarded.response.with_discarded_attempt_capture(
-                    &state,
+                    state,
                     crate::db::ArchiveSpoolIdentity {
                         request_id,
                         tenant_id: key.tenant_id,
@@ -2074,7 +2126,7 @@ async fn proxy_with_cancellation_guard(
     let route_driver = Some(active_route.route.driver.as_str());
     if !status.is_success() {
         crate::api::trigger_copilot_remint_on_auth_failure(
-            &state,
+            state,
             route_driver,
             upstream_account_id,
             request_id,
@@ -2243,7 +2295,7 @@ async fn proxy_with_cancellation_guard(
             return result;
         }
         let buffered = if matches!(protocol, Protocol::OpenAiChat) {
-            match codex_transport::translate_buffered_chat_response(buffered, request_id, &model) {
+            match codex_transport::translate_buffered_chat_response(buffered, request_id, model) {
                 Ok(buffered) => buffered,
                 Err(error_code) => {
                     buffer_phase.finish(error_code, None, None);
@@ -2324,7 +2376,7 @@ async fn proxy_with_cancellation_guard(
         .memory
         .release_retained_request_for_stream();
     streaming::stream_response(streaming::StreamingResponse {
-        state: &state,
+        state,
         upstream,
         status,
         content_type,
@@ -2335,13 +2387,13 @@ async fn proxy_with_cancellation_guard(
         codex_retry,
         strict_openai_chat_usage,
         codex_chat_model: (is_codex_route && matches!(protocol, Protocol::OpenAiChat))
-            .then(|| model.clone()),
+            .then(|| model.to_owned()),
         codex_chat_include_usage,
         is_kimi_route: active_route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER,
         upstream_attempt,
         upstream_activity,
         request_id,
-        public_model: model.clone(),
+        public_model: model.to_owned(),
         upstream_model: active_route.route.upstream_model.clone(),
         upstream_account_id: active_route.route.account_id,
         credential_generation: active_route.route.credential_generation,
