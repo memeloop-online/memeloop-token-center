@@ -501,7 +501,9 @@ async fn failed_source_retries_the_original_bytes_without_releasing_their_budget
     database.migrate().await.unwrap();
     let held = database.saturate_gateway_persistence_for_test().await;
     let store = MemoryObjectStore::new();
-    store.fail_writes.store(true, Ordering::Release);
+    store.resume_writes_for_test(archive.clone());
+    store.fail_writes_for_test();
+    let retry = crate::archive::retry_test_gate::install(&archive);
     let admission =
         RequestSpoolAdmission::new(directory.path().to_owned()).with_memory_store(store.clone());
     let budget = ProxyMemoryBudget::new(512 * 1024);
@@ -569,11 +571,14 @@ async fn failed_source_retries_the_original_bytes_without_releasing_their_budget
         )
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), source.upload_outcome())
-            .await
-            .is_err()
-    );
+    tokio::time::timeout(Duration::from_secs(3), retry.entered(false))
+        .await
+        .expect("the real first staging write must fail before recovery");
+    assert_eq!(store.entered_writes.load(Ordering::Acquire), 1);
+    assert_eq!(store.writes.load(Ordering::Acquire), 1);
+    let mut outcome = Box::pin(source.upload_outcome());
+    assert!(futures_util::poll!(&mut outcome).is_pending());
+    drop(outcome);
     let locator = source.object_locator().unwrap().to_owned();
     source.release_retained();
     drop(source);
@@ -584,6 +589,7 @@ async fn failed_source_retries_the_original_bytes_without_releasing_their_budget
     );
     drop(held);
     store.resume_writes_for_test(archive);
+    retry.release();
     tokio::time::timeout(Duration::from_secs(3), async {
         while budget.snapshot().0 != 0 {
             tokio::task::yield_now().await;
@@ -599,6 +605,7 @@ async fn failed_source_retries_the_original_bytes_without_releasing_their_budget
             store.objects.lock().unwrap().contains_key(&locator),
         );
     });
+    assert_eq!(store.writes.load(Ordering::Acquire), 2);
     assert_eq!(
         store.objects.lock().unwrap().get(&locator),
         Some(&Bytes::from(vec![b'x'; 128 * 1024]))
