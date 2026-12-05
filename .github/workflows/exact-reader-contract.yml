@@ -1,53 +1,93 @@
-name: Descriptor export contract diagnostic
+name: Descriptor export phase diagnostic artifact
 on:
   workflow_dispatch:
     inputs:
       source_revision:
-        description: Reviewed source commit
+        description: Fixed diagnostic source commit
         required: true
         type: string
       contract:
-        description: Run the descriptor export contracts on the reviewed source
+        description: Seal the isolated descriptor export diagnostic
         required: true
         type: choice
         options: [next-release]
 permissions:
   contents: read
 jobs:
-  descriptor-export:
-    if: github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/diagnostic/descriptor-export-contract-1205-20261205' && inputs.source_revision == 'd166ea624c532ab375c313b2c3ed5b507a436c89' && inputs.contract == 'next-release'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 55
+  memory-binary:
+    if: github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/diagnostic/descriptor-export-phase-builder-20261205' && inputs.source_revision == 'ea5df06722dd6c7a603166be28201e9468031c71' && inputs.contract == 'next-release'
+    permissions:
+      contents: read
     env:
-      CARGO_BUILD_JOBS: '2'
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
+      DIAGNOSTIC_REVISION: ea5df06722dd6c7a603166be28201e9468031c71
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: d166ea624c532ab375c313b2c3ed5b507a436c89
+          ref: ea5df06722dd6c7a603166be28201e9468031c71
           persist-credentials: false
-      - name: Verify exact reviewed source
+      - name: Verify fixed diagnostic revision and source tree
         run: |
-          test "$(git rev-parse HEAD)" = d166ea624c532ab375c313b2c3ed5b507a436c89
-          test "$(git rev-parse HEAD^{tree})" = 5890984663a27ed670afbf62da10bebca9dc2ac1
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+          test "$(git rev-parse HEAD)" = "$DIAGNOSTIC_REVISION"
+          test "$(git rev-parse HEAD^{tree})" = cb71d369eb1537c2eae78a9a6b8a0ec67d052e95
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          toolchain: 1.95.0
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
-        with:
-          save-if: 'false'
-      - uses: ./.github/actions/checkout-plugin-examples
-      - name: Run all descriptor export contracts once
-        shell: bash
+          node-version: 24.18.0
+      - id: release-input
+        name: Resolve Docker-native release binary identity
         run: |
-          set -o pipefail
-          cargo test --locked --all-features --lib plugin::application::descriptor_export::tests:: -- --test-threads=1 | tee "${RUNNER_TEMP}/descriptor-export-contracts.log"
-          for contract in \
-            descriptor_export_missing_slot_or_budget_preserves_verified_output \
-            cancelled_descriptor_export_holds_reuse_slot_until_blocking_load_exits \
-            descriptor_export_reuses_only_equal_bytes_and_revalidates_every_grant; do
-            grep -Fx "test plugin::application::descriptor_export::tests::${contract} ... ok" "${RUNNER_TEMP}/descriptor-export-contracts.log"
-          done
+          echo "timestamp=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
+          echo 'target=linux/amd64' >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build, runtime-smoke, and export the exact Docker-native service input
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile
+          target: release-input-export
+          platforms: linux/amd64
+          outputs: type=local,dest=${{ runner.temp }}/release-service-input
+          build-args: |
+            MTC_BUILD_GIT_SHA_INPUT=${{ env.DIAGNOSTIC_REVISION }}
+            MTC_BUILD_TIMESTAMP_INPUT=${{ steps.release-input.outputs.timestamp }}
+            MTC_BUILD_TARGET_INPUT=${{ steps.release-input.outputs.target }}
+          cache-from: type=gha,scope=service-release-input
+      - name: Seal the binary identity for same-run acceptance
+        run: >-
+          node scripts/ci/create-memory-binary-manifest.ts
+          "$RUNNER_TEMP/release-service-input/memeloop-token-center"
+          "$DIAGNOSTIC_REVISION"
+          "$RUNNER_TEMP/memory-binary"
+      - name: Copy the Docker-native runtime libraries into the sealed artifact
+        run: |
+          install -m 0644 "$RUNNER_TEMP/release-service-input/libgcc_s.so.1" \
+            "$RUNNER_TEMP/memory-binary/libgcc_s.so.1"
+          install -m 0644 "$RUNNER_TEMP/release-service-input/libstdc++.so.6" \
+            "$RUNNER_TEMP/memory-binary/libstdc++.so.6"
+          install -m 0555 "$RUNNER_TEMP/release-service-input/install-plugin-oci" \
+            "$RUNNER_TEMP/memory-binary/install-plugin-oci"
+          install -m 0555 "$RUNNER_TEMP/release-service-input/cosign" \
+            "$RUNNER_TEMP/memory-binary/cosign"
+          install -m 0644 "$RUNNER_TEMP/release-service-input/LICENSE" \
+            "$RUNNER_TEMP/memory-binary/LICENSE"
+          install -m 0644 "$RUNNER_TEMP/release-service-input/THIRD_PARTY_NOTICES.md" \
+            "$RUNNER_TEMP/memory-binary/THIRD_PARTY_NOTICES.md"
+          cp -R "$RUNNER_TEMP/release-service-input/web" \
+            "$RUNNER_TEMP/memory-binary/web"
+          cp -R "$RUNNER_TEMP/release-service-input/third-party-licenses" \
+            "$RUNNER_TEMP/memory-binary/third-party-licenses"
+      - name: Seal the complete Docker-native service release input
+        run: >-
+          node scripts/ci/create-release-service-input-manifest.ts
+          "$RUNNER_TEMP/memory-binary"
+          "$DIAGNOSTIC_REVISION"
+      - name: Normalize exported binary permissions for artifact transport
+        run: chmod 0644 "$RUNNER_TEMP/memory-binary/memeloop-token-center"
+      - name: Upload the exact-revision memory acceptance binary
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: memory-binary-${{ env.DIAGNOSTIC_REVISION }}
+          path: ${{ runner.temp }}/memory-binary/
+          if-no-files-found: error
+          retention-days: 1
