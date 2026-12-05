@@ -156,3 +156,28 @@ test("staging manifests require verified isolated access metadata",()=>{
   assert.equal(bundle.items.filter(item=>item.kind==="Service").length,0);
   assert(JSON.stringify(bundle).includes("explicit-stage-only"));
 });
+
+test("responses capacity failure waits for acknowledged delta without replay", async () => {
+  const { server, control, counters } = createStagingMock();
+  await Promise.all([new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve)), new Promise<void>(resolve => control.listen(0, "127.0.0.1", resolve))]);
+  const main = server.address(), ctl = control.address();
+  assert(main && typeof main !== "string" && ctl && typeof ctl !== "string");
+  const base = `http://127.0.0.1:${main.port}`, controlUrl = `http://127.0.0.1:${ctl.port}`;
+  try {
+    const armed = await fetch(`${controlUrl}/arm`, {method:"POST"});
+    assert.equal(armed.status, 200);
+    const {token} = await armed.json() as {token:string};
+    const response = await fetch(`${base}/scenario/overload-after-output/v1/responses`, {method:"POST", body:JSON.stringify({model:"synthetic",stream:true})});
+    assert.equal(response.status, 200);
+    assert(response.body);
+    const reader = response.body.getReader(); const decoder = new TextDecoder(); let text = "";
+    while (!text.includes("event: response.output_text.delta")) { const chunk = await reader.read(); assert(!chunk.done); text += decoder.decode(chunk.value, {stream:true}); }
+    assert.match(text, /synthetic output/);
+    assert.equal((await fetch(`${controlUrl}/release`, {method:"POST",headers:{"x-mock-case-token":"wrong"}})).status, 403);
+    assert.equal((await fetch(`${controlUrl}/release`, {method:"POST",headers:{"x-mock-case-token":token}})).status, 204);
+    for (;;) { const chunk = await reader.read(); if (chunk.done) break; text += decoder.decode(chunk.value, {stream:true}); }
+    assert.match(text, /event: response.failed/); assert.match(text, /"code":"server_is_overloaded"/);
+    assert.doesNotMatch(text, /response.completed|output_text.done|\[DONE\]/);
+    assert.equal(counters.accepted_total, 1);
+  } finally { server.closeAllConnections(); control.closeAllConnections(); await Promise.all([new Promise<void>(resolve=>server.close(()=>resolve())),new Promise<void>(resolve=>control.close(()=>resolve()))]); }
+});
