@@ -1,4 +1,4 @@
-name: Descriptor export contract diagnostic
+name: Descriptor checked asset contracts
 on:
   workflow_dispatch:
     inputs:
@@ -15,7 +15,7 @@ permissions:
   contents: read
 jobs:
   descriptor-export:
-    if: github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/diagnostic/descriptor-export-contract-1205-20261205' && inputs.source_revision == 'd166ea624c532ab375c313b2c3ed5b507a436c89' && inputs.contract == 'next-release'
+    if: github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/diagnostic/descriptor-checked-assets-contract-1206-20261205' && inputs.source_revision == '69d98d64f1d7bcae813bb111f96ea6e534177654' && inputs.contract == 'next-release'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -26,12 +26,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: d166ea624c532ab375c313b2c3ed5b507a436c89
+          ref: 69d98d64f1d7bcae813bb111f96ea6e534177654
           persist-credentials: false
       - name: Verify exact reviewed source
         run: |
-          test "$(git rev-parse HEAD)" = d166ea624c532ab375c313b2c3ed5b507a436c89
-          test "$(git rev-parse HEAD^{tree})" = 5890984663a27ed670afbf62da10bebca9dc2ac1
+          test "$(git rev-parse HEAD)" = 69d98d64f1d7bcae813bb111f96ea6e534177654
+          test "$(git rev-parse HEAD^{tree})" = 8e1bf5a71c1fb16e49b50dd1d91336125caf08e6
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: 1.95.0
@@ -40,14 +40,21 @@ jobs:
         with:
           save-if: 'false'
       - uses: ./.github/actions/checkout-plugin-examples
-      - name: Run all descriptor export contracts once
+      - name: Run checked asset and descriptor export contracts
         shell: bash
         run: |
           set -o pipefail
-          cargo test --locked --all-features --lib plugin::application::descriptor_export::tests:: -- --test-threads=1 | tee "${RUNNER_TEMP}/descriptor-export-contracts.log"
-          for contract in \
-            descriptor_export_missing_slot_or_budget_preserves_verified_output \
-            cancelled_descriptor_export_holds_reuse_slot_until_blocking_load_exits \
-            descriptor_export_reuses_only_equal_bytes_and_revalidates_every_grant; do
-            grep -Fx "test plugin::application::descriptor_export::tests::${contract} ... ok" "${RUNNER_TEMP}/descriptor-export-contracts.log"
-          done
+          log="$RUNNER_TEMP/checked-asset-and-descriptor-contracts.log"
+          {
+            cargo test --locked --all-features --lib plugin::descriptor_assets::tests:: -- --test-threads=1 &&
+              cargo test --locked --all-features --lib plugin::application::descriptor_export::tests:: -- --test-threads=1
+          } | tee "$log"
+          grep -Fx "test plugin::descriptor_assets::tests::descriptor_asset_links_must_stay_within_the_pinned_package ... ok" "$log"
+          grep -Fx "test plugin::descriptor_assets::tests::descriptor_asset_optional_receipt_rejects_present_broken_or_nonregular_entries ... ok" "$log"
+          grep -Fx "test plugin::descriptor_assets::tests::descriptor_asset_rejects_symlink_swap_after_resolution_and_reads_only_open_fd ... ok" "$log"
+          grep -Fx "test plugin::application::descriptor_export::tests::descriptor_export_rejects_directory_replaced_after_pinning ... ok" "$log"
+          grep -Fx "test plugin::application::descriptor_export::tests::descriptor_export_rechecks_earlier_directory_after_loading_later_inventory ... ok" "$log"
+          grep -Fx "test plugin::application::descriptor_export::tests::descriptor_export_enosys_preserves_legacy_validation_and_output ... ok" "$log"
+          grep -Fx "test plugin::application::descriptor_export::tests::descriptor_export_missing_slot_or_budget_preserves_verified_output ... ok" "$log"
+          grep -Fx "test plugin::application::descriptor_export::tests::cancelled_descriptor_export_holds_reuse_slot_until_blocking_load_exits ... ok" "$log"
+          grep -Fx "test plugin::application::descriptor_export::tests::descriptor_export_reuses_only_equal_bytes_and_revalidates_every_grant ... ok" "$log"
