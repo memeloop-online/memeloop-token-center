@@ -181,6 +181,7 @@ async fn streaming(version: http::Version, cancel: bool, silence: bool) {
 }
 
 async fn compact(version: http::Version) {
+    compact_stage(version, "fixture");
     let fixture = codex_route_fixture("protocol-compact").await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let mut config: Value = serde_json::from_str(
@@ -200,6 +201,7 @@ async fn compact(version: http::Version) {
         .await
         .unwrap();
     pool.close().await;
+    compact_stage(version, "peer_setup");
     let mut peer = Peer::for_account(&fixture, version).await;
     fixture
         .state
@@ -212,24 +214,36 @@ async fn compact(version: http::Version) {
         json!({"model":fixture.model,"input":[{"role":"user","content":"summarize"},{"type":"compaction_trigger"}],"stream":false}),
     );
     tokio::pin!(send);
+    compact_stage(version, "await_post");
     let post = tokio::select! {
         post = peer.post() => post,
         _ = &mut send => panic!("must reach peer before response"),
     };
+    compact_stage(version, "deadline_window");
     tokio::select! {
         _ = tokio::time::sleep(Duration::from_secs(3)) => {},
         _ = &mut send => panic!("compact must outlive failover and transport deadlines"),
     }
+    compact_stage(version, "emit_created");
     emit(&post, CREATED).await;
+    compact_stage(version, "emit_complete");
     complete(post).await;
+    compact_stage(version, "await_response");
     let response = send.await;
     assert_eq!(response.status(), StatusCode::OK);
+    compact_stage(version, "read_body");
     let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
         .await
         .unwrap();
     assert!(std::str::from_utf8(&body).unwrap().contains("cutover-ok"));
+    compact_stage(version, "await_settlement");
     settled(&fixture, 200).await;
     assert_eq!(peer.posts.load(Ordering::SeqCst), 1);
+    compact_stage(version, "contract_complete");
+}
+
+fn compact_stage(version: http::Version, phase: &'static str) {
+    eprintln!("native_tls_socks_compact version={version:?} phase={phase}");
 }
 
 #[tokio::test]
