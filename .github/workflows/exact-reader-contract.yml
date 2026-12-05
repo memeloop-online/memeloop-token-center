@@ -911,7 +911,7 @@ jobs:
             grep -F '1 passed; 0 failed' /tmp/semantic-reader-scope.log
           done
   release-nine-contract:
-    if: github.ref == 'refs/heads/ci/release-9694-three-20261205' && inputs.contract == 'release-9694-three' && inputs.source_revision == '9694e7a348e3f7e018abf29a35b9a3f801893ead'
+    if: github.ref == 'refs/heads/ci/release-9694-three-20261205' && inputs.contract == 'release-9694-three' && inputs.source_revision == 'cfc5a2055207a3a7006dfccda1f8464450b68547'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -959,8 +959,8 @@ jobs:
       - name: Compile one libtest and collect three repaired contracts independently
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 9694e7a348e3f7e018abf29a35b9a3f801893ead
-          test "$(git rev-parse 'HEAD^{tree}')" = b167b65b2097bb786464f63b4ab21c46a64ace7f
+          test "$(git rev-parse HEAD)" = cfc5a2055207a3a7006dfccda1f8464450b68547
+          test "$(git rev-parse 'HEAD^{tree}')" = f15351cdf483e855cef76a057174da082f4e78bb
           test -n "$MTC_TEST_POSTGRES_URL"
           test -z "${RUST_MIN_STACK+x}"
           ulimit -c 0
