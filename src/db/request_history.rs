@@ -389,6 +389,25 @@ impl Database {
         Ok(definitions)
     }
 
+    // Call after taking the exclusive history state row lock. Producers
+    // freeze their captures under its shared lock before committing a marker.
+    async fn require_operational_events_drained(
+        &self,
+        transaction: &mut Transaction<'_, Any>,
+    ) -> Result<(), HistoryError> {
+        if self.deferred_operational_events() {
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM proxy_operational_terminals WHERE finished_event_pending=1) THEN 1 ELSE 0 END AS BIGINT)",
+            )
+            .fetch_one(&mut **transaction)
+            .await?;
+            if pending != 0 {
+                return Err(HistoryError::Changed);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn history_start(&self) -> Result<(), HistoryError> {
         let definitions = self.history_capture_definitions()?;
         let mut transaction = self.pool.begin().await?;
@@ -416,6 +435,7 @@ impl Database {
         )
         .execute(&mut *transaction)
         .await?;
+        self.require_operational_events_drained(&mut transaction).await?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             Self::history_mark_activation(&mut transaction).await?;
         }
@@ -427,6 +447,7 @@ impl Database {
     pub async fn history_refresh(&self) -> Result<(), HistoryError> {
         let mut tx = self.begin_write_transaction().await?;
         sqlx::query("UPDATE request_history_state SET mode = 'shadow', verified_revision = NULL, verification_json = NULL WHERE id = 1").execute(&mut *tx).await?;
+        self.require_operational_events_drained(&mut tx).await?;
         let pending: i64 = sqlx::query_scalar(PENDING_COUNT_SQL)
             .fetch_one(&mut *tx)
             .await?;
@@ -1110,6 +1131,7 @@ impl Database {
             .bind(if clickhouse { "clickhouse" } else { "shadow" })
             .execute(&mut *transaction)
             .await?;
+        self.require_operational_events_drained(&mut transaction).await?;
         transaction.commit().await?;
         Ok(())
     }

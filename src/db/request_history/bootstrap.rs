@@ -286,6 +286,7 @@ impl Database {
         if activated.is_none() {
             return Err(HistoryError::Changed);
         }
+        self.require_operational_events_drained(&mut transaction).await?;
         Self::history_mark_activation(&mut transaction).await?;
         transaction.commit().await?;
         Ok(())
