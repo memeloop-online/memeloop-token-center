@@ -923,7 +923,6 @@ jobs:
       MTC_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
       MTC_REQUEST_HISTORY_URL: http://127.0.0.1:8123
       MTC_REQUEST_HISTORY_DATABASE: incremental_delivery_acceptance
-      MTC_SOONEST_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset
       MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
       MTC_FIXTURE_INSTALLER_REVISION: 1368aae3569989bf268af1c41e2a9c2291f8a36b
     services:
@@ -1001,6 +1000,7 @@ jobs:
       - name: Verify four existing ignored contracts on the same libtest build
         run: |
           set -euo pipefail
+          export MTC_SOONEST_RESET_PACKAGE="$RUNNER_TEMP/host-plugin-fixtures/mtc-soonest-reset"
           selectors=(
             api::proxy::tests::soonest_reset::soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_health
             db::request_history::tests::delivery_acceptance_tests::incremental_delivery_real_services_session_takeover_and_recovery
