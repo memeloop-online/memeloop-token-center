@@ -899,6 +899,26 @@ impl Database {
             expires_at,
         )
         .await?;
+        if expected_generation.is_some() {
+            // Preserve idempotency → account lock order before replay recovery: a late signal must not
+            // revive a disabled account through a saved refresh response.
+            let select = match self.backend {
+                DatabaseBackend::PostgreSql => {
+                    "SELECT status FROM upstream_accounts WHERE id=$1 FOR UPDATE"
+                }
+                DatabaseBackend::Sqlite => "SELECT status FROM upstream_accounts WHERE id=$1",
+            };
+            let account = sqlx::query(select)
+                .bind(account_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(AppError::NotFound)?;
+            if account.try_get::<String, _>("status")? != "active" {
+                return Err(AppError::Conflict(
+                    "OAuth account was disabled before automatic refresh".into(),
+                ));
+            }
+        }
         if let Some(replay) = replay {
             if replay.response_ciphertext.is_some() {
                 let view: UpstreamAccountView = open_rotation_replay(replay, now)?;
