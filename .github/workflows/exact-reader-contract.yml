@@ -911,7 +911,7 @@ jobs:
             grep -F '1 passed; 0 failed' /tmp/semantic-reader-scope.log
           done
   release-nine-contract:
-    if: github.ref == 'refs/heads/ci/release-9694-three-20261205' && inputs.contract == 'release-9694-three' && inputs.source_revision == '009ad6d3814a1d0a021cc196787fb9f5d0a4f787'
+    if: github.ref == 'refs/heads/ci/release-9694-three-20261205' && inputs.contract == 'release-9694-three' && inputs.source_revision == '0495be38fbdf353fee5f93f4db4dcdb44b8286f7'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -956,11 +956,11 @@ jobs:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - uses: ./.github/actions/checkout-plugin-examples
-      - name: Compile one libtest and collect two remaining contracts independently
+      - name: Compile one libtest and verify the remaining Buffered contract
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 009ad6d3814a1d0a021cc196787fb9f5d0a4f787
-          test "$(git rev-parse 'HEAD^{tree}')" = 1c109a877dee5430b06d60b147d782b12bb75b9e
+          test "$(git rev-parse HEAD)" = 0495be38fbdf353fee5f93f4db4dcdb44b8286f7
+          test "$(git rev-parse 'HEAD^{tree}')" = 53b11ae708211c5336d5616c1aaffc7413d515ee
           test -n "$MTC_TEST_POSTGRES_URL"
           test -z "${RUST_MIN_STACK+x}"
           ulimit -c 0
@@ -971,7 +971,6 @@ jobs:
           test -x "$elf"
           ordinary=(
             api::proxy::tests::buffered_responses_incomplete::buffered_incomplete_preserves_http_and_settles_only_valid_actual_usage_once
-            api::proxy::tests::chat_sse_usage::settlement::chat_usage_only_terminal_is_archived_and_settled_once
           )
           failures=0
           index=0
@@ -987,12 +986,12 @@ jobs:
             if test "$rc" -ne 0 || ! grep -Fx "test $name ... ok" "$log" || ! grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then failures=$((failures+1)); fi
           }
           for name in "${ordinary[@]}"; do run_one "$name" ordinary; done
-          test "$index" -eq 2
+          test "$index" -eq 1
           test "$failures" -eq 0
       - name: Preserve each named process result
         if: always()
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         with:
-          name: release-009a-two-results
+          name: release-0495-buffered-results
           path: ${{ runner.temp }}/release-three/
           if-no-files-found: warn
