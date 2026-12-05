@@ -981,6 +981,14 @@ jobs:
           echo '69fd061eb91cd089f98320ce4710f228789f1dd7134785ae7711114135bc8ede  plugin.wasm' | sha256sum -c -
           test -n "$MTC_TEST_POSTGRES_URL"
           curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE incremental_delivery_acceptance'
+      - name: Ensure the diagnostic debugger is available
+        run: |
+          set -euo pipefail
+          if ! command -v gdb; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends gdb
+          fi
+          gdb --version
       - name: Compile the original libtest and capture bounded symbolic frames
         run: |
           set -euo pipefail
