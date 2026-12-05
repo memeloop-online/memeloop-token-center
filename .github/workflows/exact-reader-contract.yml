@@ -981,34 +981,51 @@ jobs:
           echo '69fd061eb91cd089f98320ce4710f228789f1dd7134785ae7711114135bc8ede  plugin.wasm' | sha256sum -c -
           test -n "$MTC_TEST_POSTGRES_URL"
           curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE incremental_delivery_acceptance'
-      - name: Verify five reviewed fixture contracts on the exact source
+      - name: Compile one libtest and collect six remaining contracts independently
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = 0590062ecc6d451505663d27567f0d8733d0e1d3
           test "$(git rev-parse 'HEAD^{tree}')" = 65c18df87b8de7b0e05e0abbca124c604736abdd
-          selectors=(
-            api::proxy::buffered_carrier::tests::object_capture_replays_large_body_under_pressure_with_one_upstream_pass
-            api::proxy::buffered_carrier::tests::cancelled_conversion_wait_releases_capture_without_repolling_upstream
-            api::proxy::tests::buffered_responses_incomplete::buffered_incomplete_preserves_http_and_settles_only_valid_actual_usage_once
+          export MTC_SOONEST_RESET_PACKAGE="$RUNNER_TEMP/host-plugin-fixtures/mtc-soonest-reset"
+          test -n "$MTC_TEST_POSTGRES_URL"
+          test -z "${RUST_MIN_STACK+x}"
+          ulimit -c 0
+          evidence="$RUNNER_TEMP/release-six"
+          mkdir -p "$evidence"
+          cargo test --locked --all-features --lib --no-run --message-format=json > "$evidence/build.jsonl"
+          elf=$(python3 -c 'import json,sys; rows=[json.loads(x) for x in open(sys.argv[1])]; paths={x["executable"] for x in rows if x.get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and "lib" in x.get("target",{}).get("kind",[])}; assert len(paths)==1, "expected one libtest executable"; print(paths.pop())' "$evidence/build.jsonl")
+          test -x "$elf"
+          ordinary=(
             api::proxy::tests::chat_sse_usage::settlement::chat_usage_only_terminal_is_archived_and_settled_once
             api::proxy::tests::group_routing::gateway_component_without_configured_strategy_dispatches_healthy_account
           )
-          log="$RUNNER_TEMP/release-five.log"
-          cargo test --locked --all-features --lib --color never -- --exact "${selectors[@]}" --test-threads=1 2>&1 | tee "$log"
-          for name in "${selectors[@]}"; do grep -Fx "test $name ... ok" "$log"; done
-          grep -E '^test result: ok\. 5 passed; 0 failed; 0 ignored;' "$log"
-      - name: Verify four existing ignored contracts on the same libtest build
-        run: |
-          set -euo pipefail
-          export MTC_SOONEST_RESET_PACKAGE="$RUNNER_TEMP/host-plugin-fixtures/mtc-soonest-reset"
-          selectors=(
+          ignored=(
             api::proxy::tests::soonest_reset::soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_health
             db::request_history::tests::delivery_acceptance_tests::incremental_delivery_real_services_session_takeover_and_recovery
             db::history_immutable_outbox::event_capture::tests::postgres_history_off_locked_export_does_not_stop_independent_sse_commits
             db::history_immutable_outbox::event_capture::tests::postgres_slow_event_preparation_preserves_cursor_progress_originals_and_rollback
           )
-          test -n "$MTC_TEST_POSTGRES_URL"
-          log="$RUNNER_TEMP/release-ignored-four.log"
-          cargo test --locked --all-features --lib --color never -- --ignored --exact "${selectors[@]}" --test-threads=1 2>&1 | tee "$log"
-          for name in "${selectors[@]}"; do grep -Fx "test $name ... ok" "$log"; done
-          grep -E '^test result: ok\. 4 passed; 0 failed; 0 ignored;' "$log"
+          failures=0
+          index=0
+          run_one() {
+            local name="$1" mode="$2" rc=0
+            index=$((index+1))
+            local log="$evidence/case-$index.log"
+            local args=(--exact "$name" --test-threads=1)
+            if test "$mode" = ignored; then args+=(--ignored); fi
+            "$elf" "${args[@]}" > "$log" 2>&1 || rc=$?
+            cat "$log"
+            printf 'case=%s mode=%s exit_code=%s\n' "$name" "$mode" "$rc" | tee -a "$evidence/exit-codes.txt"
+            if test "$rc" -ne 0 || ! grep -Fx "test $name ... ok" "$log" || ! grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"; then failures=$((failures+1)); fi
+          }
+          for name in "${ordinary[@]}"; do run_one "$name" ordinary; done
+          for name in "${ignored[@]}"; do run_one "$name" ignored; done
+          test "$index" -eq 6
+          test "$failures" -eq 0
+      - name: Preserve each named process result
+        if: always()
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: release-059-six-results
+          path: ${{ runner.temp }}/release-six/
+          if-no-files-found: warn
