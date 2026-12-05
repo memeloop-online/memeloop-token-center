@@ -121,7 +121,13 @@ test('an installed runtime module renders without rebuilding MTC and failures st
       if (url.pathname === '/internal/v1/upstreams') return route.fulfill({ json: [] });
       return route.fulfill({ json: [] });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-plugin-component.html`);
+    const origin = `http://127.0.0.1:${address.port}`;
+    const [loginMode] = await Promise.all([
+      page.waitForResponse(response => response.url() === `${origin}/ui-assets/operator-login-mode` && response.request().method() === 'GET'),
+      page.goto(`${origin}/e2e/fixtures/operator-plugin-component.html`),
+    ]);
+    assert.equal(loginMode.status(), 200);
+    assert.deepEqual(await loginMode.json(), { unified: false });
     await page.getByTestId('trusted-plugin-workspace').getByText('ready', { exact: true }).waitFor();
     assert.deepEqual(dataCalls, [{ tenant: 'alpha', authorization: 'Bearer mts_component_fixture' }]);
     await page.getByRole('button', { name: 'Refresh host view 0' }).click();

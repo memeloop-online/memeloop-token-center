@@ -42,7 +42,13 @@ test('real Operator route authenticates projection reads and discards prior tena
       }
       return route.fulfill({ json: [] });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-plugin-projection.html`);
+    const origin = `http://127.0.0.1:${address.port}`;
+    const [loginMode] = await Promise.all([
+      page.waitForResponse(response => response.url() === `${origin}/ui-assets/operator-login-mode` && response.request().method() === 'GET'),
+      page.goto(`${origin}/e2e/fixtures/operator-plugin-projection.html`),
+    ]);
+    assert.equal(loginMode.status(), 200);
+    assert.deepEqual(await loginMode.json(), { unified: false });
     await page.getByText('alpha-private-42', { exact: true }).waitFor();
     await page.getByText('Showing degraded plugin data.', { exact: true }).waitFor();
     assert.equal(await page.locator('.plugin-contribution-page .plugin-ui-slot').count(), 1);
