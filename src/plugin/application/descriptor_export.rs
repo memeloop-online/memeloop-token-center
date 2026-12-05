@@ -41,6 +41,12 @@ struct ExportCompilation {
     _slot: OwnedSemaphorePermit,
 }
 
+struct FinalDirectoryVerification {
+    previous: DescriptorDirectories,
+    #[cfg(all(test, target_os = "linux"))]
+    checkpoint: std::path::PathBuf,
+}
+
 impl ExportCompilation {
     fn try_reserve(slots: &Arc<Semaphore>, retention: &Arc<Semaphore>) -> Option<Self> {
         Some(Self {
@@ -118,13 +124,22 @@ impl ApplicationPlugins {
         let mut inventories = BTreeMap::new();
         let mut directory_evidence = DescriptorDirectories::default();
         let mut compilation = ExportCompilation::try_reserve(&REUSE_SLOTS, &RETENTION_BUDGET);
-        for (inventory_id, source) in &inventory {
+        let mut remaining = inventory.iter().peekable();
+        while let Some((inventory_id, source)) = remaining.next() {
             validate_inventory_id(inventory_id)?;
+            let final_inventory = remaining.peek().is_none();
+            let final_verification = final_inventory.then(|| FinalDirectoryVerification {
+                previous: std::mem::take(&mut directory_evidence),
+                #[cfg(all(test, target_os = "linux"))]
+                checkpoint: destination_root.to_owned(),
+            });
             let (runtime, next_compilation, directories) = self
-                .load_export_inventory_checked(source, compilation)
+                .load_export_inventory_checked(source, compilation, final_verification)
                 .await?;
             compilation = next_compilation;
-            directory_evidence.extend(directories);
+            if !final_inventory {
+                directory_evidence.extend(directories);
+            }
             let mut providers = ProviderCatalog::builtins();
             providers.extend(runtime.provider_types())?;
             let identity_digest = plugin_configuration_schema_digest(&serde_json::json!({
@@ -168,18 +183,6 @@ impl ApplicationPlugins {
             inventories,
         };
         let descriptor_digest = descriptor.digest()?;
-        if !directory_evidence.is_empty() {
-            #[cfg(all(test, target_os = "linux"))]
-            let checkpoint = destination_root.to_owned();
-            run_export_worker(move |_, _| {
-                #[cfg(all(test, target_os = "linux"))]
-                crate::plugin::descriptor_assets::test_hooks::path_checkpoint(&checkpoint);
-                directory_evidence
-                    .verify()
-                    .map_err(|_| AppError::Conflict("plugin export authority changed".into()))
-            })
-            .await?;
-        }
         // Compare authority after every potentially queued directory check.
         let current_inventory = self.read_export_inventory().await?;
         if serde_json::to_value(&inventory)
@@ -246,7 +249,7 @@ impl ApplicationPlugins {
         entry: &PreinstalledInventory,
         compilation: Option<ExportCompilation>,
     ) -> Result<(PluginRuntime, Option<ExportCompilation>), AppError> {
-        self.load_export_inventory_checked(entry, compilation)
+        self.load_export_inventory_checked(entry, compilation, None)
             .await
             .map(|(runtime, compilation, _)| (runtime, compilation))
     }
@@ -255,6 +258,7 @@ impl ApplicationPlugins {
         &self,
         entry: &PreinstalledInventory,
         mut compilation: Option<ExportCompilation>,
+        final_verification: Option<FinalDirectoryVerification>,
     ) -> Result<
         (
             PluginRuntime,
@@ -298,6 +302,8 @@ impl ApplicationPlugins {
             };
             let previous = compiler.as_ref().map(|compiler| compiler.stats);
             let mut directories = DescriptorDirectories::default();
+            let mut final_directory_verify_ms = 0;
+            let mut final_directory_stamp_count = 0;
             let runtime = (|| {
                 let metadata = std::fs::symlink_metadata(&entry.root)
                     .map_err(|_| AppError::internal("descriptor_export_load_export_inventory_3"))?;
@@ -308,7 +314,28 @@ impl ApplicationPlugins {
                 let runtime = PluginRuntime::load_for_descriptor(root, db, compiler, &mut directories)
                     .map_err(|_| AppError::Forbidden)?;
                 lifecycle::validate_grants(&runtime, &entry.grants)?;
-                directories.verify()?;
+                if let Some(final_verification) = &final_verification {
+                    // Reuse the last inventory's permit and absolute deadline;
+                    // there is no separate directory-only admission or wait.
+                    let started = Instant::now();
+                    final_directory_stamp_count = directories.len() + final_verification.previous.len();
+                    let verified = (|| {
+                        #[cfg(all(test, target_os = "linux"))]
+                        if final_directory_stamp_count != 0 {
+                            crate::plugin::descriptor_assets::test_hooks::path_checkpoint(
+                                &final_verification.checkpoint,
+                            );
+                        }
+                        directories.verify()?;
+                        final_verification.previous.verify().map_err(|_| {
+                            AppError::Conflict("plugin export authority changed".into())
+                        })
+                    })();
+                    final_directory_verify_ms = started.elapsed().as_millis() as u64;
+                    verified?;
+                } else {
+                    directories.verify()?;
+                }
                 Ok(runtime)
             })();
             let stats = compilation
@@ -332,21 +359,16 @@ impl ApplicationPlugins {
                 compiled_components = ?stats.map(|(_, compiled, _)| compiled),
                 reused_components = ?stats.map(|(_, _, reused)| reused),
                 reuse_context = compilation.is_some(),
-                pinned_asset_reads = !directories.is_empty(),
+                pinned_asset_reads = directories.len() != 0,
+                final_inventory = final_verification.is_some(),
+                final_directory_verify_ms,
+                final_directory_stamp_count,
                 verified = runtime.is_ok(),
                 "plugin descriptor export inventory load"
             );
             runtime.map(|runtime| (runtime, compilation, directories))
         }).await
     }
-}
-
-async fn run_export_worker<T: Send + 'static>(
-    work: impl FnOnce(u64, Instant) -> Result<T, AppError> + Send + 'static,
-) -> Result<T, AppError> {
-    let admission_started = Instant::now();
-    let permit = admit_export_worker(admission_started).await?;
-    run_admitted_export_worker(permit, admission_started, work).await
 }
 
 async fn admit_export_worker(admission_started: Instant) -> Result<OwnedSemaphorePermit, AppError> {

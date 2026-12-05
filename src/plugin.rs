@@ -696,14 +696,14 @@ struct DescriptorDirectories {
 
 impl DescriptorDirectories {
     #[cfg(feature = "experimental-plugin-revisions")]
-    fn is_empty(&self) -> bool {
+    fn len(&self) -> usize {
         #[cfg(target_os = "linux")]
         {
-            self.stamps.is_empty()
+            self.stamps.len()
         }
         #[cfg(not(target_os = "linux"))]
         {
-            true
+            0
         }
     }
 
