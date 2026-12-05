@@ -1,0 +1,137 @@
+diff --git a/src/db/mod.rs b/src/db/mod.rs
+--- a/src/db/mod.rs
++++ b/src/db/mod.rs
+@@ -711,6 +711,22 @@
+         } else {
+             pool_options = pool_options.test_before_acquire(false);
+             let application_name = postgres_application_name("mtc-serve");
++            #[cfg(test)]
++            let application_name = if database_url.contains("application_name=mtc-history-cohort-") {
++                url::Url::parse(database_url)
++                    .ok()
++                    .and_then(|url| {
++                        url.query_pairs()
++                            .find(|(key, value)| {
++                                key.as_ref() == "application_name"
++                                    && value.starts_with("mtc-history-cohort-")
++                            })
++                            .map(|(_, value)| value.into_owned())
++                    })
++                    .unwrap_or(application_name)
++            } else {
++                application_name
++            };
+             pool_options = pool_options.after_connect(move |connection, _metadata| {
+                 let application_name = application_name.clone();
+                 let mut initialization = initialization_diagnostics.initializing();
+diff --git a/src/db/history_source_snapshot.rs b/src/db/history_source_snapshot.rs
+--- a/src/db/history_source_snapshot.rs
++++ b/src/db/history_source_snapshot.rs
+@@ -832,28 +832,48 @@
+     #[tokio::test]
+     #[ignore = "existing CI supplies the real PostgreSQL service"]
+     async fn request_history_real_services_acceptance_source_snapshot_barrier_order() {
++        use futures_util::FutureExt;
++
++        fn named(mut url: url::Url, name: &str) -> url::Url {
++            url.query_pairs_mut().append_pair("application_name", name);
++            url
++        }
++
+         let postgres = std::env::var("MTC_TEST_POSTGRES_URL").expect("PostgreSQL acceptance URL");
+-        let admin = sqlx::PgPool::connect(&postgres).await.unwrap();
++        let mut isolated = url::Url::parse(&postgres).unwrap();
++        let admin = sqlx::PgPool::connect(
++            named(isolated.clone(), "mtc-history-cohort-admin").as_str(),
++        )
++        .await
++        .unwrap();
+         let schema = format!("history_snapshot_{}", Uuid::now_v7().simple());
+         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+             .execute(&admin)
+             .await
+             .unwrap();
+-        let mut isolated = url::Url::parse(&postgres).unwrap();
+         isolated
+             .query_pairs_mut()
+             .append_pair("options", &format!("-csearch_path={schema}"));
+-        let database = Database::connect_with_max(isolated.as_str(), 1)
+-            .await
+-            .unwrap();
++        let database = Database::connect_with_max(
++            named(isolated.clone(), "mtc-history-cohort-coordinator").as_str(),
++            1,
++        )
++        .await
++        .unwrap();
+         database.migrate().await.unwrap();
+         database.history_start().await.unwrap();
+-        let source = Database::connect_with_max(isolated.as_str(), 1)
+-            .await
+-            .unwrap();
+-        let writer = Database::connect_with_max(isolated.as_str(), 1)
+-            .await
+-            .unwrap();
++        let source = Database::connect_with_max(
++            named(isolated.clone(), "mtc-history-cohort-source").as_str(),
++            1,
++        )
++        .await
++        .unwrap();
++        let writer = Database::connect_with_max(
++            named(isolated.clone(), "mtc-history-cohort-writer").as_str(),
++            1,
++        )
++        .await
++        .unwrap();
+         // Deterministically race the successful horizon preflight with a new
+         // activation epoch before either source barrier is acquired.
+         let rejected = database
+@@ -872,7 +892,46 @@
+         // Await the rejected RR socket's queued rollback before inspecting its
+         // virtual transaction; the coordinator must not mistake it for a user.
+         drop(source.pool.acquire().await.unwrap());
+-        assert!(database.history_capture_horizon_ready().await.unwrap());
++        let checked = std::panic::AssertUnwindSafe(async {
++            assert!(database.history_capture_horizon_ready().await.unwrap());
++        })
++        .catch_unwind()
++        .await;
++        if let Err(failure) = checked {
++            // Read the durable failure cohort after the original assertion.
++            // No extra database operation precedes the readiness decision.
++            let trace = sqlx::query_scalar::<_, String>(
++                "SELECT jsonb_build_object('phase', h.phase, 'cohort', COALESCE((
++                    SELECT jsonb_agg(jsonb_build_object(
++                        'pid', p.identity->>'pid',
++                        'backend_start', p.identity->>'backend_start',
++                        'virtualxid', p.identity->>'virtualxid',
++                        'role', CASE
++                            WHEN a.pid IS NULL THEN 'disconnected'
++                            WHEN a.application_name IN (
++                                'mtc-history-cohort-admin', 'mtc-history-cohort-coordinator',
++                                'mtc-history-cohort-source', 'mtc-history-cohort-writer'
++                            ) THEN a.application_name ELSE 'other'
++                        END,
++                        'state_after_assertion', a.state,
++                        'lock_still_granted', l.pid IS NOT NULL
++                    ))
++                    FROM jsonb_array_elements(h.transactions_json::jsonb) AS p(identity)
++                    LEFT JOIN pg_stat_activity a ON a.pid = (p.identity->>'pid')::integer
++                      AND a.backend_start = (p.identity->>'backend_start')::timestamptz
++                    LEFT JOIN pg_locks l ON l.pid = a.pid AND l.locktype = 'virtualxid'
++                      AND l.mode = 'ExclusiveLock' AND l.granted
++                      AND l.virtualxid::text = p.identity->>'virtualxid'
++                ), '[]'::jsonb))::text FROM request_history_activation h WHERE h.id = 1",
++            )
++            .fetch_one(&database.pool)
++            .await;
++            match trace {
++                Ok(trace) => eprintln!("HISTORY_HORIZON_COHORT {trace}"),
++                Err(_) => eprintln!("HISTORY_HORIZON_COHORT unavailable"),
++            }
++            std::panic::resume_unwind(failure);
++        }
+         // The next preflight naturally drains that cohort. A second activation
+         // in the backfill gap must also fail before reading a source or cursor.
+         let rejected = database
