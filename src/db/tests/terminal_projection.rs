@@ -1964,3 +1964,113 @@ async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recover
     db.close().await;
     isolated.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires CI PostgreSQL"]
+async fn postgres_generation_admission_and_preparation_failure_commit_under_sse_cursor() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let mut db = Database::connect_with_max(fixture.url(), 6).await.unwrap();
+    db.migrate().await.unwrap();
+    sqlx::raw_sql(include_str!(
+        "../requests/operational_terminal/tests/staged_event_obligation.sql"
+    ))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (key, _, _) = admitted(&db, false).await;
+    let tenant: String = sqlx::query_scalar("SELECT external_id FROM tenants WHERE id=$1")
+        .bind(key.tenant_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let upstream = db
+        .create_upstream_account(
+            CreateUpstreamAccountInput {
+                tenant_external_id: tenant,
+                name: "generation-events".into(),
+                driver: "comfyui".into(),
+                config: serde_json::json!({"base_url": "http://127.0.0.1:1"}),
+                credential: UpstreamCredential::None,
+                oauth_session_id: None,
+                oauth_driver: None,
+                oauth_refresh_url: None,
+            },
+            b"generation event acceptance test pepper",
+        )
+        .await
+        .unwrap();
+    let price = db
+        .upsert_generation_price("generation-events", "USD", "job", Decimal::ONE)
+        .await
+        .unwrap();
+    db.deferred_operational_events_test = (true, true);
+    let mut gate = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+        .bind(0x4d54_4345_i32)
+        .bind(1_i32)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let id = Uuid::now_v7();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let started = db
+            .start_generation_job(
+                StartGenerationJobInput {
+                    routing_snapshot: None,
+                    job_id: id,
+                    key: key.clone(),
+                    model_route_id: Uuid::now_v7(),
+                    upstream_account_id: upstream.id,
+                    reservation_price: price.reservation_price().unwrap(),
+                    public_model: "generation-events".into(),
+                    upstream_model: "workflow".into(),
+                    driver: "comfyui".into(),
+                    request_hash: "a".repeat(64),
+                    estimated_units: 1,
+                    billing_unit: price.billing_unit.clone(),
+                    micros_per_unit: price.micros_per_unit,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(started, CreateGenerationJobResult::Created(_)));
+        let failed = db
+            .fail_generation_job_preparation(key.key_id, id, "generation_archive_failed")
+            .await
+            .unwrap();
+        assert_eq!(failed.status, "failed");
+        db.publish_pending_proxy_started_events().await.unwrap();
+    })
+    .await
+    .expect("generation admission, failure and drain must not wait on the SSE cursor");
+    let event_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id=$1")
+            .bind(id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(event_count, 0);
+    gate.rollback().await.unwrap();
+    for _ in 0..2 {
+        db.publish_pending_proxy_started_events().await.unwrap();
+    }
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
+    )
+    .bind(id.to_string())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, ["started", "finished"]);
+    let pending: Option<String> =
+        sqlx::query_scalar("SELECT request_event_envelope_json FROM generation_jobs WHERE id=$1")
+            .bind(id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(pending.is_none());
+    db.close().await;
+    fixture.cleanup().await;
+}
