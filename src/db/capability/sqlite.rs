@@ -262,7 +262,12 @@ mod tests {
     #[tokio::test]
     async fn sqlite_runtime_accepts_only_exact_optional_historical_114() {
         use crate::db::migrations::forward_114;
-        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("forward-114-runtime.db").display()
+        );
+        let db = Database::connect(&url).await.unwrap();
         db.migrate().await.unwrap();
         sqlx::query("INSERT INTO schema_migrations (version,name,applied_at) VALUES ($1,$2,0)")
             .bind(forward_114::VERSION)
