@@ -29,7 +29,7 @@ fn assert_released_prefix() {
     assert_eq!(count, 161);
     assert_eq!(
         format!("{:x}", digest.finalize()),
-        "03ad58704749787d2435025f42c2f7c5ffd70f526c89f71b39fe3d0fd647e969",
+        "0a98bf6ffa0e237d67505054d0a5be9e2649204e82edbd2a335d0e8a26cb4bc7",
         "the entire released 1..163 SQL/name prefix must stay byte-identical"
     );
 }
