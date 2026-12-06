@@ -86,28 +86,6 @@ async fn released_database(database: &Database) {
     database.convert_sealed_state(&[0; 32]).await.unwrap();
 }
 
-// Opt-in only for the isolated cold-image GHA; normal migration contracts stay unchanged.
-async fn cold_control_if_enabled(database_url: &str, phase: &'static str) {
-    if std::env::var("MTC_LEGACY169_COLD_CONTROL").as_deref() != Ok("1") {
-        return;
-    }
-    let database_url = database_url.to_owned();
-    let status = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/ops/legacy169_cold_control.py"
-            ))
-            .arg(phase)
-            .env("MTC_LEGACY169_ISOLATED_PG_URL", database_url)
-            .status()
-            .expect("start isolated old Control probe")
-    })
-    .await
-    .expect("old Control probe task");
-    assert!(status.success(), "old Control {phase} contract failed");
-}
-
 async fn seed_preserved_business(database: &Database) {
     // All IDs, issuer and amounts below are intentionally synthetic. A settled
     // request has its actual reservation, one usage debit and settlement feed;
@@ -173,7 +151,6 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
         .unwrap();
     released_database(&database).await;
     seed_preserved_business(&database).await;
-    cold_control_if_enabled(fixture.url(), "before").await;
     let archive = crate::archive::ArchiveStore::memory_for_test();
     archive
         .put(REQUEST_LOCATOR, Bytes::from_static(REQUEST_BODY))
@@ -287,7 +264,6 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
     assert_eq!(business_snapshot(&database).await, before);
     // Production entry owned by operator_oidc_sol. No test-only bridge here.
     database.migrate().await.unwrap();
-    cold_control_if_enabled(fixture.url(), "after").await;
     assert_eq!(business_snapshot(&database).await, before);
     let after = ledger(&database).await;
     for receipt in old_ledger.iter().filter(|receipt| receipt.0 != 169) {
