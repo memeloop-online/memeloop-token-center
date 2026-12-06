@@ -139,6 +139,14 @@ impl Persistence {
     }
 
     #[cfg(test)]
+    pub(crate) fn hold_all_jobs_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.jobs
+            .clone()
+            .try_acquire_many_owned(JOBS as u32)
+            .expect("drained persistence fixture has its full job capacity")
+    }
+
+    #[cfg(test)]
     pub(crate) fn pending_archives_for_test(&self) -> u64 {
         self.archives.load(Ordering::Acquire)
     }
