@@ -1529,6 +1529,48 @@ async fn archive_session_body_with_lease(
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static SOURCE_IDENTITY_TRACE: ();
+}
+
+#[cfg(test)]
+pub(crate) fn trace_source_identity_for_test<F: Future>(
+    future: F,
+) -> impl Future<Output = F::Output> {
+    SOURCE_IDENTITY_TRACE.scope((), future)
+}
+
+// Compile to the original await in production; test output contains static
+// stages and the existing safe error category, never request/object values.
+macro_rules! source_identity_await {
+    ($stage:literal, $future:expr) => {{
+        #[cfg(not(test))]
+        {
+            $future.await
+        }
+        #[cfg(test)]
+        {
+            let enabled = SOURCE_IDENTITY_TRACE.try_with(|()| ()).is_ok();
+            if enabled {
+                eprintln!("source_identity stage={} outcome=entered", $stage);
+            }
+            let result = $future.await;
+            if enabled {
+                match &result {
+                    Ok(_) => eprintln!("source_identity stage={} outcome=completed", $stage),
+                    Err(error) => eprintln!(
+                        "source_identity stage={} outcome=error category={}",
+                        $stage,
+                        error.diagnostic_category()
+                    ),
+                }
+            }
+            result
+        }
+    }};
+}
+
 async fn archive_session_body_with_result(
     state: &AppState,
     lease_owner: Uuid,
@@ -1537,8 +1579,10 @@ async fn archive_session_body_with_result(
 ) -> Result<bool, AppError> {
     tracing::debug!(%request_id, %lease_owner, stage = "context_start", "conversation projection stage");
     let (tenant_id, hints, response_complete) =
-        state.db.conversation_object_context(request_id).await?;
-    let Some(mut locators) = state.db.session_body_locators(request_id).await? else {
+        source_identity_await!("context", state.db.conversation_object_context(request_id))?;
+    let Some(mut locators) =
+        source_identity_await!("locators", state.db.session_body_locators(request_id))?
+    else {
         return skip_session_body(
             state,
             lease_owner,
@@ -1555,24 +1599,22 @@ async fn archive_session_body_with_result(
         .raw_capture_reference(tenant_id, request_id, "response")
         .await?
     {
-        if !state
-            .db
-            .renew_session_body_archive(lease_owner, request_id)
-            .await?
-        {
+        if !source_identity_await!(
+            "response_renew",
+            state.db.renew_session_body_archive(lease_owner, request_id)
+        )? {
             return Ok(false);
         }
-        if !state
-            .db
-            .bind_raw_capture_for_projection(
+        if !source_identity_await!(
+            "response_bind",
+            state.db.bind_raw_capture_for_projection(
                 tenant_id,
                 request_id,
                 "response",
                 &response,
                 lease_owner,
             )
-            .await?
-        {
+        )? {
             return Ok(false);
         }
         locators.response = Some(response.object_locator);
@@ -1591,24 +1633,22 @@ async fn archive_session_body_with_result(
         .raw_capture_reference(tenant_id, request_id, "request")
         .await?
     {
-        if !state
-            .db
-            .renew_session_body_archive(lease_owner, request_id)
-            .await?
-        {
+        if !source_identity_await!(
+            "request_renew",
+            state.db.renew_session_body_archive(lease_owner, request_id)
+        )? {
             return Ok(false);
         }
-        if !state
-            .db
-            .bind_raw_capture_for_projection(
+        if !source_identity_await!(
+            "request_bind",
+            state.db.bind_raw_capture_for_projection(
                 tenant_id,
                 request_id,
                 "request",
                 &request,
                 lease_owner,
             )
-            .await?
-        {
+        )? {
             return Ok(false);
         }
         locators.request = request.object_locator;
@@ -1641,9 +1681,9 @@ async fn archive_session_body_with_result(
         .await;
     }
     tracing::debug!(%request_id, %lease_owner, stage = "source_stream_start", "conversation projection stage");
-    let prepared = state
-        .archive
-        .prepare_session_body_streamed(
+    let prepared = source_identity_await!(
+        "prepare_source",
+        state.archive.prepare_session_body_streamed(
             tenant_id,
             request_id,
             hints,
@@ -1654,7 +1694,7 @@ async fn archive_session_body_with_result(
                 .filter(|locator| !missing_raw_document(locator)),
             response_complete,
         )
-        .await;
+    );
     tracing::debug!(%request_id, %lease_owner, succeeded = prepared.is_ok(), stage = "source_stream_done", "conversation projection stage");
     let prepared = match prepared {
         Ok(Some(prepared)) => prepared,
@@ -1718,26 +1758,32 @@ async fn archive_session_body_with_result(
     if let Some(identity) = locators.source_identity
         && !locators.source_recorded
     {
-        state
-            .db
-            .record_request_source(
+        source_identity_await!(
+            "record_source",
+            state.db.record_request_source(
                 identity,
                 &locators.request,
                 prepared.request_size,
                 prepared.request_digest,
                 true,
             )
-            .await?;
+        )?;
     }
     for side in ["request", "response"] {
         if let Some(object) = state
             .archive
             .raw_capture_reference(tenant_id, request_id, side)
             .await?
-            && !state
-                .db
-                .bind_raw_capture_for_projection(tenant_id, request_id, side, &object, lease_owner)
-                .await?
+            && !source_identity_await!(
+                "prepared_root_bind",
+                state.db.bind_raw_capture_for_projection(
+                    tenant_id,
+                    request_id,
+                    side,
+                    &object,
+                    lease_owner
+                )
+            )?
         {
             return Ok(false);
         }
@@ -1750,26 +1796,35 @@ async fn archive_session_body_with_result(
         coverage_complete,
         ..
     } = prepared;
-    if !state
-        .db
-        .prepare_archived_session_body_archive(lease_owner, request_id, atoms, &nodes, &media)
-        .await?
-    {
+    if !source_identity_await!(
+        "prepare_metadata",
+        state.db.prepare_archived_session_body_archive(
+            lease_owner,
+            request_id,
+            atoms,
+            &nodes,
+            &media
+        )
+    )? {
         return Ok(false);
     }
     if coverage_complete
-        && !state
-            .db
-            .retain_semantic_coverage_obligation(lease_owner, request_id, &publication)
-            .await?
+        && !source_identity_await!(
+            "retain_coverage",
+            state
+                .db
+                .retain_semantic_coverage_obligation(lease_owner, request_id, &publication)
+        )?
     {
         return Ok(false);
     }
     tracing::debug!(%request_id, %lease_owner, stage = "semantic_projection_start", "conversation projection stage");
-    let result = state
-        .db
-        .project_claimed_conversation_projection_task(lease_owner, request_id)
-        .await;
+    let result = source_identity_await!(
+        "commit_projection",
+        state
+            .db
+            .project_claimed_conversation_projection_task(lease_owner, request_id)
+    );
     tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), stage = "semantic_projection_done", "conversation projection stage");
     let projected = result?;
     #[cfg(test)]
@@ -1782,11 +1837,13 @@ async fn archive_session_body_with_result(
         && coverage_complete
         && let Some(head) = nodes.last()
     {
-        let binding = state
-            .db
-            .semantic_archive_binding(tenant_id, request_id, &head.node_hash)
-            .await?
-            .ok_or_else(|| AppError::storage("semantic_sql_binding_not_committed"))?;
+        let binding = source_identity_await!(
+            "verify_committed_binding",
+            state
+                .db
+                .semantic_archive_binding(tenant_id, request_id, &head.node_hash)
+        )?
+        .ok_or_else(|| AppError::storage("semantic_sql_binding_not_committed"))?;
         state
             .archive
             .confirm_semantic_coverage(&publication, &binding)
