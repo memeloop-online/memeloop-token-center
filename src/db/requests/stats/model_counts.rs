@@ -534,7 +534,12 @@ mod tests {
         sqlx::query("ANALYZE").execute(&pg).await.unwrap();
         for indexed in [false, true] {
             if indexed {
-                sqlx::query("CREATE INDEX model_counts_locator_window ON request_record_locators(created_at,tenant_id,id)").execute(&pg).await.unwrap();
+                sqlx::query(include_str!(
+                    "../../../../migrations/common/0173_request_locator_window.sql"
+                ))
+                .execute(&pg)
+                .await
+                .unwrap();
                 sqlx::query("ANALYZE request_record_locators")
                     .execute(&pg)
                     .await
