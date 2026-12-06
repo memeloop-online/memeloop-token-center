@@ -100,5 +100,27 @@ pub fn requirements_at(role: CapabilityRole, version: i64) -> Vec<RelationOperat
             },
         });
     }
+    if version >= 169 {
+        rows.push(RelationOperations {
+            table: "existing_session_archive_anchors",
+            operations: if matches!(role, CapabilityRole::Maintenance) {
+                &["SELECT", "INSERT"]
+            } else {
+                &["SELECT"]
+            },
+        });
+    }
+    if version >= 170 && matches!(role, CapabilityRole::Control) {
+        rows.push(RelationOperations {
+            table: "operator_identity_links",
+            operations: &["SELECT", "INSERT", "DELETE"],
+        });
+    }
+    if version >= 171 && matches!(role, CapabilityRole::Control) {
+        rows.push(RelationOperations {
+            table: "operator_browser_sessions",
+            operations: &["SELECT", "INSERT", "DELETE"],
+        });
+    }
     rows
 }

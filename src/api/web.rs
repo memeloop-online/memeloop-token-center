@@ -18,6 +18,41 @@ fn representation_cache_control(headers: &HeaderMap, stable: bool) -> &'static s
     }
 }
 
+pub(super) async fn control_index(headers: HeaderMap) -> Response {
+    if operator_host(&headers) {
+        operator_index().await
+    } else {
+        portal_index().await
+    }
+}
+
+fn operator_host(headers: &HeaderMap) -> bool {
+    let Some(origin) = super::operator_identity::operator_origin() else {
+        return false;
+    };
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host) = hosts.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    hosts.next().is_none()
+        && origin.scheme() == "https"
+        && origin.path() == "/"
+        && origin.username().is_empty()
+        && origin.password().is_none()
+        && origin.query().is_none()
+        && origin.fragment().is_none()
+        && url::Url::parse(&format!("https://{host}/"))
+            .ok()
+            .is_some_and(|request| {
+                request.origin() == origin.origin()
+                    && request.path() == "/"
+                    && request.username().is_empty()
+                    && request.password().is_none()
+                    && request.query().is_none()
+                    && request.fragment().is_none()
+            })
+}
+
 pub(super) async fn operator_index() -> Response {
     operator_index_at(web_root()).await
 }

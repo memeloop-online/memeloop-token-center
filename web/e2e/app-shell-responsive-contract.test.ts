@@ -121,7 +121,7 @@ test('portal and operator primitives remain readable from 320px mobile to 2560px
   } finally { await browser.close(); }
 });
 
-test('a rejected lazy route reloads its module graph and recovers instead of staying blank', { timeout: 30_000 }, async (context) => {
+test('a resumed tab recovers its selected route after a lazy module request fails', { timeout: 30_000 }, async (context) => {
   const executablePath = await localChromiumExecutable();
   if (!executablePath) return context.skip('a local Chromium runtime is required for lazy rejection assertions');
   const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0, strictPort: false } });
@@ -130,16 +130,48 @@ test('a rejected lazy route reloads its module graph and recovers instead of sta
   assert.ok(address && typeof address !== 'string');
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
-    const page = await browser.newPage();
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-error-boundary.html`);
+    const browserContext = await browser.newContext();
+    const page = await browserContext.newPage();
+    const fixtureUrl = `http://127.0.0.1:${address.port}/e2e/fixtures/route-error-boundary.html`;
+    const usageUrl = `${fixtureUrl}?view=usage`;
+    const moduleUrl = (url: URL) => url.pathname === '/e2e/fixtures/route-error-recovery.tsx';
+    let unavailable = false;
+    let moduleRequests = 0;
+    await page.route(moduleUrl, route => {
+      moduleRequests++;
+      return unavailable ? route.fulfill({ status: 404 }) : route.continue();
+    });
+
+    await page.goto(fixtureUrl);
+    await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
+    const background = await browserContext.newPage();
+    await background.bringToFront();
+    const lifecycle = await browserContext.newCDPSession(page);
+    await lifecycle.send('Page.setWebLifecycleState', { state: 'frozen' });
+    unavailable = true;
+    assert.equal(moduleRequests, 0, 'the old document has not requested the lazy route module');
+    await lifecycle.send('Page.setWebLifecycleState', { state: 'active' });
+    await page.bringToFront();
+
+    const failedModule = page.waitForResponse(response => moduleUrl(new URL(response.url())));
+    await page.getByRole('button', { name: 'Open usage', exact: true }).click();
+    assert.equal((await failedModule).status(), 404);
+    assert.equal(page.url(), usageUrl);
     const alert = page.getByRole('alert');
-    await alert.waitFor();
-    await page.getByRole('heading', { name: 'This page cannot be displayed' }).waitFor();
-    await page.getByRole('button', { name: 'Refresh page' }).waitFor();
+    await alert.getByRole('heading', { name: 'This page cannot be displayed', exact: true }).waitFor();
     assert.ok((await alert.textContent())?.includes('A page module did not finish loading.'));
-    assert.ok((await page.locator('body').innerText()).trim().length > 0);
-    await page.getByRole('button', { name: 'Try again' }).click();
-    await page.getByRole('heading', { name: 'Recovered route module' }).waitFor();
+    assert.equal(await page.getByRole('heading', { name: 'Recovered route module', exact: true }).count(), 0);
+
+    // The original document cannot reuse the rejected dynamic import. A reload
+    // starts a new document, where the fixture module is available again.
+    unavailable = false;
+    const reloaded = page.waitForResponse(response => response.request().isNavigationRequest() && response.url() === usageUrl);
+    const recoveredModule = page.waitForResponse(response => moduleUrl(new URL(response.url())) && response.ok());
+    await alert.getByRole('button', { name: 'Refresh page', exact: true }).click();
+    assert.equal((await reloaded).ok(), true);
+    await recoveredModule;
+    await page.getByRole('heading', { name: 'Recovered route module', exact: true }).waitFor();
+    assert.equal(page.url(), usageUrl);
     assert.equal(await page.getByRole('alert').count(), 0);
   } finally {
     await browser.close();

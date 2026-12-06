@@ -21,6 +21,60 @@ mod media;
 mod parts;
 mod reader;
 
+struct BoundSession {
+    scope: SessionContextScope,
+    fixed: Option<crate::archive::SemanticPublication>,
+}
+
+impl std::ops::Deref for BoundSession {
+    type Target = SessionContextScope;
+    fn deref(&self) -> &Self::Target {
+        &self.scope
+    }
+}
+
+impl BoundSession {
+    async fn read_page(
+        &self,
+        state: &AppState,
+        revision: u64,
+        page: Option<&CasArchiveObject>,
+    ) -> Result<crate::archive::SemanticViewPage, AppError> {
+        if let Some(p) = &self.fixed {
+            if revision != p.revision {
+                return Err(invalid());
+            }
+            state
+                .archive
+                .read_semantic_page_at_receipt(p, self.leaf.as_deref().ok_or_else(invalid)?, page)
+                .await
+        } else {
+            state
+                .archive
+                .read_semantic_view_page(self.tenant_id, self.request_id, revision, page)
+                .await
+        }
+    }
+    async fn open_atom(
+        &self,
+        state: &AppState,
+        revision: u64,
+        page: Option<&CasArchiveObject>,
+        id: &str,
+    ) -> Result<crate::archive::ArchiveDownload, AppError> {
+        let page = self.read_page(state, revision, page).await?;
+        let instance = page
+            .instances
+            .iter()
+            .find(|i| i.instance_id == id)
+            .ok_or_else(|| AppError::BadRequest("semantic instance is not in this page".into()))?;
+        state
+            .archive
+            .open_semantic_atom(self.tenant_id, instance)
+            .await
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct SemanticViewQuery {
     tenant_external_id: Option<String>,
@@ -129,7 +183,12 @@ async fn page(
     {
         return Err(invalid());
     }
-    let revision = state.db.published_semantic_revision(&scope).await?;
+    let fixed = state.db.existing_session_publication(&scope).await?;
+    let revision = match &fixed {
+        Some(p) => Some(p.revision),
+        None => state.db.published_semantic_revision(&scope).await?,
+    };
+    let scope = BoundSession { scope, fixed };
     let Some(revision) = revision else {
         if query.cursor.is_some()
             || query.atom_cursor.is_some()
@@ -172,15 +231,8 @@ async fn page(
             return Err(invalid());
         }
         let instance = position.instance_id.as_deref().ok_or_else(invalid)?;
-        let download = state
-            .archive
-            .open_semantic_view_atom(
-                scope.tenant_id,
-                scope.request_id,
-                revision,
-                position.page.as_ref(),
-                instance,
-            )
+        let download = scope
+            .open_atom(state, revision, position.page.as_ref(), instance)
             .await?;
         return Ok((
             [
@@ -203,11 +255,9 @@ async fn page(
             "semantic manifest revision changed; refresh this view".into(),
         ));
     }
-    let page = state
-        .archive
-        .read_semantic_view_page(
-            scope.tenant_id,
-            scope.request_id,
+    let page = scope
+        .read_page(
+            state,
             revision,
             continuation.as_ref().and_then(|value| value.page.as_ref()),
         )

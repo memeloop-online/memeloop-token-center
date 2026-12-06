@@ -214,8 +214,9 @@ test('multi-tenant scope exposes tenant CRUD, dependency refusal, authorization 
     const denied = await browser.newPage({ viewport: { width: 1024, height: 720 } });
     await denied.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await denied.goto(fixture(address.port, 'denied'));
-    await denied.getByRole('alert').getByText('Tenant access denied', { exact: true }).waitFor();
-    assert.equal(await denied.getByRole('button', { name: 'Connect', exact: true }).isDisabled(), true);
+    await denied.getByRole('alert').getByText('This account does not have access to the admin center. Ask an administrator for access.', { exact: true }).waitFor();
+    assert.equal(await denied.getByRole('link', { name: 'Sign in', exact: true }).count(), 0);
+    assert.equal(await denied.getByRole('button', { name: 'Sign out', exact: true }).count(), 1);
     assert.equal((await fixtureCalls(denied)).some((call) => call.includes('/internal/v1/tenant-management')), false, 'an unauthorized credential cannot load tenant CRUD');
   } finally {
     await browser.close();

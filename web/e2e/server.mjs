@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
+import { startOidcHttpsFixture } from './support/oidc-https-fixture.mjs';
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repositoryRoot = resolve(webRoot, '..');
@@ -38,6 +39,7 @@ writeFileSync(join(configurablePlugin, 'plugin.json'), JSON.stringify({
   },
 }));
 let application;
+let oidcFixture;
 let stopping = false;
 let stopPromise;
 let comfySequence = 0;
@@ -105,11 +107,30 @@ function databaseContains(needle) {
     .some((entry) => readFileSync(join(testDirectory, entry)).includes(needle));
 }
 
+let oidcOAuthExchanges = 0;
 const upstream = createServer((request, response) => {
   const chunks = [];
   request.on('data', (chunk) => chunks.push(chunk));
   request.on('end', () => {
     const requestUrl = new URL(request.url ?? '/', `http://127.0.0.1:${mockPort}`);
+    if (process.env.MTC_E2E_OIDC_FIXTURE === '1' && requestUrl.pathname.startsWith('/__e2e/oidc-oauth/')) {
+      response.setHeader('content-type', 'application/json');
+      response.setHeader('cache-control', 'no-store');
+      if (request.method === 'GET' && requestUrl.pathname === '/__e2e/oidc-oauth/count') {
+        response.end(JSON.stringify({ exchanges: oidcOAuthExchanges }));
+      } else if (request.method === 'GET' && requestUrl.pathname === '/__e2e/oidc-oauth/poll') {
+        response.end(JSON.stringify({ accessToken: 'synthetic-managed-access-before', refreshToken: 'synthetic-managed-refresh-before', accountId: 'synthetic-managed-account' }));
+      } else if (request.method === 'POST' && requestUrl.pathname === '/__e2e/oidc-oauth/refresh'
+        && request.headers.authorization === 'Bearer synthetic-managed-refresh-before'
+        && Buffer.concat(chunks).toString() === '{}') {
+        oidcOAuthExchanges += 1;
+        response.end(JSON.stringify({ accessToken: 'synthetic-managed-access-after', refreshToken: 'synthetic-managed-refresh-after', accountId: 'synthetic-managed-account' }));
+      } else {
+        response.statusCode = 400;
+        response.end(JSON.stringify({ error: 'invalid_synthetic_oauth_request' }));
+      }
+      return;
+    }
     if (request.method === 'GET' && requestUrl.pathname === '/v1/models') {
       response.writeHead(200, { 'content-type': 'application/json' });
       const filler = Array.from({ length: 205 }, (_, index) => ({ id: `mock-filler-model-${String(index).padStart(3, '0')}` }));
@@ -347,6 +368,7 @@ function stop(exitCode = 0) {
       await waitForApplication(5_000);
     }
     await closingUpstream;
+    await oidcFixture?.close();
     rmSync(testDirectory, { recursive: true, force: true });
     process.exitCode = exitCode;
   })().catch((error) => {
@@ -361,7 +383,13 @@ upstream.on('error', (error) => {
   stop(1);
 });
 
-upstream.listen(mockPort, '127.0.0.1', () => {
+upstream.listen(mockPort, '127.0.0.1', async () => {
+  if (process.env.MTC_E2E_OIDC_FIXTURE === '1') {
+    try {
+      oidcFixture = await startOidcHttpsFixture({ directory: testDirectory, controlPort: Number(listenPort) });
+      process.send?.({ type: 'oidc-fixture', origin: oidcFixture.origin, issuer: oidcFixture.issuer, chromiumHome: oidcFixture.chromiumHome, ca: oidcFixture.ca });
+    } catch { process.stderr.write('synthetic OIDC HTTPS fixture initialization failed (requires openssl and certutil)\n'); await stop(1); return; }
+  }
   process.send?.({ type: 'mock-listening' });
   const prebuiltBinary = process.env.MTC_E2E_BINARY;
   application = spawn(
@@ -373,6 +401,7 @@ upstream.listen(mockPort, '127.0.0.1', () => {
       cwd: repositoryRoot,
       env: {
         ...process.env,
+        ...oidcFixture?.environment,
         MTC_LISTEN: `${listenHost}:${listenPort}`,
         MTC_DATABASE_URL: `sqlite://${join(testDirectory, 'browser.db')}?mode=rwc`,
         MTC_DATABASE_MAX_CONNECTIONS: '2',
