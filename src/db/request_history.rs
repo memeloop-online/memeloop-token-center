@@ -399,6 +399,7 @@ impl Database {
             let pending: i64 = sqlx::query_scalar(
                 "SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM proxy_operational_terminals WHERE finished_event_pending=1)
                  OR EXISTS (SELECT 1 FROM request_record_locators WHERE finished_event_envelope_json IS NOT NULL)
+                 OR EXISTS (SELECT 1 FROM generation_jobs WHERE request_event_envelope_json IS NOT NULL)
                  THEN 1 ELSE 0 END AS BIGINT)",
             )
             .fetch_one(&mut **transaction)
@@ -437,7 +438,8 @@ impl Database {
         )
         .execute(&mut *transaction)
         .await?;
-        self.require_operational_events_drained(&mut transaction).await?;
+        self.require_operational_events_drained(&mut transaction)
+            .await?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             Self::history_mark_activation(&mut transaction).await?;
         }
@@ -1133,7 +1135,8 @@ impl Database {
             .bind(if clickhouse { "clickhouse" } else { "shadow" })
             .execute(&mut *transaction)
             .await?;
-        self.require_operational_events_drained(&mut transaction).await?;
+        self.require_operational_events_drained(&mut transaction)
+            .await?;
         transaction.commit().await?;
         Ok(())
     }

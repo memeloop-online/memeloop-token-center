@@ -29,3 +29,9 @@ ALTER TABLE request_record_locators ADD COLUMN finished_event_envelope_json TEXT
 CREATE INDEX request_record_locators_finished_pending_idx
     ON request_record_locators (created_at, id)
     WHERE finished_event_envelope_json IS NOT NULL;
+
+-- A generation job owns its ordered started/finished capture until publication.
+ALTER TABLE generation_jobs ADD COLUMN request_event_envelope_json TEXT;
+CREATE INDEX generation_jobs_request_event_pending_idx
+    ON generation_jobs (created_at, id)
+    WHERE request_event_envelope_json IS NOT NULL;
