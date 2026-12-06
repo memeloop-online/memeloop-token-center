@@ -1353,7 +1353,9 @@ jobs:
           load: true
           pull: true
           tags: mtc-plugin-installer-contract:${{ github.run_id }}
-          cache-from: type=gha,scope=plugin-installer
+          cache-from: |
+            type=gha,scope=plugin-installer
+            type=gha,scope=service-release-input
           cache-to: type=gha,mode=max,scope=plugin-installer
       - name: Build and exercise the hardened plugin installer image
         if: needs.changes.outputs.plugin_installer == 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
