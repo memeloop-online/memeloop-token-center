@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   web:
-    if: github.repository == 'memeloop-online/memeloop-token-center' && inputs.source_revision == 'd524f7c28747c68d47be588f710149b99d344b6f'
+    if: github.repository == 'memeloop-online/memeloop-token-center' && inputs.source_revision == 'b1aac8c542b7d75a1cf3f23bb58f799e4204459c'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:
@@ -18,12 +18,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: d524f7c28747c68d47be588f710149b99d344b6f
+          ref: b1aac8c542b7d75a1cf3f23bb58f799e4204459c
           persist-credentials: false
       - name: Verify exact OIDC source and tree
         run: |
-          test "$(git rev-parse HEAD)" = d524f7c28747c68d47be588f710149b99d344b6f
-          test "$(git rev-parse 'HEAD^{tree}')" = 20686b9230f2e235e1773975d8c58f5b310fa0fc
+          test "$(git rev-parse HEAD)" = b1aac8c542b7d75a1cf3f23bb58f799e4204459c
+          test "$(git rev-parse 'HEAD^{tree}')" = edb30437d01339744e143a78d791e549e4ed129d
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
