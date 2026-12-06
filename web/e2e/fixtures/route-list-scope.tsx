@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { RequestTable } from '../../src/components';
 import type { RequestView } from '../../src/types';
 import { createRoot } from 'react-dom/client';
@@ -64,12 +64,12 @@ window.fetch = async (input, init) => {
 };
 function ScaleRequests() {
   const [selected, setSelected] = useState('');
-  const rows: RequestView[] = scaleRoutes.map((route, index) => ({
+  const rows = useMemo<RequestView[]>(() => scaleRoutes.map((route, index) => ({
     request_id: route.id, model: route.public_model, created_at: 1_700_000_000_000 + index,
     protocol: 'openai', status_code: 200, duration_ms: 500, first_output_ms: 100, generation_duration_ms: 400,
     input_tokens: index, output_tokens: 20, cost: '0.001', currency: 'USD', error_code: null,
     archive_state: 'bound', usage_basis: 'provider_reported',
-  }));
+  })), []);
   return <><RequestTable requests={rows} onSelect={request => setSelected(request.request_id)} /><output data-table-selection>{selected}</output></>;
 }
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><main style={{ padding: 16 }}><button type="button" data-tooltip-keyboard-anchor>Keyboard traversal anchor</button>{requestMode ? <ScaleRequests /> : <RoutesPage token="mock" tenant="fixture" />}</main></MtcFluentProvider></I18nProvider>);

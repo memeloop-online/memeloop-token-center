@@ -159,6 +159,11 @@ test('large route and request tables retain stable actions with a viewport-sized
           }, { selector: '.model-route-list', expected: id(size - 1) });
           filterMs = performance.now() - filterStarted;
           await page.getByRole('textbox', { name: 'Search model names', exact: true }).fill('');
+          await page.waitForFunction(({ count, baseline }) => {
+            const table = document.querySelector('.model-route-list');
+            return baseline ? table?.querySelectorAll('tbody tr[data-route-id]').length === count : table?.getAttribute('aria-rowcount') === String(count + 1);
+          }, { count: size, baseline });
+          await table.evaluate(element => { element.closest('.table-scroll')!.scrollTop = 0; });
           await table.locator(`[${attribute}="${id(0)}"]`).waitFor();
         }
         if (!baseline) {
@@ -175,6 +180,7 @@ test('large route and request tables retain stable actions with a viewport-sized
           assert.equal(await sortHeader.getAttribute('aria-sort'), 'ascending');
           await sortHeader.getByRole('button').click();
           assert.equal(await sortHeader.getAttribute('aria-sort'), 'descending');
+          await table.evaluate(element => { element.closest('.table-scroll')!.scrollTop = 0; });
           await table.locator(`[${attribute}="${id(size - 1)}"]`).waitFor();
           await last.evaluate(row => row.focus());
           await page.keyboard.press('End');
