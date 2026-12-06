@@ -154,6 +154,8 @@ struct Flow {
     state: String,
     nonce: String,
     verifier: String,
+    #[serde(default)]
+    return_to: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Session {
@@ -165,7 +167,56 @@ struct Session {
     link_id: String,
 }
 
-pub(in crate::api) async fn login(State(state): State<AppState>) -> Result<Response, AppError> {
+#[derive(Deserialize)]
+pub(in crate::api) struct LoginQuery {
+    return_to: Option<String>,
+}
+
+fn operator_return_to(value: &str) -> Option<String> {
+    if value.len() > 4096 || value.contains(['#', '\\']) || value.chars().any(char::is_control) {
+        return None;
+    }
+    let (path, query) = value.split_once('?').unwrap_or((value, ""));
+    if !crate::api::web::OPERATOR_PAGE_PATHS.contains(&path) {
+        return None;
+    }
+    if query.is_empty() {
+        return Some(path.to_owned());
+    }
+    if path != "/proxy-groups" {
+        return None;
+    }
+    let mut account = None;
+    let mut tenant = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        let field = match key.as_ref() {
+            "account" => &mut account,
+            "tenant" => &mut tenant,
+            _ => return None,
+        };
+        if field.is_some()
+            || value.is_empty()
+            || value.len() > 200
+            || value.chars().any(|ch| ch.is_control() || ch == '\u{fffd}')
+        {
+            return None;
+        }
+        *field = Some(value);
+    }
+    let mut context = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in [("account", account), ("tenant", tenant)] {
+        if let Some(value) = value {
+            context.append_pair(key, &value);
+        }
+    }
+    let query = context.finish();
+    (!query.is_empty()).then(|| format!("{path}?{query}"))
+}
+
+pub(in crate::api) async fn login(
+    State(state): State<AppState>,
+    Query(query): Query<LoginQuery>,
+) -> Result<Response, AppError> {
     let config = OidcConfig::configured().ok_or(AppError::NotFound)?;
     start_cleanup(state.db.clone());
     let http = client()?;
@@ -174,6 +225,7 @@ pub(in crate::api) async fn login(State(state): State<AppState>) -> Result<Respo
         state: random()?,
         nonce: random()?,
         verifier: random()?,
+        return_to: query.return_to.as_deref().and_then(operator_return_to),
     };
     let binding = random()?;
     state
@@ -319,7 +371,8 @@ pub(in crate::api) async fn callback(
             (now + SESSION_SECONDS).min(claims.exp),
         )
         .await?;
-    let mut response = Redirect::to("/").into_response();
+    let return_to = flow.return_to.as_deref().and_then(operator_return_to);
+    let mut response = Redirect::to(return_to.as_deref().unwrap_or("/")).into_response();
     set_cookie(&mut response, COOKIE, &token, SESSION_SECONDS, "Strict")?;
     set_cookie(&mut response, FLOW_COOKIE, "", 0, "Lax")?;
     Ok(response)
@@ -771,6 +824,33 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
     }
+    #[test]
+    fn return_to_accepts_only_builtin_routes_and_known_navigation_context() {
+        assert_eq!(operator_return_to("/requests").as_deref(), Some("/requests"));
+        assert_eq!(
+            operator_return_to("/proxy-groups?tenant=team&account=account-1").as_deref(),
+            Some("/proxy-groups?account=account-1&tenant=team")
+        );
+        for rejected in [
+            "/",
+            "//external.example/requests",
+            "https://external.example/requests",
+            r"/\external.example",
+            "/%72equests",
+            "/requests/",
+            "/requests?token=example",
+            "/requests#fragment",
+            "/v1",
+            "/portal",
+            "/operator/auth/login",
+            "/unknown",
+            "/proxy-groups?account=a&account=b",
+            "/proxy-groups?tenant=%0a",
+        ] {
+            assert_eq!(operator_return_to(rejected), None, "{rejected}");
+        }
+    }
+
     #[test]
     fn client_secret_basic_encodes_reserved_characters() {
         assert_eq!(basic_component("id:with space+"), "id%3Awith+space%2B");

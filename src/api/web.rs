@@ -1,5 +1,31 @@
 use super::*;
 
+pub(super) const OPERATOR_PAGE_PATHS: &[&str] = &[
+    "/overview",
+    "/requests",
+    "/sessions",
+    "/usage",
+    "/generations",
+    "/providers",
+    "/proxy-groups",
+    "/routes",
+    "/pricing",
+    "/tenants",
+    "/credentials",
+    "/service-credentials",
+    "/plugins",
+    "/system-settings",
+];
+
+pub(super) async fn operator_page(headers: HeaderMap) -> Response {
+    if operator_host(&headers) {
+        operator_index().await
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+
 pub(super) async fn control_index(headers: HeaderMap) -> Response {
     if operator_host(&headers) {
         operator_index().await
@@ -8,7 +34,7 @@ pub(super) async fn control_index(headers: HeaderMap) -> Response {
     }
 }
 
-fn operator_host(headers: &HeaderMap) -> bool {
+pub(super) fn operator_host(headers: &HeaderMap) -> bool {
     let Some(origin) = super::operator_identity::operator_origin() else {
         return false;
     };

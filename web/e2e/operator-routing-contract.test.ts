@@ -88,3 +88,10 @@ test('route create and edit use the canonical OpenAI Audio protocol', () => {
   assert.match(upstreamModelCombobox, /protocol === 'openai-audio'/);
   assert.doesNotMatch(upstreamModelCombobox, /protocol === 'audio'/);
 });
+
+test('operator deep links and the Control shell use the same built-in slugs', () => {
+  const web = readFileSync(new URL('../../src/api/web.rs', import.meta.url), 'utf8');
+  const paths = /const OPERATOR_PAGE_PATHS: &\[&str\] = &\[([\s\S]*?)\];/.exec(web);
+  assert.ok(paths);
+  assert.deepEqual([...paths[1].matchAll(/"\/([a-z-]+)"/g)].map((match) => match[1]), [...operatorRouteKeys]);
+});
