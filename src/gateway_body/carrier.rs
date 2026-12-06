@@ -453,7 +453,7 @@ impl BodyCarrier {
             hash.update(&chunk);
             if let Some(credit) = credit {
                 let mut retained = source.memory.try_reserve_carrier_retained(chunk.len());
-                if retained.is_none() {
+                if retained.is_none() && background_spill.is_none() {
                     // Replace only pre-existing RAM, with a fixed finite budget.
                     // ACKed payload is not necessarily freed global credit: a
                     // reader or SDK clone may still own the original allocation.
@@ -474,10 +474,29 @@ impl BodyCarrier {
                         }
                     }
                 }
+                let needs_spill = retained.is_none();
                 let length = chunk.len();
                 let bytes = source.leased_bytes(chunk, credit, retained);
                 source.segments.push(Mutex::new(Segment::Ram(bytes)));
                 spill_observation.accepted(length);
+                if needs_spill
+                    && pending_spill.is_none()
+                    && let Some(persistence) = &background_spill
+                {
+                    // The accepted allocation already owns its ingress credit.
+                    // Submit one existing spill without waiting for its PUT ACK;
+                    // later input and EOF keep the same source responsibility.
+                    match source.prepare_offload(None).await {
+                        Ok(Some(attempt)) => {
+                            pending_spill = Some(CaptureSpill::start(attempt, persistence));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            spill::observe_failure(&error);
+                            spill_error = Some(error);
+                        }
+                    }
+                }
                 continue;
             }
             spill_observation.unobserved_segment_transition();
