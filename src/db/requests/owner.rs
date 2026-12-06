@@ -17,6 +17,11 @@ pub(crate) struct ProxyRequestOwner {
     pub(crate) token: Uuid,
 }
 
+pub(super) enum TerminalLockScope {
+    Pending,
+    Any,
+}
+
 impl Database {
     /// Acquire the existing owner CAS without creating a PostgreSQL UPDATE
     /// event. SQLite keeps its first-statement write-lock semantics.
@@ -27,10 +32,9 @@ impl Database {
         tenant_id: Uuid,
         key_id: Uuid,
         reservation_id: Uuid,
-        created_at: Option<i64>,
-        pending_only: bool,
+        (created_at, scope): (Option<i64>, TerminalLockScope),
     ) -> Result<(u64, Option<i64>), AppError> {
-        let pending = if pending_only {
+        let pending = if matches!(scope, TerminalLockScope::Pending) {
             " AND completed_at IS NULL"
         } else {
             ""

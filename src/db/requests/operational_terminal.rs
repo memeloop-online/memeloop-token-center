@@ -142,8 +142,7 @@ impl Database {
                 claim.tenant_id,
                 claim.key_id,
                 claim.reservation_id,
-                Some(created_at),
-                false,
+                (Some(created_at), super::owner::TerminalLockScope::Any),
             )
             .await?;
         if owned != 1 {
