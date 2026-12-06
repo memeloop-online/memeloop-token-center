@@ -99,3 +99,99 @@ test('route list exposes group-only candidate scope and readable models without 
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await server.close(); }
 });
+
+test('large route and request tables retain stable actions with a viewport-sized DOM', { timeout: 180_000 }, async () => {
+  const baseline = process.env.MTC_TABLE_BASELINE === '1';
+  const sizes = (process.env.MTC_TABLE_SCALE_SIZES ?? '1000,10000').split(',').map(Number);
+  assert.ok(sizes.every(size => Number.isSafeInteger(size) && size > 0));
+  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen(); const address = server.httpServer!.address(); assert.ok(address && typeof address !== 'string');
+  const fixturePort = address.port;
+  const browser = await chromium.launch({ headless: true });
+  const results: Array<Record<string, unknown>> = [];
+  const artifacts = fileURLToPath(new URL('../e2e-artifacts/route-list-scale/', import.meta.url));
+  await mkdir(artifacts, { recursive: true });
+  try {
+    for (const kind of ['routes', 'requests'] as const) for (const size of sizes) {
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      const failures: string[] = [];
+      page.on('pageerror', error => failures.push(error.message));
+      await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+      const id = (index: number) => `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`;
+      const attribute = kind === 'routes' ? 'data-route-id' : 'data-request-id';
+      const table = page.locator(kind === 'routes' ? '.model-route-list' : '.request-table');
+      try {
+        await page.goto(`http://127.0.0.1:${fixturePort}/e2e/fixtures/route-list-scope.html?scale=${size}&kind=${kind}`);
+        await table.locator(`[${attribute}="${id(0)}"]`).waitFor();
+        if (!baseline) await page.waitForFunction(({ selector, count }) => document.querySelector(selector)?.getAttribute('aria-rowcount') === String(count + 1), { selector: kind === 'routes' ? '.model-route-list' : '.request-table', count: size });
+        else assert.equal(await table.locator(`tbody tr[${attribute}]`).count(), size);
+        const initial = await page.evaluate(({ selector, attribute }) => {
+          const table = document.querySelector(selector)!;
+          const viewport = table.closest('.table-scroll') as HTMLElement;
+          const rows = [...table.querySelectorAll<HTMLElement>(`tbody tr[${attribute}]`)];
+          const memory = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
+          return { ...window.tableScale, readyMs: performance.now() - window.tableScale.startedAt,
+            mountedRows: rows.length, documentNodes: document.querySelectorAll('*').length,
+            viewportHeight: viewport.clientHeight, mountedHeight: rows.reduce((sum, row) => sum + row.getBoundingClientRect().height, 0),
+            largestRow: rows.reduce((max, row) => Math.max(max, row.getBoundingClientRect().height), 0), heapBytes: memory?.usedJSHeapSize ?? null };
+        }, { selector: kind === 'routes' ? '.model-route-list' : '.request-table', attribute });
+        if (!baseline) {
+          assert.ok(initial.mountedRows < size, 'complete metadata must not mount the complete table');
+          assert.ok(initial.mountedHeight <= initial.viewportHeight * 3 + initial.largestRow * 3, 'resident DOM follows the viewport and measured boundary/focus rows');
+        }
+        assert.equal(initial.pageReads, kind === 'routes' ? Math.floor(size / 100) + 1 : 0);
+        let filterMs: number | null = null;
+        const scrollStarted = performance.now();
+        await table.evaluate(element => { const viewport = element.closest('.table-scroll')!; viewport.scrollTop = viewport.scrollHeight; });
+        const last = table.locator(`[${attribute}="${id(size - 1)}"]`);
+        await last.waitFor();
+        const scrollMs = performance.now() - scrollStarted;
+        if (kind === 'requests') {
+          await last.getByRole('button', { name: /^Open details for / }).click();
+          assert.equal(await page.locator('[data-table-selection]').innerText(), id(size - 1));
+        } else {
+          assert.equal(await last.getByRole('button', { name: 'Edit', exact: true }).isEnabled(), true);
+          const filterStarted = performance.now();
+          await page.getByRole('textbox', { name: 'Search model names', exact: true }).fill(`Scale model ${String(size - 1).padStart(6, '0')}`);
+          await page.waitForFunction(({ selector, expected }) => {
+            const rows = document.querySelectorAll(`${selector} tbody tr[data-route-id]`);
+            return rows.length === 1 && rows[0].getAttribute('data-route-id') === expected;
+          }, { selector: '.model-route-list', expected: id(size - 1) });
+          filterMs = performance.now() - filterStarted;
+          await page.getByRole('textbox', { name: 'Search model names', exact: true }).fill('');
+          await table.locator(`[${attribute}="${id(0)}"]`).waitFor();
+        }
+        if (!baseline) {
+          const modelLabel = kind === 'routes' ? 'Public model' : 'Model';
+          const sortHeader = table.locator('th').filter({ has: page.getByRole('button', { name: modelLabel, exact: true }) });
+          const columnFilter = sortHeader.getByRole('textbox', { name: `Filter: ${modelLabel}`, exact: true });
+          await columnFilter.fill(`Scale model ${String(size - 1).padStart(6, '0')}`);
+          await page.waitForFunction(({ selector, attribute, expected }) => {
+            const rows = document.querySelectorAll(`${selector} tbody tr[${attribute}]`);
+            return rows.length === 1 && rows[0].getAttribute(attribute) === expected;
+          }, { selector: kind === 'routes' ? '.model-route-list' : '.request-table', attribute, expected: id(size - 1) });
+          await columnFilter.fill('');
+          await sortHeader.getByRole('button').click();
+          assert.equal(await sortHeader.getAttribute('aria-sort'), 'ascending');
+          await sortHeader.getByRole('button').click();
+          assert.equal(await sortHeader.getAttribute('aria-sort'), 'descending');
+          await table.locator(`[${attribute}="${id(size - 1)}"]`).waitFor();
+          await last.evaluate(row => row.focus());
+          await page.keyboard.press('End');
+          await page.waitForFunction(({ attribute, expected }) => document.activeElement?.getAttribute(attribute) === expected, { attribute, expected: id(0) });
+          await page.keyboard.press('Home');
+          await page.waitForFunction(({ attribute, expected }) => document.activeElement?.getAttribute(attribute) === expected, { attribute, expected: id(size - 1) });
+        }
+        assert.equal(await page.evaluate(() => window.routeListWrites), 0);
+        assert.deepEqual(failures, []);
+        results.push({ ...initial, kind, size, phase: baseline ? 'baseline' : 'windowed', scrollMs, filterMs });
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(`${artifacts}/${baseline ? 'baseline' : 'windowed'}.json`, JSON.stringify(results, null, 2));
+    await browser.close(); await server.close();
+  }
+});

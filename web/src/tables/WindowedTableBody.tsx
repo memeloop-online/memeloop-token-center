@@ -12,6 +12,7 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
   const [view, setView] = useState({ top: 0, height: typeof window === 'undefined' ? 600 : window.innerHeight * 0.7, bodyTop: 0 });
   const [focused, setFocused] = useState<string>();
   const pendingFocus = useRef<string | undefined>(undefined);
+  const revealed = useRef<string | undefined>(undefined);
   const anchor = useRef<{ key: string; offset: number } | undefined>(undefined);
   const keys = useMemo(() => rows.map(rowKey), [rows, rowKey]);
   const indexes = useMemo(() => new Map(keys.map((key, index) => [key, index])), [keys]);
@@ -91,7 +92,8 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
     setView(current => ({ ...current, top: viewport.scrollTop }));
   };
   useLayoutEffect(() => {
-    if (focusRowKey && indexes.has(focusRowKey)) reveal(indexes.get(focusRowKey)!, true);
+    if (!focusRowKey) { revealed.current = undefined; return; }
+    if (revealed.current !== focusRowKey && indexes.has(focusRowKey)) { revealed.current = focusRowKey; reveal(indexes.get(focusRowKey)!, true); }
   }, [focusRowKey, indexes]);
   useLayoutEffect(() => {
     const index = atOffset(top);
@@ -125,7 +127,5 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
   return <tbody ref={body} onKeyDown={keyboard} onFocusCapture={event => {
     const row = (event.target as HTMLElement).closest<HTMLElement>('tr[data-window-key]');
     if (row) setFocused(row.dataset.windowKey);
-  }} onBlurCapture={event => {
-    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocused(undefined);
   }}>{parts}</tbody>;
 }

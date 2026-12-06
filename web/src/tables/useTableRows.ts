@@ -19,15 +19,15 @@ export function useTableRows<T>(rows: readonly T[], columns: readonly TableColum
       String(column.search?.(row) ?? column.value(row) ?? '').toLocaleLowerCase(locale).includes(filters[column.id].trim().toLocaleLowerCase(locale)))) : rows;
     const column = columns.find(column => column.id === sort?.column);
     if (!column || !sort) return filtered;
-    return [...filtered].sort((left, right) => {
-      const a = column.value(left); const b = column.value(right);
+    return filtered.map(row => ({ row, value: column.value(row), key: keyOf(row) })).sort((left, right) => {
+      const a = left.value; const b = right.value;
       // Missing is never zero, and remains last in either direction.
       const absentA = a == null || (typeof a === 'number' && !Number.isFinite(a));
       const absentB = b == null || (typeof b === 'number' && !Number.isFinite(b));
       if (absentA !== absentB) return absentA ? 1 : -1;
       const order = absentA ? 0 : typeof a === 'number' && typeof b === 'number' ? a - b : collator.compare(String(a), String(b));
-      return order * (sort.direction === 'ascending' ? 1 : -1) || collator.compare(keyOf(left), keyOf(right));
-    });
+      return order * (sort.direction === 'ascending' ? 1 : -1) || collator.compare(left.key, right.key);
+    }).map(entry => entry.row);
   }, [rows, columns, keyOf, locale, filters, sort, collator]);
   return {
     values, filters, sort,
