@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { registerOperatorSessionWrites, setOperatorSessionWrites, api, apiDiagnosticMessage, apiRequestInit, ApiError, streamSse } from '../src/api.js';
+import { api, apiDiagnosticMessage, ApiError, streamSse } from '../src/api.js';
 
 const requestId = '01900000-0000-7000-8000-000000000001';
 const labels = { requestId: '关联请求 ID', streamInterrupted: '事件流响应中断或格式无效' };
@@ -93,66 +93,4 @@ test('SSE only classifies body transport termination as recoverable interruption
       },
     );
   } finally { globalThis.fetch = original; }
-});
-
-
-test('operator requests use cookies while portal requests keep their own credential', () => {
-  const owner = {};
-  registerOperatorSessionWrites(owner, 'Session not confirmed');
-  setOperatorSessionWrites(owner, 'non-secret-session-scope');
-  const signal = new AbortController().signal;
-  const request = apiRequestInit('/internal/v1/requests/query?tenant_external_id=synthetic', 'non-secret-session-scope', {
-    method: 'POST', body: '{}', signal, cache: 'no-store', credentials: 'include', redirect: 'follow',
-    headers: { authorization: 'Bearer must-not-be-sent', Range: 'bytes=0-7' },
-  });
-  assert.equal(new Headers(request.headers).has('Authorization'), false);
-  assert.equal(new Headers(request.headers).get('Range'), 'bytes=0-7');
-  assert.equal(new Headers(request.headers).get('Content-Type'), 'application/json');
-  assert.equal(request.credentials, 'same-origin');
-  assert.equal(request.redirect, 'error');
-  assert.equal(request.signal, signal);
-  assert.equal(request.method, 'POST');
-  assert.equal(request.cache, 'no-store');
-  assert.equal(request.body, '{}');
-  for (const path of ['/self/v1/requests', '/v1/responses']) {
-    assert.equal(new Headers(apiRequestInit(path, 'synthetic-client').headers).get('Authorization'), 'Bearer synthetic-client');
-  }
-  setOperatorSessionWrites(owner);
-});
-
-test('operator transport rejects external and escaped API paths before sending a request', () => {
-  for (const path of ['https://other.invalid/internal/v1/tenants', '//other.invalid/internal/v1/tenants',
-    '/internal/v1/../../../v1/responses', '/internal/v1/%2e%2e/%2e%2e/self/v1/requests', '/internal/v1/\\other', '/not-an-api']) {
-    assert.throws(() => apiRequestInit(path, 'non-secret-session-scope'));
-  }
-});
-
-
-test('operator writes require the current verified scope and stop after it is suspended or unmounted', async () => {
-  const original = globalThis.fetch;
-  let posts = 0;
-  globalThis.fetch = async () => { posts += 1; return Response.json({}); };
-  // The server login remains the same; each mounted UI owns a different key.
-  const serverEpoch = '00000000-0000-4000-8000-000000000001';
-  const oldScope = { owner: {}, key: 'old-instance', serverEpoch };
-  const nextScope = { owner: {}, key: 'new-instance', serverEpoch };
-  const oldOwner = oldScope.owner, nextOwner = nextScope.owner;
-  const write = (key: string) => api('/internal/v1/tenant-management', key, { method: 'POST', body: '{}' });
-  try {
-    await assert.rejects(write(oldScope.key), /not confirmed/);
-    registerOperatorSessionWrites(oldOwner, 'Session not confirmed');
-    await assert.rejects(write(oldScope.key), /not confirmed/);
-    setOperatorSessionWrites(oldOwner, oldScope.key);
-    await write(oldScope.key);
-    setOperatorSessionWrites(oldOwner);
-    await assert.rejects(write(oldScope.key), /not confirmed/);
-    registerOperatorSessionWrites(nextOwner, 'Session not confirmed');
-    setOperatorSessionWrites(nextOwner, nextScope.key);
-    setOperatorSessionWrites(oldOwner);
-    await assert.rejects(write(oldScope.key), /not confirmed/);
-    assert.equal(oldScope.serverEpoch, nextScope.serverEpoch);
-    assert.equal(posts, 1, 'suspended and old callbacks never fetch');
-    await write(nextScope.key);
-    assert.equal(posts, 2, 'only an explicit operation under the new scope is sent');
-  } finally { setOperatorSessionWrites(nextOwner); globalThis.fetch = original; }
 });

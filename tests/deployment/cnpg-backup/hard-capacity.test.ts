@@ -17,7 +17,8 @@ const jobs = resources.filter(resource => resource.kind === 'Job');
 const stage = jobs.find(resource => resource.metadata.name === boundedJobs.stage).spec.template.spec.containers[0];
 const exportOptions = stage.env.find((entry: any) => entry.name === 'PGOPTIONS').value as string;
 const restore = jobs.find(resource => resource.metadata.name === boundedJobs.restore).spec.template.spec.containers[0];
-const image = 'ghcr.io/cloudnative-pg/postgresql:17.5';
+import { cnpgIndex, fixtureImage } from '../../../scripts/ci/fixture-image.ts';
+const image = await fixtureImage(cnpgIndex);
 const containers: string[] = [];
 const mib = 1024 ** 2;
 const docker = (args: string[], input?: Buffer | string) => execFileSync('docker', args, { input, timeout: 180_000, maxBuffer: 20 * mib });
@@ -162,7 +163,6 @@ function stageCommand(): string[] {
 
 test('kernel-enforced block/inode limits and isolated restore receipts fail closed', { timeout: 600_000 }, async context => {
   context.after(() => { for (const container of containers) docker(['rm', '-f', container]); });
-  docker(['pull', image]);
   await context.test('mount identity, real filesystem capacity, inode and block watermarks are mandatory', () => {
     const candidate = fixture();
     check(candidate);

@@ -1,32 +1,26 @@
-import React, { lazy, StrictMode, Suspense, useState } from 'react';
+import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { RouteErrorBoundary } from '../../src/app/RouteErrorBoundary';
 
-const UsageRoute = lazy(() => import('./route-error-recovery'));
+const RejectedRoute = lazy(async () => {
+  if (sessionStorage.getItem('route-error-fixture-rejected') !== 'true') {
+    sessionStorage.setItem('route-error-fixture-rejected', 'true');
+    throw new Error('simulated lazy route rejection');
+  }
+  return { default: () => <h1>Recovered route module</h1> };
+});
 
-function Fixture() {
-  const [usage, setUsage] = useState(() => new URLSearchParams(window.location.search).get('view') === 'usage');
-
-  return <>
-    <button type="button" onClick={() => {
-      const url = new URL(window.location.href);
-      url.searchParams.set('view', 'usage');
-      window.history.pushState(null, '', url);
-      setUsage(true);
-    }}>Open usage</button>
-    <RouteErrorBoundary
-      copy={{
-        eyebrow: 'Page load failed',
-        title: 'This page cannot be displayed',
-        description: 'A page module did not finish loading.',
-        retry: 'Try again',
-        refresh: 'Refresh page',
-      }}
-      resetKey={usage ? 'operator:usage' : 'operator:overview'}
-    >
-      <Suspense fallback={<p>Loading route</p>}>{usage ? <UsageRoute /> : <h1>Overview</h1>}</Suspense>
-    </RouteErrorBoundary>
-  </>;
-}
-
-createRoot(document.getElementById('root')!).render(<StrictMode><Fixture /></StrictMode>);
+createRoot(document.getElementById('root')!).render(<StrictMode>
+  <RouteErrorBoundary
+    copy={{
+      eyebrow: 'Page load failed',
+      title: 'This page cannot be displayed',
+      description: 'A page module did not finish loading.',
+      retry: 'Try again',
+      refresh: 'Refresh page',
+    }}
+    resetKey="operator:usage"
+  >
+    <Suspense fallback={<p>Loading route</p>}><RejectedRoute /></Suspense>
+  </RouteErrorBoundary>
+</StrictMode>);

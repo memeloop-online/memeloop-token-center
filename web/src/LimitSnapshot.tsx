@@ -30,12 +30,11 @@ export function LimitSnapshot({ value, enforcementMode }: { value: KeyLimitSnaps
   const metered = enforcementMode === 'metered_unlimited';
   const rate = (name: string, limit: KeyLimitSnapshot['rpm']) => <div className="limit-cell"><b>{name}</b><div><Count value={limit.used} /> / <Count value={limit.limit} /></div><small>{t('limits.remaining')} <Count value={limit.remaining} /></small><small>{t('limits.reset')} {new Date(limit.reset_at).toLocaleString(locale)}</small></div>;
   return <div className="limit-snapshot"><h3>{t('limits.snapshot')}</h3>
-    {metered && <><p>{t('policy.unlimited')}</p><h4>{t('limits.recordedCosts')}</h4></>}
+    {metered && <p>{t('schema.Prepaid enforces balance and policy limits synchronously. Metered unlimited records exact postpaid usage without those shared admission limits.')}</p>}
     <div className="limit-grid">
-      {!metered && <>
       <div className="limit-cell"><b>{t('self.balance', { currency: value.currency })}</b><Amount value={value.available_balance} currency={value.currency} /></div>
       <div className="limit-cell"><b>{t('limits.reservedBalance')}</b><Amount value={value.reserved_balance} currency={value.currency} /></div>
-      {rate('RPM', value.rpm)}
+      {!metered && <>{rate('RPM', value.rpm)}
       {rate('TPM', value.tpm)}
       <div className="limit-cell"><b>{t('self.concurrency')}</b><div><Count value={value.concurrency.active} /> / <Count value={value.concurrency.limit} /></div><small>{t('limits.remaining')} <Count value={value.concurrency.remaining} /></small></div>
       </>}

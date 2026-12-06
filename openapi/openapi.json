@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Memeloop Token Center API",
-    "version": "0.1.3",
+    "version": "0.1.6",
     "summary": "Multi-protocol AI gateway, credential, quota, and archive API",
     "description": "Contract for the API surface implemented under `src/api/`.\n\nThe production Helm deployment separates the **control** and **gateway** roles.\n`/internal/v1/*` is served only by the control role. `/self/v1/*` and `/v1/*`\nare served only by the gateway role. `/healthz` is present on every HTTP-serving\nrole. `/livez` is process liveness and `/readyz` runs bounded PostgreSQL and\narchive probes. PostgreSQL determines the readiness HTTP status; archive\nfailure is reported as degraded without withdrawing gateway endpoints.\n`/healthz` is a deprecated compatibility alias for `/livez`.\n\nAll monetary amounts are decimal strings with at most six fractional digits.\nAll timestamps named `*_at` are Unix epoch milliseconds unless stated otherwise.\nSuccessful and error responses under `/internal`, `/self`, and `/v1` include\n`X-MTC-API-Version: v1`.\nIssued client and service credential secrets are returned only by create/rotate\noperations and must be stored by the caller immediately.\n\nNative Codex account `transport_policy` supports runtime dispatch controls:\n`dispatch_max_in_flight` (1..64, default 4), `dispatch_max_queued`\n(0..1024, default 32), and `dispatch_queue_timeout_millis`\n(1..300000, default 30000). Each gateway process queues fairly per account\nand credential-free proxy endpoint identity. Queue capacity/timeout rejects\nreturn HTTP 503, `Retry-After: 1`, and error.code\n`codex_dispatch_queue_capacity` / `codex_dispatch_queue_timeout`.\nPrimary queue rejection occurs before durable request, reservation, RPM,\narchive and billing admission. Same-account transport retries and response\nstreams retain their dispatch permit; candidate failover acquires the new\nlane without holding the previous lane. Runtime reductions drain existing\nrequests rather than cancelling them; new queue waits use the current policy.\n",
     "license": {
@@ -1097,180 +1097,9 @@
         }
       }
     },
-    "/internal/v1/operator/identity-link": {
-      "put": {
-        "tags": [
-          "Service credentials"
-        ],
-        "security": [
-          {
-            "serviceBearer": []
-          }
-        ],
-        "x-required-scope": "service_tokens:write",
-        "description": "Requires a global service administrator. Browser sessions cannot manage identity links.",
-        "operationId": "linkOperatorIdentity",
-        "summary": "Link an external operator to an existing principal",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "subject",
-                  "service_principal_id",
-                  "scopes"
-                ],
-                "properties": {
-                  "subject": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 255
-                  },
-                  "service_principal_id": {
-                    "type": "string",
-                    "format": "uuid"
-                  },
-                  "kind": {
-                    "type": "string",
-                    "enum": [
-                      "subject",
-                      "group",
-                      "role"
-                    ],
-                    "default": "subject"
-                  },
-                  "scopes": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    },
-                    "minItems": 1
-                  },
-                  "tenant_external_id": {
-                    "type": "string",
-                    "minLength": 1
-                  }
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "204": {
-            "description": "Identity link updated."
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          }
-        }
-      }
-    },
-    "/internal/v1/operator/identity-link/{subject}": {
-      "delete": {
-        "tags": [
-          "Service credentials"
-        ],
-        "security": [
-          {
-            "serviceBearer": []
-          }
-        ],
-        "x-required-scope": "service_tokens:write",
-        "description": "Requires a global service administrator. Browser sessions cannot manage identity links.",
-        "operationId": "unlinkOperatorIdentity",
-        "summary": "Revoke an external operator identity link",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "subject",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 255
-            }
-          },
-          {
-            "in": "query",
-            "name": "kind",
-            "schema": {
-              "type": "string",
-              "enum": [
-                "subject",
-                "group",
-                "role"
-              ],
-              "default": "subject"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Identity link updated."
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          }
-        }
-      }
-    },
-    "/ui-assets/operator-login-mode": {
-      "get": {
-        "tags": [
-          "System"
-        ],
-        "security": [],
-        "operationId": "getOperatorLoginMode",
-        "summary": "Read the operator console login method",
-        "responses": {
-          "200": {
-            "description": "Login method for this installation. Does not authenticate the caller.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "unified"
-                  ],
-                  "properties": {
-                    "unified": {
-                      "type": "boolean"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "The operator login method is unavailable."
-          }
-        }
-      }
-    },
+    "/internal/v1/operator/identity-link": {"put":{"tags":["Service credentials"],"security":[{"serviceBearer":[]}],"x-required-scope":"service_tokens:write","description":"Requires a global service administrator. Browser sessions cannot manage identity links.","operationId":"linkOperatorIdentity","summary":"Link an external operator to an existing principal","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["subject","service_principal_id","scopes"],"properties":{"subject":{"type":"string","minLength":1,"maxLength":255},"service_principal_id":{"type":"string","format":"uuid"},"kind":{"type":"string","enum":["subject","group","role"],"default":"subject"},"scopes":{"type":"array","items":{"type":"string"},"minItems":1},"tenant_external_id":{"type":"string","minLength":1}}}}}},"responses":{"204":{"description":"Identity link updated."},"400":{"$ref":"#/components/responses/InvalidRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"}}}},
+    "/internal/v1/operator/identity-link/{subject}": {"delete":{"tags":["Service credentials"],"security":[{"serviceBearer":[]}],"x-required-scope":"service_tokens:write","description":"Requires a global service administrator. Browser sessions cannot manage identity links.","operationId":"unlinkOperatorIdentity","summary":"Revoke an external operator identity link","parameters":[{"in":"path","name":"subject","required":true,"schema":{"type":"string","minLength":1,"maxLength":255}},{"in":"query","name":"kind","schema":{"type":"string","enum":["subject","group","role"],"default":"subject"}}],"responses":{"204":{"description":"Identity link updated."},"400":{"$ref":"#/components/responses/InvalidRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"}}}},
+    "/ui-assets/operator-login-mode": {"get":{"tags":["System"],"security":[],"operationId":"getOperatorLoginMode","summary":"Read the operator console login method","responses":{"200":{"description":"Login method for this installation. Does not authenticate the caller.","content":{"application/json":{"schema":{"type":"object","required":["unified"],"properties":{"unified":{"type":"boolean"}}}}}},"503":{"description":"The operator login method is unavailable."}}}},
     "/version": {
       "get": {
         "tags": [
@@ -15235,6 +15064,7 @@
         ],
         "operationId": "listOwnLogicalConversations",
         "summary": "List inferred logical conversation clusters",
+        "description": "Continue a page by passing the last cluster's updated_at and cluster_id as before_updated_at and before_cluster_id.",
         "security": [
           {
             "clientBearer": []
@@ -15247,7 +15077,6 @@
             "schema": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 100,
               "default": 50
             }
           },
@@ -15369,7 +15198,7 @@
         ],
         "operationId": "listOwnLogicalSessions",
         "summary": "List recent and active sessions for the authenticated stable key",
-        "description": "Credential rotation retains the same stable key identity and history.",
+        "description": "Credential rotation retains the same stable key identity and history. Continue a page with the response's next_cursor fields.",
         "security": [
           {
             "clientBearer": []
@@ -15382,7 +15211,6 @@
             "schema": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 100,
               "default": 50
             }
           },

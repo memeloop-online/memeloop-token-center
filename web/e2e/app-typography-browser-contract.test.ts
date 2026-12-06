@@ -4,7 +4,6 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
-import { operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
 import { fixtureAssets } from './support/fixture-assets.js';
 
 // Render the production index/main/Application/AppShell/Operator graph, not a
@@ -36,7 +35,7 @@ test('production AppShell typography and actions share Fluent tokens in both the
       const json = (data: unknown) => route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) });
       if (url.pathname === '/internal/v1/requests/query' && request.method() === 'POST') return json({ requests, next_cursor: 'synthetic-older' });
       if (request.method() !== 'GET') { unexpected.push(`${request.method()} ${url.pathname}`); return route.abort(); }
-      if (url.pathname === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [{ id: 'synthetic', external_id: 'default', name: 'Design acceptance', created_at: 1, updated_at: 1 }] });
+      if (url.pathname === '/internal/v1/tenants') return json([{ id: 'synthetic', external_id: 'default', name: 'Design acceptance', created_at: 1, updated_at: 1 }]);
       if (url.pathname === '/internal/v1/requests') return json(requests);
       if (url.pathname === '/internal/v1/monitoring-snapshot') return json({ contract_version: 'v1', generated_at: start, scope: 'tenant', tenant_external_id: 'default', from_created_at: start - 3_600_000, to_created_at: start, granularity: 'hour', latency_is_approximate: true, latency_method: 'fixed_histogram_upper_bound_capped_60000ms', summary: { requests: 3, successful_requests: 1, failed_requests: 1, avg_duration_ms: 25_000, p95_duration_ms: 30_000, costs: [] }, freshness: { latest_terminal_created_at: start, age_millis: 0 }, health: { version: 'upstream_breaker_v1', status: 'unknown', observed_at: start }, top_upstream_models: [] });
       if (url.pathname === '/internal/v1/usage-analysis/trends') return json({ from_created_at: start - 3_600_000, to_created_at: start, granularity: 'hour', time_zone: 'UTC', p95_is_approximate: true, p95_method: 'fixed_histogram_upper_bound_capped_60000ms', summary: metrics, time_series: [{ ...metrics, bucket_start: start - 3_600_000 }] });
@@ -45,6 +44,7 @@ test('production AppShell typography and actions share Fluent tokens in both the
     });
     await page.addInitScript(() => {
       if (!localStorage.getItem('mtc-locale')) localStorage.setItem('mtc-locale', 'zh-CN');
+      localStorage.setItem('mtc.operator.service-credential.v1', 'synthetic-browser-only');
       // An idle synthetic SSE stream retains the production live-state path.
       const original = window.fetch.bind(window);
       window.fetch = (input, init) => {
@@ -53,7 +53,7 @@ test('production AppShell typography and actions share Fluent tokens in both the
         return original(input, init);
       };
     });
-    await page.goto(`${origin}/?view=requests`);
+    await page.goto(`${origin}/operator?view=requests`);
     const heading = page.locator('.request-page-surface .traffic-heading h2');
     await heading.waitFor();
     const activityTabs = page.getByRole('tablist', { name: '实时活动', exact: true });
@@ -107,7 +107,7 @@ test('production AppShell typography and actions share Fluent tokens in both the
     // graph. Visual keyboard-focus acceptance belongs at this real entry.
     for (const locale of ['en', 'zh-CN']) {
       await page.evaluate(value => localStorage.setItem('mtc-locale', value), locale);
-      await page.goto(`${origin}/?view=overview`);
+      await page.goto(`${origin}/operator?view=overview`);
       const card = page.locator('.overview-trend-card').first();
       await card.locator('canvas').waitFor();
       const chartTab = card.locator('[role="tab"][id$="-chart-tab"]');

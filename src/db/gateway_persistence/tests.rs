@@ -219,6 +219,104 @@ async fn source_metadata_waits_past_two_seconds_without_cancellation_or_replay()
     );
 }
 
+#[tokio::test]
+async fn sqlite_source_begin_busy_slice_retries_without_failed_capture() {
+    let fixture =
+        Database::with_source_pool_timeout_for_test(Duration::from_millis(150), Fixture::new())
+            .await;
+    let request_id = Uuid::new_v4();
+    let locator =
+        crate::gateway_body::request_spool::request_body_object_key(&request_id.to_string())
+            .unwrap();
+    let body = b"{\"input\":\"metadata queue must not cancel a transaction\"}";
+    let digest = *blake3::hash(body).as_bytes();
+    let reservation = fixture
+        .database
+        .start_proxy_forwarding_request_with_output_limit(
+            StartProxyRequest {
+                request_id,
+                key: &fixture.key,
+                price: &fixture.price,
+                input_token_ceiling: 7,
+                output_token_ceiling: 11,
+                protocol: "openai",
+                model: "isolation",
+                request_object: &locator,
+                upstream_account_id: None,
+                model_route_id: None,
+            },
+            None,
+            Some(11),
+        )
+        .await
+        .unwrap();
+    let identity = ArchiveSpoolIdentity {
+        request_id,
+        tenant_id: fixture.key.tenant_id,
+        reservation_id: reservation.id,
+    };
+    let writer = fixture.database.begin_write_transaction().await.unwrap();
+    assert_eq!(
+        fixture
+            .database
+            .persist_request_source(identity, &locator, body.len(), digest, Some(true), false)
+            .await,
+        None
+    );
+    assert_eq!(fixture.database.request_source_write_failures_for_test(), 0);
+    assert_eq!(
+        fixture
+            .database
+            .gateway_persistence
+            .source_begin_retries
+            .load(Ordering::Relaxed),
+        1
+    );
+    writer.rollback().await.unwrap();
+    assert_eq!(
+        fixture
+            .database
+            .persist_request_source(identity, &locator, body.len(), digest, Some(true), false)
+            .await,
+        Some(true)
+    );
+    let row: (i64, String) = sqlx::query_as(
+        "SELECT body_byte_count, body_blake3 FROM request_archive_spools WHERE request_id=$1",
+    )
+    .bind(request_id.to_string())
+    .fetch_one(&fixture.database.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (body.len() as i64, blake3::hash(body).to_hex().to_string())
+    );
+    // An unrelated validation failure is still a real failed operation.
+    assert_eq!(
+        fixture
+            .database
+            .persist_request_source(
+                identity,
+                "invalid-source",
+                body.len(),
+                digest,
+                Some(true),
+                false
+            )
+            .await,
+        None
+    );
+    assert_eq!(fixture.database.request_source_write_failures_for_test(), 1);
+    assert_eq!(
+        fixture
+            .database
+            .gateway_persistence
+            .source_begin_retries
+            .load(Ordering::Relaxed),
+        1
+    );
+}
+
 impl Fixture {
     async fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
@@ -361,7 +459,6 @@ async fn sqlite_busy_begin_recovers_without_replaying_capture_or_capacity_reserv
         "SELECT COUNT(*) FROM reservation_audit",
         "SELECT COUNT(*) FROM request_archive_spools WHERE state = 'pending'",
         "SELECT COUNT(*) FROM request_archive_spool_chunks",
-        "SELECT COUNT(*) FROM request_events WHERE event_kind = 'started'",
     ] {
         assert_eq!(
             sqlx::query_scalar::<_, i64>(statement)
@@ -371,6 +468,25 @@ async fn sqlite_busy_begin_recovers_without_replaying_capture_or_capacity_reserv
             1,
             "{statement}"
         );
+    }
+    // Archive completion does not publish the independently owned started event.
+    let event_state = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT started_event_pending, (SELECT COUNT(*) FROM request_events WHERE request_id = $1 AND event_kind = 'started') FROM request_records WHERE id = $1",
+        )
+        .bind(request_id.to_string())
+        .fetch_one(&fixture.database.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(event_state().await, (1, 0));
+    for _ in 0..2 {
+        fixture
+            .database
+            .publish_pending_proxy_started_events()
+            .await
+            .unwrap();
+        assert_eq!(event_state().await, (0, 1));
     }
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM archive_budget_reservations")

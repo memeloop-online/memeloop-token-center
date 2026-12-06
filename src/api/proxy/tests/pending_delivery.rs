@@ -65,7 +65,7 @@ async fn owned_enqueued_source(
     serde_json::from_slice(&raw).unwrap()
 }
 
-async fn assert_financial_settled_once(fixture: &CodexRouteFixture, request_id: Uuid) {
+pub(super) async fn assert_financial_settled_once(fixture: &CodexRouteFixture, request_id: Uuid) {
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let row = sqlx::query(
         "SELECT r.status, (SELECT COUNT(*) FROM usage_reservations x WHERE x.id = q.reservation_id) AS reservations, (SELECT COUNT(*) FROM ledger_entries l WHERE l.source = q.reservation_id) AS ledger FROM request_records q JOIN usage_reservations r ON r.id = q.reservation_id WHERE q.id = $1",
@@ -403,6 +403,32 @@ async fn buffered_http_json_preserves_original_bytes_without_financial_ack() {
         .await
         .unwrap();
     assert_eq!(delivered.as_ref(), original.as_slice());
+    let response_memory = format!(
+        "memeloop_token_center_component_memory_bytes{{component=\"response_buffer\"}} {}",
+        original.len()
+    );
+    assert!(
+        fixture
+            .state
+            .metrics
+            .render(&crate::metrics::RuntimeMetrics::default())
+            .lines()
+            .any(|line| line == response_memory),
+        "delivered bytes still own their response diagnostic guard"
+    );
+    drop(delivered);
+    assert!(
+        fixture
+            .state
+            .metrics
+            .render(&crate::metrics::RuntimeMetrics::default())
+            .lines()
+            .any(|line| line
+                == "memeloop_token_center_component_memory_bytes{component=\"response_buffer\"} 0"),
+        "blocked financial writer must not retain delivered HTTP bytes"
+    );
+    // Parsed projection evidence retains its own accounting until it is durable.
+    // The total pool therefore need not be empty when HTTP ownership ends.
     drop(held);
     let (_, receipt) = wait_for_receipt(&fixture).await;
     assert_eq!(receipt["usage"]["input_tokens"], 3);
@@ -846,23 +872,25 @@ async fn provider_reported_authority_arbitration_keeps_durable_bytes_and_release
                 .pending_terminals
                 .contains_receipt_for_test(receipt_id)
         );
-        let financial: (String, Option<String>, String, Option<i64>, i64, i64) = sqlx::query_as(
+        let financial: (String, Option<String>, String, Option<i64>, i64) = sqlx::query_as(
             "SELECT p.state, p.receipt_id, r.status, r.actual_micros, \
-             (SELECT COUNT(*) FROM ledger_entries WHERE source = r.id), \
-             (SELECT COUNT(*) FROM request_events WHERE request_id = p.request_id AND event_kind = 'finished') \
+             (SELECT COUNT(*) FROM ledger_entries WHERE source = r.id) \
              FROM pending_proxy_settlements p JOIN usage_reservations r ON r.id = p.reservation_id WHERE p.request_id = $1",
         ).bind(record.request_id.to_string()).fetch_one(&pool).await.unwrap();
         assert_eq!(
             financial,
-            (
-                "pending".to_owned(),
-                None,
-                "reserved".to_owned(),
-                None,
-                0,
-                0
-            )
+            ("pending".to_owned(), None, "reserved".to_owned(), None, 0)
         );
+        // The execution receipt is visible independently of financial arbitration.
+        let finished: Vec<(Option<i64>, i64, i64, i64)> = sqlx::query_as(
+            "SELECT status_code, input_tokens, output_tokens, cost_micros FROM request_events \
+             WHERE request_id = $1 AND event_kind = 'finished'",
+        )
+        .bind(record.request_id.to_string())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(finished, [(Some(200), 0, 0, 0)]);
         assert_eq!(fixture.state.proxy_lifecycles.active(), 0);
         pool.close().await;
         upstream.verify().await;
@@ -1315,10 +1343,16 @@ async fn operational_database_failure_does_not_block_finance_and_replays_before_
 
 #[tokio::test]
 async fn unknown_failure_retries_operational_sql_after_financial_arbitration_without_replay() {
-    unknown_failure_retries_operational_projection().await;
+    let scenario = Box::pin(unknown_failure_retries_operational_projection());
+    eprintln!(
+        "pending_unknown_operational_retry stage=scenario future_bytes={}",
+        std::mem::size_of_val(scenario.as_ref().get_ref())
+    );
+    scenario.await;
 }
 
 async fn unknown_failure_retries_operational_projection() {
+    eprintln!("pending_unknown_operational_retry stage=fixture");
     let fixture = codex_route_fixture("pending-unknown-operational-retry").await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     sqlx::query(
@@ -1347,6 +1381,7 @@ async fn unknown_failure_retries_operational_projection() {
             "text/event-stream",
         ))
         .expect(1).mount(&upstream).await;
+    eprintln!("pending_unknown_operational_retry stage=send");
     let response = tokio::time::timeout(
         Duration::from_secs(2),
         send_codex_route(
@@ -1369,7 +1404,12 @@ async fn unknown_failure_retries_operational_projection() {
     let delivered = String::from_utf8(body.to_vec()).unwrap();
     assert_eq!(delivered.matches("event: response.failed").count(), 1);
     assert!(!delivered.contains("response.completed"));
-    assert!(!delivered.contains("PRIVATE_CANARY"));
+    // The upstream failure is protocol content; only local SQL diagnostics must
+    // stay private when operational persistence fails independently of delivery.
+    assert!(delivered.contains("PROVIDER_PRIVATE_CANARY"));
+    assert!(!delivered.contains("UNKNOWN_OPERATIONAL_PRIVATE_CANARY"));
+    assert!(!delivered.contains("UNKNOWN_PROJECTION_PRIVATE_CANARY"));
+    eprintln!("pending_unknown_operational_retry stage=receipt");
     let original = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let (_, receipt) = wait_for_receipt(&fixture).await;
@@ -1405,9 +1445,8 @@ async fn unknown_failure_retries_operational_projection() {
     let mut replay = original.clone();
     replay["conversation_state"] = json!("Enqueued");
     replay["reconciliation_required"] = json!(true);
-    recovery
-        .recover_snapshot_for_test(&fixture.state.db, replay.clone())
-        .await;
+    eprintln!("pending_unknown_operational_retry stage=recover_operational_failure");
+    Box::pin(recovery.recover_snapshot_for_test(&fixture.state.db, replay.clone())).await;
     assert!(
         !recovery.awaiting_evidence_for_test(receipt_id),
         "failed operational ACK must remain retryable"
@@ -1456,9 +1495,8 @@ async fn unknown_failure_retries_operational_projection() {
         .unwrap();
     let mut incomplete = replay.clone();
     incomplete["conversation_state"] = json!("Pending");
-    recovery
-        .recover_snapshot_for_test(&fixture.state.db, incomplete)
-        .await;
+    eprintln!("pending_unknown_operational_retry stage=recover_pending_conversation");
+    Box::pin(recovery.recover_snapshot_for_test(&fixture.state.db, incomplete)).await;
     assert!(
         !recovery.awaiting_evidence_for_test(receipt_id),
         "unfinished source/projection work must remain retryable"
@@ -1542,6 +1580,7 @@ async fn unknown_failure_retries_operational_projection() {
     );
     // This gateway-only fixture must run the raw archive worker before the
     // source-backed conversation can consume its response locator.
+    eprintln!("pending_unknown_operational_retry stage=archive");
     drain_completed_response_archive(&fixture).await;
     let terminal_owner = Uuid::now_v7();
     for pending_id in fixture
@@ -1593,19 +1632,11 @@ async fn unknown_failure_retries_operational_projection() {
     .await
     .unwrap();
     assert_eq!(effects, (1, 0, 1));
-    assert!(
-        !recovery
-            .recover_snapshot_for_test(&fixture.state.db, replay.clone())
-            .await
-    );
+    assert!(!Box::pin(recovery.recover_snapshot_for_test(&fixture.state.db, replay.clone())).await);
     assert!(recovery.awaiting_evidence_for_test(receipt_id));
     sqlx::query("CREATE TRIGGER no_unknown_replay BEFORE UPDATE OF unknown_reason ON pending_proxy_settlements WHEN NEW.unknown_reason IS NOT NULL BEGIN SELECT RAISE(ABORT, 'UNCHANGED_EVIDENCE_MUST_NOT_WRITE'); END")
         .execute(&pool).await.unwrap();
-    assert!(
-        !recovery
-            .recover_snapshot_for_test(&fixture.state.db, replay.clone())
-            .await
-    );
+    assert!(!Box::pin(recovery.recover_snapshot_for_test(&fixture.state.db, replay.clone())).await);
     assert!(recovery.awaiting_evidence_for_test(receipt_id));
     replay["usage_basis"] = json!("provider_reported");
     replay["usage"]["input_tokens"] = json!(3);
@@ -1616,9 +1647,8 @@ async fn unknown_failure_retries_operational_projection() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    let progressed = recovery
-        .recover_snapshot_for_test(&fixture.state.db, replay)
-        .await;
+    eprintln!("pending_unknown_operational_retry stage=recover_changed_financial_evidence");
+    let progressed = Box::pin(recovery.recover_snapshot_for_test(&fixture.state.db, replay)).await;
     assert!(
         !recovery.awaiting_evidence_for_test(receipt_id),
         "changed provider evidence must leave the cache and re-enter the original financial guard"

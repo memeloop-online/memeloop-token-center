@@ -6,6 +6,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use futures_util::{StreamExt, stream::BoxStream};
 use tokio::sync::watch;
 
 use crate::{
@@ -22,6 +23,7 @@ use crate::{
 pub const ARCHIVE_REAPER_INTERVAL: Duration = Duration::from_secs(10);
 pub const ARCHIVE_REAPER_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 pub const ARCHIVE_REAPER_CLAIM_BATCH: usize = 4;
+type SourceScan = BoxStream<'static, Result<String, AppError>>;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ArchiveReaperPass {
@@ -35,6 +37,7 @@ pub struct ArchiveReaper {
     database: Database,
     archive: Arc<dyn ArchiveStagingObjectStore>,
     owner: ArchiveStagingLeaseOwner,
+    source_cursor: Arc<tokio::sync::Mutex<Option<SourceScan>>>,
 }
 
 impl ArchiveReaper {
@@ -53,6 +56,7 @@ impl ArchiveReaper {
             database,
             archive,
             owner,
+            source_cursor: Arc::default(),
         }
     }
 
@@ -98,7 +102,54 @@ impl ArchiveReaper {
                 "semantic raw retirement remains pending"
             );
         }
+        if let Err(error) = self.replay_source_batch().await {
+            tracing::warn!(
+                error_category = error.diagnostic_category(),
+                "request original recovery inbox deferred"
+            );
+        }
         Ok(pass)
+    }
+
+    pub(crate) async fn replay_source_batch(&self) -> Result<(), AppError> {
+        let mut cursor = self.source_cursor.lock().await;
+        let archive = self.database.body_archive()?;
+        for _ in 0..ARCHIVE_REAPER_CLAIM_BATCH {
+            match cursor
+                .get_or_insert_with(|| archive.source_recovery_scan())
+                .next()
+                .await
+            {
+                None => {
+                    *cursor = None;
+                    break;
+                }
+                Some(Err(error)) => {
+                    *cursor = None;
+                    return Err(error);
+                }
+                Some(Ok(key)) => {
+                    match tokio::time::timeout(
+                        ARCHIVE_REAPER_OPERATION_TIMEOUT,
+                        self.database.replay_source_receipt(&key),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::warn!(
+                            error_category = error.diagnostic_category(),
+                            "request original retained for recovery"
+                        ),
+                        Err(_) => {
+                            tracing::warn!(
+                                "request original recovery attempt timed out; inbox retained"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Runs independently from generation processing until shutdown is

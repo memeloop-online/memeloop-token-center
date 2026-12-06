@@ -2243,7 +2243,8 @@ mod tests {
             eprintln!("MTC_TEST_POSTGRES_URL is unset; skipping OAuth/config lock-order test");
             return;
         };
-        let database = Database::connect_with_max(&database_url, 8).await.unwrap();
+        let isolated = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
+        let database = Database::connect_with_max(isolated.url(), 8).await.unwrap();
         database.migrate().await.unwrap();
         let unique = Uuid::now_v7();
         let tenant = format!("oauth-config-lock-{unique}");
@@ -2316,7 +2317,7 @@ mod tests {
         );
         *database.oauth_refresh_write_phase_seam.lock().await = None;
 
-        let lock_probe = Database::connect_with_max(&database_url, 1).await.unwrap();
+        let lock_probe = Database::connect_with_max(isolated.url(), 1).await.unwrap();
         let mut probe_transaction = lock_probe.begin_write_transaction().await.unwrap();
         let lock_error = sqlx::query(
             "SELECT credential_generation FROM upstream_accounts WHERE id = $1 FOR UPDATE NOWAIT",
@@ -2342,6 +2343,9 @@ mod tests {
                 .await,
             Err(AppError::Conflict(_))
         ));
+        lock_probe.close().await;
+        database.close().await;
+        isolated.cleanup().await;
     }
 
     #[tokio::test]

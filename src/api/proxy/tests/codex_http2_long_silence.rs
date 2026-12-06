@@ -132,7 +132,7 @@ impl QuietUpstream {
 }
 
 async fn fixture(label: &str, pool_idle_timeout_ms: Option<u64>) -> CodexRouteFixture {
-    let fixture = codex_route_fixture(label).await;
+    let fixture = Box::pin(codex_route_fixture(label)).await;
     if let Some(timeout) = pool_idle_timeout_ms {
         fixture.state.db.http_clients.publish(
             serde_json::from_value(json!({
@@ -160,12 +160,12 @@ async fn start_post(
     fixture: &CodexRouteFixture,
     upstream: &mut QuietUpstream,
 ) -> (Body, AcceptedPost) {
-    let response = send_codex_route_to_endpoint(
+    let response = Box::pin(send_codex_route_to_endpoint(
         fixture,
         upstream.endpoint.clone(),
         "/v1/responses",
         json!({"model": fixture.model, "input": "controlled HTTP/2 silence", "stream": true}),
-    )
+    ))
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let accepted = upstream.accepted.recv().await.unwrap();
@@ -339,9 +339,12 @@ async fn same_http2_client_observes_pool_idle_setting(pool_idle_timeout_ms: Opti
 
 #[tokio::test]
 async fn real_http2_long_silence_and_idle_pool_acceptance() {
+    // Each branch owns a complete gateway fixture and request future. Keep
+    // those independent acceptance phases out of the join's inline frame;
+    // all three still run concurrently on the unchanged default Tokio stack.
     tokio::join!(
-        created_then_310_seconds_of_real_http2_silence_keeps_progress_and_settles_once(),
-        same_http2_client_observes_pool_idle_setting(None),
-        same_http2_client_observes_pool_idle_setting(Some(90_000)),
+        Box::pin(created_then_310_seconds_of_real_http2_silence_keeps_progress_and_settles_once()),
+        Box::pin(same_http2_client_observes_pool_idle_setting(None)),
+        Box::pin(same_http2_client_observes_pool_idle_setting(Some(90_000))),
     );
 }

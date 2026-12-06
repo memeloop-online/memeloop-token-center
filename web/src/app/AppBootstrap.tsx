@@ -31,4 +31,3 @@ export function AppBootstrap({ children }: { children: ReactNode }) {
   if (status === 'unavailable') return <div className="notice error" role="alert">{t('operator.signInUnavailable')}<Button onClick={() => location.reload()}>{t('operator.retrySignIn')}</Button></div>;
   return <>{children}</>;
 }
-

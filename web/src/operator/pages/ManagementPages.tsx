@@ -107,6 +107,7 @@ const Form = OperatorSchemaForm;
 
 const secretResponseRequestPolicy = {
   cache: 'no-store',
+  credentials: 'omit',
   referrerPolicy: 'no-referrer',
 } as const;
 
@@ -200,22 +201,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
   const editing = workspace?.kind === 'settings' ? workspace.account : undefined;
   const rotating = workspace?.kind === 'rotation' ? workspace.account : undefined;
   const reauthorizing = workspace?.kind === 'reauthorization' ? workspace.account : undefined;
-  const detailSnapshot = workspace?.kind === 'account' ? workspace.account : undefined;
-  const detailRead = detailSnapshot && values.find(account => account.id === detailSnapshot.id);
-  const detailBase = detailSnapshot && detailRead && (detailRead.credential_generation > detailSnapshot.credential_generation
-    || (detailRead.credential_generation === detailSnapshot.credential_generation && detailRead.updated_at > detailSnapshot.updated_at))
-    ? detailRead : detailSnapshot;
-  // Refresh diagnostics can change without changing the account version. Keep saved
-  // account fields, and accept only current-generation, non-older action projections.
-  const detailAccount = detailBase && detailRead && detailRead.credential_generation === detailBase.credential_generation && detailRead.updated_at >= detailBase.updated_at
-    && (detailRead.oauth_refresh !== detailBase.oauth_refresh || detailRead.can_refresh !== detailBase.can_refresh)
-    ? { ...detailBase, oauth_refresh: detailRead.oauth_refresh, can_refresh: detailRead.can_refresh }
-    : detailBase;
-  // Retain the accepted version while this detail stays open, so a late list cannot
-  // roll back a newer generation or a newer account receipt. Editors keep snapshots.
-  if (workspace?.kind === 'account' && detailAccount && detailAccount !== workspace.account) {
-    setWorkspaceState({ ...workspace, account: detailAccount });
-  }
+  const detailAccount = workspace?.kind === 'account' ? values.find(account => account.id === workspace.account.id && account.updated_at > workspace.account.updated_at) ?? workspace.account : undefined;
   const providerWorkspaceOpen = workspace?.kind === 'create';
   const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, writeTenant]);
   const [method, setMethod] = useState<'direct' | 'authorization'>('direct');
@@ -1845,9 +1831,11 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
     } catch (reason) {
       if (!controller.signal.aborted && ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) {
         if (reason instanceof ApiError && reason.status === 403) setWriteDenied(t('credentials.copyPermission'));
-        const status = reason instanceof ApiError ? reason.status : undefined;
-        setError(status === 401 ? t('credentials.copySignIn') : status === 403 ? t('credentials.copyPermission')
-          : status === 404 ? t('credentials.copyNeedsOriginal') : messageOf(reason, t('common.requestFailed')));
+        setError(reason instanceof ApiError && reason.status === 403
+          ? t('credentials.copyPermission')
+          : reason instanceof ApiError && reason.status === 404
+            ? t('credentials.copyNeedsOriginal')
+            : messageOf(reason, t('common.requestFailed')));
       }
     } finally {
       if (secretRequest.current === controller) secretRequest.current = undefined;
@@ -1932,6 +1920,9 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
             <Field label={t('schema.Credential alias')} required validationState={credentialAliasReady(aliasDrafts[value.key_id] ?? value.alias) ? 'none' : 'error'} validationMessage={credentialAliasReady(aliasDrafts[value.key_id] ?? value.alias) ? undefined : t('credentials.editAliasRequired')}>
               <Input value={aliasDrafts[value.key_id] ?? value.alias} maxLength={200} onChange={(event) => setAliasDrafts(drafts => ({ ...drafts, [value.key_id]: event.target.value }))} />
             </Field>
+            <Field label={t('schema.Principal')} hint={t('credentials.editPrincipalHint')}>
+              <Input readOnly value={value.principal_external_id ?? t('common.unknownPrincipal')} />
+            </Field>
             <ClientCredentialValueEditor key={`${token}\0${tenant}\0${value.key_id}\0${value.credential_generation}`} value={value} token={token} tenant={writeTenant ?? ''} disabled={!canManage(value) || Boolean(busy)} onSaved={async () => { setMessage(t('credentials.valueSaved')); await load(); }} />
             {policyFormSchema && <section className="credential-edit-section" aria-label={t('credentials.editPolicy')}><h4>{t('credentials.editPolicy')}</h4><CredentialPolicySummary policy={value.policy} currency={value.currency} /><Form key={value.key_id} schema={localizeSchema(policyFormSchema as RJSFSchema, locale)} formData={policyDrafts[value.key_id] ?? value.policy} onChange={({ formData }) => { setPolicyDrafts(current => ({ ...current, [value.key_id]: formData })); setPolicyErrors(current => { const { [value.key_id]: _cleared, ...remaining } = current; return remaining; }); }} uiSchema={credentialPolicyUiSchema} fields={credentialFormFields} validator={validator} templates={credentialFormTemplates} widgets={fluentFormWidgets} extraErrors={policyErrors[value.key_id]}><></></Form></section>}
             <section className="credential-edit-section routing-editor" aria-label={t('credentials.routing')}><h4>{t('credentials.routing')}</h4><p className="muted">{t('credentials.routingHint')}</p>
@@ -1943,7 +1934,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
             {editNotice && <p className="muted" role="status">{editNotice}</p>}
             <div className="journey-actions"><Button appearance="primary" type="button" disabled={!canWrite || Boolean(busy) || !credentialAliasReady(aliasDrafts[value.key_id] ?? value.alias)} onClick={() => void saveCredentialEdit(value)}>{t('common.save')}</Button></div>
           </div>}
-          {workspace?.kind === 'limits' && (limitSnapshots[value.key_id] ? <LimitSnapshot value={limitSnapshots[value.key_id]} enforcementMode={value.policy.enforcement_mode} /> : <><LoadingProgress active label={t('common.loading')} level="page" /><LoadingState label={t('common.loading')} variant="detail" /></>)}
+          {workspace?.kind === 'limits' && (limitSnapshots[value.key_id] ? <LimitSnapshot value={limitSnapshots[value.key_id]} /> : <><LoadingProgress active label={t('common.loading')} level="page" /><LoadingState label={t('common.loading')} variant="detail" /></>)}
           {granting === value.key_id && value.account_id && <div className="inline-editor form-panel"><h3>{t('credentials.grantFor', { alias: value.alias })}</h3><label>{t('credentials.grantAmount')} ({value.currency})<input inputMode="decimal" value={grant.amount} onChange={(event) => setGrant({ ...grant, amount: event.target.value })} /></label><label>{t('credentials.grantSource')}<input value={grant.source} onChange={(event) => setGrant({ ...grant, source: event.target.value })} /></label><Button appearance="primary" type="button" disabled={!canWrite || Boolean(busy) || !isPositiveDecimal(grant.amount) || !grant.source.trim()} onClick={async () => { const amount = grant.amount.trim(); const source = grant.source.trim(); if (!await confirm(`${t('credentials.grantFor', { alias: value.alias })}\n${t('credentials.grantAmount')}: ${amount} ${value.currency}\n${t('credentials.grantSource')}: ${source}`)) return; setBusy(`grant-${value.key_id}`); try { await api(`/internal/v1/accounts/${value.account_id}/grants`, token, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({ amount, source }) }); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant) return; setGranting(undefined); setGrant({ amount: '', source: '' }); setMessage(t('credentials.granted')); await load(); } catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant) setError(messageOf(reason, t('common.requestFailed'))); } finally { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant) setBusy(''); } }}>{t('credentials.confirmGrant')}</Button></div>}
   </div>;
   return <>{confirmationDialog}<WriteScopeNotice tenant={writeTenant} />{visibleSecret && <div ref={secretPriority} tabIndex={-1} className="credential-secret-priority">{visibleSecret.kind === 'issued' ? <IssuedCredential key={visibleSecret.displayId} value={visibleSecret.value} filename="client-credential.txt" onDismiss={dismissSecret} message={t('credentials.issued')} /> : <RevealedCredential key={visibleSecret.displayId} value={visibleSecret.value} message={t('credentials.copyReady', { alias: visibleSecret.alias ?? '' })} onDismiss={dismissSecret} onCopied={() => setMessage(t('credentials.copySuccess', { alias: visibleSecret.alias ?? '' }))} />}</div>}<section className="management-layout">
@@ -2152,9 +2143,7 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
     } catch (reason) {
       if (!controller.signal.aborted && current()) {
         if (reason instanceof ApiError && reason.status === 403) setWriteDenied(t('services.copyPermission'));
-        const status = reason instanceof ApiError ? reason.status : undefined;
-        setError(status === 401 ? t('credentials.copySignIn') : status === 403 ? t('services.copyPermission')
-          : status === 404 ? t('services.copyNeedsOriginal') : messageOf(reason, t('common.requestFailed')));
+        setError(reason instanceof ApiError && reason.status === 403 ? t('services.copyPermission') : reason instanceof ApiError && reason.status === 404 ? t('services.copyNeedsOriginal') : messageOf(reason, t('common.requestFailed')));
       }
     } finally {
       if (secretRequest.current === controller) secretRequest.current = undefined;

@@ -1,22 +1,4 @@
 use super::*;
-mod asset_encoding;
-mod disk_encoding_cache;
-mod plugin_encoding_cache;
-
-struct SharedEncoding<T>(std::sync::Arc<T>);
-impl<T: AsRef<[u8]>> AsRef<[u8]> for SharedEncoding<T> {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_ref().as_ref()
-    }
-}
-
-fn representation_cache_control(headers: &HeaderMap, stable: bool) -> &'static str {
-    if !stable && asset_encoding::negotiate(headers, true) == asset_encoding::Encoding::Gzip {
-        "no-cache"
-    } else {
-        "public, max-age=31536000, immutable"
-    }
-}
 
 const OPERATOR_ROUTE_MANIFEST: &str = include_str!("../../web/src/app/operatorRouteKeys.ts");
 
@@ -87,6 +69,25 @@ pub(super) fn operator_host(headers: &HeaderMap) -> bool {
                     && request.query().is_none()
                     && request.fragment().is_none()
             })
+}
+
+mod asset_encoding;
+mod disk_encoding_cache;
+mod plugin_encoding_cache;
+
+struct SharedEncoding<T>(std::sync::Arc<T>);
+impl<T: AsRef<[u8]>> AsRef<[u8]> for SharedEncoding<T> {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref().as_ref()
+    }
+}
+
+fn representation_cache_control(headers: &HeaderMap, stable: bool) -> &'static str {
+    if !stable && asset_encoding::negotiate(headers, true) == asset_encoding::Encoding::Gzip {
+        "no-cache"
+    } else {
+        "public, max-age=31536000, immutable"
+    }
 }
 
 pub(super) async fn operator_index() -> Response {
