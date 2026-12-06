@@ -250,34 +250,35 @@ fn conversation_wrapper_accepts_only_bounded_identifiers_and_known_fields() {
 
 #[tokio::test]
 async fn control_inference_returns_tool_calls_and_settles_selected_billing_key() {
-    successful_inference(Protocol::OpenAiChat, false, false).await;
+    successful_inference(Protocol::OpenAiChat, false, false, false).await;
 }
 
 #[tokio::test]
 async fn control_messages_returns_tool_use_and_settles_selected_billing_key() {
-    successful_inference(Protocol::AnthropicMessages, false, false).await;
+    successful_inference(Protocol::AnthropicMessages, false, false, false).await;
 }
 
 #[tokio::test]
 async fn control_responses_preserves_image_generation_and_archives_the_conversation() {
-    successful_inference(Protocol::OpenAiResponses, false, false).await;
+    successful_inference(Protocol::OpenAiResponses, false, false, false).await;
 }
 
 #[tokio::test]
 async fn control_responses_streams_image_events_and_archives_usage_and_conversation() {
-    successful_inference(Protocol::OpenAiResponses, true, false).await;
+    successful_inference(Protocol::OpenAiResponses, true, false, false).await;
 }
 
 #[tokio::test]
 async fn dropping_operator_responses_body_uses_normal_cancelled_lifecycle() {
-    successful_inference(Protocol::OpenAiResponses, true, true).await;
+    successful_inference(Protocol::OpenAiResponses, true, true, false).await;
 }
 
-async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool) {
-    use crate::{
-        db::{CreateModelRouteInput, CreateUpstreamAccountInput},
-        provider::UpstreamCredential,
-    };
+#[tokio::test]
+async fn inference_scope_executes_without_stored_plaintext() {
+    successful_inference(Protocol::OpenAiChat, false, false, true).await;
+}
+
+async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool, scoped: bool) {
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{header as header_matcher, method, path},
@@ -367,75 +368,34 @@ async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool) {
         .expect(if cancel { 0 } else { 1 })
         .mount(&upstream)
         .await;
-    let (state, _directory) = crate::api::tests::test_state().await;
-    let account = state
-        .db
-        .create_upstream_account(
-            CreateUpstreamAccountInput {
-                tenant_external_id: "inference-success".into(),
-                name: "inference-upstream".into(),
-                driver: "http-json".into(),
-                config: json!({"base_url":upstream_uri,"network_scope":"public"}),
-                credential: UpstreamCredential::ApiKey {
-                    value: "provider-fixture".into(),
-                    header: "authorization".into(),
-                    prefix: "Bearer ".into(),
-                },
-                oauth_session_id: None,
-                oauth_driver: None,
-                oauth_refresh_url: None,
-            },
-            state.config.key_pepper.as_bytes(),
-        )
-        .await
-        .unwrap();
-    let route = state
-        .db
-        .create_model_route(CreateModelRouteInput {
-            tenant_external_id: "inference-success".into(),
-            public_model: "fixture".into(),
-            upstream_account_id: account.id,
-            upstream_model: "fixture".into(),
-            protocol: protocol.name().into(),
-            priority: 0,
-        })
-        .await
-        .unwrap();
-    let key = state
-        .db
-        .create_key_with_routing(
-            CreateKeyInput {
-                tenant_external_id: "inference-success".into(),
-                principal_external_id: "billing-owner".into(),
-                alias: "selected-billing-key".into(),
-                currency: "USD".into(),
-                policy: KeyPolicy::default(),
-                initial_balance: Decimal::ONE,
-                idempotency_key: None,
-            },
-            &[route.id],
-            &[],
-            state.config.key_pepper.as_bytes(),
-        )
-        .await
-        .unwrap();
-    state
-        .db
-        .upsert_model_price("fixture", "USD", Decimal::ONE, Decimal::ONE)
-        .await
-        .unwrap();
+    let (state, _directory, key) =
+        Box::pin(inference_billing_fixture(upstream_uri, protocol)).await;
     let service = state
         .db
         .create_service_token(
             CreateServiceTokenInput {
                 name: "inference-writer".into(),
-                scopes: vec!["keys:write".into()],
+                scopes: vec![
+                    if scoped {
+                        "inference:execute"
+                    } else {
+                        "keys:write"
+                    }
+                    .into(),
+                ],
                 tenant_external_id: Some("inference-success".into()),
             },
             state.config.key_pepper.as_bytes(),
         )
         .await
         .unwrap();
+    if scoped {
+        Box::pin(remove_copyable_plaintext(
+            &state.config.database_url,
+            key.key_id,
+        ))
+        .await;
+    }
     let mut request = inference(&service.token, key.key_id);
     *request.uri_mut() = format!(
         "/internal/v1/inference{}",
@@ -731,6 +691,237 @@ async fn assert_inference_archive(
         }
     }).await.expect("operator inference conversation projection");
     pool.close().await;
+}
+
+async fn inference_billing_fixture(
+    upstream_uri: String,
+    protocol: Protocol,
+) -> (AppState, tempfile::TempDir, crate::model::IssuedKey) {
+    use crate::{
+        db::{CreateModelRouteInput, CreateUpstreamAccountInput},
+        provider::UpstreamCredential,
+    };
+    let (state, directory) = crate::api::tests::test_state().await;
+    let account = state
+        .db
+        .create_upstream_account(
+            CreateUpstreamAccountInput {
+                tenant_external_id: "inference-success".into(),
+                name: "inference-upstream".into(),
+                driver: "http-json".into(),
+                config: json!({"base_url":upstream_uri,"network_scope":"public"}),
+                credential: UpstreamCredential::ApiKey {
+                    value: "provider-fixture".into(),
+                    header: "authorization".into(),
+                    prefix: "Bearer ".into(),
+                },
+                oauth_session_id: None,
+                oauth_driver: None,
+                oauth_refresh_url: None,
+            },
+            state.config.key_pepper.as_bytes(),
+        )
+        .await
+        .unwrap();
+    let route = state
+        .db
+        .create_model_route(CreateModelRouteInput {
+            tenant_external_id: "inference-success".into(),
+            public_model: "fixture".into(),
+            upstream_account_id: account.id,
+            upstream_model: "fixture".into(),
+            protocol: protocol.name().into(),
+            priority: 0,
+        })
+        .await
+        .unwrap();
+    let key = state
+        .db
+        .create_key_with_routing(
+            CreateKeyInput {
+                tenant_external_id: "inference-success".into(),
+                principal_external_id: "billing-owner".into(),
+                alias: "selected-billing-key".into(),
+                currency: "USD".into(),
+                policy: KeyPolicy::default(),
+                initial_balance: Decimal::ONE,
+                idempotency_key: None,
+            },
+            &[route.id],
+            &[],
+            state.config.key_pepper.as_bytes(),
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .upsert_model_price("fixture", "USD", Decimal::ONE, Decimal::ONE)
+        .await
+        .unwrap();
+    (state, directory, key)
+}
+
+async fn remove_copyable_plaintext(database_url: &str, key_id: Uuid) {
+    let pool = sqlx::AnyPool::connect(database_url).await.unwrap();
+    sqlx::query("UPDATE key_credentials SET secret_plaintext = NULL WHERE key_id = $1")
+        .bind(key_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn inference_scope_denies_unentitled_requests_without_upstream_or_billing() {
+    let upstream = wiremock::MockServer::start().await;
+    let (state, _directory, key) = Box::pin(inference_billing_fixture(
+        upstream.uri(),
+        Protocol::OpenAiChat,
+    ))
+    .await;
+    let service = state
+        .db
+        .create_service_token(
+            CreateServiceTokenInput {
+                name: "inference-writer".into(),
+                scopes: vec!["inference:execute".into()],
+                tenant_external_id: Some("inference-success".into()),
+            },
+            state.config.key_pepper.as_bytes(),
+        )
+        .await
+        .unwrap();
+    let app = router_for_role(state.clone(), RuntimeRole::Control);
+    let copy_request = |token: &str| {
+        Request::post(format!("/internal/v1/keys/{}/copy", key.key_id))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(copy_request(&service.token))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let copied = app
+        .clone()
+        .oneshot(copy_request(&state.config.service_token))
+        .await
+        .unwrap();
+    assert_eq!(copied.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(copied.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["key"],
+        key.key
+    );
+
+    state
+        .db
+        .create_tenant("other-inference-tenant", None)
+        .await
+        .unwrap();
+    for (name, scope, tenant, status) in [
+        (
+            "reader",
+            "keys:read",
+            Some("inference-success"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "other",
+            "inference:execute",
+            Some("other-inference-tenant"),
+            StatusCode::FORBIDDEN,
+        ),
+        ("unbound", "inference:execute", None, StatusCode::FORBIDDEN),
+        (
+            "suspended",
+            "inference:execute",
+            Some("inference-success"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "revoked",
+            "inference:execute",
+            Some("inference-success"),
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let denied = state
+            .db
+            .create_service_token(
+                CreateServiceTokenInput {
+                    name: name.into(),
+                    scopes: vec![scope.into()],
+                    tenant_external_id: tenant.map(str::to_owned),
+                },
+                state.config.key_pepper.as_bytes(),
+            )
+            .await
+            .unwrap();
+        if matches!(name, "suspended" | "revoked") {
+            state
+                .db
+                .set_service_token_status(denied.service_id, name)
+                .await
+                .unwrap();
+        }
+        let mut request = inference(&denied.token, key.key_id);
+        *request.uri_mut() =
+            "/internal/v1/inference/chat/completions?tenant_external_id=inference-success"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            status,
+            "{name}"
+        );
+    }
+    let mut mismatch = inference(&service.token, key.key_id);
+    *mismatch.uri_mut() =
+        "/internal/v1/inference/chat/completions?tenant_external_id=other-inference-tenant"
+            .parse()
+            .unwrap();
+    assert_eq!(
+        app.clone().oneshot(mismatch).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    state
+        .db
+        .set_key_status(key.key_id, "suspended")
+        .await
+        .unwrap();
+    assert_eq!(
+        app.oneshot(inference(&service.token, key.key_id))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    state.db.set_key_status(key.key_id, "active").await.unwrap();
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+    assert!(
+        state
+            .db
+            .list_requests(key.key_id, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        state
+            .db
+            .list_account_settlements(key.account_id, 10, None, None)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
 }
 
 #[tokio::test]

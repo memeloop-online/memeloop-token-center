@@ -1,6 +1,5 @@
 //! Generic operator inference using an explicitly authorized billing credential.
-//! Service identities have no end-user principal. The caller therefore chooses
-//! an existing key they may already copy, rather than minting a new identity.
+//! A tenant-bound service may spend without gaining the right to copy a key.
 use super::*;
 
 #[derive(Deserialize)]
@@ -53,26 +52,32 @@ async fn execute(
     body: InferenceRequest,
     protocol: Protocol,
 ) -> Result<Response, AppError> {
-    let service = require_service(&headers, &state, "keys:write").await?;
+    let service =
+        require_service_any(&headers, &state, &["keys:write", "inference:execute"]).await?;
     let tenant = management_tenant(&service, query.tenant_external_id)?;
     validate_request(&body.request, protocol)?;
     let inference_headers = inference_headers(body.conversation.as_ref())?;
-    // The database atomically fences tenant, active status and credential
-    // generation using the same authorization as the explicit copy operation.
-    let copied = state
-        .db
-        .copy_key_credential(
-            body.key_id,
-            state.config.key_pepper.as_bytes(),
-            tenant.as_deref(),
-            service.allows("keys:write"),
-        )
-        .await?;
-    let key = state
-        .db
-        .authenticate_key(&copied.key, state.config.key_pepper.as_bytes())
-        .await?;
-    drop(copied);
+    let key = if service.allows("keys:write") {
+        // Preserve the existing key-copy authorization path for writers.
+        let copied = state
+            .db
+            .copy_key_credential(
+                body.key_id,
+                state.config.key_pepper.as_bytes(),
+                tenant.as_deref(),
+                true,
+            )
+            .await?;
+        state
+            .db
+            .authenticate_key(&copied.key, state.config.key_pepper.as_bytes())
+            .await?
+    } else {
+        state
+            .db
+            .scoped_operator_inference_key(&service, body.key_id)
+            .await?
+    };
     let bytes = Bytes::from(
         serde_json::to_vec(&body.request)
             .map_err(|_| AppError::internal("operator_inference_execute_1"))?,

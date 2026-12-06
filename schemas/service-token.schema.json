@@ -14,13 +14,14 @@
     },
     "scopes": {
       "type": "array",
-      "description": "filter_assistant:execute permits billable filter-assistant model execution; requests:read alone cannot invoke it.",
+      "description": "inference:execute permits metered operator inference for a tenant-bound service without key-copy access. filter_assistant:execute permits billable filter-assistant execution. Read scopes do not grant either.",
       "minItems": 1,
       "uniqueItems": true,
       "items": {
         "enum": [
           "keys:write",
           "keys:read",
+          "inference:execute",
           "credits:write",
           "credits:read",
           "requests:read",
