@@ -60,6 +60,8 @@ async fn provider_incomplete_settles_reported_usage_through_the_codex_pipeline()
 
 #[tokio::test]
 async fn incomplete_invalid_usage_stays_unknown_and_valid_excess_is_settled() {
+    const EXPLANATION: &str = "The provider could not finish this response";
+    const CREDENTIAL: &str = "fixture-incomplete-credential";
     for defect in ["error", "inconsistent", "over_budget"] {
         let fixture = codex_route_fixture(&format!("incomplete-untrusted-{defect}")).await;
         let upstream = MockServer::start().await;
@@ -67,7 +69,13 @@ async fn incomplete_invalid_usage_stays_unknown_and_valid_excess_is_settled() {
         terminal["status"] = json!("incomplete");
         terminal["incomplete_details"] = json!({"reason":"max_output_tokens"});
         match defect {
-            "error" => terminal["error"] = json!({"message":"PRIVATE_PROVIDER_ERROR"}),
+            "error" => {
+                terminal["error"] = json!({
+                    "message": EXPLANATION,
+                    "token": CREDENTIAL,
+                    "debug": format!("credential echo: {CREDENTIAL}"),
+                });
+            }
             "inconsistent" => terminal["usage"]["total_tokens"] = json!(999),
             _ => {
                 // Reported usage above the reservation estimate is still real
@@ -101,7 +109,27 @@ async fn incomplete_invalid_usage_stays_unknown_and_valid_excess_is_settled() {
             .await
             .unwrap();
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-        assert!(!String::from_utf8_lossy(&body).contains("PRIVATE_PROVIDER_ERROR"));
+        if defect == "error" {
+            let rendered = std::str::from_utf8(&body).unwrap();
+            let mut failures = rendered
+                .split("\n\n")
+                .filter_map(|frame| frame.strip_prefix("event: response.failed\ndata: "));
+            let failure: Value =
+                serde_json::from_str(failures.next().expect("failed SSE event")).unwrap();
+            assert!(failures.next().is_none());
+            assert_eq!(rendered.matches("event: response.failed").count(), 1);
+            assert_eq!(failure["type"], "response.failed");
+            assert_eq!(failure["response"]["status"], "failed");
+            let error = &failure["response"]["error"];
+            assert_eq!(error["message"], EXPLANATION);
+            let details = &error["mtc_provider_details"]["response"]["error"];
+            assert_eq!(details["debug"], "credential echo: [redacted]");
+            assert!(!rendered.contains("\"token\""));
+            assert!(!rendered.contains(CREDENTIAL));
+            assert!(!rendered.contains("event: response.completed"));
+            assert!(!rendered.contains("event: response.incomplete"));
+            assert!(!rendered.contains("[DONE]"));
+        }
         if defect == "over_budget" {
             wait_for_request_settlement(&fixture, 1).await;
             let rows = fixture
