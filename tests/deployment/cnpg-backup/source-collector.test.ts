@@ -284,7 +284,8 @@ test('server timeout stderr is redacted and a complete fresh initial observation
   }
 });
 
-const scheduleImage = 'ghcr.io/cloudnative-pg/postgresql@sha256:b1deeed2aa998b2f381e39c5cadb9ec06127708c8bd62965743af19abf21628f';
+import { cnpgIndex, fixtureImage } from '../../../scripts/ci/fixture-image.ts';
+const scheduleImage = await fixtureImage(cnpgIndex);
 const docker = (args: string[], input?: string) => execFileSync('docker', args, { input, encoding: 'utf8', timeout: 180_000, stdio: ['pipe', 'pipe', 'pipe'] });
 const shell = (container: string, command: string) => docker(['exec', container, '/bin/sh', '-ec', command]);
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
@@ -359,7 +360,6 @@ async function assertStoppedStage(stage: ReturnType<typeof supervisedStage>): Pr
 }
 
 test('one 15s PVC context deadline recollects fully inside the unchanged 45s lease without restarting the export', { timeout: 120_000 }, async context => {
-  docker(['pull', scheduleImage]);
   const stage = supervisedStage(context);
   const publish: Step = { contains: ['exec', exportName, '/bin/sh'], reply: '', leaseOperation: 'publish' };
   const revoke = revokeCalls();
@@ -390,7 +390,6 @@ test('one 15s PVC context deadline recollects fully inside the unchanged 45s lea
 });
 
 test('25s collection immediately starts the next 12s cycle; real 45s CSI TTL keeps one producer/writer alive until revocation', { timeout: 120_000 }, async context => {
-  docker(['pull', scheduleImage]);
   const stage = supervisedStage(context);
   const slowVolume = volumeCalls();
   slowVolume[0]!.delayMs = 12500;

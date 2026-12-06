@@ -113,6 +113,37 @@ fn buffered_chat_success_requires_a_complete_json_object() {
         validate_buffered_chat_success(br#"{"error":{"message":"private"}}"#),
         Err("upstream_failed_response")
     );
+    let mut cases: Vec<Vec<u8>> = [
+        br#"{"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}}"#.as_slice(),
+        br#"{"error":null,"error":{"code":"failed"}}"#,
+        br#"{"error":{"code":"failed"},"error":null,"usage":{"prompt_tokens":2,"completion_tokens":3}}"#,
+        br#"{"usage":{"prompt_tokens":2,"prompt_tokens":7,"completion_tokens":3}}"#,
+        br#"{"usage":{"prompt_tokens":-1,"completion_tokens":3}}"#,
+        br#"{"choices":[]}"#,
+        br#"{"error":null} trailing"#,
+        br#"{"unknown":1e400}"#,
+        br#"{"choices":"#,
+        b"[]",
+    ].into_iter().map(<[u8]>::to_vec).collect();
+    cases.push(format!("{{\"unknown\":{}0{}}}", "[".repeat(129), "]".repeat(129)).into_bytes());
+    for body in cases {
+        let previous = validate_buffered_chat_success(&body).map(|()| {
+            response_metadata::extract_buffered_usage_checked(
+                &body,
+                "http-json",
+                Protocol::OpenAiChat,
+            )
+        });
+        match (previous, validate_buffered_chat_usage(&body)) {
+            (Err(previous), Err(next)) => assert_eq!(previous, next),
+            (Ok(ExtractedUsage::Valid(previous)), Ok(ExtractedUsage::Valid(next))) => {
+                assert_eq!(previous, next)
+            }
+            (Ok(ExtractedUsage::Missing), Ok(ExtractedUsage::Missing))
+            | (Ok(ExtractedUsage::Invalid), Ok(ExtractedUsage::Invalid)) => {}
+            _ => panic!("single-parse validation must preserve response and usage classification"),
+        }
+    }
 }
 
 #[test]
@@ -736,6 +767,10 @@ async fn codex_route_fixture_with_database(
     }
 }
 
+async fn initialize_proxy_fixture(config: Config) -> AppState {
+    Box::pin(AppState::initialize(config)).await.unwrap()
+}
+
 async fn response_usage_fixture(
     label: &str,
     upstream: &MockServer,
@@ -911,7 +946,7 @@ async fn response_usage_fixture_with_uri_contract_driver_model_config_and_creden
     let mut config = Config::for_test(database_url.clone());
     config.archive_backend = ArchiveBackend::Filesystem;
     config.archive_path = Some(archive_path.display().to_string());
-    let state = AppState::initialize(config).await.unwrap();
+    let state = initialize_proxy_fixture(config).await;
     let tenant = format!("compatibility-route-{label}");
     let model = public_model.to_owned();
     let mut upstream_config = json!({
@@ -1241,30 +1276,34 @@ async fn anthropic_messages_forwards_sse_ping_and_tool_stream_fixture() {
     upstream.verify().await;
 }
 
+fn send_proxy_test_request(
+    state: AppState,
+    request: Request<Body>,
+) -> impl std::future::Future<Output = Response> {
+    Box::pin(async move {
+        router_for_role(state, RuntimeRole::Gateway)
+            .oneshot(request)
+            .await
+            .unwrap()
+    })
+}
+
 async fn send_response_usage_request(fixture: &CodexRouteFixture, body: &Value) -> Response {
-    router_for_role(fixture.state.clone(), RuntimeRole::Gateway)
-        .oneshot(
-            Request::post("/v1/responses")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, format!("Bearer {}", fixture.key))
-                .body(Body::from(serde_json::to_vec(body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+    let request = Request::post("/v1/responses")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", fixture.key))
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap();
+    send_proxy_test_request(fixture.state.clone(), request).await
 }
 
 async fn send_chat_usage_request(fixture: &CodexRouteFixture, body: &Value) -> Response {
-    router_for_role(fixture.state.clone(), RuntimeRole::Gateway)
-        .oneshot(
-            Request::post("/v1/chat/completions")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, format!("Bearer {}", fixture.key))
-                .body(Body::from(serde_json::to_vec(body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+    let request = Request::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", fixture.key))
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap();
+    send_proxy_test_request(fixture.state.clone(), request).await
 }
 
 #[tokio::test]
@@ -1349,7 +1388,7 @@ async fn resilient_route_fixture(
     let mut config = Config::for_test(database_url.clone());
     config.archive_backend = ArchiveBackend::Filesystem;
     config.archive_path = Some(directory.path().join("archive").display().to_string());
-    let state = AppState::initialize(config).await.unwrap();
+    let state = initialize_proxy_fixture(config).await;
     let tenant = format!("resilient-{label}");
     let model = format!("resilient-model-{label}");
     let mut routes = Vec::new();
@@ -1449,21 +1488,17 @@ async fn send_resilient_chat(
     if let Some(session_id) = session_id {
         request = request.header("x-mtc-conversation-id", session_id);
     }
-    router_for_role(fixture.state.clone(), RuntimeRole::Gateway)
-        .oneshot(
-            request
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "model": fixture.model,
-                        "messages": [{"role": "user", "content": "probe"}],
-                        "stream": stream
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+    let request = request
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "model": fixture.model,
+                "messages": [{"role": "user", "content": "probe"}],
+                "stream": stream
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    send_proxy_test_request(fixture.state.clone(), request).await
 }
 
 fn successful_chat_response() -> ResponseTemplate {
@@ -2922,10 +2957,9 @@ async fn send_codex_route_to_endpoint(
         .unwrap();
     codex_transport::with_test_endpoint(
         endpoint,
-        router_for_role(fixture.state.clone(), RuntimeRole::Gateway).oneshot(request),
+        send_proxy_test_request(fixture.state.clone(), request),
     )
     .await
-    .unwrap()
 }
 
 async fn truncated_sse_upstream_endpoint(
@@ -4583,6 +4617,7 @@ async fn original_bodies_recover_after_object_storage_outage(streaming: bool) {
         "buffered-archive-recovery"
     })
     .await;
+    let retry_gate = crate::archive::retry_test_gate::install(&fixture.state.archive);
     std::fs::remove_dir_all(&fixture.archive_path).unwrap();
     std::fs::write(&fixture.archive_path, b"archive backend unavailable").unwrap();
     let upstream = MockServer::start().await;
@@ -4627,12 +4662,8 @@ async fn original_bodies_recover_after_object_storage_outage(streaming: bool) {
     }
     wait_for_request_settlement(&fixture, 1).await;
     assert!(
-        fixture
-            .state
-            .proxy_archive_stream_permits
-            .available_permits()
-            < crate::PROXY_ARCHIVE_STREAM_CONCURRENCY,
-        "accepted original must retain its bounded writer during the storage outage"
+        fixture.state.persistence.archive_activity_count() > 0,
+        "accepted original must retain its publication responsibility during the storage outage"
     );
     assert!(
         fixture
@@ -4655,11 +4686,73 @@ async fn original_bodies_recover_after_object_storage_outage(streaming: bool) {
         chunks, 0,
         "new original response must not spill back into legacy SQL"
     );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        retry_gate.entered(false).await;
+        retry_gate.entered(true).await;
+    })
+    .await
+    .expect("both original writers must observe the real storage outage");
     std::fs::remove_file(&fixture.archive_path).unwrap();
     std::fs::create_dir_all(&fixture.archive_path).unwrap();
+    retry_gate.release();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            drain_archive_capture(&fixture),
+            fixture.state.responses_request_spool.drain_uploads(),
+        );
+    })
+    .await
+    .expect("original writers must complete handoff before recovery receipts are listed");
+    // This gateway-only fixture has no reaper process. Consume only genuine
+    // receipts for this request through the same verified replay entry point.
+    let key = fixture
+        .state
+        .db
+        .authenticate_key(&fixture.key, fixture.state.config.key_pepper.as_bytes())
+        .await
+        .unwrap();
+    let reservation_id: String = sqlx::query_scalar(
+        "SELECT reservation_id FROM request_records WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(request_id.to_string())
+    .bind(key.tenant_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for receipt_key in fixture.state.archive.source_recovery_keys().await.unwrap() {
+        let receipt = fixture
+            .state
+            .archive
+            .read_source_recovery(&receipt_key)
+            .await
+            .unwrap();
+        if receipt.request_id != request_id {
+            continue;
+        }
+        assert_eq!(receipt.tenant_id, key.tenant_id);
+        assert_eq!(receipt.reservation_id.to_string(), reservation_id);
+        let expected = match receipt.response {
+            Some(crate::response_archive_spool::CaptureTarget::Response) => {
+                original_response.as_bytes().to_vec()
+            }
+            None => serde_json::to_vec(&original_request).unwrap(),
+            _ => panic!("unexpected recovery target for this original"),
+        };
+        assert_eq!(receipt.object.size_bytes, expected.len() as u64);
+        assert_eq!(
+            receipt.object.blake3_digest,
+            blake3::hash(&expected).to_hex().to_string()
+        );
+        fixture
+            .state
+            .db
+            .replay_source_receipt(&receipt_key)
+            .await
+            .unwrap();
+    }
+    drain_completed_response_archive(&fixture).await;
     cancellation::assert_original_response(&fixture, request_id, original_response.as_bytes())
         .await;
-    drain_completed_response_archive(&fixture).await;
     let refs = fixture
         .state
         .db
@@ -4909,6 +5002,56 @@ async fn codex_streaming_truncated_upstream_ends_with_a_safe_sse_error_frame() {
     assert_eq!(rows[0].billing.cost, None);
 }
 
+fn assert_codex_supplier_failure_terminal(rendered: &str) {
+    let mut failed = None;
+    let mut saw_done = false;
+    for framed in rendered.split_inclusive("\n\n") {
+        let frame = framed.strip_suffix("\n\n").unwrap_or(framed);
+        if frame.is_empty() {
+            continue;
+        }
+        let event = frame.lines().find_map(|line| line.strip_prefix("event: "));
+        let data = frame.lines().find_map(|line| line.strip_prefix("data: "));
+        let Some(data) = data else {
+            assert!(frame.lines().all(|line| line.starts_with(':')));
+            continue;
+        };
+        // Responses may retain the upstream framing marker after a failed terminal.
+        assert!(!saw_done, "unexpected data after [DONE]");
+        if data == "[DONE]" {
+            assert!(failed.is_some(), "[DONE] must follow the failure terminal");
+            assert_eq!(framed, "data: [DONE]\n\n");
+            saw_done = true;
+            continue;
+        }
+        let payload: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_ne!(event, Some("response.completed"));
+        assert_ne!(payload["type"], "response.completed");
+        if event == Some("response.failed") || payload["type"] == "response.failed" {
+            assert_eq!(event, Some("response.failed"));
+            assert_eq!(payload["type"], "response.failed");
+            assert!(
+                failed.replace(payload).is_none(),
+                "duplicate failure terminal"
+            );
+        } else {
+            assert!(
+                failed.is_none(),
+                "unexpected data after the failure terminal"
+            );
+            assert_ne!(event, Some("error"));
+            assert_ne!(payload["type"], "error");
+            assert_ne!(event, Some("response.incomplete"));
+            assert_ne!(payload["type"], "response.incomplete");
+        }
+    }
+    let failed = failed.expect("missing failure terminal");
+    assert_eq!(failed["response"]["status"], "failed");
+    assert_eq!(failed["response"]["error"]["message"], "provider-secret");
+    assert!(!rendered.contains("\"token\""));
+    assert!(!rendered.contains("secret-token"));
+}
+
 #[tokio::test]
 async fn codex_streaming_natural_failure_then_truncation_emits_one_error_terminal() {
     let fixture = codex_route_fixture("streaming-failure-then-truncation").await;
@@ -4930,9 +5073,8 @@ async fn codex_streaming_natural_failure_then_truncation_emits_one_error_termina
         .await
         .expect("a post-terminal upstream error must still close the body cleanly");
     let rendered = String::from_utf8(body.to_vec()).unwrap();
-    assert_eq!(rendered.matches("event: response.failed").count(), 1);
-    assert_eq!(rendered.matches("upstream request failed").count(), 1);
-    assert!(rendered.contains("provider-secret"));
+    assert_codex_supplier_failure_terminal(&rendered);
+    assert!(!rendered.contains("data: [DONE]"));
 
     accepted.await.unwrap();
     let receipt = cancellation::single_unknown_receipt(&fixture).await;
@@ -5249,10 +5391,9 @@ async fn codex_retry_streaming_failure_is_redacted_and_records_failed_terminal()
     .expect("redacted stream must complete with real database work")
     .unwrap();
     let rendered = String::from_utf8(body.to_vec()).unwrap();
-    assert!(rendered.contains("upstream request failed"));
-    for secret in ["provider-secret", "secret-token"] {
-        assert!(!rendered.contains(secret));
-    }
+    assert_codex_supplier_failure_terminal(&rendered);
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    upstream.verify().await;
     let receipt = cancellation::assert_single_unknown_receipt(
         &fixture,
         502,
@@ -6014,8 +6155,7 @@ async fn streaming_response_error_null_completes_and_non_null_error_fails() {
             assert!(rendered.contains("response.completed"));
             assert!(rendered.contains("\"error\":null"));
         } else {
-            assert!(rendered.contains("upstream request failed"));
-            assert!(!rendered.contains("provider-secret"));
+            assert_codex_supplier_failure_terminal(&rendered);
         }
         if expected_status == 200 {
             wait_for_request_settlement(&fixture, 1).await;

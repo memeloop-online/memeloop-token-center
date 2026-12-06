@@ -142,8 +142,7 @@ impl Database {
                 claim.tenant_id,
                 claim.key_id,
                 claim.reservation_id,
-                Some(created_at),
-                false,
+                (Some(created_at), super::owner::TerminalLockScope::Any),
             )
             .await?;
         if owned != 1 {
@@ -277,8 +276,7 @@ impl Database {
                 Some(row) => Some(crate::db::history_immutable_outbox::EventDraft::from_row(row)?.prepare(&mut tx).await?),
                 None => None,
             };
-            crate::db::history_immutable_outbox::PreparedEventCapture::publish(&mut tx, pending_started, terminal.completed_at).await?;
-        crate::db::history_immutable_outbox::PreparedEventCapture::publish(&mut tx, prepared, terminal.completed_at).await?;
+            crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(&mut tx, pending_started, prepared, terminal.completed_at, terminal.completed_at).await?;
         }
         tx.commit().await?;
         Ok(PendingProxyOperationalTerminalAck {

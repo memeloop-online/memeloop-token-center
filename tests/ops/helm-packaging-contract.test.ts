@@ -24,6 +24,51 @@ const runtimeFlags = [
   '--set', 'plugins.runtimeInventory.registrySecrets[0].keys[1]=password',
 ];
 
+test('history credentials follow deployed roles without generic or admin fallback', () => {
+  const render = (flags: string[] = []): any[] => parseAllDocuments(run(helm, ['template', 'history-test', chart, ...flags])).map(document => document.toJSON()).filter(Boolean);
+  const historyEnv = (container: any) => (container.env ?? []).filter((entry: any) => entry.name.startsWith('MTC_REQUEST_HISTORY_'));
+  const credential = (kind: string) => ['--set', `history.${kind}.existingSecret=${kind}-credentials`, '--set', `history.${kind}.userKey=username`, '--set', `history.${kind}.passwordKey=password`];
+  const common = ['--set', 'history.enabled=true', '--set', 'history.url=https://history.example.invalid:8443/archive', '--set', 'history.database=history'];
+  const roles = ['gateway', 'control', 'worker', 'all'];
+  const only = (...enabled: string[]) => roles.flatMap(role => ['--set', `roles.${role}.enabled=${enabled.includes(role)}`]);
+  const check = (documents: any[], expectedRoles: string[], enabled: boolean, url = 'https://history.example.invalid:8443/archive') => {
+    const deployments = documents.filter(document => document.kind === 'Deployment');
+    assert.deepEqual(deployments.map(document => document.metadata.labels['app.kubernetes.io/component']).sort(), [...expectedRoles].sort());
+    for (const document of deployments) {
+      const role = document.metadata.labels['app.kubernetes.io/component'];
+      assert.equal(document.metadata.name, `history-test-memeloop-token-center-${role}`);
+      const application = document.spec.template.spec.containers[0];
+      assert.deepEqual(application.args, ['serve', '--role', role]);
+      const kinds = role === 'all' ? ['reader', 'writer'] : [role === 'worker' ? 'writer' : 'reader'];
+      const expected = enabled ? [
+        { name: 'MTC_REQUEST_HISTORY_URL', value: url },
+        { name: 'MTC_REQUEST_HISTORY_DATABASE', value: 'history' },
+        ...kinds.flatMap(kind => ['USER', 'PASSWORD'].map(field => ({ name: `MTC_REQUEST_HISTORY_${kind.toUpperCase()}_${field}`, valueFrom: { secretKeyRef: { name: `${kind}-credentials`, key: field === 'USER' ? 'username' : 'password' } } }))),
+      ] : [];
+      assert.deepEqual(historyEnv(application), expected);
+    }
+    for (const document of documents) {
+      const spec = ['Deployment', 'Job'].includes(document.kind) ? document.spec.template.spec : null;
+      if (!spec) continue;
+      for (const init of spec.initContainers ?? []) assert.deepEqual(historyEnv(init), []);
+      if (document.kind === 'Job') for (const container of spec.containers) assert.deepEqual(historyEnv(container), []);
+    }
+  };
+  check(render(), ['gateway', 'control', 'worker'], false);
+  const split = [...common, ...credential('reader'), ...credential('writer')];
+  check(render(split), ['gateway', 'control', 'worker'], true);
+  check(render([...split, ...only('all'), '--set', 'roles.all.resources.limits.memory=2304Mi']), ['all'], true);
+  const readerOnly = [...common, ...only('gateway'), ...credential('reader')];
+  check(render(readerOnly), ['gateway'], true);
+  const ipv6 = 'http://[::1]:8123/archive';
+  check(render([...common, ...only('worker'), ...credential('writer'), '--set', `history.url=${ipv6}`]), ['worker'], true, ipv6);
+  for (const field of ['url', 'database']) assert.throws(() => render([...readerOnly, '--set', `history.${field}=`]));
+  for (const url of ['not-an-http-url', 'https://user:password@history.example.invalid', 'https://history.example.invalid/?secret=value', 'https://history.example.invalid/#fragment']) {
+    assert.throws(() => render([...readerOnly, '--set', `history.url=${url}`]));
+  }
+  for (const field of ['existingSecret', 'userKey', 'passwordKey']) assert.throws(() => render([...readerOnly, '--set', `history.reader.${field}=`]));
+});
+
 test('dedicated RustFS is isolated and archive routing requires explicit cutover', () => {
   const render = (flags: string[] = []): any[] => parseAllDocuments(run(helm, ['template', 'rustfs-test', chart, '--namespace', 'token-center', ...flags])).map(document => document.toJSON()).filter(Boolean);
   const flags = ['--values', join(chart, 'values-rustfs-test.yaml')];
@@ -294,7 +339,8 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
     const postgres = Math.max(...migrationVersions('common'), ...migrationVersions('postgres'));
     assert.equal(sqlite, postgres);
     has('default', `memeloop.io/schema-generation: "v${sqlite}"`);
-    count('default', 'image: "ghcr.io/memeloop-online/memeloop-token-center:v0.1.3"', 4);
+    const chartAppVersion = parseAllDocuments(read('charts/memeloop-token-center/Chart.yaml'))[0]!.toJSON().appVersion;
+    count('default', `image: "ghcr.io/memeloop-online/memeloop-token-center:v${chartAppVersion}"`, 4);
     count('digest', `image: "ghcr.io/memeloop-online/memeloop-token-center@${reviewed}"`, 4); lacks('digest', 'must-not-render');
     for (const deployment of parseAllDocuments(output.retainedWorker!).map(document => document.toJSON() as RuntimeDeployment).filter(document => document?.kind === 'Deployment')) {
       const role = deployment.spec.template.metadata.labels['app.kubernetes.io/component'];

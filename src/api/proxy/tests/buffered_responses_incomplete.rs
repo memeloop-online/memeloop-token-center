@@ -337,22 +337,23 @@ async fn buffered_incomplete_preserves_http_and_settles_only_valid_actual_usage_
             .all_request_events_after(0, None, 500)
             .await
             .unwrap();
+        let finished = events
+            .iter()
+            .filter(|event| event.request_id == row.request_id && event.event_kind == "finished")
+            .collect::<Vec<_>>();
+        assert_eq!(finished.len(), 1);
+        let finished = finished[0];
+        assert_eq!(finished.status_code, row.status_code);
+        assert_eq!(finished.lifecycle_state, row.lifecycle_state);
+        assert_eq!(finished.error_code, row.error_code);
         if valid_usage {
-            let finished = events
-                .iter()
-                .find(|event| event.request_id == row.request_id && event.event_kind == "finished")
-                .unwrap();
-            assert_eq!(finished.status_code, row.status_code);
-            assert_eq!(finished.lifecycle_state, row.lifecycle_state);
-            assert_eq!(finished.error_code, row.error_code);
             drain_completed_response_archive(&fixture).await;
         } else {
-            assert!(
-                !events
-                    .iter()
-                    .any(|event| event.request_id == row.request_id
-                        && event.event_kind == "finished")
-            );
+            let started = events
+                .iter()
+                .find(|event| event.request_id == row.request_id && event.event_kind == "started")
+                .unwrap();
+            assert!((started.event_at, started.event_id) < (finished.event_at, finished.event_id));
         }
         drain_archive_capture(&fixture).await;
         let refs = fixture

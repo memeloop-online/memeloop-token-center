@@ -188,15 +188,8 @@ async fn queued_recovery_cannot_overwrite_acknowledged_authentication_failure() 
 async fn saturated_terminal_publication_converges_by_fenced_probe_expiry() {
     let fixture = codex_route_fixture("saturated-terminal-expiry").await;
     let (mut guard, pool) = probe_guard(&fixture).await;
-    let mut releases = Vec::new();
-    for _ in 0..4 {
-        let (release, wait) = tokio::sync::oneshot::channel();
-        releases.push(release);
-        assert!(fixture.state.routing_persistence.submit(1, async move {
-            let _ = wait.await;
-            Ok(())
-        }));
-    }
+    fixture.state.routing_persistence.drain_for_test().await;
+    let saturation = fixture.state.routing_persistence.hold_all_jobs_for_test();
     assert!(
         !fixture
             .state
@@ -226,9 +219,7 @@ async fn saturated_terminal_publication_converges_by_fenced_probe_expiry() {
     .unwrap();
     assert_eq!(failures, 1);
     drop(guard);
-    for release in releases {
-        release.send(()).unwrap();
-    }
+    drop(saturation);
     fixture.state.routing_persistence.drain_for_test().await;
     sqlx::query(
         "UPDATE upstream_account_health SET probe_lease_until=0 WHERE upstream_account_id=$1",
