@@ -22,7 +22,12 @@ pub(super) fn classify(
     }
     let schema_rows: Vec<_> = rows
         .iter()
-        .filter(|(version, name)| !super::is_data_conversion_receipt(*version, name))
+        .filter(|(version, name)| {
+            !super::is_data_conversion_receipt(*version, name)
+                // Released optional 114 has a real receipt but is deliberately
+                // absent from the fresh SQL catalog. Accept only its exact identity.
+                && !(*version == super::forward_114::VERSION && name == super::forward_114::NAME)
+        })
         .collect();
     let Some((last, _)) = schema_rows.last().copied() else {
         return if rows.is_empty() {
@@ -263,6 +268,32 @@ mod tests {
         assert!(classify(&rows, &migrations).is_err());
         let mut rows = old_rows(&migrations);
         rows.swap(0, 1);
+        assert!(classify(&rows, &migrations).is_err());
+    }
+
+    #[test]
+    fn accepts_only_the_released_optional_forward114_receipt() {
+        let mut migrations = migrations();
+        migrations.retain(|step| step.version != super::super::forward_114::VERSION);
+        let mut rows: Vec<_> = migrations
+            .iter()
+            .map(|step| (step.version, step.name.to_owned()))
+            .collect();
+        rows.push((
+            super::super::forward_114::VERSION,
+            super::super::forward_114::NAME.to_owned(),
+        ));
+        rows.sort_by_key(|row| row.0);
+        assert_eq!(
+            classify(&rows, &migrations).unwrap(),
+            IdentityLedger::Canonical
+        );
+        let receipt = rows.iter_mut().find(|row| row.0 == 114).unwrap();
+        receipt.1 = "unknown optional migration".into();
+        assert!(classify(&rows, &migrations).is_err());
+        rows.iter_mut().find(|row| row.0 == 114).unwrap().1 =
+            super::super::forward_114::NAME.to_owned();
+        rows.retain(|row| row.0 != 115);
         assert!(classify(&rows, &migrations).is_err());
     }
 
