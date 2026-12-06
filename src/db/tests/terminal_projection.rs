@@ -1522,19 +1522,9 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
-    let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let schema = format!("terminal_retention_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut isolated = url::Url::parse(&database_url).unwrap();
-    isolated
-        .query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
-    let database = Database::connect_with_max(isolated.as_str(), 8)
-        .await
-        .unwrap();
+    // The projection advisory lock is database-wide, regardless of search_path.
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
+    let database = Database::connect_with_max(isolated.url(), 8).await.unwrap();
     database.migrate().await.unwrap();
     let (key, reservation, request_id) = historical(&database).await;
     assert!(maintenance(&database, prune_sql()).await.is_err());
@@ -1693,11 +1683,8 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
         .unwrap();
         assert_eq!(lifetime, 10);
     }
-    database.pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    database.close().await;
+    isolated.cleanup().await;
 }
 
 #[tokio::test]
