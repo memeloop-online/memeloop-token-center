@@ -5,6 +5,7 @@ use sqlx::{Row, Transaction};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum IdentityLedger {
     Canonical,
+    CanonicalPrefix,
     LegacyIdentity169,
 }
 
@@ -15,7 +16,6 @@ fn rejected() -> sqlx::Error {
 pub(super) fn classify(
     rows: &[(i64, String)],
     canonical: &[Migration],
-    convergence_version: i64,
 ) -> Result<IdentityLedger, sqlx::Error> {
     if rows.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
         return Err(rejected());
@@ -26,7 +26,7 @@ pub(super) fn classify(
         .collect();
     let Some((last, _)) = schema_rows.last().copied() else {
         return if rows.is_empty() {
-            Ok(IdentityLedger::Canonical)
+            Ok(IdentityLedger::CanonicalPrefix)
         } else {
             Err(rejected())
         };
@@ -34,13 +34,20 @@ pub(super) fn classify(
     let legacy = rows
         .iter()
         .any(|(version, name)| *version == 169 && name == "operator_identity_links");
+    if legacy
+        && (*last != 169
+            || !rows
+                .iter()
+                .any(|(version, name)| super::is_data_conversion_receipt(*version, name)))
+    {
+        return Err(rejected());
+    }
     let expected: Vec<_> = canonical
         .iter()
         .filter(|migration| migration.version <= *last)
         .filter_map(|migration| match migration.version {
-            164..=168 if legacy && *last == 169 => None,
+            164..=168 if legacy => None,
             169 if legacy => Some((169, "operator_identity_links")),
-            170 if legacy => None,
             version => Some((version, migration.name)),
         })
         .collect();
@@ -49,15 +56,20 @@ pub(super) fn classify(
             .into_iter()
             .zip(expected)
             .all(|((version, name), expected)| (*version, name.as_str()) == expected);
-    // Only the released old prefix and the transactionally converged prefix
-    // are admitted. A partially stamped bridge cannot be mistaken for either.
-    if !exact || (legacy && *last != 169 && *last < convergence_version) {
+    // Only the exact released old branch is legacy. Canonical prefixes are
+    // recognized separately and never establish completed convergence.
+    if !exact {
         return Err(rejected());
     }
     Ok(if legacy {
         IdentityLedger::LegacyIdentity169
-    } else {
+    } else if canonical
+        .last()
+        .is_some_and(|migration| migration.version == *last)
+    {
         IdentityLedger::Canonical
+    } else {
+        IdentityLedger::CanonicalPrefix
     })
 }
 
@@ -96,10 +108,9 @@ pub(super) async fn inspect_locked(
     transaction: &mut Transaction<'_, sqlx::Any>,
     backend: DatabaseBackend,
     canonical: &[Migration],
-    convergence_version: i64,
 ) -> Result<IdentityLedger, sqlx::Error> {
     let rows = read_ledger(transaction, backend).await?;
-    let ledger = classify(&rows, canonical, convergence_version)?;
+    let ledger = classify(&rows, canonical)?;
     if ledger == IdentityLedger::LegacyIdentity169 {
         validate_legacy_catalog(transaction, backend).await?;
     }
@@ -111,7 +122,7 @@ pub(super) async fn inspect_locked(
 async fn validate_legacy_catalog(
     connection: &mut AnyConnection,
     backend: DatabaseBackend,
-) -> Result<bool, sqlx::Error> {
+) -> Result<(), sqlx::Error> {
     if !matches!(backend, DatabaseBackend::PostgreSql) {
         return Err(rejected());
     }
@@ -124,8 +135,7 @@ async fn validate_legacy_catalog(
         }
         columns.push(row.try_get::<String, _>("name")?);
     }
-    let has_link_id = columns == ["issuer", "link_id", "service_principal_id", "subject"];
-    if !has_link_id && columns != ["issuer", "service_principal_id", "subject"] {
+    if columns != ["issuer", "service_principal_id", "subject"] {
         return Err(rejected());
     }
     let invalid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_constraint WHERE conrelid=to_regclass('operator_identity_links') AND (NOT convalidated OR condeferrable)")
@@ -141,31 +151,27 @@ async fn validate_legacy_catalog(
         "PRIMARY KEY (issuer, subject)".to_owned(),
         "UNIQUE (service_principal_id)".to_owned(),
     ];
-    if has_link_id {
-        expected.push("UNIQUE (link_id)".to_owned());
-    }
     expected.sort();
     if constraints != expected {
         return Err(rejected());
     }
-    Ok(has_link_id)
+    Ok(())
 }
 
 /// Preserve the exact released receipt before the caller converges numbering.
-/// The audit copy and identity upgrade share the caller's transaction, so a
-/// failure cannot leave either a partial audit receipt or partially filled IDs.
-/// Existing issuer/subject/principal values are never updated.
-pub(super) async fn preserve_and_upgrade_legacy_identity(
+/// The audit copy shares the caller's transaction. The original three-column
+/// table and its rows remain unchanged and accept the released Control writer.
+pub(super) async fn preserve_legacy_receipt(
     transaction: &mut Transaction<'_, sqlx::Any>,
     backend: DatabaseBackend,
 ) -> Result<(), sqlx::Error> {
     if !matches!(backend, DatabaseBackend::PostgreSql) {
         return Err(rejected());
     }
-    sqlx::query("LOCK TABLE operator_identity_links IN ACCESS EXCLUSIVE MODE NOWAIT")
+    sqlx::query("LOCK TABLE operator_identity_links IN ACCESS SHARE MODE NOWAIT")
         .execute(&mut **transaction)
         .await?;
-    let has_link_id = validate_legacy_catalog(transaction, backend).await?;
+    validate_legacy_catalog(transaction, backend).await?;
     let receipt = sqlx::query("SELECT name, applied_at FROM schema_migrations WHERE version=169")
         .fetch_one(&mut **transaction)
         .await?;
@@ -184,30 +190,6 @@ pub(super) async fn preserve_and_upgrade_legacy_identity(
         || saved.try_get::<i64, _>("source_applied_at")? != applied_at
     {
         return Err(rejected());
-    }
-    if !has_link_id {
-        sqlx::query("ALTER TABLE operator_identity_links ADD COLUMN link_id TEXT")
-            .execute(&mut **transaction)
-            .await?;
-        loop {
-            let rows = sqlx::query("SELECT issuer, subject FROM operator_identity_links WHERE link_id IS NULL ORDER BY issuer, subject LIMIT 1000")
-                .fetch_all(&mut **transaction).await?;
-            if rows.is_empty() {
-                break;
-            }
-            for row in rows {
-                sqlx::query("UPDATE operator_identity_links SET link_id=$1 WHERE issuer=$2 AND subject=$3 AND link_id IS NULL")
-                    .bind(uuid::Uuid::now_v7().to_string())
-                    .bind(row.try_get::<String, _>("issuer")?)
-                    .bind(row.try_get::<String, _>("subject")?)
-                    .execute(&mut **transaction).await?;
-            }
-        }
-        sqlx::query("ALTER TABLE operator_identity_links ADD CONSTRAINT operator_identity_links_link_id_key UNIQUE (link_id)")
-            .execute(&mut **transaction).await?;
-        sqlx::query("ALTER TABLE operator_identity_links ALTER COLUMN link_id SET NOT NULL")
-            .execute(&mut **transaction)
-            .await?;
     }
     validate_legacy_catalog(transaction, backend).await?;
     Ok(())
@@ -233,29 +215,34 @@ mod tests {
     }
 
     fn old_rows(migrations: &[Migration]) -> Vec<(i64, String)> {
-        migrations
+        let mut rows: Vec<_> = migrations
             .iter()
             .filter(|step| step.version <= 163)
             .map(|step| (step.version, step.name.to_owned()))
-            .chain([(169, "operator_identity_links".to_owned())])
-            .collect()
+            .chain([
+                (
+                    142,
+                    "plaintext state instead of sealed envelopes".to_owned(),
+                ),
+                (169, "operator_identity_links".to_owned()),
+            ])
+            .collect();
+        rows.sort_by_key(|row| row.0);
+        rows
     }
 
     #[test]
     fn recognizes_exact_legacy_prefix_and_native_conversion_receipt() {
         let migrations = migrations();
         let mut rows = old_rows(&migrations);
-        rows.push((
-            142,
-            "plaintext state instead of sealed envelopes".to_owned(),
-        ));
-        rows.sort_by_key(|row| row.0);
         assert_eq!(
-            classify(&rows, &migrations, 173).unwrap(),
+            classify(&rows, &migrations).unwrap(),
             IdentityLedger::LegacyIdentity169
         );
         rows.iter_mut().find(|row| row.0 == 142).unwrap().1 = "unknown conversion".into();
-        assert!(classify(&rows, &migrations, 173).is_err());
+        assert!(classify(&rows, &migrations).is_err());
+        rows.retain(|row| row.0 != 142);
+        assert!(classify(&rows, &migrations).is_err());
     }
 
     #[test]
@@ -264,39 +251,39 @@ mod tests {
         assert!(
             classify(
                 &[(142, "plaintext state instead of sealed envelopes".into())],
-                &migrations,
-                173
+                &migrations
             )
             .is_err()
         );
         let mut rows = old_rows(&migrations);
         rows.push((171, "canonical".into()));
-        assert!(classify(&rows, &migrations, 173).is_err());
+        assert!(classify(&rows, &migrations).is_err());
         let mut rows = old_rows(&migrations);
         rows.remove(8);
-        assert!(classify(&rows, &migrations, 173).is_err());
+        assert!(classify(&rows, &migrations).is_err());
         let mut rows = old_rows(&migrations);
         rows.swap(0, 1);
-        assert!(classify(&rows, &migrations, 173).is_err());
+        assert!(classify(&rows, &migrations).is_err());
     }
 
     #[test]
-    fn recognizes_canonical_and_complete_converged_ledgers() {
+    fn distinguishes_canonical_prefix_and_rejects_virtual_convergence() {
         let migrations = migrations();
         let canonical: Vec<_> = migrations
             .iter()
             .map(|step| (step.version, step.name.to_owned()))
             .collect();
         assert_eq!(
-            classify(&canonical, &migrations, 173).unwrap(),
+            classify(&canonical, &migrations).unwrap(),
             IdentityLedger::Canonical
         );
-        let mut converged = canonical;
+        let mut converged = canonical.clone();
         converged.retain(|row| row.0 != 170);
         converged.iter_mut().find(|row| row.0 == 169).unwrap().1 = "operator_identity_links".into();
         assert_eq!(
-            classify(&converged, &migrations, 173).unwrap(),
-            IdentityLedger::LegacyIdentity169
+            classify(&canonical[..canonical.len() - 1], &migrations).unwrap(),
+            IdentityLedger::CanonicalPrefix
         );
+        assert!(classify(&converged, &migrations).is_err());
     }
 }
