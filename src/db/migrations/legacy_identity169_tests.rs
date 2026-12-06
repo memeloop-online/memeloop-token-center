@@ -47,7 +47,13 @@ async fn released_database(database: &Database) {
         .execute(&mut *transaction).await.unwrap();
     // Same real execution and v43 conversion as the released migrator, not a
     // current database downgraded by removing tables or stamping old receipts.
-    apply_migration_range(&mut transaction, POSTGRES_MIGRATIONS, i64::MIN, 43)
+    apply_migration_range(&mut transaction, POSTGRES_MIGRATIONS, i64::MIN, 1)
+        .await
+        .unwrap();
+    // This runtime-owned index was part of released migrate(), outside its SQL registry.
+    sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS upstream_accounts_oauth_session_idx ON upstream_accounts(oauth_session_id) WHERE oauth_session_id IS NOT NULL")
+        .execute(&mut *transaction).await.unwrap();
+    apply_migration_range(&mut transaction, POSTGRES_MIGRATIONS, 2, 43)
         .await
         .unwrap();
     backfill_routing_grants_from_legacy_policy(&mut transaction)
