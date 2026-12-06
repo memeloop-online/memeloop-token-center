@@ -194,16 +194,15 @@ impl ArchiveStore {
             crate::archive_staging::ArchiveStagingPurpose::Response,
             uuid::Uuid::now_v7(),
         )?;
-        if let Some(scope) = scope {
-            if let Some(rule) = self
+        if let Some(scope) = scope
+            && let Some(rule) = self
                 .write_rules
                 .rules
                 .iter()
                 .find(|r| r.tenant == scope.tenant && r.key == scope.key)
-            {
-                return self
-                    .select_staging_key(key.with_backend_identity(Some(&rule.backend_identity))?);
-            }
+        {
+            return self
+                .select_staging_key(key.with_backend_identity(Some(&rule.backend_identity))?);
         }
         self.select_staging_key(key)
     }

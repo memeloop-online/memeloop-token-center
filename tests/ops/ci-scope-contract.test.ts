@@ -87,6 +87,17 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       assert.deepEqual(fallback.scopes, fullPlugin);
       assert.equal(fallback.evidence.force_full, true);
     }
+    for (const path of ['src/runtime.rs', 'tests/load/memory.ts']) {
+      git('read-tree', actualBase);
+      mkdirSync(join(temporary, 'tests/load'), { recursive: true });
+      writeFileSync(join(temporary, path), 'candidate change\n');
+      git('add', path);
+      const candidate = commit('candidate', actualBase);
+      const verifiedMerge = commit('merge candidate', actualBase, candidate);
+      git('update-ref', 'HEAD', verifiedMerge);
+      assert.deepEqual(resolve(verifiedMerge, candidate).scopes,
+        { ...(path.startsWith('src/') ? fullPlugin : full), memory_acceptance: 'false' }, path);
+    }
     git('update-ref', 'HEAD', prHead);
     assert.deepEqual(resolve(prHead, prHead).scopes, fullPlugin, 'one-parent checkout must not grant skips');
     const octopus = commit('unexpected three-parent merge', actualBase, prHead, eventBase);
