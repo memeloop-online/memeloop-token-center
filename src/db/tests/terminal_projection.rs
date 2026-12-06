@@ -20,17 +20,7 @@ async fn fixture_originals(
     let archive = database.body_archive().unwrap();
     for (side, document) in [("request", Some(request)), ("response", response)] {
         if let Some(document) = document {
-            let object = archive
-                .put_tenant_content(
-                    tenant,
-                    bytes::Bytes::from(serde_json::to_vec(document).unwrap()),
-                )
-                .await
-                .unwrap();
-            archive
-                .publish_raw_capture(tenant, request_id, side, &object)
-                .await
-                .unwrap();
+            fixture_document(database, tenant, request_id, side, document).await;
         } else {
             archive
                 .publish_raw_capture_failure(tenant, request_id, side)
@@ -38,6 +28,28 @@ async fn fixture_originals(
                 .unwrap();
         }
     }
+}
+
+async fn fixture_document(
+    database: &Database,
+    tenant: Uuid,
+    request_id: Uuid,
+    side: &str,
+    document: &serde_json::Value,
+) -> crate::archive::CasArchiveObject {
+    let archive = database.body_archive().unwrap();
+    let object = archive
+        .put_tenant_content(
+            tenant,
+            bytes::Bytes::from(serde_json::to_vec(document).unwrap()),
+        )
+        .await
+        .unwrap();
+    archive
+        .publish_raw_capture(tenant, request_id, side, &object)
+        .await
+        .unwrap();
+    object
 }
 
 async fn prepare_fixture_request(database: &Database, tenant: Uuid, request_id: Uuid, owner: Uuid) {
@@ -209,12 +221,21 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
     .await
     .unwrap();
     let database = &state.db;
-    let (key, parent_reservation, parent) = admitted(database, false).await;
+    let parent_body = serde_json::json!({"messages": [{"role": "user", "content": "one"}]});
+    let child_body = serde_json::json!({"messages": [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "hello"},
+        {"role": "user", "content": "three"}
+    ]});
+    let (key, parent_reservation, parent) =
+        admitted_with_request(database, false, Some(&parent_body), "").await;
     let price = database
         .upsert_model_price("deferred-order", "USD", Decimal::ONE, Decimal::ONE)
         .await
         .unwrap();
     let child = Uuid::now_v7();
+    let child_request =
+        fixture_document(database, key.tenant_id, child, "request", &child_body).await;
     let child_reservation = database
         .start_proxy_request(StartProxyRequest {
             request_id: child,
@@ -224,7 +245,7 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
             output_token_ceiling: 10,
             protocol: "openai",
             model: "deferred-order",
-            request_object: "gap://deferred-order/request",
+            request_object: &child_request.object_locator,
             upstream_account_id: None,
             model_route_id: None,
         })
@@ -234,22 +255,16 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
         session_id: Some("deferred-order".into()),
         ..Default::default()
     };
-    let parent_body = serde_json::json!({"messages": [{"role": "user", "content": "one"}]});
-    let child_body = serde_json::json!({"messages": [
-        {"role": "user", "content": "one"},
-        {"role": "assistant", "content": "hello"},
-        {"role": "user", "content": "three"}
-    ]});
     for (request_id, reservation, body) in [
         (child, &child_reservation, &child_body),
         (parent, &parent_reservation, &parent_body),
     ] {
         let response =
             serde_json::json!({"choices":[{"message":{"role":"assistant","content":"hello"}}]});
-        fixture_originals(database, key.tenant_id, request_id, body, Some(&response)).await;
+        let response_object =
+            fixture_document(database, key.tenant_id, request_id, "response", &response).await;
         let mut input = finish(&key, reservation, request_id);
-        input.response_object =
-            r#"inline-json:{"choices":[{"message":{"role":"assistant","content":"hello"}}]}"#;
+        input.response_object = &response_object.object_locator;
         input.conversation = Some(ProxyConversationInput {
             key: &key,
             request_json: body,
@@ -283,6 +298,38 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
                 .await
                 .unwrap()
         );
+    }
+    // A completed projection cannot be claimed/replayed into duplicate edges.
+    assert!(
+        database
+            .claim_conversation_projection_tasks(Uuid::now_v7(), 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for (request_id, body) in [(parent, &parent_body), (child, &child_body)] {
+        let archive = database.body_archive().unwrap();
+        for (side, expected) in [
+            ("request", body.clone()),
+            (
+                "response",
+                serde_json::json!({"choices":[{"message":{"role":"assistant","content":"hello"}}]}),
+            ),
+        ] {
+            let object = archive
+                .raw_capture_reference(key.tenant_id, request_id, side)
+                .await
+                .unwrap()
+                .unwrap();
+            let bytes = archive
+                .get_tenant_content(key.tenant_id, &object, object.size_bytes as usize)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                expected
+            );
+        }
     }
     let edges: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT source.request_id, target.request_id, edge.relation_kind FROM conversation_edges edge JOIN conversation_observations source ON source.id = edge.from_observation_id JOIN conversation_observations target ON target.id = edge.to_observation_id",
@@ -475,6 +522,15 @@ async fn admitted(
     database: &Database,
     metered: bool,
 ) -> (AuthenticatedKey, UsageReservation, Uuid) {
+    admitted_with_request(database, metered, None, "gap://terminal-projection/request").await
+}
+
+async fn admitted_with_request(
+    database: &Database,
+    metered: bool,
+    request: Option<&serde_json::Value>,
+    fallback_locator: &str,
+) -> (AuthenticatedKey, UsageReservation, Uuid) {
     let unique = Uuid::now_v7().to_string();
     let pepper = b"terminal projection acceptance test pepper";
     let issued = database
@@ -508,6 +564,11 @@ async fn admitted(
         .await
         .unwrap();
     let request_id = Uuid::now_v7();
+    let request_object = if let Some(request) = request {
+        Some(fixture_document(database, key.tenant_id, request_id, "request", request).await)
+    } else {
+        None
+    };
     let reservation = database
         .start_proxy_request(StartProxyRequest {
             request_id,
@@ -517,7 +578,9 @@ async fn admitted(
             output_token_ceiling: 10,
             protocol: "openai",
             model: &unique,
-            request_object: "gap://terminal-projection/request",
+            request_object: request_object
+                .as_ref()
+                .map_or(fallback_locator, |object| object.object_locator.as_str()),
             upstream_account_id: None,
             model_route_id: None,
         })
