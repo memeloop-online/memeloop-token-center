@@ -18,14 +18,14 @@ function cleanupOwnedImage(
 test('plugin installer image uses official pinned Cosign and is non-root', (context) => {
   const dockerfile = 'Dockerfile.plugin-installer';
   for (const needle of [
-    'ARG GO_IMAGE=golang:1.27.3-bookworm',
+    'ARG GO_IMAGE=golang:1.27.4-bookworm',
     'ARG RUNTIME_IMAGE=gcr.io/distroless/base-nossl-debian13:nonroot',
     'COPY --from=builder /tmp/libgcc_s.so.1 /usr/local/lib/libgcc_s.so.1',
     'ENV LD_LIBRARY_PATH=/usr/local/lib', 'USER 10001:10001',
     'ENTRYPOINT ["/usr/local/bin/install-plugin-oci"]',
   ]) contains(dockerfile, needle);
   excludes(dockerfile, /^ARG\s+COSIGN_(?:VERSION|SHA|DIGEST|COMMIT)/m);
-  contains('Dockerfile', 'ARG GO_IMAGE=golang:1.27.3-bookworm');
+  contains('Dockerfile', 'ARG GO_IMAGE=golang:1.27.4-bookworm');
   contains('Dockerfile', '/usr/local/bin/cosign');
   contains('Dockerfile', '/usr/local/bin/install-plugin-oci');
   contains('src/plugin_runtime_companions.rs', 'COSIGN_VERIFIER_VERSION: &str = "v3.1.4-mtc.1"');
@@ -37,7 +37,7 @@ test('plugin installer image uses official pinned Cosign and is non-root', (cont
     contains(builder, 'GOSUMDB=sum.golang.org');
     contains(builder, 'golang.org/x/net@v0.62.0');
     contains(builder, 'go version -m /tmp/cosign');
-    contains(builder, 'go1\\.27\\.3$');
+    contains(builder, 'go1\\.27\\.4$');
     contains(builder, 'github.com/klauspost/compress[[:space:]]+v1\\.20\\.1[[:space:]]');
     contains(builder, 'go build -mod=readonly');
     excludes(builder, 'v3.1.3-security.patch');
@@ -69,7 +69,7 @@ test('plugin installer image uses official pinned Cosign and is non-root', (cont
     assert.equal(run('docker', ['image', 'inspect', '--format', '{{index .Config.Labels "io.memeloop.cosign.version"}}', image]).trim(), 'v3.1.4-mtc.1');
     const version = JSON.parse(run('docker', ['run', '--rm', '--entrypoint', '/usr/local/bin/cosign', image, 'version', '--json'])) as { gitVersion?: string; goVersion?: string };
     assert.equal(version.gitVersion, 'v3.1.4-mtc.1');
-    assert.equal(version.goVersion, 'go1.27.3');
+    assert.equal(version.goVersion, 'go1.27.4');
     const help = run('docker', ['run', '--rm', image, '--help']);
     assert.match(help, /--inventory-file/);
     assert.match(help, /--inventory-entry-file/);
