@@ -159,7 +159,11 @@ async fn kimi_error_envelopes_preserve_original_bytes_and_safe_internal_classifi
                 .await
                 .unwrap();
             assert!(
-                !refs.response_object.as_deref().unwrap().starts_with("inline-json:"),
+                !refs
+                    .response_object
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("inline-json:"),
                 "{label}"
             );
             assert_eq!(

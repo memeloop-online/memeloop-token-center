@@ -5035,7 +5035,10 @@ fn assert_codex_supplier_failure_terminal(rendered: &str) {
                 "duplicate failure terminal"
             );
         } else {
-            assert!(failed.is_none(), "unexpected data after the failure terminal");
+            assert!(
+                failed.is_none(),
+                "unexpected data after the failure terminal"
+            );
             assert_ne!(event, Some("error"));
             assert_ne!(payload["type"], "error");
             assert_ne!(event, Some("response.incomplete"));
