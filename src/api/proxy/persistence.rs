@@ -585,11 +585,11 @@ mod tests {
     #[tokio::test]
     async fn deferred_persistence_has_no_waiting_jobs_when_saturated() {
         let persistence = Arc::new(Persistence::default());
-        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
         for _ in 0..JOBS {
             let gate = gate.clone();
             assert!(persistence.submit(1024, async move {
-                gate.notified().await;
+                gate.acquire().await.unwrap().forget();
                 Ok(())
             }));
         }
@@ -597,8 +597,7 @@ mod tests {
         assert_eq!(persistence.jobs.available_permits(), 0);
         assert_eq!(persistence.bytes.available_permits(), BYTES - JOBS * 1024);
         assert!(persistence.render().contains("outcome=\"capacity\"} 1"));
-        tokio::task::yield_now().await;
-        gate.notify_waiters();
+        gate.add_permits(JOBS);
         tokio::time::timeout(Duration::from_secs(1), async {
             while persistence.jobs.available_permits() != JOBS {
                 tokio::task::yield_now().await;
