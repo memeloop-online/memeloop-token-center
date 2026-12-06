@@ -311,16 +311,59 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            client.append(&[snapshot.clone()]).await.unwrap();
-            client.append(&[snapshot.clone()]).await.unwrap();
-            sqlx::query("UPDATE request_history_state SET mode='clickhouse' WHERE id=1")
-                .execute(&database.pool)
+            // Use the existing activation/baseline/W/exact ACK/switch chain,
+            // rather than a SQL mode override, before testing the independent metric.
+            database.history_start().await.unwrap();
+            for source in [
+                crate::request_history::HistorySource::Native,
+                crate::request_history::HistorySource::Generation,
+                crate::request_history::HistorySource::Archive,
+                crate::request_history::HistorySource::Event,
+            ] {
+                while database
+                    .history_backfill_source_page(64, Some(source))
+                    .await
+                    .unwrap()
+                    != 0
+                {}
+            }
+            let source_database = database
+                .clone()
+                .with_auxiliary_pool_max_connections(1)
+                .independent_persistence_pool();
+            let owner = Uuid::now_v7();
+            let mut source = database
+                .history_begin_source_snapshot(&source_database, owner)
                 .await
                 .unwrap();
+            while source
+                .verify_next_page(database, client, client, 64)
+                .await
+                .unwrap()
+                != 0
+            {}
+            source
+                .verify_surface_parity(database, client)
+                .await
+                .unwrap();
+            let receipt = source.finish(database).await.unwrap();
+            database
+                .history_resume_delivery(owner, receipt["epoch"].as_i64().unwrap())
+                .await
+                .unwrap();
+            crate::request_history::migration::drain(database, client, 64)
+                .await
+                .unwrap();
+            let proof = database.history_verify_watermark(client).await.unwrap();
+            assert_eq!(proof["cutover_ready"], true);
+            database.history_switch_watermark(client).await.unwrap();
+            snapshot.revision = database.history_revision().await.unwrap() + 1000;
+            client.append(&[snapshot.clone()]).await.unwrap();
+            client.append(&[snapshot.clone()]).await.unwrap();
             assert_eq!(database.history_mode().await.unwrap(), "clickhouse");
             // The ordinary history detail reader still returns the CH copy.
             // Make it distinguishable from the source without changing admission.
-            snapshot.revision = 2;
+            snapshot.revision += 1;
             snapshot.payload.as_mut().unwrap()["model"] = serde_json::json!("history-only-label");
             client.append(&[snapshot.clone()]).await.unwrap();
             let stored = client
@@ -339,11 +382,11 @@ mod tests {
                 serde_json::to_value(&counts.observed_model_counts).unwrap()
             );
             // A later CH tombstone, and replay of its old revision, affect only history.
-            snapshot.revision = 3;
+            snapshot.revision += 1;
             snapshot.payload = None;
             snapshot.statistics = None;
             client.append(&[snapshot.clone()]).await.unwrap();
-            snapshot.revision = 2;
+            snapshot.revision -= 1;
             client.append(&[snapshot]).await.unwrap();
             assert!(
                 client
@@ -419,10 +462,7 @@ mod tests {
                 152
             );
             // Return to shadow for the remaining shared tenant/gap/prune contracts.
-            sqlx::query("UPDATE request_history_state SET mode='shadow' WHERE id=1")
-                .execute(&database.pool)
-                .await
-                .unwrap();
+            database.history_switch(false).await.unwrap();
         }
         // Same model in two tenants is two independently scoped entries.
         let global = database.model_request_counts(None, &filter).await.unwrap();
