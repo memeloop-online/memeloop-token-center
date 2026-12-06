@@ -652,7 +652,15 @@ jobs:
             # cucumber's harness rejects nextest's --list probe.
             cargo test --locked --all-features --test cucumber
           else
-            cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 ${{ matrix.args }}
+            pr_filter=()
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              # The real 600s stream and 310s silence contracts still run on
+              # push and dispatch. PRs retain the virtual and short real cases.
+              pr_filter=(-- --exact
+                --skip api::proxy::tests::responses_transport::explicit_900_second_timeout_streams_past_600_and_settles_once
+                --skip api::proxy::tests::codex_http2_long_silence::real_http2_long_silence_and_idle_pool_acceptance)
+            fi
+            cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 ${{ matrix.args }} "${pr_filter[@]}"
           fi
 
   migration-smoke:
