@@ -137,7 +137,7 @@ impl Database {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
             DatabaseBackend::Sqlite => "",
         };
-        let eligibility = terminal_claim_eligibility(7, 9, self.deferred_operational_events());
+        let eligibility = terminal_claim_eligibility(7, 9, self.can_drain_deferred_terminal_events());
         let statement = format!(
             "UPDATE terminal_projection_outbox SET lease_owner=$7,lease_expires_at=$8,attempts=attempts+1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND account_id=$4 AND reservation_id=$5 AND created_at=$6 AND {eligibility}{suffix}) RETURNING request_id"
         );

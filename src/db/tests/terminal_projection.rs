@@ -1856,7 +1856,7 @@ async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recover
     .execute(&db.pool)
     .await
     .unwrap();
-    db.deferred_operational_events_test = true;
+    db.deferred_operational_events_test = (true, true);
     let (key, reservation, id) = admitted(&db, false).await;
     let mut gate = db.pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")

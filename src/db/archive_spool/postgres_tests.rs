@@ -855,7 +855,7 @@ impl PgFixture {
             backend: DatabaseBackend::PostgreSql,
             terminal_projection_enabled: false,
             schema_track: std::sync::Arc::new(std::sync::OnceLock::new()),
-            deferred_operational_events_test: false,
+            deferred_operational_events_test: (false, false),
             gateway_persistence: isolated_gateway_persistence(&url, &schema),
             oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         };

@@ -331,7 +331,7 @@ pub struct Database {
     schema_track: std::sync::Arc<std::sync::OnceLock<capability::SchemaTrack>>,
     gateway_persistence: std::sync::Arc<gateway_persistence::GatewayPersistence>,
     #[cfg(test)]
-    deferred_operational_events_test: bool,
+    deferred_operational_events_test: (bool, bool),
     #[cfg(test)]
     pub(crate) oauth_refresh_write_phase_seam:
         std::sync::Arc<tokio::sync::Mutex<Option<OAuthRefreshWritePhaseSeam>>>,
@@ -789,7 +789,7 @@ impl Database {
             auxiliary_pool_max_connections: 2,
             connection_profile: profile,
             #[cfg(test)]
-            deferred_operational_events_test: false,
+            deferred_operational_events_test: (false, false),
             #[cfg(test)]
             oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         };

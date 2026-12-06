@@ -1357,7 +1357,7 @@ impl Database {
 
         let mut transaction = self.begin_write_transaction().await?;
         let result: Result<bool, ConversationContentError> = async {
-        if self.deferred_operational_events()
+        if self.can_drain_deferred_terminal_events()
             && !super::terminal_projection::try_fence_operational_events_in_transaction(
                 &mut transaction, &request_id.to_string(),
             ).await?
@@ -1579,7 +1579,7 @@ impl Database {
             tenant_id,
             key_id,
             !self.legacy163_mode()?,
-            self.deferred_operational_events(),
+            self.can_drain_deferred_terminal_events(),
         )
         .await? {
             return Ok(false);

@@ -2246,7 +2246,7 @@ impl Database {
                 }),
             TerminalMetadata {
                 started_marker: !self.legacy163_mode()?,
-                defer_finished_event: self.deferred_operational_events(),
+                defer_finished_event: self.should_defer_terminal_events(),
                 cause: input.terminal_cause,
                 cache_coverage: usage.cache_coverage.filter(|coverage| {
                     usage_basis == Some(crate::model::RequestUsageBasis::ProviderReported)

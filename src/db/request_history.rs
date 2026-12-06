@@ -395,7 +395,7 @@ impl Database {
         &self,
         transaction: &mut Transaction<'_, Any>,
     ) -> Result<(), HistoryError> {
-        if self.deferred_operational_events() {
+        if self.can_drain_deferred_terminal_events() {
             let pending: i64 = sqlx::query_scalar(
                 "SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM proxy_operational_terminals WHERE finished_event_pending=1)
                  OR EXISTS (SELECT 1 FROM request_record_locators WHERE finished_event_envelope_json IS NOT NULL)

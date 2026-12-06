@@ -108,7 +108,7 @@ impl Database {
         if self.legacy163_mode()? {
             return Ok(());
         }
-        let deferred = self.deferred_operational_events();
+        let deferred = self.can_drain_deferred_terminal_events();
         let candidates = if deferred {
             "SELECT id, created_at, tenant_id, key_id FROM (
                 SELECT id, created_at, tenant_id, key_id FROM request_records
@@ -294,7 +294,7 @@ impl Database {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
             DatabaseBackend::Sqlite => "",
         };
-        let eligibility = terminal_claim_eligibility(1, 3, self.deferred_operational_events());
+        let eligibility = terminal_claim_eligibility(1, 3, self.can_drain_deferred_terminal_events());
         let statement = format!(
             "UPDATE terminal_projection_outbox SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE {eligibility} ORDER BY completed_at, request_id LIMIT $4{suffix}) RETURNING request_id"
         );
@@ -350,7 +350,7 @@ impl Database {
         lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
         let request_id = request_id.to_string();
         let owner = lease_owner.to_string();
-        if self.deferred_operational_events()
+        if self.can_drain_deferred_terminal_events()
             && !try_fence_operational_events_in_transaction(&mut transaction, &request_id).await?
         {
             transaction.rollback().await?;
@@ -477,7 +477,7 @@ impl Database {
             ),
             None => None,
         };
-        if self.deferred_operational_events()
+        if self.can_drain_deferred_terminal_events()
             && !super::lifecycle::try_request_event_cursor(&mut transaction).await?
         {
             transaction.rollback().await?;

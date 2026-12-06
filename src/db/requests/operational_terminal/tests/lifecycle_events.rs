@@ -392,7 +392,7 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
         .execute(&fixture.database.pool)
         .await
         .unwrap();
-    fixture.database.deferred_operational_events_test = true;
+    fixture.database.deferred_operational_events_test = (true, true);
     let db = &fixture.database;
     let id = fixture.claim.request_id;
     let mut gate = if matches!(db.backend, DatabaseBackend::PostgreSql) {
