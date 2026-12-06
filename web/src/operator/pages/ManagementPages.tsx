@@ -107,7 +107,6 @@ const Form = OperatorSchemaForm;
 
 const secretResponseRequestPolicy = {
   cache: 'no-store',
-  credentials: 'omit',
   referrerPolicy: 'no-referrer',
 } as const;
 

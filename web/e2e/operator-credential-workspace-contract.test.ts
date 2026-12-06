@@ -165,7 +165,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await limits.getByText('Unlimited', { exact: true }).waitFor();
     await limits.getByRole('heading', { name: 'Recorded costs', exact: true }).waitFor();
     assert.equal(await limits.getByText('RPM', { exact: true }).count(), 0);
-    await clientCopy.getByRole('button', { name: 'Back', exact: true }).click();
+    await clientCopy.locator('.create-journey [data-workspace-toggle]').getByText('Close', { exact: true }).click();
     await clientCopy.getByRole('button', { name: 'Copy credential', exact: true }).click();
     const copyPanel = clientCopy.locator('.credential-secret-priority');
     await copyPanel.getByText('mtc_client_copied', { exact: true }).waitFor();
@@ -180,7 +180,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       method: 'POST',
       path: '/internal/v1/keys/key-copy/copy',
       cache: 'no-store',
-      credentials: 'omit',
+      credentials: 'same-origin',
       referrerPolicy: 'no-referrer',
       hasSignal: true,
     });
@@ -410,7 +410,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       assert.equal(JSON.parse(policyRequest.body!).enforcement_mode, editedMode);
       assert.equal(JSON.parse(policyRequest.body!).daily_budget, null);
       const aliasRequest = await client.evaluate(() => window.credentialFixture.requests.find(request => request.method === 'PATCH' && request.path.endsWith('/key-form/alias')));
-      assert.equal(JSON.parse(aliasRequest!.body!).alias, renamedAlias, 'the unified editor saves the alias through the existing rename endpoint');
+      assert.deepEqual(JSON.parse(aliasRequest!.body!), { alias: renamedAlias }, 'renaming never rewrites the principal binding');
       assert.equal(await client.evaluate(() => window.credentialFixture.requests.filter(request => request.method === 'PUT' && request.path.endsWith('/routing')).length), 0, 'an untouched routing section is never rewritten');
       await client.getByText(english ? 'Saved changes to Research workspace renamed.' : '已保存对 研发工作区改名 的修改。', { exact: true }).waitFor();
 

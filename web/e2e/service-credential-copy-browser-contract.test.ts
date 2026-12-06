@@ -77,6 +77,7 @@ test('service credential copying uses original values and explains every unavail
       if (writes.length) {
         assert.equal(writes[0].path, '/internal/v1/service-tokens/service-existing/copy');
         assert.equal(writes[0].cache, 'no-store');
+        assert.equal(writes[0].credentials, 'same-origin');
         assert.equal(writes[0].hasSignal, true);
       }
       await page.close();
