@@ -133,6 +133,14 @@ async fn pinned_runtime_keeps_old_plan_and_observe_after_package_upgrade() {
         candidate,
         outcome: GroupRoutingOutcome::TransientFailure,
     };
+    let _routing_logs = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter("memeloop_token_center::plugin::routing=warn")
+            .without_time()
+            .with_ansi(false)
+            .with_test_writer()
+            .finish(),
+    );
     assert_eq!(
         pinned
             .execute_group_routing_plan("router", &request)
