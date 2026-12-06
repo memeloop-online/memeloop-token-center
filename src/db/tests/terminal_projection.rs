@@ -456,11 +456,30 @@ async fn sqlite_session_body_rebuild_rewrites_only_two_locator_rows() {
             .record_conversation_observation(&key, request_id, &request, &hints, None)
             .await
             .unwrap();
+        // A complete rebuild source is published by its real request/side owner.
+        // Keep the missing/empty locator cases unchanged and ineligible.
+        let rebuildable =
+            !request_object.is_empty() && response_object.is_some_and(|value| !value.is_empty());
+        let (request_object, response_object) = if rebuildable {
+            let request_source =
+                fixture_document(database, key.tenant_id, request_id, "request", &request).await;
+            let response_source =
+                fixture_document(database, key.tenant_id, request_id, "response", &response).await;
+            (
+                request_source.object_locator,
+                Some(response_source.object_locator),
+            )
+        } else {
+            (
+                request_object.to_owned(),
+                response_object.map(str::to_owned),
+            )
+        };
         sqlx::query(
             "UPDATE request_records SET request_object = $1, response_object = $2 WHERE id = $3",
         )
-        .bind(request_object)
-        .bind(response_object)
+        .bind(&request_object)
+        .bind(&response_object)
         .bind(request_id.to_string())
         .execute(&database.pool)
         .await
@@ -468,7 +487,7 @@ async fn sqlite_session_body_rebuild_rewrites_only_two_locator_rows() {
         // Both old snapshot columns must be cleared before exposing a rebuild.
         sqlx::query("UPDATE conversation_projection_outbox SET projected_at = 1, statistics_outcome = 'applied', semantic_snapshot_json = '{}', semantic_payload_snapshot_json = '{}', lease_owner = NULL, lease_expires_at = NULL WHERE request_id = $1")
             .bind(request_id.to_string()).execute(&database.pool).await.unwrap();
-        if !request_object.is_empty() && response_object.is_some_and(|value| !value.is_empty()) {
+        if rebuildable {
             selected = Some((request_id, key.tenant_id, cluster));
         } else {
             excluded.push(request_id);
