@@ -493,14 +493,6 @@ impl Journal {
         Self::create(directory, database, None, true)
     }
 
-    pub(crate) fn with_archive(
-        directory: PathBuf,
-        database: Database,
-        archive: crate::archive::ArchiveStore,
-    ) -> Arc<Self> {
-        Self::create(directory, database, Some(archive), true)
-    }
-
     pub(crate) fn with_background(
         directory: PathBuf,
         database: Database,

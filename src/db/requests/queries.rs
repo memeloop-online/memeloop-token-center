@@ -578,17 +578,6 @@ impl Database {
             .await
     }
 
-    /// Authorized native SQL metadata only. The caller resolves its frozen
-    /// semantic leaf after leaving the source transaction.
-    pub(crate) async fn source_request_archive_refs_unresolved(
-        &self,
-        key_id: Uuid,
-        request_id: Uuid,
-    ) -> Result<RequestArchiveRefs, AppError> {
-        self.source_request_archive_refs_inner(key_id, request_id, false)
-            .await
-    }
-
     async fn source_request_archive_refs_inner(
         &self,
         key_id: Uuid,
