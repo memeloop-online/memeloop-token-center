@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { Given, When, Then } from '@cucumber/cucumber';
 import { runtime, tenant, oidcOAuthExchangeCount } from '../support/runtime.js';
 import { manageProviderAccount } from '../support/provider-account-navigation.js';
+import type { Page } from 'playwright';
 import type { DogfoodWorld } from '../support/world.js';
 
 const sessionDisplayName = 'Synthetic OIDC tenant operator';
@@ -9,6 +10,11 @@ const tenantScopeLabel = 'Access scope: Current tenant';
 
 interface Observation { path: string; status: number }
 const evidence = new WeakMap<DogfoodWorld, { epoch?: string; observations: Observation[]; authorizationSent: boolean }>();
+
+function accountListQuotaSettled(page: Page) {
+  return page.locator('.provider-list:not([hidden]) .quota-read-toolbar')
+    .getByRole('status').filter({ hasText: /^Finished .*; see each account for results$/ });
+}
 
 Given('the real HTTPS operator root is anonymous', async function (this: DogfoodWorld) {
   assert.ok(runtime.oidc, 'run this scenario with MTC_E2E_OIDC_FIXTURE=1 and the GHA binary');
@@ -138,6 +144,7 @@ Then('the existing scoped accounts remain authorized after reloading', async fun
     assert.equal(directory.epoch === record.epoch, true);
     assert.deepEqual(directory.tenants.map(value => value.external_id), [tenant]);
     await page.locator(`[data-upstream-id="${runtime.requireSeed().upstreamId}"]`).waitFor();
+    await accountListQuotaSettled(page).waitFor();
     assert.equal(new URL(page.url()).pathname, '/providers');
   }
   assert.equal(record.authorizationSent, false, 'human control requests use cookies without Authorization');
@@ -157,6 +164,10 @@ Then('the operator refreshes the synthetic managed account through its existing 
   assert.equal(await oidcOAuthExchangeCount(), 0);
   const workspace = await manageProviderAccount(page, account.id);
   const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === path && response.request().method() === 'POST');
+  // The completed initial batch prevents this observer from matching a stale
+  // read. The credential-generation change starts a fresh directory batch.
+  const quotaReload = page.waitForResponse(response => new URL(response.url()).pathname === `/internal/v1/upstreams/${account.id}/quota`
+    && response.request().method() === 'GET');
   await workspace.getByRole('button', { name: 'Refresh authorization', exact: true }).click();
   assert.equal((await refreshed).ok(), true, 'the actual refresh handler accepted the browser session');
   const accounts = await page.evaluate(async () => {
@@ -171,6 +182,9 @@ Then('the operator refreshes the synthetic managed account through its existing 
   assert.equal(accounts.values.some(value => value.id === runtime.oidcOtherAccount!.id), false);
   assert.deepEqual(requests, [{ idempotencyPresent: true, authorizationPresent: false }]);
   assert.equal(await oidcOAuthExchangeCount(), 1);
+  assert.equal(await (await quotaReload).finished(), null, 'the refreshed account quota response completes');
+  await workspace.getByRole('button', { name: 'Back to account list', exact: true }).click();
+  await accountListQuotaSettled(page).waitFor();
   await this.attach(JSON.stringify({ refreshPath: path, applicationPosts: requests.length, supplierExchanges: 1, idempotencyPresent: true, authorizationSent: false, generationAdvanced: true, otherTenantHidden: true }), 'application/json');
 });
 
