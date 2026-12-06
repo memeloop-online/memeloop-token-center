@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import type { Locator } from 'playwright';
+import { eventually } from './runtime.js';
 
 /** Read an off-window record through the table's real keyboard navigation. */
 export async function revealWindowedTableRow(table: Locator, target: Locator): Promise<void> {
-  const element = await table.elementHandle();
-  assert.ok(element);
-  await table.page().waitForFunction(element => element.closest('[aria-busy]')?.getAttribute('aria-busy') !== 'true', element);
+  await eventually(async () => assert.equal(await table.evaluate(element =>
+    element.closest('[aria-busy]')?.getAttribute('aria-busy') !== 'true'), true), 30_000);
   const show = async () => {
     if (!await target.count()) return false;
     await target.scrollIntoViewIfNeeded();
@@ -33,9 +33,8 @@ export async function revealWindowedTableRow(table: Locator, target: Locator): P
 
 /** Read the complete logical column, rather than comparing changing resident rows. */
 export async function readWindowedTableColumn(table: Locator, selector: string): Promise<string[]> {
-  const element = await table.elementHandle();
-  assert.ok(element);
-  await table.page().waitForFunction(element => element.closest('[aria-busy]')?.getAttribute('aria-busy') !== 'true', element);
+  await eventually(async () => assert.equal(await table.evaluate(element =>
+    element.closest('[aria-busy]')?.getAttribute('aria-busy') !== 'true'), true), 30_000);
   const count = Number(await table.getAttribute('aria-rowcount')) - 1;
   assert.ok(Number.isSafeInteger(count) && count > 0);
   const focused = table.locator('tbody tr[data-window-key]:focus');
@@ -56,9 +55,9 @@ export async function readWindowedTableColumn(table: Locator, selector: string):
 
 /** Preserve full request-count assertions without counting spacers or only resident rows. */
 export async function assertWindowedRequestCount(table: Locator, count: number): Promise<string[]> {
-  const element = await table.elementHandle();
-  assert.ok(element);
-  await table.page().waitForFunction(({ element, count }) => element.getAttribute('aria-rowcount') === String(count + 1), { element, count });
+  // A replacement query unmounts its old table while loading. Resolve the
+  // locator again on every observation instead of polling a detached node.
+  await eventually(async () => assert.equal(await table.getAttribute('aria-rowcount'), String(count + 1)), 30_000);
   const ids = await readWindowedTableColumn(table, '.request-id-control.compact code');
   assert.equal(ids.length, count);
   assert.ok(ids.every(id => id.length > 0), 'each request ID is nonempty');

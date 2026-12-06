@@ -181,8 +181,21 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   await assertContains(requestDrawer, 'mock observable rate limit');
   await requestDrawer.getByRole('button', { name: '关闭', exact: true }).click();
 
+  const clearedResponse = page.waitForResponse((response) => {
+    const request = response.request();
+    const url = new URL(response.url());
+    return url.origin === baseURL.origin && url.pathname === '/internal/v1/requests/query'
+      && request.method() === 'POST' && request.postDataJSON()?.tenant_external_id === tenant
+      && request.postDataJSON()?.ast?.conditions?.length === 0;
+  });
   await builder.getByRole('button', { name: '清除', exact: true }).click();
-  await assertWindowedRequestCount(requestPanel.locator('.request-table'), 51);
+  const cleared = await clearedResponse;
+  assert.equal(cleared.status(), 200);
+  assert.equal(await cleared.finished(), null);
+  const restored = await cleared.json() as RequestListResponse;
+  assert.equal(restored.requests.length, 51);
+  assert.equal(restored.next_cursor, null);
+  assert.deepEqual(await assertWindowedRequestCount(requestPanel.locator('.request-table'), 51), restored.requests.map(request => request.request_id));
 });
 
 Then('租户边界和未认证请求在解析正文前生效', async function () {

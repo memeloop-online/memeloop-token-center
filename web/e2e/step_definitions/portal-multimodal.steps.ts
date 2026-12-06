@@ -117,7 +117,8 @@ Then('自助门户显示自己的余额、速率、并发和预算快照', async
 When('下游用户筛选失败请求并打开详情', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const seed = runtime.requireSeed();
-  await openAppRoute(page, 'portal', 'requests');
+  await completeSelfRequestQuery(page, emptyRequestFilters,
+    () => openAppRoute(page, 'portal', 'requests'));
   const filters = page.locator('.self-request-filter-panel');
   await filters.getByRole('button', { name: '高级筛选' }).click();
   await filters.getByLabel('上游 ID').fill(seed.upstreamId);
@@ -213,6 +214,12 @@ Then('下游凭据不能读取管理资源或选择另一个凭据身份', async
 
 When('下游用户输入无效凭据并切换英文', async function (this: DogfoodWorld) {
   const page = this.requirePage();
+  // This scenario tests invalid credentials, not cancellation of a live poll.
+  // Stop future ticks through the real control, then let an existing read settle.
+  const refresh = page.locator('.self-request-refresh');
+  await refresh.getByRole('slider').press('Home');
+  await assertAttribute(refresh.locator('[data-refresh-state]'), 'data-refresh-state', 'manual');
+  await eventually(async () => assert.equal(await refresh.getByRole('button', { name: '刷新', exact: true }).isEnabled(), true));
   await page.getByRole('button', { name: '清空凭据', exact: true }).click();
   await clientCredentialInput(page).fill('invalid-browser-test-credential');
   await rejectInvalidSelfCredential(page,
@@ -879,12 +886,16 @@ When('浏览器模拟实时请求流断线超过五秒并重放最后事件', as
 
   await connectOperator(this, 'dark', runtime.requireSeed().globalServiceCredential, 'visible');
   await completeOperatorRequestQuery(page, tenant, () => openAppRoute(page, 'operator', 'requests'));
-  await revealWindowedTableRow(operatorTrafficPanel(page).locator('.request-table'), operatorTrafficPanel(page).locator('tbody tr[data-window-key]').filter({ hasText: baseline.model }));
-  await assertCount(operatorTrafficPanel(page).locator('tbody tr').filter({ hasText: baseline.model }), 1);
-  await revealWindowedTableRow(operatorTrafficPanel(page).locator('.request-table'), operatorTrafficPanel(page).locator('tbody tr[data-window-key]').filter({ hasText: missingOne.model }));
-  await assertCount(operatorTrafficPanel(page).locator('tbody tr').filter({ hasText: missingOne.model }), 1);
-  await revealWindowedTableRow(operatorTrafficPanel(page).locator('.request-table'), operatorTrafficPanel(page).locator('tbody tr[data-window-key]').filter({ hasText: missingTwo.model }));
-  await assertCount(operatorTrafficPanel(page).locator('tbody tr').filter({ hasText: missingTwo.model }), 1);
+  for (const event of [baseline, missingOne, missingTwo]) {
+    const table = operatorTrafficPanel(page).locator('.request-table');
+    const row = table.locator('tbody tr[data-window-key]').filter({ hasText: event.model });
+    // Stream delivery and its refresh batch can follow the REST snapshot.
+    // Keep the original eventual-row wait while navigating the logical table.
+    await eventually(async () => {
+      await revealWindowedTableRow(table, row);
+      assert.equal(await row.count(), 1);
+    });
+  }
   await eventually(() => assert.ok(connectionUrls.length >= 3), 15_000, 'realtime stream did not reconnect after the mocked close');
 
   realtimeReconnectObservations.set(this, {
