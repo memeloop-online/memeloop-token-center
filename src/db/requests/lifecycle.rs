@@ -2443,6 +2443,7 @@ const REQUEST_EVENT_CURSOR_LOCK_NAMESPACE: i32 = 0x4d54_4345;
 const REQUEST_EVENT_CURSOR_LOCK_KEY: i32 = 1;
 const UUID_V7_RANDOM_B_MASK: u64 = (1_u64 << 62) - 1;
 
+#[cfg(test)]
 pub(crate) async fn allocate_request_event_cursor(
     transaction: &mut Transaction<'_, Any>,
     now: i64,
