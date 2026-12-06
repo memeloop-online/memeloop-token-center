@@ -283,6 +283,12 @@ fn collect_inline_assignments(text: &str, secrets: &mut Vec<String>) {
         let value_start = at;
         while at < bytes.len() {
             if let Some(quote) = quote {
+                if bytes[at] == b'\\' && at + 1 < bytes.len() {
+                    // A quoted escape belongs to the value, including an
+                    // escaped delimiter; it cannot expose a trailing suffix.
+                    at += 2;
+                    continue;
+                }
                 if bytes[at] == quote {
                     break;
                 }
@@ -296,8 +302,21 @@ fn collect_inline_assignments(text: &str, secrets: &mut Vec<String>) {
             }
             at += 1;
         }
-        if at > value_start && (quote.is_none() || bytes.get(at) == quote.as_ref()) {
-            secrets.push(text[value_start..at].to_owned());
+        if at > value_start {
+            // Truncated quoted diagnostics still explicitly identify a secret.
+            let secret = &text[value_start..at];
+            secrets.push(secret.to_owned());
+            if let Some(quote) = quote {
+                let decoded = secret
+                    .replace(
+                        &format!("\\{}", char::from(quote)),
+                        &char::from(quote).to_string(),
+                    )
+                    .replace("\\\\", "\\");
+                if decoded != secret {
+                    secrets.push(decoded);
+                }
+            }
         }
     }
 }
@@ -480,6 +499,39 @@ mod tests {
             raw["error"]["message"],
             "token=inline-canary; ordinary detail"
         );
+    }
+
+    #[test]
+    fn quoted_inline_credentials_redact_escaped_and_truncated_echoes() {
+        for (message, raw_secret, decoded_secret) in [
+            (r#"token="synthetic"#, "synthetic", "synthetic"),
+            (
+                r#"token="synthetic\"suffix"; ordinary detail"#,
+                r#"synthetic\"suffix"#,
+                "synthetic\"suffix",
+            ),
+            (
+                r#"token='synthetic\'suffix"#,
+                r"synthetic\'suffix",
+                "synthetic'suffix",
+            ),
+        ] {
+            let raw = json!({"error": {
+                "message": message,
+                "echo": format!("{raw_secret} / {decoded_secret} / {raw_secret}")
+            }});
+            let projected = upstream_error_value(&raw);
+            let details = &projected["mtc_provider_details"]["error"];
+            for text in [
+                projected["message"].as_str().unwrap(),
+                details["echo"].as_str().unwrap(),
+            ] {
+                assert!(!text.contains(raw_secret));
+                assert!(!text.contains(decoded_secret));
+                assert!(!text.contains("suffix"));
+            }
+            assert_eq!(raw["error"]["message"], message);
+        }
     }
 
     #[test]
