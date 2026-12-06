@@ -259,6 +259,7 @@ impl Database {
                 "PostgreSQL startup requires a proven supported schema",
             ));
         }
+        self.verify_generation_receipt_capture().await?;
         Ok(report)
     }
 

@@ -2004,7 +2004,14 @@ async fn postgres_generation_admission_and_preparation_failure_commit_under_sse_
         .upsert_generation_price("generation-events", "USD", "job", Decimal::ONE)
         .await
         .unwrap();
+    db.history_start().await.unwrap();
     db.deferred_operational_events_test = (true, true);
+    assert!(matches!(
+        db.verify_generation_receipt_capture().await,
+        Err(sqlx::Error::Protocol(message)) if message == "generation receipt capture trigger must be upgraded before startup"
+    ));
+    db.history_start().await.unwrap();
+    db.verify_generation_receipt_capture().await.unwrap();
     let mut gate = db.pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
         .bind(0x4d54_4345_i32)
@@ -2013,44 +2020,49 @@ async fn postgres_generation_admission_and_preparation_failure_commit_under_sse_
         .await
         .unwrap();
     let id = Uuid::now_v7();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let started = db
-            .start_generation_job(
-                StartGenerationJobInput {
-                    routing_snapshot: None,
-                    job_id: id,
-                    key: key.clone(),
-                    model_route_id: Uuid::now_v7(),
-                    upstream_account_id: upstream.id,
-                    reservation_price: price.reservation_price().unwrap(),
-                    public_model: "generation-events".into(),
-                    upstream_model: "workflow".into(),
-                    driver: "comfyui".into(),
-                    request_hash: "a".repeat(64),
-                    estimated_units: 1,
-                    billing_unit: price.billing_unit.clone(),
-                    micros_per_unit: price.micros_per_unit,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(matches!(started, CreateGenerationJobResult::Created(_)));
-        let failed = db
-            .fail_generation_job_preparation(key.key_id, id, "generation_archive_failed")
-            .await
-            .unwrap();
-        assert_eq!(failed.status, "failed");
-        db.publish_pending_proxy_started_events().await.unwrap();
-    })
-    .await
-    .expect("generation admission, failure and drain must not wait on the SSE cursor");
+    let (started_revision, finished_revision) =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let started = db
+                .start_generation_job(
+                    StartGenerationJobInput {
+                        routing_snapshot: None,
+                        job_id: id,
+                        key: key.clone(),
+                        model_route_id: Uuid::now_v7(),
+                        upstream_account_id: upstream.id,
+                        reservation_price: price.reservation_price().unwrap(),
+                        public_model: "generation-events".into(),
+                        upstream_model: "workflow".into(),
+                        driver: "comfyui".into(),
+                        request_hash: "a".repeat(64),
+                        estimated_units: 1,
+                        billing_unit: price.billing_unit.clone(),
+                        micros_per_unit: price.micros_per_unit,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(started, CreateGenerationJobResult::Created(_)));
+            let started_revision = generation_capture_revision(&db, id, "preparing").await;
+            let failed = db
+                .fail_generation_job_preparation(key.key_id, id, "generation_archive_failed")
+                .await
+                .unwrap();
+            assert_eq!(failed.status, "failed");
+            let finished_revision = generation_capture_revision(&db, id, "failed").await;
+            db.publish_pending_proxy_started_events().await.unwrap();
+            (started_revision, finished_revision)
+        })
+        .await
+        .expect("generation admission, failure and drain must not wait on the SSE cursor");
     let event_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id=$1")
             .bind(id.to_string())
             .fetch_one(&db.pool)
             .await
             .unwrap();
+    assert!(finished_revision > started_revision);
     assert_eq!(event_count, 0);
     gate.rollback().await.unwrap();
     for _ in 0..2 {
@@ -2064,6 +2076,21 @@ async fn postgres_generation_admission_and_preparation_failure_commit_under_sse_
     .await
     .unwrap();
     assert_eq!(events, ["started", "finished"]);
+    assert_eq!(
+        generation_capture_revision(&db, id, "failed").await,
+        finished_revision
+    );
+    let immutable_events: Vec<String> = sqlx::query_scalar(
+        "SELECT e.event_kind FROM request_events e
+         JOIN request_history_export x ON x.source='event' AND x.request_id=e.event_id
+         JOIN request_history_immutable_outbox o ON o.source=x.source AND o.request_id=x.request_id AND o.revision=x.revision
+         WHERE e.request_id=$1 ORDER BY e.event_at,e.event_id",
+    )
+    .bind(id.to_string())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(immutable_events, ["started", "finished"]);
     let pending: Option<String> =
         sqlx::query_scalar("SELECT request_event_envelope_json FROM generation_jobs WHERE id=$1")
             .bind(id.to_string())
@@ -2073,4 +2100,24 @@ async fn postgres_generation_admission_and_preparation_failure_commit_under_sse_
     assert!(pending.is_none());
     db.close().await;
     fixture.cleanup().await;
+}
+
+async fn generation_capture_revision(db: &Database, id: Uuid, expected_status: &str) -> i64 {
+    let (revision, snapshot): (i64, String) = sqlx::query_as(
+        "SELECT x.revision,o.snapshot FROM request_history_export x
+         JOIN request_history_immutable_outbox o ON o.source=x.source AND o.request_id=x.request_id AND o.revision=x.revision
+         WHERE x.source='generation' AND x.request_id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .expect("the current business revision must have an immutable snapshot");
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(snapshot["originals"]["request"]["status"], expected_status);
+    assert!(
+        snapshot["originals"]["request"]
+            .get("request_event_envelope_json")
+            .is_none()
+    );
+    revision
 }

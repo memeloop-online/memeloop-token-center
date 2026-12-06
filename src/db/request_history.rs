@@ -339,7 +339,14 @@ impl Database {
                 let name = format!("history_{table}_{}", event.to_lowercase());
                 let upstream_update =
                     projected_updates_only && table == "upstream_accounts" && event == "UPDATE";
-                let projection_guard = if upstream_update {
+                let generation_event_guard = self.can_drain_deferred_terminal_events()
+                    && table == "generation_jobs"
+                    && event == "UPDATE";
+                let projection_guard = if generation_event_guard
+                    && matches!(self.backend, DatabaseBackend::PostgreSql)
+                {
+                    "IF (to_jsonb(OLD) - 'request_event_envelope_json') IS NOT DISTINCT FROM (to_jsonb(NEW) - 'request_event_envelope_json') THEN RETURN NULL; END IF; "
+                } else if upstream_update {
                     "IF OLD.id IS NOT DISTINCT FROM NEW.id AND OLD.name IS NOT DISTINCT FROM NEW.name THEN RETURN NULL; END IF; "
                 } else if terminal_lease_guard
                     && table == "terminal_projection_outbox"
@@ -371,6 +378,19 @@ impl Database {
                         } else {
                             ""
                         };
+                        // SQLite UPDATE OF responds to the statement's target list, so
+                        // receipt-only writes cannot enqueue the job or its published events.
+                        let event = if generation_event_guard {
+                            concat!("UPDATE OF id, tenant_id, key_id, upstream_account_id, reservation_id, ",
+                                "public_model, upstream_model, driver, status, request_object, upstream_job_id, ",
+                                "result_json, error_code, estimated_units, billed_units, cost_micros, attempt_count, ",
+                                "failure_count, next_attempt_at, lease_owner, lease_expires_at, created_at, updated_at, ",
+                                "completed_at, client_idempotency_key, request_hash, model_route_id, billing_unit_snapshot, ",
+                                "micros_per_unit_snapshot, submission_nonce, staged_assets_json, stats_aggregated_at, ",
+                                "delivery_confirmed_at, reconciliation_deadline_at, routing_snapshot")
+                        } else {
+                            event
+                        };
                         format!(
                             "DROP TRIGGER IF EXISTS {name}; CREATE TRIGGER {name} AFTER {event} ON {table}{when} BEGIN {identity_guard} {enqueue} END;"
                         )
@@ -387,6 +407,60 @@ impl Database {
             }
         }
         Ok(definitions)
+    }
+
+    /// A staged table alone does not prove the worker and producer can safely
+    /// write generation receipts in an already capturing database.
+    pub(super) async fn verify_generation_receipt_capture(&self) -> Result<(), sqlx::Error> {
+        if !self.can_drain_deferred_terminal_events() {
+            return Ok(());
+        }
+        let mut tx = self.begin_write_transaction().await?;
+        let mode = super::history_immutable_outbox::locked_capture_mode(&mut tx)
+            .await
+            .map_err(|_| {
+                sqlx::Error::Protocol("cannot verify generation receipt capture mode".into())
+            })?;
+        if mode != "off" {
+            let definition = self
+                .history_capture_definitions()
+                .ok()
+                .and_then(|definitions| {
+                    definitions.into_iter().find(|definition| {
+                        definition.table == "generation_jobs" && definition.event == "UPDATE"
+                    })
+                })
+                .ok_or_else(|| {
+                    sqlx::Error::Protocol("generation receipt capture definition missing".into())
+                })?;
+            let matches = match self.backend {
+                DatabaseBackend::PostgreSql => definition.matches(&mut tx).await.map_err(|_| {
+                    sqlx::Error::Protocol(
+                        "cannot verify generation receipt capture definition".into(),
+                    )
+                })?,
+                DatabaseBackend::Sqlite => {
+                    let actual: Option<String> = sqlx::query_scalar(
+                        "SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name='generation_jobs' AND name=$1",
+                    )
+                    .bind(definition.name)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    let expected = definition
+                        .sql
+                        .split_once("; ")
+                        .map(|(_, create)| create.trim_end_matches(';'));
+                    actual.as_deref().is_some_and(|sql| Some(sql) == expected)
+                }
+            };
+            if !matches {
+                return Err(sqlx::Error::Protocol(
+                    "generation receipt capture trigger must be upgraded before startup".into(),
+                ));
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     // Call after taking the exclusive history state row lock. Producers

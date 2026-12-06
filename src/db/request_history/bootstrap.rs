@@ -294,7 +294,10 @@ impl Database {
 }
 
 impl CaptureDefinition {
-    async fn matches(&self, transaction: &mut Transaction<'_, Any>) -> Result<bool, HistoryError> {
+    pub(super) async fn matches(
+        &self,
+        transaction: &mut Transaction<'_, Any>,
+    ) -> Result<bool, HistoryError> {
         let trigger_type = match self.event {
             "INSERT" => 5_i64,
             "UPDATE" => 17,
