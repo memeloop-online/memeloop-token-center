@@ -346,6 +346,8 @@ impl Database {
         }
         timings.enter(ProjectionStage::TxBegin);
         let mut transaction = self.begin_write_transaction().await?;
+        timings.enter(ProjectionStage::StatsGate);
+        lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
         let request_id = request_id.to_string();
         let owner = lease_owner.to_string();
         if self.deferred_operational_events()
@@ -355,8 +357,6 @@ impl Database {
             self.release_terminal_projection_lease(&request_id, &owner).await?;
             return Ok(false);
         }
-        timings.enter(ProjectionStage::StatsGate);
-        lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
         timings.enter(ProjectionStage::OutboxClaim);
         let now = unix_millis();
         let claimed = sqlx::query(

@@ -1887,7 +1887,7 @@ async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recover
     assert!(visible.0.is_some());
     assert_eq!((visible.1, visible.2, visible.3), (1, 1, 0));
     let replay = db.finish_proxy_request(finish(&key, &reservation, id)).await;
-    assert!(matches!(replay, Err(AppError::Conflict(_))));
+    assert!(matches!(replay, Ok(FinishProxyRequestResult::AlreadyFinished { .. })));
     assert!(matches!(
         db.history_refresh().await,
         Err(crate::request_history::HistoryError::Changed)
