@@ -267,7 +267,8 @@ mod tests {
             "sqlite://{}?mode=rwc",
             directory.path().join("forward-114-runtime.db").display()
         );
-        let db = Database::connect(&url).await.unwrap();
+        // Run the alternating DDL and catalog checks on one SQLite connection.
+        let db = Database::connect_with_max(&url, 1).await.unwrap();
         db.migrate().await.unwrap();
         sqlx::query("INSERT INTO schema_migrations (version,name,applied_at) VALUES ($1,$2,0)")
             .bind(forward_114::VERSION)
