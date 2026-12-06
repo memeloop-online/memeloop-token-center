@@ -5,6 +5,8 @@ use sqlx::Connection;
 mod archive_numbering_tests;
 #[cfg(test)]
 mod execution_lock_tests;
+#[cfg(test)]
+mod legacy_identity169_tests;
 pub(crate) mod forward_114;
 mod observation_prefix;
 mod online147;
