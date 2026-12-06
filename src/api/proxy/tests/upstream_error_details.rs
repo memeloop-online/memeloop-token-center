@@ -544,13 +544,17 @@ async fn compatible_http_rejection_keeps_status_when_the_supplier_body_is_trunca
 
 #[tokio::test]
 async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_replay_or_success() {
+    const CREDENTIAL: &str = "private-token-canary";
+    const REQUEST_MARKER: &str = "client-input-only-canary";
+    const SUPPLIER_MARKER: &str = "ordinary supplier extension";
     for (label, suffix) in [("tpm-eof", ""), ("tpm-done", "data: [DONE]\n\n")] {
         let upstream = MockServer::start().await;
         let event = json!({"error": {
             "type": "TooManyRequests",
             "code": "ModelAccountTpmRateLimitExceeded",
-            "message": "TPM limit deepseek-v4-1-flash; Authorization: Bearer private-token-canary; private-body-canary",
-            "debug": "private-debug-canary"
+            "message": format!("TPM limit deepseek-v4-1-flash; Authorization: Bearer {CREDENTIAL}"),
+            "debug": SUPPLIER_MARKER,
+            "echo": format!("credential echo: {CREDENTIAL}")
         }});
         let sse = format!("data: {event}\n\n{suffix}");
         Mock::given(method("POST"))
@@ -564,7 +568,7 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
             &fixture,
             &json!({
                 "model": fixture.model,
-                "messages": [{"role": "user", "content": "private-body-canary"}],
+                "messages": [{"role": "user", "content": REQUEST_MARKER}],
                 "max_tokens": 64, "stream": true
             }),
         )
@@ -575,11 +579,26 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
             .await
             .unwrap();
         let delivered = String::from_utf8(body.to_vec()).unwrap();
-        assert!(delivered.contains("rate_limit_exceeded"));
-        assert!(delivered.contains("ModelAccountTpmRateLimitExceeded"));
-        assert!(delivered.contains("private-token-canary"));
-        assert!(delivered.contains("private-body-canary"));
-        for forbidden in ["private-debug-canary", "[DONE]", "response.completed"] {
+        let mut data = delivered
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "));
+        let payload: Value =
+            serde_json::from_str(data.next().expect("supplier failure frame")).unwrap();
+        assert!(data.next().is_none());
+        let error = &payload["error"];
+        assert_eq!(error["code"], "rate_limit_exceeded");
+        assert_eq!(
+            error["mtc_provider_code"],
+            "ModelAccountTpmRateLimitExceeded"
+        );
+        assert_eq!(
+            error["message"],
+            "TPM limit deepseek-v4-1-flash; Authorization: Bearer [redacted]"
+        );
+        let provider = &error["mtc_provider_details"]["error"];
+        assert_eq!(provider["debug"], SUPPLIER_MARKER);
+        assert_eq!(provider["echo"], "credential echo: [redacted]");
+        for forbidden in [CREDENTIAL, REQUEST_MARKER, "[DONE]", "response.completed"] {
             assert!(!delivered.contains(forbidden));
         }
         cancellation::assert_single_unknown_receipt(&fixture, 502, Some("rate_limited")).await;
@@ -606,12 +625,7 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
         );
         let stored = restored_rejection(&fixture, record.request_id).await;
         assert_eq!(stored.as_ref(), sse.as_bytes());
-        let refs = fixture
-            .state
-            .db
-            .request_archive_refs(fixture.key_id, record.request_id)
-            .await
-            .unwrap();
+        let refs = wait_for_rejection_summary(&fixture, record.request_id).await;
         assert_eq!(refs.view.supplier_error, record.supplier_error);
         let detail = crate::api::request_detail::request_detail(&fixture.state, refs).await;
         assert_eq!(detail.view.supplier_error, record.supplier_error);
