@@ -15,6 +15,7 @@ pub enum CapabilityRole {
     Gateway,
     Control,
     Worker,
+    PluginCollector,
     HistoryReader,
     Maintenance,
 }
@@ -76,6 +77,7 @@ pub fn manifest() -> CapabilityManifest {
         role_operations: [
             CapabilityRole::Gateway,
             CapabilityRole::Worker,
+            CapabilityRole::PluginCollector,
             CapabilityRole::Control,
             CapabilityRole::HistoryReader,
             CapabilityRole::Maintenance,
