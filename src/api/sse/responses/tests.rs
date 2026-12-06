@@ -256,18 +256,40 @@ fn real_policy_rejection_after_progress_remains_a_terminal_client_policy_error()
         "event: error\n",
         "data: {\"type\":\"error\",\"error\":{\"code\":\"misalignment_policy_violation\",",
         "\"type\":\"invalid_request_error\",\"message\":\"This request was blocked by our safety systems. Reason: Potentially unintended activity.\",",
-        "\"misalignment\":{\"private\":\"provider-secret\"}}}\n\n",
+        "\"misalignment\":{\"detail\":\"provider explanation\",\"token\":\"provider-credential-canary\",\"echo\":\"echo provider-credential-canary\"}}}\n\n",
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"post-terminal-secret\"}\n\n"
     );
     let mut sanitizer = ResponsesStreamingSanitizer::default();
     let mut output = sanitizer.push(input.as_bytes()).unwrap().to_vec();
     output.extend_from_slice(&sanitizer.finish().unwrap());
     let text = String::from_utf8(output).unwrap();
-    assert_eq!(text.matches("\"type\":\"response.failed\"").count(), 1);
-    assert!(text.contains("\"code\":\"misalignment_policy_violation\""));
-    assert!(!text.contains("\"code\":\"upstream_rejected\""));
-    assert!(!text.contains("secret"));
-    assert!(!text.contains("\"misalignment\":"));
+    let mut failures = text
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("event: response.failed\ndata: "));
+    let failure: Value = serde_json::from_str(failures.next().expect("failed SSE event")).unwrap();
+    assert!(failures.next().is_none());
+    assert_eq!(text.matches("event: response.failed").count(), 1);
+    assert_eq!(failure["type"], "response.failed");
+    assert_eq!(failure["response"]["status"], "failed");
+    let error = &failure["response"]["error"];
+    assert_eq!(error["code"], "misalignment_policy_violation");
+    assert_eq!(
+        error["message"],
+        "This request was blocked by our safety systems. Reason: Potentially unintended activity."
+    );
+    let details = &error["mtc_provider_details"]["error"]["misalignment"];
+    assert_eq!(details["detail"], "provider explanation");
+    assert_eq!(details["echo"], "echo [redacted]");
+    assert!(details.get("token").is_none());
+    for forbidden in [
+        "upstream_rejected",
+        "provider-credential-canary",
+        "post-terminal-secret",
+        "response.completed",
+        "[DONE]",
+    ] {
+        assert!(!text.contains(forbidden));
+    }
 }
 
 #[test]
