@@ -1,5 +1,8 @@
 //! SQLite runtime verification uses its own ledger and catalog, never PG roles.
-use crate::db::{Database, DatabaseBackend, migrations::SQLITE_MIGRATIONS};
+use crate::db::{
+    Database, DatabaseBackend,
+    migrations::{SQLITE_MIGRATIONS, forward_114},
+};
 use sqlx::Row;
 
 impl Database {
@@ -20,6 +23,19 @@ impl Database {
             .fetch_all(&mut *tx)
             .await?;
         let rows = super::sql_schema_rows(rows)?;
+        // The released #458 contract permits this exact forward replay after 116.
+        // It is not a registered migration: require both its ledger identity and DDL.
+        let mut canonical_rows = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.try_get::<i64, _>("version")? == forward_114::VERSION
+                && row.try_get::<String, _>("name")? == forward_114::NAME
+            {
+                verify_forward_114(&mut tx).await?;
+                continue;
+            }
+            canonical_rows.push(row);
+        }
+        let rows = canonical_rows;
         let last = rows
             .last()
             .map(|r| r.try_get::<i64, _>("version"))
@@ -209,9 +225,115 @@ impl Database {
     }
 }
 
+async fn verify_forward_114(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result<(), sqlx::Error> {
+    let statements: Vec<_> = forward_114::SQL
+        .split(';')
+        .map(str::trim)
+        .filter(|sql| !sql.is_empty())
+        .collect();
+    for ((kind, name), expected) in [
+        ("table", "ledger_resource_route_switches"),
+        ("index", "ledger_resource_route_switches_tenant_created_idx"),
+    ]
+    .into_iter()
+    .zip(statements)
+    {
+        let actual: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type=$1 AND name=$2 AND tbl_name='ledger_resource_route_switches'",
+        )
+        .bind(kind)
+        .bind(name)
+        .fetch_optional(&mut **tx)
+        .await?;
+        // sqlite_master preserves the released CREATE statements without their
+        // terminal semicolons. Keep string literals and constraints byte-exact.
+        if actual.as_deref().map(str::trim) != Some(expected) {
+            return Err(sqlx::Error::Protocol(
+                "SQLite forward migration 114 structure differs".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::db::Database;
+    #[tokio::test]
+    async fn sqlite_runtime_accepts_only_exact_optional_historical_114() {
+        use crate::db::migrations::forward_114;
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        sqlx::query("INSERT INTO schema_migrations (version,name,applied_at) VALUES ($1,$2,0)")
+            .bind(forward_114::VERSION)
+            .bind(forward_114::NAME)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            db.verify_sqlite_runtime().await.is_err(),
+            "a name alone is not DDL proof"
+        );
+        sqlx::raw_sql(forward_114::SQL)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.verify_sqlite_runtime().await.unwrap());
+        sqlx::query("DROP INDEX ledger_resource_route_switches_tenant_created_idx")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.verify_sqlite_runtime().await.is_err());
+        sqlx::query("CREATE INDEX ledger_resource_route_switches_tenant_created_idx ON ledger_resource_route_switches(tenant_id,created_at,operation_id)")
+            .execute(&db.pool).await.unwrap();
+        assert!(
+            db.verify_sqlite_runtime().await.is_err(),
+            "index direction is part of the contract"
+        );
+        sqlx::query("DROP TABLE ledger_resource_route_switches")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(forward_114::SQL)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE ledger_resource_route_switches DROP COLUMN actor_service_id")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            db.verify_sqlite_runtime().await.is_err(),
+            "table shape is part of the contract"
+        );
+        sqlx::query("DROP TABLE ledger_resource_route_switches")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(forward_114::SQL)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE schema_migrations SET name='unrecognized historical migration' WHERE version=114")
+            .execute(&db.pool).await.unwrap();
+        assert!(db.verify_sqlite_runtime().await.is_err());
+        sqlx::query("UPDATE schema_migrations SET version=142,name=$1 WHERE version=114")
+            .bind(forward_114::NAME)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.verify_sqlite_runtime().await.is_err());
+        sqlx::query("DELETE FROM schema_migrations WHERE version=142")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM schema_migrations WHERE version=165")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.verify_sqlite_runtime().await.is_err());
+    }
+
     #[tokio::test]
     async fn sqlite_upgrade_rejects_missing_preexisting_marker_index() {
         let directory = tempfile::tempdir().unwrap();
