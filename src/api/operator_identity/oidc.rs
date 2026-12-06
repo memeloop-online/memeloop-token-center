@@ -177,8 +177,12 @@ fn operator_return_to(value: &str) -> Option<String> {
         return None;
     }
     let (path, query) = value.split_once('?').unwrap_or((value, ""));
-    if !crate::api::web::OPERATOR_PAGE_PATHS.contains(&path) {
+    let slug = path.strip_prefix('/')?;
+    if !crate::api::web::known_operator_slug(slug) {
         return None;
+    }
+    if slug == "overview" {
+        return query.is_empty().then(|| "/".to_owned());
     }
     if query.is_empty() {
         return Some(path.to_owned());

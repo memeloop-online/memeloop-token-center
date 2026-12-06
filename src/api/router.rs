@@ -25,6 +25,7 @@ pub fn router_for_role(mut state: AppState, role: RuntimeRole) -> Router {
     }
     if matches!(role, RuntimeRole::Control | RuntimeRole::All) {
         application = application
+            .route("/{operator_slug}", get(super::web::operator_page))
             .route(
                 "/version",
                 get(version).with_state::<AppState>(operator_state),
@@ -76,9 +77,6 @@ pub fn router_for_role(mut state: AppState, role: RuntimeRole) -> Router {
         )
         .route("/ui-assets/{*path}", get(web_asset));
     if role.serves_control() {
-        for path in super::web::OPERATOR_PAGE_PATHS {
-            application = application.route(path, get(super::web::operator_page));
-        }
         application = application.merge(control_router(state.clone()));
     }
     if role.serves_gateway() {

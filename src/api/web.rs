@@ -1,30 +1,39 @@
 use super::*;
 
-pub(super) const OPERATOR_PAGE_PATHS: &[&str] = &[
-    "/overview",
-    "/requests",
-    "/sessions",
-    "/usage",
-    "/generations",
-    "/providers",
-    "/proxy-groups",
-    "/routes",
-    "/pricing",
-    "/tenants",
-    "/credentials",
-    "/service-credentials",
-    "/plugins",
-    "/system-settings",
-];
+const OPERATOR_ROUTE_MANIFEST: &str = include_str!("../../web/src/app/operatorRouteKeys.ts");
 
-pub(super) async fn operator_page(headers: HeaderMap) -> Response {
-    if operator_host(&headers) {
-        operator_index().await
-    } else {
-        StatusCode::NOT_FOUND.into_response()
-    }
+fn builtin_operator_slug(slug: &str) -> bool {
+    OPERATOR_ROUTE_MANIFEST
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('\'')?.strip_suffix("',"))
+        .any(|known| slug == known)
 }
 
+pub(super) fn known_operator_slug(slug: &str) -> bool {
+    if builtin_operator_slug(slug) {
+        return true;
+    }
+    fn plugin_component(value: &str) -> bool {
+        (1..=64).contains(&value.len())
+            && value.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    }
+    slug.strip_prefix("plugin--").is_some_and(|tail| {
+        tail.match_indices("--").any(|(at, _)| {
+            plugin_component(&tail[..at]) && plugin_component(&tail[at + 2..])
+        })
+    })
+}
+
+pub(super) async fn operator_page(headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    let slug = uri.path().trim_start_matches('/');
+    if !operator_host(&headers) || !known_operator_slug(slug) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if slug == "overview" {
+        return axum::response::Redirect::permanent("/").into_response();
+    }
+    operator_index().await
+}
 
 pub(super) async fn control_index(headers: HeaderMap) -> Response {
     if operator_host(&headers) {

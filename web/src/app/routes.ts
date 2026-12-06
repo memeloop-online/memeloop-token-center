@@ -1,3 +1,5 @@
+import { operatorRouteKeys } from './operatorRouteKeys.js';
+export { operatorRouteKeys };
 import { readProxyGroupNavigationContext, withProxyGroupNavigationContext, type ProxyGroupNavigationContext } from './proxyGroupNavigation.js';
 
 export const portalRouteKeys = [
@@ -7,23 +9,6 @@ export const portalRouteKeys = [
   'usage',
   'generations',
   'generate',
-] as const;
-
-export const operatorRouteKeys = [
-  'overview',
-  'requests',
-  'sessions',
-  'usage',
-  'generations',
-  'providers',
-  'proxy-groups',
-  'routes',
-  'pricing',
-  'tenants',
-  'credentials',
-  'service-credentials',
-  'plugins',
-  'system-settings',
 ] as const;
 
 export type PortalRouteKey = (typeof portalRouteKeys)[number];
