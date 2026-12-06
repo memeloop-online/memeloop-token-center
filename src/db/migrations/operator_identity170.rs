@@ -14,6 +14,7 @@ pub(super) async fn inspect(
 ) -> Result<bool, sqlx::Error> {
     let ledger =
         operator_identity_convergence::read_ledger(connection, DatabaseBackend::PostgreSql).await?;
+    operator_identity_convergence::verify_optional_forward114(connection, &ledger).await?;
     if ledger.iter().any(|(version, _)| *version == 170) {
         operator_identity_convergence::classify(&ledger, migrations)?;
         validate_registered_catalog(connection, &ledger).await?;

@@ -26,7 +26,7 @@ pub(super) fn classify(
             !super::is_data_conversion_receipt(*version, name)
                 // Released optional 114 has a real receipt but is deliberately
                 // absent from the fresh SQL catalog. Accept only its exact identity.
-                && !(*version == super::forward_114::VERSION && name == super::forward_114::NAME)
+                && !super::forward_114::is_receipt(*version, name)
         })
         .collect();
     let Some((last, _)) = schema_rows.last().copied() else {
@@ -78,6 +78,26 @@ pub(super) fn classify(
     })
 }
 
+/// Check optional receipt identity and its entity before treating it as outside the SQL sequence.
+pub(super) async fn verify_optional_forward114(
+    connection: &mut AnyConnection,
+    ledger: &[(i64, String)],
+) -> Result<(), sqlx::Error> {
+    if let Some((version, name)) = ledger
+        .iter()
+        .find(|(version, _)| *version == super::forward_114::VERSION)
+    {
+        if !super::forward_114::is_receipt(*version, name) {
+            return Err(rejected());
+        }
+        sqlx::query("LOCK TABLE ledger_resource_route_switches IN ACCESS SHARE MODE NOWAIT")
+            .execute(&mut *connection)
+            .await?;
+        super::forward_114::verify_postgres(connection).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn read_ledger(
     connection: &mut AnyConnection,
     backend: DatabaseBackend,
@@ -115,6 +135,7 @@ pub(super) async fn inspect_locked(
     canonical: &[Migration],
 ) -> Result<IdentityLedger, sqlx::Error> {
     let rows = read_ledger(transaction, backend).await?;
+    verify_optional_forward114(transaction, &rows).await?;
     let ledger = classify(&rows, canonical)?;
     if ledger == IdentityLedger::LegacyIdentity169 {
         validate_legacy_catalog(transaction, backend).await?;
