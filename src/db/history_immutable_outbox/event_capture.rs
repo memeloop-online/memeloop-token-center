@@ -94,11 +94,23 @@ pub(crate) struct PreparedEventCapture {
     capture: Option<(Value, Value)>,
 }
 
-/// The minimum material needed to resume an accepted operational event.
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TerminalEventAuthority {
+    #[default]
+    Operational,
+    Settled,
+}
+
+/// The minimum material needed to resume an accepted terminal event.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct FrozenOperationalEvents {
     version: u8,
     mode: String,
+    #[serde(default)]
+    authority: TerminalEventAuthority,
+    #[serde(default)]
+    follows_operational: bool,
     started: Option<PreparedEventCapture>,
     finished: PreparedEventCapture,
 }
@@ -114,8 +126,20 @@ impl FrozenOperationalEvents {
         started: Option<PreparedEventCapture>,
         finished: PreparedEventCapture,
     ) -> Result<String, AppError> {
+        Self::freeze_as(tx, started, finished, TerminalEventAuthority::Operational, false).await
+    }
+
+    pub(crate) async fn freeze_as(
+        tx: &mut Transaction<'_, Any>,
+        started: Option<PreparedEventCapture>,
+        finished: PreparedEventCapture,
+        authority: TerminalEventAuthority,
+        follows_operational: bool,
+    ) -> Result<String, AppError> {
         let frozen = Self {
             version: 1,
+            authority,
+            follows_operational,
             mode: locked_capture_mode(tx).await?,
             started,
             finished,
@@ -128,6 +152,21 @@ impl FrozenOperationalEvents {
         tx: &mut Transaction<'_, Any>,
         envelope: &str,
         identity: (&str, &str, &str),
+    ) -> Result<(), AppError> {
+        Self::publish_as(tx, envelope, identity, TerminalEventAuthority::Operational).await
+    }
+
+    pub(crate) fn follows_operational(envelope: &str) -> Result<bool, AppError> {
+        let frozen: Self = serde_json::from_str(envelope)
+            .map_err(|_| AppError::storage("history_operational_event_envelope"))?;
+        Ok(frozen.follows_operational)
+    }
+
+    pub(crate) async fn publish_as(
+        tx: &mut Transaction<'_, Any>,
+        envelope: &str,
+        identity: (&str, &str, &str),
+        authority: TerminalEventAuthority,
     ) -> Result<(), AppError> {
         let frozen: Self = serde_json::from_str(envelope)
             .map_err(|_| AppError::storage("history_operational_event_envelope"))?;
@@ -144,9 +183,11 @@ impl FrozenOperationalEvents {
                 draft.request_id.as_str(),
             ) == identity
                 && draft.event_kind == kind
-                && draft.input_tokens == 0
-                && draft.output_tokens == 0
-                && draft.cost_micros == 0
+                && (if kind == "started" || authority == TerminalEventAuthority::Operational {
+                    draft.input_tokens == 0 && draft.output_tokens == 0 && draft.cost_micros == 0
+                } else {
+                    draft.input_tokens >= 0 && draft.output_tokens >= 0 && draft.cost_micros >= 0
+                })
                 && prepared.capture.is_some() == captures
                 && if kind == "started" {
                     draft.status_code.is_none()
@@ -160,6 +201,7 @@ impl FrozenOperationalEvents {
                 }
         };
         if frozen.version != 1
+            || frozen.authority != authority
             || !matches(&frozen.finished, "finished")
             || frozen.started.as_ref().is_some_and(|started| {
                 !matches(started, "started")

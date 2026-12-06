@@ -22,3 +22,10 @@ ALTER TABLE proxy_operational_terminals
 CREATE INDEX proxy_operational_terminals_finished_pending_idx
     ON proxy_operational_terminals (request_created_at, request_id)
     WHERE finished_event_pending = 1;
+
+-- Ordinary synchronous settlement is already authoritative. The lookup row
+-- survives retirement of the partition holding the original request.
+ALTER TABLE request_record_locators ADD COLUMN finished_event_envelope_json TEXT;
+CREATE INDEX request_record_locators_finished_pending_idx
+    ON request_record_locators (created_at, id)
+    WHERE finished_event_envelope_json IS NOT NULL;

@@ -36,7 +36,8 @@ pub(super) async fn try_fence_operational_events_in_transaction(
         }
     }
     let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1",
+        "SELECT (SELECT COUNT(*) FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1)
+             + (SELECT COUNT(*) FROM request_record_locators WHERE id=$1 AND finished_event_envelope_json IS NOT NULL)",
     )
     .bind(request_id)
     .fetch_one(&mut **transaction)
@@ -118,6 +119,11 @@ impl Database {
                 SELECT request_id, request_created_at, tenant_id, key_id FROM proxy_operational_terminals
                 WHERE finished_event_pending=1 ORDER BY request_created_at,request_id LIMIT 32
              ) finishes
+             UNION
+             SELECT id, created_at, tenant_id, key_id FROM (
+                SELECT id, created_at, tenant_id, key_id FROM request_record_locators
+                WHERE finished_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
+             ) settled
              ORDER BY created_at,id LIMIT 32"
         } else {
             "SELECT id,created_at,tenant_id,key_id FROM request_records WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32"
@@ -151,23 +157,65 @@ impl Database {
                 }
             }
             if deferred {
-                let envelope_query = match self.backend {
-                    DatabaseBackend::PostgreSql => "SELECT finished_event_envelope_json FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1 FOR UPDATE SKIP LOCKED",
-                    DatabaseBackend::Sqlite => "SELECT finished_event_envelope_json FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1",
+                use crate::db::history_immutable_outbox::{FrozenOperationalEvents, TerminalEventAuthority};
+                let locator_query = match self.backend {
+                    DatabaseBackend::PostgreSql => "SELECT finished_event_envelope_json FROM request_record_locators WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE SKIP LOCKED",
+                    DatabaseBackend::Sqlite => "SELECT finished_event_envelope_json FROM request_record_locators WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4",
                 };
-                let envelope: Option<String> = sqlx::query_scalar(envelope_query)
+                let settled = sqlx::query_scalar::<_, Option<String>>(locator_query)
                     .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
                     .fetch_optional(&mut *transaction).await?;
-                if let Some(envelope) = envelope {
+                if settled.is_none() && matches!(self.backend, DatabaseBackend::PostgreSql) {
+                    let found: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_record_locators WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4")
+                        .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
+                        .fetch_one(&mut *transaction).await?;
+                    if found != 0 {
+                        continue;
+                    }
+                }
+                let settled = settled.flatten();
+                let operational = sqlx::query_scalar::<_, String>(
+                    "SELECT finished_event_envelope_json FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1",
+                )
+                    .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
+                    .fetch_optional(&mut *transaction).await?;
+                let selected = match (settled, operational) {
+                    (Some(settled), Some(operational)) => {
+                        if FrozenOperationalEvents::follows_operational(&settled)? {
+                            Some((operational, TerminalEventAuthority::Operational))
+                        } else {
+                            Some((settled, TerminalEventAuthority::Settled))
+                        }
+                    }
+                    (Some(settled), None) => Some((settled, TerminalEventAuthority::Settled)),
+                    (None, Some(operational)) => Some((operational, TerminalEventAuthority::Operational)),
+                    (None, None) => None,
+                };
+                if let Some((envelope, authority)) = selected {
+                    if authority == TerminalEventAuthority::Operational
+                        && matches!(self.backend, DatabaseBackend::PostgreSql)
+                        && sqlx::query("SELECT request_id FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1 FOR UPDATE SKIP LOCKED")
+                            .bind(&id).fetch_optional(&mut *transaction).await?.is_none()
+                    {
+                        continue;
+                    }
                     let identity = (tenant_id.as_str(), key_id.as_str(), id.as_str());
-                    use crate::db::history_immutable_outbox::FrozenOperationalEvents;
                     FrozenOperationalEvents::lock_mode(&mut transaction).await?;
                     if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
                         transaction.rollback().await?;
                         continue;
                     }
-                    FrozenOperationalEvents::publish(&mut transaction, &envelope, identity).await?;
-                    let acknowledged = sqlx::query("UPDATE proxy_operational_terminals SET finished_event_pending=0,finished_event_envelope_json=NULL WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1")
+                    let ack_sql = match authority {
+                        TerminalEventAuthority::Operational => {
+                            FrozenOperationalEvents::publish(&mut transaction, &envelope, identity).await?;
+                            "UPDATE proxy_operational_terminals SET finished_event_pending=0,finished_event_envelope_json=NULL WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1"
+                        }
+                        TerminalEventAuthority::Settled => {
+                            FrozenOperationalEvents::publish_as(&mut transaction, &envelope, identity, authority).await?;
+                            "UPDATE request_record_locators SET finished_event_envelope_json=NULL WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_envelope_json IS NOT NULL"
+                        }
+                    };
+                    let acknowledged = sqlx::query(ack_sql)
                         .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
                         .execute(&mut *transaction).await?;
                     if acknowledged.rows_affected() != 1 {
