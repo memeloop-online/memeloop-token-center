@@ -1645,8 +1645,6 @@ async fn expired_live_source_writer_contract(database_url: String) {
         .db
         .hold_gateway_archive_connection_for_test()
         .await;
-    sqlx::query("UPDATE archive_staging_attempts SET lease_expires_at = 0 WHERE attempt_id = $1 AND state = 'writing'")
-        .bind(fixture.request_id.to_string()).execute(&fixture.state.db.pool).await.unwrap();
     drop(source);
     let charged = fixture.state.proxy_memory_budget.snapshot().0;
     assert!(
@@ -1676,39 +1674,57 @@ async fn expired_live_source_writer_contract(database_url: String) {
         );
         assert_eq!(fixture.state.proxy_memory_budget.snapshot().0, charged);
         drop(held);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::select! {
-                result = &mut heartbeat => panic!("pending source heartbeat unexpectedly ended: {result:?}"),
-                _ = async {
-                    loop {
-                        let expiry: i64 = sqlx::query_scalar("SELECT lease_expires_at FROM archive_staging_attempts WHERE attempt_id = $1 AND state = 'writing'")
-                            .bind(fixture.request_id.to_string()).fetch_one(&fixture.state.db.pool).await.unwrap();
-                        if expiry > unix_millis() {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                } => {}
-            }
-        }).await.expect("the original writer must renew its expired lease before takeover");
+    }
+    sqlx::query("UPDATE archive_staging_attempts SET lease_expires_at = 0 WHERE attempt_id = $1 AND state = 'writing'")
+        .bind(fixture.request_id.to_string()).execute(&fixture.state.db.pool).await.unwrap();
+    {
+        let (_outcome, receiver) = tokio::sync::watch::channel(None);
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                fixture.state.db.wait_request_source_upload(
+                    fixture.identity,
+                    &locator,
+                    length,
+                    digest,
+                    receiver,
+                ),
+            )
+            .await
+            .expect("the expired writer must observe its lost lease"),
+            None,
+            "pool recovery must not renew an expired writer"
+        );
     }
     assert!(
         !release.is_closed(),
-        "renewal must keep the original Put alive"
+        "fencing does not discard the pending original"
     );
-    assert_eq!(
-        fixture.state.proxy_memory_budget.snapshot().0,
-        charged,
-        "renewal must not release the raw budget before Put"
-    );
+    assert_eq!(fixture.state.proxy_memory_budget.snapshot().0, charged);
     assert!(
-        !fixture
+        fixture
             .state
             .db
             .recover_request_source(fixture.identity, &locator)
             .await
             .unwrap(),
-        "recovery must defer to the renewed live writer"
+        "the recovery owner must fence the expired source"
+    );
+    assert!(
+        !fixture
+            .state
+            .db
+            .record_request_source_state(
+                fixture.identity,
+                &locator,
+                length,
+                digest,
+                Some(true),
+                false,
+            )
+            .await
+            .unwrap(),
+        "the old writer cannot acknowledge success after recovery takes ownership"
     );
     store.resume_writes_for_test(fixture.state.archive.clone());
     release.send(()).unwrap();
@@ -1728,7 +1744,7 @@ async fn expired_live_source_writer_contract(database_url: String) {
         }
     })
     .await
-    .expect("the original Put must bind and release its raw budget");
+    .expect("the durable completion must repair the fenced source and release its raw budget");
     let original = fixture.state.archive.get(&locator).await.unwrap();
     assert_eq!(original.len(), length);
     assert_eq!(*blake3::hash(&original).as_bytes(), digest);
