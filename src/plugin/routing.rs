@@ -796,12 +796,24 @@ impl PluginRuntime {
         input: &GroupRoutingInput,
         transient_signals: Option<&[GroupRoutingTransientSignal]>,
     ) -> Result<GroupRoutingExecutionPlan, AppError> {
-        let version = self.group_routing_version(plugin_id).ok_or_else(invalid)?;
-        validate_input(input)?;
+        let started = Instant::now();
+        let rejected_at = |stage: &'static str, error| {
+            tracing::warn!(
+                stage,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "group routing plan rejected"
+            );
+            error
+        };
+        let version = self
+            .group_routing_version(plugin_id)
+            .ok_or_else(|| rejected_at("version", invalid()))?;
+        validate_input(input).map_err(|error| rejected_at("validate_input", error))?;
         if self.group_routing_uses_quota_context(plugin_id) != input.quota_context.is_some() {
-            return Err(invalid());
+            return Err(rejected_at("quota_context", invalid()));
         }
-        self.validate_group_routing_configuration(plugin_id, &input.config)?;
+        self.validate_group_routing_configuration(plugin_id, &input.config)
+            .map_err(|error| rejected_at("configuration", error))?;
         if version == GROUP_ROUTING_V2_VERSION {
             transient_health_window_ms(&input.config)?;
             let signals = transient_signals
@@ -837,8 +849,10 @@ impl PluginRuntime {
         }
         let output =
             self.call_group_routing(plugin_id, input, input.remaining_deadline_ms, false)?;
-        let plan: GroupRoutingPlan = serde_json::from_str(&output).map_err(|_| invalid())?;
-        validate_group_routing_plan(input, &plan)?;
+        let plan: GroupRoutingPlan =
+            serde_json::from_str(&output).map_err(|_| rejected_at("decode_plan", invalid()))?;
+        validate_group_routing_plan(input, &plan)
+            .map_err(|error| rejected_at("validate_plan", error))?;
         Ok(GroupRoutingExecutionPlan {
             candidates: plan
                 .candidates
@@ -983,16 +997,28 @@ impl PluginRuntime {
         remaining_deadline_ms: u64,
         observe: bool,
     ) -> Result<String, AppError> {
-        let encoded = serde_json::to_string(input).map_err(|_| invalid())?;
+        let started = Instant::now();
+        let invalid_at = |stage: &'static str| {
+            tracing::warn!(
+                stage,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "group routing invocation rejected"
+            );
+            invalid()
+        };
+        let encoded = serde_json::to_string(input).map_err(|_| invalid_at("encode_input"))?;
         if encoded.len() > MAX_GROUP_ROUTING_JSON_BYTES {
-            return Err(invalid());
+            return Err(invalid_at("input_size"));
         }
         let plugin = self
             .plugins
             .iter()
             .find(|plugin| plugin.manifest.id == plugin_id)
-            .ok_or_else(invalid)?;
-        let component = plugin.component.as_ref().ok_or_else(invalid)?;
+            .ok_or_else(|| invalid_at("plugin_missing"))?;
+        let component = plugin
+            .component
+            .as_ref()
+            .ok_or_else(|| invalid_at("component_missing"))?;
         let engine = self
             .engine
             .as_ref()
@@ -1053,9 +1079,12 @@ impl PluginRuntime {
             guest.call_plan(&mut store, &encoded)
         }
         .map_err(|error| plugin_failure(plugin_id, error))?
-        .map_err(|_| invalid())?;
-        if Instant::now() >= deadline || output.len() > MAX_GROUP_ROUTING_JSON_BYTES {
-            return Err(invalid());
+        .map_err(|_| invalid_at("guest_rejection"))?;
+        if Instant::now() >= deadline {
+            return Err(invalid_at("wall_deadline"));
+        }
+        if output.len() > MAX_GROUP_ROUTING_JSON_BYTES {
+            return Err(invalid_at("output_size"));
         }
         Ok(output)
     }
