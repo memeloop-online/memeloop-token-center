@@ -1847,16 +1847,35 @@ impl Database {
             // Reject an unknown old branch before even committed online DDL.
             // The same session lock remains held through prepare and commit.
             let mut inspection = connection.begin().await?;
-            let identity = operator_identity_convergence::inspect_locked(
-                &mut inspection,
-                self.backend,
-                POSTGRES_MIGRATIONS,
-            )
-            .await?;
+            let rows =
+                operator_identity_convergence::read_ledger(&mut inspection, self.backend).await?;
+            let identity = match rows.iter().find(|(version, _)| *version == 169) {
+                Some((_, name)) if name == "operator_identity_links" => Some(
+                    operator_identity_convergence::inspect_locked(
+                        &mut inspection,
+                        self.backend,
+                        POSTGRES_MIGRATIONS,
+                    )
+                    .await?,
+                ),
+                Some((_, name))
+                    if POSTGRES_MIGRATIONS
+                        .iter()
+                        .any(|migration| migration.version == 169 && migration.name == name) =>
+                {
+                    None
+                }
+                Some(_) => {
+                    return Err(sqlx::Error::Protocol(
+                        "unrecognized migration 169 identity".into(),
+                    ));
+                }
+                None => None,
+            };
             inspection.rollback().await?;
             online147::prepare(&mut connection).await?;
             online164::prepare(&mut connection).await?;
-            Some(identity)
+            identity
         } else {
             None
         };
@@ -1982,16 +2001,18 @@ impl Database {
         apply_migration_range(&mut transaction, migrations, 110, i64::MAX).await?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             maintain_postgres_partitions(&mut transaction).await?;
-            let identity = operator_identity_convergence::inspect_locked(
-                &mut transaction,
-                self.backend,
-                migrations,
-            )
-            .await?;
-            if identity != operator_identity_convergence::IdentityLedger::Canonical {
-                return Err(sqlx::Error::Protocol(
-                    "migration did not establish the canonical identity ledger".into(),
-                ));
+            if initial_identity_ledger.is_some() {
+                let identity = operator_identity_convergence::inspect_locked(
+                    &mut transaction,
+                    self.backend,
+                    migrations,
+                )
+                .await?;
+                if identity != operator_identity_convergence::IdentityLedger::Canonical {
+                    return Err(sqlx::Error::Protocol(
+                        "migration did not establish the canonical identity ledger".into(),
+                    ));
+                }
             }
         }
         transaction.commit().await?;

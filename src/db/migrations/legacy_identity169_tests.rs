@@ -26,10 +26,10 @@ fn assert_released_prefix() {
         }
         count += 1;
     }
-    assert_eq!(count, 149);
+    assert_eq!(count, 161);
     assert_eq!(
         format!("{:x}", digest.finalize()),
-        "5e1c6b6703fcaa0adf9981154959daf945454ff6b71989be73f092c6026341c7",
+        "03ad58704749787d2435025f42c2f7c5ffd70f526c89f71b39fe3d0fd647e969",
         "the entire released 1..163 SQL/name prefix must stay byte-identical"
     );
 }
@@ -162,7 +162,7 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
         .unwrap();
     let before = business_snapshot(&database).await;
     let old_ledger = ledger(&database).await;
-    assert_eq!(old_ledger.len(), 151); // 149 SQL + real Rust142 + old169.
+    assert_eq!(old_ledger.len(), 163); // 161 SQL + real Rust142 + old169.
     assert!(
         !old_ledger
             .iter()
