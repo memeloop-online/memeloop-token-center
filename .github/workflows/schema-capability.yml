@@ -73,7 +73,7 @@ jobs:
           cmp "$RUNNER_TEMP/ledger-171.txt" "$RUNNER_TEMP/ledger-old-after.txt"
           structure > "$RUNNER_TEMP/structure-after.txt"
           cmp "$RUNNER_TEMP/structure-171.txt" "$RUNNER_TEMP/structure-after.txt"
-          test "$(sql "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='operator_human_grants'")" = 8
+          test "$(sql "SELECT string_agg(column_name || ':' || data_type || ':' || is_nullable, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name='operator_human_grants'")" = 'grant_id:text:NO,issuer:text:NO,selector_kind:text:NO,selector_id:text:NO,principal_id:text:NO,scopes_json:text:NO,tenant_external_id:text:YES'
           test "$(sql "SELECT count(*) FROM pg_constraint WHERE conrelid='operator_human_grants'::regclass AND contype IN ('p','u','f','c')")" = 5
           ledger '' > "$RUNNER_TEMP/ledger-172.txt"
           test "$(wc -l < "$RUNNER_TEMP/ledger-172.txt")" -eq "$(( $(wc -l < "$RUNNER_TEMP/ledger-171.txt") + 1 ))"
