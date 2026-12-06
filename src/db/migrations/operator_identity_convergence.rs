@@ -119,7 +119,7 @@ pub(super) async fn inspect_locked(
 
 /// Validate constraints as well as column names before touching the old table.
 /// PostgreSQL is the released legacy branch; SQLite remains a canonical ledger.
-async fn validate_legacy_catalog(
+pub(super) async fn validate_legacy_catalog(
     connection: &mut AnyConnection,
     backend: DatabaseBackend,
 ) -> Result<(), sqlx::Error> {
