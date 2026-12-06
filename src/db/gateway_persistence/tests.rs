@@ -459,7 +459,6 @@ async fn sqlite_busy_begin_recovers_without_replaying_capture_or_capacity_reserv
         "SELECT COUNT(*) FROM reservation_audit",
         "SELECT COUNT(*) FROM request_archive_spools WHERE state = 'pending'",
         "SELECT COUNT(*) FROM request_archive_spool_chunks",
-        "SELECT COUNT(*) FROM request_events WHERE event_kind = 'started'",
     ] {
         assert_eq!(
             sqlx::query_scalar::<_, i64>(statement)
@@ -469,6 +468,25 @@ async fn sqlite_busy_begin_recovers_without_replaying_capture_or_capacity_reserv
             1,
             "{statement}"
         );
+    }
+    // Archive completion does not publish the independently owned started event.
+    let event_state = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT started_event_pending, (SELECT COUNT(*) FROM request_events WHERE request_id = $1 AND event_kind = 'started') FROM request_records WHERE id = $1",
+        )
+        .bind(request_id.to_string())
+        .fetch_one(&fixture.database.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(event_state().await, (1, 0));
+    for _ in 0..2 {
+        fixture
+            .database
+            .publish_pending_proxy_started_events()
+            .await
+            .unwrap();
+        assert_eq!(event_state().await, (0, 1));
     }
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM archive_budget_reservations")
