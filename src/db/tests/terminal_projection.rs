@@ -84,9 +84,14 @@ async fn sqlite_deferred_session_body_retries_after_terminal_completion() {
     .await
     .unwrap();
     let database = &state.db;
-    let (key, reservation, request_id) = admitted(database, false).await;
     let request = serde_json::json!({"messages": [{"role": "user", "content": "retry this turn"}]});
-    fixture_originals(database, key.tenant_id, request_id, &request, None).await;
+    let (key, reservation, request_id) =
+        admitted_with_request(database, false, Some(&request), "").await;
+    state
+        .archive
+        .publish_raw_capture_failure(key.tenant_id, request_id, "response")
+        .await
+        .unwrap();
     let hints = ConversationHints::default();
     let mut input = finish(&key, &reservation, request_id);
     input.conversation = Some(ProxyConversationInput {
