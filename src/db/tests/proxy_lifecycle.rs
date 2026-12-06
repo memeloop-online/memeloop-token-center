@@ -642,62 +642,10 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
         "input": [{"role": "user", "content": "parent request"}]
     });
     let parent_hints = ConversationHints::default();
-    let mut parent_transaction = database.begin_write_transaction().await.unwrap();
-    database
-        .record_conversation_observation_in_transaction(
-            &mut parent_transaction,
-            ConversationObservationInput {
-                key: &key,
-                request_id: parent_request_id,
-                request_json: &parent_json,
-                hints: &parent_hints,
-                client_name: Some("Codex"),
-                // Exercise the durable repair path for an already in-flight
-                // terminal writer that did not preclaim the response lock.
-                upstream_response_id: None,
-                // A delayed terminal writer may acquire its observation clock
-                // after the already-issued follow-up. Explicit response
-                // identity must remain authoritative over this inversion.
-                observed_at: unix_millis().saturating_add(60_000),
-                attach_request_record: true,
-                content_materialized: false,
-            },
-        )
-        .await
-        .unwrap();
-    let parent_cluster: String = sqlx::query_scalar(
-        "SELECT cluster_id FROM conversation_observations WHERE request_id = $1",
-    )
-    .bind(parent_request_id.to_string())
-    .fetch_one(&mut *parent_transaction)
-    .await
-    .unwrap();
-    let legacy_observation_id = Uuid::now_v7();
-    let legacy_request_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO conversation_observations (id, cluster_id, request_id, key_id, atom_hashes_json, created_at, inference_version) VALUES ($1, $2, $3, $4, '{\"context_prefix_v1\":null,\"atom_count\":0}', $5, 2)",
-    )
-    .bind(legacy_observation_id.to_string())
-    .bind(&parent_cluster)
-    .bind(legacy_request_id.to_string())
-    .bind(legacy_key.key_id.to_string())
-    .bind(unix_millis())
-    .execute(&mut *parent_transaction)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO conversation_key_clusters (key_id, cluster_id, explicit_session_id, updated_at, request_count, candidate_edge_count) VALUES ($1, $2, NULL, $3, 1, 0)",
-    )
-    .bind(legacy_key.key_id.to_string())
-    .bind(&parent_cluster)
-    .bind(unix_millis())
-    .execute(&mut *parent_transaction)
-    .await
-    .unwrap();
-
-    // Model the production ordering directly: the parent stream has already
-    // yielded its response id, but its terminal observation is still hidden in
-    // this transaction while the follow-up request commits independently.
+    // The parent stream has yielded its response id, but its terminal writer
+    // has not yet published an observation. Commit the follow-up first; do not
+    // hold the parent's shared projection gate while awaiting the child's
+    // exclusive gate in this same task.
     let child_hints = ConversationHints {
         parent_turn_id: Some(response_id.clone()),
         ..ConversationHints::default()
@@ -789,13 +737,6 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
     .await
     .unwrap();
     assert_eq!(unresolved_before_parent_commit, 1);
-    let visible_parent_observations: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM conversation_observations WHERE request_id = $1")
-            .bind(parent_request_id.to_string())
-            .fetch_one(&database.pool)
-            .await
-            .unwrap();
-    assert_eq!(visible_parent_observations, 0);
     let visible_child_cluster: String =
         sqlx::query_scalar("SELECT conversation_cluster_id FROM request_records WHERE id = $1")
             .bind(child_request_id.to_string())
@@ -803,6 +744,67 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
             .await
             .unwrap();
     assert_eq!(visible_child_cluster, child_cluster.to_string());
+
+    let mut parent_transaction = database.begin_write_transaction().await.unwrap();
+    database
+        .record_conversation_observation_in_transaction(
+            &mut parent_transaction,
+            ConversationObservationInput {
+                key: &key,
+                request_id: parent_request_id,
+                request_json: &parent_json,
+                hints: &parent_hints,
+                client_name: Some("Codex"),
+                // Exercise the durable repair path for an already in-flight
+                // terminal writer that did not preclaim the response lock.
+                upstream_response_id: None,
+                // A delayed terminal writer may acquire its observation clock
+                // after the already-issued follow-up. Explicit response
+                // identity must remain authoritative over this inversion.
+                observed_at: unix_millis().saturating_add(60_000),
+                attach_request_record: true,
+                content_materialized: false,
+            },
+        )
+        .await
+        .unwrap();
+    let parent_cluster: String = sqlx::query_scalar(
+        "SELECT cluster_id FROM conversation_observations WHERE request_id = $1",
+    )
+    .bind(parent_request_id.to_string())
+    .fetch_one(&mut *parent_transaction)
+    .await
+    .unwrap();
+    let legacy_observation_id = Uuid::now_v7();
+    let legacy_request_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO conversation_observations (id, cluster_id, request_id, key_id, atom_hashes_json, created_at, inference_version) VALUES ($1, $2, $3, $4, '{\"context_prefix_v1\":null,\"atom_count\":0}', $5, 2)",
+    )
+    .bind(legacy_observation_id.to_string())
+    .bind(&parent_cluster)
+    .bind(legacy_request_id.to_string())
+    .bind(legacy_key.key_id.to_string())
+    .bind(unix_millis())
+    .execute(&mut *parent_transaction)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_key_clusters (key_id, cluster_id, explicit_session_id, updated_at, request_count, candidate_edge_count) VALUES ($1, $2, NULL, $3, 1, 0)",
+    )
+    .bind(legacy_key.key_id.to_string())
+    .bind(&parent_cluster)
+    .bind(unix_millis())
+    .execute(&mut *parent_transaction)
+    .await
+    .unwrap();
+
+    let visible_parent_observations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM conversation_observations WHERE request_id = $1")
+            .bind(parent_request_id.to_string())
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    assert_eq!(visible_parent_observations, 0);
 
     attach_conversation_upstream_response_in_transaction(
         &mut parent_transaction,
