@@ -60,7 +60,11 @@ test('tenant management has one sidebar route and single-default scope stays imp
     assert.equal(await page.getByRole('link', { name: 'Identity management', exact: true }).count(), 1);
     assert.equal(await tenantLink.getAttribute('aria-current'), 'page');
     assert.equal(await page.locator('.tenant-scope-switcher').count(), 0, 'a sole default tenant must not render scope controls');
-    assert.equal(await page.locator('.console-context').count(), 0, 'a sole default tenant must not render a scope card');
+    const session = page.getByRole('region', { name: 'Current session', exact: true });
+    await session.getByText('No groups', { exact: true }).waitFor();
+    await session.getByText('Not provided by the identity provider', { exact: true }).waitFor();
+    await session.getByText('No permissions', { exact: true }).waitFor();
+    assert.equal(await session.getByText('No roles', { exact: true }).count(), 0);
     assert.ok((await fixtureCalls(page)).some((call) => call === 'GET /internal/v1/tenant-management'));
     assert.equal(new URL(page.url()).pathname, '/tenants');
     assert.equal(await page.getByRole('link', { name: 'Service credentials', exact: true }).count(), 0);

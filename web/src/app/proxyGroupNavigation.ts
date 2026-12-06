@@ -19,12 +19,6 @@ export function readProxyGroupNavigationContext(parameters: URLSearchParams): Pr
   };
 }
 
-export function currentProxyGroupNavigationContext(): ProxyGroupNavigationContext {
-  const url = new URL(window.location.href);
-  return url.pathname === '/proxy-groups' || url.searchParams.get('view') === 'proxy-groups'
-    ? readProxyGroupNavigationContext(url.searchParams) : {};
-}
-
 export function withProxyGroupNavigationContext(href: string, context: ProxyGroupNavigationContext): string {
   const url = new URL(href, 'https://navigation.invalid');
   if (validContextValue(context.accountId)) url.searchParams.set('account', context.accountId);

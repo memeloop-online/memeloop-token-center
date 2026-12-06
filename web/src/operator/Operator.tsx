@@ -23,7 +23,7 @@ import { IdentityPage } from './pages/IdentityPage';
 import { identityCopy } from './identityCopy';
 import { transportProxyGroupCopy } from './transportProxyGroupCopy';
 import { operatorLoginHref } from '../app/routes';
-import { currentProxyGroupNavigationContext, type ProxyGroupNavigationContext } from '../app/proxyGroupNavigation';
+import type { ProxyGroupNavigationContext } from '../app/proxyGroupNavigation';
 import { Button, LoadingState, PageLoadingRegion } from '../design-system';
 import {
   PluginContributionPage,
@@ -87,7 +87,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   const { t, locale } = useI18n();
   const scope = useOperatorScope();
   const guardedNavigation = useGuardedNavigation();
-  const [proxyContext, setProxyContext] = useState<ProxyGroupNavigationContext>(currentProxyGroupNavigationContext);
+  const [proxyContext, setProxyContext] = useState<ProxyGroupNavigationContext>(() => navigationContext ?? {});
   const restoredProxyContext = useRef<string | undefined>(undefined);
   const [internalRoute, setInternalRoute] = useState<OperatorApplicationRoute>('requests');
   const [sessionFocus, setSessionFocus] = useState<SessionFocus>();
@@ -169,8 +169,8 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   }, [onPluginNavigation, pluginRegistry]);
 
   useEffect(() => {
-    setProxyContext(navigationContext ?? currentProxyGroupNavigationContext());
-  }, [activeRoute, navigationContext]);
+    if (route) setProxyContext(navigationContext ?? {});
+  }, [route, navigationContext]);
 
   useEffect(() => {
     if (activeRoute !== 'proxy-groups' || !proxyContext.tenant || !scope.validated) return;
