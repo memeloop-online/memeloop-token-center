@@ -20,9 +20,9 @@ impl Fixture {
             .query_pairs_mut()
             .append_pair("options", &format!("-csearch_path={schema}"));
         let url = scoped.to_string();
-        let database = Database::connect_for_migration(&url, 1).await.unwrap();
+        let database = Database::connect_for_migration(&url, 2).await.unwrap();
         sqlx::raw_sql("CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL);
-            INSERT INTO schema_migrations VALUES (142, 'original142', 123456);
+            INSERT INTO schema_migrations VALUES (172, 'operator_human_grants', 123456);
             CREATE TABLE request_record_locators (id TEXT PRIMARY KEY, created_at BIGINT NOT NULL, tenant_id TEXT NOT NULL, key_id TEXT NOT NULL);
             INSERT INTO request_record_locators VALUES ('request',123,'tenant','key')")
             .execute(&database.pool).await.unwrap();
