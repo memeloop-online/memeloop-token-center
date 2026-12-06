@@ -74,33 +74,22 @@ impl Database {
         if selectors.is_empty() {
             return Ok(None);
         }
-        let mut sql = String::from(
-            "SELECT g.grant_id, g.principal_id, g.scopes_json, g.tenant_external_id, p.name FROM operator_human_grants g JOIN service_principals p ON p.id = g.principal_id LEFT JOIN tenants t ON t.external_id = g.tenant_external_id WHERE (g.tenant_external_id IS NULL OR t.status = 'active') AND g.issuer = ",
-        );
-        // SQLx Any executes the backend's native placeholders.
-        let placeholder = |index: usize| match self.backend {
-            DatabaseBackend::PostgreSql => format!("${index}"),
-            DatabaseBackend::Sqlite => format!("?{index}"),
-        };
-        // Bind all IDs; kind strings come only from the closed selector enum.
-        sql.push_str(&placeholder(1));
-        sql.push_str(" AND (");
-        for (index, selector) in selectors.iter().enumerate() {
-            if index != 0 {
-                sql.push_str(" OR ");
+        let selectors: Vec<_> = selectors.iter().map(|selector| selector.parts()).collect();
+        let selectors_json = serde_json::to_string(&selectors)
+            .map_err(|_| AppError::internal("operator_grant_selectors"))?;
+        let statement = match self.backend {
+            DatabaseBackend::PostgreSql => {
+                "SELECT g.grant_id, g.principal_id, g.scopes_json, g.tenant_external_id, p.name FROM operator_human_grants g JOIN service_principals p ON p.id = g.principal_id LEFT JOIN tenants t ON t.external_id = g.tenant_external_id WHERE (g.tenant_external_id IS NULL OR t.status = 'active') AND g.issuer = $1 AND EXISTS (SELECT 1 FROM jsonb_array_elements(CAST($2 AS TEXT)::jsonb) AS selector(parts) WHERE g.selector_kind = (selector.parts ->> 0) AND g.selector_id = (selector.parts ->> 1)) LIMIT 2"
             }
-            let (kind, _) = selector.parts();
-            sql.push_str(&format!(
-                "(g.selector_kind = '{kind}' AND g.selector_id = {})",
-                placeholder(index + 2)
-            ));
-        }
-        sql.push_str(") LIMIT 2");
-        let mut statement = sqlx::query(&sql).bind(issuer);
-        for selector in selectors {
-            statement = statement.bind(selector.parts().1);
-        }
-        let mut rows = statement.fetch_all(&self.pool).await?;
+            DatabaseBackend::Sqlite => {
+                "SELECT g.grant_id, g.principal_id, g.scopes_json, g.tenant_external_id, p.name FROM operator_human_grants g JOIN service_principals p ON p.id = g.principal_id LEFT JOIN tenants t ON t.external_id = g.tenant_external_id WHERE (g.tenant_external_id IS NULL OR t.status = 'active') AND g.issuer = $1 AND EXISTS (SELECT 1 FROM json_each($2) AS selector WHERE g.selector_kind = json_extract(selector.value, '$[0]') AND g.selector_id = json_extract(selector.value, '$[1]')) LIMIT 2"
+            }
+        };
+        let mut rows = sqlx::query(statement)
+            .bind(issuer)
+            .bind(selectors_json)
+            .fetch_all(&self.pool)
+            .await?;
         if rows.len() > 1 {
             return Err(AppError::Forbidden);
         }
