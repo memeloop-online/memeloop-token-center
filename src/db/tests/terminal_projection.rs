@@ -1257,6 +1257,12 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
     let terminal = Database::connect_with_max(isolated.as_str(), 1)
         .await
         .unwrap();
+    for worker in [&legacy, &terminal] {
+        worker
+            .verify_startup_capabilities(crate::db::capability::CapabilityRole::Worker)
+            .await
+            .unwrap();
+    }
     let legacy_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&legacy.pool)
         .await
