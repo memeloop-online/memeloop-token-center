@@ -163,8 +163,97 @@ enum TerminalProjectionCommand {
     },
 }
 
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if matches!(
+        &cli.command,
+        Command::Serve {
+            role: RuntimeRole::Gateway,
+            ..
+        }
+    ) {
+        apply_gateway_glibc_default();
+    }
+    run_main(cli)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn apply_gateway_glibc_default() {
+    use std::{env, os::unix::process::CommandExt, process};
+
+    const REEXEC_PID: &str = "_MTC_GATEWAY_ALLOCATOR_REEXEC_PID";
+    let pid = process::id().to_string();
+    let Some(tunables) = gateway_glibc_tunables(
+        env::var_os("GLIBC_TUNABLES").unwrap_or_default(),
+        env::var_os("MALLOC_ARENA_MAX").is_some(),
+        env::var_os(REEXEC_PID).as_deref() == Some(std::ffi::OsStr::new(&pid)),
+    ) else {
+        return;
+    };
+    let mut argv = env::args_os();
+    let Some(argv0) = argv.next() else { return };
+    let error = process::Command::new("/proc/self/exe")
+        .arg0(argv0)
+        .args(argv)
+        .env("GLIBC_TUNABLES", tunables)
+        .env(REEXEC_PID, pid)
+        .exec();
+    eprintln!("gateway allocator tuning unavailable: {error}");
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn gateway_glibc_tunables(
+    mut tunables: std::ffi::OsString,
+    legacy_arena_override: bool,
+    already_restarted: bool,
+) -> Option<std::ffi::OsString> {
+    const ARENA_MAX: &str = "glibc.malloc.arena_max=";
+    if already_restarted
+        || legacy_arena_override
+        || tunables
+            .as_encoded_bytes()
+            .split(|byte| *byte == b':')
+            .any(|setting| setting.starts_with(ARENA_MAX.as_bytes()))
+    {
+        return None;
+    }
+
+    // glibc reads this before main. Keep the existing mmap threshold and any
+    // other tunables when restarting before Tokio starts.
+    if !tunables.is_empty() {
+        tunables.push(":");
+    }
+    tunables.push(ARENA_MAX);
+    tunables.push("2");
+    Some(tunables)
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[test]
+fn gateway_glibc_default_respects_overrides_and_restarts_only_once() {
+    use std::ffi::OsString;
+
+    for (input, expected) in [
+        ("", "glibc.malloc.arena_max=2"),
+        (
+            "glibc.malloc.mmap_threshold=65536",
+            "glibc.malloc.mmap_threshold=65536:glibc.malloc.arena_max=2",
+        ),
+    ] {
+        assert_eq!(
+            gateway_glibc_tunables(input.into(), false, false),
+            Some(expected.into())
+        );
+    }
+    assert!(gateway_glibc_tunables("glibc.malloc.arena_max=0".into(), false, false).is_none());
+    assert!(gateway_glibc_tunables(OsString::new(), true, false).is_none());
+    // Even if a loader strips GLIBC_TUNABLES, the exec keeps the same PID.
+    assert!(gateway_glibc_tunables(OsString::new(), false, true).is_none());
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run_main(cli: Cli) -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .json()
@@ -178,7 +267,7 @@ async fn main() -> ExitCode {
         "token center build"
     );
 
-    match run().await {
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error_code) => {
             error!(
@@ -190,8 +279,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), &'static str> {
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> Result<(), &'static str> {
     if let Command::ArchiveCache { command } = cli.command {
         return memeloop_token_center::archive::cache_command::run(command)
             .await
