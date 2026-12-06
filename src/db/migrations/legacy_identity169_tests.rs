@@ -71,6 +71,9 @@ async fn released_database(database: &Database) {
     maintain_postgres_partitions(&mut transaction)
         .await
         .unwrap();
+    // A real historical daily partition holds the nonempty old request.
+    sqlx::query("CREATE TABLE request_records_19700101 PARTITION OF request_records FOR VALUES FROM (0) TO (86400000)")
+        .execute(&mut *transaction).await.unwrap();
     transaction.commit().await.unwrap();
     drop(connection);
     // Produce the unique 142 conversion receipt using the real conversion.
@@ -103,6 +106,26 @@ async fn business_snapshot(database: &Database) -> String {
     // column. No migration may rewrite an identity, amount, body ref or anchor.
     sqlx::query_scalar("SELECT jsonb_build_object('identity',(SELECT jsonb_agg(to_jsonb(t)) FROM operator_identity_links t),'principal',(SELECT jsonb_agg(to_jsonb(t)) FROM service_principals t),'account',(SELECT jsonb_agg(to_jsonb(t)) FROM credit_accounts t),'key',(SELECT jsonb_agg(to_jsonb(t)) FROM key_records t),'reservation',(SELECT jsonb_agg(to_jsonb(t)) FROM usage_reservations t),'ledger',(SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM ledger_entries t),'request',(SELECT jsonb_agg(to_jsonb(t)-'started_event_pending') FROM request_records t),'feed',(SELECT jsonb_agg(to_jsonb(t)) FROM account_settlement_feed t),'conversation',(SELECT jsonb_agg(to_jsonb(t)) FROM conversation_observations t))::text")
         .fetch_one(&database.pool).await.unwrap()
+}
+
+async fn assert_released_three_column_writer(database: &Database) {
+    let principal = Uuid::now_v7().to_string();
+    let subject = Uuid::now_v7().to_string();
+    let mut transaction = database.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO service_principals(id,name,status,credential_generation,created_at,updated_at) VALUES($1,$1,'active',1,1000,1000)")
+        .bind(&principal).execute(&mut *transaction).await.unwrap();
+    let inserted = sqlx::query("INSERT INTO operator_identity_links(issuer,subject,service_principal_id) VALUES('https://synthetic.invalid',$1,$2)")
+        .bind(&subject).bind(&principal).execute(&mut *transaction).await.unwrap();
+    assert_eq!(
+        inserted.rows_affected(),
+        1,
+        "the released three-column writer must remain valid"
+    );
+    let replay = sqlx::query("INSERT INTO operator_identity_links(issuer,subject,service_principal_id) VALUES('https://synthetic.invalid',$1,$2) ON CONFLICT DO NOTHING")
+        .bind(&subject).bind(&principal).execute(&mut *transaction).await.unwrap();
+    assert_eq!(replay.rows_affected(), 0);
+    // Keep the business preservation snapshot independent of this compatibility probe.
+    transaction.rollback().await.unwrap();
 }
 
 async fn ledger(database: &Database) -> Vec<(i64, String, i64)> {
@@ -160,6 +183,7 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
                 .await
                 .unwrap();
         online164::prepare(&mut connection).await.unwrap();
+        assert_released_three_column_writer(&database).await;
         let same_oid: i64 =
             sqlx::query_scalar("SELECT 'request_records_started_pending'::regclass::oid::bigint")
                 .fetch_one(&mut *connection)
@@ -197,26 +221,42 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
     database.migrate().await.unwrap();
     assert_eq!(business_snapshot(&database).await, before);
     let after = ledger(&database).await;
-    for receipt in &old_ledger {
+    for receipt in old_ledger.iter().filter(|receipt| receipt.0 != 169) {
         assert!(
             after.contains(receipt),
-            "released receipt must remain auditable: {}",
+            "released receipt must stay unchanged: {}",
             receipt.0
         );
     }
+    let original169 = old_ledger.iter().find(|receipt| receipt.0 == 169).unwrap();
+    let audited169: (String, i64) = sqlx::query_as("SELECT source_name,source_applied_at FROM operator_identity_convergence_receipts WHERE source_version=169")
+        .fetch_one(&database.pool).await.unwrap();
+    assert_eq!(audited169, (original169.1.clone(), original169.2));
+    // Canonical169 is executed, not the old receipt renamed as proof of DDL.
+    let anchor_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('existing_session_archive_anchors') IS NOT NULL")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    assert!(anchor_exists);
     let after_oid: i64 =
         sqlx::query_scalar("SELECT 'operator_identity_links'::regclass::oid::bigint")
             .fetch_one(&database.pool)
             .await
             .unwrap();
     assert_eq!(identity_oid, after_oid);
+    assert_released_three_column_writer(&database).await;
     database.close().await;
     let runtime = Database::connect(fixture.url()).await.unwrap();
-    runtime
+    let capability = runtime
         .verify_startup_capabilities(crate::db::capability::CapabilityRole::Worker)
         .await
         .unwrap()
         .expect("converged schema must pass normal strict Worker startup");
+    assert_eq!(
+        capability.track,
+        crate::db::capability::SchemaTrack::Linear169
+    );
     runtime.migrate().await.unwrap();
     assert_eq!(ledger(&runtime).await, after);
     assert_eq!(business_snapshot(&runtime).await, before);
