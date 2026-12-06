@@ -136,8 +136,7 @@ impl PreparedSpill {
                 let _ = writer.abort().await;
                 return Err(error);
             }
-            let staged = writer.finish_staged().await?;
-            staged
+            writer.finish_staged().await?
         };
         if staged.size_bytes != bytes.len() as u64
             || staged.blake3_digest != blake3::hash(&bytes).to_hex().as_str()

@@ -1728,8 +1728,7 @@ impl Database {
                     input.tenant_id,
                     input.reservation.key_id,
                     input.reservation.id,
-                    None,
-                    true,
+                    (None, super::owner::TerminalLockScope::Pending),
                 )
                 .await?;
             if let Some(result) =

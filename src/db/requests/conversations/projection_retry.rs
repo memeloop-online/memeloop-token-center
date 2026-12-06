@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Debug)]
 pub(crate) enum ConversationContentError {
-    Application(AppError),
+    Application(Box<AppError>),
     Database(sqlx::Error),
     CandidatesChanged,
     ProjectionBusy,
@@ -34,7 +34,7 @@ impl ConversationContentError {
 
 impl From<AppError> for ConversationContentError {
     fn from(error: AppError) -> Self {
-        Self::Application(error)
+        Self::Application(Box::new(error))
     }
 }
 
@@ -47,7 +47,7 @@ impl From<sqlx::Error> for ConversationContentError {
 impl From<ConversationContentError> for AppError {
     fn from(error: ConversationContentError) -> Self {
         match error {
-            ConversationContentError::Application(error) => error,
+            ConversationContentError::Application(error) => *error,
             ConversationContentError::Database(error) => error.into(),
             ConversationContentError::ProjectionBusy => {
                 AppError::Conflict("conversation projection writer busy".into())
@@ -128,10 +128,10 @@ mod tests {
                 std::io::ErrorKind::ConnectionReset,
             ))),
             ConversationContentError::Database(sqlx::Error::PoolTimedOut),
-            ConversationContentError::Application(AppError::internal(
+            ConversationContentError::from(AppError::internal(
                 "projection_retry_transport_and_application_errors_do_not_authori",
             )),
-            ConversationContentError::Application(AppError::Conflict("invalid snapshot".into())),
+            ConversationContentError::from(AppError::Conflict("invalid snapshot".into())),
         ] {
             assert_eq!(error.retryable_sqlstate(), None);
             assert!(!error.retry_after_confirmed_rollback());

@@ -238,14 +238,12 @@ impl Database {
             .execute(&mut *transaction).await?.rows_affected();
         if claimed == 1
             && let Some(observation) = observation
+            && observation.account_id == target.account_id
+            && observation.generation == target.generation
+            && observation.config_revision == target.config_revision
         {
-            if observation.account_id == target.account_id
-                && observation.generation == target.generation
-                && observation.config_revision == target.config_revision
-            {
-                self.publish_accepted_quota_observation(&mut transaction, observation)
-                    .await?;
-            }
+            self.publish_accepted_quota_observation(&mut transaction, observation)
+                .await?;
         }
         transaction.commit().await?;
         Ok(())
