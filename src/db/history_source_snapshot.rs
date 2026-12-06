@@ -27,7 +27,7 @@ pub(crate) struct HistorySourcePage {
 #[derive(Clone)]
 pub(crate) enum BaselineAuthority {
     Captured(Value),
-    Frozen(crate::request_history::HistorySnapshot),
+    Frozen(Box<crate::request_history::HistorySnapshot>),
     Acknowledged(String),
 }
 
@@ -313,7 +313,7 @@ impl HistorySourceSnapshot {
                         )
                         .await?
                 }
-                BaselineAuthority::Frozen(snapshot) => snapshot.clone(),
+                BaselineAuthority::Frozen(snapshot) => snapshot.as_ref().clone(),
                 BaselineAuthority::Acknowledged(hash) => {
                     acknowledged_baseline_snapshot(identity, *revision, hash, existing.clone())?
                 }
