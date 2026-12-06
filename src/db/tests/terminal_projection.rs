@@ -2111,7 +2111,7 @@ async fn generation_capture_revision(db: &Database, id: Uuid, expected_status: &
     .bind(id.to_string())
     .fetch_one(&db.pool)
     .await
-    .expect("the current business revision must have an immutable snapshot");
+    .unwrap_or_else(|error| panic!("generation {id} in {expected_status} has no current immutable business revision: {error}"));
     let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
     assert_eq!(snapshot["originals"]["request"]["status"], expected_status);
     assert!(

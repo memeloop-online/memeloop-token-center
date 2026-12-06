@@ -1643,10 +1643,12 @@ async fn fail_preparing_generation_in_transaction(
             "generation request archive owner changed during failure settlement".into(),
         ));
     }
-    publish_generation_terminal_effects(tx, &job_id.to_string(), now).await?;
+    let request_id = job_id.to_string();
+    publish_generation_terminal_effects(tx, &request_id, now).await?;
+    super::super::history_immutable_outbox::capture_generation_in_transaction(tx, &request_id)
+        .await?;
     let tenant_id: String = row.try_get("tenant_id")?;
     let key_id = key_id.to_string();
-    let request_id = job_id.to_string();
     let draft_cursor = crate::db::RequestEventCursor {
         event_id: Uuid::nil().to_string(),
         event_at: now,
