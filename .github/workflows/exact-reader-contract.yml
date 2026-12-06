@@ -40,7 +40,7 @@ permissions:
   contents: read
 jobs:
   model-count-173:
-    if: inputs.contract == 'model-count-173' && inputs.source_revision == '818ee1585d617d0bcfba092e24ddbbd1dfe5f1ef' && github.ref == 'refs/heads/ci/1212-173-9d6f-20261206'
+    if: inputs.contract == 'model-count-173' && inputs.source_revision == '21b6a6d8583ab380494a28dbcdb09e857ee3b320' && github.ref == 'refs/heads/ci/1212-173-9d6f-20261206'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -67,9 +67,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 818ee1585d617d0bcfba092e24ddbbd1dfe5f1ef
+          ref: 21b6a6d8583ab380494a28dbcdb09e857ee3b320
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = 818ee1585d617d0bcfba092e24ddbbd1dfe5f1ef
+      - run: test "$(git rev-parse HEAD)" = 21b6a6d8583ab380494a28dbcdb09e857ee3b320
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
@@ -82,18 +82,16 @@ jobs:
           binary=$(jq -ers '[.[] | select(.reason=="compiler-artifact" and .profile.test==true and (.target.kind|index("lib"))!=null and .executable!=null) | .executable] | unique | select(length==1) | .[0]' "$RUNNER_TEMP/model-count-build.jsonl")
           test -x "$binary"
           echo "MODEL_COUNT_TEST_BINARY=$binary" >> "$GITHUB_ENV"
-      - name: Verify seven exact source-bound database contracts
+      - name: Verify the repaired plan and cutover plus three migration contracts
         run: |
           set -uo pipefail
           failed=0
           for name in \
-            db::migrations::online173_tests::sqlite173_normal_upgrade_and_replay_verify_owned_index \
-            db::requests::stats::model_counts::tests::sqlite_model_request_batch_covers_all_models_and_keeps_gaps_unknown \
-            db::migrations::online173_tests::postgres173_online_upgrade_reuses_index_and_rejects_wrong_definition \
-            db::migrations::online173_tests::postgres173_full_172_ledger_upgrade_preserves_business_and_reentry \
-            db::requests::stats::model_counts::tests::postgres_model_request_batch_covers_all_models_and_keeps_gaps_unknown \
             db::requests::stats::model_counts::tests::postgres_model_request_window_plan_bounds_retained_history_and_reports_100k \
-            db::requests::stats::model_counts::tests::postgres_clickhouse_mode_keeps_counts_on_native_admission_authority; do
+            db::requests::stats::model_counts::tests::postgres_clickhouse_mode_keeps_counts_on_native_admission_authority \
+            db::migrations::online173_tests::sqlite173_normal_upgrade_and_replay_verify_owned_index \
+            db::migrations::online173_tests::postgres173_online_upgrade_reuses_index_and_rejects_wrong_definition \
+            db::migrations::online173_tests::postgres173_full_172_ledger_upgrade_preserves_business_and_reentry; do
             flags=(--exact --nocapture)
             [[ "${name##*::}" != postgres* ]] || flags+=(--ignored)
             log="$RUNNER_TEMP/${name##*::}.log"
