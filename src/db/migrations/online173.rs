@@ -10,8 +10,8 @@ struct Index {
 const INDEXES: [Index; 1] = [Index {
     name: "request_record_locators_created_tenant_id_idx",
     table: "request_record_locators",
-    columns: "created_at, tenant_id, id",
-    statement: "CREATE INDEX request_record_locators_created_tenant_id_idx\n    ON request_record_locators (created_at, tenant_id, id);",
+    columns: "created_at, tenant_id, id, key_id",
+    statement: "CREATE INDEX request_record_locators_created_tenant_id_idx\n    ON request_record_locators (created_at, tenant_id, id, key_id);",
 }];
 
 struct Status {

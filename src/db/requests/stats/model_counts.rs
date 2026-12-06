@@ -327,6 +327,14 @@ mod tests {
                     != 0
                 {}
             }
+            // Backfill only enqueues mutable heads. Run the ordinary bounded
+            // capture/materialize/append/exact-ACK path before the baseline;
+            // source rows then have the immutable or acknowledged authority
+            // required by the baseline reader.
+            crate::request_history::migration::drain(database, client, 64)
+                .await
+                .unwrap();
+            assert_eq!(database.history_pending_count().await.unwrap(), 0);
             let source_database = database
                 .clone()
                 .with_auxiliary_pool_max_connections(1)
@@ -681,7 +689,10 @@ mod tests {
                 .execute(&pg)
                 .await
                 .unwrap();
-                sqlx::query("ANALYZE request_record_locators")
+                // The bulk-loaded retained fixture has no vacuum visibility
+                // map yet. Establish normal maintained index-only eligibility;
+                // keep the optimizer free to choose the actual access path.
+                sqlx::query("VACUUM (ANALYZE) request_record_locators")
                     .execute(&pg)
                     .await
                     .unwrap();
