@@ -28,7 +28,7 @@ type CandidateKey = (Uuid, Uuid, i64);
 
 #[cfg(test)]
 tokio::task_local! {
-    pub(crate) static ALLOCATION_READ_WAIT_FOR_TEST: Duration;
+    pub(crate) static QUOTA_SNAPSHOT_READ_WAIT_FOR_TEST: Duration;
 }
 
 /// Snapshot diagnostics deliberately exclude policy, identity and SQL data.
@@ -502,15 +502,19 @@ async fn prepare_inner(
         BTreeMap::new()
     } else {
         let quota_snapshot = SnapshotPhase::new(request_id, "group_routing_quota_snapshot");
-        let result = tokio::time::timeout_at(
-            hook_deadline,
-            crate::upstream_quota::observations::routing_observations(
-                state,
-                tenant_id,
-                &quota_candidates,
-                crate::db::unix_millis(),
-            ),
-        )
+        let observations = crate::upstream_quota::observations::routing_observations(
+            state,
+            tenant_id,
+            &quota_candidates,
+            crate::db::unix_millis(),
+        );
+        let result = tokio::time::timeout_at(hook_deadline, async {
+            #[cfg(test)]
+            if let Ok(delay) = QUOTA_SNAPSHOT_READ_WAIT_FOR_TEST.try_with(|delay| *delay) {
+                tokio::time::sleep(delay).await;
+            }
+            observations.await
+        })
         .await;
         quota_snapshot.finish(match &result {
             Ok(Ok(_)) => "returned",

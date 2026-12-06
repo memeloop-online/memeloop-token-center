@@ -21,10 +21,6 @@ impl Reservation {
         input: &GroupRoutingInput,
         session_identity: Option<crate::db::allocation::AllocationSession<'_>>,
     ) -> Result<Self, AppError> {
-        #[cfg(test)]
-        if let Ok(delay) = super::ALLOCATION_READ_WAIT_FOR_TEST.try_with(|delay| *delay) {
-            tokio::time::sleep(delay).await;
-        }
         let now = crate::db::unix_millis();
         let session = (session != request).then_some(session);
         let preference = if let Some(identity) = session_identity {

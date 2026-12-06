@@ -206,7 +206,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
             )
             .is_none()
     );
-    // Exercise the real allocation read/plan/commit after a controlled wait.
+    // Exercise the real shared quota read and guest order after a controlled wait.
     // The established healthy account must survive past the former 25ms cut,
     // while a wait exceeding the single request budget retains native order.
     let saved_snapshot = fixture.state.group_routing.clone();
@@ -243,7 +243,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
         current.sort_by_key(|candidate| candidate.account_id != fixture.accounts[0]);
         let native_order = current.clone();
         let started = tokio::time::Instant::now();
-        crate::group_routing::ALLOCATION_READ_WAIT_FOR_TEST
+        crate::group_routing::QUOTA_SNAPSHOT_READ_WAIT_FOR_TEST
             .scope(
                 delay,
                 crate::group_routing::prepare(
@@ -262,7 +262,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
         if completes {
             assert!(
                 elapsed >= delay,
-                "the known allocation wait must actually elapse"
+                "the known quota snapshot wait must actually elapse"
             );
             assert_eq!(current[0].account_id, fixture.accounts[1]);
         } else {
