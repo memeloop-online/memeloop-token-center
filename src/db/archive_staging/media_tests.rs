@@ -73,13 +73,15 @@ impl Fixture {
     async fn enqueue(&self, text: &str) -> (Uuid, Uuid) {
         let request_id = Uuid::now_v7();
         let document = request(text);
-        for (side, body) in [("request", document.clone()), ("response", response())] {
+        let response = response();
+        let mut locators = Vec::new();
+        for (side, body) in [("request", &document), ("response", &response)] {
             let object = self
                 .state
                 .archive
                 .put_tenant_content(
                     self.key.tenant_id,
-                    Bytes::from(serde_json::to_vec(&body).unwrap()),
+                    Bytes::from(serde_json::to_vec(body).unwrap()),
                 )
                 .await
                 .unwrap();
@@ -88,9 +90,9 @@ impl Fixture {
                 .publish_raw_capture(self.key.tenant_id, request_id, side, &object)
                 .await
                 .unwrap();
+            locators.push(object.object_locator);
         }
-        let request_locator = format!("inline-json:{document}");
-        let response_locator = format!("inline-json:{}", response());
+        let [request_locator, response_locator]: [String; 2] = locators.try_into().unwrap();
         let reservation = self
             .state
             .db
