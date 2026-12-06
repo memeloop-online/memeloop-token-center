@@ -264,6 +264,14 @@ async fn concurrent_large_streams_dispatch_while_buffered_partition_is_busy() {
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
     }
+    // Aborting the HTTP observer must not cancel a submitted original
+    // upload. Its request-spool writer owns the last carrier segment.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.state.responses_request_spool.drain_uploads(),
+    )
+    .await
+    .expect("both original request writers finish their durable handoff");
     assert_eq!(
         fixture.state.proxy_memory_budget.snapshot().0,
         retained_partition

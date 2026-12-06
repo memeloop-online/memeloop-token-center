@@ -1490,6 +1490,12 @@ fn publish_durable(shared: &Arc<SharedBody>) {
             }
         };
         tokio::join!(upload, completion);
+        // A drained writer must no longer own the original carrier or its
+        // allocation credit. Keep the activity registered through those drops.
+        drop(carrier);
+        drop(source);
+        drop(residency);
+        drop(_activity);
     });
     *shared
         .durable_write
