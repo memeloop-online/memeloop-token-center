@@ -897,6 +897,26 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         name: "exact_import_receipt",
         sql: include_str!("../../../migrations/sqlite/0168_exact_import_receipt.sql"),
     },
+    Migration {
+        version: 169,
+        name: "existing_session_archive_anchor",
+        sql: include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql"),
+    },
+    Migration {
+        version: 170,
+        name: "operator_identity_links",
+        sql: include_str!("../../../migrations/common/0170_operator_identity_links.sql"),
+    },
+    Migration {
+        version: 171,
+        name: "operator_browser_sessions",
+        sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
+    },
+    Migration {
+        version: 172,
+        name: "operator_human_grants",
+        sql: include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
+    },
 ];
 
 pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
@@ -1760,6 +1780,26 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         name: "exact_import_receipt",
         sql: include_str!("../../../migrations/postgres/0168_exact_import_receipt.sql"),
     },
+    Migration {
+        version: 169,
+        name: "existing_session_archive_anchor",
+        sql: include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql"),
+    },
+    Migration {
+        version: 170,
+        name: "operator_identity_links",
+        sql: include_str!("../../../migrations/common/0170_operator_identity_links.sql"),
+    },
+    Migration {
+        version: 171,
+        name: "operator_browser_sessions",
+        sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
+    },
+    Migration {
+        version: 172,
+        name: "operator_human_grants",
+        sql: include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
+    },
 ];
 
 pub(super) async fn validate_started_capability(
@@ -1936,7 +1976,7 @@ impl Database {
                 ));
             }
         } else {
-            self.install_schema_track(super::capability::SchemaTrack::Linear168)?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear172)?;
         }
         Ok(())
     }

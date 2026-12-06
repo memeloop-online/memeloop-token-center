@@ -25,19 +25,40 @@ export function apiDiagnosticMessage(reason: unknown, fallback: string, labels: 
   return reason.requestId ? `${message} · ${labels.requestId}: ${reason.requestId}` : message;
 }
 
-export async function api<T>(
+// This UI fence never authorizes a request; the server still validates its cookie.
+let operatorWrites: { owner: object; sessionKey?: string; message: string } | undefined;
+export function registerOperatorSessionWrites(owner: object, message: string): void {
+  operatorWrites = { owner, message };
+}
+export function setOperatorSessionWrites(owner: object, sessionKey?: string): void {
+  if (operatorWrites?.owner === owner) operatorWrites.sessionKey = sessionKey;
+}
+
+/** Keep human operator sessions in same-origin cookies; portal credentials stay owner-scoped. */
+export function apiRequestInit(path: string, credential: string, init: RequestInit = {}): RequestInit {
+  if (!path.startsWith('/') || path.startsWith('//') || /[\\\r\n\t]/.test(path)) throw new Error('API requests require a same-origin path');
+  const url = new URL(path, 'https://mtc.invalid');
+  const family = /^\/(internal|self)\/v1(?:\/|$)|^\/(v1)(?:\/|$)/.exec(path);
+  const prefix = family?.[1] ? `/${family[1]}/v1` : family?.[2] ? '/v1' : undefined;
+  if (!prefix || !(url.pathname === prefix || url.pathname.startsWith(`${prefix}/`))) throw new Error('API path escaped its scope');
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  if (prefix === '/internal/v1') {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes((init.method ?? 'GET').toUpperCase())
+      && (!operatorWrites?.sessionKey || operatorWrites.sessionKey !== credential)) throw new Error(operatorWrites?.message ?? 'Operator session is not confirmed');
+    headers.delete('Authorization');
+    return { ...init, headers, credentials: 'same-origin', redirect: 'error' };
+  }
+  headers.set('Authorization', `Bearer ${credential}`);
+  return { ...init, headers };
+}
+
+export async function apiResponse<T>(
   path: string,
   credential: string,
   init: RequestInit = {},
-): Promise<T> {
-  const response = await fetch(path, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${credential}`,
-      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-      ...init.headers,
-    },
-  });
+): Promise<{ data: T; headers: Headers }> {
+  const response = await fetch(path, apiRequestInit(path, credential, init));
   const requestId = responseRequestId(response);
   const text = await response.text();
   let body: T | { error?: { code?: string; message?: string; message_en?: string } } = {} as T;
@@ -52,7 +73,11 @@ export async function api<T>(
     const error = typeof body === 'object' && body && 'error' in body ? body.error : undefined;
     throw new ApiError(error?.message ?? `HTTP ${response.status}`, response.status, error?.code, requestId, error?.message_en);
   }
-  return body as T;
+  return { data: body as T, headers: response.headers };
+}
+
+export async function api<T>(path: string, credential: string, init: RequestInit = {}): Promise<T> {
+  return (await apiResponse<T>(path, credential, init)).data;
 }
 
 const retryableReadStatuses = new Set([502, 503, 504]);
@@ -161,10 +186,7 @@ export async function streamSse<T>(
   onEvent: (message: SseMessage<T>) => void,
   onOpen?: () => void,
 ): Promise<void> {
-  const response = await fetch(path, {
-    headers: { Authorization: `Bearer ${credential}` },
-    signal,
-  });
+  const response = await fetch(path, apiRequestInit(path, credential, { signal }));
   if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status, undefined, responseRequestId(response));
   if (!response.body) throw new Error('浏览器不支持流式响应');
   onOpen?.();

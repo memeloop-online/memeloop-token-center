@@ -18,6 +18,77 @@ fn representation_cache_control(headers: &HeaderMap, stable: bool) -> &'static s
     }
 }
 
+const OPERATOR_ROUTE_MANIFEST: &str = include_str!("../../web/src/app/operatorRouteKeys.ts");
+
+fn builtin_operator_slug(slug: &str) -> bool {
+    OPERATOR_ROUTE_MANIFEST
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('\'')?.strip_suffix("',"))
+        .any(|known| slug == known)
+}
+
+pub(super) fn known_operator_slug(slug: &str) -> bool {
+    if builtin_operator_slug(slug) {
+        return true;
+    }
+    fn plugin_component(value: &str) -> bool {
+        (1..=64).contains(&value.len())
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    }
+    slug.strip_prefix("plugin--").is_some_and(|tail| {
+        tail.match_indices("--")
+            .any(|(at, _)| plugin_component(&tail[..at]) && plugin_component(&tail[at + 2..]))
+    })
+}
+
+pub(super) async fn operator_page(headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    let slug = uri.path().trim_start_matches('/');
+    if !operator_host(&headers) || !known_operator_slug(slug) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if slug == "overview" {
+        return axum::response::Redirect::permanent("/").into_response();
+    }
+    operator_index().await
+}
+
+pub(super) async fn control_index(headers: HeaderMap) -> Response {
+    if operator_host(&headers) {
+        operator_index().await
+    } else {
+        portal_index().await
+    }
+}
+
+pub(super) fn operator_host(headers: &HeaderMap) -> bool {
+    let Some(origin) = super::operator_identity::operator_origin() else {
+        return false;
+    };
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host) = hosts.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    hosts.next().is_none()
+        && origin.scheme() == "https"
+        && origin.path() == "/"
+        && origin.username().is_empty()
+        && origin.password().is_none()
+        && origin.query().is_none()
+        && origin.fragment().is_none()
+        && url::Url::parse(&format!("https://{host}/"))
+            .ok()
+            .is_some_and(|request| {
+                request.origin() == origin.origin()
+                    && request.path() == "/"
+                    && request.username().is_empty()
+                    && request.password().is_none()
+                    && request.query().is_none()
+                    && request.fragment().is_none()
+            })
+}
+
 pub(super) async fn operator_index() -> Response {
     operator_index_at(web_root()).await
 }

@@ -434,7 +434,7 @@ test('transport proxy groups: CRUD, policies, validation, CAS, secrets, permissi
       assert.equal(await page.getByRole('dialog').count(), 0);
       const sidebar = page.getByRole('link', { name: '网络代理', exact: true });
       assert.equal(await sidebar.getAttribute('aria-current'), 'page');
-      assert.match(await sidebar.getAttribute('href') ?? '', /view=proxy-groups/);
+      assert.equal(await sidebar.getAttribute('href'), '/proxy-groups');
       assert.equal(await workspace.getByLabel(fieldLabel('账号')).count(), 0, 'account settings have one home in the policy workspace');
       for (const width of [1440, 390]) {
         await page.setViewportSize({ width, height: 1000 });
@@ -1015,7 +1015,7 @@ test('transport proxy groups: CRUD, policies, validation, CAS, secrets, permissi
     // keyborg 2.14.1 emits this only outside production when the deep-link
     // page's document teardown has already removed its refs. Match the full
     // URL, exact library sentence and source; every other error still fails.
-    const expectedReloadWarning = (text: string) => text.includes('/operator?view=proxy-groups&account=account-native&tenant=fixture')
+    const expectedReloadWarning = (text: string) => text.includes('/proxy-groups?account=account-native&tenant=fixture')
       && text.includes('Keyborg instance k2 is being disposed incorrectly.') && text.includes('@fluentui_react-components.js');
     assert.ok(errors.filter(expectedReloadWarning).length <= 1, 'only the documented development-only keyborg teardown warning is tolerated');
     assert.deepEqual(errors.filter(text => !expectedReloadWarning(text)), []);

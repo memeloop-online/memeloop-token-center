@@ -185,6 +185,28 @@ impl ArchiveStore {
         &self,
         manifest: &SemanticManifestV2,
     ) -> Result<SemanticPublication, AppError> {
+        let publication = self.prepare_semantic_manifest(manifest).await?;
+        self.restore_durable_root(
+            &format!(
+                "tenants/{}/semantic/v2/requests/{}/{}.json",
+                manifest.tenant_id, manifest.request_id, manifest.revision,
+            ),
+            Bytes::from(
+                serde_json::to_vec(&publication)
+                    .map_err(|_| AppError::internal("semantic_publication_encode"))?,
+            ),
+        )
+        .await?;
+        Ok(publication)
+    }
+
+    /// Validate the canonical graph and persist its immutable manifest without
+    /// creating a discoverable publication root. Import visibility remains an
+    /// independent, atomic catalog obligation.
+    pub async fn prepare_semantic_manifest(
+        &self,
+        manifest: &SemanticManifestV2,
+    ) -> Result<SemanticPublication, AppError> {
         manifest.validate(manifest.tenant_id)?;
         let mut page_ref = manifest.instances_head.clone();
         let mut expected_end = None;
@@ -251,17 +273,6 @@ impl ArchiveStore {
             revision: manifest.revision,
             manifest: object,
         };
-        self.restore_durable_root(
-            &format!(
-                "tenants/{}/semantic/v2/requests/{}/{}.json",
-                manifest.tenant_id, manifest.request_id, manifest.revision,
-            ),
-            Bytes::from(
-                serde_json::to_vec(&publication)
-                    .map_err(|_| AppError::internal("semantic_publication_encode"))?,
-            ),
-        )
-        .await?;
         Ok(publication)
     }
 }
@@ -434,6 +445,155 @@ mod exact_read_tests {
         ) -> object_store::Result<()> {
             self.inner.copy_opts(from, to, opts).await
         }
+    }
+
+    #[tokio::test]
+    async fn prepared_manifest_is_verified_but_not_discoverable_until_normal_publish() {
+        let archive = super::super::tests::memory_store();
+        let tenant = Uuid::now_v7();
+        let request = Uuid::now_v7();
+        let atom = serde_json::json!({"role":"user","parts":[{"kind":"text","text":"synthetic immutable import"}]});
+        let encoded = serde_json::to_vec(&atom).unwrap();
+        let atom_hash = blake3::hash(&encoded).to_hex().to_string();
+        let leaf = crate::conversation::digest_parts(None, &atom_hash);
+        let body = archive
+            .put_tenant_content(tenant, Bytes::from(encoded))
+            .await
+            .unwrap();
+        let mut manifest = SemanticManifestV2 {
+            format_version: 2,
+            projection_version: 2,
+            tenant_id: tenant,
+            session_id: "synthetic-import".into(),
+            branch_id: "main".into(),
+            parent_branch_id: None,
+            parent_turn_id: None,
+            request_id: request,
+            revision: 1,
+            backend_identity: None,
+            semantic_head: Some(super::super::SemanticHead {
+                node_hash: leaf.clone(),
+                depth: 1,
+            }),
+            instances_head: None,
+            raw_sources: None,
+            coverage: super::super::SemanticCoverage {
+                observed_terminal: true,
+                projection_state: super::super::SemanticProjectionState::Complete,
+                omissions: vec![],
+                gaps: vec![],
+            },
+        };
+        archive
+            .put_semantic_prefix_node(
+                &manifest,
+                &super::super::SemanticNode {
+                    node_hash: leaf.clone(),
+                    parent_hash: None,
+                    atom_hash: atom_hash.clone(),
+                    depth: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let page = super::super::SemanticInstancePage {
+            format_version: 2,
+            tenant_id: tenant,
+            session_id: manifest.session_id.clone(),
+            branch_id: manifest.branch_id.clone(),
+            first_ordinal: 0,
+            previous: None,
+            instances: vec![super::super::SemanticTurnInstance {
+                role: Some("user".into()),
+                instance_id: "one".into(),
+                request_id: request,
+                attempt_id: None,
+                message_id: None,
+                turn_id: None,
+                branch_id: "main".into(),
+                parent_instance_id: None,
+                origin: "request".into(),
+                ordinal: 0,
+                atom_hash,
+                node_hash: leaf.clone(),
+                terminal_state: "completed".into(),
+                body,
+            }],
+        };
+        manifest.instances_head = Some(
+            archive
+                .put_semantic_instance_page(&manifest, &page)
+                .await
+                .unwrap(),
+        );
+        let prepared = archive.prepare_semantic_manifest(&manifest).await.unwrap();
+        assert_eq!(
+            archive
+                .published_semantic_revision(tenant, request, &leaf)
+                .await
+                .unwrap(),
+            None
+        );
+        let decoded = archive
+            .get_semantic_manifest_streamed(tenant, &prepared.manifest)
+            .await
+            .unwrap();
+        assert_eq!(decoded.semantic_head.unwrap().node_hash, leaf);
+        assert_eq!(
+            archive.prepare_semantic_manifest(&manifest).await.unwrap(),
+            prepared
+        );
+        assert_eq!(
+            archive
+                .published_semantic_revision(tenant, request, &leaf)
+                .await
+                .unwrap(),
+            None
+        );
+        let fixed = archive
+            .semantic_manifest_at_verified_reference(&prepared)
+            .await
+            .unwrap();
+        assert_eq!(fixed.revision, manifest.revision);
+        let exact_page = archive
+            .read_semantic_page_at_receipt(&prepared, &leaf, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            exact_page.instances[0].instance_id,
+            page.instances[0].instance_id
+        );
+        assert!(
+            archive
+                .read_semantic_page_at_receipt(&prepared, "wrong-leaf", None)
+                .await
+                .is_err()
+        );
+        let mut wrong = prepared.clone();
+        wrong.request_id = Uuid::now_v7();
+        assert!(
+            archive
+                .semantic_manifest_at_verified_reference(&wrong)
+                .await
+                .is_err()
+        );
+        wrong = prepared.clone();
+        wrong.tenant_id = Uuid::now_v7();
+        assert!(
+            archive
+                .semantic_manifest_at_verified_reference(&wrong)
+                .await
+                .is_err()
+        );
+        let published = archive.publish_semantic_manifest(&manifest).await.unwrap();
+        assert_eq!(published, prepared);
+        assert_eq!(
+            archive
+                .published_semantic_revision(tenant, request, &leaf)
+                .await
+                .unwrap(),
+            Some(1)
+        );
     }
 
     #[tokio::test]

@@ -1,3 +1,20 @@
+// Explicit ancestry stays stable as asynchronous projection fills atoms.
+fn compaction_or_branch_relation(
+    explicit_compaction: bool,
+    explicit_branch: bool,
+    inferred_compaction: bool,
+) -> Option<RelationKind> {
+    if explicit_compaction {
+        Some(RelationKind::Compacts)
+    } else if explicit_branch {
+        Some(RelationKind::Branch)
+    } else if inferred_compaction {
+        Some(RelationKind::Compacts)
+    } else {
+        None
+    }
+}
+
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -1949,12 +1966,12 @@ impl Database {
                     RelationKind::Subagent
                 } else if same_turn {
                     RelationKind::Retry
-                } else if hints.compaction
-                    || (explicit_match && atom_hashes.len() * 2 < previous_hashes.len())
-                {
-                    RelationKind::Compacts
-                } else if direct_parent && branch_changed {
-                    RelationKind::Branch
+                } else if let Some(relation) = compaction_or_branch_relation(
+                    hints.compaction,
+                    direct_parent && branch_changed,
+                    explicit_match && atom_hashes.len() * 2 < previous_hashes.len(),
+                ) {
+                    relation
                 } else if direct_parent {
                     RelationKind::Continues
                 } else {
@@ -3861,6 +3878,27 @@ mod tests {
             .unwrap();
         assert_eq!(owned_nodes, expected_nodes);
         db.pool.close().await;
+    }
+
+    #[test]
+    fn explicit_branch_is_stable_across_empty_and_materialized_atoms() {
+        let previous_atoms = ["one", "two", "three", "four"];
+        for current_atoms in [vec![], vec!["summary"], previous_atoms.to_vec()] {
+            let inferred = current_atoms.len() * 2 < previous_atoms.len();
+            assert!(matches!(
+                compaction_or_branch_relation(false, true, inferred),
+                Some(RelationKind::Branch)
+            ));
+            assert!(matches!(
+                compaction_or_branch_relation(true, true, inferred),
+                Some(RelationKind::Compacts)
+            ));
+        }
+        assert!(matches!(
+            compaction_or_branch_relation(false, false, true),
+            Some(RelationKind::Compacts)
+        ));
+        assert!(compaction_or_branch_relation(false, false, false).is_none());
     }
 
     #[test]

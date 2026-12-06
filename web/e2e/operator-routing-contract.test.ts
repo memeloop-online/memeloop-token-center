@@ -20,7 +20,8 @@ test('operator exposes controlled built-in and plugin routing without coupling c
   assert.match(operator, /onRouteChange\?: \(route: OperatorApplicationRoute, context\?: ProxyGroupNavigationContext\)/);
   assert.match(operator, /embedded\?: boolean/);
   assert.match(operator, /showNavigation\?: boolean/);
-  assert.doesNotMatch(operator, /URLSearchParams|location\.|history\./);
+  // Reloading failed login configuration carries no credential or route state.
+  assert.doesNotMatch(operator.replaceAll('window.location.reload()', ''), /URLSearchParams|location\.|history\./);
 });
 
 test('sessions are a first-class operator route and all page keys are explicit', () => {
@@ -86,4 +87,12 @@ test('route create and edit use the canonical OpenAI Audio protocol', () => {
   assert.doesNotMatch(managementPages, /protocol === 'audio'/);
   assert.match(upstreamModelCombobox, /protocol === 'openai-audio'/);
   assert.doesNotMatch(upstreamModelCombobox, /protocol === 'audio'/);
+});
+
+test('operator deep links and the Control shell share the front-end slug manifest', () => {
+  const web = readFileSync(new URL('../../src/api/web.rs', import.meta.url), 'utf8');
+  const manifest = readFileSync(new URL('../src/app/operatorRouteKeys.ts', import.meta.url), 'utf8');
+  assert.match(web, /include_str!\("\.\.\/\.\.\/web\/src\/app\/operatorRouteKeys\.ts"\)/);
+  assert.match(manifest, /^export const operatorRouteKeys = \[\n(?:  '[a-z-]+',\n)+\] as const;\n$/);
+  assert.deepEqual([...manifest.matchAll(/  '([a-z-]+)',/g)].map((match) => match[1]), [...operatorRouteKeys]);
 });
