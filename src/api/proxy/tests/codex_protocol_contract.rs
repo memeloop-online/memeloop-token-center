@@ -335,9 +335,12 @@ async fn account_protocol_api_roundtrip_and_rollback_change_real_tls_version() {
 #[tokio::test]
 async fn native_tls_socks_h1_h2_310_seconds_silence_keeps_progress_and_settles_once() {
     let arm = |version| async move {
-        tokio::time::timeout(Duration::from_secs(360), streaming(version, false, true))
-            .await
-            .expect("real silence contract must finish within 360 seconds");
+        tokio::time::timeout(
+            Duration::from_secs(360),
+            Box::pin(streaming(version, false, true)),
+        )
+        .await
+        .expect("real silence contract must finish within 360 seconds");
     };
     tokio::join!(arm(http::Version::HTTP_11), arm(http::Version::HTTP_2));
 }
