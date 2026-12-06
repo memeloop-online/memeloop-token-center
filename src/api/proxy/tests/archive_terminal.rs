@@ -205,10 +205,11 @@ async fn original_capture_does_not_wait_for_bounded_writers_or_upload_memory() {
         .acquire_many_owned(crate::PROXY_ARCHIVE_STREAM_CONCURRENCY as u32)
         .await
         .unwrap();
+    let upload_capacity = state.persistence.upload_workspace.snapshot().1;
     let upload_memory = state
         .persistence
-        .stream_memory
-        .temporary_wait(crate::response_archive_spool::RAW_STREAM_MEMORY_BYTES, 1)
+        .upload_workspace
+        .temporary_wait(upload_capacity, 1)
         .await
         .unwrap();
     let mut expected = Vec::new();
@@ -242,8 +243,8 @@ async fn original_capture_does_not_wait_for_bounded_writers_or_upload_memory() {
     }
     assert_eq!(state.proxy_archive_stream_permits.available_permits(), 0);
     assert_eq!(
-        state.persistence.stream_memory.snapshot().0,
-        crate::response_archive_spool::RAW_STREAM_MEMORY_BYTES
+        state.persistence.upload_workspace.snapshot().0,
+        upload_capacity
     );
     for (identity, _) in &expected {
         assert!(
