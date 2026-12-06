@@ -515,52 +515,6 @@ fn failure_log_occurrences(
     }
 }
 
-#[cfg(test)]
-mod export_diagnostic_tests {
-    use super::*;
-    #[test]
-    fn request_history_export_log_buckets_count_alternating_failures_independently() {
-        let mut buckets = BTreeMap::new();
-        let now = std::time::Instant::now();
-        for category in ["sql", "database"] {
-            assert_eq!(
-                failure_log_occurrences(
-                    &mut buckets,
-                    "capture_materialize",
-                    &json!({"category":category}),
-                    now
-                ),
-                Some(1)
-            );
-        }
-        for _ in 0..3 {
-            for category in ["sql", "database"] {
-                assert_eq!(
-                    failure_log_occurrences(
-                        &mut buckets,
-                        "capture_materialize",
-                        &json!({"category":category}),
-                        now
-                    ),
-                    None
-                );
-            }
-        }
-        for category in ["sql", "database"] {
-            assert_eq!(
-                failure_log_occurrences(
-                    &mut buckets,
-                    "capture_materialize",
-                    &json!({"category":category}),
-                    now + std::time::Duration::from_secs(60)
-                ),
-                Some(4)
-            );
-        }
-        assert_eq!(buckets.len(), 2);
-    }
-}
-
 pub async fn verify(database: &Database, client: &ClickHouse) -> Result<Value, HistoryError> {
     if !database.history_activation_baseline_proved().await?
         || !database.history_backfill_done().await?
@@ -846,4 +800,50 @@ fn add_daily(
     bucket.output_known_requests += u64::from(row["output_tokens"].is_i64());
     bucket.cost_known_requests += u64::from(row["cost_micros"].is_i64());
     Ok(())
+}
+
+#[cfg(test)]
+mod export_diagnostic_tests {
+    use super::*;
+    #[test]
+    fn request_history_export_log_buckets_count_alternating_failures_independently() {
+        let mut buckets = BTreeMap::new();
+        let now = std::time::Instant::now();
+        for category in ["sql", "database"] {
+            assert_eq!(
+                failure_log_occurrences(
+                    &mut buckets,
+                    "capture_materialize",
+                    &json!({"category":category}),
+                    now
+                ),
+                Some(1)
+            );
+        }
+        for _ in 0..3 {
+            for category in ["sql", "database"] {
+                assert_eq!(
+                    failure_log_occurrences(
+                        &mut buckets,
+                        "capture_materialize",
+                        &json!({"category":category}),
+                        now
+                    ),
+                    None
+                );
+            }
+        }
+        for category in ["sql", "database"] {
+            assert_eq!(
+                failure_log_occurrences(
+                    &mut buckets,
+                    "capture_materialize",
+                    &json!({"category":category}),
+                    now + std::time::Duration::from_secs(60)
+                ),
+                Some(4)
+            );
+        }
+        assert_eq!(buckets.len(), 2);
+    }
 }

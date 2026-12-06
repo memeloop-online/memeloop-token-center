@@ -8,14 +8,13 @@ tokio::task_local! {
 }
 
 #[cfg(test)]
-static COVERAGE_READ_GATES: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<
-            String,
-            std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>,
-        >,
-    >,
-> = std::sync::LazyLock::new(Default::default);
+type CoverageReadGates = std::sync::Mutex<
+    std::collections::HashMap<String, std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
+>;
+
+#[cfg(test)]
+static COVERAGE_READ_GATES: std::sync::LazyLock<CoverageReadGates> =
+    std::sync::LazyLock::new(Default::default);
 
 impl Database {
     #[cfg(test)]
