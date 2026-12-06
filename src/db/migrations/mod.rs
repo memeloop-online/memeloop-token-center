@@ -5,9 +5,9 @@ use sqlx::Connection;
 mod archive_numbering_tests;
 #[cfg(test)]
 mod execution_lock_tests;
+pub(crate) mod forward_114;
 #[cfg(test)]
 mod legacy_identity169_tests;
-pub(crate) mod forward_114;
 mod observation_prefix;
 mod online147;
 #[cfg(test)]
@@ -15,6 +15,7 @@ mod online147_tests;
 mod online164;
 #[cfg(test)]
 mod online164_tests;
+mod operator_identity_convergence;
 mod plaintext_sweep;
 #[cfg(test)]
 mod transport_policy_tests;
@@ -1838,14 +1839,27 @@ impl Database {
 
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
         let mut connection = self.pool.acquire().await?;
-        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+        let initial_identity_ledger = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             connection.close_on_drop();
             sqlx::query("SELECT pg_advisory_lock(734627102948311)")
                 .execute(&mut *connection)
                 .await?;
+            // Reject an unknown old branch before even committed online DDL.
+            // The same session lock remains held through prepare and commit.
+            let mut inspection = connection.begin().await?;
+            let identity = operator_identity_convergence::inspect_locked(
+                &mut inspection,
+                self.backend,
+                POSTGRES_MIGRATIONS,
+            )
+            .await?;
+            inspection.rollback().await?;
             online147::prepare(&mut connection).await?;
             online164::prepare(&mut connection).await?;
-        }
+            Some(identity)
+        } else {
+            None
+        };
         let mut transaction = connection.begin().await?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             sqlx::query("SELECT pg_advisory_xact_lock(734627102948311)")
@@ -1861,6 +1875,39 @@ impl Database {
             DatabaseBackend::PostgreSql => POSTGRES_MIGRATIONS,
             DatabaseBackend::Sqlite => SQLITE_MIGRATIONS,
         };
+        if let Some(initial_identity) = initial_identity_ledger {
+            let identity = operator_identity_convergence::inspect_locked(
+                &mut transaction,
+                self.backend,
+                migrations,
+            )
+            .await?;
+            if identity != initial_identity {
+                return Err(sqlx::Error::Protocol(
+                    "operator identity ledger changed during online migration preparation".into(),
+                ));
+            }
+            if identity == operator_identity_convergence::IdentityLedger::LegacyIdentity169 {
+                operator_identity_convergence::preserve_legacy_receipt(
+                    &mut transaction,
+                    self.backend,
+                )
+                .await?;
+                // Preserve the old tuple in its audit relation before freeing
+                // 169 for the actual canonical DDL. Both receipts and all
+                // missing 164..169 operations commit or roll back together.
+                let removed = sqlx::query(
+                    "DELETE FROM schema_migrations WHERE version=169 AND name='operator_identity_links' AND applied_at=(SELECT source_applied_at FROM operator_identity_convergence_receipts WHERE source_version=169 AND source_name='operator_identity_links')",
+                )
+                .execute(&mut *transaction)
+                .await?;
+                if removed.rows_affected() != 1 {
+                    return Err(sqlx::Error::Protocol(
+                        "released operator identity receipt changed during convergence".into(),
+                    ));
+                }
+            }
+        }
         apply_migration_range(&mut transaction, migrations, i64::MIN, 1).await?;
         // The legacy `*` policy is a snapshot of routes that existed at the
         // upgrade boundary, not a standing grant for routes created later.
@@ -1935,6 +1982,17 @@ impl Database {
         apply_migration_range(&mut transaction, migrations, 110, i64::MAX).await?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             maintain_postgres_partitions(&mut transaction).await?;
+            let identity = operator_identity_convergence::inspect_locked(
+                &mut transaction,
+                self.backend,
+                migrations,
+            )
+            .await?;
+            if identity != operator_identity_convergence::IdentityLedger::Canonical {
+                return Err(sqlx::Error::Protocol(
+                    "migration did not establish the canonical identity ledger".into(),
+                ));
+            }
         }
         transaction.commit().await?;
         if matches!(self.backend, DatabaseBackend::Sqlite) {

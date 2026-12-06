@@ -168,6 +168,45 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
             .iter()
             .any(|(version, _, _)| (164..=168).contains(version))
     );
+    // Inspect itself must succeed inside a read-only transaction, without
+    // table/receipt creation or column preparation.
+    let mut inspection = database.pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *inspection)
+        .await
+        .unwrap();
+    let observed = operator_identity_convergence::inspect_locked(
+        &mut inspection,
+        DatabaseBackend::PostgreSql,
+        POSTGRES_MIGRATIONS,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        observed,
+        operator_identity_convergence::IdentityLedger::LegacyIdentity169
+    );
+    inspection.rollback().await.unwrap();
+    assert_eq!(ledger(&database).await, old_ledger);
+    assert_eq!(business_snapshot(&database).await, before);
+    // An unrecognized released receipt must fail before online prepare writes.
+    sqlx::query("UPDATE schema_migrations SET name='unrecognized_identity169' WHERE version=169")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let invalid_ledger = ledger(&database).await;
+    assert!(database.migrate().await.is_err());
+    assert_eq!(ledger(&database).await, invalid_ledger);
+    let prepared: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='request_records'::regclass AND attname='started_event_pending' AND NOT attisdropped)")
+        .fetch_one(&database.pool).await.unwrap();
+    assert!(
+        !prepared,
+        "preflight rejection must precede committed online DDL"
+    );
+    sqlx::query("UPDATE schema_migrations SET name='operator_identity_links' WHERE version=169")
+        .execute(&database.pool)
+        .await
+        .unwrap();
     let identity_oid: i64 =
         sqlx::query_scalar("SELECT 'operator_identity_links'::regclass::oid::bigint")
             .fetch_one(&database.pool)
@@ -245,6 +284,18 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
             .await
             .unwrap();
     assert!(anchor_exists);
+    // 326462ce schema_status counts missing required version numbers, not names.
+    // This expresses that exact old readiness predicate, not an old image boot.
+    let old_required_versions = POSTGRES_MIGRATIONS
+        .iter()
+        .filter(|step| step.version <= 163)
+        .map(|step| step.version)
+        .chain([169]);
+    let missing_old = old_required_versions
+        .filter(|version| !after.iter().any(|row| row.0 == *version))
+        .count();
+    assert_eq!(missing_old, 0);
+    assert_eq!(after.last().unwrap().0, 169);
     let after_oid: i64 =
         sqlx::query_scalar("SELECT 'operator_identity_links'::regclass::oid::bigint")
             .fetch_one(&database.pool)
