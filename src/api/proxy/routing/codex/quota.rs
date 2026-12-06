@@ -395,6 +395,100 @@ pub(in crate::api::proxy) async fn inspect_supplier_quota(
     SupplierQuotaEvidence,
     bool,
 ) {
+    inspect_supplier_rejection(response, false).await
+}
+
+pub(in crate::api::proxy) async fn inspect_deepseek_admission(
+    response: UpstreamResponse,
+) -> (
+    UpstreamResponse,
+    UpstreamFailureKind,
+    SupplierQuotaEvidence,
+    bool,
+) {
+    inspect_supplier_rejection(response, true).await
+}
+
+fn direct_deepseek_temporary_rejection(body: &[u8]) -> bool {
+    use crate::supplier_error::SafeReason;
+    let Ok(value) = crate::api::sse::parse_unique_json(body) else {
+        return false;
+    };
+    let Some(root) = value.as_object().filter(|root| root.len() == 1) else {
+        return false;
+    };
+    let Some(error) = root
+        .get("error")
+        .and_then(Value::as_object)
+        .filter(|e| !e.is_empty())
+    else {
+        return false;
+    };
+    if error
+        .keys()
+        .any(|key| !matches!(key.as_str(), "code" | "type" | "message" | "param"))
+    {
+        return false;
+    }
+    if error.get("param").is_some_and(|value| !value.is_null()) {
+        return false;
+    }
+    if ["code", "type"].into_iter().any(|field| {
+        error.get(field).and_then(Value::as_str) == Some("ModelAccountTpmRateLimitExceeded")
+    }) {
+        return false;
+    }
+    // Native 429 is the documented admission boundary, but ambiguous text
+    // cannot be erased by a generic rate-limit type.
+    if error.get("message").is_some_and(|message| {
+        !message.is_null()
+            && !matches!(
+                message.as_str(),
+                Some("Rate limit exceeded" | "Too many requests")
+            )
+    }) {
+        return false;
+    }
+    let mut reasons = Vec::new();
+    for name in ["code", "type", "message"] {
+        match error.get(name) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) => {
+                let reason = if name == "message" {
+                    SafeReason::from_supplier(None, Some(text))
+                } else {
+                    let reason = if text == "rate_limit_error" {
+                        Some(SafeReason::RateLimited)
+                    } else {
+                        SafeReason::from_supplier(Some(text), None)
+                    };
+                    if reason.is_none() {
+                        return false;
+                    }
+                    reason
+                };
+                if let Some(reason) = reason {
+                    reasons.push(reason);
+                }
+            }
+            _ => return false,
+        }
+    }
+    !reasons.is_empty()
+        && reasons
+            .iter()
+            .all(|reason| *reason == SafeReason::RateLimited)
+}
+
+async fn inspect_supplier_rejection(
+    response: UpstreamResponse,
+    direct_deepseek: bool,
+) -> (
+    UpstreamResponse,
+    UpstreamFailureKind,
+    SupplierQuotaEvidence,
+    bool,
+) {
     if !matches!(
         response.status(),
         StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
@@ -404,6 +498,7 @@ pub(in crate::api::proxy) async fn inspect_supplier_quota(
     }
     let mut parts = response.into_parts();
     let forbidden = parts.status == StatusCode::FORBIDDEN;
+    let deepseek429 = direct_deepseek && parts.status == StatusCode::TOO_MANY_REQUESTS;
     if forbidden
         && (upstream_error::rejection_content_class(&parts.headers) != "json"
             || parts
@@ -470,6 +565,19 @@ pub(in crate::api::proxy) async fn inspect_supplier_quota(
             .content_length
             .is_none_or(|length| length == body.len() as u64)
         && concurrency_rejected_before_execution(&body);
+    let deepseek_rejected = deepseek429
+        && complete
+        && !evidence.exhausted
+        && upstream_error::rejection_content_class(&parts.headers) == "json"
+        && parts
+            .headers
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
+        && parts
+            .content_length
+            .is_none_or(|length| length == body.len() as u64)
+        && direct_deepseek_temporary_rejection(&body);
     let kind = if forbidden && !evidence.exhausted && !concurrency_rejected {
         UpstreamFailureKind::Authentication
     } else {
@@ -482,7 +590,12 @@ pub(in crate::api::proxy) async fn inspect_supplier_quota(
         content_length: parts.content_length,
         stream: Box::pin(stream::iter(prefix).chain(parts.stream)),
     };
-    (response, kind, evidence, concurrency_rejected)
+    (
+        response,
+        kind,
+        evidence,
+        concurrency_rejected || deepseek_rejected,
+    )
 }
 
 #[cfg(test)]
@@ -1135,5 +1248,46 @@ mod tests {
             }
         ));
         assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, expected);
+    }
+}
+
+#[cfg(test)]
+mod direct_deepseek_proof_tests {
+    use super::*;
+    #[test]
+    fn documented429_still_requires_unambiguous_temporary_error_without_execution() {
+        for error in [
+            serde_json::json!({"message":"Rate limit exceeded"}),
+            serde_json::json!({"message":"Too many requests","type":"rate_limit_error","param":null,"code":null}),
+        ] {
+            assert!(direct_deepseek_temporary_rejection(
+                &serde_json::to_vec(&serde_json::json!({"error":error})).unwrap()
+            ));
+        }
+        for value in [
+            serde_json::json!({"error":{}}),
+            serde_json::json!({"error":{"message":"unknown"}}),
+            serde_json::json!({"error":{"code":"insufficient_quota","message":"Rate limit exceeded"}}),
+            serde_json::json!({"error":{"code":"ModelAccountTpmRateLimitExceeded"}}),
+            serde_json::json!({"error":{"code":"rate_limit_exceeded","usage":{"total_tokens":1}}}),
+            serde_json::json!({"error":{"code":"rate_limit_exceeded"},"id":"accepted"}),
+            serde_json::json!({"error":{"code":"rate_limit_exceeded"},"output":["partial"]}),
+        ] {
+            assert!(!direct_deepseek_temporary_rejection(
+                &serde_json::to_vec(&value).unwrap()
+            ));
+        }
+        assert!(!direct_deepseek_temporary_rejection(
+            br#"{"error":{"code":"rate_limit_exceeded"},"error":{"code":"rate_limit_exceeded"}}"#
+        ));
+        for error in [
+            serde_json::json!({"type":"ModelAccountTpmRateLimitExceeded"}),
+            serde_json::json!({"type":"rate_limit_error","message":"Insufficient Balance"}),
+            serde_json::json!({"type":"rate_limit_error","message":"request already accepted"}),
+        ] {
+            assert!(!direct_deepseek_temporary_rejection(
+                &serde_json::to_vec(&serde_json::json!({"error":error})).unwrap()
+            ));
+        }
     }
 }

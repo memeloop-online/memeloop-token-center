@@ -542,14 +542,13 @@ impl ResponsesStreamingSanitizer {
 
     fn append_output(&mut self, output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {
         if self.terminal_hold.is_active() {
-            if let ResponseTerminalHoldState::Holding(held) = &mut self.terminal_hold.state {
-                if self
+            if let ResponseTerminalHoldState::Holding(held) = &mut self.terminal_hold.state
+                && self
                     .framer
                     .allocation_budget()
                     .is_some_and(|budget| !budget.reserve_vec(held, bytes.len()))
-                {
-                    return Err("upstream_response_memory_capacity");
-                }
+            {
+                return Err("upstream_response_memory_capacity");
             }
             self.terminal_hold.append(bytes)?;
         } else {

@@ -73,13 +73,15 @@ impl Fixture {
     async fn enqueue(&self, text: &str) -> (Uuid, Uuid) {
         let request_id = Uuid::now_v7();
         let document = request(text);
-        for (side, body) in [("request", document.clone()), ("response", response())] {
+        let response = response();
+        let mut locators = Vec::new();
+        for (side, body) in [("request", &document), ("response", &response)] {
             let object = self
                 .state
                 .archive
                 .put_tenant_content(
                     self.key.tenant_id,
-                    Bytes::from(serde_json::to_vec(&body).unwrap()),
+                    Bytes::from(serde_json::to_vec(body).unwrap()),
                 )
                 .await
                 .unwrap();
@@ -88,9 +90,9 @@ impl Fixture {
                 .publish_raw_capture(self.key.tenant_id, request_id, side, &object)
                 .await
                 .unwrap();
+            locators.push(object.object_locator);
         }
-        let request_locator = format!("inline-json:{document}");
-        let response_locator = format!("inline-json:{}", response());
+        let [request_locator, response_locator]: [String; 2] = locators.try_into().unwrap();
         let reservation = self
             .state
             .db
@@ -403,8 +405,95 @@ async fn concurrent_media_contract(database_url: &str) {
         crate::worker::archive_session_body(&fixture.state, first_owner, first),
         crate::worker::archive_session_body(&fixture.state, second_owner, second),
     );
-    assert!(first_result.unwrap());
-    assert!(second_result.unwrap());
+    let retry = match (first_result, second_result) {
+        (Ok(true), Ok(true)) => None,
+        (Ok(true), Err(crate::error::AppError::Conflict(reason)))
+            if reason == "conversation projection writer busy" =>
+        {
+            Some(second)
+        }
+        (Err(crate::error::AppError::Conflict(reason)), Ok(true))
+            if reason == "conversation projection writer busy" =>
+        {
+            Some(first)
+        }
+        results => panic!("unexpected concurrent media outcomes: {results:?}"),
+    };
+    if let Some(request_id) = retry {
+        // Honor the real deferred eligibility without changing the lease or
+        // serializing the initial concurrent attempts to avoid contention.
+        let retry_at: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(terminal_lease_expires_at, lease_expires_at) FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL",
+        )
+        .bind(request_id.to_string())
+        .fetch_one(&fixture.state.db.pool)
+        .await
+        .unwrap();
+        let remaining = retry_at.saturating_sub(crate::db::unix_millis()).max(0) as u64;
+        tokio::time::sleep(std::time::Duration::from_millis(remaining)).await;
+        let owner = Uuid::now_v7();
+        let tasks = fixture
+            .state
+            .db
+            .claim_conversation_projection_tasks(owner, 32)
+            .await
+            .unwrap();
+        assert!(tasks.iter().any(|task| task.request_id == request_id));
+        assert!(
+            crate::worker::archive_session_body(&fixture.state, owner, request_id)
+                .await
+                .unwrap()
+        );
+    }
+    for request_id in [first, second] {
+        for (side, body) in [
+            ("request", request("concurrent media")),
+            ("response", response()),
+        ] {
+            let original = fixture
+                .state
+                .archive
+                .raw_capture_reference(fixture.key.tenant_id, request_id, side)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fixture
+                    .state
+                    .archive
+                    .get_tenant_content(
+                        fixture.key.tenant_id,
+                        &original,
+                        original.size_bytes as usize
+                    )
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                serde_json::to_vec(&body).unwrap()
+            );
+        }
+        let turns = fixture
+            .state
+            .db
+            .export_training_dialogue(fixture.key.tenant_id, &fixture.leaf(request_id).await)
+            .await
+            .unwrap();
+        assert_eq!(turns.last().unwrap().role, "assistant");
+        let media = &turns[0].parts[1];
+        assert_eq!(
+            media["content_blake3"],
+            blake3::hash(&[1, 2, 3, 4]).to_hex().to_string()
+        );
+        assert_eq!(
+            fixture
+                .state
+                .archive
+                .get(media["object_locator"].as_str().unwrap())
+                .await
+                .unwrap(),
+            Bytes::from_static(&[1, 2, 3, 4])
+        );
+    }
     assert_eq!(fixture.leaf(first).await, fixture.leaf(second).await);
     let references: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM conversation_media_parts WHERE tenant_id = $1")

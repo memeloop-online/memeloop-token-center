@@ -1465,6 +1465,12 @@ async fn source_contract(database_url: String) {
             .await
             .unwrap()
             .with_archive(fixture.state.archive.clone());
+        fixture
+            .state
+            .db
+            .verify_startup_capabilities(crate::db::capability::CapabilityRole::Worker)
+            .await
+            .unwrap();
         fixture.assert_completed(true).await;
         let root = fixture
             .state
@@ -1645,8 +1651,6 @@ async fn expired_live_source_writer_contract(database_url: String) {
         .db
         .hold_gateway_archive_connection_for_test()
         .await;
-    sqlx::query("UPDATE archive_staging_attempts SET lease_expires_at = 0 WHERE attempt_id = $1 AND state = 'writing'")
-        .bind(fixture.request_id.to_string()).execute(&fixture.state.db.pool).await.unwrap();
     drop(source);
     let charged = fixture.state.proxy_memory_budget.snapshot().0;
     assert!(
@@ -1676,39 +1680,57 @@ async fn expired_live_source_writer_contract(database_url: String) {
         );
         assert_eq!(fixture.state.proxy_memory_budget.snapshot().0, charged);
         drop(held);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::select! {
-                result = &mut heartbeat => panic!("pending source heartbeat unexpectedly ended: {result:?}"),
-                _ = async {
-                    loop {
-                        let expiry: i64 = sqlx::query_scalar("SELECT lease_expires_at FROM archive_staging_attempts WHERE attempt_id = $1 AND state = 'writing'")
-                            .bind(fixture.request_id.to_string()).fetch_one(&fixture.state.db.pool).await.unwrap();
-                        if expiry > unix_millis() {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                } => {}
-            }
-        }).await.expect("the original writer must renew its expired lease before takeover");
+    }
+    sqlx::query("UPDATE archive_staging_attempts SET lease_expires_at = 0 WHERE attempt_id = $1 AND state = 'writing'")
+        .bind(fixture.request_id.to_string()).execute(&fixture.state.db.pool).await.unwrap();
+    {
+        let (_outcome, receiver) = tokio::sync::watch::channel(None);
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                fixture.state.db.wait_request_source_upload(
+                    fixture.identity,
+                    &locator,
+                    length,
+                    digest,
+                    receiver,
+                ),
+            )
+            .await
+            .expect("the expired writer must observe its lost lease"),
+            None,
+            "pool recovery must not renew an expired writer"
+        );
     }
     assert!(
         !release.is_closed(),
-        "renewal must keep the original Put alive"
+        "fencing does not discard the pending original"
     );
-    assert_eq!(
-        fixture.state.proxy_memory_budget.snapshot().0,
-        charged,
-        "renewal must not release the raw budget before Put"
-    );
+    assert_eq!(fixture.state.proxy_memory_budget.snapshot().0, charged);
     assert!(
-        !fixture
+        fixture
             .state
             .db
             .recover_request_source(fixture.identity, &locator)
             .await
             .unwrap(),
-        "recovery must defer to the renewed live writer"
+        "the recovery owner must fence the expired source"
+    );
+    assert!(
+        !fixture
+            .state
+            .db
+            .record_request_source_state(
+                fixture.identity,
+                &locator,
+                length,
+                digest,
+                Some(true),
+                false,
+            )
+            .await
+            .unwrap(),
+        "the old writer cannot acknowledge success after recovery takes ownership"
     );
     store.resume_writes_for_test(fixture.state.archive.clone());
     release.send(()).unwrap();
@@ -1728,7 +1750,7 @@ async fn expired_live_source_writer_contract(database_url: String) {
         }
     })
     .await
-    .expect("the original Put must bind and release its raw budget");
+    .expect("the durable completion must repair the fenced source and release its raw budget");
     let original = fixture.state.archive.get(&locator).await.unwrap();
     assert_eq!(original.len(), length);
     assert_eq!(*blake3::hash(&original).as_bytes(), digest);
@@ -1773,7 +1795,7 @@ async fn fenced_source_upload_contract(database_url: String) {
     // Fencing schedules cleanup before a cleaner claims its own lease.
     sqlx::query("UPDATE archive_staging_attempts SET state = 'cleanup_pending', lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, next_cleanup_at = updated_at WHERE attempt_id = $1")
         .bind(fixture.request_id.to_string()).execute(&fixture.state.db.pool).await.unwrap();
-    assert!(
+    assert_eq!(
         tokio::time::timeout(
             Duration::from_millis(500),
             fixture.state.db.wait_request_source_upload(
@@ -1785,8 +1807,9 @@ async fn fenced_source_upload_contract(database_url: String) {
             ),
         )
         .await
-        .is_err(),
-        "a staging fence must keep waiting for the original Put"
+        .unwrap(),
+        None,
+        "a staging fence must stop the old writer without renewing its lease"
     );
     let stage: String =
         sqlx::query_scalar("SELECT state FROM archive_staging_attempts WHERE attempt_id = $1")
@@ -2700,9 +2723,73 @@ async fn queued_archive_event_contract(url: String) {
         ),
     )
     .await
-    .expect("admission and started event are independent of queued archive permits")
+    .expect("admission and durable started obligation are independent of queued archive permits")
     .unwrap();
     assert_eq!(started.archive_admission, RequestArchiveAdmission::Queued);
+    let committed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_records r JOIN usage_reservations reservation ON reservation.id = r.reservation_id AND reservation.key_id = r.key_id WHERE r.id = $1 AND r.tenant_id = $2 AND r.key_id = $3 AND r.reservation_id = $4 AND reservation.account_id = $5 AND r.started_event_pending = 1 AND r.request_object = $6",
+    )
+    .bind(request_id.to_string())
+    .bind(fixture.key.tenant_id.to_string())
+    .bind(fixture.key.key_id.to_string())
+    .bind(started.reservation.id.to_string())
+    .bind(started.reservation.account_id.to_string())
+    .bind(&request_locator)
+    .fetch_one(&state.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        committed, 1,
+        "queued admission commits its exact reservation and durable started obligation"
+    );
+    let mut published_event_id = None;
+    // Keep archive capacity occupied: the worker's existing event publisher
+    // must drain the durable obligation independently, including retries.
+    for _ in 0..2 {
+        state
+            .db
+            .publish_pending_proxy_started_events()
+            .await
+            .unwrap();
+        let events: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT event_id, status_code FROM request_events WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3 AND event_kind = 'started'",
+        )
+        .bind(request_id.to_string())
+        .bind(fixture.key.tenant_id.to_string())
+        .bind(fixture.key.key_id.to_string())
+        .fetch_all(&state.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "worker retries publish exactly one started event"
+        );
+        assert!(events[0].1.is_none());
+        if let Some(expected) = &published_event_id {
+            assert_eq!(
+                &events[0].0, expected,
+                "retry retains the same event identity"
+            );
+        } else {
+            published_event_id = Some(events[0].0.clone());
+        }
+        let pending_and_locator: (i64, String) = sqlx::query_as(
+            "SELECT started_event_pending, request_object FROM request_records WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4",
+        )
+        .bind(request_id.to_string())
+        .bind(fixture.key.tenant_id.to_string())
+        .bind(fixture.key.key_id.to_string())
+        .bind(started.reservation.id.to_string())
+        .fetch_one(&state.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            pending_and_locator,
+            (0, request_locator.clone()),
+            "event publication clears only the obligation while archive capture remains queued"
+        );
+    }
     let tenant_external_id: String =
         sqlx::query_scalar("SELECT external_id FROM tenants WHERE id = $1")
             .bind(fixture.key.tenant_id.to_string())
@@ -2717,7 +2804,7 @@ async fn queued_archive_event_contract(url: String) {
     let event = events
         .iter()
         .find(|event| event.request_id == request_id)
-        .expect("the real deferred archive admission publishes started before its capture runs");
+        .expect("the existing worker publishes queued admission before archive capture runs");
     assert_eq!(event.event_kind, "started");
     assert!(event.status_code.is_none());
     let locator: String =
