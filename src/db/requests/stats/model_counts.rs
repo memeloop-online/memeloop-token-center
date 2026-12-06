@@ -2,7 +2,11 @@
 //! route attempt, terminal fact, token count, or generation job.
 use super::*;
 
-fn native_count_sql(backend: DatabaseBackend, tenant_scoped: bool, history: bool) -> String {
+fn native_count_sql(
+    backend: DatabaseBackend,
+    tenant_scoped: bool,
+    locator_coverage: bool,
+) -> String {
     let scope = if tenant_scoped {
         "AND tenant_id = (SELECT id FROM tenants WHERE external_id = $1)"
     } else {
@@ -14,32 +18,48 @@ fn native_count_sql(backend: DatabaseBackend, tenant_scoped: bool, history: bool
         }
         DatabaseBackend::Sqlite => "CAST((julianday('now') - 2440587.5) * 86400000 AS BIGINT)",
     };
-    let (history_join, history_gap, stamp, fingerprint) = if history {
-        (
-            "LEFT JOIN request_history_identities h ON h.source='native' AND h.request_id=l.id LEFT JOIN request_history_export e ON e.source='native' AND e.request_id=l.id",
-            "WHEN h.request_id IS NULL OR h.tenant_id<>l.tenant_id OR h.key_id<>l.key_id OR h.created_at<>l.created_at OR h.acknowledged_revision IS NULL OR h.head_revision<>h.acknowledged_revision OR LENGTH(COALESCE(h.acknowledged_hash,''))<>64 THEN 1 WHEN e.request_id IS NOT NULL AND (e.revision<>h.acknowledged_revision OR e.tenant_id<>l.tenant_id OR e.key_id<>l.key_id OR e.created_at<>l.created_at) THEN 1",
-            "l.tenant_id || ':' || l.key_id || ':' || CAST(l.created_at AS TEXT) || ':' || l.id || ':' || CAST(h.head_revision AS TEXT) || ':' || h.acknowledged_hash || ';'",
-            "md5(string_agg(stamp, '' ORDER BY stamp COLLATE \"C\"))",
+    // Without a usable locator window index, start at the date-pruned authority
+    // and only point-lookup locators. This cannot discover locator-only gaps, so
+    // it returns observations and must not sign complete coverage.
+    let locator = if locator_coverage {
+        format!(
+            "SELECT id,tenant_id,key_id,created_at FROM request_record_locators WHERE created_at >= $2 AND created_at <= $3 {scope}"
         )
     } else {
-        ("", "", "CAST(NULL AS TEXT)", "CAST(NULL AS TEXT)")
+        "SELECT id,tenant_id,key_id,created_at FROM native_window UNION ALL SELECT f.request_id AS id,f.tenant_id,f.key_id,f.created_at FROM fact_window f WHERE NOT EXISTS(SELECT 1 FROM native_window r WHERE r.id=f.request_id AND r.tenant_id=f.tenant_id AND r.key_id=f.key_id AND r.created_at=f.created_at)".into()
+    };
+    let coverage_gap = if locator_coverage {
+        ""
+    } else {
+        "WHEN 1=1 THEN 'locator_coverage_unindexed'"
+    };
+    let (locator_join, locator_gap) = if locator_coverage {
+        ("", "")
+    } else {
+        (
+            match backend {
+                DatabaseBackend::PostgreSql => {
+                    "LEFT JOIN LATERAL (SELECT * FROM request_record_locators point WHERE point.id=l.id LIMIT 1 OFFSET 0) actual ON TRUE"
+                }
+                DatabaseBackend::Sqlite => {
+                    "LEFT JOIN request_record_locators actual ON actual.id=l.id"
+                }
+            },
+            "WHEN actual.id IS NULL OR actual.tenant_id<>l.tenant_id OR actual.key_id<>l.key_id OR actual.created_at<>l.created_at THEN 1",
+        )
     };
     // Only closed SQL fragments above are interpolated. Window/scope values remain binds.
     format!(
         r#"
-WITH locator_window AS MATERIALIZED (
-    SELECT id, tenant_id, key_id, created_at FROM request_record_locators
-    WHERE created_at >= $2 AND created_at <= $3 {scope}
-), native_window AS MATERIALIZED (
+WITH native_window AS MATERIALIZED (
     SELECT id, tenant_id, key_id, created_at, model, reservation_id FROM request_records
     WHERE created_at >= $2 AND created_at <= $3 {scope}
 ), fact_window AS MATERIALIZED (
     SELECT request_id, tenant_id, key_id, created_at, model FROM request_stats_facts
     WHERE created_at >= $2 AND created_at <= $3 {scope}
-), resolved AS MATERIALIZED (
+), locator_window AS MATERIALIZED ({locator}), resolved AS MATERIALIZED (
     SELECT l.id, l.tenant_id, l.key_id, l.created_at,
            COALESCE(r.model, f.model) AS model,
-           {stamp} AS stamp,
            CASE WHEN r.id IS NOT NULL THEN CASE WHEN r.reservation_id <> '' THEN 1 ELSE 0 END
                 WHEN COALESCE(op.reservation_id, t.reservation_id, '') <> '' THEN 1
                 ELSE 0 END AS accepted,
@@ -47,7 +67,7 @@ WITH locator_window AS MATERIALIZED (
                 WHEN r.id IS NULL AND (f.request_id IS NULL OR COALESCE(op.reservation_id,t.reservation_id,'') = '') THEN 1
                 WHEN COALESCE(r.model, f.model, '') = '' THEN 1
                 WHEN u.id IS NULL OR a.id IS NULL THEN 1
-                {history_gap}
+                {locator_gap}
                 WHEN r.id IS NOT NULL AND f.request_id IS NOT NULL AND r.model <> f.model THEN 1
                 WHEN r.id IS NULL AND t.request_id IS NOT NULL AND t.model <> f.model THEN 1
                 WHEN op.reservation_id IS NOT NULL AND t.reservation_id IS NOT NULL AND op.reservation_id <> t.reservation_id THEN 1
@@ -59,7 +79,7 @@ WITH locator_window AS MATERIALIZED (
       LEFT JOIN terminal_projection_outbox t ON t.request_id=l.id AND t.tenant_id=l.tenant_id AND t.key_id=l.key_id AND t.created_at=l.created_at
       LEFT JOIN usage_reservations u ON u.id=COALESCE(r.reservation_id,op.reservation_id,t.reservation_id) AND u.key_id=l.key_id
       LEFT JOIN credit_accounts a ON a.id=u.account_id AND a.tenant_id=l.tenant_id
-      {history_join}
+      {locator_join}
 ), gaps AS (
     SELECT 1 FROM resolved WHERE unresolved=1
     UNION ALL
@@ -69,16 +89,17 @@ WITH locator_window AS MATERIALIZED (
     SELECT 1 FROM fact_window f WHERE NOT EXISTS (
         SELECT 1 FROM locator_window l WHERE l.id=f.request_id AND l.tenant_id=f.tenant_id AND l.key_id=f.key_id AND l.created_at=f.created_at)
 ), counts AS (
-    SELECT tenant_id,model,CAST(COUNT(*) AS BIGINT) AS requests,{fingerprint} AS fingerprint FROM resolved
+    SELECT tenant_id,model,CAST(COUNT(*) AS BIGINT) AS requests FROM resolved
     WHERE unresolved=0 AND accepted=1 GROUP BY tenant_id,model
 ), coverage AS (
     SELECT CASE WHEN $1 <> '' AND NOT EXISTS(SELECT 1 FROM tenants WHERE external_id=$1) THEN 'tenant_unknown'
                 WHEN EXISTS(SELECT 1 FROM observability_prune_boundaries WHERE scope='global' AND before_day > $2 / 86400000) THEN 'pruned_window'
                 WHEN EXISTS(SELECT 1 FROM gaps) THEN 'identity_or_model_gap'
+                {coverage_gap}
                 ELSE 'complete' END AS reason,
            {clock} AS as_of
 )
-SELECT coverage.reason,coverage.as_of,counts.tenant_id,counts.model,counts.requests,counts.fingerprint
+SELECT coverage.reason,coverage.as_of,counts.tenant_id,counts.model,counts.requests
 FROM coverage LEFT JOIN counts ON 1=1
 ORDER BY counts.requests DESC,counts.tenant_id ASC,counts.model ASC
 "#
@@ -136,14 +157,44 @@ impl Database {
                 return Ok(response);
             }
         };
-        if history.is_some() && !matches!(self.backend, DatabaseBackend::PostgreSql) {
-            response.coverage_reason = "history_coverage_unavailable".into();
+        if let Some(client) = history {
+            // A historical cutover receipt is not live per-window delivery
+            // coverage. Read the selected aggregate without a second full source
+            // scan or per-RID reconciliation on the page request.
+            let query = crate::request_history::HistoryQuery {
+                scope: self.history_scope(tenant_external_id).await?,
+                from_created_at: Some(from),
+                to_created_at: Some(to),
+                cursor: None,
+                limit: 100,
+                predicates: Vec::new(),
+            };
+            let target = self
+                .model_counts_history_target(&client)
+                .await
+                .unwrap_or(false);
+            match client.native_model_request_counts(&query).await {
+                Ok(batch) => {
+                    response.observed_model_counts = batch.counts;
+                    response.coverage_reason = if target {
+                        "history_window_delivery_not_proved"
+                    } else {
+                        "history_target_not_proved"
+                    }
+                    .into();
+                }
+                Err(_) => response.coverage_reason = "history_reader_unavailable".into(),
+            }
             return Ok(response);
         }
+        let locator_coverage = self
+            .model_counts_locator_window_index()
+            .await
+            .unwrap_or(false);
         let rows = match sqlx::query(sqlx::AssertSqlSafe(native_count_sql(
             self.backend,
             tenant_external_id.is_some(),
-            history.is_some(),
+            locator_coverage,
         )))
         .bind(tenant_external_id.unwrap_or_default())
         .bind(from)
@@ -155,7 +206,6 @@ impl Database {
             Ok(rows) => rows,
             Err(_) => return Ok(response),
         };
-        let mut fingerprints = BTreeMap::new();
         for row in rows {
             let reason: String = row.try_get("reason")?;
             let complete = reason == "complete";
@@ -166,9 +216,6 @@ impl Database {
             if let Some(model) = row.try_get::<Option<String>, _>("model")? {
                 let count: i64 = row.try_get("requests")?;
                 let tenant_id = parse_uuid(row.try_get("tenant_id")?)?;
-                if let Some(fingerprint) = row.try_get::<Option<String>, _>("fingerprint")? {
-                    fingerprints.insert((tenant_id, model.clone()), fingerprint);
-                }
                 response
                     .observed_model_counts
                     .push(crate::model::ModelRequestCount {
@@ -179,55 +226,22 @@ impl Database {
                     });
             }
         }
-        if let Some(client) = history {
-            let query = crate::request_history::HistoryQuery {
-                scope: self.history_scope(tenant_external_id).await?,
-                from_created_at: Some(from),
-                to_created_at: Some(to),
-                cursor: None,
-                limit: 100,
-                predicates: Vec::new(),
-            };
-            let target_proved = self
-                .model_counts_history_target(&client)
-                .await
-                .unwrap_or(false);
-            match client.native_model_request_counts(&query).await {
-                Ok(batch) => {
-                    let complete = response.coverage == "complete"
-                        && target_proved
-                        && history_counts_match(
-                            &response.observed_model_counts,
-                            &fingerprints,
-                            &batch,
-                        );
-                    response.observed_model_counts = batch.counts;
-                    if complete {
-                        for count in &mut response.observed_model_counts {
-                            count.requests = Some(count.observed_requests);
-                        }
-                    } else {
-                        response.coverage = "unknown".into();
-                        response.missing_model_requests = None;
-                        if response.coverage_reason == "complete" {
-                            response.coverage_reason = if target_proved {
-                                "history_delivery_gap"
-                            } else {
-                                "history_target_not_proved"
-                            }
-                            .into();
-                        }
-                    }
+        Ok(response)
+    }
+
+    async fn model_counts_locator_window_index(&self) -> Result<bool, AppError> {
+        match self.backend {
+            DatabaseBackend::PostgreSql => Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace JOIN pg_am am ON am.oid=(SELECT relam FROM pg_class WHERE oid=i.indexrelid) JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=i.indkey[0] WHERE n.nspname=current_schema() AND t.relname='request_record_locators' AND a.attname='created_at' AND am.amname='btree' AND i.indisvalid AND i.indisready AND i.indpred IS NULL)").fetch_one(&self.pool).await?),
+            DatabaseBackend::Sqlite => {
+                let rows=sqlx::query("SELECT name FROM pragma_index_list('request_record_locators') WHERE partial=0").fetch_all(&self.pool).await?;
+                for row in rows {
+                    let name:String=row.try_get("name")?;
+                    let first:Option<String>=sqlx::query_scalar("SELECT name FROM pragma_index_info($1) WHERE seqno=0").bind(name).fetch_optional(&self.pool).await?;
+                    if first.as_deref()==Some("created_at") { return Ok(true); }
                 }
-                Err(_) => {
-                    response.coverage = "unknown".into();
-                    response.coverage_reason = "history_reader_unavailable".into();
-                    response.missing_model_requests = None;
-                    response.observed_model_counts.clear();
-                }
+                Ok(false)
             }
         }
-        Ok(response)
     }
 
     // Read the existing signed baseline binding; never issue a cutover proof,
@@ -270,24 +284,6 @@ impl Database {
             && bound == target
             && proof["target_identity"] == target)
     }
-}
-
-fn history_counts_match(
-    expected: &[crate::model::ModelRequestCount],
-    fingerprints: &BTreeMap<(Uuid, String), String>,
-    actual: &crate::request_history::NativeModelCountBatch,
-) -> bool {
-    !actual.unresolved
-        && *fingerprints == actual.fingerprints
-        && expected
-            .iter()
-            .map(|r| ((r.tenant_id, r.model.clone()), r.observed_requests))
-            .collect::<BTreeMap<_, _>>()
-            == actual
-                .counts
-                .iter()
-                .map(|r| ((r.tenant_id, r.model.clone()), r.observed_requests))
-                .collect::<BTreeMap<_, _>>()
 }
 
 #[cfg(test)]
@@ -357,6 +353,15 @@ mod tests {
             to_created_at: Some(now + 86_400_000),
             ..Default::default()
         };
+        let unindexed = database
+            .model_request_counts(Some("count-a"), &filter)
+            .await
+            .unwrap();
+        assert_eq!(unindexed.coverage, "unknown");
+        assert_eq!(unindexed.coverage_reason, "locator_coverage_unindexed");
+        assert_eq!(unindexed.observed_model_counts.len(), 151);
+        // Approved index is fixture-only: this application read never creates DDL.
+        sqlx::query("CREATE INDEX model_counts_locator_window ON request_record_locators(created_at,tenant_id,id)").execute(&database.pool).await.unwrap();
         let counts = database
             .model_request_counts(Some("count-a"), &filter)
             .await
@@ -397,7 +402,7 @@ mod tests {
         let rows = sqlx::query(sqlx::AssertSqlSafe(native_count_sql(
             database.backend,
             true,
-            false,
+            true,
         )))
         .bind("count-a")
         .bind(filter.from_created_at.unwrap())
@@ -499,36 +504,113 @@ mod tests {
         isolated.cleanup().await;
     }
 
-    #[test]
-    fn history_model_counts_reject_equal_totals_with_different_identity_revision_hash() {
-        let tenant_id = Uuid::new_v4();
-        let make = || crate::model::ModelRequestCount {
-            tenant_id,
-            model: "same-model".into(),
-            observed_requests: 2,
-            requests: None,
-        };
-        let expected = vec![make()];
-        let fingerprints = BTreeMap::from([(
-            (tenant_id, "same-model".into()),
-            "exact-source-membership".into(),
-        )]);
-        let mut actual = crate::request_history::NativeModelCountBatch {
-            counts: vec![make()],
-            fingerprints: fingerprints.clone(),
-            unresolved: false,
-        };
-        assert!(history_counts_match(&expected, &fingerprints, &actual));
-        actual.fingerprints.insert(
-            (tenant_id, "same-model".into()),
-            "equal-count-different-revision".into(),
-        );
-        assert!(!history_counts_match(&expected, &fingerprints, &actual));
-        actual.fingerprints = fingerprints.clone();
-        actual.unresolved = true;
-        assert!(!history_counts_match(&expected, &fingerprints, &actual));
-        actual.unresolved = false;
-        actual.counts.clear();
-        assert!(!history_counts_match(&expected, &fingerprints, &actual));
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL; 100k today plus retained history"]
+    async fn postgres_model_request_window_plan_bounds_retained_history_and_reports_100k() {
+        let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+        let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+        let pg = sqlx::PgPool::connect(isolated.url()).await.unwrap();
+        // Minimal read-only source contract fixture: no production triggers,
+        // financial apply, migration or shadow state is exercised by this plan test.
+        for ddl in [
+            "CREATE TABLE tenants(id TEXT PRIMARY KEY,external_id TEXT UNIQUE)",
+            "CREATE TABLE request_record_locators(id TEXT PRIMARY KEY,tenant_id TEXT,key_id TEXT,created_at BIGINT)",
+            "CREATE TABLE request_records(id TEXT,tenant_id TEXT,key_id TEXT,created_at BIGINT,model TEXT,reservation_id TEXT) PARTITION BY RANGE(created_at)",
+            "CREATE TABLE records_old PARTITION OF request_records FOR VALUES FROM (0) TO (1000000)",
+            "CREATE TABLE records_today PARTITION OF request_records FOR VALUES FROM (1000000) TO (2000000)",
+            "CREATE INDEX records_window ON request_records(created_at,tenant_id,id)",
+            "CREATE TABLE request_stats_facts(request_id TEXT PRIMARY KEY,tenant_id TEXT,key_id TEXT,created_at BIGINT,model TEXT)",
+            "CREATE INDEX facts_window ON request_stats_facts(created_at,tenant_id)",
+            "CREATE TABLE proxy_operational_terminals(request_id TEXT PRIMARY KEY,tenant_id TEXT,key_id TEXT,request_created_at BIGINT,reservation_id TEXT)",
+            "CREATE TABLE terminal_projection_outbox(request_id TEXT PRIMARY KEY,tenant_id TEXT,key_id TEXT,created_at BIGINT,reservation_id TEXT,model TEXT)",
+            "CREATE TABLE usage_reservations(id TEXT PRIMARY KEY,key_id TEXT,account_id TEXT)",
+            "CREATE TABLE credit_accounts(id TEXT PRIMARY KEY,tenant_id TEXT)",
+            "CREATE TABLE observability_prune_boundaries(scope TEXT,before_day BIGINT)",
+        ] {
+            sqlx::query(ddl).execute(&pg).await.unwrap();
+        }
+        sqlx::query("INSERT INTO tenants VALUES ('00000000-0000-0000-0000-000000000001','plan')")
+            .execute(&pg)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO credit_accounts VALUES ('account','00000000-0000-0000-0000-000000000001')",
+        )
+        .execute(&pg)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO usage_reservations VALUES ('reservation','key','account')")
+            .execute(&pg)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO request_records SELECT 'rid-'||n,'00000000-0000-0000-0000-000000000001','key',CASE WHEN n<=200000 THEN 1 ELSE 1000001 END,'model-'||(n%151),'reservation' FROM generate_series(1,300000) n").execute(&pg).await.unwrap();
+        sqlx::query("INSERT INTO request_record_locators SELECT id,tenant_id,key_id,created_at FROM request_records").execute(&pg).await.unwrap();
+        sqlx::query("ANALYZE").execute(&pg).await.unwrap();
+        for indexed in [false, true] {
+            if indexed {
+                sqlx::query("CREATE INDEX model_counts_locator_window ON request_record_locators(created_at,tenant_id,id)").execute(&pg).await.unwrap();
+                sqlx::query("ANALYZE request_record_locators")
+                    .execute(&pg)
+                    .await
+                    .unwrap();
+            }
+            let sql = native_count_sql(DatabaseBackend::PostgreSql, true, indexed);
+            let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) {sql}"
+            )))
+            .bind("plan")
+            .bind(1000000_i64)
+            .bind(1999999_i64)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+            fn scans_old(plan: &serde_json::Value) -> bool {
+                if plan["Relation Name"] == "records_old"
+                    && plan["Actual Loops"].as_u64().unwrap_or(0) > 0
+                {
+                    return true;
+                }
+                plan["Plans"]
+                    .as_array()
+                    .is_some_and(|nodes| nodes.iter().any(scans_old))
+            }
+            assert!(
+                !scans_old(&plan[0]["Plan"]),
+                "old native leaf must be pruned: {plan}"
+            );
+            fn scans_all_locators(plan: &serde_json::Value) -> bool {
+                (plan["Relation Name"] == "request_record_locators"
+                    && plan["Node Type"] == "Seq Scan")
+                    || plan["Plans"]
+                        .as_array()
+                        .is_some_and(|nodes| nodes.iter().any(scans_all_locators))
+            }
+            assert!(
+                !scans_all_locators(&plan[0]["Plan"]),
+                "locator must use window index or PK: {plan}"
+            );
+            println!("MODEL_COUNTS_PG_PLAN indexed={indexed} {plan}");
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind("plan")
+                .bind(1000000_i64)
+                .bind(1999999_i64)
+                .fetch_all(&pg)
+                .await
+                .unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|r| r.get::<i64, _>("requests"))
+                    .sum::<i64>(),
+                100000
+            );
+            assert!(rows.iter().all(|r| r.get::<String, _>("reason")
+                == if indexed {
+                    "complete"
+                } else {
+                    "locator_coverage_unindexed"
+                }));
+        }
+        pg.close().await;
+        isolated.cleanup().await;
     }
 }

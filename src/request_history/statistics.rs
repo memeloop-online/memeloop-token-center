@@ -199,12 +199,10 @@ impl ClickHouse {
     }
 }
 
-/// One aggregate over the actual FINAL reader; fingerprints bind identities,
-/// revisions and ACK hashes, not merely equal model totals.
+/// One aggregate over the actual FINAL reader, without full-day identity arrays.
+/// Observations only: a migration proof cannot establish current delivery.
 pub(crate) struct NativeModelCountBatch {
     pub counts: Vec<crate::model::ModelRequestCount>,
-    pub fingerprints: BTreeMap<(uuid::Uuid, String), String>,
-    pub unresolved: bool,
 }
 impl ClickHouse {
     pub(crate) async fn native_model_request_counts(
@@ -216,48 +214,31 @@ impl ClickHouse {
             tenant: String,
             model: String,
             requests: i64,
-            fingerprint: String,
-            unresolved: i64,
         }
         let mut bound = query.latest()?;
-        // Exclude only proven inline early rejections. Rooted/legacy rows remain
-        // candidates, not assumed accepted: complete requires their whole physical
-        // identity/revision/hash set to equal the PG accepted set. No object reads.
+        // Exclude proven inline early rejections. Rooted/legacy rows remain
+        // unverified candidates; this aggregate never signs coverage. No object reads.
         bound.sql = format!(
             r#"
 WITH native AS (SELECT * FROM ({}) WHERE source='native'), classified AS (
- SELECT *,
+ SELECT tenant_id,model,
  JSONExtractInt(snapshot,'read_model','native_original','version')=3
  AND toString(JSONType(snapshot,'read_model','native_original','rows','request','delta','reservation_id'))='String' AS documented,
  JSONExtractString(snapshot,'read_model','native_original','rows','request','delta','reservation_id')!='' AS has_reservation
  FROM native
 )
-SELECT toString(tenant_id) AS tenant,model,CAST(count() AS Int64) AS requests,
- lower(hex(MD5(arrayStringConcat(arraySort(groupArray(concat(toString(tenant_id),':',toString(key_id),':',toString(created_at),':',toString(request_id),':',toString(revision),':',toString(snapshot_hash),';'))),'')))) AS fingerprint,
- CAST(0 AS Int64) AS unresolved
+SELECT toString(tenant_id) AS tenant,model,CAST(count() AS Int64) AS requests
  FROM classified WHERE (NOT documented OR has_reservation) AND model!='' GROUP BY tenant_id,model
-UNION ALL
-SELECT '' AS tenant,'' AS model,CAST(0 AS Int64) AS requests,'' AS fingerprint,
- CAST(countIf((NOT documented OR has_reservation) AND model='') AS Int64) AS unresolved
- FROM classified
 FORMAT JSONEachRow"#,
             bound.sql
         );
         let rows: Vec<Count> = self.rows(bound).await?;
-        let mut batch = NativeModelCountBatch {
-            counts: Vec::new(),
-            fingerprints: BTreeMap::new(),
-            unresolved: false,
-        };
+        let mut batch = NativeModelCountBatch { counts: Vec::new() };
         for row in rows {
-            batch.unresolved |= row.unresolved != 0;
             if row.tenant.is_empty() {
                 continue;
             }
             let tenant_id = row.tenant.parse().map_err(|_| HistoryError::Mismatch)?;
-            batch
-                .fingerprints
-                .insert((tenant_id, row.model.clone()), row.fingerprint);
             batch.counts.push(crate::model::ModelRequestCount {
                 tenant_id,
                 model: row.model,
@@ -282,11 +263,9 @@ mod native_count_tests {
     use serde_json::json;
 
     #[tokio::test]
-    #[ignore = "requires isolated PostgreSQL and ClickHouse"]
-    async fn postgres_clickhouse_native_model_counts_bind_latest_tenant_window_and_exact_hashes() {
-        let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+    #[ignore = "requires isolated ClickHouse"]
+    async fn clickhouse_native_model_counts_observe_latest_tenant_window_and_resources() {
         let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
-        let pg = sqlx::PgPool::connect(&postgres).await.unwrap();
         let name = format!("model_counts_{}", uuid::Uuid::now_v7().simple());
         let http = reqwest::Client::new();
         http.post(&endpoint)
@@ -323,8 +302,7 @@ mod native_count_tests {
         client.append(&[row.clone()]).await.unwrap();
         row.revision = 2;
         row.payload.as_mut().unwrap()["model"] = json!("latest");
-        // Rooted provenance is not read from CAS; exact source membership proves
-        // admission independently, including this representation.
+        // Rooted provenance remains an unverified observation without CAS reads.
         row.read_model = json!({"native_original":{"version":2}});
         let mut other = row.clone();
         other.identity.tenant_id = uuid::Uuid::new_v4();
@@ -344,25 +322,37 @@ mod native_count_tests {
             limit: 100,
             predicates: Vec::new(),
         };
+        for _ in 0..100 {
+            let rows = (0..1000)
+                .map(|_| {
+                    let mut candidate = row.clone();
+                    candidate.identity.request_id = uuid::Uuid::now_v7();
+                    candidate.identity.created_at = 150;
+                    candidate.payload.as_mut().unwrap()["model"] = json!("scale");
+                    candidate
+                })
+                .collect::<Vec<_>>();
+            client.append(&rows).await.unwrap();
+        }
         let batch = client.native_model_request_counts(&query).await.unwrap();
-        assert!(!batch.unresolved);
-        assert_eq!(batch.counts.len(), 1);
-        assert_eq!(batch.counts[0].model, "latest");
-        assert_eq!(batch.counts[0].observed_requests, 1);
-        let hash = crate::request_history::canonical_hash(&row).unwrap();
-        let stamp = format!(
-            "{}:{}:{}:{}:{}:{};",
-            tenant_id, row.identity.key_id, 100, row.identity.request_id, 2, hash
-        );
-        let expected: String = sqlx::query_scalar("SELECT md5($1)")
-            .bind(stamp)
-            .fetch_one(&pg)
+        assert_eq!(batch.counts.len(), 2);
+        assert_eq!(batch.counts[0].model, "scale");
+        assert_eq!(batch.counts[0].observed_requests, 100000);
+        assert_eq!(batch.counts[1].model, "latest");
+        assert_eq!(batch.counts[1].observed_requests, 1);
+        let logs = http
+            .post(&endpoint)
+            .body("SYSTEM FLUSH LOGS")
+            .send()
             .await
             .unwrap();
-        assert_eq!(
-            batch.fingerprints.get(&(tenant_id, "latest".into())),
-            Some(&expected)
+        logs.error_for_status().unwrap();
+        let metrics=http.post(&endpoint).body(format!("SELECT read_rows,read_bytes,memory_usage,query_duration_ms FROM system.query_log WHERE type='QueryFinish' AND current_database='{name}' AND position(query,'AS has_reservation')>0 ORDER BY event_time_microseconds DESC LIMIT 1 FORMAT JSONEachRow")).send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+        assert!(
+            !metrics.trim().is_empty(),
+            "real CH query resource receipt required"
         );
+        println!("MODEL_COUNTS_CH_RESOURCES {}", metrics.trim());
         assert!(
             batch.counts[0].requests.is_none(),
             "the CH aggregate alone cannot sign coverage"
@@ -374,6 +364,5 @@ mod native_count_tests {
             .unwrap()
             .error_for_status()
             .unwrap();
-        pg.close().await;
     }
 }
