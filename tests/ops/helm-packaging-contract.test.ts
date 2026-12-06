@@ -24,6 +24,18 @@ const runtimeFlags = [
   '--set', 'plugins.runtimeInventory.registrySecrets[0].keys[1]=password',
 ];
 
+test('keyless Helm mode requires host policy without a signing-key Secret', () => {
+  const flags = ['template', 'plugin-keyless', chart,
+    '--set', 'plugins.runtimeInventory.enabled=true',
+    '--set', 'plugins.runtimeInventory.existingClaim=reviewed-rwx',
+    '--set', 'plugins.runtimeInventory.installationEnabled=true',
+    '--set', 'plugins.runtimeInventory.policyConfigMap=reviewed-policy'];
+  const keyless = run(helm, [...flags, '--set', 'plugins.runtimeInventory.signaturePolicy=cosign-keyless']);
+  assert.match(keyless, /plugin-runtime-policy/);
+  assert.doesNotMatch(keyless, /plugin-runtime-trust/);
+  assert.throws(() => run(helm, flags), 'default public-key mode must still require its Secret');
+});
+
 test('dedicated RustFS is isolated and archive routing requires explicit cutover', () => {
   const render = (flags: string[] = []): any[] => parseAllDocuments(run(helm, ['template', 'rustfs-test', chart, '--namespace', 'token-center', ...flags])).map(document => document.toJSON()).filter(Boolean);
   const flags = ['--values', join(chart, 'values-rustfs-test.yaml')];

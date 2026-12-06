@@ -443,7 +443,7 @@ async fn contract(database_url: String, directory: &tempfile::TempDir) {
 }
 
 #[tokio::test]
-#[ignore = "requires MTC_CODEX_EXPIRING_RESET_PACKAGE built in CI"]
+#[ignore = "requires MTC_CODEX_EXPIRING_RESET_PACKAGE supplied to CI"]
 async fn sqlite_codex_background_action_real_component_worker_contract() {
     let directory = tempfile::tempdir().unwrap();
     contract(
