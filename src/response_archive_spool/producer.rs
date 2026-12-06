@@ -1092,10 +1092,6 @@ impl ResponseArchiveProducer {
     /// Storage is needed only when real RAM credit cannot retain the source.
     #[cfg(test)]
     pub(crate) async fn append_with_backpressure(&mut self, chunk: Bytes) -> bool {
-        if take_append_failure_for_test(&self.state) {
-            self.abandon("injected_append_failure");
-            return false;
-        }
         if !self.active.load(Ordering::Acquire) {
             return false;
         }
@@ -1114,6 +1110,11 @@ impl ResponseArchiveProducer {
             return self.active.load(Ordering::Acquire);
         }
         if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(test)]
+        if take_append_failure_for_test(&self.state) {
+            self.abandon("injected_append_failure");
             return false;
         }
         let length = bytes.len() as u64;
