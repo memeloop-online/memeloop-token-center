@@ -373,7 +373,8 @@ pub(in crate::api) async fn session_context(
         if !browser_request(&headers, &config.origin.origin().ascii_serialization()) {
             return Err(AppError::Unauthorized);
         }
-        let (identity, session, display_name) = validated_session(&headers, &state, &config).await?;
+        let (identity, session, display_name) =
+            validated_session(&headers, &state, &config).await?;
         let authorization_scope = if identity.tenant_external_id.is_some() {
             "tenant"
         } else {
