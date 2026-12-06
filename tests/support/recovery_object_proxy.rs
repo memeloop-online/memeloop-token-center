@@ -1,4 +1,4 @@
-//! Transparent S3 fault proxy for recovery scenarios; object paths stay in memory.
+// Transparent S3 fault proxy for recovery scenarios; object paths stay in memory.
 use axum::{
     Router,
     body::Body,
@@ -57,6 +57,20 @@ pub(crate) struct RecoveryObjectProxy {
     task: tokio::task::JoinHandle<()>,
 }
 impl RecoveryObjectProxy {
+    pub(crate) fn gate_get(&self, path: &str) -> Arc<ObjectReadGate> {
+        assert!(path.starts_with('/'));
+        let gate = Arc::new(ObjectReadGate::default());
+        assert!(
+            self.state
+                .faults
+                .lock()
+                .unwrap()
+                .gets
+                .insert(path.to_owned(), gate.clone())
+                .is_none()
+        );
+        gate
+    }
     pub(crate) async fn start(upstream: &str) -> Self {
         let state = Arc::new(ProxyState {
             upstream: upstream.trim_end_matches('/').to_owned(),
@@ -116,48 +130,6 @@ impl RecoveryObjectProxy {
         self.state.faults.lock().unwrap().response_get = Some((prefix.to_owned(), gate.clone()));
         gate
     }
-    pub(crate) fn gate_get(&self, path: &str) -> Arc<ObjectReadGate> {
-        assert!(path.starts_with('/'));
-        let gate = Arc::new(ObjectReadGate::default());
-        assert!(
-            self.state
-                .faults
-                .lock()
-                .unwrap()
-                .gets
-                .insert(path.to_owned(), gate.clone())
-                .is_none()
-        );
-        gate
-    }
-    pub(crate) fn fail_put(&self, path: &str, enabled: bool) {
-        assert!(path.starts_with('/'));
-        let mut faults = self.state.faults.lock().unwrap();
-        if enabled {
-            faults.puts.insert(path.to_owned());
-        } else {
-            faults.puts.remove(path);
-        }
-    }
-    pub(crate) fn fail_put_prefix(&self, prefix: &str, enabled: bool) {
-        assert!(prefix.starts_with('/') && prefix.len() > 1);
-        let mut faults = self.state.faults.lock().unwrap();
-        if enabled {
-            faults.put_prefixes.insert(prefix.to_owned());
-        } else {
-            faults.put_prefixes.remove(prefix);
-        }
-    }
-    pub(crate) fn fail_put_scope(&self, prefix: &str, suffix: &str, enabled: bool) {
-        assert!(prefix.starts_with('/') && prefix.len() > 1 && !suffix.is_empty());
-        let mut faults = self.state.faults.lock().unwrap();
-        let scope = (prefix.to_owned(), suffix.to_owned());
-        if enabled {
-            faults.put_scopes.insert(scope);
-        } else {
-            faults.put_scopes.remove(&scope);
-        }
-    }
     pub(crate) fn clear_faults(&self) {
         let mut faults = self.state.faults.lock().unwrap();
         faults.puts.clear();
@@ -177,9 +149,6 @@ impl RecoveryObjectProxy {
         {
             gate.release();
         }
-    }
-    pub(crate) fn failed_puts(&self) -> usize {
-        self.state.failed_puts.load(Ordering::SeqCst)
     }
 }
 impl Drop for RecoveryObjectProxy {
