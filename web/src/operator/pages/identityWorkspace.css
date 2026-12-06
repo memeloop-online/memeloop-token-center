@@ -11,6 +11,27 @@
   min-width: 0;
 }
 
+.identity-session-details {
+  margin-block-end: 16px;
+  overflow-wrap: anywhere;
+}
+
+.identity-session-details h3 { margin-block: 0 12px; }
+.identity-session-details dl {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+  gap: 8px 16px;
+  margin: 0;
+}
+.identity-session-details dt { color: var(--colorNeutralForeground2); }
+.identity-session-details dd { margin: 0; }
+.identity-session-details ul { margin: 0; padding-inline-start: 1.2em; }
+
+@media (max-width: 480px) {
+  .identity-session-details dl { grid-template-columns: minmax(0, 1fr); }
+  .identity-session-details dd + dt { margin-block-start: 8px; }
+}
+
 .proxy-groups-page {
   min-width: 0;
 }
