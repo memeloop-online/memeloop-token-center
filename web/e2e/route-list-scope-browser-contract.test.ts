@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { mkdir } from 'node:fs/promises';
 import test from 'node:test';
+import { revealWindowedTableRow } from './support/windowed-table.js';
 import { chromium, type Locator } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
 
@@ -43,7 +44,8 @@ test('route list exposes group-only candidate scope and readable models without 
     for (const locale of ['zh-CN', 'en']) {
       await page.addInitScript(value => localStorage.setItem('mtc-locale', value), locale);
       await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-list-scope.html`);
-      const rows = page.locator('.model-route-list tbody tr');
+      const table = page.locator('.model-route-list');
+      const rows = table.locator('tbody tr');
       const group = rows.filter({ hasText: 'Kimi group-only' });
       await group.getByText('Kimi 模型组', { exact: true }).waitFor();
       const range = group.getByRole('button', { name: locale === 'en' ? '2 candidate accounts' : '2 个候选账号', exact: true });
@@ -53,18 +55,24 @@ test('route list exposes group-only candidate scope and readable models without 
       assert.match(await rows.filter({ hasText: 'Kimi direct' }).locator('.route-list-source-name').innerText(), /Kimi personal account/);
       const kimiDuplicate = rows.filter({ hasText: 'terra-model-7770' });
       const otherDuplicate = rows.filter({ hasText: 'terra-model-other' });
+      await revealWindowedTableRow(table, kimiDuplicate);
       assert.match(await kimiDuplicate.locator('.route-list-source-name').innerText(), /Shared subscription · Kimi Coding · kimi.example.invalid/);
+      await revealWindowedTableRow(table, otherDuplicate);
       assert.match(await otherDuplicate.locator('.route-list-source-name').innerText(), /Shared subscription · Other provider · provider.example.invalid/);
+      await revealWindowedTableRow(table, kimiDuplicate);
       assert.equal(await kimiDuplicate.locator('.route-model-name').first().innerText(), 'terra-model-7770', 'the exact client model name remains usable');
       const missingSource = rows.filter({ hasText: 'Missing source' });
+      await revealWindowedTableRow(table, missingSource);
       assert.equal(await missingSource.locator('.route-list-source-name').innerText(), locale === 'en' ? 'Unknown account' : '未知账号');
       assert.doesNotMatch(await missingSource.locator('.route-list-source-name').innerText(), /333333/);
+      await revealWindowedTableRow(table, kimiDuplicate);
       const diagnostics = kimiDuplicate.locator('.route-source-diagnostics');
       await diagnostics.locator('summary').click();
       const accountId = '11111111-1111-4111-8111-111111111111';
       await diagnostics.getByRole('button', { name: new RegExp(locale === 'en' ? 'Copy ID: Shared subscription' : '复制 ID: Shared subscription') }).click();
       assert.equal(await page.evaluate(() => navigator.clipboard.readText()), accountId);
       await diagnostics.locator('summary').click();
+      await revealWindowedTableRow(table, rows.filter({ hasText: 'Kimi mixed' }));
       const mixedRange = rows.filter({ hasText: 'Kimi mixed' }).getByRole('button', { name: locale === 'en' ? '1 candidate accounts' : '1 个候选账号', exact: true });
       await mixedRange.click();
       const mixedTip = await describedTooltip(mixedRange, /团队排除组/);
@@ -73,6 +81,7 @@ test('route list exposes group-only candidate scope and readable models without 
       await page.keyboard.press('Escape');
       await mixedTip.waitFor({ state: 'hidden' });
       for (const [width, theme] of [[390, 'light'], [1440, 'dark']] as const) {
+        await revealWindowedTableRow(table, group);
         await page.setViewportSize({ width, height: 900 }); await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
         const anchor = page.locator('[data-tooltip-keyboard-anchor]');
         await anchor.click();

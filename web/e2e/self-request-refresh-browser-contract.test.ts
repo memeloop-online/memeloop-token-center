@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { revealWindowedTableRow } from './support/windowed-table.js';
 import { chromium, type Route } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
 import { createServer } from 'vite';
@@ -88,6 +89,7 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await cadence.press('Home');
     await waitForCadenceText('Manual');
     await page.getByRole('button', { name: 'Load older requests', exact: true }).click();
+    await revealWindowedTableRow(page.locator('.request-table'), page.locator('.request-model-cell code').filter({ hasText: /^older-second$/ }));
     await page.locator('.request-model-cell code').filter({ hasText: /^older-second$/ }).waitFor();
     const loaded = await page.locator('.request-id-control.compact code').allTextContents();
     historyRefresh = true;
