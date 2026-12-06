@@ -243,6 +243,65 @@ fn collect_inline_authorization(text: &str, secrets: &mut Vec<String>) {
     }
 }
 
+// Only explicit key=value assignments contribute secrets; ordinary prose and
+// longer identifiers containing a credential word remain untouched.
+fn collect_inline_assignments(text: &str, secrets: &mut Vec<String>) {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !bytes[at].is_ascii_alphabetic()
+            || (at > 0
+                && (bytes[at - 1].is_ascii_alphanumeric() || matches!(bytes[at - 1], b'_' | b'-')))
+        {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len()
+            && (bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'-'))
+        {
+            at += 1;
+        }
+        let key = &text[start..at];
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at == bytes.len() || bytes[at] != b'=' || !credential_key(key) {
+            continue;
+        }
+        at += 1;
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let quote = bytes
+            .get(at)
+            .copied()
+            .filter(|byte| matches!(byte, b'\'' | b'"'));
+        if quote.is_some() {
+            at += 1;
+        }
+        let value_start = at;
+        while at < bytes.len() {
+            if let Some(quote) = quote {
+                if bytes[at] == quote {
+                    break;
+                }
+            } else if bytes[at].is_ascii_whitespace()
+                || matches!(
+                    bytes[at],
+                    b';' | b',' | b'&' | b'"' | b'\'' | b')' | b']' | b'}'
+                )
+            {
+                break;
+            }
+            at += 1;
+        }
+        if at > value_start && (quote.is_none() || bytes.get(at) == quote.as_ref()) {
+            secrets.push(text[value_start..at].to_owned());
+        }
+    }
+}
+
 fn collect_credentials(value: &serde_json::Value, secrets: &mut Vec<String>) {
     match value {
         serde_json::Value::Object(fields) => {
@@ -272,6 +331,7 @@ fn collect_credentials(value: &serde_json::Value, secrets: &mut Vec<String>) {
         }
         serde_json::Value::String(text) => {
             collect_inline_authorization(text, secrets);
+            collect_inline_assignments(text, secrets);
             if let Ok(parsed) = url::Url::parse(text)
                 && matches!(parsed.scheme(), "http" | "https")
             {
@@ -402,6 +462,33 @@ pub(crate) fn upstream_error_value(value: &serde_json::Value) -> serde_json::Val
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn inline_credentials_are_collected_without_a_structured_secret() {
+        let raw = json!({"error": {
+            "message": "token=inline-canary; ordinary detail",
+            "detail": "API-Key = 'quoted canary'; format=json; retry=2",
+            "echo": "inline-canary and quoted canary"
+        }});
+        let projected = upstream_error_value(&raw);
+        assert_eq!(projected["message"], "token=[redacted]; ordinary detail");
+        let rendered = projected.to_string();
+        assert!(!rendered.contains("inline-canary"));
+        assert!(!rendered.contains("quoted canary"));
+        assert!(rendered.contains("format=json; retry=2"));
+        assert_eq!(
+            raw["error"]["message"],
+            "token=inline-canary; ordinary detail"
+        );
+    }
+
+    #[test]
+    fn ordinary_words_and_noncredential_assignments_are_preserved() {
+        let raw = json!({"error": {"message":
+            "token count exceeded; tokenizer=ordinary; mytoken=ordinary; format=json; note='token prose'"}});
+        let projected = upstream_error_value(&raw);
+        assert_eq!(projected["message"], raw["error"]["message"]);
+    }
 
     #[test]
     fn credential_echoes_include_authorization_payload_and_decoded_password() {
