@@ -671,6 +671,37 @@ mod tests {
             )
             .await
             .unwrap();
+        let copy_subject = "credential-copy-fixture";
+        let copy_grant = state
+            .db
+            .create_operator_human_grant(
+                "https://issuer.example.test/",
+                crate::db::OperatorGrantSelector::Subject(copy_subject),
+                principal.service_id,
+                &["service_tokens:write".into()],
+                None,
+            )
+            .await
+            .unwrap();
+        let copy_cookie = random().unwrap();
+        let copy_session = Session {
+            session_epoch: Uuid::new_v4(),
+            issuer: "https://issuer.example.test/".into(),
+            subject: copy_subject.into(),
+            principal: principal.service_id,
+            human_grant_id: copy_grant,
+            groups: None,
+            roles: None,
+        };
+        state
+            .db
+            .save_operator_session(
+                &format!("session:{}", digest(&copy_cookie)),
+                &serde_json::to_string(&copy_session).unwrap(),
+                crate::db::unix_millis() / 1000 + 900,
+            )
+            .await
+            .unwrap();
         let issuer = "https://issuer.example.test/";
         let subject = "route-boundary-fixture";
         let selector = crate::db::OperatorGrantSelector::Subject(subject);
@@ -887,6 +918,42 @@ mod tests {
             app.clone().oneshot(no_cookie).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
+        let copy_path = format!("/internal/v1/service-tokens/{}/copy", principal.service_id);
+        let anonymous_copy = axum::http::Request::post(copy_path.as_str())
+            .header(header::ORIGIN, "https://operator.example.test")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(anonymous_copy).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(browser("POST", &copy_path, ""))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let mut permitted = browser("POST", &copy_path, "");
+        permitted.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{COOKIE}={copy_cookie}")).unwrap(),
+        );
+        let copied = app.clone().oneshot(permitted).await.unwrap();
+        assert_eq!(copied.status(), StatusCode::OK);
+        assert_eq!(copied.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = axum::body::to_bytes(copied.into_body(), 4096)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .expect("credential-copy response must decode without exposing credentials");
+        assert!(
+            value["token"].as_str() == Some(principal.token.as_str()),
+            "credential copy returns the original token"
+        );
+        assert_eq!(value["credential_generation"], 1);
         let mut epochs = Vec::new();
         for _ in 0..2 {
             let response = app
