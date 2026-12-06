@@ -1515,6 +1515,23 @@ async fn archive_session_body_with_lease(
     }
     let archive =
         archive_session_body_with_result(state, lease_owner, request_id, report_deferred_error);
+    drive_archive_with_heartbeat(lease_owner, request_id, archive, || {
+        state.db.renew_session_body_archive(lease_owner, request_id)
+    })
+    .await
+}
+
+async fn drive_archive_with_heartbeat<A, R, F>(
+    lease_owner: Uuid,
+    request_id: Uuid,
+    archive: A,
+    mut renew: F,
+) -> Result<bool, AppError>
+where
+    A: std::future::Future<Output = Result<bool, AppError>>,
+    R: std::future::Future<Output = Result<bool, AppError>>,
+    F: FnMut() -> R,
+{
     tokio::pin!(archive);
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.tick().await;
@@ -1530,7 +1547,7 @@ async fn archive_session_body_with_lease(
                 tokio::select! {
                     biased;
                     result = &mut archive => return result,
-                    renewed = state.db.renew_session_body_archive(lease_owner, request_id) => {
+                    renewed = renew() => {
                         tracing::debug!(%request_id, %lease_owner, succeeded = renewed.is_ok(), stage = "archive_heartbeat_renew_done", "conversation projection stage");
                         if !renewed? { return Ok(false); }
                     }
@@ -1854,6 +1871,94 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn sqlite_archive_commits_while_heartbeat_renewal_is_pending() {
+        use std::{future::Future, sync::Arc};
+
+        let directory = tempfile::tempdir().unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect(&format!(
+                "sqlite://{}?mode=rwc",
+                directory.path().join("heartbeat.db").display()
+            ))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE lease (owner TEXT PRIMARY KEY, archived INTEGER NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let owner = Uuid::now_v7();
+        sqlx::query("INSERT INTO lease VALUES (?, 0)")
+            .bind(owner.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Hold the same real SQLite write lock needed by the heartbeat UPDATE.
+        let mut transaction = pool.begin().await.unwrap();
+        sqlx::query("UPDATE lease SET archived = 1 WHERE owner = ?")
+            .bind(owner.to_string())
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        let pending = Arc::new(tokio::sync::Notify::new());
+        let archive_pending = pending.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let archive = async move {
+            started.send(()).unwrap();
+            archive_pending.notified().await;
+            transaction.commit().await?;
+            eprintln!("archive heartbeat contract: renewal_pending -> archive_committed");
+            Ok(true)
+        };
+        let renew_pool = pool.clone();
+        let renew_pending = pending.clone();
+        tokio::time::pause();
+        let task = tokio::spawn(drive_archive_with_heartbeat(
+            owner,
+            Uuid::now_v7(),
+            archive,
+            move || {
+                let pool = renew_pool.clone();
+                let pending = renew_pending.clone();
+                async move {
+                    let renewal =
+                        sqlx::query("UPDATE lease SET archived = archived WHERE owner = ?")
+                            .bind(owner.to_string())
+                            .execute(&pool);
+                    tokio::pin!(renewal);
+                    std::future::poll_fn(|cx| {
+                        let result = renewal.as_mut().poll(cx);
+                        if result.is_pending() {
+                            // This notification is emitted only after polling the actual SQL.
+                            pending.notify_one();
+                        }
+                        result
+                    })
+                    .await?;
+                    Ok(true)
+                }
+            },
+        ));
+        ready.await.unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("archive must progress while its heartbeat waits")
+                .unwrap()
+                .unwrap()
+        );
+        let archived: i64 = sqlx::query_scalar("SELECT archived FROM lease WHERE owner = ?")
+            .bind(owner.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(archived, 1);
+        pool.close().await;
+    }
 
     #[tokio::test]
     async fn oauth_worker_keeps_durable_refresh_and_continues_after_stalled_price_followup() {
