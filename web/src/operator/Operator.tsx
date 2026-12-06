@@ -22,6 +22,7 @@ import { resolvePluginNavigationContext, type PluginNavigationContext } from './
 import { IdentityPage } from './pages/IdentityPage';
 import { identityCopy } from './identityCopy';
 import { transportProxyGroupCopy } from './transportProxyGroupCopy';
+import { operatorLoginHref } from '../app/routes';
 import { currentProxyGroupNavigationContext, type ProxyGroupNavigationContext } from '../app/proxyGroupNavigation';
 import { Button, LoadingState, PageLoadingRegion } from '../design-system';
 import {
@@ -288,7 +289,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
     : undefined;
 
   const accessSettings = scope.status.kind === 'disconnected' ? (
-    <Button as="a" appearance="secondary" href="/operator/auth/login">{t('operator.signIn')}</Button>
+    <Button as="a" appearance="secondary" href={operatorLoginHref(activeRoute, navigationContext ?? proxyContext)}>{t('operator.signIn')}</Button>
   ) : null;
 
   const emptyTenantScope = Boolean(scope.activeSessionKey && scope.validated

@@ -3,11 +3,10 @@ export interface ProxyGroupNavigationContext {
   tenant?: string;
 }
 
-export function readProxyGroupNavigationContext(search: string): ProxyGroupNavigationContext {
-  const parameters = new URLSearchParams(search);
-  if (parameters.get('view') !== 'proxy-groups') return {};
-  const accountId = parameters.get('account');
-  const tenant = parameters.get('tenant');
+export function readProxyGroupNavigationContext(parameters: URLSearchParams): ProxyGroupNavigationContext {
+  const unique = (name: string) => parameters.getAll(name).length === 1 ? parameters.get(name) : null;
+  const accountId = unique('account');
+  const tenant = unique('tenant');
   return {
     ...(accountId && accountId.length <= 200 ? { accountId } : {}),
     ...(tenant && tenant.length <= 200 ? { tenant } : {}),
@@ -15,14 +14,14 @@ export function readProxyGroupNavigationContext(search: string): ProxyGroupNavig
 }
 
 export function currentProxyGroupNavigationContext(): ProxyGroupNavigationContext {
-  return readProxyGroupNavigationContext(window.location.search);
+  const url = new URL(window.location.href);
+  return url.pathname === '/proxy-groups' || url.searchParams.get('view') === 'proxy-groups'
+    ? readProxyGroupNavigationContext(url.searchParams) : {};
 }
 
 export function withProxyGroupNavigationContext(href: string, context: ProxyGroupNavigationContext): string {
   const url = new URL(href, 'https://navigation.invalid');
-  if (url.searchParams.get('view') === 'proxy-groups') {
-    if (context.accountId && context.accountId.length <= 200) url.searchParams.set('account', context.accountId);
-    if (context.tenant && context.tenant.length <= 200) url.searchParams.set('tenant', context.tenant);
-  }
+  if (context.accountId && context.accountId.length <= 200) url.searchParams.set('account', context.accountId);
+  if (context.tenant && context.tenant.length <= 200) url.searchParams.set('tenant', context.tenant);
   return `${url.pathname}${url.search}`;
 }

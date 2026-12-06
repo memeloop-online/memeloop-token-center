@@ -7,10 +7,10 @@ import {
   configureAppRouting,
   isSameAppLocation,
   operatorRouteKeys,
+  operatorLoginHref,
   portalRouteKeys,
   readAppLocation,
 } from '../src/app/routes.js';
-import { readProxyGroupNavigationContext, withProxyGroupNavigationContext } from '../src/app/proxyGroupNavigation.js';
 
 test('portal and operator expose the complete product route sets', () => {
   assert.deepEqual(portalRouteKeys, ['overview', 'requests', 'sessions', 'usage', 'generations', 'generate']);
@@ -38,12 +38,12 @@ test('navigation URLs use exact server document paths and never contain credenti
 });
 
 test('proxy group deep links preserve bounded account and tenant context without introducing another route implementation', () => {
-  const href = withProxyGroupNavigationContext(appHref('operator', 'proxy-groups'), { accountId: 'account/one', tenant: 'research team' });
+  const href = appHref('operator', 'proxy-groups', { accountId: 'account/one', tenant: 'research team' });
   assert.equal(href, '/operator?view=proxy-groups&account=account%2Fone&tenant=research+team');
-  assert.deepEqual(readProxyGroupNavigationContext(new URL(href, 'https://example.test').search), { accountId: 'account/one', tenant: 'research team' });
-  assert.equal(withProxyGroupNavigationContext(appHref('operator', 'providers'), { accountId: 'account/one', tenant: 'research team' }), '/operator?view=providers');
-  assert.deepEqual(readProxyGroupNavigationContext('?view=providers&account=account&tenant=tenant'), {});
-  assert.deepEqual(readProxyGroupNavigationContext(`?view=proxy-groups&account=${'x'.repeat(201)}&tenant=${'y'.repeat(201)}`), {});
+  assert.deepEqual(readAppLocation(new URL(href, 'https://example.test')).context, { accountId: 'account/one', tenant: 'research team' });
+  assert.equal(appHref('operator', 'providers', { accountId: 'account/one', tenant: 'research team' }), '/operator?view=providers');
+  assert.equal(readAppLocation(new URL('https://example.test/operator?view=providers&account=account&tenant=tenant')).context, undefined);
+  assert.equal(readAppLocation(new URL(`https://example.test/operator?view=proxy-groups&account=${'x'.repeat(201)}&tenant=${'y'.repeat(201)}`)).context, undefined);
 });
 
 test('same-route proxy locations distinguish account and tenant history entries', () => {
@@ -86,13 +86,24 @@ test('application shell preserves native links and provides modal mobile navigat
 // exercised through the real DOM in request-lifecycle-browser-contract.test.ts.
 
 
-test('the configured operator origin keeps query navigation and history at root while other origins retain portal', () => {
+test('the configured operator origin uses canonical slugs and reads legacy query links while other origins retain portal', () => {
   try {
     configureAppRouting('https://operator.example.test', 'https://operator.example.test');
     assert.deepEqual(readAppLocation(new URL('https://operator.example.test/?view=sessions')), { surface: 'operator', route: 'sessions' });
-    assert.equal(appHref('operator', 'requests'), '/?view=requests');
+    assert.equal(appHref('operator', 'overview'), '/');
+    for (const route of operatorRouteKeys.filter(route => route !== 'overview')) {
+      const href = appHref('operator', route);
+      assert.equal(href, `/${route}`);
+      assert.deepEqual(readAppLocation(new URL(href, 'https://operator.example.test')), { surface: 'operator', route });
+    }
+    assert.equal(appHref('operator', 'plugin--fixture--monitor'), '/plugin--fixture--monitor');
+    assert.deepEqual(readAppLocation(new URL('https://operator.example.test/plugin--fixture--monitor')), { surface: 'operator', route: 'plugin--fixture--monitor' });
+    assert.equal(operatorLoginHref('overview'), '/operator/auth/login');
+    assert.equal(operatorLoginHref('tenants'), '/operator/auth/login?return_to=%2Ftenants');
+    assert.equal(readAppLocation(new URL('https://operator.example.test/tenants?view=providers')).route, 'tenants');
+    assert.equal(readAppLocation(new URL('https://operator.example.test/proxy-groups?account=one&account=two')).context, undefined);
     const href = appHref('operator', 'proxy-groups', { accountId: 'synthetic-account', tenant: 'synthetic-tenant' });
-    assert.equal(href, '/?view=proxy-groups&account=synthetic-account&tenant=synthetic-tenant');
+    assert.equal(href, '/proxy-groups?account=synthetic-account&tenant=synthetic-tenant');
     assert.deepEqual(readAppLocation(new URL(href, 'https://operator.example.test')), { surface: 'operator', route: 'proxy-groups', context: { accountId: 'synthetic-account', tenant: 'synthetic-tenant' } });
     configureAppRouting('https://operator.example.test', 'https://portal.example.test');
     assert.deepEqual(readAppLocation(new URL('https://portal.example.test/?view=sessions')), { surface: 'portal', route: 'sessions' });

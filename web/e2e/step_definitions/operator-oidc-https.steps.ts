@@ -49,10 +49,39 @@ When('the operator explicitly signs in through the synthetic HTTPS identity prov
   const url = new URL(page.url());
   assert.equal(url.origin, runtime.oidc!.origin);
   assert.equal(url.pathname, '/');
-  assert.ok(url.search === '' || url.search === '?view=overview', 'root navigation permits only the canonical overview query');
+  assert.equal(url.search, '');
   const record = evidence.get(this)!;
   assert.ok(record.observations.some(row => row.path === '/authorize' && row.status === 302));
   assert.ok(record.observations.some(row => row.path === '/operator/auth/callback' && row.status === 303), 'the real MTC callback completed');
+});
+
+Then('the canonical operator links survive legacy migration, reload, and browser history', async function (this: DogfoodWorld) {
+  const page = this.requirePage();
+  const origin = runtime.oidc!.origin;
+  const tenantsLink = page.locator('.app-navigation a[href="/tenants"]');
+  const overviewLink = page.locator('.app-navigation a[href="/"]');
+  const selected = (path: string) => page.locator(`.app-navigation a[href="${path}"][aria-current="page"]`);
+  await tenantsLink.click();
+  await selected('/tenants').waitFor();
+  await page.waitForURL(`${origin}/tenants`);
+  await page.goBack();
+  await selected('/').waitFor();
+  await page.waitForURL(`${origin}/`);
+  await page.goForward();
+  await selected('/tenants').waitFor();
+
+  const legacy = await page.goto('/operator?view=tenants&discard=fixture');
+  assert.equal(legacy?.status(), 200);
+  await page.waitForURL(`${origin}/tenants`);
+  await selected('/tenants').waitFor();
+  assert.equal((await page.reload())?.status(), 200, 'direct GET serves the canonical document');
+  await selected('/tenants').waitFor();
+  await page.goBack();
+  await page.waitForURL(`${origin}/tenants`);
+  await selected('/tenants').waitFor();
+  await page.goBack();
+  await page.waitForURL(`${origin}/`);
+  await overviewLink.waitFor();
 });
 
 Then('the existing scoped accounts remain authorized after reloading', async function (this: DogfoodWorld) {
@@ -90,7 +119,7 @@ Then('the existing scoped accounts remain authorized after reloading', async fun
     assert.equal(directory.epoch === record.epoch, true);
     assert.deepEqual(directory.tenants.map(value => value.external_id), [tenant]);
     await page.locator(`[data-upstream-id="${runtime.requireSeed().upstreamId}"]`).waitFor();
-    assert.equal(new URL(page.url()).pathname, '/');
+    assert.equal(new URL(page.url()).pathname, '/providers');
   }
   assert.equal(record.authorizationSent, false, 'human control requests use cookies without Authorization');
 });
