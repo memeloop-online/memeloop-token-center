@@ -130,7 +130,8 @@ test('a resumed tab recovers its selected route after a lazy module request fail
   assert.ok(address && typeof address !== 'string');
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
-    const page = await browser.newPage();
+    const browserContext = await browser.newContext();
+    const page = await browserContext.newPage();
     const fixtureUrl = `http://127.0.0.1:${address.port}/e2e/fixtures/route-error-boundary.html`;
     const usageUrl = `${fixtureUrl}?view=usage`;
     const moduleUrl = (url: URL) => url.pathname === '/e2e/fixtures/route-error-recovery.tsx';
@@ -143,9 +144,9 @@ test('a resumed tab recovers its selected route after a lazy module request fail
 
     await page.goto(fixtureUrl);
     await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
-    const background = await page.context().newPage();
+    const background = await browserContext.newPage();
     await background.bringToFront();
-    const lifecycle = await page.context().newCDPSession(page);
+    const lifecycle = await browserContext.newCDPSession(page);
     await lifecycle.send('Page.setWebLifecycleState', { state: 'frozen' });
     unavailable = true;
     assert.equal(moduleRequests, 0, 'the old document has not requested the lazy route module');
