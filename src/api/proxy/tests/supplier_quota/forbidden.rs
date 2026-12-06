@@ -111,6 +111,11 @@ async fn delayed_complete403_body_fails_over_only_for_definite_quota() {
         let fixture = resilient_route_fixture(code, &[(endpoint, 0), (standby.uri(), 10)]).await;
         let response = send_resilient_chat(&fixture, None, false).await;
         assert_eq!(response.status(), expected);
+        let request_id = response.headers()["x-mtc-request-id"]
+            .to_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap();
         let body: Value = serde_json::from_slice(
             &to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
                 .await
@@ -121,7 +126,25 @@ async fn delayed_complete403_body_fails_over_only_for_definite_quota() {
             assert_eq!(body["choices"][0]["message"]["content"], "ok");
             assert_eq!(body["usage"]["total_tokens"], 3);
         } else {
-            assert_eq!(body["error"]["code"], "authentication_invalid");
+            assert_eq!(body, json!({"error":{"code":"invalid_api_key"}}));
+            let summary = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let refs = fixture
+                        .state
+                        .db
+                        .request_archive_refs(fixture.key_id, request_id)
+                        .await
+                        .unwrap();
+                    if let Some(summary) = refs.view.supplier_error {
+                        assert_eq!(refs.view.request_id, request_id);
+                        break summary;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("same-request authentication summary must be published");
+            assert_eq!(summary.code, "authentication_invalid");
         }
         standby.verify().await;
         server.abort();
