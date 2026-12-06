@@ -53,21 +53,31 @@ jobs:
           MTC_KEY_PEPPER: ci-key-pepper-with-more-than-thirty-two-bytes
           MTC_SERVICE_TOKEN: ci-bootstrap-token-not-for-production
           MTC_ARCHIVE_BACKEND: filesystem
-          CARGO_TARGET_DIR: ${{ runner.temp }}/native-migration-target
         run: |
           set -euo pipefail
           export MTC_ARCHIVE_PATH="$RUNNER_TEMP/native-migration-archive"
           sql() { psql -X -v ON_ERROR_STOP=1 -qAt "$MTC_DATABASE_URL" -c "$1"; }
           ledger() { sql "SELECT version || ':' || name || ':' || applied_at FROM schema_migrations $1 ORDER BY version"; }
           structure() { sql "SELECT table_name || ':' || column_name || ':' || data_type || ':' || is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('existing_session_archive_anchors','operator_identity_links','operator_browser_sessions') ORDER BY table_name,ordinal_position"; }
-          (cd old && cargo run --locked --bin memeloop-token-center -- migrate)
-          test "$(sql 'SELECT max(version) FROM schema_migrations')" = 171
+          old_binary="$RUNNER_TEMP/native-old-target/debug/memeloop-token-center"
+          new_binary="$RUNNER_TEMP/native-new-target/debug/memeloop-token-center"
+          (cd old && CARGO_TARGET_DIR="$RUNNER_TEMP/native-old-target" MTC_BUILD_GIT_SHA=4fe71f16132b9246d6a3b217b193eb0c5a2268e6 cargo build --locked --bin memeloop-token-center)
+          sha256sum "$old_binary"
+          "$old_binary" migrate
+          old_max="$(sql 'SELECT max(version) FROM schema_migrations')"
+          echo "stage=old_native_migrate max=$old_max"
+          test "$old_max" = 171
           test "$(sql 'SELECT string_agg(version::text || chr(58) || name, chr(44) ORDER BY version) FROM schema_migrations WHERE version>=169')" = '169:existing_session_archive_anchor,170:operator_identity_links,171:operator_browser_sessions'
           test "$(sql "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND ((table_name='existing_session_archive_anchors' AND column_name='publication_json') OR (table_name='operator_identity_links' AND column_name='service_principal_id') OR (table_name='operator_browser_sessions' AND column_name='token_hash'))")" = 3
           ledger '' > "$RUNNER_TEMP/ledger-171.txt"
           structure > "$RUNNER_TEMP/structure-171.txt"
-          (cd new && cargo run --locked --bin memeloop-token-center -- migrate)
-          test "$(sql 'SELECT max(version) FROM schema_migrations')" = 172
+          (cd new && CARGO_TARGET_DIR="$RUNNER_TEMP/native-new-target" MTC_BUILD_GIT_SHA=cb5e606c96a6d08ce8cd2677399b5b9ee928e4d4 cargo build --locked --bin memeloop-token-center)
+          sha256sum "$new_binary"
+          test "$(sha256sum "$old_binary" | cut -d' ' -f1)" != "$(sha256sum "$new_binary" | cut -d' ' -f1)"
+          "$new_binary" migrate
+          new_max="$(sql 'SELECT max(version) FROM schema_migrations')"
+          echo "stage=new_native_migrate max=$new_max"
+          test "$new_max" = 172
           test "$(sql 'SELECT name FROM schema_migrations WHERE version=172')" = operator_human_grants
           ledger 'WHERE version<172' > "$RUNNER_TEMP/ledger-old-after.txt"
           cmp "$RUNNER_TEMP/ledger-171.txt" "$RUNNER_TEMP/ledger-old-after.txt"
@@ -77,7 +87,8 @@ jobs:
           test "$(sql "SELECT count(*) FROM pg_constraint WHERE conrelid='operator_human_grants'::regclass AND contype IN ('p','u','f','c')")" = 5
           ledger '' > "$RUNNER_TEMP/ledger-172.txt"
           test "$(wc -l < "$RUNNER_TEMP/ledger-172.txt")" -eq "$(( $(wc -l < "$RUNNER_TEMP/ledger-171.txt") + 1 ))"
-          (cd new && cargo run --locked --bin memeloop-token-center -- migrate)
+          "$new_binary" migrate
+          echo "stage=new_native_replay max=$(sql 'SELECT max(version) FROM schema_migrations')"
           ledger '' > "$RUNNER_TEMP/ledger-replayed.txt"
           cmp "$RUNNER_TEMP/ledger-172.txt" "$RUNNER_TEMP/ledger-replayed.txt"
           echo 'native source migration 171 -> 172: old ledger preserved; exactly one migration added; replay identical'
