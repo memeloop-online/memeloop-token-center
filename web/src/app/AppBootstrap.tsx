@@ -19,7 +19,7 @@ export function AppBootstrap({ children }: { children: ReactNode }) {
           || !('operator_origin' in value) || !(value.operator_origin === null || typeof value.operator_origin === 'string')) throw new Error('Invalid operator configuration');
         if (controller.signal.aborted) return;
         configureAppRouting(value.operator_origin, location.origin);
-        const operator = value.operator_origin === location.origin || location.pathname === '/operator' || location.pathname.startsWith('/operator/');
+        const operator = value.operator_origin === location.origin;
         if (operator && (!response.ok || value.unified !== true)) throw new Error('Operator configuration unavailable');
         if (!operator && value.operator_origin === null && (!response.ok || value.unified !== false)) throw new Error('Invalid portal configuration');
         setStatus('ready');

@@ -288,8 +288,10 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
     ? requestDrilldown
     : undefined;
 
-  const accessSettings = scope.status.kind === 'disconnected' ? (
-    <Button as="a" appearance="secondary" href={operatorLoginHref(activeRoute, navigationContext ?? proxyContext)}>{t('operator.signIn')}</Button>
+  const loginHref = operatorLoginHref(activeRoute, navigationContext ?? proxyContext);
+  const sessionDisplay = scope.status.kind === 'ready' && !scope.revalidating ? scope.sessionDisplay : undefined;
+  const accessSettings = scope.status.kind === 'disconnected' && loginHref ? (
+    <Button as="a" appearance="secondary" href={loginHref}>{t('operator.signIn')}</Button>
   ) : null;
 
   const emptyTenantScope = Boolean(scope.activeSessionKey && scope.validated
@@ -317,9 +319,9 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
         case 'proxy-groups': page = <ProxyGroupsPage token={scope.activeSessionKey} tenant={scope.tenant} initialAccountId={!proxyContext.tenant || proxyContext.tenant === scope.tenant ? proxyContext.accountId : undefined} onBack={() => navigate('providers')} />; break;
         case 'routes': page = <RoutesPage {...pageProps} renderModelRouteActions={(modelRoute) => <PluginModelRouteActions actions={pluginRegistry.modelRouteActions} modelRoute={modelRoute} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />} />; break;
         case 'pricing': page = <PricingPage {...pageProps} />; break;
-        case 'tenants': page = <IdentityPage tab="tenants" onNavigate={navigateIdentityTab}><TenantManager token={scope.activeSessionKey} onChanged={scope.refreshTenants} /></IdentityPage>; break;
+        case 'tenants': page = <IdentityPage session={sessionDisplay} tab="tenants" onNavigate={navigateIdentityTab}><TenantManager token={scope.activeSessionKey} onChanged={scope.refreshTenants} /></IdentityPage>; break;
         case 'credentials': page = <CredentialsPage {...pageProps} />; break;
-        case 'service-credentials': page = <IdentityPage tab="service-credentials" onNavigate={navigateIdentityTab}><ServiceCredentialsPage {...pageProps} /></IdentityPage>; break;
+        case 'service-credentials': page = <IdentityPage session={sessionDisplay} tab="service-credentials" onNavigate={navigateIdentityTab}><ServiceCredentialsPage {...pageProps} /></IdentityPage>; break;
         case 'plugins': page = <PluginsPage {...pageProps} catalog={pluginCatalog.state} reloadCatalog={pluginCatalog.reload} />; break;
         case 'system-settings': page = <>{accessSettings}<SystemSettingsPage {...pageProps} /></>; break;
       }
@@ -350,9 +352,9 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
       return <button id={`operator-tab-${item.domId}`} role="tab" aria-selected={selected} aria-controls={`operator-panel-${item.domId}`} tabIndex={selected ? 0 : -1} key={item.route} className={selected ? 'active' : ''} onClick={() => navigate(item.route)} onKeyDown={(event) => changeRouteByKeyboard(event, item.route)}>{item.route === 'tenants' ? identityCopy(locale).title : item.route === 'proxy-groups' ? transportProxyGroupCopy(locale).pageTitle : t(item.label)}</button>;
     })}</nav>}
     {scope.sessionKey && <div className="console-context">
-      {scope.status.kind === 'ready' && !scope.revalidating && scope.sessionDisplay && <div className="operator-session-display">
-        <b>{scope.sessionDisplay.displayName}</b>
-        <span>{t(scope.sessionDisplay.authorizationScope === 'global' ? 'operator.sessionScopeGlobal' : 'operator.sessionScopeTenant')}</span>
+      {sessionDisplay && <div className="operator-session-display">
+        <b>{sessionDisplay.displayName}</b>
+        <span>{t(sessionDisplay.authorizationScope === 'global' ? 'operator.sessionScopeGlobal' : 'operator.sessionScopeTenant')}</span>
       </div>}
       <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>
     </div>}

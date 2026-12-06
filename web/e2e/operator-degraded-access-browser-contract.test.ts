@@ -81,11 +81,11 @@ test('unified operator login uses the browser session and clears stale token sto
     await page.waitForFunction(() => window.degradedFixture.calls.includes('GET /internal/v1/tenants [-]'));
     assert.equal(await savedCredential(page), null);
     assert.equal(await page.getByRole('textbox', { name: 'Service credential', exact: true }).count(), 0);
-    await page.waitForURL(`http://127.0.0.1:${port}/?view=tenants`);
-    assert.equal(await page.getByRole('link', { name: 'Model routes', exact: true }).getAttribute('href'), '/?view=routes');
+    await page.waitForURL(`http://127.0.0.1:${port}/tenants`);
+    assert.equal(await page.getByRole('link', { name: 'Model routes', exact: true }).getAttribute('href'), '/routes');
     await page.reload();
     await page.locator('.tenant-list').waitFor();
-    assert.equal(page.url(), `http://127.0.0.1:${port}/?view=tenants`);
+    assert.equal(page.url(), `http://127.0.0.1:${port}/tenants`);
     assert.equal(await savedCredential(page), null);
   } finally {
     await browser.close();
@@ -181,7 +181,7 @@ test('unified sign-in requires a click and an unavailable session read offers re
   const { server, browser, page, port } = await openFixture(executablePath);
   try {
     let loginGets = 0;
-    await page.route('**/operator/auth/login', async route => {
+    await page.route(url => url.pathname === '/operator/auth/login', async route => {
       assert.equal(route.request().method(), 'GET');
       assert.equal(new URL(route.request().url()).origin, `http://127.0.0.1:${port}`);
       loginGets += 1;
@@ -191,7 +191,7 @@ test('unified sign-in requires a click and an unavailable session read offers re
     const login = page.getByRole('link', { name: 'Sign in', exact: true });
     await login.waitFor();
     assert.equal(loginGets, 0);
-    assert.equal(await login.getAttribute('href'), '/operator/auth/login');
+    assert.equal(await login.getAttribute('href'), '/operator/auth/login?return_to=%2Ftenants');
     assert.equal(await page.getByText('This account does not have access to the admin center.', { exact: false }).count(), 0, 'anonymous 401 cannot imply an unbound identity');
     await login.click();
     await page.getByRole('heading', { name: 'Synthetic identity sign-in' }).waitFor();

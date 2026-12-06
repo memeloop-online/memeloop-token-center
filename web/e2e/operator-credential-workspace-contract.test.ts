@@ -466,7 +466,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       assert.match(await preview.innerText(), /Research group/);
       assert.match(await preview.innerText(), english ? /Direct grant/ : /直接授权/);
       assert.equal(await preview.getByText(/Team Kimi/).count(), 0, 'a dedicated route and its group must not authorize the other account');
-      assert.equal(await create.getByRole('link', { name: /dedicated route|专用路由/ }).getAttribute('href'), '/operator?view=routes');
+      assert.equal(await create.getByRole('link', { name: /dedicated route|专用路由/ }).getAttribute('href'), '/routes');
       assert.equal(await create.locator('.schema-array').count(), 0, 'routing IDs have one named control each');
       assert.equal(await create.getByText('Unsupported field schema', { exact: false }).count(), 0);
       await create.locator('#root_alias').fill('Created client');

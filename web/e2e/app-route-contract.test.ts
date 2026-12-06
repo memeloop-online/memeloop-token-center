@@ -17,6 +17,8 @@ test('portal and operator expose the complete product route sets', () => {
   assert.deepEqual(operatorRouteKeys, ['overview', 'requests', 'sessions', 'usage', 'generations', 'providers', 'proxy-groups', 'routes', 'pricing', 'tenants', 'credentials', 'service-credentials', 'plugins', 'system-settings']);
 });
 
+configureAppRouting('https://example.test', 'https://example.test');
+
 test('legacy entry URLs resolve to stable defaults and query routes survive refresh', () => {
   assert.deepEqual(readAppLocation(new URL('https://example.test/portal')), { surface: 'portal', route: 'overview' });
   assert.deepEqual(readAppLocation(new URL('https://example.test/operator')), { surface: 'operator', route: 'overview' });
@@ -29,9 +31,9 @@ test('legacy entry URLs resolve to stable defaults and query routes survive refr
 
 test('navigation URLs use exact server document paths and never contain credentials', () => {
   assert.equal(appHref('portal', 'generate'), '/portal?view=generate');
-  assert.equal(appHref('operator', 'pricing'), '/operator?view=pricing');
-  assert.equal(appHref('operator', 'tenants'), '/operator?view=tenants');
-  assert.equal(appHref('operator', 'proxy-groups'), '/operator?view=proxy-groups');
+  assert.equal(appHref('operator', 'pricing'), '/pricing');
+  assert.equal(appHref('operator', 'tenants'), '/tenants');
+  assert.equal(appHref('operator', 'proxy-groups'), '/proxy-groups');
   assert.throws(() => appHref('portal', 'providers'));
   for (const route of portalRouteKeys) assert.doesNotMatch(appHref('portal', route), /token|secret|credential=/i);
   for (const route of operatorRouteKeys) assert.doesNotMatch(appHref('operator', route), /token|secret|credential=/i);
@@ -39,9 +41,9 @@ test('navigation URLs use exact server document paths and never contain credenti
 
 test('proxy group deep links preserve bounded account and tenant context without introducing another route implementation', () => {
   const href = appHref('operator', 'proxy-groups', { accountId: 'account/one', tenant: 'research team' });
-  assert.equal(href, '/operator?view=proxy-groups&account=account%2Fone&tenant=research+team');
+  assert.equal(href, '/proxy-groups?account=account%2Fone&tenant=research+team');
   assert.deepEqual(readAppLocation(new URL(href, 'https://example.test')).context, { accountId: 'account/one', tenant: 'research team' });
-  assert.equal(appHref('operator', 'providers', { accountId: 'account/one', tenant: 'research team' }), '/operator?view=providers');
+  assert.equal(appHref('operator', 'providers', { accountId: 'account/one', tenant: 'research team' }), '/providers');
   assert.equal(readAppLocation(new URL('https://example.test/operator?view=providers&account=account&tenant=tenant')).context, undefined);
   assert.equal(readAppLocation(new URL(`https://example.test/operator?view=proxy-groups&account=${'x'.repeat(201)}&tenant=${'y'.repeat(201)}`)).context, undefined);
 });
@@ -114,6 +116,9 @@ test('the configured operator origin uses canonical slugs and reads legacy query
     configureAppRouting('https://operator.example.test', 'https://portal.example.test');
     assert.deepEqual(readAppLocation(new URL('https://portal.example.test/?view=sessions')), { surface: 'portal', route: 'sessions' });
     assert.equal(appHref('portal', 'sessions'), '/portal?view=sessions');
+    assert.equal(appHref('operator', 'tenants'), '/tenants');
+    assert.equal(operatorLoginHref('tenants'), undefined);
+    assert.equal(readAppLocation(new URL('https://portal.example.test/operator?view=tenants')).surface, 'portal');
     for (const origin of ['https://operator.example.test/path', 'https://operator.example.test/?view=providers', 'https://user@operator.example.test']) {
       assert.throws(() => configureAppRouting(origin, 'https://operator.example.test'));
     }
