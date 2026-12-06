@@ -216,6 +216,30 @@ Then('租户边界和未认证请求在解析正文前生效', async function ()
 When('管理员维护统一上游和模型路由', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const seed = runtime.requireSeed();
+  const bulkQuotaReads = new Set<Promise<void>>();
+  const quotaPaths = new Set([seed.upstreamId, seed.otherUpstreamId].map(id => `/internal/v1/upstreams/${id}/quota`));
+  const trackBulkQuotaRead = (request: Request) => {
+    const url = new URL(request.url());
+    if (request.method() !== 'GET' || url.origin !== baseURL.origin || !quotaPaths.has(url.pathname)
+      || url.searchParams.get('tenant_external_id') !== tenant
+      || url.searchParams.get('fresh') !== 'true' || url.searchParams.get('trigger') !== 'bulk') return;
+    const completed = (async () => {
+      const response = await request.response();
+      assert.ok(response, 'an initiated bulk quota read must return before leaving the account page');
+      assert.equal(response.status(), 200);
+      assert.equal(await response.finished(), null, 'bulk quota response must complete before navigation');
+    })();
+    void completed.catch(() => undefined);
+    bulkQuotaReads.add(completed);
+  };
+  page.on('request', trackBulkQuotaRead);
+  const finishBulkQuotaReads = async () => {
+    while (bulkQuotaReads.size) {
+      const batch = [...bulkQuotaReads];
+      for (const completed of batch) bulkQuotaReads.delete(completed);
+      await Promise.all(batch);
+    }
+  };
   const groupListRequests: string[] = [];
   const trackGroupList = (request: Request) => {
     const url = new URL(request.url());
@@ -235,6 +259,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
     if (await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
   }
   const proxyGroupsLink = page.locator('.app-navigation a[href="/operator?view=proxy-groups"]');
+  await finishBulkQuotaReads();
   await proxyGroupsLink.click();
   const proxyGroups = page.locator('.proxy-groups-page');
   const proxyGroupDenial = proxyGroups.getByRole('alert');
@@ -316,6 +341,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await assertContains(onboarding.getByLabel('服务提供商'), 'OpenAI Codex');
 
   const leaveAuthorization = page.getByRole('dialog', { name: '请确认操作', exact: true });
+  await finishBulkQuotaReads();
   await Promise.all([
     openAppRoute(page, 'operator', 'routes'),
     (async () => {
@@ -326,6 +352,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
     })(),
   ]);
   await assertNoCount(leaveAuthorization);
+  page.off('request', trackBulkQuotaRead);
   page.off('request', trackGroupList);
   assert.deepEqual(groupListRequests, [], 'tenant operator must never probe the global-only group list');
   const routeRow = page.locator('tbody tr').filter({ hasText: model });

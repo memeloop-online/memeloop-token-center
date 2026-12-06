@@ -3,11 +3,11 @@ import { openIndividualAuthorization } from './form-disclosure.support.js';
 import { readFile } from 'node:fs/promises';
 import { Given, Then, When } from '@cucumber/cucumber';
 import type { Locator, Page } from 'playwright';
-import type { RequestView, SelfStats } from '../../src/types.js';
+import type { RequestListResponse, RequestView, SelfStats } from '../../src/types.js';
 import { emptyRequestFilters, requestsPath, statsPath, type RequestFilters } from '../../src/self/requestPaths.js';
 import { baseURL, eventually, generationMockCounts, model, requestJson, runtime, tenant } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
-import { assertWindowedRequestCount, readWindowedTableColumn, revealWindowedTableRow } from '../support/windowed-table.js';
+import { assertWindowedRequestCount, revealWindowedTableRow } from '../support/windowed-table.js';
 import { appPreferenceControls, openAppRoute } from './app-route.support.js';
 import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertGenerationDownload, assertNoCount, assertNoHorizontalOverflow, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, connectOperator, generationTableFor, metric, multimodalObservations, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, requestEventFixture, realtimeReconnectObservations, requireMultimodalObservation, serviceCredentialInput, sseRequestEvent, submitPortalGeneration, uuidPattern, waitForGenerationStatus } from './dogfood.support.js';
 
@@ -50,7 +50,7 @@ async function rejectInvalidSelfCredential(page: Page, action: () => Promise<unk
   assert.equal(await response.finished(), null, 'the invalid credential response must finish before continuing');
 }
 
-async function completeOperatorRequestQuery(page: Page, scopedTenant: string, action: () => Promise<unknown>): Promise<void> {
+async function completeOperatorRequestQuery(page: Page, scopedTenant: string, action: () => Promise<unknown>): Promise<RequestListResponse> {
   // A heading or selected option updates before the replacement query settles.
   // This SSE cursor scenario changes scopes sequentially; request cancellation
   // races are covered separately and must not be mistaken for stream failures.
@@ -70,6 +70,7 @@ async function completeOperatorRequestQuery(page: Page, scopedTenant: string, ac
     10_000,
     'the request query did not leave its loading state',
   );
+  return await response.json() as RequestListResponse;
 }
 
 When('下游用户以中文亮色主题在手机视口打开自助门户', async function (this: DogfoodWorld) {
@@ -885,24 +886,26 @@ When('浏览器模拟实时请求流断线超过五秒并重放最后事件', as
   });
 
   await connectOperator(this, 'dark', runtime.requireSeed().globalServiceCredential, 'visible');
-  await completeOperatorRequestQuery(page, tenant, () => openAppRoute(page, 'operator', 'requests'));
-  for (const event of [baseline, missingOne, missingTwo]) {
-    const table = operatorTrafficPanel(page).locator('.request-table');
-    const row = table.locator('tbody tr[data-window-key]').filter({ hasText: event.model });
-    // Stream delivery and its refresh batch can follow the REST snapshot.
-    // Keep the original eventual-row wait while navigating the logical table.
-    await eventually(async () => {
-      await revealWindowedTableRow(table, row);
-      assert.equal(await row.count(), 1);
-    });
-  }
+  const snapshot = await completeOperatorRequestQuery(page, tenant, () => openAppRoute(page, 'operator', 'requests'));
   await eventually(() => assert.ok(connectionUrls.length >= 3), 15_000, 'realtime stream did not reconnect after the mocked close');
+  const expectedIds = new Set([...snapshot.requests.map(request => request.request_id), baseline.request_id, missingOne.request_id, missingTwo.request_id]);
+  const table = operatorTrafficPanel(page).locator('.request-table');
+  // The third connection acknowledges receipt, while the refresh batch still
+  // owns publication. Traverse only after its three head insertions have landed:
+  // a stable record keeps focus when its numeric row index changes on insertion.
+  const publishedIds = await assertWindowedRequestCount(table, expectedIds.size);
+  assert.deepEqual(new Set(publishedIds), expectedIds);
+  for (const event of [baseline, missingOne, missingTwo]) {
+    const row = table.locator('tbody tr[data-window-key]').filter({ hasText: event.model });
+    await revealWindowedTableRow(table, row);
+    assert.equal(await row.count(), 1);
+  }
 
   realtimeReconnectObservations.set(this, {
     connectionUrls,
     disconnectedForMs: secondDeliveredAt - firstClosedAt,
     finalCursorId: missingTwo.event_id,
-    finalRowCount: (await readWindowedTableColumn(operatorTrafficPanel(page).locator('.request-table'), '.request-id-control.compact code')).length,
+    finalRowCount: publishedIds.length,
   });
 });
 
