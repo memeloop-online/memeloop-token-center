@@ -1357,6 +1357,13 @@ impl Database {
 
         let mut transaction = self.begin_write_transaction().await?;
         let result: Result<bool, ConversationContentError> = async {
+        if self.can_drain_deferred_terminal_events()
+            && !super::terminal_projection::try_fence_operational_events_in_transaction(
+                &mut transaction, &request_id.to_string(),
+            ).await?
+        {
+            return Ok(false);
+        }
         if !super::super::projection_lock::try_lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await? {
             return Err(ConversationContentError::ProjectionBusy);
         }
@@ -1566,14 +1573,17 @@ impl Database {
         }
         sqlx::query("DELETE FROM conversation_semantic_payloads WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3")
             .bind(request_id.to_string()).bind(tenant_id.to_string()).bind(key_id.to_string()).execute(&mut *transaction).await?;
-        emit_conversation_projected_event_in_transaction(
+        if !emit_conversation_projected_event_in_transaction(
             &mut transaction,
             request_id,
             tenant_id,
             key_id,
             !self.legacy163_mode()?,
+            self.can_drain_deferred_terminal_events(),
         )
-        .await?;
+        .await? {
+            return Ok(false);
+        }
         Ok(true)
         }.await;
         match result {
@@ -2578,7 +2588,8 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     tenant_id: Uuid,
     key_id: Uuid,
     started_marker: bool,
-) -> Result<(), AppError> {
+    defer_on_cursor_contention: bool,
+) -> Result<bool, AppError> {
     // Take the cursor timestamp only after semantic materialization and the
     // outbox acknowledgement have succeeded. Reusing the projector's lease
     // timestamp would let a live cursor advance past this still-uncommitted
@@ -2630,6 +2641,11 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         ),
         None => None,
     };
+    if defer_on_cursor_contention
+        && !super::lifecycle::try_request_event_cursor(transaction).await?
+    {
+        return Ok(false);
+    }
     let (_, inserted) = crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
         transaction,
         pending_started,
@@ -2644,7 +2660,7 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         ));
     }
 
-    Ok(())
+    Ok(true)
 }
 
 async fn lock_conversation_references_in_transaction(

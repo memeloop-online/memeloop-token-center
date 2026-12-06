@@ -200,6 +200,32 @@ impl Database {
             .map_err(|_| drift("concurrent schema verification; retry initialization"))
     }
 
+    /// Consumer readiness is established independently of producer activation.
+    /// It covers drain, ordering against projections and history transitions.
+    pub(crate) fn can_drain_deferred_terminal_events(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.deferred_operational_events_test.0
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    /// Keep old synchronous producers until every publisher can drain and
+    /// fence deferred events. A local schema check alone cannot attest that.
+    pub(crate) fn should_defer_terminal_events(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.can_drain_deferred_terminal_events() && self.deferred_operational_events_test.1
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn legacy163_mode(&self) -> Result<bool, sqlx::Error> {
         self.schema_track
             .get()
