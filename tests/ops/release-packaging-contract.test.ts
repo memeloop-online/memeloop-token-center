@@ -261,7 +261,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
     assert.ok(condition, 'a guarded job must have a condition');
     // These fixture expressions use GitHub's common boolean/equality subset.
     // Bracket access preserves hyphenated GitHub job identifiers in JavaScript.
-    return runInNewContext(condition.replace(/needs\.([\w-]+)/g, 'needs["$1"]'), {
+    return runInNewContext(condition.replace(/needs\.([\w-]+)/g, 'needs["$1"]').replace(/steps\.([\w-]+)/g, 'steps["$1"]'), {
       github, needs, steps, always: () => true, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
     }) === true;
   };
