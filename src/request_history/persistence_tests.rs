@@ -251,13 +251,37 @@ async fn request_history_real_services_acceptance() {
     isolated
         .query_pairs_mut()
         .append_pair("options", &format!("-csearch_path={schema}"));
-    let database = Database::connect(isolated.as_str()).await.unwrap();
+    // A schema does not isolate activation's database-wide transaction cohort.
+    // Keep an unrelated transaction in the original service database throughout
+    // the full acceptance below, after proving the old schema fixture rejects it.
+    let shared = Database::connect(isolated.as_str()).await.unwrap();
+    shared.migrate().await.unwrap();
+    let mut unrelated = admin.begin().await.unwrap();
+    sqlx::query("SET LOCAL search_path=pg_catalog")
+        .execute(&mut *unrelated)
+        .await
+        .unwrap();
+    shared.history_start().await.unwrap();
+    assert!(!shared.history_capture_horizon_ready().await.unwrap());
+    assert!(matches!(
+        shared.history_backfill_page(1).await,
+        Err(HistoryError::Changed)
+    ));
+    shared.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+    let database = Database::connect(fixture.url()).await.unwrap();
     database.migrate().await.unwrap();
     database.history_start().await.unwrap();
     let (key, request_id, credential) = seed(&database).await;
-    let state = crate::AppState::initialize(crate::config::Config::for_test(isolated.to_string()))
-        .await
-        .unwrap();
+    let state =
+        crate::AppState::initialize(crate::config::Config::for_test(fixture.url().to_owned()))
+            .await
+            .unwrap();
     let client = ClickHouse::new(
         database
             .http_clients
@@ -977,10 +1001,9 @@ async fn request_history_real_services_acceptance() {
         .unwrap();
     database.close().await;
     state.db.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture.cleanup().await;
+    unrelated.rollback().await.unwrap();
+    admin.close().await;
 }
 
 #[tokio::test]
