@@ -83,7 +83,7 @@ Then('the canonical operator links survive legacy migration, reload, and browser
   await identity.getByText('synthetic-stable-operator-group-id', { exact: true }).waitFor();
   await identity.getByText('No roles', { exact: true }).waitFor();
   for (const label of ['Statistics and requests', 'Credentials and credits', 'Platform configuration', 'System and operations']) {
-    await identity.getByText(label, { exact: true }).waitFor();
+    await identity.getByRole('heading', { name: label, level: 4, exact: true }).waitFor();
   }
   assert.equal(await identity.getByText('Not provided by the identity provider', { exact: true }).count(), 0);
   assert.equal(await identity.getByText('Manage service credentials', { exact: true }).count(), 0);

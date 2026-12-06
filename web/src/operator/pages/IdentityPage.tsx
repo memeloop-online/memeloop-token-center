@@ -47,10 +47,10 @@ function SessionDetails({ session, headingId, locale }: {
           : <ul>{serviceCredentialScopeGroups.map((group) => {
             const scopes = group.scopes.filter(scope => granted.has(scope.value));
             return scopes.length > 0 && <li key={group.id}>
-              {zh ? group.title : group.titleEn}
+              <h4>{zh ? group.title : group.titleEn}</h4>
               <ul>{scopes.map((scope) => <li key={scope.value}>{zh ? scope.label : scope.labelEn}</li>)}</ul>
             </li>;
-          })}{otherScopes.length > 0 && <li>{copy.otherScopes}<ul>{otherScopes.map(scope => <li key={scope}>{scope}</li>)}</ul></li>}</ul>}
+          })}{otherScopes.length > 0 && <li><h4>{copy.otherScopes}</h4><ul>{otherScopes.map(scope => <li key={scope}>{scope}</li>)}</ul></li>}</ul>}
       </dd>
     </dl>
   </section>;
