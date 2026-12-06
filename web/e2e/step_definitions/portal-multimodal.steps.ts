@@ -3,10 +3,11 @@ import { openIndividualAuthorization } from './form-disclosure.support.js';
 import { readFile } from 'node:fs/promises';
 import { Given, Then, When } from '@cucumber/cucumber';
 import type { Locator, Page } from 'playwright';
-import type { RequestView, SelfStats } from '../../src/types.js';
+import type { RequestListResponse, RequestView, SelfStats } from '../../src/types.js';
 import { emptyRequestFilters, requestsPath, statsPath, type RequestFilters } from '../../src/self/requestPaths.js';
 import { baseURL, eventually, generationMockCounts, model, requestJson, runtime, tenant } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
+import { assertWindowedRequestCount, revealWindowedTableRow } from '../support/windowed-table.js';
 import { appPreferenceControls, openAppRoute } from './app-route.support.js';
 import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertGenerationDownload, assertNoCount, assertNoHorizontalOverflow, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, connectOperator, generationTableFor, metric, multimodalObservations, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, requestEventFixture, realtimeReconnectObservations, requireMultimodalObservation, serviceCredentialInput, sseRequestEvent, submitPortalGeneration, uuidPattern, waitForGenerationStatus } from './dogfood.support.js';
 
@@ -49,7 +50,7 @@ async function rejectInvalidSelfCredential(page: Page, action: () => Promise<unk
   assert.equal(await response.finished(), null, 'the invalid credential response must finish before continuing');
 }
 
-async function completeOperatorRequestQuery(page: Page, scopedTenant: string, action: () => Promise<unknown>): Promise<void> {
+async function completeOperatorRequestQuery(page: Page, scopedTenant: string, action: () => Promise<unknown>): Promise<RequestListResponse> {
   // A heading or selected option updates before the replacement query settles.
   // This SSE cursor scenario changes scopes sequentially; request cancellation
   // races are covered separately and must not be mistaken for stream failures.
@@ -69,6 +70,7 @@ async function completeOperatorRequestQuery(page: Page, scopedTenant: string, ac
     10_000,
     'the request query did not leave its loading state',
   );
+  return await response.json() as RequestListResponse;
 }
 
 When('下游用户以中文亮色主题在手机视口打开自助门户', async function (this: DogfoodWorld) {
@@ -89,7 +91,7 @@ Then('自助门户显示自己的 51 条请求和分页统计', async function (
   await assertExactText(metric(page, '本地结算'), '—');
   await assertVisible(page.getByRole('heading', { name: 'Browser E2E credential', exact: true }));
   await assertVisible(page.getByText(model, { exact: true }).first());
-  await assertCount(page.locator('.self-history tbody tr'), 5);
+  await assertWindowedRequestCount(page.locator('.self-history .request-table'), 5);
 
   await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
   await assertAttribute(page.locator('html'), 'lang', 'en');
@@ -116,7 +118,8 @@ Then('自助门户显示自己的余额、速率、并发和预算快照', async
 When('下游用户筛选失败请求并打开详情', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const seed = runtime.requireSeed();
-  await openAppRoute(page, 'portal', 'requests');
+  await completeSelfRequestQuery(page, emptyRequestFilters,
+    () => openAppRoute(page, 'portal', 'requests'));
   const filters = page.locator('.self-request-filter-panel');
   await filters.getByRole('button', { name: '高级筛选' }).click();
   await filters.getByLabel('上游 ID').fill(seed.upstreamId);
@@ -138,7 +141,7 @@ When('下游用户筛选失败请求并打开详情', async function (this: Dogf
   assert.equal(priced.requests.length, 50);
   assert.ok(priced.requests.every((request) => request.status_code === 200 && request.cost !== null));
   await assertExactText(metric(page, '总请求'), '50');
-  await assertCount(page.locator('.self-history tbody tr'), 50);
+  assert.deepEqual(await assertWindowedRequestCount(page.locator('.self-history .request-table'), 50), priced.requests.map(request => request.request_id));
   await assertNoCount(page.getByRole('button', { name: '按 http_429 筛选请求' }));
   await filters.getByLabel('最低费用').fill('');
   await filters.getByLabel('最高费用').fill('');
@@ -154,7 +157,7 @@ When('下游用户筛选失败请求并打开详情', async function (this: Dogf
   assert.deepEqual(unpriced.stats.summary.costs, [],
     'partial known USD cost must not be presented as the complete USD total');
   await assertExactText(metric(page, '总请求'), '51');
-  await assertCount(page.locator('.self-history tbody tr'), 50);
+  assert.deepEqual(await assertWindowedRequestCount(page.locator('.self-history .request-table'), 50), unpriced.requests.map(request => request.request_id));
   const rejected = await completeSelfRequestQuery(page, {
     ...emptyRequestFilters,
     status: 'error',
@@ -170,7 +173,7 @@ When('下游用户筛选失败请求并打开详情', async function (this: Dogf
   assert.ok(!priced.requests.some((request) => request.request_id === rejected.requests[0].request_id));
   await assertValue(filters.getByLabel('状态'), 'error');
   await assertValue(filters.getByLabel('错误码'), 'http_429');
-  await assertCount(page.locator('.self-history tbody tr'), 1);
+  assert.deepEqual(await assertWindowedRequestCount(page.locator('.self-history .request-table'), 1), rejected.requests.map(request => request.request_id));
   await assertContains(page.locator('.self-history tbody'), '429');
   await assertContains(page.locator('.self-history tbody'), '已记录原因: 上游服务在响应开始时返回了错误状态');
   assert.doesNotMatch(await page.locator('.self-history tbody').innerText(), /http_429/);
@@ -187,9 +190,9 @@ Then('只能看到自己的错误正文且清除筛选后可加载完整历史',
   const filters = page.locator('.self-request-filter-panel');
   await completeSelfRequestQuery(page, emptyRequestFilters,
     () => filters.getByRole('button', { name: '清除筛选', exact: true }).click());
-  await assertCount(page.locator('.self-history tbody tr'), 50);
+  await assertWindowedRequestCount(page.locator('.self-history .request-table'), 50);
   await page.getByRole('button', { name: '加载更早请求', exact: true }).click();
-  await assertCount(page.locator('.self-history tbody tr'), 51);
+  await assertWindowedRequestCount(page.locator('.self-history .request-table'), 51);
   await assertNoCount(page.locator('.notice.error'));
   await assertAttribute(page.locator('html'), 'data-theme', 'light');
   await assertNoHorizontalOverflow(page);
@@ -212,6 +215,12 @@ Then('下游凭据不能读取管理资源或选择另一个凭据身份', async
 
 When('下游用户输入无效凭据并切换英文', async function (this: DogfoodWorld) {
   const page = this.requirePage();
+  // This scenario tests invalid credentials, not cancellation of a live poll.
+  // Stop future ticks through the real control, then let an existing read settle.
+  const refresh = page.locator('.self-request-refresh');
+  await refresh.getByRole('slider').press('Home');
+  await assertAttribute(refresh.locator('[data-refresh-state]'), 'data-refresh-state', 'manual');
+  await eventually(async () => assert.equal(await refresh.getByRole('button', { name: '刷新', exact: true }).isEnabled(), true));
   await page.getByRole('button', { name: '清空凭据', exact: true }).click();
   await clientCredentialInput(page).fill('invalid-browser-test-credential');
   await rejectInvalidSelfCredential(page,
@@ -877,17 +886,26 @@ When('浏览器模拟实时请求流断线超过五秒并重放最后事件', as
   });
 
   await connectOperator(this, 'dark', runtime.requireSeed().globalServiceCredential, 'visible');
-  await completeOperatorRequestQuery(page, tenant, () => openAppRoute(page, 'operator', 'requests'));
-  await assertCount(operatorTrafficPanel(page).locator('tbody tr').filter({ hasText: baseline.model }), 1);
-  await assertCount(operatorTrafficPanel(page).locator('tbody tr').filter({ hasText: missingOne.model }), 1);
-  await assertCount(operatorTrafficPanel(page).locator('tbody tr').filter({ hasText: missingTwo.model }), 1);
+  const snapshot = await completeOperatorRequestQuery(page, tenant, () => openAppRoute(page, 'operator', 'requests'));
   await eventually(() => assert.ok(connectionUrls.length >= 3), 15_000, 'realtime stream did not reconnect after the mocked close');
+  const expectedIds = new Set([...snapshot.requests.map(request => request.request_id), baseline.request_id, missingOne.request_id, missingTwo.request_id]);
+  const table = operatorTrafficPanel(page).locator('.request-table');
+  // The third connection acknowledges receipt, while the refresh batch still
+  // owns publication. Traverse only after its three head insertions have landed:
+  // a stable record keeps focus when its numeric row index changes on insertion.
+  const publishedIds = await assertWindowedRequestCount(table, expectedIds.size);
+  assert.deepEqual(new Set(publishedIds), expectedIds);
+  for (const event of [baseline, missingOne, missingTwo]) {
+    const row = table.locator('tbody tr[data-window-key]').filter({ hasText: event.model });
+    await revealWindowedTableRow(table, row);
+    assert.equal(await row.count(), 1);
+  }
 
   realtimeReconnectObservations.set(this, {
     connectionUrls,
     disconnectedForMs: secondDeliveredAt - firstClosedAt,
     finalCursorId: missingTwo.event_id,
-    finalRowCount: await operatorTrafficPanel(page).locator('tbody tr').count(),
+    finalRowCount: publishedIds.length,
   });
 });
 
@@ -905,8 +923,9 @@ Then('控制台使用双游标只补齐缺失请求且正常关闭和切页均�
   assert.ok(Number.isSafeInteger(Number(caughtUpReconnect.searchParams.get('after_event_at'))));
 
   assert.ok(observation.finalRowCount >= 3, 'the caught-up request table must contain all mocked events');
-  await assertCount(operatorTrafficPanel(page).locator('tbody tr'), observation.finalRowCount);
+  await assertWindowedRequestCount(operatorTrafficPanel(page).locator('.request-table'), observation.finalRowCount);
   for (const eventModel of ['browser-sse-baseline', 'browser-sse-missing-one', 'browser-sse-missing-two']) {
+    await revealWindowedTableRow(operatorTrafficPanel(page).locator('.request-table'), operatorTrafficPanel(page).locator('tbody tr[data-window-key]').filter({ hasText: eventModel }));
     await assertCount(operatorTrafficPanel(page).locator('tbody tr').filter({ hasText: eventModel }), 1);
   }
   await assertNoCount(page.locator('.notice.error'));
@@ -923,7 +942,7 @@ Then('控制台使用双游标只补齐缺失请求且正常关闭和切页均�
   assert.equal(afterAbort.searchParams.get('after_event_id'), observation.finalCursorId);
   assert.equal(afterAbort.searchParams.get('after_event_at'), caughtUpReconnect.searchParams.get('after_event_at'), 'switching pages preserves both parts of the last accepted stream cursor');
   await assertNoCount(page.locator('.notice.error'));
-  await assertCount(operatorTrafficPanel(page).locator('tbody tr'), observation.finalRowCount);
+  await assertWindowedRequestCount(operatorTrafficPanel(page).locator('.request-table'), observation.finalRowCount);
 
   const requestPanel = operatorTrafficPanel(page);
   const builder = requestPanel.locator('.typed-filter-builder');

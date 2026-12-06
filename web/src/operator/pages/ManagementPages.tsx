@@ -1,3 +1,4 @@
+import { ModelRouteTable } from '../ModelRouteTable';
 import { ClientCredentialValueEditor } from '../ClientCredentialValueEditor';
 import { HealthProbeSettings } from '../HealthProbeSettings';
 import { useConfirmDialog } from '../../useConfirmDialog';
@@ -66,7 +67,6 @@ import { credentialCreatePrincipal } from '../credentialCreatePrincipal';
 import { credentialAliasReady, credentialEditOperations, type CredentialEditSection } from '../credentialEditPlan';
 import { serviceCredentialCreatePayload, serviceCredentialScopeGroups, serviceCredentialScopeSummary, serviceCredentialStatisticsGroupId, serviceCredentialStatisticsScopes, serviceCredentialUpdatePlan } from '../serviceCredentialScopes';
 import { CredentialRouteAuthorization } from '../CredentialRouteAuthorization';
-import { RouteListSource } from '../RouteListSource';
 import { credentialRouteOptions } from '../credentialRouteOptions';
 import { Button, Checkbox, Combobox, Field, Input, Option, Select, DetailTooltip, Disclosure, FormSection, LoadingProgress, LoadingState } from '../../design-system';
 import { JourneyDisclosure as AdvancedFormSection } from '../JourneyDisclosure';
@@ -1412,8 +1412,9 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     void load();
     return () => { loadAbort.current?.abort(); credentialLoadAbort.current?.abort(); };
   }, [token, tenant, writeTenant]);
-  const searchedRoutes = routes.filter(route => `${route.public_model} ${route.upstream_model}`.toLocaleLowerCase(locale).includes(modelSearch.trim().toLocaleLowerCase(locale)));
+  const searchedRoutes = useMemo(() => routes.filter(route => `${route.public_model} ${route.upstream_model}`.toLocaleLowerCase(locale).includes(modelSearch.trim().toLocaleLowerCase(locale))), [routes, modelSearch, locale]);
   const statusFilter = useResourceListStatusFilter('model-routes', tenant, searchedRoutes, (route) => route.enabled);
+
   useEffect(() => {
     if (focusRouteId && routes.some((route) => route.id === focusRouteId && !route.enabled) && !statusFilter.showInactive) {
       statusFilter.setSelection('all');
@@ -1426,7 +1427,9 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     row?.scrollIntoView({ block: 'center' });
     if (row) focusedRoute.current = focusRouteId;
   }, [focusRouteId, statusFilter.values]);
-  const scopedUpstreams = upstreams.filter((value) => !value.tenant_external_id || value.tenant_external_id === writeTenant);
+  const scopedUpstreams = useMemo(() => upstreams.filter(value => !value.tenant_external_id || value.tenant_external_id === writeTenant), [upstreams, writeTenant]);
+  const manageableRoutes = useMemo(() => routes.filter(route => Boolean(writeTenant) && route.tenant_external_id === writeTenant), [routes, writeTenant]);
+  const groupRouteOptions = useMemo(() => credentialRouteOptions(manageableRoutes, scopedUpstreams, providers, locale), [manageableRoutes, scopedUpstreams, providers, locale]);
   const canManage = (route: ModelRouteView) => Boolean(writeTenant) && route.tenant_external_id === writeTenant;
   const canSubmit = (draft: RouteDraft, catalogValid: boolean) => {
     const included = providerGroups.groups.filter((group) => draft.included_provider_group_ids.includes(group.id)).flatMap((group) => group.member_ids);
@@ -1510,11 +1513,13 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
   };
   return <>{confirmationDialog}<WriteScopeNotice tenant={writeTenant} /><section className="routing-group-managers">
     <GroupManager kind="provider" token={token} tenant={writeTenant} groups={providerGroups.groups} resources={scopedUpstreams.map((value) => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} onChanged={providerGroups.load} />
-    <GroupManager kind="route" token={token} tenant={writeTenant} groups={routeGroups.groups} accounts={scopedUpstreams.map(value => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} routes={routes.filter(canManage)} providerGroups={providerGroups.groups} resources={credentialRouteOptions(routes.filter(canManage), scopedUpstreams, providers, locale)} onChanged={async () => { await Promise.all([routeGroups.load(), load()]); }} />
+    <GroupManager kind="route" token={token} tenant={writeTenant} groups={routeGroups.groups} accounts={scopedUpstreams.map(value => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} routes={manageableRoutes} providerGroups={providerGroups.groups} resources={groupRouteOptions} onChanged={async () => { await Promise.all([routeGroups.load(), load()]); }} />
   </section>
   <Field label={t('routes.searchModels')}><Input value={modelSearch} onChange={(_, data) => setModelSearch(data.value)} /></Field>
   <section className="management-layout">
-    <article className="panel"><div className="panel-title"><div><h2>{t('routes.title')}</h2><p className="muted">{t('routes.description')}</p></div><ResourceListStatusFilterControl filter={statusFilter} inactiveLabel={t('resourceList.inactive')} /></div>{error && <div className="notice error" role="alert">{error}</div>}{providerGroups.error && <div className="notice error" role="alert">{providerGroups.error}</div>}{routeGroups.error && <div className="notice error" role="alert">{routeGroups.error}</div>}{credentialError && <div className="notice error" role="alert">{credentialError}</div>}{message && <div ref={successNotice} tabIndex={-1} className="notice success" role="status">{message}</div>}<div className="table-scroll"><table className="model-route-list"><thead><tr>{!tenant && <th>{t('credentials.tenant')}</th>}<th>{t('routes.publicModel')}</th><th>{t('routes.upstream')}</th><th>{t('routes.groups')}</th><th>{t('routes.upstreamModel')}</th><th>{t('routes.protocol')}</th><th>{t('routes.priority')}</th><th>{t('request.status')}</th><th>{t('routes.actions')}</th></tr></thead><tbody>{statusFilter.values.map((route) => <tr key={route.id} tabIndex={focusRouteId === route.id ? -1 : undefined} data-route-id={route.id} className={focusRouteId === route.id ? 'route-focus' : undefined}>{!tenant && <td><code>{tenantDisplayName(route.tenant_external_id ?? '—', locale)}</code></td>}<td><code className="route-model-name">{route.public_model}</code></td><td><RouteListSource route={route} groups={providerGroups.groups} accounts={upstreams} providers={providers} /></td><td><div className="table-chip-list">{(route.route_group_ids ?? []).map((id) => <span key={id}>{routeGroups.groups.find((value) => value.id === id)?.name ?? id}</span>)}</div></td><td><code className="route-model-name">{route.upstream_model}</code></td><td>{route.protocol}</td><td>{formatNumber(route.priority, locale)}</td><td><span className={`status ${route.enabled ? 'ok' : 'pending'}`}>{route.enabled ? t('common.enabled') : t('common.disabled')}</span></td><td><div className="row-actions"><button type="button" className="secondary" disabled={busy === route.id || !canManage(route)} onClick={() => beginEdit(route)}>{t('routes.edit')}</button><button type="button" className="secondary" disabled={busy === route.id || !canManage(route)} onClick={() => void setEnabled(route, !route.enabled)}>{route.enabled ? t('routes.disable') : t('routes.enable')}</button><button type="button" className="danger" title={route.enabled ? t('routes.disableBeforeDelete') : undefined} disabled={busy === route.id || !canManage(route) || route.enabled} onClick={() => void remove(route)}>{t('routes.archive')}</button>{renderModelRouteActions?.(route)}</div></td></tr>)}</tbody></table>{statusFilter.values.length === 0 && <ResourceListStatusEmpty totalCount={statusFilter.totalCount} normalLabel={t('common.enabled')} empty={t(modelSearch.trim() ? 'routes.noModelMatches' : 'routes.empty')} />}</div>
+    <article className="panel"><div className="panel-title"><div><h2>{t('routes.title')}</h2><p className="muted">{t('routes.description')}</p></div><ResourceListStatusFilterControl filter={statusFilter} inactiveLabel={t('resourceList.inactive')} /></div>{error && <div className="notice error" role="alert">{error}</div>}{providerGroups.error && <div className="notice error" role="alert">{providerGroups.error}</div>}{routeGroups.error && <div className="notice error" role="alert">{routeGroups.error}</div>}{credentialError && <div className="notice error" role="alert">{credentialError}</div>}{message && <div ref={successNotice} tabIndex={-1} className="notice success" role="status">{message}</div>}<ModelRouteTable routes={statusFilter.values} tenant={tenant} upstreams={upstreams} providers={providers} providerGroups={providerGroups.groups} routeGroups={routeGroups.groups}
+      focusRouteId={focusRouteId} busy={busy} canManage={canManage} onEdit={beginEdit} onToggle={(route, enabled) => void setEnabled(route, enabled)} onArchive={route => void remove(route)} actions={renderModelRouteActions} />
+    {statusFilter.values.length === 0 && <ResourceListStatusEmpty totalCount={statusFilter.totalCount} normalLabel={t('common.enabled')} empty={t(modelSearch.trim() ? 'routes.noModelMatches' : 'routes.empty')} />}
     </article>
     <CreateJourney title={editing ? t('routes.editTitle', { model: editing.public_model }) : t('routes.createTitle')} description={t('routes.description')} open={workspaceOpen} busy={Boolean(busy)} onOpenChange={(open) => { setWorkspaceOpen(open); if (!open) setEditing(undefined); }} onOpen={() => { setCredentialsRequested(true); setMessage(''); }}>
       {message && workspaceOpen && <div className="notice success" role="status">{message}</div>}

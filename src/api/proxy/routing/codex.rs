@@ -273,6 +273,7 @@ pub(super) async fn send_proxy_route(
         };
         if !response.status().is_success() {
             return Ok(ProxyRouteResponse {
+                admission_authority: None,
                 preoutput_quota: None,
                 codex_transient_bad_request,
                 egress_selection,
@@ -302,6 +303,7 @@ pub(super) async fn send_proxy_route(
                     (response, None)
                 };
                 return Ok(ProxyRouteResponse {
+                    admission_authority: None,
                     preoutput_quota,
                     codex_transient_bad_request: false,
                     egress_selection,

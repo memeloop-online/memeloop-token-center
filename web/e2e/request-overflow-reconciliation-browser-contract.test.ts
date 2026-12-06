@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { revealWindowedTableRow } from './support/windowed-table.js';
 import { chromium } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
 import { createServer } from 'vite';
@@ -95,6 +96,7 @@ test('Requests keeps realtime events flowing while overflow reconciliation coale
     await page.clock.fastForward(1);
     assert.equal(await page.evaluate(() => window.requestQueryReads), 5);
     await page.getByRole('button', { name: 'Load older requests', exact: true }).click();
+    await revealWindowedTableRow(page.locator('.request-table'), model('older-page'));
     await model('older-page').waitFor();
     assert.equal(await page.evaluate(() => window.requestQueryReads), 6);
     assert.deepEqual(await page.evaluate(() => window.requestQueryKinds), ['first', 'first', 'first', 'first', 'first', 'older']);
@@ -104,7 +106,9 @@ test('Requests keeps realtime events flowing while overflow reconciliation coale
     assert.deepEqual(await page.evaluate(() => window.requestQueryKinds), ['first', 'first', 'first', 'first', 'first', 'older', 'first'],
       'the interrupted sticky overflow is restored as a first-page query after pagination');
     await page.evaluate(() => window.resolveNextRequestQuery('post-pagination-reconcile'));
+    await revealWindowedTableRow(page.locator('.request-table'), model('post-pagination-reconcile'));
     await model('post-pagination-reconcile').waitFor();
+    await revealWindowedTableRow(page.locator('.request-table'), model('older-page'));
     await model('older-page').waitFor();
   } finally {
     await browser.close();

@@ -131,10 +131,41 @@ pub(in crate::api::proxy) async fn with_native_kimi_mock_target<F: std::future::
     NATIVE_KIMI_MOCK_TARGET.scope(target, future).await
 }
 
+#[cfg(test)]
+pub(in crate::api::proxy) async fn with_direct_deepseek_mock_target<F: std::future::Future>(
+    target: String,
+    future: F,
+) -> F::Output {
+    let url = url::Url::parse(&target).unwrap();
+    assert!(
+        url.host_str()
+            .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback())
+    );
+    NATIVE_KIMI_MOCK_TARGET.scope(target, future).await
+}
+
+#[cfg(test)]
+fn declared_deepseek_url(route: &PreparedProxyRoute) -> Option<url::Url> {
+    let url = url::Url::parse(&network::upstream_api_url(
+        &route.route.base_url,
+        route.upstream_path,
+    ))
+    .ok()?;
+    super::capacity::SupplierAdmissionAuthority::from_urls(
+        &route.route.driver,
+        route.route.credential.auth_kind(),
+        &url,
+        &url,
+    )?;
+    Some(url)
+}
+
 fn transport_base_url(route: &PreparedProxyRoute) -> String {
     #[cfg(test)]
-    if route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
-        && route.route.base_url == crate::oauth::managed::kimi::BASE_URL
+    if ((route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
+        && route.route.base_url == crate::oauth::managed::kimi::BASE_URL)
+        || declared_deepseek_url(route).is_some())
         && let Ok(target) = NATIVE_KIMI_MOCK_TARGET.try_with(Clone::clone)
     {
         return target;
@@ -316,42 +347,50 @@ where
             "upstream send failed before response headers"
         );
     };
-    let upstream_result = async {
-        let (client, request) = request.build_split();
-        let mut request = request?;
-        request_body.attach(&mut request);
-        egress_recorder = super::codex::egress::AttemptRecorder::begin_http(
-            state,
-            &route.route,
-            request_id,
-            outbound_attempt,
-            selected,
-            request_body,
-        );
-        IndependentProbeTarget::dispatched(&route.route);
-        let account_bearer =
-            super::oauth_rejection::uses_account_bearer(request.headers(), &route.route.credential);
-        let send_observation = proxy_diagnostics::UpstreamSend::start(
-            proxy_diagnostics::Context::for_request(request_id),
-            outbound_attempt,
-            1,
-        );
-        let response = client.execute(request).await.inspect_err(|error| {
-            observe_error(Some(error));
-        })?;
-        send_observation.headers_available(response.status().as_u16());
-        super::oauth_rejection::observe(
-            state,
-            route.route.account_id,
-            route.route.credential_generation,
-            response.status(),
-            account_bearer,
-        )
-        .await;
-        IndependentProbeTarget::response(response.status());
-        Ok(response)
+    let (client, prepared) = request.build_split();
+    let upstream_result = match prepared {
+        Err(error) => Err(error),
+        Ok(mut request) => {
+            request_body.attach(&mut request);
+            egress_recorder = super::codex::egress::AttemptRecorder::begin_http(
+                state,
+                &route.route,
+                request_id,
+                outbound_attempt,
+                selected,
+                request_body,
+            );
+            IndependentProbeTarget::dispatched(&route.route);
+            let account_bearer = super::oauth_rejection::uses_account_bearer(
+                request.headers(),
+                &route.route.credential,
+            );
+            let send_observation = proxy_diagnostics::UpstreamSend::start(
+                proxy_diagnostics::Context::for_request(request_id),
+                outbound_attempt,
+                1,
+            );
+            match client.execute(request).await {
+                Err(error) => {
+                    observe_error(Some(&error));
+                    Err(error)
+                }
+                Ok(response) => {
+                    send_observation.headers_available(response.status().as_u16());
+                    super::oauth_rejection::observe(
+                        state,
+                        route.route.account_id,
+                        route.route.credential_generation,
+                        response.status(),
+                        account_bearer,
+                    )
+                    .await;
+                    IndependentProbeTarget::response(response.status());
+                    Ok(response)
+                }
+            }
+        }
     }
-    .await
     .map_err(classify_reqwest_send_error);
     state.metrics.observe_upstream(
         &route.route.driver,
@@ -361,6 +400,31 @@ where
     );
     match upstream_result {
         Ok(response) => {
+            let sent = url::Url::parse(&network::upstream_api_url(
+                &transport_base_url(route),
+                route.upstream_path,
+            ))
+            .ok();
+            let admission_authority = sent.as_ref().and_then(|sent| {
+                #[cfg(test)]
+                if NATIVE_KIMI_MOCK_TARGET.try_with(|_| ()).is_ok()
+                    && sent == response.url()
+                    && let Some(declared) = declared_deepseek_url(route)
+                {
+                    return super::capacity::SupplierAdmissionAuthority::from_urls(
+                        &route.route.driver,
+                        route.route.credential.auth_kind(),
+                        &declared,
+                        &declared,
+                    );
+                }
+                super::capacity::SupplierAdmissionAuthority::from_urls(
+                    &route.route.driver,
+                    route.route.credential.auth_kind(),
+                    sent,
+                    response.url(),
+                )
+            });
             let (response, egress_selection) = super::codex::egress::observe_response(
                 UpstreamResponse::Reqwest(response),
                 egress_recorder,
@@ -413,6 +477,7 @@ where
                 response
             };
             Ok(ProxyRouteResponse {
+                admission_authority,
                 codex_transient_bad_request: false,
                 preoutput_quota,
                 egress_selection,
@@ -1585,9 +1650,10 @@ mod tests {
         assert_eq!(diagnostic.transport_revision, 42);
         assert_eq!(diagnostic.failure_kind, "preparation");
         assert_eq!(diagnostic.failure_stage, "destination_rejected");
+        // The queue accepts both the diagnostic and the terminal probe completion.
         assert!(
             state.routing_persistence.render_routing().contains(
-                "memeloop_token_center_routing_persistence_total{outcome=\"accepted\"} 1\n"
+                "memeloop_token_center_routing_persistence_total{outcome=\"accepted\"} 2\n"
             )
         );
         pool.close().await;

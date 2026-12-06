@@ -6,7 +6,8 @@ import { capacityPolicy } from './capacity-policy.ts';
 import { boundedJobs, preparedResources } from './hard-capacity.ts';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true', 'Run automated backup contracts only in GitHub Actions');
-const image = 'ghcr.io/cloudnative-pg/postgresql:17.5';
+import { cnpgIndex, fixtureImage } from '../../../scripts/ci/fixture-image.ts';
+const image = await fixtureImage(cnpgIndex);
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const docker = (args: string[], input?: string) => execFileSync('docker', args, { input, encoding: 'utf8', timeout: 30_000 });
 const shell = (container: string, script: string) => docker(['exec', container, '/bin/sh', '-ec', script]);

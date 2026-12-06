@@ -2317,7 +2317,8 @@ mod tests {
             None
         };
         let writer_request_id = Uuid::now_v7();
-        let writer = Database::connect_with_max(database_url, 1).await.unwrap();
+        let writer =
+            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
         let reservation = writer
             .start_proxy_request(StartProxyRequest {
                 request_id: writer_request_id,
@@ -2357,7 +2358,8 @@ mod tests {
         .await
         .unwrap();
 
-        let gate = Database::connect_with_max(database_url, 1).await.unwrap();
+        let gate =
+            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
         let mut gate_tx = gate.begin_write_transaction().await.unwrap();
         let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *gate_tx)
@@ -2405,7 +2407,8 @@ mod tests {
         });
         wait_for_postgres_blocker(observer, writer_pid, gate_pid).await;
 
-        let backfill = Database::connect_with_max(database_url, 1).await.unwrap();
+        let backfill =
+            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
         let waiter_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&backfill.pool)
             .await
@@ -2458,7 +2461,8 @@ mod tests {
 
         seed_historical_case(fixture, 503, None, Some(RequestUsageBasis::ContractCeiling)).await;
         seed_historical_case(fixture, 503, None, Some(RequestUsageBasis::ContractCeiling)).await;
-        let gate = Database::connect_with_max(database_url, 1).await.unwrap();
+        let gate =
+            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
         let mut gate_tx = gate.begin_write_transaction().await.unwrap();
         let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *gate_tx)
@@ -2467,8 +2471,10 @@ mod tests {
         lock_request_stats_projection_rebuild_in_transaction(&mut gate_tx)
             .await
             .unwrap();
-        let first = Database::connect_with_max(database_url, 1).await.unwrap();
-        let second = Database::connect_with_max(database_url, 1).await.unwrap();
+        let first =
+            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
+        let second =
+            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
         let first_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&first.pool)
             .await
@@ -2520,7 +2526,8 @@ mod tests {
                 .all(|cost| cost == writer_cost)
         );
 
-        let stats_gate = Database::connect_with_max(database_url, 1).await.unwrap();
+        let stats_gate =
+            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
         let mut stats_gate_tx = stats_gate.begin_write_transaction().await.unwrap();
         let stats_gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *stats_gate_tx)
@@ -2530,7 +2537,8 @@ mod tests {
             .await
             .unwrap();
 
-        let source_writer = Database::connect_with_max(database_url, 1).await.unwrap();
+        let source_writer =
+            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
         let source_writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&source_writer.pool)
             .await
@@ -2545,7 +2553,8 @@ mod tests {
         });
         wait_for_postgres_blocker(observer, source_writer_pid, stats_gate_pid).await;
 
-        let prune = Database::connect_with_max(database_url, 1).await.unwrap();
+        let prune =
+            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
         let prune_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&prune.pool)
             .await

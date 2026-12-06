@@ -79,7 +79,7 @@ async fn object_capture_replays_large_body_under_pressure_with_one_upstream_pass
     let budget = Arc::new(crate::gateway_body::memory::ProxyMemoryBudget::new(
         2 * 1024 * 1024,
     ));
-    let archive = crate::archive::ArchiveStore::memory_for_test();
+    let archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
     let memory = budget.reservation();
     let expected = Bytes::from(format!("{{\"output\":\"{}\"}}", "x".repeat(256 * 1024)));
     let polls = Arc::new(AtomicUsize::new(0));
@@ -132,7 +132,7 @@ async fn cancelled_conversion_wait_releases_capture_without_repolling_upstream()
             ResponseCaptureContext {
                 memory: &memory,
                 budget: task_budget,
-                archive: crate::archive::ArchiveStore::memory_for_test(),
+                archive: crate::archive::ArchiveStore::single_put_memory_transport_for_test(),
                 request_id: Uuid::now_v7(),
                 conversation: None,
                 wait: Duration::from_secs(60),
