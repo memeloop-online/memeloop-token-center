@@ -366,6 +366,8 @@ mod tests {
             !result.conclusively_allows_codex(),
             "missing explicit non-exhaustion evidence cannot clear a cooldown"
         );
+        result.windows[0].limit_reached = Some(false);
+        assert!(result.conclusively_allows_codex());
         result.stale = true;
         assert!(
             !result.conclusively_allows_codex(),
