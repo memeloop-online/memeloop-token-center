@@ -3,7 +3,7 @@ import test from 'node:test';
 import { credentialBudgetPresentation } from '../src/operator/credentialListPresentation.js';
 import type { KeyView } from '../src/types.js';
 
-const t = (key: string, variables?: Record<string, string | number>) => key === 'credentials.meteredUnlimited' ? 'Unlimited (metered)'
+const t = (key: string, variables?: Record<string, string | number>) => key === 'credentials.meteredUnlimited' ? 'Unlimited'
   : key === 'credentials.meteredUnlimitedHint' ? 'Exact usage is recorded.'
     : key === 'credentials.availableBalance' ? `Available: ${variables?.amount}`
       : `Full available balance: ${variables?.amount}`;
@@ -19,6 +19,6 @@ test('credential budget summaries follow enforcement rather than inferring unlim
   assert.match(prepaid.title, /9,223,372,036,854\.775807/, 'the tooltip retains the complete fixed-decimal amount');
 
   const metered = credentialBudgetPresentation(key('metered_unlimited', '0'), 'en', t);
-  assert.equal(metered.text, 'Unlimited (metered)');
+  assert.equal(metered.text, 'Unlimited');
   assert.equal(metered.title, 'Exact usage is recorded.');
 });

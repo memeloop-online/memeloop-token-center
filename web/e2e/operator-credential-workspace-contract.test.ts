@@ -158,7 +158,14 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await clientCopy.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await clientCopy.goto(fixture('client-copy'));
     await clientCopy.getByText('Copyable client', { exact: true }).waitFor();
-    await clientCopy.getByText('Unlimited (metered)', { exact: true }).waitFor();
+    await clientCopy.getByText('Unlimited', { exact: true }).waitFor();
+    await clientCopy.getByRole('button', { name: 'More actions', exact: true }).click();
+    await clientCopy.getByRole('menuitem', { name: 'Current limit state', exact: true }).click();
+    const limits = clientCopy.locator('.limit-snapshot');
+    await limits.getByText('Unlimited', { exact: true }).waitFor();
+    await limits.getByRole('heading', { name: 'Recorded costs', exact: true }).waitFor();
+    assert.equal(await limits.getByText('RPM', { exact: true }).count(), 0);
+    await clientCopy.getByRole('button', { name: 'Back', exact: true }).click();
     await clientCopy.getByRole('button', { name: 'Copy credential', exact: true }).click();
     const copyPanel = clientCopy.locator('.credential-secret-priority');
     await copyPanel.getByText('mtc_client_copied', { exact: true }).waitFor();
@@ -317,6 +324,8 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await oneTimePanel.getByRole('button', { name: 'Copy credential', exact: true }).click();
     await plaintext.getByRole('alert').getByText('Copy failed. Use download or select the credential above manually.', { exact: true }).waitFor();
     assert.equal(await plaintext.locator('textarea').count(), 0, 'a throwing clipboard fallback clears and removes its plaintext node');
+    const secretWrites = await plaintext.evaluate(() => window.credentialFixture.requests.filter(request => request.method !== 'GET' && request.path.includes('/service-tokens')).map(request => request.path));
+    assert.deepEqual(secretWrites, ['/internal/v1/service-tokens'], 'copying the current receipt must not retrieve, rotate, or issue a credential');
     await plaintext.getByRole('button', { name: 'Download credential', exact: true }).click();
     await plaintext.waitForFunction(() => window.credentialFixture.createdObjectUrls.length === 1 && window.credentialFixture.revokedObjectUrls[0] === window.credentialFixture.createdObjectUrls[0]);
     assert.equal(await create.isDisabled(), true, 'visible plaintext blocks another service credential issuance');
@@ -370,8 +379,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       await client.getByRole('menuitem', { name: english ? 'Edit' : '编辑', exact: true }).click();
       const edit = client.locator('.inline-editor.form-panel');
       const principal = edit.getByRole('textbox', { name: english ? 'Principal' : '用户主体', exact: true });
-      assert.equal(await principal.inputValue(), 'tenant-a-principal', 'editing distinguishes the shared principal from the credential alias');
-      assert.equal(await principal.isEditable(), false, 'alias editing never silently rebinds the shared principal');
+      assert.equal(await principal.count(), 0, 'the editable form no longer repeats the read-only principal');
       const editBack = client.locator('.create-journey > .journey-heading [data-workspace-toggle]');
       assert.equal(await editBack.innerText(), english ? 'Back' : '返回');
       const [backBox, titleBox] = await Promise.all([editBack.boundingBox(), client.locator('.create-journey > .journey-heading h2').boundingBox()]);

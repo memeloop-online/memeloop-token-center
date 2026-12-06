@@ -204,6 +204,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     return new Promise<Response>(resolve => pendingRouting.push(resolve));
   }
   if (url.pathname === '/internal/v1/service-tokens/service-existing/copy' && method === 'POST' && scenario === 'service-copy') {
+    if (parameters.has('anonymous')) return json({ error: { message: 'authentication required' } }, 401);
     if (parameters.has('forbidden')) return json({ error: { message: 'fixture permission denied' } }, 403);
     return json({ service_id: 'service-existing', credential_generation: 1, token: 'mts_service_original' });
   }
@@ -381,6 +382,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     return json([credential('Route failure client', 'tenant-a', 'key-route-failure')]);
   }
   if (url.pathname === '/internal/v1/keys/key-all/limits') return json(limitSnapshot('key-all'));
+  if (url.pathname === '/internal/v1/keys/key-copy/limits') return json(limitSnapshot('key-copy'));
   return json({ error: { message: `unexpected fixture request: ${call}` } }, 404);
 };
 
