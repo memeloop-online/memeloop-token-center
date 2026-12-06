@@ -102,6 +102,12 @@ test('the configured operator origin uses canonical slugs and reads legacy query
     assert.equal(operatorLoginHref('tenants'), '/operator/auth/login?return_to=%2Ftenants');
     assert.equal(readAppLocation(new URL('https://operator.example.test/tenants?view=providers')).route, 'tenants');
     assert.equal(readAppLocation(new URL('https://operator.example.test/proxy-groups?account=one&account=two')).context, undefined);
+    const sixtySixCjk = '租'.repeat(66);
+    assert.equal(appHref('operator', 'proxy-groups', { accountId: sixtySixCjk }), `/proxy-groups?account=${encodeURIComponent(sixtySixCjk)}`);
+    for (const accountId of ['租'.repeat(67), 'one\n', 'one\u0085', 'one\ufffd']) {
+      assert.equal(appHref('operator', 'proxy-groups', { accountId }), '/proxy-groups');
+      assert.equal(readAppLocation(new URL(`https://operator.example.test/proxy-groups?account=${encodeURIComponent(accountId)}`)).context, undefined);
+    }
     const href = appHref('operator', 'proxy-groups', { accountId: 'synthetic-account', tenant: 'synthetic-tenant' });
     assert.equal(href, '/proxy-groups?account=synthetic-account&tenant=synthetic-tenant');
     assert.deepEqual(readAppLocation(new URL(href, 'https://operator.example.test')), { surface: 'operator', route: 'proxy-groups', context: { accountId: 'synthetic-account', tenant: 'synthetic-tenant' } });
