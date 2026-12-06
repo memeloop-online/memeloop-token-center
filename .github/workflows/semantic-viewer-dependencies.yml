@@ -8,12 +8,12 @@ on:
       contract:
         required: true
         type: choice
-        options: [resumed-tab-b050]
+        options: [credential-f8-four]
 permissions:
   contents: read
 jobs:
   web:
-    if: github.ref == 'refs/heads/ci/resumed-tab-b050-20261206' && inputs.source_revision == '4379c62e4c62ad257191b1eded851e20b34c92ad'
+    if: github.ref == 'refs/heads/ci/credential-f8-four-20261206' && inputs.source_revision == 'f8a1f1ea14a79dc7b5430697564cba886f93164b'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -27,9 +27,9 @@ jobs:
       - name: Verify exact source and tree
         run: |
           set -euo pipefail
-          test "${{ inputs.contract }}" = resumed-tab-b050
-          test "$(git rev-parse HEAD)" = 4379c62e4c62ad257191b1eded851e20b34c92ad
-          test "$(git rev-parse 'HEAD^{tree}')" = 3d6ad0b591b0e3a826ffd3589c8d0e73ad89359a
+          test "${{ inputs.contract }}" = credential-f8-four
+          test "$(git rev-parse HEAD)" = f8a1f1ea14a79dc7b5430697564cba886f93164b
+          test "$(git rev-parse 'HEAD^{tree}')" = 5ad5547cd75a899eaa7e6cbc597922d21b4d2e54
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
@@ -37,21 +37,31 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npx playwright install --with-deps chromium
-      - name: Run one exact resumed-tab Chromium scenario
+      - name: Run four bounded credential contract files
         run: |
           set -euo pipefail
-          name='a resumed tab recovers its selected route after a lazy module request fails'
-          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 --test-name-pattern="^$name$" e2e/app-shell-responsive-contract.test.ts 2>&1 | tee "$RUNNER_TEMP/resumed-tab.log"
-          grep -E "^ok [0-9]+ - $name$" "$RUNNER_TEMP/resumed-tab.log"
-          grep -Fx '# pass 1' "$RUNNER_TEMP/resumed-tab.log"
-          grep -Fx '# fail 0' "$RUNNER_TEMP/resumed-tab.log"
-          grep -Fx '# cancelled 0' "$RUNNER_TEMP/resumed-tab.log"
+          mkdir -p "$RUNNER_TEMP/credential-f8-four"
+          failed=0
+          for file in provider-proxy-draft-browser-contract operator-credential-workspace-contract service-credential-copy-browser-contract credential-list-presentation-contract; do
+            log="$RUNNER_TEMP/credential-f8-four/$file.log"
+            if MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 "e2e/$file.test.ts" >"$log" 2>&1; then
+              cat "$log"
+              grep -Eq '^# pass [1-9][0-9]*$' "$log" || failed=1
+              grep -Fx '# fail 0' "$log" || failed=1
+              grep -Fx '# cancelled 0' "$log" || failed=1
+              grep -Fx '# skipped 0' "$log" || failed=1
+            else
+              cat "$log"
+              failed=1
+            fi
+          done
+          test "$failed" = 0
       - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         if: always()
         with:
-          name: resumed-tab-b050-browser-evidence
+          name: credential-f8-four-browser-evidence
           path: |
             web/e2e-artifacts/
-            ${{ runner.temp }}/resumed-tab.log
+            ${{ runner.temp }}/credential-f8-four/
           retention-days: 7
           if-no-files-found: warn
