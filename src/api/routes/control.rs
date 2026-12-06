@@ -324,6 +324,10 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
         )
         .route("/internal/v1/stats", get(internal_stats))
         .route(
+            "/internal/v1/stats/model-requests",
+            get(usage_analysis::internal_model_request_counts),
+        )
+        .route(
             "/internal/v1/upstream-concurrency",
             get(monitoring_snapshot::internal_upstream_concurrency),
         )

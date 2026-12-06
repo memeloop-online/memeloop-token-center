@@ -2111,3 +2111,23 @@ where
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
+
+/// Model-level request counts. A model shared by several routes has one entry.
+/// Missing models and null `requests` mean unknown; they never imply zero.
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelRequestCounts {
+    pub tenant_external_id: Option<String>,
+    pub from_created_at: i64,
+    pub to_created_at: i64,
+    pub dimension: String,
+    pub coverage: String,
+    pub coverage_reason: String,
+    pub observed_model_counts: Vec<ModelRequestCount>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelRequestCount {
+    pub model: String,
+    pub observed_requests: i64,
+    pub requests: Option<i64>,
+}
