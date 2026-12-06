@@ -1465,6 +1465,12 @@ async fn source_contract(database_url: String) {
             .await
             .unwrap()
             .with_archive(fixture.state.archive.clone());
+        fixture
+            .state
+            .db
+            .verify_startup_capabilities(crate::db::capability::CapabilityRole::Worker)
+            .await
+            .unwrap();
         crate::worker::trace_source_identity_for_test(fixture.assert_completed(true)).await;
         let root = fixture
             .state
