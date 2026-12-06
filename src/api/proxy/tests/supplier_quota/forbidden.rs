@@ -477,6 +477,7 @@ async fn ordinary403_permission_rejection_is_not_quota_or_replay_permission() {
     Mock::given(method("POST"))
         .respond_with(
             ResponseTemplate::new(403)
+                .insert_header("content-language", "en")
                 .insert_header("x-provider-rejection", "ordinary403")
                 .set_body_raw(original, "application/json"),
         )
@@ -492,7 +493,8 @@ async fn ordinary403_permission_rejection_is_not_quota_or_replay_permission() {
         resilient_route_fixture("ordinary403", &[(denied.uri(), 0), (standby.uri(), 10)]).await;
     let response = send_resilient_chat(&fixture, None, false).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(response.headers()["x-provider-rejection"], "ordinary403");
+    assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
+    assert!(!response.headers().contains_key("x-provider-rejection"));
     assert_eq!(response.headers()["content-type"], "application/json");
     let request_id = response.headers()["x-mtc-request-id"]
         .to_str()
