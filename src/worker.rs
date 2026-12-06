@@ -1895,8 +1895,13 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        // Hold the same real SQLite write lock needed by the heartbeat UPDATE.
+        // Check out the renewal connection before taking the archive write lock.
+        // Its UPDATE must not report pool acquisition as SQL Pending.
+        let renewal_connection = pool.acquire().await.unwrap();
         let mut transaction = pool.begin().await.unwrap();
+        assert_eq!(pool.size(), 2);
+        assert_eq!(pool.num_idle(), 0);
+        // Hold the same real SQLite write lock needed by the heartbeat UPDATE.
         sqlx::query("UPDATE lease SET archived = 1 WHERE owner = ?")
             .bind(owner.to_string())
             .execute(&mut *transaction)
@@ -1912,7 +1917,7 @@ mod tests {
             eprintln!("archive heartbeat contract: renewal_pending -> archive_committed");
             Ok(true)
         };
-        let renew_pool = pool.clone();
+        let mut renewal_connection = Some(renewal_connection);
         let renew_pending = pending.clone();
         tokio::time::pause();
         let task = tokio::spawn(drive_archive_with_heartbeat(
@@ -1920,13 +1925,15 @@ mod tests {
             Uuid::now_v7(),
             archive,
             move || {
-                let pool = renew_pool.clone();
+                let mut connection = renewal_connection
+                    .take()
+                    .expect("archive completes during its first pending heartbeat");
                 let pending = renew_pending.clone();
                 async move {
                     let renewal =
                         sqlx::query("UPDATE lease SET archived = archived WHERE owner = ?")
                             .bind(owner.to_string())
-                            .execute(&pool);
+                            .execute(&mut *connection);
                     tokio::pin!(renewal);
                     std::future::poll_fn(|cx| {
                         let result = renewal.as_mut().poll(cx);
