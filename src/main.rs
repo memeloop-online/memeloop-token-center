@@ -163,8 +163,56 @@ enum TerminalProjectionCommand {
     },
 }
 
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if matches!(
+        &cli.command,
+        Command::Serve {
+            role: RuntimeRole::Gateway,
+            ..
+        }
+    ) {
+        apply_gateway_glibc_default();
+    }
+    run_main(cli)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn apply_gateway_glibc_default() {
+    use std::{env, os::unix::process::CommandExt, process};
+
+    const ARENA_MAX: &str = "glibc.malloc.arena_max=";
+    let mut tunables = env::var_os("GLIBC_TUNABLES").unwrap_or_default();
+    if env::var_os("MALLOC_ARENA_MAX").is_some()
+        || tunables
+            .as_encoded_bytes()
+            .split(|byte| *byte == b':')
+            .any(|setting| setting.starts_with(ARENA_MAX.as_bytes()))
+    {
+        return;
+    }
+
+    // glibc reads this setting before main. Keep the role's existing mmap
+    // threshold and any other tunables when restarting before Tokio starts.
+    if !tunables.is_empty() {
+        tunables.push(":");
+    }
+    tunables.push(ARENA_MAX);
+    tunables.push("2");
+
+    let mut argv = env::args_os();
+    let Some(argv0) = argv.next() else { return };
+    let error = process::Command::new("/proc/self/exe")
+        .arg0(argv0)
+        .args(argv)
+        .env("GLIBC_TUNABLES", tunables)
+        .exec();
+    eprintln!("gateway allocator tuning unavailable: {error}");
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run_main(cli: Cli) -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .json()
@@ -178,7 +226,7 @@ async fn main() -> ExitCode {
         "token center build"
     );
 
-    match run().await {
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error_code) => {
             error!(
@@ -190,8 +238,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), &'static str> {
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> Result<(), &'static str> {
     if let Command::ArchiveCache { command } = cli.command {
         return memeloop_token_center::archive::cache_command::run(command)
             .await
