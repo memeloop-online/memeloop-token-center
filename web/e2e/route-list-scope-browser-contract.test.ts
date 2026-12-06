@@ -95,6 +95,8 @@ test('route list exposes group-only candidate scope and readable models without 
         assert.match(await tip.innerText(), /Kimi personal account/); assert.match(await tip.innerText(), /Kimi team account/);
         assert.doesNotMatch(await tip.innerText(), /\(personal\)|\(team\)|\(kimi-group\)/, 'ordinary source tooltips show names; IDs belong to the diagnostics');
         await page.keyboard.press('Escape'); await tip.waitFor({ state: 'hidden' });
+        await page.keyboard.press('Tab');
+        assert.equal(await range.evaluate(element => element === document.activeElement), false);
         await range.tap(); await describedTooltip(range, /Kimi personal account/);
         const bounds = await tip.boundingBox(); assert.ok(bounds && bounds.x >= -1 && bounds.x + bounds.width <= width + 1);
         const model = group.locator('.route-model-name').first();

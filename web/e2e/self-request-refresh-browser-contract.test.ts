@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { revealWindowedTableRow } from './support/windowed-table.js';
+import { readWindowedTableColumn, revealWindowedTableRow } from './support/windowed-table.js';
 import { chromium, type Route } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
 import { createServer } from 'vite';
@@ -91,7 +91,9 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await page.getByRole('button', { name: 'Load older requests', exact: true }).click();
     await revealWindowedTableRow(page.locator('.request-table'), page.locator('.request-model-cell code').filter({ hasText: /^older-second$/ }));
     await page.locator('.request-model-cell code').filter({ hasText: /^older-second$/ }).waitFor();
-    const loaded = await page.locator('.request-id-control.compact code').allTextContents();
+    const table = page.locator('.request-table');
+    const loaded = await readWindowedTableColumn(table, '.request-id-control.compact code');
+    assert.deepEqual(loaded, [...firstPage.map(row => row.request_id), 'older-second']);
     historyRefresh = true;
     const refreshStarted = page.waitForRequest(request => new URL(request.url()).pathname === '/self/v1/requests', { timeout: 5_000 });
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
@@ -99,7 +101,9 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await page.locator('[role="status"][data-refresh-state="refreshing"]').waitFor();
     await heldHistoryRefresh!.fulfill({ json: [request('new-injected', 2_000), ...firstPage.slice(0, 49)] });
     await waitForCadenceText('Manual');
-    assert.deepEqual(await page.locator('.request-id-control.compact code').allTextContents(), loaded, 'refresh cannot inject or reorder an explicit history window');
+    const refreshed = await readWindowedTableColumn(table, '.request-id-control.compact code');
+    assert.deepEqual(refreshed, loaded, 'refresh cannot inject or reorder an explicit history window');
+    assert.equal(refreshed.includes('new-injected'), false);
     assert.equal(await page.getByText('new-injected', { exact: true }).count(), 0);
 
     historyRefresh = false;

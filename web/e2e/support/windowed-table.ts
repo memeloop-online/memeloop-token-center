@@ -30,3 +30,26 @@ export async function revealWindowedTableRow(table: Locator, target: Locator): P
   }
   assert.fail('the requested record is absent from the complete loaded table');
 }
+
+/** Read the complete logical column, rather than comparing changing resident rows. */
+export async function readWindowedTableColumn(table: Locator, selector: string): Promise<string[]> {
+  const element = await table.elementHandle();
+  assert.ok(element);
+  await table.page().waitForFunction(element => element.closest('[aria-busy]')?.getAttribute('aria-busy') !== 'true', element);
+  const count = Number(await table.getAttribute('aria-rowcount')) - 1;
+  assert.ok(Number.isSafeInteger(count) && count > 0);
+  const focused = table.locator('tbody tr[data-window-key]:focus');
+  await table.locator('tbody tr[data-window-key]').first().focus();
+  await focused.press('Home');
+  await table.locator('tbody tr[aria-rowindex="2"]:focus').waitFor();
+  const values: string[] = [];
+  for (let index = 2; index <= count + 1; index++) {
+    const row = table.locator(`tbody tr[aria-rowindex="${index}"]:focus`);
+    await row.waitFor();
+    const value = await row.locator(selector).textContent();
+    assert.equal(typeof value, 'string', 'each logical record exposes the requested column');
+    values.push(value!);
+    if (index <= count) await row.press('ArrowDown');
+  }
+  return values;
+}
