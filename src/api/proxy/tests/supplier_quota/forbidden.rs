@@ -473,10 +473,13 @@ async fn assert_quota_failover_and_real_probe_recovery(
 async fn ordinary403_permission_rejection_is_not_quota_or_replay_permission() {
     let denied = MockServer::start().await;
     let standby = MockServer::start().await;
+    let original = r#"{"error":{"code":"invalid_api_key","message":"Invalid API key"}}"#;
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
-            "error":{"code":"invalid_api_key","message":"Invalid API key"}
-        })))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("x-provider-rejection", "ordinary403")
+                .set_body_raw(original, "application/json"),
+        )
         .expect(1)
         .mount(&denied)
         .await;
@@ -489,11 +492,40 @@ async fn ordinary403_permission_rejection_is_not_quota_or_replay_permission() {
         resilient_route_fixture("ordinary403", &[(denied.uri(), 0), (standby.uri(), 10)]).await;
     let response = send_resilient_chat(&fixture, None, false).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.headers()["x-provider-rejection"], "ordinary403");
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let request_id = response.headers()["x-mtc-request-id"]
+        .to_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
     let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
         .await
         .unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["error"]["code"], "authentication_invalid");
+    assert_eq!(bytes.as_ref(), original.as_bytes());
+    // Wire bytes retain the provider code; the independently published, scoped
+    // diagnostic uses the shared internal classification.
+    let refs = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let refs = fixture
+                .state
+                .db
+                .request_archive_refs(fixture.key_id, request_id)
+                .await
+                .unwrap();
+            if refs.view.supplier_error.is_some() {
+                break refs;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("same-request authentication summary must be published");
+    assert_eq!(refs.view.request_id, request_id);
+    assert_eq!(
+        refs.view.supplier_error.as_ref().unwrap().code,
+        "authentication_invalid"
+    );
     fixture.state.routing_persistence.drain_for_test().await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upstream_supplier_availability")
