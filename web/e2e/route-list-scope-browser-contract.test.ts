@@ -102,7 +102,7 @@ test('route list exposes group-only candidate scope and readable models without 
 
 test('large route and request tables retain stable actions with a viewport-sized DOM', { timeout: 180_000 }, async () => {
   const baseline = process.env.MTC_TABLE_BASELINE === '1';
-  const sizes = (process.env.MTC_TABLE_SCALE_SIZES ?? '1000,10000').split(',').map(Number);
+  const sizes = (process.env.MTC_TABLE_SCALE_SIZES ?? '1000,10000,100004').split(',').map(Number);
   assert.ok(sizes.every(size => Number.isSafeInteger(size) && size > 0));
   const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
   await server.listen(); const address = server.httpServer!.address(); assert.ok(address && typeof address !== 'string');
@@ -120,6 +120,8 @@ test('large route and request tables retain stable actions with a viewport-sized
       const id = (index: number) => `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`;
       const attribute = kind === 'routes' ? 'data-route-id' : 'data-request-id';
       const table = page.locator(kind === 'routes' ? '.model-route-list' : '.request-table');
+      const result: Record<string, unknown> = { kind, size, phase: baseline ? 'baseline' : 'windowed', outcome: 'started' };
+      results.push(result);
       try {
         await page.goto(`http://127.0.0.1:${fixturePort}/e2e/fixtures/route-list-scope.html?scale=${size}&kind=${kind}`);
         await table.locator(`[${attribute}="${id(0)}"]`).waitFor();
@@ -150,7 +152,13 @@ test('large route and request tables retain stable actions with a viewport-sized
           await last.getByRole('button', { name: /^Open details for / }).click();
           assert.equal(await page.locator('[data-table-selection]').innerText(), id(size - 1));
         } else {
-          assert.equal(await last.getByRole('button', { name: 'Edit', exact: true }).isEnabled(), true);
+          await last.getByRole('button', { name: 'Edit', exact: true }).click();
+          const editorName = `Edit Scale model ${String(size - 1).padStart(6, '0')}`;
+          const editor = page.getByRole('region', { name: editorName, exact: true });
+          await editor.waitFor();
+          assert.equal(await editor.getByRole('textbox', { name: /^Public model/ }).inputValue(), `Scale model ${String(size - 1).padStart(6, '0')}`);
+          await page.locator('.create-journey[data-open="true"]').getByRole('button', { name: 'Close', exact: true }).click();
+          await editor.waitFor({ state: 'hidden' });
           const filterStarted = performance.now();
           await page.getByRole('textbox', { name: 'Search model names', exact: true }).fill(`Scale model ${String(size - 1).padStart(6, '0')}`);
           await page.waitForFunction(({ selector, expected }) => {
@@ -190,7 +198,10 @@ test('large route and request tables retain stable actions with a viewport-sized
         }
         assert.equal(await page.evaluate(() => window.routeListWrites), 0);
         assert.deepEqual(failures, []);
-        results.push({ ...initial, kind, size, phase: baseline ? 'baseline' : 'windowed', scrollMs, filterMs });
+        Object.assign(result, initial, { kind, scrollMs, filterMs, outcome: 'passed' });
+      } catch (reason) {
+        Object.assign(result, { outcome: 'failed', failureType: reason instanceof Error ? reason.name : 'Unknown' });
+        throw reason;
       } finally {
         await page.close();
       }

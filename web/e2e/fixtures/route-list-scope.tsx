@@ -58,6 +58,13 @@ window.fetch = async (input, init) => {
     window.tableScale.pageReads++;
     return Response.json(scaleRoutes.slice(offset, offset + limit));
   }
+  if (scale && (url.pathname === '/internal/v1/keys' || url.pathname === '/internal/v1/upstream-models')) {
+    if (url.searchParams.get('tenant_external_id') !== 'fixture') throw new Error('Scale editor scope mismatch');
+    return Response.json(url.pathname.endsWith('/keys') ? [] : {
+      data: [{ id: 'kimi-k2.5', protocol: 'openai', supported_account_count: 1, eligible_account_count: 1, complete_coverage: true }],
+      eligible_account_count: 1, unknown_account_count: 0, stale_account_count: 0,
+    });
+  }
   const values: Record<string, unknown> = { '/internal/v1/upstreams': accounts, '/internal/v1/provider-types': [{ id: 'kimi-oauth', display_name: 'Kimi Coding', protocols: ['openai'] }, { id: 'http-json', display_name: 'Other provider', protocols: ['openai'] }], '/internal/v1/model-routes': routes, '/internal/v1/provider-groups': groups, '/internal/v1/route-groups': [], '/internal/v1/plugins/group-routing-strategies': [] };
   if (!(url.pathname in values)) throw new Error(`Unexpected route list read: ${url.pathname}`);
   return new Response(JSON.stringify(values[url.pathname]), { headers: { 'Content-Type': 'application/json' } });

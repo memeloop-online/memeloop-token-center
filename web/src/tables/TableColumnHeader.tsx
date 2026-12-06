@@ -1,5 +1,4 @@
-import { Input } from '@fluentui/react-components';
-import { Button, DetailTooltip } from '../design-system';
+import { Button, DetailTooltip, Input } from '../design-system';
 import { useI18n } from '../i18n';
 import type { TableColumn, useTableRows } from './useTableRows';
 
