@@ -59,14 +59,18 @@ Then('the canonical operator links survive legacy migration, reload, and browser
   const page = this.requirePage();
   const origin = runtime.oidc!.origin;
   const tenantsLink = page.locator('.app-navigation a[href="/tenants"]');
-  const overviewLink = page.locator('.app-navigation a[href="/"]');
+  // The sidebar renders before the lazy overview and its trends request. Wait
+  // for the rendered trends before leaving each visit to the overview.
+  const overviewReady = page.locator('.overview-trends .overview-trend-grid');
   const selected = (path: string) => page.locator(`.app-navigation a[href="${path}"][aria-current="page"]`);
+  await overviewReady.waitFor();
   await tenantsLink.click();
   await selected('/tenants').waitFor();
   await page.waitForURL(`${origin}/tenants`);
   await page.goBack();
   await selected('/').waitFor();
   await page.waitForURL(`${origin}/`);
+  await overviewReady.waitFor();
   await page.goForward();
   await selected('/tenants').waitFor();
 
@@ -92,7 +96,7 @@ Then('the canonical operator links survive legacy migration, reload, and browser
   await selected('/tenants').waitFor();
   await page.goBack();
   await page.waitForURL(`${origin}/`);
-  await overviewLink.waitFor();
+  await overviewReady.waitFor();
 });
 
 Then('the existing scoped accounts remain authorized after reloading', async function (this: DogfoodWorld) {
