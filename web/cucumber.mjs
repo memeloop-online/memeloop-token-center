@@ -1,5 +1,6 @@
 export default {
   paths: ['e2e/features/**/*.feature'],
+  tags: process.env.MTC_E2E_OIDC_FIXTURE === '1' ? '@oidc-https' : 'not @oidc-https',
   import: [
     'e2e/tsx-register.js',
     'e2e/support/world.ts',

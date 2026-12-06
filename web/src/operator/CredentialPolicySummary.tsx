@@ -8,8 +8,9 @@ export function CredentialPolicySummary({ policy, currency }: Pick<KeyView, 'pol
   // Metered-unlimited does not enforce these shared admission limits. Large
   // values on prepaid credentials remain finite and must not read as unlimited.
   const unlimited = policy.enforcement_mode === 'metered_unlimited';
-  const rate = (value: number) => unlimited ? t('policy.unlimited') : formatNumber(value, locale);
-  const budget = (value: string | null) => unlimited ? t('policy.unlimited') : value === null ? t('policy.notSet') : formatCurrency(value, currency, locale);
+  if (unlimited) return <div className="policy-chips"><span>{t('policy.unlimited')}</span></div>;
+  const rate = (value: number) => formatNumber(value, locale);
+  const budget = (value: string | null) => value === null ? t('policy.notSet') : formatCurrency(value, currency, locale);
   return <div className="policy-chips">
     <span>{enumLabel(t, 'enforcementMode', policy.enforcement_mode)}</span>
     <span>RPM {rate(policy.requests_per_minute)}</span>

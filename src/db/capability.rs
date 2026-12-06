@@ -27,7 +27,30 @@ pub enum SchemaTrack {
     Linear166,
     Linear167,
     Linear168,
+    Linear169,
+    Linear170,
+    Linear171,
+    Linear172,
+    Linear173,
 }
+impl SchemaTrack {
+    pub(crate) fn linear_generation(&self) -> i64 {
+        match self {
+            Self::Legacy163 => 163,
+            Self::Linear164 => 164,
+            Self::Linear165 => 165,
+            Self::Linear166 => 166,
+            Self::Linear167 => 167,
+            Self::Linear168 => 168,
+            Self::Linear169 => 169,
+            Self::Linear170 => 170,
+            Self::Linear171 => 171,
+            Self::Linear172 => 172,
+            Self::Linear173 => 173,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ColumnContract {
     pub table: &'static str,
@@ -81,7 +104,7 @@ pub fn manifest() -> CapabilityManifest {
             CapabilityRole::Maintenance,
         ]
         .into_iter()
-        .map(|role| (role, permissions::requirements_at(role, 168)))
+        .map(|role| (role, permissions::requirements_at(role, 172)))
         .collect(),
         nodes: vec![
             CapabilityNode {
@@ -113,6 +136,109 @@ pub fn manifest() -> CapabilityManifest {
             },
             history::baseline_receipt(),
             exact_import::receipt(),
+            CapabilityNode {
+                id: "operator.identity_links.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["schema.legacy163.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0170_operator_identity_links.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: ["link_id", "issuer", "subject", "service_principal_id"]
+                    .into_iter()
+                    .map(|name| ColumnContract {
+                        table: "operator_identity_links",
+                        name,
+                        postgres_type: "text",
+                        nullable: false,
+                    })
+                    .collect(),
+            },
+            CapabilityNode {
+                id: "operator.browser_sessions.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["operator.identity_links.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0171_operator_browser_sessions.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: [
+                    ("token_hash", "text"),
+                    ("payload", "text"),
+                    ("expires_at", "bigint"),
+                ]
+                .into_iter()
+                .map(|(name, postgres_type)| ColumnContract {
+                    table: "operator_browser_sessions",
+                    name,
+                    postgres_type,
+                    nullable: false,
+                })
+                .collect(),
+            },
+            CapabilityNode {
+                id: "operator.human_grants.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["operator.browser_sessions.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0172_operator_human_grants.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: [
+                    ("grant_id", false),
+                    ("issuer", false),
+                    ("selector_kind", false),
+                    ("selector_id", false),
+                    ("principal_id", false),
+                    ("scopes_json", false),
+                    ("tenant_external_id", true),
+                ]
+                .into_iter()
+                .map(|(name, nullable)| ColumnContract {
+                    table: "operator_human_grants",
+                    name,
+                    postgres_type: "text",
+                    nullable,
+                })
+                .collect(),
+            },
+            CapabilityNode {
+                id: "archive.existing_session_anchor.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["archive.exact_import_receipt.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0169_existing_session_archive_anchor.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: [
+                    "request_id",
+                    "intent_id",
+                    "observation_id",
+                    "cluster_id",
+                    "tenant_id",
+                    "principal_id",
+                    "key_id",
+                    "observation_created_at",
+                    "leaf_node_hash",
+                    "publication_json",
+                ]
+                .into_iter()
+                .map(|name| ColumnContract {
+                    table: "existing_session_archive_anchors",
+                    name,
+                    postgres_type: if name == "observation_created_at" {
+                        "bigint"
+                    } else {
+                        "text"
+                    },
+                    nullable: false,
+                })
+                .collect(),
+            },
             CapabilityNode {
                 id: "oauth.rejected_generation.v1",
                 semantic_version: "1.0.0",
@@ -165,6 +291,17 @@ pub fn manifest() -> CapabilityManifest {
                     nullable,
                 })
                 .collect(),
+            },
+            CapabilityNode {
+                id: "model.native_request_window.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["schema.legacy163.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0173_request_locator_window.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: Vec::new(),
             },
         ],
     }
