@@ -182,7 +182,13 @@ Then('the operator refreshes the synthetic managed account through its existing 
   assert.equal(accounts.values.some(value => value.id === runtime.oidcOtherAccount!.id), false);
   assert.deepEqual(requests, [{ idempotencyPresent: true, authorizationPresent: false }]);
   assert.equal(await oidcOAuthExchangeCount(), 1);
-  assert.equal(await (await quotaReload).finished(), null, 'the refreshed account quota response completes');
+  const quotaResponse = await quotaReload;
+  assert.equal(quotaResponse.status(), 200, 'the refreshed account quota endpoint returns a snapshot');
+  assert.equal(await quotaResponse.finished(), null, 'the refreshed account quota response completes');
+  const quota = await quotaResponse.json() as { upstream_account_id: string; tenant_external_id: string; contract_version: string };
+  assert.equal(quota.upstream_account_id, account.id);
+  assert.equal(quota.tenant_external_id, tenant);
+  assert.equal(quota.contract_version, 'upstream_quota_v1');
   await workspace.getByRole('button', { name: 'Back to account list', exact: true }).click();
   await accountListQuotaSettled(page).waitFor();
   await this.attach(JSON.stringify({ refreshPath: path, applicationPosts: requests.length, supplierExchanges: 1, idempotencyPresent: true, authorizationSent: false, generationAdvanced: true, otherTenantHidden: true }), 'application/json');
