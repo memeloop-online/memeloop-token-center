@@ -1,23 +1,19 @@
 name: semantic-viewer-dependencies
 on:
-  push:
-    branches: [feat/semantic-react-viewer-20261114]
-    paths: [web/package.json, web/src/SemanticConversationViewer.tsx, .github/workflows/semantic-viewer-dependencies.yml]
   workflow_dispatch:
     inputs:
       source_revision:
-        description: Exact UI source to verify
         required: true
         type: string
       contract:
-        description: Bounded browser contract set
         required: true
         type: choice
-        options: [viewer, account, network]
+        options: [resumed-tab-b050]
 permissions:
   contents: read
 jobs:
   web:
+    if: github.ref == 'refs/heads/ci/resumed-tab-b050-20261206' && inputs.source_revision == 'b0505a09489b21a95700c9e23ce7d4b7854a4e6d'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -26,40 +22,36 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ inputs.source_revision || github.sha }}
+          ref: ${{ inputs.source_revision }}
           persist-credentials: false
+      - name: Verify exact source and tree
+        run: |
+          set -euo pipefail
+          test "${{ inputs.contract }}" = resumed-tab-b050
+          test "$(git rev-parse HEAD)" = b0505a09489b21a95700c9e23ce7d4b7854a4e6d
+          test "$(git rev-parse 'HEAD^{tree}')" = 029f5dea8c347995eb4aca286faf3e4b0c009ad1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Generate dependency lock in GHA
-        if: github.event_name != 'workflow_dispatch'
-        run: npm install --package-lock-only --ignore-scripts --no-audit
-      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
-        if: github.event_name != 'workflow_dispatch'
-        with:
-          name: semantic-viewer-package-lock
-          path: web/package-lock.json
-          retention-days: 3
       - run: npm ci --ignore-scripts --no-audit
       - run: npm run typecheck
       - run: npm run build
-      - name: Install Chromium for bounded browser contracts
-        if: github.event_name == 'workflow_dispatch'
-        run: npx playwright install --with-deps chromium
-      - name: Verify semantic viewer pages, identity, export and existing session surfaces
-        if: inputs.contract == 'viewer'
-        run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/semantic-view-reader-contract.test.ts e2e/semantic-session-browser-contract.test.ts e2e/session-loading-browser-contract.test.ts e2e/operator-overview-drilldown-browser-contract.test.ts
-      - name: Verify quota consent, unknown recovery and retained observations
-        if: inputs.contract == 'account'
-        run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/upstream-quota-browser-contract.test.ts e2e/quota-discovery-browser-contract.test.ts e2e/quota-reads-browser-contract.test.ts e2e/quota-semantics-browser-contract.test.ts
-      - name: Verify network policies, navigation and successful request reads
-        if: inputs.contract == 'network'
-        run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/request-egress-contract.test.ts e2e/transport-proxy-groups-browser-contract.test.ts e2e/request-lifecycle-browser-contract.test.ts e2e/operator-overview-drilldown-browser-contract.test.ts
-      - name: Retain actual browser evidence
-        if: always() && github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+      - run: npx playwright install --with-deps chromium
+      - name: Run one exact resumed-tab Chromium scenario
+        run: |
+          set -euo pipefail
+          name='a resumed tab recovers its selected route after a lazy module request fails'
+          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 --test-name-pattern="^$name$" e2e/app-shell-responsive-contract.test.ts 2>&1 | tee "$RUNNER_TEMP/resumed-tab.log"
+          grep -E "^ok [0-9]+ - $name$" "$RUNNER_TEMP/resumed-tab.log"
+          grep -Fx '# pass 1' "$RUNNER_TEMP/resumed-tab.log"
+          grep -Fx '# fail 0' "$RUNNER_TEMP/resumed-tab.log"
+          grep -Fx '# cancelled 0' "$RUNNER_TEMP/resumed-tab.log"
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        if: always()
         with:
-          name: operator-ui-${{ inputs.contract }}-${{ inputs.source_revision }}
-          path: web/e2e-artifacts/
+          name: resumed-tab-b050-browser-evidence
+          path: |
+            web/e2e-artifacts/
+            ${{ runner.temp }}/resumed-tab.log
           retention-days: 7
           if-no-files-found: warn
