@@ -440,9 +440,11 @@ async fn default_probe_skips_unusable_cheaper_models_and_explicit_alias_stays_sk
     assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     upstream.verify().await;
     upstream.reset().await;
+    // The independent service probe has a 20-second total deadline. A
+    // three-second response can already supply a status; it is not a timeout.
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
-        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
         .expect(1)
         .mount(&upstream)
         .await;
