@@ -379,7 +379,40 @@ async fn postgres_deferred_operational_terminal_commits_while_cursor_is_locked()
     }
 }
 
-async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
+#[tokio::test]
+async fn ready_consumer_accepts_old_synchronous_operational_producer() {
+    let mut fixture = Fixture::sqlite().await;
+    install_staged_event_schema(&fixture).await;
+    fixture.database.deferred_operational_events_test = (true, false);
+    let db = &fixture.database;
+    let id = fixture.claim.request_id.to_string();
+    fixture
+        .record(Uuid::now_v7(), &fixture.operational(499))
+        .await
+        .unwrap();
+    let (pending, finished): (Option<i64>, i64) = sqlx::query_as(
+        "SELECT o.finished_event_pending,
+                (SELECT COUNT(*) FROM request_events WHERE request_id=o.request_id AND event_kind='finished')
+         FROM proxy_operational_terminals o WHERE o.request_id=$1",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((pending, finished), (None, 1));
+    db.publish_pending_proxy_started_events().await.unwrap();
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='finished'",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(event_count, 1);
+    fixture.close().await;
+}
+
+async fn install_staged_event_schema(fixture: &Fixture) {
     sqlx::raw_sql(include_str!("staged_event_obligation.sql"))
         .execute(&fixture.database.pool)
         .await
@@ -392,6 +425,10 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
         .execute(&fixture.database.pool)
         .await
         .unwrap();
+}
+
+async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
+    install_staged_event_schema(&fixture).await;
     fixture.database.deferred_operational_events_test = (true, true);
     let db = &fixture.database;
     let id = fixture.claim.request_id;
