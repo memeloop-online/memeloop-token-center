@@ -432,11 +432,18 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
         Err(crate::request_history::HistoryError::Changed)
     ));
 
-    // Simulate a worker that obtained its lease just before acceptance.
+    // Recording execution alone leaves accounting pending. Declare the
+    // real unknown outcome to create the financial projection obligation.
+    db.mark_pending_proxy_settlement_unknown(&fixture.claim)
+        .await
+        .unwrap();
+    // Model a preexisting lease and verify the projector fences it again
+    // inside the write transaction, independently of the claim filter.
     let owner = Uuid::now_v7();
-    sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=$1,lease_expires_at=$2 WHERE request_id=$3")
+    let leased = sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=$1,lease_expires_at=$2 WHERE request_id=$3")
         .bind(owner.to_string()).bind(unix_millis()+60_000).bind(id.to_string())
         .execute(&db.pool).await.unwrap();
+    assert_eq!(leased.rows_affected(), 1);
     assert!(
         !db.project_claimed_terminal_projection_task(owner, id)
             .await
