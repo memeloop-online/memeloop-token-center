@@ -1833,3 +1833,85 @@ async fn postgres_synchronous_finish_waits_on_global_event_cursor() {
     db.close().await;
     isolated.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires CI PostgreSQL"]
+async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recovers_without_source() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let mut db = Database::connect_with_max(isolated.url(), 6)
+        .await
+        .unwrap()
+        .with_terminal_projection_enabled(false);
+    db.migrate().await.unwrap();
+    sqlx::raw_sql(include_str!(
+        "../requests/operational_terminal/tests/staged_event_obligation.sql"
+    ))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    db.deferred_operational_events_test = true;
+    let (key, reservation, id) = admitted(&db, false).await;
+    let mut gate = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+        .bind(0x4d54_4345_i32)
+        .bind(1_i32)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        db.finish_proxy_request(finish(&key, &reservation, id)),
+    )
+    .await
+    .expect("the terminal transaction must commit independently of the SSE cursor")
+    .unwrap();
+    db.publish_pending_proxy_started_events().await.unwrap();
+    let visible: (Option<i64>, i64, i64, i64) = sqlx::query_as(
+        "SELECT q.completed_at,
+                (SELECT COUNT(*) FROM ledger_entries WHERE source=q.reservation_id AND kind='usage'),
+                (SELECT COUNT(*) FROM request_stats_facts WHERE request_id=q.id),
+                (SELECT COUNT(*) FROM request_events WHERE request_id=q.id AND event_kind='finished')
+         FROM request_records q WHERE q.id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(visible.0.is_some());
+    assert_eq!((visible.1, visible.2, visible.3), (1, 1, 0));
+    let replay = db.finish_proxy_request(finish(&key, &reservation, id)).await;
+    assert!(matches!(replay, Err(AppError::Conflict(_))));
+    assert!(matches!(
+        db.history_refresh().await,
+        Err(crate::request_history::HistoryError::Changed)
+    ));
+    sqlx::query("DELETE FROM request_records WHERE id=$1")
+        .bind(id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    gate.rollback().await.unwrap();
+    db.publish_pending_proxy_started_events().await.unwrap();
+    db.publish_pending_proxy_started_events().await.unwrap();
+    assert_counts_for_event(&db, id, reservation.id, 1, "finished").await;
+    let usage: (i64, i64, i64) = sqlx::query_as(
+        "SELECT input_tokens,output_tokens,cost_micros FROM request_events WHERE request_id=$1 AND event_kind='finished'",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((usage.0, usage.1), (7, 3));
+    assert!(usage.2 > 0);
+    let pending: Option<String> = sqlx::query_scalar(
+        "SELECT finished_event_envelope_json FROM request_record_locators WHERE id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(pending.is_none());
+    db.close().await;
+    isolated.cleanup().await;
+}
