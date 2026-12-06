@@ -544,7 +544,7 @@ async fn finish_non_sse_proxy_response(
     let response_body = match buffered_carrier::read(
         upstream,
         MAX_PROXY_RESPONSE_BODY,
-        &buffered_request,
+        buffered_request,
         buffered_request.state,
         false,
     )
