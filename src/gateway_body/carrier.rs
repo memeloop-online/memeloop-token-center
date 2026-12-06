@@ -481,6 +481,7 @@ impl BodyCarrier {
                 spill_observation.accepted(length);
                 if needs_spill
                     && pending_spill.is_none()
+                    && spill_error.is_none()
                     && let Some(persistence) = &background_spill
                 {
                     // The accepted allocation already owns its ingress credit.

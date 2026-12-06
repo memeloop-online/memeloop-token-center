@@ -869,3 +869,98 @@ async fn sub_quantum_retained_window_preserves_existing_archive_spill() {
     drop(source);
     assert_eq!(memory.snapshot().0, 0);
 }
+
+#[tokio::test]
+#[ignore = "requires isolated RustFS fixture"]
+async fn prepaid_response_spill_failure_does_not_retry_on_later_ingress() {
+    let proxy = crate::recovery_object_proxy::RecoveryObjectProxy::start(
+        &std::env::var("MTC_RUSTFS_TEST_ENDPOINT").unwrap(),
+    )
+    .await;
+    let archive = real_archive_at(proxy.endpoint()).await;
+    let memory = Arc::new(ProxyMemoryBudget::new(1024 * 1024));
+    let persistence = Arc::new(Persistence::default());
+    let outside = memory.try_reserve_carrier_ingress(256 * 1024).unwrap();
+    let staging = ArchiveStagingKey::new(
+        crate::archive_staging::ArchiveStagingOwner::ProxyRequest(uuid::Uuid::now_v7()),
+        crate::archive_staging::ArchiveStagingPurpose::Response,
+        uuid::Uuid::now_v7(),
+    )
+    .unwrap();
+    let put = proxy.gate_body_put();
+    proxy.lose_body_put_ack(true);
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let capture = tokio::spawn({
+        let memory = memory.clone();
+        let persistence = persistence.clone();
+        async move {
+            BodyCarrier::capture_owned(
+                stream::unfold(receiver, |mut receiver| async move {
+                    receiver.recv().await.map(|chunk| (chunk, receiver))
+                }),
+                CarrierCapture::new(memory, Some(archive), staging)
+                    .with_background_spill(persistence),
+            )
+            .await
+        }
+    });
+    let chunk = |byte| {
+        Ok::<_, std::io::Error>((
+            Bytes::from(vec![byte; 64 * 1024]),
+            Some(memory.try_reserve_ingress_bytes(64 * 1024 + 256).unwrap()),
+        ))
+    };
+    sender.send(chunk(b'a')).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), put.entered())
+        .await
+        .unwrap();
+    sender.send(chunk(b'b')).await.unwrap();
+    put.release();
+    // The capture is still receiving. A settled failed spill must not turn
+    // subsequent fragments into new PUT attempts or discard the paid source.
+    persistence.drain_for_test().await;
+    assert!(!capture.is_finished());
+    let failed_attempts = proxy.counts()["body_put"];
+    assert!(failed_attempts > 0);
+    sender.send(chunk(b'c')).await.unwrap();
+    sender.send(chunk(b'd')).await.unwrap();
+    drop(sender);
+    let source = tokio::time::timeout(std::time::Duration::from_secs(5), capture)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    persistence.drain_for_test().await;
+    assert_eq!(proxy.counts()["body_put"], failed_attempts);
+    assert!(
+        source
+            .segments
+            .iter()
+            .all(|segment| matches!(&*segment.lock().unwrap(), Segment::Ram(_)))
+    );
+    assert!(
+        source
+            .owned_objects
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, settled)| !settled)
+    );
+    let expected = [b'a', b'b', b'c', b'd']
+        .into_iter()
+        .flat_map(|byte| std::iter::repeat_n(byte, 64 * 1024))
+        .collect::<Vec<_>>();
+    let mut input = source.open_stream();
+    let mut actual = Vec::new();
+    while let Some(chunk) = input.next().await {
+        actual.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(source.digest(), blake3::hash(&expected).to_hex().as_str());
+    drop(input);
+    drop(source);
+    drop(outside);
+    assert_eq!(memory.snapshot().0, 0);
+    assert_eq!(persistence.pending_archives_for_test(), 0);
+    assert_eq!(persistence.upload_workspace.snapshot().0, 0);
+}
