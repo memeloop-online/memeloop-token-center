@@ -247,22 +247,19 @@ fn collect_credentials(value: &serde_json::Value, secrets: &mut Vec<String>) {
     match value {
         serde_json::Value::Object(fields) => {
             for (key, value) in fields {
-                if credential_key(key) {
-                    if let Some(secret) = value.as_str().filter(|secret| !secret.is_empty()) {
-                        secrets.push(secret.to_owned());
-                        if matches!(
-                            key.to_ascii_lowercase().replace(['-', '_'], "").as_str(),
-                            "authorization" | "proxyauthorization"
-                        ) {
-                            if let Some((scheme, credential)) = secret.split_once(' ') {
-                                if (scheme.eq_ignore_ascii_case("bearer")
-                                    || scheme.eq_ignore_ascii_case("basic"))
-                                    && !credential.trim().is_empty()
-                                {
-                                    secrets.push(credential.trim().to_owned());
-                                }
-                            }
-                        }
+                if credential_key(key)
+                    && let Some(secret) = value.as_str().filter(|secret| !secret.is_empty())
+                {
+                    secrets.push(secret.to_owned());
+                    if matches!(
+                        key.to_ascii_lowercase().replace(['-', '_'], "").as_str(),
+                        "authorization" | "proxyauthorization"
+                    ) && let Some((scheme, credential)) = secret.split_once(' ')
+                        && (scheme.eq_ignore_ascii_case("bearer")
+                            || scheme.eq_ignore_ascii_case("basic"))
+                        && !credential.trim().is_empty()
+                    {
+                        secrets.push(credential.trim().to_owned());
                     }
                 }
                 collect_credentials(value, secrets);
@@ -275,20 +272,20 @@ fn collect_credentials(value: &serde_json::Value, secrets: &mut Vec<String>) {
         }
         serde_json::Value::String(text) => {
             collect_inline_authorization(text, secrets);
-            if let Ok(parsed) = url::Url::parse(text) {
-                if matches!(parsed.scheme(), "http" | "https") {
-                    if let Some(password) = parsed.password().filter(|v| !v.is_empty()) {
-                        secrets.push(password.to_owned());
-                        secrets.push(
-                            percent_encoding::percent_decode_str(password)
-                                .decode_utf8_lossy()
-                                .into_owned(),
-                        );
-                    }
-                    for (key, value) in parsed.query_pairs() {
-                        if credential_key(&key) && !value.is_empty() {
-                            secrets.push(value.into_owned());
-                        }
+            if let Ok(parsed) = url::Url::parse(text)
+                && matches!(parsed.scheme(), "http" | "https")
+            {
+                if let Some(password) = parsed.password().filter(|v| !v.is_empty()) {
+                    secrets.push(password.to_owned());
+                    secrets.push(
+                        percent_encoding::percent_decode_str(password)
+                            .decode_utf8_lossy()
+                            .into_owned(),
+                    );
+                }
+                for (key, value) in parsed.query_pairs() {
+                    if credential_key(&key) && !value.is_empty() {
+                        secrets.push(value.into_owned());
                     }
                 }
             }
@@ -312,25 +309,25 @@ fn redact_credential_fields(value: &mut serde_json::Value, secrets: &[String]) {
             }
         }
         serde_json::Value::String(text) => {
-            if let Ok(mut parsed) = url::Url::parse(text) {
-                if matches!(parsed.scheme(), "http" | "https") {
-                    let pairs: Vec<(String, String)> = parsed
-                        .query_pairs()
-                        .filter(|(key, _)| !credential_key(key))
-                        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                        .collect();
-                    if pairs.len() != parsed.query_pairs().count()
-                        || !parsed.username().is_empty()
-                        || parsed.password().is_some()
-                    {
-                        let _ = parsed.set_username("");
-                        let _ = parsed.set_password(None);
-                        parsed.set_query(None);
-                        if !pairs.is_empty() {
-                            parsed.query_pairs_mut().extend_pairs(pairs);
-                        }
-                        *text = parsed.into();
+            if let Ok(mut parsed) = url::Url::parse(text)
+                && matches!(parsed.scheme(), "http" | "https")
+            {
+                let pairs: Vec<(String, String)> = parsed
+                    .query_pairs()
+                    .filter(|(key, _)| !credential_key(key))
+                    .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                    .collect();
+                if pairs.len() != parsed.query_pairs().count()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                {
+                    let _ = parsed.set_username("");
+                    let _ = parsed.set_password(None);
+                    parsed.set_query(None);
+                    if !pairs.is_empty() {
+                        parsed.query_pairs_mut().extend_pairs(pairs);
                     }
+                    *text = parsed.into();
                 }
             }
             for secret in secrets {
