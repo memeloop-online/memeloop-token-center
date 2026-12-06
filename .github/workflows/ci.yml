@@ -290,6 +290,7 @@ jobs:
       - name: Verify durable archive RSS harness contract
         run: node --test tests/load/test-durable-archive-memory.ts
       - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
         run: |
           # Path dependencies do not resolve their own dev dependencies in the
@@ -303,8 +304,6 @@ jobs:
           cargo generate-lockfile --manifest-path "$manifest"
           cargo test --locked --manifest-path "$manifest" --features aws --lib aws::credential::tests::test_sign_with_
           cargo test --locked --manifest-path "$manifest" --features aws --lib aws::credential::tests::signed_get_url
-      - name: Verify historical receipt hashing and timestamp precision
-        run: cargo test --locked --all-features --lib receipt_version_retains_historical_utc_timestamp_bytes
       - name: Verify request history capture, replay, migration and isolated ClickHouse reads
         env:
           MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
@@ -317,7 +316,6 @@ jobs:
           cargo test --locked --all-features --lib allocation_history_real_services_acceptance -- --ignored --nocapture
           curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE IF NOT EXISTS session_tasks'
           MTC_REQUEST_HISTORY_DATABASE=session_tasks cargo test --locked --all-features --lib session_tasks_history_real_services_acceptance -- --ignored --nocapture
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Verify pinned Claude privacy component through the host ABI
         id: claude_component
         env:
@@ -575,13 +573,17 @@ jobs:
             -o Acquire::Retries=3 \
             -o DPkg::Lock::Timeout=60 \
             install --yes --no-install-recommends postgresql-client sqlite3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.18.0
       - name: Start MinIO and create integration-test bucket
         run: |
+          minio_id=$(node scripts/ci/fixture-image.ts ghcr.io/weftsh/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e)
           docker run --detach --name mtc-test-minio --publish 9000:9000 \
             --tmpfs /data:rw,size=2g \
             --env MINIO_ROOT_USER=token-center-test \
             --env MINIO_ROOT_PASSWORD=token-center-test-secret \
-            ghcr.io/weftsh/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e server /data
+            "$minio_id" server /data
           for attempt in $(seq 1 30); do
             if curl --fail --silent http://127.0.0.1:9000/minio/health/live >/dev/null; then
               break
@@ -743,6 +745,7 @@ jobs:
                 DROP TABLE request_identity_claims;'
             fi
             sql "BEGIN; $import168_undo"'
+              DROP TABLE existing_session_archive_anchors;
               DROP INDEX session_routing_terminals_key_pair_idx;
               ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session;
               ALTER TABLE session_routing_terminals DROP COLUMN key_pair_signal;
@@ -879,7 +882,7 @@ jobs:
             MTC_BUILD_TIMESTAMP_INPUT=${{ steps.release-input.outputs.timestamp }}
             MTC_BUILD_TARGET_INPUT=${{ steps.release-input.outputs.target }}
           cache-from: type=gha,scope=service-release-input
-          cache-to: type=gha,mode=max,scope=service-release-input
+          cache-to: type=gha,mode=max,scope=service-release-input,ignore-error=true
       - name: Seal the binary identity for same-run acceptance
         run: >-
           node scripts/ci/create-memory-binary-manifest.ts

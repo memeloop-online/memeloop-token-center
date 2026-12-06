@@ -240,10 +240,14 @@ async fn object_capture_recovers_a_completed_request_without_a_response_locator(
     .unwrap();
     assert!(archive.append_with_backpressure(body.clone()).await);
     assert!(
-        configured.is_dir(),
-        "capture uses the production Config spool path"
+        !configured.exists(),
+        "object-only capture must not create the configured local spool"
     );
     archive.seal().unwrap().wait().await;
+    assert!(
+        !configured.exists(),
+        "publishing the recovered original must not create a local spool"
+    );
     let reference = state
         .archive
         .raw_capture_reference(identity.tenant_id, identity.request_id, "response")

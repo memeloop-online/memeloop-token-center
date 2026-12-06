@@ -275,7 +275,10 @@ async fn operator_api_enforces_authority_cas_redaction_and_explicit_unbind() {
     assert_eq!(other["items"], json!([]));
     let stale = request(&state, "PUT", &binding_path, &operator.token, bind).await;
     assert_eq!(stale.0, StatusCode::CONFLICT);
-    assert_eq!(stale.1["error"]["code"], "proxy_group_binding_conflict");
+    assert_eq!(
+        stale.1["error"]["code"],
+        "network_proxy_selection_version_conflict"
+    );
     let remove = json!({"tenant_external_id":"managed-api","expected_version":1});
     assert_eq!(
         request(&state, "DELETE", &path, &operator.token, remove.clone())

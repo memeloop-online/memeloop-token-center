@@ -232,6 +232,7 @@ impl ArchiveStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn raw_capture_is_retired(
         &self,
         tenant: Uuid,

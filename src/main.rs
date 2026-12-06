@@ -67,6 +67,14 @@ enum Command {
         command: TerminalProjectionCommand,
     },
     Migrate,
+    /// Bind one pre-verified archive to an existing observation in this database.
+    ActivateExistingSessionArchive {
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        /// SHA-256 of the reviewed exact activation input.
+        #[arg(long)]
+        manifest_sha256: String,
+    },
     RequestHistory {
         #[command(subcommand)]
         command: memeloop_token_center::request_history::migration::HistoryCommand,
@@ -223,6 +231,39 @@ async fn run() -> Result<(), &'static str> {
     let config = Config::from_env().map_err(|_| "configuration_invalid")?;
 
     match cli.command {
+        Command::ActivateExistingSessionArchive {
+            manifest,
+            manifest_sha256,
+        } => {
+            use sha2::{Digest, Sha256};
+            let bytes =
+                std::fs::read(manifest).map_err(|_| "archive_activation_manifest_unreadable")?;
+            if format!("{:x}", Sha256::digest(&bytes)) != manifest_sha256 {
+                return Err("archive_activation_manifest_digest_mismatch");
+            }
+            let exact: memeloop_token_center::db::ExistingSessionActivation =
+                serde_json::from_slice(&bytes)
+                    .map_err(|_| "archive_activation_manifest_invalid")?;
+            let db = Database::connect_for_migration(
+                &config.database_url,
+                config.database_max_connections,
+            )
+            .await
+            .map_err(|_| "archive_activation_database_unavailable")?;
+            db.verify_startup_capabilities(
+                memeloop_token_center::db::capability::CapabilityRole::Maintenance,
+            )
+            .await
+            .map_err(|_| "archive_activation_schema_unverified")?;
+            let store = memeloop_token_center::archive::ArchiveStore::from_config(&config)
+                .await
+                .map_err(|_| "archive_activation_storage_unavailable")?;
+            db.with_archive(store)
+                .activate_existing_session_archive(&exact)
+                .await
+                .map_err(|_| "archive_activation_failed")?;
+            println!("{{\"active\":true}}");
+        }
         Command::ArchiveCache { .. } => unreachable!("handled before database configuration"),
         Command::TerminalProjection {
             command:
@@ -416,6 +457,9 @@ async fn run() -> Result<(), &'static str> {
                             startup.install(api::router_for_role(state.clone(), role));
                             #[cfg(feature = "experimental-plugin-revisions")]
                             let refresh = async {
+                                if role == RuntimeRole::ConversationProjector {
+                                    std::future::pending::<()>().await;
+                                }
                                 let mut ticks =
                                     tokio::time::interval(std::time::Duration::from_secs(5));
                                 ticks.set_missed_tick_behavior(

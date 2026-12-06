@@ -1,5 +1,7 @@
 mod activation;
 mod bootstrap;
+#[path = "../request_history/delivery_pool.rs"]
+mod delivery_pool;
 use super::*;
 
 pub(super) const EVENT_SOURCE_PAGE_SQL: &str = "SELECT 'event' AS source,event_id AS request_id,tenant_id,key_id,event_at AS created_at FROM request_events WHERE event_at >= $1 AND (event_at,event_id) > ($1,$2) ORDER BY event_at,event_id LIMIT $3";
@@ -726,11 +728,12 @@ impl Database {
                     let head: i64 = receipt.try_get("head_revision")?;
                     let ack: Option<i64> = receipt.try_get("acknowledged_revision")?;
                     let hash: Option<String> = receipt.try_get("acknowledged_hash")?;
-                    if let (Some(ack), Some(hash)) = (ack, hash) {
-                        if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                            acknowledged_revision = Some(ack);
-                            acknowledged_hash = Some(hash);
-                        }
+                    if let (Some(ack), Some(hash)) = (ack, hash)
+                        && hash.len() == 64
+                        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    {
+                        acknowledged_revision = Some(ack);
+                        acknowledged_hash = Some(hash);
                     }
                     if !journal_exists {
                         if acknowledged_revision == Some(head) {
