@@ -90,9 +90,16 @@ impl Database {
         .transpose()
     }
 
-    pub(crate) async fn revoke_operator_human_grant(&self, grant_id: Uuid) -> Result<(), AppError> {
-        sqlx::query("DELETE FROM operator_human_grants WHERE grant_id = $1")
-            .bind(grant_id.to_string())
+    pub(crate) async fn revoke_operator_human_grant(
+        &self,
+        issuer: &str,
+        selector: OperatorGrantSelector<'_>,
+    ) -> Result<(), AppError> {
+        let (kind, id) = selector.parts();
+        sqlx::query("DELETE FROM operator_human_grants WHERE issuer = $1 AND selector_kind = $2 AND selector_id = $3")
+            .bind(issuer)
+            .bind(kind)
+            .bind(id)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -167,7 +174,10 @@ mod tests {
                     .is_none()
             );
         }
-        database.revoke_operator_human_grant(grant).await.unwrap();
+        database
+            .revoke_operator_human_grant(issuer, selector)
+            .await
+            .unwrap();
         assert!(
             database
                 .read_operator_human_grant(issuer, selector)

@@ -213,8 +213,8 @@ pub use billing::{
     ReplaceEntitlementInput, SettlementAdjustmentReconcileResult,
 };
 pub(crate) use credentials::{
-    CloudCredentialProvisioningInput, replace_key_routing_grants_in_transaction,
-    validate_key_policy,
+    CloudCredentialProvisioningInput, OperatorGrantSelector,
+    replace_key_routing_grants_in_transaction, validate_key_policy,
 };
 pub use credentials::{CreateKeyInput, CreateServiceTokenInput, ProvisionedCloudCredential};
 pub use failed_request_cost_backfill::{

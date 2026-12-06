@@ -163,8 +163,12 @@ struct Session {
     issuer: String,
     subject: String,
     principal: Uuid,
-    generation: i64,
-    link_id: String,
+    #[serde(default)]
+    generation: Option<i64>,
+    #[serde(default)]
+    link_id: Option<String>,
+    #[serde(default)]
+    human_grant_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -348,22 +352,34 @@ pub(in crate::api) async fn callback(
         now,
     )?;
     verify_access_token_hash(claims.at_hash.as_deref(), tokens.access_token.as_deref())?;
-    let identity = state
-        .db
-        .authenticate_operator_identity(config.issuer.as_str(), &claims.sub)
-        .await?;
+    let (identity, generation, link_id, human_grant_id) = if super::direct_human_grants_enabled() {
+        let (grant, identity, _) = state
+            .db
+            .read_operator_human_grant(
+                config.issuer.as_str(),
+                crate::db::OperatorGrantSelector::Subject(&claims.sub),
+            )
+            .await?
+            .ok_or(AppError::Forbidden)?;
+        (identity, None, None, Some(grant))
+    } else {
+        let (identity, _, link_id) = state
+            .db
+            .bound_operator_identity(config.issuer.as_str(), &claims.sub)
+            .await?;
+        let generation = identity
+            .credential_generation
+            .ok_or(AppError::Unauthorized)?;
+        (identity, Some(generation), Some(link_id), None)
+    };
     let session = Session {
         session_epoch: Uuid::new_v4(),
         issuer: config.issuer.to_string(),
-        subject: claims.sub.clone(),
-        link_id: state
-            .db
-            .operator_identity_link_id(config.issuer.as_str(), &claims.sub)
-            .await?,
+        subject: claims.sub,
         principal: identity.service_id.ok_or(AppError::Unauthorized)?,
-        generation: identity
-            .credential_generation
-            .ok_or(AppError::Unauthorized)?,
+        generation,
+        link_id,
+        human_grant_id,
     };
     let token = random()?;
     state
@@ -408,13 +424,31 @@ async fn validated_session(
     if session.issuer != config.issuer.as_str() {
         return Err(AppError::Unauthorized);
     }
+    if super::direct_human_grants_enabled() {
+        let grant_id = session.human_grant_id.ok_or(AppError::Unauthorized)?;
+        let (current_grant, identity, display_name) = state
+            .db
+            .read_operator_human_grant(
+                &session.issuer,
+                crate::db::OperatorGrantSelector::Subject(&session.subject),
+            )
+            .await?
+            .ok_or(AppError::Forbidden)?;
+        if grant_id != current_grant || identity.service_id != Some(session.principal) {
+            return Err(AppError::Unauthorized);
+        }
+        return Ok((identity, session, display_name));
+    }
+    if session.human_grant_id.is_some() {
+        return Err(AppError::Unauthorized);
+    }
     let (identity, display_name, link_id) = state
         .db
         .bound_operator_identity(&session.issuer, &session.subject)
         .await?;
-    if link_id != session.link_id
+    if Some(link_id) != session.link_id
         || identity.service_id != Some(session.principal)
-        || identity.credential_generation != Some(session.generation)
+        || identity.credential_generation != session.generation
     {
         return Err(AppError::Unauthorized);
     }
@@ -442,6 +476,7 @@ pub(in crate::api) async fn session_context(
                 "session_epoch": session.session_epoch,
                 "display_name": display_name,
                 "authorization_scope": authorization_scope,
+                "scopes": identity.scopes,
             }))
             .into_response(),
         )
@@ -620,12 +655,15 @@ mod tests {
             issuer: issuer.into(),
             subject: subject.into(),
             principal: principal.service_id,
-            generation: identity.credential_generation.unwrap(),
-            link_id: state
-                .db
-                .operator_identity_link_id(issuer, subject)
-                .await
-                .unwrap(),
+            generation: identity.credential_generation,
+            link_id: Some(
+                state
+                    .db
+                    .operator_identity_link_id(issuer, subject)
+                    .await
+                    .unwrap(),
+            ),
+            human_grant_id: None,
         };
         let token = random().unwrap();
         state
@@ -834,6 +872,7 @@ mod tests {
                     "session_epoch": session.session_epoch,
                     "display_name": "interactive and machine boundary fixture",
                     "authorization_scope": "global",
+                    "scopes": ["keys:write", "requests:read", "metrics:read", "upstreams:import:write"],
                 })
             );
             let epoch = value["session_epoch"].as_str().unwrap();

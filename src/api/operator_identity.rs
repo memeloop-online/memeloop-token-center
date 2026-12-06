@@ -81,11 +81,17 @@ pub(super) async fn mode() -> Response {
         .into_response()
 }
 
+fn direct_human_grants_enabled() -> bool {
+    std::env::var("MTC_OPERATOR_HUMAN_GRANTS").as_deref() == Ok("true")
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct IdentityLink {
     subject: String,
     service_principal_id: Uuid,
+    scopes: Option<Vec<String>>,
+    tenant_external_id: Option<String>,
 }
 
 pub(super) async fn link(
@@ -100,6 +106,27 @@ pub(super) async fn link(
     let config = AuthentikOperator::configured().ok_or(AppError::NotFound)?;
     if !valid_uid(&input.subject) {
         return Err(AppError::BadRequest("Invalid authentik subject".into()));
+    }
+    if direct_human_grants_enabled() {
+        let scopes = input.scopes.ok_or_else(|| {
+            AppError::BadRequest("Direct operator grants require explicit scopes".into())
+        })?;
+        state
+            .db
+            .create_operator_human_grant(
+                config.issuer.as_str(),
+                crate::db::OperatorGrantSelector::Subject(&input.subject),
+                input.service_principal_id,
+                &scopes,
+                input.tenant_external_id.as_deref(),
+            )
+            .await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if input.scopes.is_some() || input.tenant_external_id.is_some() {
+        return Err(AppError::BadRequest(
+            "Direct operator grants are not enabled".into(),
+        ));
     }
     state
         .db
@@ -122,6 +149,16 @@ pub(super) async fn unlink(
     let config = AuthentikOperator::configured().ok_or(AppError::NotFound)?;
     if !valid_uid(&subject) {
         return Err(AppError::BadRequest("Invalid authentik subject".into()));
+    }
+    if direct_human_grants_enabled() {
+        state
+            .db
+            .revoke_operator_human_grant(
+                config.issuer.as_str(),
+                crate::db::OperatorGrantSelector::Subject(&subject),
+            )
+            .await?;
+        return Ok(StatusCode::NO_CONTENT);
     }
     state
         .db
