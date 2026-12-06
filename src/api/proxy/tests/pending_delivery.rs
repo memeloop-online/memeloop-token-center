@@ -872,23 +872,25 @@ async fn provider_reported_authority_arbitration_keeps_durable_bytes_and_release
                 .pending_terminals
                 .contains_receipt_for_test(receipt_id)
         );
-        let financial: (String, Option<String>, String, Option<i64>, i64, i64) = sqlx::query_as(
+        let financial: (String, Option<String>, String, Option<i64>, i64) = sqlx::query_as(
             "SELECT p.state, p.receipt_id, r.status, r.actual_micros, \
-             (SELECT COUNT(*) FROM ledger_entries WHERE source = r.id), \
-             (SELECT COUNT(*) FROM request_events WHERE request_id = p.request_id AND event_kind = 'finished') \
+             (SELECT COUNT(*) FROM ledger_entries WHERE source = r.id) \
              FROM pending_proxy_settlements p JOIN usage_reservations r ON r.id = p.reservation_id WHERE p.request_id = $1",
         ).bind(record.request_id.to_string()).fetch_one(&pool).await.unwrap();
         assert_eq!(
             financial,
-            (
-                "pending".to_owned(),
-                None,
-                "reserved".to_owned(),
-                None,
-                0,
-                0
-            )
+            ("pending".to_owned(), None, "reserved".to_owned(), None, 0)
         );
+        // The execution receipt is visible independently of financial arbitration.
+        let finished: Vec<(Option<i64>, i64, i64, i64)> = sqlx::query_as(
+            "SELECT status_code, input_tokens, output_tokens, cost_micros FROM request_events \
+             WHERE request_id = $1 AND event_kind = 'finished'",
+        )
+        .bind(record.request_id.to_string())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(finished, [(Some(200), 0, 0, 0)]);
         assert_eq!(fixture.state.proxy_lifecycles.active(), 0);
         pool.close().await;
         upstream.verify().await;
