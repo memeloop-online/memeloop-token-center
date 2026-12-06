@@ -1513,8 +1513,12 @@ async fn archive_session_body_with_lease(
     {
         return Ok(false);
     }
-    let archive =
-        archive_session_body_with_result(state, lease_owner, request_id, report_deferred_error);
+    let archive = Box::pin(archive_session_body_with_result(
+        state,
+        lease_owner,
+        request_id,
+        report_deferred_error,
+    ));
     drive_archive_with_heartbeat(lease_owner, request_id, archive, || {
         state.db.renew_session_body_archive(lease_owner, request_id)
     })
