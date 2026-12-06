@@ -726,7 +726,7 @@ async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes(
 }
 
 #[tokio::test(start_paused = true)]
-async fn first_request_segment_waits_for_retained_credit_despite_free_global_ram() {
+async fn request_spills_and_replays_while_all_retained_credit_is_held() {
     let memory = Arc::new(ProxyMemoryBudget::new(512 * 1024));
     let persistence = Arc::new(Persistence::default());
     let outside = memory.try_reserve_carrier_ingress(128 * 1024).unwrap();
@@ -736,26 +736,45 @@ async fn first_request_segment_waits_for_retained_credit_despite_free_global_ram
         uuid::Uuid::now_v7(),
     )
     .unwrap();
-    let mut capture = Box::pin(BodyCarrier::capture_owned(
+    let expected = vec![b's'; 192 * 1024];
+    let capture = BodyCarrier::capture_owned(
         stream::iter([Ok::<_, std::io::Error>((
-            Bytes::from_static(b"first"),
+            Bytes::from(expected.clone()),
             None,
         ))]),
         CarrierCapture::new(
             memory.clone(),
-            Some(ArchiveStore::memory_for_test()),
+            Some(ArchiveStore::single_put_memory_transport_for_test()),
             staging,
         )
         .with_background_spill(persistence.clone()),
-    ));
-    assert!(futures_util::poll!(&mut capture).is_pending());
+    );
+    let source = tokio::time::timeout(std::time::Duration::from_secs(5), capture)
+        .await
+        .expect("full retained pool cannot block paid spill")
+        .unwrap();
+    assert_eq!(memory.snapshot().2, 128 * 1024);
+    assert_eq!(memory.snapshot().0, 192 * 1024);
+    assert_eq!(
+        source
+            .segments
+            .iter()
+            .filter(|segment| { matches!(&*segment.lock().unwrap(), Segment::Object(_)) })
+            .count(),
+        2
+    );
+    assert_eq!(source.digest(), blake3::hash(&expected).to_hex().as_str());
+    let mut replay = source.open_stream();
+    let mut actual = Vec::new();
+    while let Some(chunk) = replay.next().await {
+        actual.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(actual, expected);
+    drop(replay);
+    drop(source);
     assert_eq!(memory.snapshot().0, 128 * 1024);
     assert_eq!(persistence.pending_archives_for_test(), 0);
     drop(outside);
-    let source = capture.await.unwrap();
-    assert_eq!(source.len(), 5);
-    assert_eq!(source.digest(), blake3::hash(b"first").to_hex().as_str());
-    drop(source);
     assert_eq!(memory.snapshot().0, 0);
 }
 

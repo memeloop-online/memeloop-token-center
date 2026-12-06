@@ -515,12 +515,13 @@ impl BodyCarrier {
                             if let Some(attempt) = source.prepare_offload(None).await? {
                                 pending_spill = Some(CaptureSpill::start(attempt, persistence));
                             } else {
-                                // No owned segment can release retained credit. Wait
-                                // for both original credit classes; global RAM alone
-                                // does not authorize another retained request segment.
-                                let (allocation, retained) =
-                                    source.memory.reserve_carrier_ingress(part.len()).await?;
-                                break (allocation, Some(retained));
+                                // No RAM segment is available to spill. Seed one
+                                // bounded segment with ordinary global credit;
+                                // the next miss must spill it before seeding again.
+                                break (
+                                    source.memory.reserve_carrier_bytes(part.len()).await?,
+                                    None,
+                                );
                             }
                         }
                         let spill = pending_spill.as_mut().expect("one owned spill");
