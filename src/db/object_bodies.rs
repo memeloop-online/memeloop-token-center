@@ -605,6 +605,25 @@ pub(super) fn text_slice(text: &str, offset: i64, limit: i64) -> Result<(String,
     Ok((text.chars().skip(start).take(maximum).collect(), total))
 }
 
+// CAS and raw-v1 references require their durable publication roots. Only old
+// object paths may use the source locator already authorized by this read.
+fn legacy_bound_object(state: crate::model::RequestArchiveState, locator: Option<&str>) -> bool {
+    state == crate::model::RequestArchiveState::Bound
+        && locator.is_some_and(|path| {
+            !path.is_empty()
+                && !path.starts_with("tenants/")
+                && !path.starts_with("objects/blake3/")
+                && !path.starts_with("stores/training/")
+                && !path.starts_with("stores/staging/")
+                && path.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
+                })
+                && !path
+                    .split('/')
+                    .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,23 +781,4 @@ mod tests {
         );
         assert_eq!(text_slice("甲乙丙丁", 1, 2).unwrap(), ("乙丙".into(), 4));
     }
-}
-
-// CAS and raw-v1 references require their durable publication roots. Only old
-// object paths may use the source locator already authorized by this read.
-fn legacy_bound_object(state: crate::model::RequestArchiveState, locator: Option<&str>) -> bool {
-    state == crate::model::RequestArchiveState::Bound
-        && locator.is_some_and(|path| {
-            !path.is_empty()
-                && !path.starts_with("tenants/")
-                && !path.starts_with("objects/blake3/")
-                && !path.starts_with("stores/training/")
-                && !path.starts_with("stores/staging/")
-                && path.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
-                })
-                && !path
-                    .split('/')
-                    .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-        })
 }

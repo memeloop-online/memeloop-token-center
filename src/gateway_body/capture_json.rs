@@ -604,21 +604,23 @@ mod tests {
             peak = peak.max(budget.snapshot().0);
             assert!(parser.active.is_some(), "fixture has enough real credit");
         }
-        let slot = parser.active.as_ref().unwrap();
-        let state = slot.lock().unwrap();
-        let active = state.as_ref().unwrap();
-        assert_eq!(active.snapshot.pages.len(), wire.len().div_ceil(PAGE_BYTES));
-        let snapshot_capacity = active
-            .snapshot
-            .pages
-            .iter()
-            .map(|page| page.bytes.capacity())
-            .sum::<usize>()
-            + active.snapshot.pages.capacity() * std::mem::size_of::<Page>();
-        let minimum = active.credit.request_json_reserved_bytes() + snapshot_capacity + PAGE_BYTES;
-        assert!(budget.snapshot().0 >= minimum);
-        assert!(peak <= budget.snapshot().1);
-        drop(state);
+        {
+            let slot = parser.active.as_ref().unwrap();
+            let state = slot.lock().unwrap();
+            let active = state.as_ref().unwrap();
+            assert_eq!(active.snapshot.pages.len(), wire.len().div_ceil(PAGE_BYTES));
+            let snapshot_capacity = active
+                .snapshot
+                .pages
+                .iter()
+                .map(|page| page.bytes.capacity())
+                .sum::<usize>()
+                + active.snapshot.pages.capacity() * std::mem::size_of::<Page>();
+            let minimum =
+                active.credit.request_json_reserved_bytes() + snapshot_capacity + PAGE_BYTES;
+            assert!(budget.snapshot().0 >= minimum);
+            assert!(peak <= budget.snapshot().1);
+        }
         parser
             .finish(wire.len() as u64, blake3::hash(&wire).to_hex().as_str())
             .await;
