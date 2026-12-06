@@ -1184,6 +1184,8 @@ impl Database {
         let mut rebuilt_snapshot = None;
         let (prepared_snapshot, prepared_paths) = {
             let prepare_now = unix_millis();
+            #[cfg(test)]
+            crate::worker::trace_source_commit_stage_for_test("read_preparation");
             let prepare = sqlx::query(
                 "SELECT tenant_id, key_id, principal_id, request_json, hints_json, observed_at, lease_owner, COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json, CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required, statistics_outcome FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $2 AND COALESCE(terminal_lease_expires_at, lease_expires_at) >= $3",
             )
@@ -1297,6 +1299,8 @@ impl Database {
                     "conversation semantic payload marker mismatch".into(),
                 ));
             }
+            #[cfg(test)]
+            crate::worker::trace_source_commit_stage_for_test("materialize_content");
             if snapshot.is_none()
                 || snapshot
                     .as_ref()
@@ -1350,7 +1354,11 @@ impl Database {
             };
             // No request/session/projection gate is held while this potentially
             // large immutable graph is received from PostgreSQL.
+            #[cfg(test)]
+            crate::worker::trace_source_commit_stage_for_test("begin_candidate_read");
             let mut read = self.pool.begin().await?;
+            #[cfg(test)]
+            crate::worker::trace_source_commit_stage_for_test("read_candidates");
             let candidates = fetch_conversation_candidates(
                 &mut read,
                 &tenant,
@@ -1361,6 +1369,8 @@ impl Database {
                 &request_id.to_string(),
             )
             .await?;
+            #[cfg(test)]
+            crate::worker::trace_source_commit_stage_for_test("read_prefix_paths");
             let paths = prefix_storage::PreparedCandidatePaths::load(
                 &mut read,
                 tenant,
@@ -1368,16 +1378,24 @@ impl Database {
                 leaf.as_deref(),
             )
             .await?;
+            #[cfg(test)]
+            crate::worker::trace_source_commit_stage_for_test("commit_candidate_read");
             read.commit().await?;
             (snapshot, paths)
         };
 
+        #[cfg(test)]
+        crate::worker::trace_source_commit_stage_for_test("begin_projection");
         let mut transaction = self.begin_write_transaction().await?;
         let result: Result<bool, ConversationContentError> = async {
+        #[cfg(test)]
+        crate::worker::trace_source_commit_stage_for_test("projection_writer_lock");
         if !super::super::projection_lock::try_lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await? {
             return Err(ConversationContentError::ProjectionBusy);
         }
         let now = unix_millis();
+        #[cfg(test)]
+        crate::worker::trace_source_commit_stage_for_test("read_terminal");
         let terminal = sqlx::query(
             "SELECT created_at, projected_at FROM terminal_projection_outbox WHERE request_id = $1",
         )
@@ -1419,6 +1437,8 @@ impl Database {
                 "SELECT tenant_id, key_id, principal_id, request_json, hints_json, client_name, upstream_response_id, observed_at, key_snapshot_json, COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json, CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required, statistics_outcome FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $2 AND COALESCE(terminal_lease_expires_at, lease_expires_at) >= $3"
             }
         };
+        #[cfg(test)]
+        crate::worker::trace_source_commit_stage_for_test("lock_projection_task");
         let task = sqlx::query(select)
             .bind(request_id.to_string())
             .bind(lease_owner.to_string())
@@ -1512,12 +1532,16 @@ impl Database {
         // A declared identity may already have been published without waiting
         // for archive content. Enrich that same observation rather than
         // counting the request again or replacing its client provenance.
+        #[cfg(test)]
+        crate::worker::trace_source_commit_stage_for_test("read_observation");
         let identity_pending = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM conversation_observations WHERE request_id = $1 AND leaf_node_hash IS NULL",
         )
         .bind(request_id.to_string())
         .fetch_one(&mut *transaction)
         .await? != 0;
+        #[cfg(test)]
+        crate::worker::trace_source_commit_stage_for_test("rewrite_observation");
         let rewrote_existing = if !identity_pending && let Some(snapshot) = snapshot.as_ref() {
             let tenant = tenant_id.to_string();
             let request = request_id.to_string();
@@ -1533,6 +1557,8 @@ impl Database {
             false
         };
         if !rewrote_existing {
+            #[cfg(test)]
+            crate::worker::trace_source_commit_stage_for_test("record_observation");
             self.record_conversation_observation_with_prepared_paths_in_transaction(
                 &mut transaction,
                 ConversationObservationInput {
@@ -1566,6 +1592,8 @@ impl Database {
             task.try_get::<Option<String>, _>("semantic_snapshot_json")?
         };
         let receipt = completed_snapshot.as_deref().map(semantic_payload::completed_receipt);
+        #[cfg(test)]
+        crate::worker::trace_source_commit_stage_for_test("acknowledge_projection");
         let acknowledged = sqlx::query(
             "UPDATE conversation_projection_outbox SET projected_at = $1, statistics_outcome = 'session_body', lease_owner = $5, lease_expires_at = NULL, terminal_lease_owner = NULL, terminal_lease_expires_at = NULL, semantic_snapshot_json = CASE WHEN semantic_payload_snapshot_json IS NULL THEN $4 ELSE NULL END, semantic_payload_snapshot_json = CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN $4 ELSE NULL END WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3",
         )
@@ -1581,8 +1609,12 @@ impl Database {
                 "conversation projection lease ownership changed".into(),
             ).into());
         }
+        #[cfg(test)]
+        crate::worker::trace_source_commit_stage_for_test("delete_payload");
         sqlx::query("DELETE FROM conversation_semantic_payloads WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3")
             .bind(request_id.to_string()).bind(tenant_id.to_string()).bind(key_id.to_string()).execute(&mut *transaction).await?;
+        #[cfg(test)]
+        crate::worker::trace_source_commit_stage_for_test("emit_projected_event");
         emit_conversation_projected_event_in_transaction(
             &mut transaction,
             request_id,
@@ -1595,6 +1627,8 @@ impl Database {
         }.await;
         match result {
             Ok(true) => {
+                #[cfg(test)]
+                crate::worker::trace_source_commit_stage_for_test("commit_transaction");
                 transaction.commit().await?;
                 Ok(true)
             }

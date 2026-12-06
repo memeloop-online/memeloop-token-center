@@ -1541,6 +1541,13 @@ pub(crate) fn trace_source_identity_for_test<F: Future>(
     SOURCE_IDENTITY_TRACE.scope((), future)
 }
 
+#[cfg(test)]
+pub(crate) fn trace_source_commit_stage_for_test(stage: &'static str) {
+    if SOURCE_IDENTITY_TRACE.try_with(|()| ()).is_ok() {
+        eprintln!("source_identity commit_stage={stage} outcome=entered");
+    }
+}
+
 // Compile to the original await in production; test output contains static
 // stages and the existing safe error category, never request/object values.
 macro_rules! source_identity_await {
