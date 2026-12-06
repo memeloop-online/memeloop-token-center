@@ -30,6 +30,7 @@ pub enum SchemaTrack {
     Linear169,
     Linear170,
     Linear171,
+    Linear172,
 }
 impl SchemaTrack {
     pub(crate) fn linear_generation(&self) -> i64 {
@@ -43,6 +44,7 @@ impl SchemaTrack {
             Self::Linear169 => 169,
             Self::Linear170 => 170,
             Self::Linear171 => 171,
+            Self::Linear172 => 172,
         }
     }
 }
@@ -100,7 +102,7 @@ pub fn manifest() -> CapabilityManifest {
             CapabilityRole::Maintenance,
         ]
         .into_iter()
-        .map(|role| (role, permissions::requirements_at(role, 171)))
+        .map(|role| (role, permissions::requirements_at(role, 172)))
         .collect(),
         nodes: vec![
             CapabilityNode {
@@ -171,6 +173,33 @@ pub fn manifest() -> CapabilityManifest {
                     name,
                     postgres_type,
                     nullable: false,
+                })
+                .collect(),
+            },
+            CapabilityNode {
+                id: "operator.human_grants.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["operator.browser_sessions.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0172_operator_human_grants.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: [
+                    ("grant_id", false),
+                    ("issuer", false),
+                    ("selector_kind", false),
+                    ("selector_id", false),
+                    ("principal_id", false),
+                    ("scopes_json", false),
+                    ("tenant_external_id", true),
+                ]
+                .into_iter()
+                .map(|(name, nullable)| ColumnContract {
+                    table: "operator_human_grants",
+                    name,
+                    postgres_type: "text",
+                    nullable,
                 })
                 .collect(),
             },

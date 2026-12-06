@@ -28,7 +28,7 @@ pub(in crate::db) async fn inspect(
         return Ok(None);
     }
     let last = *versions.last().unwrap();
-    if !(163..=171).contains(&last) {
+    if !(163..=172).contains(&last) {
         return Err(drift("unsupported migration sequence"));
     }
     let expected: Vec<_> = POSTGRES_MIGRATIONS
@@ -54,7 +54,8 @@ pub(in crate::db) async fn inspect(
         168 => SchemaTrack::Linear168,
         169 => SchemaTrack::Linear169,
         170 => SchemaTrack::Linear170,
-        _ => SchemaTrack::Linear171,
+        171 => SchemaTrack::Linear171,
+        _ => SchemaTrack::Linear172,
     };
     let mut signatures = Vec::new();
     for requirement in permissions::requirements_at(role, last) {
@@ -102,6 +103,7 @@ pub(in crate::db) async fn inspect(
                     "archive.existing_session_anchor.v1" => 169,
                     "operator.identity_links.v1" => 170,
                     "operator.browser_sessions.v1" => 171,
+                    "operator.human_grants.v1" => 172,
                     _ => return Err(drift("unknown capability node")),
                 };
             if required {
@@ -192,6 +194,9 @@ pub(in crate::db) async fn inspect(
             if last >= 171 {
                 ids.push("operator.browser_sessions.v1".to_owned());
             }
+            if last >= 172 {
+                ids.push("operator.human_grants.v1".to_owned());
+            }
             ids
         },
         verified_at: crate::db::unix_millis(),
@@ -241,6 +246,13 @@ impl Database {
         if matches!(self.backend, DatabaseBackend::PostgreSql) && report.is_none() {
             return Err(drift(
                 "PostgreSQL startup requires a proven supported schema",
+            ));
+        }
+        if role == CapabilityRole::Control
+            && self.schema_track.get() != Some(&SchemaTrack::Linear172)
+        {
+            return Err(drift(
+                "Control requires verified operator human grants schema 172",
             ));
         }
         Ok(report)

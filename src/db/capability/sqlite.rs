@@ -204,6 +204,11 @@ impl Database {
                 "operator_browser_sessions",
                 include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
             ),
+            (
+                172,
+                "operator_human_grants",
+                include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
+            ),
         ] {
             if last.is_some_and(|v| v >= version) {
                 let actual: Option<String> = sqlx::query_scalar(
@@ -224,7 +229,9 @@ impl Database {
         self.install_schema_track(if last == Some(166) {
             super::SchemaTrack::Linear166
         } else {
-            if last == Some(171) {
+            if last == Some(172) {
+                super::SchemaTrack::Linear172
+            } else if last == Some(171) {
                 super::SchemaTrack::Linear171
             } else if last == Some(170) {
                 super::SchemaTrack::Linear170

@@ -110,7 +110,7 @@ pub fn requirements_at(role: CapabilityRole, version: i64) -> Vec<RelationOperat
             },
         });
     }
-    if version >= 170 && matches!(role, CapabilityRole::Control) {
+    if (170..172).contains(&version) && matches!(role, CapabilityRole::Control) {
         rows.push(RelationOperations {
             table: "operator_identity_links",
             operations: &["SELECT", "INSERT", "DELETE"],
@@ -120,6 +120,13 @@ pub fn requirements_at(role: CapabilityRole, version: i64) -> Vec<RelationOperat
         rows.push(RelationOperations {
             table: "operator_browser_sessions",
             operations: &["SELECT", "INSERT", "DELETE"],
+        });
+    }
+    if version >= 172 && matches!(role, CapabilityRole::Control) {
+        rows.push(RelationOperations {
+            table: "operator_human_grants",
+            // PostgreSQL locking reads during refresh admission require UPDATE.
+            operations: &["SELECT", "INSERT", "UPDATE", "DELETE"],
         });
     }
     rows

@@ -1976,7 +1976,7 @@ impl Database {
                 ));
             }
         } else {
-            self.install_schema_track(super::capability::SchemaTrack::Linear171)?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear172)?;
         }
         Ok(())
     }
