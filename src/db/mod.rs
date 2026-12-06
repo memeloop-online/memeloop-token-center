@@ -331,6 +331,8 @@ pub struct Database {
     schema_track: std::sync::Arc<std::sync::OnceLock<capability::SchemaTrack>>,
     gateway_persistence: std::sync::Arc<gateway_persistence::GatewayPersistence>,
     #[cfg(test)]
+    deferred_operational_events_test: (bool, bool),
+    #[cfg(test)]
     pub(crate) oauth_refresh_write_phase_seam:
         std::sync::Arc<tokio::sync::Mutex<Option<OAuthRefreshWritePhaseSeam>>>,
 }
@@ -787,6 +789,8 @@ impl Database {
             auxiliary_pool_max_connections: 2,
             connection_profile: profile,
             #[cfg(test)]
+            deferred_operational_events_test: (false, false),
+            #[cfg(test)]
             oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         };
         if matches!(backend, DatabaseBackend::Sqlite) && matches!(profile, ConnectionProfile::Serve)
@@ -968,6 +972,8 @@ impl Database {
             schema_track: self.schema_track.clone(),
             auxiliary_pool_max_connections: self.auxiliary_pool_max_connections,
             connection_profile: self.connection_profile,
+            #[cfg(test)]
+            deferred_operational_events_test: self.deferred_operational_events_test,
             #[cfg(test)]
             oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
