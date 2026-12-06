@@ -1,5 +1,29 @@
 use super::*;
 
+// An operational receipt may precede the independently published diagnostic.
+// Observe only this authorized request; absence remains a bounded test failure.
+pub(super) async fn wait_for_rejection_summary(
+    fixture: &CodexRouteFixture,
+    request_id: Uuid,
+) -> crate::model::RequestArchiveRefs {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let refs = fixture
+                .state
+                .db
+                .request_archive_refs(fixture.key_id, request_id)
+                .await
+                .unwrap();
+            if refs.view.supplier_error.is_some() {
+                return refs;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("same-request supplier summary must become visible independently of its terminal receipt")
+}
+
 async fn restored_rejection(fixture: &CodexRouteFixture, request_id: Uuid) -> Bytes {
     let key = fixture
         .state
@@ -241,12 +265,18 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
         });
         assert_eq!(stored.as_ref(), serde_json::to_vec(&original).unwrap());
         assert_eq!(bytes, stored);
-        let refs = fixture
-            .state
-            .db
-            .request_archive_refs(fixture.key_id, record.request_id)
-            .await
-            .unwrap();
+        let expected_reason =
+            crate::supplier_error::SafeReason::from_supplier(Some(code), Some(message));
+        let refs = if expected_reason.is_some() {
+            wait_for_rejection_summary(&fixture, record.request_id).await
+        } else {
+            fixture
+                .state
+                .db
+                .request_archive_refs(fixture.key_id, record.request_id)
+                .await
+                .unwrap()
+        };
         assert!(
             !refs
                 .response_object
@@ -257,9 +287,7 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
         // Raw-object locators are not parsed by overview readers.
         assert!(record.supplier_error.is_none());
         let projected = refs.view.supplier_error.as_ref();
-        if let Some(reason) =
-            crate::supplier_error::SafeReason::from_supplier(Some(code), Some(message))
-        {
+        if let Some(reason) = expected_reason {
             assert_eq!(
                 projected.map(|summary| summary.code.as_str()),
                 Some(reason.code())

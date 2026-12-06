@@ -152,12 +152,16 @@ async fn kimi_error_envelopes_preserve_original_bytes_and_safe_internal_classifi
             assert_eq!(record.route_id, Some(fixture.route_id));
             assert_eq!((record.input_tokens, record.output_tokens), (0, 0));
             assert_eq!(record.cost, "0");
-            let refs = fixture
-                .state
-                .db
-                .request_archive_refs(fixture.key_id, request_id)
-                .await
-                .unwrap();
+            let refs = if expected_reason.is_some() {
+                upstream_error_details::wait_for_rejection_summary(&fixture, request_id).await
+            } else {
+                fixture
+                    .state
+                    .db
+                    .request_archive_refs(fixture.key_id, request_id)
+                    .await
+                    .unwrap()
+            };
             assert!(
                 !refs
                     .response_object
