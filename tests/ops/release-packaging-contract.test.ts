@@ -146,7 +146,13 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(!read('src/plugin/application/installation.rs').includes('LD_LIBRARY_PATH", "/usr/local/lib'));
   assert.ok(!read('src/plugin_runtime_companions.rs').includes('/usr/local/bin/cosign'));
   assert.ok(!read('Dockerfile.release').includes('npm run build'));
-  assert.equal(memoryBinary?.if, "needs.changes.outputs.memory == 'true'");
+  assert.equal(memoryBinary?.needs, undefined);
+  const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
+  assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
+  assert.equal(memoryDockerBuild?.if, "steps.memory-scope.outputs.memory == 'true'");
+  for (const step of memoryBinary?.steps?.slice((memoryBinary?.steps?.indexOf(memoryScope!) ?? -1) + 1) ?? []) {
+    assert.equal(step.if, "steps.memory-scope.outputs.memory == 'true'", 'every artifact step must follow the same memory scope');
+  }
   assert.equal(memoryAcceptance?.if, "needs.changes.outputs.memory_acceptance == 'true'");
   assert.equal(rust?.if, "needs.changes.outputs.rust == 'true'");
   assert.equal(web?.if, "needs.changes.outputs.web == 'true'");
@@ -154,7 +160,6 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(web?.needs?.includes('changes'));
   assert.ok(rust?.needs?.includes('changes'));
   assert.ok(migration?.needs?.includes('changes'));
-  assert.ok(memoryBinary?.needs?.includes('changes'));
   assert.ok(memoryAcceptance?.needs?.includes('memory-binary'));
   const memoryAcceptanceNeeds = Array.isArray(memoryAcceptance?.needs)
     ? memoryAcceptance.needs
