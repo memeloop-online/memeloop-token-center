@@ -1,4 +1,5 @@
 import { cloneElement, useLayoutEffect, useMemo, useRef, useState, type HTMLAttributes, type KeyboardEvent, type ReactElement } from 'react';
+import { TableRowHeights } from './TableRowHeights';
 import './windowedTable.css';
 
 /** One measured window for native tables. Focused rows remain mounted while scrolling. */
@@ -16,19 +17,8 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
   const anchor = useRef<{ key: string; offset: number } | undefined>(undefined);
   const keys = useMemo(() => rows.map(rowKey), [rows, rowKey]);
   const indexes = useMemo(() => new Map(keys.map((key, index) => [key, index])), [keys]);
-  const offsets = useMemo(() => {
-    const values = [0];
-    // An estimate affects only unmeasured scroll geometry, never the total accessible rows.
-    const known = [...heights.current.values()];
-    const estimate = known.length ? known.reduce((sum, height) => sum + height, 0) / known.length : 80;
-    for (const key of keys) values.push(values[values.length - 1] + (heights.current.get(key) ?? estimate));
-    return values;
-  }, [keys, measurement]);
-  const atOffset = (offset: number) => {
-    let low = 0; let high = keys.length;
-    while (low < high) { const middle = (low + high) >>> 1; if (offsets[middle + 1] <= offset) low = middle + 1; else high = middle; }
-    return Math.min(low, Math.max(0, keys.length - 1));
-  };
+  const heightIndex = useMemo(() => new TableRowHeights(keys, heights.current), [keys]);
+  const atOffset = (offset: number) => heightIndex.indexAt(offset);
   const top = Math.max(0, view.top - view.bodyTop);
   const first = atOffset(Math.max(0, top - view.height));
   const last = Math.min(keys.length, atOffset(top + view.height * 2) + 1);
@@ -36,32 +26,42 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
   if (focused && indexes.has(focused)) resident.add(indexes.get(focused)!);
   const visible = [...resident].sort((a, b) => a - b);
 
+  const syncViewport = (section: HTMLTableSectionElement, viewport: HTMLElement) => {
+    const next = { top: viewport.scrollTop, height: viewport.clientHeight, bodyTop: section.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop };
+    const scroll = Math.max(0, next.top - next.bodyTop);
+    const index = heightIndex.indexAt(scroll);
+    anchor.current = keys[index] ? { key: keys[index], offset: scroll - heightIndex.offset(index) } : undefined;
+    setView(current => current.top === next.top && current.height === next.height && current.bodyTop === next.bodyTop ? current : next);
+  };
+
+  useLayoutEffect(() => {
+    // This cleanup follows collection/order changes, never row measurements.
+    for (const key of heights.current.keys()) if (!indexes.has(key)) heights.current.delete(key);
+  }, [indexes]);
+
+  useLayoutEffect(() => {
+    const section = body.current; const viewport = section?.closest<HTMLElement>('.windowed-table-scroll');
+    if (!section || !viewport) return;
+    const saved = anchor.current;
+    if (saved) {
+      const index = indexes.get(saved.key);
+      const bodyTop = section.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop;
+      viewport.scrollTop = index === undefined ? 0 : bodyTop + heightIndex.offset(index) + saved.offset;
+    }
+    syncViewport(section, viewport);
+  }, [heightIndex, measurement]);
+
   useLayoutEffect(() => {
     const section = body.current; const viewport = section?.closest<HTMLElement>('.windowed-table-scroll');
     if (!section || !viewport) return;
     const table = section.closest('table')!;
-    table.setAttribute('aria-rowcount', String(rows.length + 1));
+    table.setAttribute('aria-rowcount', String(keys.length + 1));
     table.setAttribute('aria-colcount', String(columnCount));
-    const update = () => setView(current => {
-      const next = { top: viewport.scrollTop, height: viewport.clientHeight, bodyTop: section.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop };
-      return current.top === next.top && current.height === next.height && current.bodyTop === next.bodyTop ? current : next;
-    });
+    const update = () => syncViewport(section, viewport);
     const resize = new ResizeObserver(update);
     resize.observe(viewport); viewport.addEventListener('scroll', update, { passive: true }); update();
     return () => { resize.disconnect(); viewport.removeEventListener('scroll', update); };
-  }, [rows.length, columnCount]);
-
-  useLayoutEffect(() => {
-    const valid = new Set(keys);
-    for (const key of heights.current.keys()) if (!valid.has(key)) heights.current.delete(key);
-    const viewport = body.current?.closest<HTMLElement>('.windowed-table-scroll');
-    if (!viewport) return;
-    const saved = anchor.current;
-    if (saved) {
-      const index = indexes.get(saved.key);
-      viewport.scrollTop = index === undefined ? 0 : view.bodyTop + offsets[index] + saved.offset;
-    }
-  }, [indexes, offsets]);
+  }, [heightIndex, columnCount]);
 
   useLayoutEffect(() => {
     const section = body.current; if (!section) return;
@@ -70,7 +70,11 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
       for (const entry of entries) {
         const key = (entry.target as HTMLElement).dataset.windowKey;
         const height = entry.target.getBoundingClientRect().height;
-        if (key && height > 0 && Math.abs((heights.current.get(key) ?? 0) - height) > 0.5) { heights.current.set(key, height); changed = true; }
+        const index = key === undefined ? undefined : indexes.get(key);
+        if (key && index !== undefined && height > 0) {
+          heights.current.set(key, height);
+          if (heightIndex.measure(index, height)) changed = true;
+        }
       }
       if (changed) measured(value => value + 1);
     });
@@ -81,24 +85,20 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
       if (row) { row.focus({ preventScroll: true }); pendingFocus.current = undefined; }
     }
     return () => observer.disconnect();
-  }, [keys, first, last, focused]);
+  }, [heightIndex, first, last, focused]);
 
   const reveal = (index: number, focus: boolean) => {
     const viewport = body.current?.closest<HTMLElement>('.windowed-table-scroll');
     if (!viewport || !keys[index]) return;
     if (focus) { pendingFocus.current = keys[index]; setFocused(keys[index]); }
-    const target = view.bodyTop + offsets[index];
-    if (target < viewport.scrollTop || target + offsets[index + 1] - offsets[index] > viewport.scrollTop + viewport.clientHeight) viewport.scrollTop = target;
+    const target = view.bodyTop + heightIndex.offset(index);
+    if (target < viewport.scrollTop || target + heightIndex.height(index) > viewport.scrollTop + viewport.clientHeight) viewport.scrollTop = target;
     setView(current => ({ ...current, top: viewport.scrollTop }));
   };
   useLayoutEffect(() => {
     if (!focusRowKey) { revealed.current = undefined; return; }
     if (revealed.current !== focusRowKey && indexes.has(focusRowKey)) { revealed.current = focusRowKey; reveal(indexes.get(focusRowKey)!, true); }
   }, [focusRowKey, indexes]);
-  useLayoutEffect(() => {
-    const index = atOffset(top);
-    if (keys[index]) anchor.current = { key: keys[index], offset: top - offsets[index] };
-  }, [view.top, view.bodyTop, keys]);
 
   const keyboard = (event: KeyboardEvent<HTMLTableSectionElement>) => {
     // Never intercept arrows/Escape used by a cell's button, input, popover or copy action.
@@ -113,7 +113,7 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
   const parts: ReactElement[] = [];
   let cursor = 0;
   const spacer = (from: number, to: number) => {
-    if (to > from) parts.push(<tr key={`space-${from}`} aria-hidden="true" className="windowed-table-spacer"><td colSpan={columnCount} style={{ height: offsets[to] - offsets[from] }} /></tr>);
+    if (to > from) parts.push(<tr key={`space-${from}`} aria-hidden="true" className="windowed-table-spacer"><td colSpan={columnCount} style={{ height: heightIndex.offset(to) - heightIndex.offset(from) }} /></tr>);
   };
   for (const index of visible) {
     spacer(cursor, index);
