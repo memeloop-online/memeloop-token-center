@@ -93,7 +93,13 @@ async fn postgres173_online_upgrade_reuses_index_and_rejects_wrong_definition() 
 
 #[tokio::test]
 async fn sqlite173_normal_upgrade_and_replay_verify_owned_index() {
-    let database = Database::connect("sqlite::memory:").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let database = Database::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("upgrade173.db").display()
+    ))
+    .await
+    .unwrap();
     database.migrate().await.unwrap();
     let mut connection = database.pool.acquire().await.unwrap();
     sqlx::query("DROP INDEX request_record_locators_created_tenant_id_idx")
@@ -139,4 +145,131 @@ async fn sqlite173_normal_upgrade_and_replay_verify_owned_index() {
         .await
         .unwrap();
     assert!(database.verify_sqlite_runtime().await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn postgres173_full_172_ledger_upgrade_preserves_business_and_reentry() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("isolated PG required");
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect_for_migration(isolated.url(), 4)
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    sqlx::raw_sql("DROP INDEX request_record_locators_created_tenant_id_idx; DELETE FROM schema_migrations WHERE version=173")
+        .execute(&db.pool).await.unwrap();
+    db.close().await;
+    let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
+    let report = db
+        .verify_capabilities(super::super::capability::CapabilityRole::Worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        report.track,
+        super::super::capability::SchemaTrack::Linear172
+    );
+    assert!(
+        !report
+            .available_capabilities
+            .iter()
+            .any(|id| id == "model.native_request_window.v1")
+    );
+    let prior: Vec<(i64, String, i64)> =
+        sqlx::query_as("SELECT version,name,applied_at FROM schema_migrations ORDER BY version")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    let price = db
+        .upsert_model_price(
+            "upgrade173",
+            "USD",
+            rust_decimal::Decimal::ONE,
+            rust_decimal::Decimal::ONE,
+        )
+        .await
+        .unwrap();
+    let pepper = b"upgrade173 contract";
+    let issued = db
+        .create_key(
+            crate::model::CreateKeyInput {
+                tenant_external_id: "upgrade173".into(),
+                principal_external_id: "principal".into(),
+                alias: "upgrade173".into(),
+                currency: "USD".into(),
+                policy: crate::model::KeyPolicy::default(),
+                initial_balance: rust_decimal::Decimal::ONE,
+                idempotency_key: None,
+            },
+            pepper,
+        )
+        .await
+        .unwrap();
+    let key = db.authenticate_key(&issued.key, pepper).await.unwrap();
+    let before_id = Uuid::now_v7();
+    let admission = |request_id| crate::db::requests::StartProxyRequest {
+        request_id,
+        key: &key,
+        price: &price,
+        input_token_ceiling: 1,
+        output_token_ceiling: 1,
+        protocol: "openai",
+        model: "upgrade173",
+        request_object: "gap://upgrade173/request",
+        upstream_account_id: None,
+        model_route_id: None,
+    };
+    db.start_proxy_request(admission(before_id)).await.unwrap();
+    db.close().await;
+    // A new maintenance runtime is required when changing the installed track.
+    let db = Database::connect_for_migration(isolated.url(), 4)
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    let index_before: i64 = sqlx::query_scalar(
+        "SELECT 'request_record_locators_created_tenant_id_idx'::regclass::oid::bigint",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    db.migrate().await.unwrap();
+    let index_after: i64 = sqlx::query_scalar(
+        "SELECT 'request_record_locators_created_tenant_id_idx'::regclass::oid::bigint",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(index_before, index_after);
+    let preserved: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT version,name,applied_at FROM schema_migrations WHERE version<173 ORDER BY version",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(prior, preserved);
+    assert!(db.authenticate_key(&issued.key, pepper).await.is_ok());
+    db.start_proxy_request(admission(Uuid::now_v7()))
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_records WHERE tenant_id=$1 AND model='upgrade173'",
+    )
+    .bind(key.tenant_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+    let report = db
+        .verify_capabilities(super::super::capability::CapabilityRole::Worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        report
+            .available_capabilities
+            .iter()
+            .any(|id| id == "model.native_request_window.v1")
+    );
+    db.close().await;
+    isolated.cleanup().await;
 }

@@ -144,49 +144,13 @@ impl Database {
             to_created_at: to,
             tenant_external_id: tenant_external_id.map(str::to_owned),
             dimension: "tenant_model".into(),
+            authority: "native_admission_snapshot".into(),
             coverage: "unknown".into(),
             coverage_reason: "source_unavailable".into(),
             as_of: None,
             missing_model_requests: None,
             observed_model_counts: Vec::new(),
         };
-        let history = match self.history_reader().await {
-            Ok(client) => client,
-            Err(_) => {
-                response.coverage_reason = "history_reader_unavailable".into();
-                return Ok(response);
-            }
-        };
-        if let Some(client) = history {
-            // A historical cutover receipt is not live per-window delivery
-            // coverage. Read the selected aggregate without a second full source
-            // scan or per-RID reconciliation on the page request.
-            let query = crate::request_history::HistoryQuery {
-                scope: self.history_scope(tenant_external_id).await?,
-                from_created_at: Some(from),
-                to_created_at: Some(to),
-                cursor: None,
-                limit: 100,
-                predicates: Vec::new(),
-            };
-            let target = self
-                .model_counts_history_target(&client)
-                .await
-                .unwrap_or(false);
-            match client.native_model_request_counts(&query).await {
-                Ok(batch) => {
-                    response.observed_model_counts = batch.counts;
-                    response.coverage_reason = if target {
-                        "history_window_delivery_not_proved"
-                    } else {
-                        "history_target_not_proved"
-                    }
-                    .into();
-                }
-                Err(_) => response.coverage_reason = "history_reader_unavailable".into(),
-            }
-            return Ok(response);
-        }
         let locator_coverage = self
             .model_counts_locator_window_index()
             .await
@@ -237,54 +201,16 @@ impl Database {
             .get()
             .is_some_and(|track| track.linear_generation() >= 173))
     }
-
-    // Read the existing signed baseline binding; never issue a cutover proof,
-    // lock state or advance a watermark from a statistics request.
-    async fn model_counts_history_target(
-        &self,
-        client: &crate::request_history::ClickHouse,
-    ) -> Result<bool, crate::request_history::HistoryError> {
-        self.history_check_export_target(client).await?;
-        let target = serde_json::to_value(client.target_identity().await?)?;
-        let row = sqlx::query("SELECT s.verified_revision,s.verification_json,r.target_identity,r.manifest_hash,r.read_model_version,a.epoch AS activation_epoch,a.baseline_owner,a.baseline_epoch FROM request_history_state s JOIN request_history_activation a ON a.id=s.id JOIN request_history_baseline_runs r ON r.owner=a.baseline_owner AND r.epoch=a.baseline_epoch WHERE s.id=1 AND s.mode='clickhouse' AND r.status='source_complete'")
-            .fetch_optional(&self.pool).await?;
-        let Some(row) = row else {
-            return Ok(false);
-        };
-        let saved: Option<String> = row.try_get("verification_json")?;
-        let bound: Option<String> = row.try_get("target_identity")?;
-        let (Some(saved), Some(bound)) = (saved, bound) else {
-            return Ok(false);
-        };
-        let proof: Value = serde_json::from_str(&saved)?;
-        let bound: Value = serde_json::from_str(&bound)?;
-        Ok(proof["evidence_kind"] == "versioned_baseline"
-            && proof["cutover_ready"] == true
-            && proof["read_model_version"].as_i64()
-                == Some(crate::request_history::READ_MODEL_VERSION)
-            && row.try_get::<Option<i64>, _>("read_model_version")?
-                == Some(crate::request_history::READ_MODEL_VERSION)
-            && proof["watermark"].as_i64().is_some()
-            && proof["watermark"].as_i64() == row.try_get::<Option<i64>, _>("verified_revision")?
-            && proof["activation_epoch"].as_i64() == Some(row.try_get("activation_epoch")?)
-            && proof["baseline_owner"].as_str()
-                == Some(row.try_get::<String, _>("baseline_owner")?.as_str())
-            && proof["baseline_epoch"].as_i64()
-                == row.try_get::<Option<i64>, _>("baseline_epoch")?
-            && proof["baseline_manifest"].as_str()
-                == row
-                    .try_get::<Option<String>, _>("manifest_hash")?
-                    .as_deref()
-            && bound == target
-            && proof["target_identity"] == target)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    async fn assert_batch_counts(database: &Database) {
+    async fn assert_batch_counts(
+        database: &Database,
+        history: Option<&crate::request_history::ClickHouse>,
+    ) {
         let pepper = b"model batch coverage";
         let price = database
             .upsert_model_price(
@@ -361,6 +287,143 @@ mod tests {
                 .iter()
                 .all(|r| r.requests == Some(1))
         );
+        assert_eq!(counts.authority, "native_admission_snapshot");
+        assert!(counts.as_of.is_some());
+        if let Some(client) = history {
+            use crate::request_history::{HistoryIdentity, HistoryScope};
+            let (id, tenant_id, key_id) = identities[0];
+            let created_at: i64 =
+                sqlx::query_scalar("SELECT created_at FROM request_record_locators WHERE id=$1")
+                    .bind(id.to_string())
+                    .fetch_one(&database.pool)
+                    .await
+                    .unwrap();
+            let mut snapshot = database
+                .history_snapshot(
+                    HistoryIdentity {
+                        source: "native".into(),
+                        request_id: id,
+                        tenant_id,
+                        key_id,
+                        created_at,
+                    },
+                    1,
+                )
+                .await
+                .unwrap();
+            client.append(&[snapshot.clone()]).await.unwrap();
+            client.append(&[snapshot.clone()]).await.unwrap();
+            sqlx::query("UPDATE request_history_state SET mode='clickhouse' WHERE id=1")
+                .execute(&database.pool)
+                .await
+                .unwrap();
+            assert_eq!(database.history_mode().await.unwrap(), "clickhouse");
+            // The ordinary history detail reader still returns the CH copy.
+            // Make it distinguishable from the source without changing admission.
+            snapshot.revision = 2;
+            snapshot.payload.as_mut().unwrap()["model"] = serde_json::json!("history-only-label");
+            client.append(&[snapshot.clone()]).await.unwrap();
+            let stored = client
+                .request_snapshot(HistoryScope::Tenant(tenant_id), id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.payload.unwrap()["model"], "history-only-label");
+            let in_ch_mode = database
+                .model_request_counts(Some("count-a"), &filter)
+                .await
+                .unwrap();
+            assert_eq!(in_ch_mode.coverage, "complete");
+            assert_eq!(
+                serde_json::to_value(&in_ch_mode.observed_model_counts).unwrap(),
+                serde_json::to_value(&counts.observed_model_counts).unwrap()
+            );
+            // A later CH tombstone, and replay of its old revision, affect only history.
+            snapshot.revision = 3;
+            snapshot.payload = None;
+            snapshot.statistics = None;
+            client.append(&[snapshot.clone()]).await.unwrap();
+            snapshot.revision = 2;
+            client.append(&[snapshot]).await.unwrap();
+            assert!(
+                client
+                    .request_snapshot(HistoryScope::Tenant(tenant_id), id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let unchanged = database
+                .model_request_counts(Some("count-a"), &filter)
+                .await
+                .unwrap();
+            assert_eq!(unchanged.coverage, "complete");
+            assert_eq!(
+                serde_json::to_value(&unchanged.observed_model_counts).unwrap(),
+                serde_json::to_value(&counts.observed_model_counts).unwrap()
+            );
+            // A new, committed native admission is visible without any CH delivery.
+            let issued = database
+                .create_key(
+                    CreateKeyInput {
+                        tenant_external_id: "count-a".into(),
+                        principal_external_id: "new-member".into(),
+                        alias: "new-admission".into(),
+                        currency: "USD".into(),
+                        policy: KeyPolicy::default(),
+                        initial_balance: rust_decimal::Decimal::ONE,
+                        idempotency_key: None,
+                    },
+                    pepper,
+                )
+                .await
+                .unwrap();
+            let key = database
+                .authenticate_key(&issued.key, pepper)
+                .await
+                .unwrap();
+            let new_id = Uuid::now_v7();
+            let admission = || StartProxyRequest {
+                request_id: new_id,
+                key: &key,
+                price: &price,
+                input_token_ceiling: 1,
+                output_token_ceiling: 1,
+                protocol: "openai",
+                model: "model-000",
+                request_object: "gap://model-count/new",
+                upstream_account_id: None,
+                model_route_id: None,
+            };
+            database.start_proxy_request(admission()).await.unwrap();
+            assert!(database.start_proxy_request(admission()).await.is_err());
+            assert!(
+                client
+                    .request_snapshot(HistoryScope::Tenant(tenant_id), new_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let advanced = database
+                .model_request_counts(Some("count-a"), &filter)
+                .await
+                .unwrap();
+            assert_eq!(advanced.coverage, "complete");
+            assert_eq!(advanced.observed_model_counts[0].model, "model-000");
+            assert_eq!(advanced.observed_model_counts[0].requests, Some(2));
+            assert_eq!(
+                advanced
+                    .observed_model_counts
+                    .iter()
+                    .map(|r| r.requests.unwrap())
+                    .sum::<i64>(),
+                152
+            );
+            // Return to shadow for the remaining shared tenant/gap/prune contracts.
+            sqlx::query("UPDATE request_history_state SET mode='shadow' WHERE id=1")
+                .execute(&database.pool)
+                .await
+                .unwrap();
+        }
         // Same model in two tenants is two independently scoped entries.
         let global = database.model_request_counts(None, &filter).await.unwrap();
         assert_eq!(global.coverage, "complete");
@@ -474,7 +537,7 @@ mod tests {
         .await
         .unwrap();
         database.migrate().await.unwrap();
-        assert_batch_counts(&database).await;
+        assert_batch_counts(&database, None).await;
         database.close().await;
     }
 
@@ -485,7 +548,45 @@ mod tests {
         let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
         let database = Database::connect(isolated.url()).await.unwrap();
         database.migrate().await.unwrap();
-        assert_batch_counts(&database).await;
+        assert_batch_counts(&database, None).await;
+        database.close().await;
+        isolated.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL and ClickHouse"]
+    async fn postgres_clickhouse_mode_keeps_counts_on_native_admission_authority() {
+        let pg = std::env::var("MTC_TEST_POSTGRES_URL").expect("isolated PG required");
+        let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").expect("isolated CH required");
+        let isolated = crate::db::test_support::PostgresTestDatabase::create(&pg).await;
+        let database = Database::connect(isolated.url()).await.unwrap();
+        database.migrate().await.unwrap();
+        let name = format!("native_counts_{}", Uuid::now_v7().simple());
+        let http = reqwest::Client::new();
+        http.post(&endpoint)
+            .body(format!("CREATE DATABASE {name}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let client = crate::request_history::ClickHouse::new(
+            http.clone(),
+            &endpoint,
+            name.clone(),
+            "default".into(),
+            String::new(),
+        )
+        .unwrap();
+        client.initialize().await.unwrap();
+        assert_batch_counts(&database, Some(&client)).await;
+        http.post(&endpoint)
+            .body(format!("DROP DATABASE {name}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
         database.close().await;
         isolated.cleanup().await;
     }

@@ -2119,6 +2119,8 @@ where
 /// source statement snapshot time, not a promise of zero-lag delivery.
 #[derive(Clone, Debug, Serialize)]
 pub struct ModelRequestCounts {
+    /// Native admissions, independent of the selected history presentation store.
+    pub authority: String,
     pub tenant_external_id: Option<String>,
     pub from_created_at: i64,
     pub to_created_at: i64,
