@@ -220,39 +220,35 @@ mod tests {
             directory.path().join("upgrade.db").display()
         );
         let db = Database::connect(&url).await.unwrap();
-        db.migrate().await.unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN read_model_version")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN activation_epoch")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN chunk_count")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN manifest_hash")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN sources_complete")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN parity_json")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN target_identity")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM schema_migrations WHERE version=165")
-            .execute(&db.pool)
-            .await
-            .unwrap();
+        // Build the actual prior prefix: removing only v165 from a modern
+        // catalog leaves a broken ledger and never reaches the index check.
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query(
+            "CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        crate::db::migrations::apply_migration_range(
+            &mut tx,
+            crate::db::migrations::SQLITE_MIGRATIONS,
+            i64::MIN,
+            164,
+        )
+        .await
+        .unwrap();
+        // migrate() also establishes this v1 compatibility index outside the
+        // SQL registry. The empty fixture needs no routing-grant backfill.
+        sqlx::query(
+            "CREATE UNIQUE INDEX upstream_accounts_oauth_session_idx ON upstream_accounts (oauth_session_id) WHERE oauth_session_id IS NOT NULL",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        db.close().await;
+        // Reopen the prior prefix before introducing the specific catalog drift.
+        let db = Database::connect(&url).await.unwrap();
         sqlx::query("DROP INDEX request_records_started_pending")
             .execute(&db.pool)
             .await
@@ -260,9 +256,10 @@ mod tests {
         db.close().await;
         let old = Database::connect(&url).await.unwrap();
         assert!(old.legacy163_mode().is_err());
+        let error = old.migrate().await.unwrap_err();
         assert!(
-            old.migrate().await.is_err(),
-            "upgrade cannot authorize drifted prior schema"
+            matches!(error, sqlx::Error::Protocol(ref message) if message == "SQLite runtime started index differs"),
+            "upgrade must reject the missing started index: {error}"
         );
         assert!(old.legacy163_mode().is_err());
         old.close().await;
