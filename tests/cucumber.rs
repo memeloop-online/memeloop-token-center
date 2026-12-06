@@ -4652,13 +4652,17 @@ async fn sensitive_openai_image_rejection_is_sanitized(world: &mut TokenCenterWo
         .expect("rejected synchronous image request id");
     let replay = replay_openai_compatible_image(world).await;
     assert_eq!(replay.status(), StatusCode::BAD_GATEWAY);
+    let expected_request_id = request_id.to_string();
     assert_eq!(
         replay
-            .json::<Value>()
-            .await
-            .expect("sanitized rejection replay"),
-        world.response
+            .headers()
+            .get("x-mtc-request-id")
+            .and_then(|value| value.to_str().ok()),
+        Some(expected_request_id.as_str())
     );
+    // The replay reconstructs the recorded gateway error from the gap receipt.
+    let recorded: Value = replay.json().await.expect("recorded image failure");
+    assert_eq!(recorded, json!({"error": world.response["error"]}));
     let state = world.state.clone().expect("test application state");
     let refs = state
         .db
