@@ -13,7 +13,7 @@ permissions:
   contents: read
 jobs:
   web:
-    if: github.ref == 'refs/heads/ci/credential-f8-four-20261206' && inputs.source_revision == '635897e171fd9d1c9a6af2b20cdb9efae513275b'
+    if: github.ref == 'refs/heads/ci/credential-f8-four-20261206' && inputs.source_revision == '71acc59850c6dedc5ed5802535c51e45451dfcd5'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     defaults:
@@ -28,8 +28,8 @@ jobs:
         run: |
           set -euo pipefail
           test "${{ inputs.contract }}" = credential-f8-four
-          test "$(git rev-parse HEAD)" = 635897e171fd9d1c9a6af2b20cdb9efae513275b
-          test "$(git rev-parse 'HEAD^{tree}')" = 9459d65ee47a54d460e9a22652b57e1437fd478b
+          test "$(git rev-parse HEAD)" = 71acc59850c6dedc5ed5802535c51e45451dfcd5
+          test "$(git rev-parse 'HEAD^{tree}')" = b8bebc4d361e8e9698649c18239cf402526ecaa2
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
