@@ -1120,7 +1120,8 @@
                 "additionalProperties": false,
                 "required": [
                   "subject",
-                  "service_principal_id"
+                  "service_principal_id",
+                  "scopes"
                 ],
                 "properties": {
                   "subject": {
@@ -1131,6 +1132,26 @@
                   "service_principal_id": {
                     "type": "string",
                     "format": "uuid"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "subject",
+                      "group",
+                      "role"
+                    ],
+                    "default": "subject"
+                  },
+                  "scopes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1
+                  },
+                  "tenant_external_id": {
+                    "type": "string",
+                    "minLength": 1
                   }
                 }
               }
@@ -1152,6 +1173,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         }
       }
@@ -1178,7 +1202,20 @@
             "schema": {
               "type": "string",
               "minLength": 1,
-                    "maxLength": 255
+              "maxLength": 255
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "subject",
+                "group",
+                "role"
+              ],
+              "default": "subject"
             }
           }
         ],

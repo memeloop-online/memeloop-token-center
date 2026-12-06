@@ -62,15 +62,49 @@ impl Database {
         issuer: &str,
         selector: OperatorGrantSelector<'_>,
     ) -> Result<Option<(Uuid, AuthenticatedService, String)>, AppError> {
-        let (kind, id) = selector.parts();
-        let row = sqlx::query(
-            "SELECT g.grant_id, g.principal_id, g.scopes_json, g.tenant_external_id, p.name FROM operator_human_grants g JOIN service_principals p ON p.id = g.principal_id LEFT JOIN tenants t ON t.external_id = g.tenant_external_id WHERE g.issuer = $1 AND g.selector_kind = $2 AND g.selector_id = $3 AND (g.tenant_external_id IS NULL OR t.status = 'active')",
-        )
-        .bind(issuer)
-        .bind(kind)
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+        self.read_matching_operator_human_grant(issuer, &[selector])
+            .await
+    }
+
+    pub(crate) async fn read_matching_operator_human_grant(
+        &self,
+        issuer: &str,
+        selectors: &[OperatorGrantSelector<'_>],
+    ) -> Result<Option<(Uuid, AuthenticatedService, String)>, AppError> {
+        if selectors.is_empty() {
+            return Ok(None);
+        }
+        let mut sql = String::from(
+            "SELECT g.grant_id, g.principal_id, g.scopes_json, g.tenant_external_id, p.name FROM operator_human_grants g JOIN service_principals p ON p.id = g.principal_id LEFT JOIN tenants t ON t.external_id = g.tenant_external_id WHERE (g.tenant_external_id IS NULL OR t.status = 'active') AND g.issuer = ",
+        );
+        // SQLx Any executes the backend's native placeholders.
+        let placeholder = |index: usize| match self.backend {
+            DatabaseBackend::PostgreSql => format!("${index}"),
+            DatabaseBackend::Sqlite => format!("?{index}"),
+        };
+        // Bind all IDs; kind strings come only from the closed selector enum.
+        sql.push_str(&placeholder(1));
+        sql.push_str(" AND (");
+        for (index, selector) in selectors.iter().enumerate() {
+            if index != 0 {
+                sql.push_str(" OR ");
+            }
+            let (kind, _) = selector.parts();
+            sql.push_str(&format!(
+                "(g.selector_kind = '{kind}' AND g.selector_id = {})",
+                placeholder(index + 2)
+            ));
+        }
+        sql.push_str(") LIMIT 2");
+        let mut statement = sqlx::query(&sql).bind(issuer);
+        for selector in selectors {
+            statement = statement.bind(selector.parts().1);
+        }
+        let mut rows = statement.fetch_all(&self.pool).await?;
+        if rows.len() > 1 {
+            return Err(AppError::Forbidden);
+        }
+        let row = rows.pop();
         row.map(|row| {
             let payload: String = row.try_get("scopes_json")?;
             let scopes: Vec<String> =

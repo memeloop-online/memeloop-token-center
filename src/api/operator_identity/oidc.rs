@@ -319,19 +319,13 @@ async fn matching_grant(
     roles: Option<&[String]>,
 ) -> Result<(Uuid, AuthenticatedService, String), AppError> {
     use crate::db::OperatorGrantSelector::{Group, Role, Subject};
-    let selectors = std::iter::once(Subject(subject))
+    let selectors: Vec<_> = std::iter::once(Subject(subject))
         .chain(groups.into_iter().flatten().map(|id| Group(id)))
-        .chain(roles.into_iter().flatten().map(|id| Role(id)));
-    let mut matched = None;
-    for selector in selectors {
-        if let Some(grant) = db.read_operator_human_grant(issuer, selector).await? {
-            if matched.is_some() {
-                return Err(AppError::Forbidden);
-            }
-            matched = Some(grant);
-        }
-    }
-    matched.ok_or(AppError::Forbidden)
+        .chain(roles.into_iter().flatten().map(|id| Role(id)))
+        .collect();
+    db.read_matching_operator_human_grant(issuer, &selectors)
+        .await?
+        .ok_or(AppError::Forbidden)
 }
 
 pub(in crate::api) async fn callback(
@@ -446,6 +440,18 @@ pub(super) async fn authenticate_context(
 ) -> Result<(AuthenticatedService, Uuid), AppError> {
     let (identity, session, _) = validated_session(headers, state, config).await?;
     Ok((identity, session.session_epoch))
+}
+
+pub(super) async fn refresh_grant(
+    headers: &HeaderMap,
+    state: &AppState,
+    config: &OidcConfig,
+) -> Result<Uuid, AppError> {
+    let (identity, session, _) = validated_session(headers, state, config).await?;
+    if !identity.allows("oauth:write") {
+        return Err(AppError::Forbidden);
+    }
+    Ok(session.human_grant_id)
 }
 
 async fn validated_session(

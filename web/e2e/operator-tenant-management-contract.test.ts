@@ -147,6 +147,9 @@ test('multi-tenant scope exposes tenant CRUD, dependency refusal, authorization 
     await seedNavigationIdentity(page, 'en', true);
     await page.goto(fixture(address.port, 'multiple'));
     await page.getByRole('heading', { name: 'Tenant management', exact: true }).waitFor();
+    const session = page.getByRole('region', { name: 'Current session', exact: true });
+    await session.getByText('Other permissions', { exact: true }).waitFor();
+    await session.getByText('fixture:unlisted', { exact: true }).waitFor();
     await page.evaluate(() => localStorage.setItem('mtc-locale', 'zh-CN'));
     await page.reload();
     const chineseScope = page.getByRole('combobox', { name: '租户范围', exact: true });

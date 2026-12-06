@@ -1007,19 +1007,18 @@ async fn refresh_managed_upstream_oauth_impl(
     let pinned = state.clone().pin_application_plugins().await?;
     let state = &pinned;
     tracing::info!(stage = "oauth_claim_start", %account_id, expected_generation, "OAuth renewal phase");
-    if let Some(headers) = browser_headers {
-        let actor = require_service(headers, state, "oauth:write").await?;
-        if let Some(tenant) = actor.tenant_external_id.as_deref() {
-            state.db.require_upstream_tenant(account_id, tenant).await?;
-        }
-    }
+    let human_grant = match browser_headers {
+        Some(headers) => Some(crate::api::operator_identity::refresh_grant(headers, state).await?),
+        None => None,
+    };
     let claim = match state
         .db
-        .claim_upstream_oauth_refresh_for_generation(
+        .claim_upstream_oauth_refresh_for_actor(
             account_id,
             idempotency_key,
             expected_generation,
             state.config.key_pepper.as_bytes(),
+            human_grant,
         )
         .await?
     {

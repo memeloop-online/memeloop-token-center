@@ -80,7 +80,12 @@ Then('the canonical operator links survive legacy migration, reload, and browser
   await identity.getByText(sessionDisplayName, { exact: true }).waitFor();
   await identity.getByText('Read providers', { exact: true }).waitFor();
   await identity.getByText('Read requests and usage', { exact: true }).waitFor();
-  assert.equal(await identity.getByText('Not provided by the identity provider', { exact: true }).count(), 2);
+  await identity.getByText('synthetic-stable-operator-group-id', { exact: true }).waitFor();
+  await identity.getByText('No roles', { exact: true }).waitFor();
+  for (const label of ['Statistics and requests', 'Credentials and credits', 'Platform configuration', 'System and operations']) {
+    await identity.getByText(label, { exact: true }).waitFor();
+  }
+  assert.equal(await identity.getByText('Not provided by the identity provider', { exact: true }).count(), 0);
   assert.equal(await identity.getByText('Manage service credentials', { exact: true }).count(), 0);
   await page.goBack();
   await page.waitForURL(`${origin}/tenants`);
@@ -111,12 +116,14 @@ Then('the existing scoped accounts remain authorized after reloading', async fun
     await identity.getByText(tenantScopeLabel, { exact: true }).waitFor();
     const context = await page.evaluate(async () => {
       const response = await fetch('/operator/auth/session', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
-      return { status: response.status, value: await response.json() as { session_epoch: string; authorization_scope: string; scopes: string[] } };
+      return { status: response.status, value: await response.json() as { session_epoch: string; authorization_scope: string; groups: string[]; roles: string[]; scopes: string[] } };
     });
     assert.equal(context.status, 200);
     assert.equal(typeof context.value.session_epoch, 'string');
     assert.equal(context.value.authorization_scope, 'tenant');
-    assert.deepEqual([...context.value.scopes].sort(), ['oauth:write', 'plugins:read', 'providers:read', 'requests:read', 'schemas:read']);
+    assert.deepEqual(context.value.groups, ['synthetic-stable-operator-group-id']);
+    assert.deepEqual(context.value.roles, []);
+    assert.deepEqual([...context.value.scopes].sort(), ['credits:read', 'oauth:write', 'plugins:read', 'providers:read', 'requests:read', 'schemas:read'], 'the signed group grant supplies permissions beyond the machine token');
     if (record.epoch) assert.equal(context.value.session_epoch === record.epoch, true, 'reload preserves the login cycle');
     record.epoch = context.value.session_epoch;
     const directory = await page.evaluate(async () => {

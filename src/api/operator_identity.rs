@@ -44,6 +44,19 @@ pub(super) async fn authenticate_context(
     oidc::authenticate_context(headers, state, &config).await
 }
 
+pub(super) async fn refresh_grant(headers: &HeaderMap, state: &AppState) -> Result<Uuid, AppError> {
+    let config = AuthentikOperator::configured().ok_or(AppError::Unauthorized)?;
+    if !browser_request(headers, &config.origin.origin().ascii_serialization())
+        || !state.operator_browser_auth
+        || !state
+            .service_auth_role
+            .is_some_and(RuntimeRole::serves_control)
+    {
+        return Err(AppError::Unauthorized);
+    }
+    oidc::refresh_grant(headers, state, &config).await
+}
+
 pub(super) fn operator_origin() -> Option<url::Url> {
     let origin = url::Url::parse(&std::env::var("MTC_OPERATOR_ORIGIN").ok()?).ok()?;
     (origin.scheme() == "https"
