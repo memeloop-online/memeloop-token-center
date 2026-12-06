@@ -115,7 +115,7 @@ test('portal and operator primitives remain readable from 320px mobile to 2560px
         const header = getComputedStyle(document.querySelector('.app-context-bar')!);
         const selected = getComputedStyle(document.querySelector('.app-nav-item[aria-current="page"]')!);
         const error = getComputedStyle(document.querySelector('.notice.error')!);
-        return {
+        const colors = {
           expected,
           shell: getComputedStyle(shell).backgroundColor,
           sidebar: [sidebar.backgroundColor, sidebar.borderRightColor],
@@ -123,6 +123,13 @@ test('portal and operator primitives remain readable from 320px mobile to 2560px
           selected: selected.backgroundColor,
           error: error.backgroundColor,
         };
+        // A live neutral token change must flow through to all three surfaces.
+        shell.style.setProperty('--colorNeutralBackground1', 'rgb(11, 22, 33)');
+        shell.style.setProperty('--colorNeutralBackground2', 'rgb(22, 33, 44)');
+        const updated = [getComputedStyle(shell).backgroundColor, sidebar.backgroundColor, header.backgroundColor];
+        shell.style.setProperty('--colorNeutralBackground1', surface);
+        shell.style.setProperty('--colorNeutralBackground2', canvas);
+        return { ...colors, updated };
       }, { mode, surface: theme.colorNeutralBackground1, canvas: theme.colorNeutralBackground2, stroke: theme.colorNeutralStroke2 });
       assert.equal(colors.shell, colors.expected.canvas, mode);
       assert.deepEqual(colors.sidebar, [colors.expected.surface, colors.expected.stroke], mode);
@@ -130,6 +137,7 @@ test('portal and operator primitives remain readable from 320px mobile to 2560px
       assert.notEqual(colors.selected, colors.expected.surface, mode);
       assert.notEqual(colors.error, colors.expected.canvas, mode);
       assert.notEqual(colors.error, colors.selected, mode);
+      assert.deepEqual(colors.updated, ['rgb(22, 33, 44)', 'rgb(11, 22, 33)', 'rgb(11, 22, 33)'], mode);
     }
 
     for (const width of [320, 390, 768, 900, 1024, 1440, 1920, 2560]) {
