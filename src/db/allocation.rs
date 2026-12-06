@@ -374,6 +374,7 @@ mod tests {
         assert_eq!(empty_revision, 0);
         assert!(empty_usage.is_empty());
         let mut retries = 0;
+        let mut expected_session_account = "a";
         for index in 0..32 {
             let revision = first.allocation_revision(tenant).await.unwrap();
             let left_request = Uuid::now_v7();
@@ -426,13 +427,26 @@ mod tests {
                         tenant,
                         Some(revision),
                         request,
-                        None,
+                        if left { None } else { Some(session) },
                         ("b", 1),
                         now + index
                     )
                     .await
                     .unwrap()
             );
+            expected_session_account = if left { "a" } else { "b" };
+            assert_eq!(
+                loser
+                    .allocation_session(tenant, session, now + index)
+                    .await
+                    .unwrap(),
+                Some((expected_session_account.to_owned(), 1)),
+                "the session-bearing request keeps its identity when retrying the revision fence"
+            );
+            let bound_request: String = sqlx::query_scalar(
+                "SELECT request_id FROM group_allocation_sessions WHERE tenant_id=$1 AND session_key=$2"
+            ).bind(tenant.to_string()).bind(session.to_string()).fetch_one(&loser.pool).await.unwrap();
+            assert_eq!(bound_request, left_request.to_string());
             retries += 1;
         }
         assert_eq!(retries, 32);
@@ -461,7 +475,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(persisted.0, "a");
+        assert_eq!(persisted, (expected_session_account.to_owned(), 1));
         let request = Uuid::now_v7();
         let revision = first.allocation_revision(tenant).await.unwrap();
         assert!(
