@@ -69,6 +69,13 @@ impl Database {
             }
         }
         let ready = pending.is_empty();
+        #[cfg(test)]
+        if !ready {
+            eprintln!(
+                "history_horizon phase={phase} pending_virtual_transactions={}",
+                pending.len()
+            );
+        }
         sqlx::query(
             "UPDATE request_history_activation SET phase=$1,transactions_json=$2 WHERE id=1",
         )

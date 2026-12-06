@@ -559,6 +559,8 @@ impl Database {
             ));
         }
         if expected.is_none() && !self.history_capture_horizon_ready().await? {
+            #[cfg(test)]
+            eprintln!("history_changed stage=backfill_horizon_not_drained");
             return Err(HistoryError::Changed);
         }
         ready.await?;
@@ -590,6 +592,8 @@ impl Database {
             .fetch_one(&mut *transaction)
             .await?;
                 if !covered {
+                    #[cfg(test)]
+                    eprintln!("history_changed stage=backfill_activation_revalidation");
                     return Err(HistoryError::Changed);
                 }
             }

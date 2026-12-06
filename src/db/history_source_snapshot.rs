@@ -87,6 +87,8 @@ impl Database {
             ));
         }
         if !self.history_capture_horizon_ready().await? {
+            #[cfg(test)]
+            eprintln!("history_changed stage=source_snapshot_horizon_not_drained");
             return Err(HistoryError::Changed);
         }
         let mut source = source_database.pool.begin().await?;
@@ -125,6 +127,10 @@ impl Database {
         let activation_epoch: i64 = activation.try_get("epoch")?;
         let phase: String = activation.try_get("phase")?;
         if phase != "drained" && phase != "legacy" {
+            #[cfg(test)]
+            eprintln!(
+                "history_changed stage=source_snapshot_activation_revalidation phase={phase}"
+            );
             return Err(HistoryError::Changed);
         }
         let snapshot: String = sqlx::query_scalar("SELECT pg_current_snapshot()::TEXT")
