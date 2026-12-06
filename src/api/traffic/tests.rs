@@ -129,6 +129,7 @@ async fn occupied_budget_keeps_large_real_policy_allow_deny_and_rewrite_semantic
                 let owner = Arc::downgrade(&memory);
                 let content = "x".repeat(24 * 1024 * 1024);
                 let result = apply_traffic_plugin(
+                    state.plugins.clone(),
                     &state,
                     &key,
                     "openai",

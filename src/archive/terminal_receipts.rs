@@ -70,6 +70,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn receipt_version_retains_historical_utc_timestamp_bytes() {
+        // The expected strings are chrono 0.4 UTC Display output. Hash the
+        // fixed preimages rather than deriving them from the new date formatter.
+        let cases = [
+            ("2025-02-03T04:05:06Z", "2025-02-03 04:05:06 UTC"),
+            (
+                "2025-02-03T05:05:06.120+01:00",
+                "2025-02-03 04:05:06.120 UTC",
+            ),
+            (
+                "2025-02-02T23:05:06.123450-05:00",
+                "2025-02-03 04:05:06.123450 UTC",
+            ),
+            (
+                "2025-02-03T04:05:06.123456789Z",
+                "2025-02-03 04:05:06.123456789 UTC",
+            ),
+        ];
+        for (input, legacy) in cases {
+            let timestamp =
+                time::OffsetDateTime::parse(input, &time::format_description::well_known::Rfc3339)
+                    .unwrap();
+            let metadata = object_store::ObjectMeta {
+                location: object_store::path::Path::from("receipt.json"),
+                last_modified: timestamp,
+                size: 123,
+                e_tag: Some("etag".into()),
+                version: None,
+            };
+            let preimage = format!(r#"Some("etag"):None:{legacy}:123"#);
+            assert_eq!(receipt_timestamp(timestamp), legacy);
+            assert_eq!(
+                receipt_version(&metadata),
+                Some(*blake3::hash(preimage.as_bytes()).as_bytes())
+            );
+        }
+    }
+
+    #[test]
     fn size_and_timestamp_cannot_hide_replaced_receipt_evidence() {
         let mut metadata = object_store::ObjectMeta {
             location: object_store::path::Path::from("receipt.json"),

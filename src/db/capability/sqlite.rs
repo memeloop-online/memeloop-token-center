@@ -133,7 +133,7 @@ impl Database {
                 ));
             }
         }
-        if last == Some(167) {
+        if last.is_some_and(|v| v >= 167) {
             let columns = sqlx::query("PRAGMA table_info(session_routing_terminals)")
                 .fetch_all(&mut *tx)
                 .await?;
@@ -166,7 +166,7 @@ impl Database {
                 }
             }
         }
-        if last == Some(167) {
+        if last.is_some_and(|v| v >= 167) {
             let actual: Option<String> = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='index' AND name='session_routing_terminals_key_pair_idx' AND tbl_name='session_routing_terminals'").fetch_optional(&mut *tx).await?;
             let expected =
                 include_str!("../../../migrations/common/0167_key_overload_routing_signal.sql")
@@ -178,11 +178,18 @@ impl Database {
                 ));
             }
         }
+        if last == Some(168) {
+            super::exact_import::verify_sqlite(&mut tx).await?;
+        }
         tx.commit().await?;
         self.install_schema_track(if last == Some(166) {
             super::SchemaTrack::Linear166
         } else {
-            super::SchemaTrack::Linear167
+            if last == Some(168) {
+                super::SchemaTrack::Linear168
+            } else {
+                super::SchemaTrack::Linear167
+            }
         })?;
         Ok(true)
     }

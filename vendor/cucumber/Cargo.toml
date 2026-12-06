@@ -136,6 +136,10 @@ version = "0.11"
 optional = true
 default-features = false
 
+[dependencies.mtc-duration-compat]
+version = "=0.1.0"
+path = "../duration-compat"
+
 [dependencies.anyhow]
 version = "1.0.58"
 optional = true

@@ -225,6 +225,7 @@ impl DurableRequestBodies {
 }
 
 struct CapturedBody {
+    parsed_json: Option<super::capture_json::CapturedJson>,
     body: Option<Bytes>,
     carrier: Option<Arc<BodyCarrier>>,
     length: usize,
@@ -430,6 +431,7 @@ impl RequestSpoolAdmission {
             timing.scan(scan_elapsed, chunk.len());
             Ok(chunk)
         });
+        let mut parsed_json = None;
         let (body, carrier) = if let Some(memory) = memory {
             let archive = match &durable {
                 Some(DurableRequestBodies::Archive(archive)) => Some(archive.clone()),
@@ -450,10 +452,20 @@ impl RequestSpoolAdmission {
                     )
                     .expect("server-generated request staging identity")
                 });
+            // Late archival recapture already has a paid parsed request. Do
+            // not build a second optional tree that can never be adopted.
+            let (observer, parsed) = if memory.request_json_reserved_bytes() == 0 {
+                let (observer, parsed) =
+                    super::capture_json::CaptureJson::for_request(memory.shared_budget());
+                (Some(observer), Some(parsed))
+            } else {
+                (None, None)
+            };
             let result = BodyCarrier::capture(
                 input,
                 CarrierCapture::new(memory.shared_budget(), archive, staging)
-                    .with_background_spill(self.usage.upload_memory.clone()),
+                    .with_background_spill(self.usage.upload_memory.clone())
+                    .with_capture_json(observer),
             )
             .await;
             let carrier = match result {
@@ -463,6 +475,9 @@ impl RequestSpoolAdmission {
                     return Err(rejected.unwrap_or(RequestSpoolCaptureError::BodyReadRejected));
                 }
             };
+            if let Some(parsed) = parsed {
+                parsed_json = parsed.await.ok();
+            }
             (None, Some(carrier))
         } else {
             // Only callers without a production admission budget use this path.
@@ -478,6 +493,7 @@ impl RequestSpoolAdmission {
         let publish = durable.is_some() && object_key.is_some();
         Ok(self
             .finished_spool(CapturedBody {
+                parsed_json,
                 body,
                 carrier,
                 length,
@@ -498,6 +514,7 @@ impl RequestSpoolAdmission {
         let durable_ok = captured.durable_settled && captured.durable.is_some();
         RequestSpool {
             shared: Arc::new(SharedBody {
+                parsed_json: Mutex::new(captured.parsed_json),
                 body: Mutex::new(captured.body),
                 carrier: captured.carrier,
                 length: captured.length,
@@ -619,6 +636,7 @@ impl Drop for RequestSpoolLease {
 }
 
 struct SharedBody {
+    parsed_json: Mutex<Option<super::capture_json::CapturedJson>>,
     body: Mutex<Option<Bytes>>,
     carrier: Option<Arc<BodyCarrier>>,
     length: usize,
@@ -646,6 +664,20 @@ pub(crate) struct RequestSpool {
 }
 
 impl RequestSpool {
+    pub(crate) fn take_captured_json(
+        &self,
+        memory: &super::memory::ProxyMemoryReservation,
+        required_bytes: usize,
+        required_nodes: usize,
+    ) -> Option<Result<serde_json::Value, serde_json::Error>> {
+        self.shared.parsed_json.lock().ok()?.take()?.into_value(
+            memory,
+            self.len(),
+            self.shared.digest,
+            required_bytes,
+            required_nodes,
+        )
+    }
     #[cfg(test)]
     pub(crate) async fn abort_writer_for_test(&self) {
         let handle = self.shared.durable_write.lock().unwrap().take().unwrap();
@@ -942,6 +974,11 @@ impl RequestSpool {
 
 impl Drop for RequestSpool {
     fn drop(&mut self) {
+        // The detached archive writer needs only the original source. A
+        // request that never consumes its optional parse must not pin its tree.
+        if let Ok(mut parsed) = self.shared.parsed_json.lock() {
+            parsed.take();
+        }
         release_resident_memory(&self.shared);
         self.shared.source_dropped.store(true, Ordering::Release);
         self.shared.archive_ready.notify_one();

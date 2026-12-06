@@ -31,7 +31,8 @@ pub(crate) use lifecycle::{
     ProxyRequestUpstreamAttribution, RequestArchiveAdmission, RequestEventCursor,
     StartedProxyRequest, SwitchProxyCandidateInput, allocate_request_event_cursor,
     insert_request_started_record_in_transaction, publish_request_started_in_transaction,
-    record_request_finished_in_transaction, record_request_started_in_transaction,
+    publish_request_started_with_obligation_in_transaction, record_request_finished_in_transaction,
+    record_request_finished_with_projection_in_transaction, record_request_started_in_transaction,
 };
 #[cfg(test)]
 pub(crate) use lifecycle::{claim_request_event_locator, claim_request_record_locator};
@@ -50,7 +51,7 @@ pub use settlement::normalize_proxy_usage;
 pub(crate) use settlement::{
     OrphanReservationScan, normalize_proxy_usage_with_output_limit, price_token_usage,
     reserve_usage_in_transaction, settle_confirmed_image_charge_in_transaction,
-    settle_token_usage_in_transaction,
+    settle_terminal_usage_in_transaction, settle_token_usage_in_transaction,
 };
 pub use stats::StatsFilter;
 #[cfg(test)]

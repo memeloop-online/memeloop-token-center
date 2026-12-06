@@ -9,8 +9,6 @@ pub const DEFAULT_PRICING_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/m
 pub const DEFAULT_GATEWAY_BODY_READ_CONCURRENCY: u32 = 1_024;
 pub const MAX_GATEWAY_BODY_READ_CONCURRENCY: u32 = 8_192;
 pub const DEFAULT_RESPONSES_BODY_MAX_BYTES: u32 = 64 * 1024 * 1024;
-pub const MIN_RESPONSES_BODY_MAX_BYTES: u32 = 4 * 1024 * 1024;
-pub const MAX_RESPONSES_BODY_MAX_BYTES: u32 = 256 * 1024 * 1024;
 pub const DEFAULT_RESPONSES_BODY_READ_CONCURRENCY: u32 = DEFAULT_GATEWAY_BODY_READ_CONCURRENCY;
 pub const DEFAULT_RESPONSES_REQUEST_SPOOL_PATH: &str =
     "/var/lib/memeloop-token-center/request-spool";
@@ -467,10 +465,10 @@ impl Config {
                 "MTC_GATEWAY_BODY_READ_CONCURRENCY",
                 DEFAULT_GATEWAY_BODY_READ_CONCURRENCY,
             )?),
-            responses_body_max_bytes: responses_body_max_bytes(env_u32(
+            responses_body_max_bytes: env_u32(
                 "MTC_RESPONSES_BODY_MAX_BYTES",
                 DEFAULT_RESPONSES_BODY_MAX_BYTES,
-            )?),
+            )?,
             responses_request_spool_path: env_string(
                 "MTC_RESPONSES_REQUEST_SPOOL_PATH",
                 DEFAULT_RESPONSES_REQUEST_SPOOL_PATH,
@@ -762,10 +760,6 @@ fn gateway_body_read_concurrency(value: u32) -> u32 {
     value
 }
 
-fn responses_body_max_bytes(value: u32) -> u32 {
-    value
-}
-
 fn default_responses_request_spool_path() -> String {
     DEFAULT_RESPONSES_REQUEST_SPOOL_PATH.to_owned()
 }
@@ -863,7 +857,7 @@ mod tests {
         config.proxy_memory_budget_bytes = 192 * 1024 * 1024;
         assert!(config.validate_proxy_memory_budget().is_err());
         config.proxy_memory_budget_bytes = DEFAULT_PROXY_MEMORY_BUDGET_BYTES;
-        config.responses_body_max_bytes = MAX_RESPONSES_BODY_MAX_BYTES;
+        config.responses_body_max_bytes = u32::MAX;
         assert!(config.validate_proxy_memory_budget().is_ok());
         config.proxy_memory_budget_bytes = 2 * 1024 * 1024 * 1024 + 1;
         assert!(config.validate_proxy_memory_budget().is_ok());
@@ -1069,16 +1063,8 @@ mod tests {
         assert_eq!(responses_body_read_concurrency(1_024), 1_024);
         assert_eq!(DEFAULT_RESPONSES_BODY_MAX_BYTES, 64 * 1024 * 1024);
         assert_eq!(
-            responses_body_max_bytes(MIN_RESPONSES_BODY_MAX_BYTES - 1),
-            MIN_RESPONSES_BODY_MAX_BYTES
-        );
-        assert_eq!(
-            responses_body_max_bytes(MAX_RESPONSES_BODY_MAX_BYTES + 1),
-            MAX_RESPONSES_BODY_MAX_BYTES
-        );
-        assert_eq!(
             responses_body_read_concurrency(MAX_RESPONSES_BODY_READ_CONCURRENCY + 1),
-            MAX_RESPONSES_BODY_READ_CONCURRENCY
+            MAX_RESPONSES_BODY_READ_CONCURRENCY + 1
         );
         assert_eq!(DEFAULT_AUDIO_BODY_MAX_BYTES, 25 * 1024 * 1024);
         let mut config = Config::for_test("sqlite::memory:".to_owned());

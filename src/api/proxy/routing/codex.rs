@@ -155,6 +155,8 @@ pub(super) async fn send_proxy_route(
     plan: &codex_transport::PreparedCodexRequest,
     candidate_rank: usize,
     outbound_attempt: usize,
+    recovery: &mut super::policy::PreExecutionRecovery,
+    within_attempt_budget: bool,
 ) -> Result<ProxyRouteResponse, ProxySendError> {
     let outbound_base_url = codex_transport::outbound_base_url(&route.route.base_url);
     network::validate_codex_transport(
@@ -235,10 +237,13 @@ pub(super) async fn send_proxy_route(
                 })
                 .await;
             observe_bad_request_disposition(&state.metrics, disposition);
-            if matches!(
-                retry.after_bad_request(disposition),
-                AttemptControl::RetrySameAccount
-            ) {
+            if recovery.can_claim(within_attempt_budget)
+                && matches!(
+                    retry.after_bad_request(disposition),
+                    AttemptControl::RetrySameAccount
+                )
+                && recovery.claim(within_attempt_budget)
+            {
                 // The immutable PreparedProxyRoute preserves body, identity,
                 // session, and the store: false contract.
                 state
@@ -561,7 +566,9 @@ async fn send_codex_attempt_once(
             );
             IndependentProbeTarget::dispatched(&route.route);
             let account_bearer = super::oauth_rejection::uses_account_bearer(request.headers(), &route.route.credential);
+            let send_observation = proxy_diagnostics::UpstreamSend::start(proxy_diagnostics::Context::for_request(context.request_id), context.outbound_attempt, transport_identity.connect_attempt);
             let response = client.execute(request).await?;
+            send_observation.headers_available(response.status().as_u16());
             super::oauth_rejection::observe(state, route.route.account_id, route.route.credential_generation, response.status(), account_bearer).await;
             IndependentProbeTarget::response(response.status());
             Ok::<_, reqwest::Error>(response)
