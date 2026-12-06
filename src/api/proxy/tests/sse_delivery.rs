@@ -763,7 +763,7 @@ async fn codex_failed_then_bare_secret_event_is_redacted_for_delivery_and_preser
     let upstream = MockServer::start().await;
     let sse = concat!(
         "event: response.failed\n",
-        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-failed\",\"error\":{\"message\":\"provider-payload-secret\"}}}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-failed\",\"error\":{\"message\":\"provider-secret\",\"token\":\"secret-token\"}}}\n\n",
         "event: Authorization-Bearer-bare-event-secret\n\n",
         "data: [DONE]\n\n"
     );
@@ -788,9 +788,8 @@ async fn codex_failed_then_bare_secret_event_is_redacted_for_delivery_and_preser
         .await
         .unwrap();
     let delivered = String::from_utf8(body.to_vec()).unwrap();
-    assert!(delivered.contains("upstream request failed"));
+    assert_codex_supplier_failure_terminal(&delivered);
     assert!(delivered.contains("data: [DONE]"));
-    assert!(!delivered.contains("provider-payload-secret"));
     assert!(!delivered.contains("bare-event-secret"));
 
     let receipt = cancellation::assert_unknown_receipt(

@@ -6155,8 +6155,7 @@ async fn streaming_response_error_null_completes_and_non_null_error_fails() {
             assert!(rendered.contains("response.completed"));
             assert!(rendered.contains("\"error\":null"));
         } else {
-            assert!(rendered.contains("upstream request failed"));
-            assert!(!rendered.contains("provider-secret"));
+            assert_codex_supplier_failure_terminal(&rendered);
         }
         if expected_status == 200 {
             wait_for_request_settlement(&fixture, 1).await;
