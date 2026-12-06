@@ -726,11 +726,12 @@ impl Database {
                     let head: i64 = receipt.try_get("head_revision")?;
                     let ack: Option<i64> = receipt.try_get("acknowledged_revision")?;
                     let hash: Option<String> = receipt.try_get("acknowledged_hash")?;
-                    if let (Some(ack), Some(hash)) = (ack, hash) {
-                        if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                            acknowledged_revision = Some(ack);
-                            acknowledged_hash = Some(hash);
-                        }
+                    if let (Some(ack), Some(hash)) = (ack, hash)
+                        && hash.len() == 64
+                        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    {
+                        acknowledged_revision = Some(ack);
+                        acknowledged_hash = Some(hash);
                     }
                     if !journal_exists {
                         if acknowledged_revision == Some(head) {
