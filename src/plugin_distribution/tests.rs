@@ -549,7 +549,7 @@ async fn registry_fetch_through_socks(authenticated: bool, accepted: bool) {
 async fn pulls_from_mock_registry_and_atomically_installs() {
     let (_server, _temporary, artifact) = mock_artifact("plugin.json", &plugin_json()).await;
     let (installed, verified_artifact) =
-        install_plugin_oci_with_verified_result(&artifact.options, &AcceptSignature, true)
+        install_plugin_oci_with_verified_result(&artifact.options, &AcceptSignature, true, false)
             .await
             .expect("install plugin");
     assert_eq!(
@@ -1072,4 +1072,66 @@ async fn traversal_and_invalid_packages_leave_no_visible_plugin() {
             .next()
             .is_none()
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proof_tree_is_derived_from_signed_descriptors_and_rejects_substitution() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let bytes = plugin_json();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let source = "ghcr.io/example/plugin";
+    std::fs::write(root.path().join("plugin.json"), &bytes).unwrap();
+    write_receipt(root.path(), source, &digest, "cosign-keyless")
+        .await
+        .unwrap();
+    let descriptor: OciDescriptor = serde_json::from_value(serde_json::json!({
+        "mediaType": PLUGIN_MANIFEST_MEDIA_TYPE,
+        "digest": format!("sha256:{:x}", Sha256::digest(&bytes)),
+        "size": bytes.len()
+    }))
+    .unwrap();
+    let files = vec![PlannedFile {
+        path: PathBuf::from("plugin.json"),
+        descriptor,
+        maximum: MAX_MANIFEST_BYTES,
+    }];
+    verified_signed_tree(root.path(), &files, source, &digest).unwrap();
+    std::fs::write(root.path().join("plugin.json"), b"replaced").unwrap();
+    assert!(verified_signed_tree(root.path(), &files, source, &digest).is_err());
+    std::fs::write(root.path().join("plugin.json"), &bytes).unwrap();
+    std::fs::write(root.path().join("extra"), b"extra").unwrap();
+    assert!(verified_signed_tree(root.path(), &files, source, &digest).is_err());
+    std::fs::remove_file(root.path().join("extra")).unwrap();
+    std::fs::remove_file(root.path().join("plugin.json")).unwrap();
+    let foreign = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(foreign.path(), &bytes).unwrap();
+    std::os::unix::fs::symlink(foreign.path(), root.path().join("plugin.json")).unwrap();
+    assert!(verified_signed_tree(root.path(), &files, source, &digest).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn actual_cosign_executor_excludes_private_socket_fd_and_stdin() {
+    use std::os::fd::AsRawFd;
+    let (_parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+    let duplicate = std::os::fd::AsFd::as_fd(&child)
+        .try_clone_to_owned()
+        .unwrap();
+    let script = format!(
+        "test ! -e /proc/self/fd/{} && test ! -e /proc/self/fd/{} && test \"$(readlink /proc/self/fd/0)\" = /dev/null",
+        child.as_raw_fd(),
+        duplicate.as_raw_fd()
+    );
+    let temporary = TempDir::new().unwrap();
+    let command = CosignCommandSpec {
+        arguments: vec!["-c".into(), script.into()],
+        environment: vec![],
+        current_directory: temporary.path().to_owned(),
+    };
+    let outcome = run_cosign_process(Path::new("/bin/sh"), &command, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(outcome.success);
 }

@@ -30,6 +30,8 @@ harness = false
 experimental-plugin-revisions = []
 default = []
 plugin-distribution = ["dep:oci-client"]
+# Opt-in adapter acceptance harness; never enabled by default.
+installer-proof-harness = ["plugin-distribution"]
 
 [dependencies]
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
