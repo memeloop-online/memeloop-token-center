@@ -361,6 +361,7 @@ async fn postgres_optional_forward114_requires_entities_before_migration_and_cap
         "DROP INDEX ledger_resource_route_switches_tenant_created_idx",
         "DROP INDEX ledger_resource_route_switches_tenant_created_idx; CREATE INDEX ledger_resource_route_switches_tenant_created_idx ON ledger_resource_route_switches(tenant_id,created_at,operation_id)",
         "ALTER TABLE ledger_resource_route_switches DROP CONSTRAINT ledger_resource_route_switches_expected_grant_revision_check",
+        "ALTER TABLE ledger_resource_route_switches DROP CONSTRAINT ledger_resource_route_switches_status_check; ALTER TABLE ledger_resource_route_switches ADD CONSTRAINT ledger_resource_route_switches_status_check CHECK(status IN ('planned','ap plied','rolled_back'))",
     ] {
         sqlx::raw_sql(mutation)
             .execute(&database.pool)

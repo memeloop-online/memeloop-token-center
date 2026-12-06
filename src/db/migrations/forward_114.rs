@@ -86,12 +86,24 @@ pub(crate) async fn verify_postgres(
     // PostgreSQL adds parentheses and explicit casts when deparsing these simple
     // expressions. Keep identifiers/operators/literals exact after that normalization.
     fn normalized(value: &str) -> String {
+        // pg_get_constraintdef emits quoted SQL literals. Splitting at every
+        // quote also preserves doubled quotes: the intervening outside part is empty.
         value
-            .replace("::text", "")
-            .replace("::bigint", "")
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '(' && *c != ')')
-            .collect()
+            .split('\'')
+            .enumerate()
+            .map(|(index, part)| {
+                if index % 2 == 1 {
+                    part.to_owned()
+                } else {
+                    part.replace("::text", "")
+                        .replace("::bigint", "")
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && *c != '(' && *c != ')')
+                        .collect()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("'")
     }
     let actual: Vec<String> = sqlx::query_scalar("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=to_regclass('ledger_resource_route_switches')")
         .fetch_all(&mut *connection).await?;
