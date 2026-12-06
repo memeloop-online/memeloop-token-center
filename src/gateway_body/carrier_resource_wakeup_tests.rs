@@ -568,7 +568,13 @@ async fn credited_mixed_grains_replace_bytes_without_releasing_external_clones()
 #[ignore = "requires isolated RustFS fixture"]
 async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes() {
     use crate::recovery_object_proxy::RecoveryObjectProxy;
-    for (lose_ack, cancel_capture) in [(false, false), (true, false), (false, true)] {
+    for (lose_ack, cancel_capture, prepaid) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
         let proxy =
             RecoveryObjectProxy::start(&std::env::var("MTC_RUSTFS_TEST_ENDPOINT").unwrap()).await;
         let mut config = crate::config::Config::for_test("sqlite::memory:".into());
@@ -585,7 +591,11 @@ async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes(
         let outside = memory.try_reserve_carrier_ingress(64 * 1024).unwrap();
         let staging = ArchiveStagingKey::new(
             crate::archive_staging::ArchiveStagingOwner::ProxyRequest(uuid::Uuid::now_v7()),
-            crate::archive_staging::ArchiveStagingPurpose::Request,
+            if prepaid {
+                crate::archive_staging::ArchiveStagingPurpose::Response
+            } else {
+                crate::archive_staging::ArchiveStagingPurpose::Request
+            },
             uuid::Uuid::now_v7(),
         )
         .unwrap();
@@ -596,11 +606,16 @@ async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes(
             let memory = memory.clone();
             let persistence = persistence.clone();
             async move {
+                let input = stream::iter([b'a', b'b']).map({
+                    let memory = memory.clone();
+                    move |byte| {
+                        let credit =
+                            prepaid.then(|| memory.try_reserve_ingress_bytes(64 * 1024).unwrap());
+                        Ok::<_, std::io::Error>((Bytes::from(vec![byte; 64 * 1024]), credit))
+                    }
+                });
                 BodyCarrier::capture_owned(
-                    stream::iter([
-                        Ok::<_, std::io::Error>((Bytes::from(vec![b'a'; 64 * 1024]), None)),
-                        Ok((Bytes::from(vec![b'b'; 64 * 1024]), None)),
-                    ]),
+                    input,
                     CarrierCapture::new(memory, Some(archive), staging)
                         .with_background_spill(persistence),
                 )
@@ -610,7 +625,9 @@ async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes(
         tokio::time::timeout(std::time::Duration::from_secs(10), put.entered())
             .await
             .unwrap();
-        assert!(!capture.is_finished());
+        if !prepaid {
+            assert!(!capture.is_finished());
+        }
         assert_eq!(persistence.pending_archives_for_test(), 1);
         if cancel_capture {
             capture.abort();
@@ -675,9 +692,10 @@ async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes(
         put.release();
         persistence.drain_for_test().await;
         assert_eq!(persistence.pending_archives_for_test(), 0);
+        let spilled_index = usize::from(prepaid);
         if lose_ack {
             assert!(matches!(
-                &*source.segments[0].lock().unwrap(),
+                &*source.segments[spilled_index].lock().unwrap(),
                 Segment::Ram(_)
             ));
             assert!(
@@ -707,7 +725,7 @@ async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes(
             );
         } else {
             assert!(matches!(
-                &*source.segments[0].lock().unwrap(),
+                &*source.segments[spilled_index].lock().unwrap(),
                 Segment::Object(_)
             ));
         }

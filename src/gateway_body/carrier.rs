@@ -698,17 +698,19 @@ impl BodyCarrier {
             .iter()
             .enumerate()
             .filter_map(|(index, segment)| match &*segment.lock().unwrap() {
-                Segment::Ram(bytes) if !bytes.is_empty() => Some((index, bytes.len())),
+                Segment::Ram(bytes) if !bytes.is_empty() => {
+                    Some((index, bytes.len(), !spill::needs_multipart(bytes)))
+                }
                 _ => None,
             });
         let selected = if prefer_largest {
             // Replacing one larger paid allocation frees useful ingress credit
             // without copying or reordering the original segment sequence.
-            candidates.max_by_key(|(_, length)| *length)
+            candidates.max_by_key(|(_, length, single_put)| (*single_put, *length))
         } else {
             candidates.into_iter().next()
         };
-        let Some((index, _)) = selected else {
+        let Some((index, _, _)) = selected else {
             return Ok(None);
         };
         let Segment::Ram(bytes) = self.segments[index].lock().unwrap().clone() else {
