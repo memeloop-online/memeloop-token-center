@@ -1699,6 +1699,8 @@ pub(crate) fn explained_failure_body(
 impl From<sqlx::Error> for AppError {
     fn from(error: sqlx::Error) -> Self {
         #[cfg(test)]
+        crate::worker::trace_source_sqlx_error_for_test(&error);
+        #[cfg(test)]
         if let sqlx::Error::Database(database) = &error
             && let Some(code) = database.code()
             && code.len() == 5

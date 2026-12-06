@@ -1548,6 +1548,32 @@ pub(crate) fn trace_source_commit_stage_for_test(stage: &'static str) {
     }
 }
 
+// Exact known messages only: driver text and bound values never reach output.
+#[cfg(test)]
+pub(crate) fn trace_source_sqlx_error_for_test(error: &sqlx::Error) {
+    if SOURCE_IDENTITY_TRACE.try_with(|()| ()).is_err() {
+        return;
+    }
+    let sqlx::Error::Protocol(message) = error else {
+        return;
+    };
+    let category = match message.as_str() {
+        "capability catalog rejected: runtime schema capability has not been verified" => {
+            "runtime_schema_capability_unverified"
+        }
+        "capability catalog rejected: verified track changed; new runtime required" => {
+            "runtime_schema_track_changed"
+        }
+        "capability catalog rejected: concurrent schema verification; retry initialization" => {
+            "runtime_schema_verification_concurrent"
+        }
+        "database connection close health check timed out" => "connection_close_health_timeout",
+        "archive staging schema migration v35 is not applied" => "archive_staging_marker_missing",
+        _ => "driver_protocol_or_unmapped",
+    };
+    eprintln!("source_identity sqlx_protocol_category={category}");
+}
+
 // Compile to the original await in production; test output contains static
 // stages and the existing safe error category, never request/object values.
 macro_rules! source_identity_await {
