@@ -21,7 +21,9 @@ pub(super) async fn wait_for_rejection_summary(
         }
     })
     .await
-    .expect("same-request supplier summary must become visible independently of its terminal receipt")
+    .expect(
+        "same-request supplier summary must become visible independently of its terminal receipt",
+    )
 }
 
 async fn restored_rejection(fixture: &CodexRouteFixture, request_id: Uuid) -> Bytes {
