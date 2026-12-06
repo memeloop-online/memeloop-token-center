@@ -778,6 +778,7 @@ use crate::archive_staging::{
 static PG_SPOOL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct PgFixture {
+    database: crate::db::test_support::PostgresTestDatabase,
     db: Database,
     admin: AnyPool,
     url: String,
@@ -833,6 +834,10 @@ impl PgFixture {
         };
         let serial = PG_SPOOL_TEST_LOCK.lock().await;
         sqlx::any::install_default_drivers();
+        // Advisory migration locks are database-scoped, not search_path-scoped.
+        // Keep every pool and reopen in this fixture on the same private database.
+        let database = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+        let url = database.url().to_owned();
         let admin = AnyPoolOptions::new()
             .max_connections(3)
             .connect(&url)
@@ -885,6 +890,7 @@ impl PgFixture {
             nonce.as_bytes()[0..4].try_into().unwrap(),
         ));
         Some(Self {
+            database,
             db,
             admin,
             url,
@@ -982,6 +988,7 @@ impl PgFixture {
         .await
         .unwrap();
         self.admin.close().await;
+        self.database.cleanup().await;
     }
 }
 
