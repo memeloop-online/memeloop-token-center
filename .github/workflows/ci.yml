@@ -206,6 +206,8 @@ jobs:
     # symbols, so keep the release gate deterministic and bounded without
     # changing assertions, features, targets, or test coverage.
     env:
+      MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
+      MTC_FIXTURE_INSTALLER_REVISION: 1368aae3569989bf268af1c41e2a9c2291f8a36b
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -330,27 +332,37 @@ jobs:
           path: ${{ runner.temp }}/claude-wire-evidence/
           if-no-files-found: warn
           retention-days: 14
-      - name: Install verified immutable plugin packages for host contract tests
-        env:
-          INSTALLER: ghcr.io/memeloop-online/memeloop-token-center@sha256:7f04c3c5e65225bc4ea64243e52c51a37020927ff0fae00a66adabb552b141ed
-          EXAMPLES_WORKFLOW: https://github.com/memeloop-online/memeloop-token-center-example-plugins/.github/workflows
+      - name: Verify the official fixture installer pinned by the example release
         run: |
-          docker pull "$INSTALLER"
-          install_fixture() {
-            local source=$1 digest=$2 workflow=$3
-            docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
-              --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m \
-              --mount "type=bind,src=$RUNNER_TEMP/host-plugin-fixtures,dst=/plugins" \
-              --entrypoint /usr/local/bin/install-plugin-oci "$INSTALLER" \
-              "$source@$digest" --plugin-dir /plugins --allowed-source "$source" \
-              --cosign-certificate-identity "$EXAMPLES_WORKFLOW/$workflow@refs/heads/master" \
-              --cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com
-          }
+          set -euo pipefail
+          docker pull "$MTC_FIXTURE_INSTALLER"
+          revision=$(docker image inspect "$MTC_FIXTURE_INSTALLER" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+          test "$revision" = "$MTC_FIXTURE_INSTALLER_REVISION"
           mkdir -p "$RUNNER_TEMP/host-plugin-fixtures"
-          install_fixture ghcr.io/memeloop-online/memeloop-token-center-example-preferred-account sha256:02d1787dda6662f81329bcc578c354b57e2809b696aba3141a6a0683d6cef174 publish-examples.yml
-          install_fixture ghcr.io/memeloop-online/mtc-soonest-reset sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d publish-examples.yml
-          install_fixture ghcr.io/memeloop-online/mtc-codex-expiring-reset sha256:75dbff2b7b00eff1af5c4c825f4b4b819ff2f115fc04bc5de8b09212ccf7fca9 publish-codex-expiring-reset.yml
-          install_fixture ghcr.io/memeloop-online/memeloop-token-center-example-model-guard sha256:de0e26f0a6fdb963e7d4a7573ed93f7dce91869b430c3ea409643d224bb24bdd publish-examples.yml
+      - name: Install signed Preferred Account
+        uses: ./.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/memeloop-token-center-example-preferred-account
+          digest: sha256:02d1787dda6662f81329bcc578c354b57e2809b696aba3141a6a0683d6cef174
+          workflow: publish-examples.yml
+      - name: Install signed Soonest Reset
+        uses: ./.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/mtc-soonest-reset
+          digest: sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d
+          workflow: publish-examples.yml
+      - name: Install signed Codex Reset Planner
+        uses: ./.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/mtc-codex-expiring-reset
+          digest: sha256:75dbff2b7b00eff1af5c4c825f4b4b819ff2f115fc04bc5de8b09212ccf7fca9
+          workflow: publish-codex-expiring-reset.yml
+      - name: Install signed Model Guard
+        uses: ./.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/memeloop-token-center-example-model-guard
+          digest: sha256:de0e26f0a6fdb963e7d4a7573ed93f7dce91869b430c3ea409643d224bb24bdd
+          workflow: publish-examples.yml
       - name: Verify that the installed Codex planner has no imports and exports its planner interface
         run: |
           curl --fail --location --retry 3 --max-time 120 \
