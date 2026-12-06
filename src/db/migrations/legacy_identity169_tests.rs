@@ -92,12 +92,12 @@ async fn cold_control_if_enabled(database_url: &str, phase: &'static str) {
         return;
     }
     let database_url = database_url.to_owned();
+    let script = std::env::var_os("MTC_LEGACY169_COLD_CONTROL_SCRIPT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("tests/ops/legacy169_cold_control.py"));
     let status = tokio::task::spawn_blocking(move || {
         std::process::Command::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/ops/legacy169_cold_control.py"
-            ))
+            .arg(script)
             .arg(phase)
             .env("MTC_LEGACY169_ISOLATED_PG_URL", database_url)
             .status()
