@@ -13,7 +13,7 @@ permissions:
   contents: read
 jobs:
   web:
-    if: github.ref == 'refs/heads/ci/resumed-tab-b050-20261206' && inputs.source_revision == 'b0505a09489b21a95700c9e23ce7d4b7854a4e6d'
+    if: github.ref == 'refs/heads/ci/resumed-tab-b050-20261206' && inputs.source_revision == '4379c62e4c62ad257191b1eded851e20b34c92ad'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -28,8 +28,8 @@ jobs:
         run: |
           set -euo pipefail
           test "${{ inputs.contract }}" = resumed-tab-b050
-          test "$(git rev-parse HEAD)" = b0505a09489b21a95700c9e23ce7d4b7854a4e6d
-          test "$(git rev-parse 'HEAD^{tree}')" = 029f5dea8c347995eb4aca286faf3e4b0c009ad1
+          test "$(git rev-parse HEAD)" = 4379c62e4c62ad257191b1eded851e20b34c92ad
+          test "$(git rev-parse 'HEAD^{tree}')" = 3d6ad0b591b0e3a826ffd3589c8d0e73ad89359a
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
