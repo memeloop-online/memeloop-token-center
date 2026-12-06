@@ -579,7 +579,32 @@ async fn sqlite_session_body_rebuild_rewrites_only_two_locator_rows() {
             .collect::<Vec<_>>(),
         ["system", "user", "assistant"]
     );
-    assert_eq!(dialogue[2].origin, "return");
+    // Shared atom bodies omit provenance; it belongs to the published instances.
+    let revision = state
+        .archive
+        .published_semantic_revision(tenant_id, request_id, &nodes.last().unwrap().node_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    let page = state
+        .archive
+        .read_semantic_view_page(tenant_id, request_id, revision, None)
+        .await
+        .unwrap();
+    assert!(page.previous.is_none());
+    assert_eq!(page.instances.len(), nodes.len());
+    assert_eq!(
+        page.instances
+            .iter()
+            .map(|instance| instance.origin.as_str())
+            .collect::<Vec<_>>(),
+        ["request", "request", "return"]
+    );
+    for (ordinal, (instance, node)) in page.instances.iter().zip(&nodes).enumerate() {
+        assert_eq!(instance.request_id, request_id);
+        assert_eq!(instance.ordinal, ordinal as u64);
+        assert_eq!(instance.node_hash, node.node_hash);
+    }
     assert_eq!(dialogue[2].parts[0]["text"], "answer");
     assert_eq!(database.reopen_session_body_rebuilds(32).await.unwrap(), 0);
     for excluded_id in excluded {
