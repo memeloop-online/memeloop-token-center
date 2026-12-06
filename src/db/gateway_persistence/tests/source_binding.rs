@@ -164,3 +164,114 @@ async fn postgres_source_binding_uses_owned_partition_and_preserves_replay() {
     db.close().await;
     isolated.cleanup().await;
 }
+
+#[tokio::test]
+async fn sqlite_source_binding_requires_the_exact_locator_owned_row() {
+    let fixture = Fixture::new().await;
+    let db = &fixture.database;
+    let request_id = Uuid::now_v7();
+    let locator =
+        crate::gateway_body::request_spool::request_body_object_key(&request_id.to_string())
+            .unwrap();
+    let reservation = db
+        .start_proxy_request(StartProxyRequest {
+            request_id,
+            key: &fixture.key,
+            price: &fixture.price,
+            input_token_ceiling: 7,
+            output_token_ceiling: 11,
+            protocol: "openai",
+            model: "isolation",
+            request_object: &locator,
+            upstream_account_id: None,
+            model_route_id: None,
+        })
+        .await
+        .unwrap();
+    let identity = ArchiveSpoolIdentity {
+        request_id,
+        tenant_id: fixture.key.tenant_id,
+        reservation_id: reservation.id,
+    };
+    let digest = *blake3::hash(b"{}").as_bytes();
+    for wrong in [
+        ArchiveSpoolIdentity {
+            tenant_id: Uuid::now_v7(),
+            ..identity
+        },
+        ArchiveSpoolIdentity {
+            reservation_id: Uuid::now_v7(),
+            ..identity
+        },
+    ] {
+        assert!(
+            !db.record_request_source_state(wrong, &locator, 2, digest, None, false)
+                .await
+                .unwrap()
+        );
+    }
+    // Each locator coordinate must identify the same physical record.
+    for statement in [
+        "UPDATE request_record_locators SET created_at = created_at + 1 WHERE id = $1",
+        "UPDATE request_record_locators SET key_id = $2 WHERE id = $1",
+        "UPDATE request_records SET request_object = 'different-source' WHERE id = $1",
+    ] {
+        let mut tx = db.begin_write_transaction().await.unwrap();
+        let query = sqlx::query(statement).bind(request_id.to_string());
+        let query = if statement.contains("$2") {
+            query.bind(Uuid::now_v7().to_string())
+        } else {
+            query
+        };
+        query.execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(
+            !db.record_request_source_state(identity, &locator, 2, digest, None, false)
+                .await
+                .unwrap()
+        );
+        sqlx::query("UPDATE request_record_locators SET created_at = (SELECT created_at FROM request_records WHERE id = $1), key_id = $2 WHERE id = $1")
+            .bind(request_id.to_string()).bind(fixture.key.key_id.to_string()).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE request_records SET request_object = $2 WHERE id = $1")
+            .bind(request_id.to_string())
+            .bind(&locator)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let absent: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM archive_staging_attempts WHERE attempt_id = $1")
+            .bind(request_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        absent, 0,
+        "mismatched ownership must create no staging state"
+    );
+    assert!(
+        db.record_request_source_state(identity, &locator, 2, digest, None, false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.record_request_source_state(identity, &locator, 2, digest, Some(true), false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.record_request_source_state(identity, &locator, 2, digest, Some(true), false)
+            .await
+            .unwrap()
+    );
+    let bound: (String, i64, String) = sqlx::query_as("SELECT state, body_byte_count, body_blake3 FROM request_archive_spools WHERE request_id = $1")
+        .bind(request_id.to_string()).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(
+        bound,
+        ("bound".into(), 2, blake3::hash(b"{}").to_hex().to_string())
+    );
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id = $1 AND event_kind = 'archive_bound'")
+        .bind(request_id.to_string()).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(events, 1);
+    db.close().await;
+}

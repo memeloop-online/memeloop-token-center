@@ -768,9 +768,9 @@ async fn postgres_candidate_first_sessions_match_reference_and_ignore_old_histor
 }
 
 #[tokio::test]
-async fn postgres_public_session_and_conversation_lists_cap_at_100() {
+async fn postgres_public_session_and_conversation_lists_preserve_page_boundaries() {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
-        eprintln!("MTC_TEST_POSTGRES_URL is unset; skipping PostgreSQL list cap contract");
+        eprintln!("MTC_TEST_POSTGRES_URL is unset; skipping PostgreSQL list pagination contract");
         return;
     };
     let mut config = Config::for_test(database_url.clone());
@@ -829,44 +829,106 @@ async fn postgres_public_session_and_conversation_lists_cap_at_100() {
     .await
     .expect("PostgreSQL capped-list projections");
 
-    let conversations = api::router(state.clone())
-        .oneshot(
-            Request::builder()
-                .uri("/self/v1/conversations?limit=999")
-                .header(header::AUTHORIZATION, format!("Bearer {}", issued.key))
-                .body(Body::empty())
-                .expect("PostgreSQL conversation list request"),
-        )
-        .await
-        .expect("PostgreSQL conversation list response");
-    assert_eq!(conversations.status(), StatusCode::OK);
-    let conversations: Value = serde_json::from_slice(
-        &to_bytes(conversations.into_body(), 1024 * 1024)
+    async fn read_page(state: &AppState, credential: &str, uri: &str) -> Value {
+        let response = api::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+                    .body(Body::empty())
+                    .expect("PostgreSQL list request"),
+            )
             .await
-            .expect("bounded PostgreSQL conversation list body"),
-    )
-    .expect("PostgreSQL conversation list JSON");
-    assert_eq!(conversations.as_array().map(Vec::len), Some(100));
+            .expect("PostgreSQL list response");
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice(
+            &to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("bounded PostgreSQL list body"),
+        )
+        .expect("PostgreSQL list JSON")
+    }
 
-    let sessions = api::router(state)
-        .oneshot(
-            Request::builder()
-                .uri("/self/v1/sessions?limit=999")
-                .header(header::AUTHORIZATION, format!("Bearer {}", issued.key))
-                .body(Body::empty())
-                .expect("PostgreSQL session list request"),
-        )
-        .await
-        .expect("PostgreSQL session list response");
-    assert_eq!(sessions.status(), StatusCode::OK);
-    let sessions: Value = serde_json::from_slice(
-        &to_bytes(sessions.into_body(), 1024 * 1024)
-            .await
-            .expect("bounded PostgreSQL session list body"),
+    let all = read_page(&state, &issued.key, "/self/v1/conversations?limit=999").await;
+    let all = all.as_array().expect("conversation array");
+    assert_eq!(all.len(), 101);
+    let first = read_page(&state, &issued.key, "/self/v1/conversations?limit=100").await;
+    let first = first.as_array().expect("first conversation page");
+    assert_eq!(first.len(), 100);
+    let boundary = first.last().expect("last visible conversation");
+    let last = read_page(
+        &state,
+        &issued.key,
+        &format!(
+            "/self/v1/conversations?limit=100&before_updated_at={}&before_cluster_id={}",
+            boundary["updated_at"].as_i64().expect("conversation time"),
+            boundary["cluster_id"].as_str().expect("conversation ID"),
+        ),
     )
-    .expect("PostgreSQL session list JSON");
-    assert_eq!(sessions["sessions"].as_array().map(Vec::len), Some(100));
-    assert!(sessions["next_cursor"]["before_key_id"].is_string());
+    .await;
+    let last = last.as_array().expect("last conversation page");
+    assert_eq!(last.len(), 1);
+    let ids = |rows: &[Value], field: &str| {
+        rows.iter()
+            .map(|row| {
+                let id = row[field].as_str().expect("non-null list identity");
+                assert!(!id.is_empty());
+                id.to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let all_ids = ids(all, "cluster_id");
+    assert_eq!(
+        all_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        101
+    );
+    let mut paged_ids = ids(first, "cluster_id");
+    paged_ids.extend(ids(last, "cluster_id"));
+    assert_eq!(paged_ids, all_ids);
+
+    let all = read_page(&state, &issued.key, "/self/v1/sessions?limit=999").await;
+    let all_rows = all["sessions"].as_array().expect("all sessions");
+    assert_eq!(all_rows.len(), 101);
+    assert!(all["next_cursor"].is_null());
+    let first = read_page(&state, &issued.key, "/self/v1/sessions?limit=100").await;
+    let first_rows = first["sessions"].as_array().expect("first session page");
+    assert_eq!(first_rows.len(), 100);
+    let boundary = first_rows.last().expect("last visible session");
+    let cursor = &first["next_cursor"];
+    assert_eq!(
+        cursor["before_last_activity_at"],
+        boundary["last_activity_at"]
+    );
+    assert_eq!(cursor["before_session_id"], boundary["session_id"]);
+    assert_eq!(cursor["before_key_id"], boundary["key_id"]);
+    let last = read_page(
+        &state,
+        &issued.key,
+        &format!(
+            "/self/v1/sessions?limit=100&before_last_activity_at={}&before_session_id={}&before_key_id={}",
+            cursor["before_last_activity_at"].as_i64().expect("session time"),
+            cursor["before_session_id"].as_str().expect("session ID"),
+            cursor["before_key_id"].as_str().expect("session key"),
+        ),
+    )
+    .await;
+    let last_rows = last["sessions"].as_array().expect("last session page");
+    assert_eq!(last_rows.len(), 1);
+    assert!(last["next_cursor"].is_null());
+    let all_ids = ids(all_rows, "session_id");
+    assert_eq!(
+        all_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        101
+    );
+    let mut paged_ids = ids(first_rows, "session_id");
+    paged_ids.extend(ids(last_rows, "session_id"));
+    assert_eq!(paged_ids, all_ids);
 }
 
 async fn insert_history(

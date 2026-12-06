@@ -123,7 +123,7 @@ async fn exercise_concurrent_contribution(
             expected_error_code: Some("client_cancelled".into()),
         }],
     };
-    let writer = Database::connect_with_max(database_url, 1).await.unwrap();
+    let writer = crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
     let writer_id = Uuid::now_v7();
     let reservation = if generation {
         let upstream = writer
@@ -242,12 +242,14 @@ async fn exercise_concurrent_contribution(
         .fetch_one(&writer.pool)
         .await
         .unwrap();
-    let correction = Database::connect_with_max(database_url, 1).await.unwrap();
+    let correction =
+        crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
     let correction_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&correction.pool)
         .await
         .unwrap();
-    let writer_gate = Database::connect_with_max(database_url, 1).await.unwrap();
+    let writer_gate =
+        crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
     let mut writer_gate_transaction = writer_gate.begin_write_transaction().await.unwrap();
     let writer_gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *writer_gate_transaction)

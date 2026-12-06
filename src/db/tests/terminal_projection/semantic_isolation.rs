@@ -198,6 +198,26 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
             .await
             .unwrap()
     );
+    // The terminal and semantic ACKs are separate observable completions.
+    assert_counts(&database, request_id, reservation.id, 1).await;
+    let terminal_events = projected_event_ids(&database, request_id).await;
+    assert_eq!(terminal_events.len(), 1);
+    let account_ack: Option<i64> = sqlx::query_scalar(
+        "SELECT projected_at FROM metered_usage_projection_outbox WHERE reservation_id = $1",
+    )
+    .bind(reservation.id.to_string())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert!(account_ack.is_some());
+    let terminal_ack: Option<i64> = sqlx::query_scalar(
+        "SELECT projected_at FROM terminal_projection_outbox WHERE request_id = $1",
+    )
+    .bind(request_id.to_string())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert!(terminal_ack.is_some());
     // Exercise recovery from the reduced payload without an inline request body.
     sqlx::query(
         "UPDATE conversation_projection_outbox SET request_json = '{}' WHERE request_id = $1",
@@ -411,11 +431,21 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
         .execute(&database.pool)
         .await
         .unwrap();
+    assert_eq!(
+        projected_event_ids(&database, request_id).await,
+        terminal_events,
+        "failed semantic attempts must not publish a completion"
+    );
     database.pool.close().await;
     let database = Database::connect(database_url)
         .await
         .unwrap()
         .with_archive(archive);
+    // A new worker must verify the persisted schema before applying its ACK.
+    database
+        .verify_capabilities(crate::db::capability::CapabilityRole::Worker)
+        .await
+        .unwrap();
     sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_expires_at = 0 WHERE request_id = $1")
         .bind(request_id.to_string()).execute(&database.pool).await.unwrap();
     let owner = Uuid::now_v7();
@@ -433,17 +463,41 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
             .await
             .unwrap()
     );
+    assert_eq!(
+        projected_event_ids(&database, request_id).await,
+        terminal_events,
+        "a stale owner must not publish a semantic completion"
+    );
+    let before_semantic_ack = projected_event_ids(&database, request_id).await;
     assert!(
         database
             .project_claimed_conversation_projection_task(owner, request_id)
             .await
             .unwrap()
     );
+    let after_semantic_ack = projected_event_ids(&database, request_id).await;
+    assert!(
+        before_semantic_ack
+            .iter()
+            .all(|id| after_semantic_ack.contains(id))
+    );
+    assert_eq!(
+        after_semantic_ack
+            .iter()
+            .filter(|id| !before_semantic_ack.contains(id))
+            .count(),
+        1,
+        "one successful semantic ACK must publish exactly one new event ID"
+    );
     assert!(
         !database
             .project_claimed_conversation_projection_task(owner, request_id)
             .await
             .unwrap()
+    );
+    assert_eq!(
+        projected_event_ids(&database, request_id).await,
+        after_semantic_ack
     );
     assert!(matches!(
         database
@@ -455,7 +509,21 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
             ..
         }
     ));
-    assert_counts(&database, request_id, reservation.id, 1).await;
+    let receipts = sqlx::query("SELECT (SELECT COUNT(*) FROM ledger_entries WHERE source = $1 AND kind = 'usage') AS ledger, (SELECT COUNT(*) FROM request_stats_facts WHERE request_id = $2) AS facts, (SELECT projected_at FROM conversation_projection_outbox WHERE request_id = $2) AS semantic_ack, (SELECT projected_at FROM terminal_projection_outbox WHERE request_id = $2) AS terminal_ack, (SELECT projected_at FROM metered_usage_projection_outbox WHERE reservation_id = $1) AS account_ack")
+        .bind(reservation.id.to_string()).bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
+    assert_eq!(receipts.get::<i64, _>("ledger"), 1);
+    assert_eq!(receipts.get::<i64, _>("facts"), 1);
+    for ack in ["semantic_ack", "terminal_ack", "account_ack"] {
+        assert!(
+            receipts.get::<Option<i64>, _>(ack).is_some(),
+            "{ack} must be durable"
+        );
+    }
+    assert_eq!(
+        projected_event_ids(&database, request_id).await,
+        after_semantic_ack,
+        "terminal replay must not add another completion event"
+    );
     let payloads: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM conversation_semantic_payloads WHERE request_id = $1",
     )

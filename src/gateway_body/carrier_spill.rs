@@ -89,8 +89,17 @@ pub(super) struct PreparedSpill {
     pub(super) bytes: Bytes,
     pub(super) owner: CarrierObjectOwner,
     pub(super) locator: String,
-    pub(super) workspace: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
+    pub(super) transport: SpillTransport,
     pub(super) guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+pub(super) enum SpillTransport {
+    SinglePut,
+    Multipart(Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>),
+}
+
+pub(super) fn needs_multipart(bytes: &Bytes) -> bool {
+    bytes.len() > crate::archive::ARCHIVE_MULTIPART_PART_BYTES
 }
 
 pub(super) struct CompletedSpill {
@@ -109,34 +118,32 @@ impl PreparedSpill {
             bytes,
             owner,
             locator,
-            workspace,
+            transport,
             guard,
         } = self;
         archive.begin_carrier_object(&owner).await?;
-        let staged = if bytes.len() <= crate::archive::ARCHIVE_MULTIPART_PART_BYTES {
-            // One owned segment already fits the existing multipart envelope.
-            // A single PUT retains these exact Bytes until its ACK; uncertain
-            // completion leaves RAM and the active receipt with this carrier.
-            let payload = Bytes::from_owner(WorkspaceWrite {
-                bytes: bytes.clone(),
-                _workspace: workspace.map(|guard| guard as Arc<dyn Send + Sync>),
-            });
-            archive.put(&locator, payload).await?;
-            StagedArchiveObject {
-                object_locator: locator,
-                size_bytes: bytes.len() as u64,
-                blake3_digest: blake3::hash(&bytes).to_hex().to_string(),
+        let staged = match transport {
+            SpillTransport::SinglePut => {
+                // The transport clone keeps the original allocation and its
+                // source credit alive, even if the caller is cancelled.
+                archive.put(&locator, bytes.clone()).await?;
+                StagedArchiveObject {
+                    object_locator: locator,
+                    size_bytes: bytes.len() as u64,
+                    blake3_digest: blake3::hash(&bytes).to_hex().to_string(),
+                }
             }
-        } else {
-            let mut writer = archive.start_writer(&locator).await?;
-            if let Some(workspace) = workspace {
-                writer.retain_workspace(workspace);
+            SpillTransport::Multipart(workspace) => {
+                let mut writer = archive.start_writer(&locator).await?;
+                if let Some(workspace) = workspace {
+                    writer.retain_workspace(workspace);
+                }
+                if let Err(error) = writer.write(bytes.clone()).await {
+                    let _ = writer.abort().await;
+                    return Err(error);
+                }
+                writer.finish_staged().await?
             }
-            if let Err(error) = writer.write(bytes.clone()).await {
-                let _ = writer.abort().await;
-                return Err(error);
-            }
-            writer.finish_staged().await?
         };
         if staged.size_bytes != bytes.len() as u64
             || staged.blake3_digest != blake3::hash(&bytes).to_hex().as_str()

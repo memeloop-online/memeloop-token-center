@@ -22,23 +22,22 @@ pub struct SupplierError {
 }
 
 #[derive(Deserialize)]
-struct InlineEnvelope<'a> {
-    #[serde(borrow)]
-    error: InlineError<'a>,
+struct InlineEnvelope {
+    error: InlineError,
 }
 
 #[derive(Deserialize)]
-struct InlineError<'a> {
+struct InlineError {
     #[serde(rename = "type")]
-    error_type: &'a str,
-    code: &'a str,
-    message: &'a str,
+    error_type: String,
+    code: String,
+    message: String,
     #[serde(default)]
-    mtc_safe_reason: Option<&'a str>,
+    mtc_safe_reason: Option<String>,
     #[serde(default)]
-    mtc_provider_code: Option<&'a str>,
+    mtc_provider_code: Option<String>,
     #[serde(default)]
-    mtc_provider_message: Option<&'a str>,
+    mtc_provider_message: Option<String>,
     #[serde(default)]
     mtc_provider_details: Option<serde_json::Value>,
 }
@@ -104,17 +103,20 @@ pub(crate) fn supplier_error_from_record(
 pub fn supplier_error_from_inline_json(value: Option<&str>) -> Option<SupplierError> {
     let value = value?;
     let raw = value.strip_prefix("inline-json:")?;
-    let envelope: InlineEnvelope<'_> = serde_json::from_str(raw).ok()?;
+    let envelope: InlineEnvelope = serde_json::from_str(raw).ok()?;
     let error = envelope.error;
     if error.error_type != "upstream_error" {
         return None;
     }
-    let reason = error.mtc_safe_reason.and_then(SafeReason::from_marker);
+    let reason = error
+        .mtc_safe_reason
+        .as_deref()
+        .and_then(SafeReason::from_marker);
     let mut supplier = reason
         .map(SafeReason::supplier_error)
         .unwrap_or_else(|| SupplierError {
-            code: error.code.to_owned(),
-            message: error.message.to_owned(),
+            code: error.code,
+            message: error.message,
             category: "upstream".to_owned(),
             retryable: false,
             action: "inspect_upstream_error".to_owned(),
@@ -122,8 +124,8 @@ pub fn supplier_error_from_inline_json(value: Option<&str>) -> Option<SupplierEr
             provider_message: None,
             provider_details: None,
         });
-    supplier.provider_code = error.mtc_provider_code.map(str::to_owned);
-    supplier.provider_message = error.mtc_provider_message.map(str::to_owned);
+    supplier.provider_code = error.mtc_provider_code;
+    supplier.provider_message = error.mtc_provider_message;
     supplier.provider_details = error.mtc_provider_details;
     Some(supplier)
 }
@@ -243,6 +245,84 @@ fn collect_inline_authorization(text: &str, secrets: &mut Vec<String>) {
     }
 }
 
+// Only explicit key=value assignments contribute secrets; ordinary prose and
+// longer identifiers containing a credential word remain untouched.
+fn collect_inline_assignments(text: &str, secrets: &mut Vec<String>) {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !bytes[at].is_ascii_alphabetic()
+            || (at > 0
+                && (bytes[at - 1].is_ascii_alphanumeric() || matches!(bytes[at - 1], b'_' | b'-')))
+        {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len()
+            && (bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'-'))
+        {
+            at += 1;
+        }
+        let key = &text[start..at];
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at == bytes.len() || bytes[at] != b'=' || !credential_key(key) {
+            continue;
+        }
+        at += 1;
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let quote = bytes
+            .get(at)
+            .copied()
+            .filter(|byte| matches!(byte, b'\'' | b'"'));
+        if quote.is_some() {
+            at += 1;
+        }
+        let value_start = at;
+        while at < bytes.len() {
+            if let Some(quote) = quote {
+                if bytes[at] == b'\\' && at + 1 < bytes.len() {
+                    // A quoted escape belongs to the value, including an
+                    // escaped delimiter; it cannot expose a trailing suffix.
+                    at += 2;
+                    continue;
+                }
+                if bytes[at] == quote {
+                    break;
+                }
+            } else if bytes[at].is_ascii_whitespace()
+                || matches!(
+                    bytes[at],
+                    b';' | b',' | b'&' | b'"' | b'\'' | b')' | b']' | b'}'
+                )
+            {
+                break;
+            }
+            at += 1;
+        }
+        if at > value_start {
+            // Truncated quoted diagnostics still explicitly identify a secret.
+            let secret = &text[value_start..at];
+            secrets.push(secret.to_owned());
+            if let Some(quote) = quote {
+                let decoded = secret
+                    .replace(
+                        &format!("\\{}", char::from(quote)),
+                        &char::from(quote).to_string(),
+                    )
+                    .replace("\\\\", "\\");
+                if decoded != secret {
+                    secrets.push(decoded);
+                }
+            }
+        }
+    }
+}
+
 fn collect_credentials(value: &serde_json::Value, secrets: &mut Vec<String>) {
     match value {
         serde_json::Value::Object(fields) => {
@@ -272,6 +352,7 @@ fn collect_credentials(value: &serde_json::Value, secrets: &mut Vec<String>) {
         }
         serde_json::Value::String(text) => {
             collect_inline_authorization(text, secrets);
+            collect_inline_assignments(text, secrets);
             if let Ok(parsed) = url::Url::parse(text)
                 && matches!(parsed.scheme(), "http" | "https")
             {
@@ -404,6 +485,92 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn unknown_code_is_preserved_unless_it_echoes_an_explicit_credential() {
+        let ordinary = json!({"error": {"code": "future_code", "message": "ordinary detail"}});
+        let projected = upstream_error_value(&ordinary);
+        assert_eq!(projected["code"], "future_code");
+        assert_eq!(projected["mtc_provider_code"], "future_code");
+        assert_eq!(projected["mtc_provider_details"], ordinary);
+
+        let source = json!({"error": {"code": "synthetic-credential",
+            "token": "synthetic-credential", "message": "ordinary detail synthetic-credential"}});
+        let projected = upstream_error_value(&source);
+        assert_eq!(projected["code"], "[redacted]");
+        assert_eq!(projected["mtc_provider_code"], "[redacted]");
+        assert_eq!(projected["message"], "ordinary detail [redacted]");
+        assert_eq!(
+            projected["mtc_provider_details"]["error"]["code"],
+            "[redacted]"
+        );
+        assert!(!projected.to_string().contains("synthetic-credential"));
+        assert!(
+            projected["mtc_provider_details"]["error"]
+                .get("token")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn inline_credentials_are_collected_without_a_structured_secret() {
+        let raw = json!({"error": {
+            "message": "token=inline-canary; ordinary detail",
+            "detail": "API-Key = 'quoted canary'; format=json; retry=2",
+            "echo": "inline-canary and quoted canary"
+        }});
+        let projected = upstream_error_value(&raw);
+        assert_eq!(projected["message"], "token=[redacted]; ordinary detail");
+        let rendered = projected.to_string();
+        assert!(!rendered.contains("inline-canary"));
+        assert!(!rendered.contains("quoted canary"));
+        assert!(rendered.contains("format=json; retry=2"));
+        assert_eq!(
+            raw["error"]["message"],
+            "token=inline-canary; ordinary detail"
+        );
+    }
+
+    #[test]
+    fn quoted_inline_credentials_redact_escaped_and_truncated_echoes() {
+        for (message, raw_secret, decoded_secret) in [
+            (r#"token="synthetic"#, "synthetic", "synthetic"),
+            (
+                r#"token="synthetic\"suffix"; ordinary detail"#,
+                r#"synthetic\"suffix"#,
+                "synthetic\"suffix",
+            ),
+            (
+                r#"token='synthetic\'suffix"#,
+                r"synthetic\'suffix",
+                "synthetic'suffix",
+            ),
+        ] {
+            let raw = json!({"error": {
+                "message": message,
+                "echo": format!("{raw_secret} / {decoded_secret} / {raw_secret}")
+            }});
+            let projected = upstream_error_value(&raw);
+            let details = &projected["mtc_provider_details"]["error"];
+            for text in [
+                projected["message"].as_str().unwrap(),
+                details["echo"].as_str().unwrap(),
+            ] {
+                assert!(!text.contains(raw_secret));
+                assert!(!text.contains(decoded_secret));
+                assert!(!text.contains("suffix"));
+            }
+            assert_eq!(raw["error"]["message"], message);
+        }
+    }
+
+    #[test]
+    fn ordinary_words_and_noncredential_assignments_are_preserved() {
+        let raw = json!({"error": {"message":
+            "token count exceeded; tokenizer=ordinary; mytoken=ordinary; format=json; note='token prose'"}});
+        let projected = upstream_error_value(&raw);
+        assert_eq!(projected["message"], raw["error"]["message"]);
+    }
+
+    #[test]
     fn credential_echoes_include_authorization_payload_and_decoded_password() {
         let raw = json!({"error": {"authorization": "Bearer actual-secret", "url": "https://user:private%2Dpassword@provider.invalid/result", "message": "explanation actual-secret private-password"}});
         let projected = upstream_error_value(&raw);
@@ -511,6 +678,48 @@ mod tests {
                 assert!(!record.retryable);
             }
         }
+    }
+
+    #[test]
+    fn inline_summary_round_trips_escaped_supplier_text() {
+        let raw = br#"{"error":{"code":"invalid_api_key"}}"#;
+        let source: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        let projected = upstream_error_value(&source);
+        let inline = format!("inline-json:{}", json!({"error": projected}));
+        let summary = supplier_error_from_record(Some(&inline), Some(403), Some("http_403"))
+            .expect("the serialized code-only rejection must retain its summary");
+        assert_eq!(summary.code, "authentication_invalid");
+        assert_eq!(
+            summary.provider_message.as_deref(),
+            Some(r#"{"code":"invalid_api_key"}"#)
+        );
+        assert_eq!(summary.provider_details, Some(source));
+        assert_eq!(
+            serde_json::to_vec(&summary.provider_details.unwrap())
+                .unwrap()
+                .as_slice(),
+            raw
+        );
+
+        let code = "future\"code\nsecond line";
+        let message = "Provider said \"retry\"\nwhen ready";
+        let source = json!({"error": {"code": code, "message": message}});
+        let original = source.clone();
+        let projected = upstream_error_value(&source);
+        let inline = format!("inline-json:{}", json!({"error": projected}));
+        let summary = supplier_error_from_inline_json(Some(&inline)).unwrap();
+        assert_eq!(summary.code, code);
+        assert_eq!(summary.message, message);
+        assert_eq!(summary.provider_code.as_deref(), Some(code));
+        assert_eq!(summary.provider_message.as_deref(), Some(message));
+        assert_eq!(summary.provider_details, Some(original.clone()));
+        assert_eq!(source, original);
+        assert!(
+            supplier_error_from_inline_json(Some(
+                r#"inline-json:{"error":{"type":"upstream_error","code":"invalid_api_key","message":12}}"#
+            ))
+            .is_none()
+        );
     }
 
     #[test]

@@ -146,18 +146,6 @@ pub(crate) struct BodyCarrier {
     readers: std::sync::atomic::AtomicUsize,
 }
 
-// The SDK may retain a body clone after a cancelled upload future. Its
-// envelope follows those exact Bytes until the final network owner releases it.
-struct WorkspaceWrite {
-    bytes: Bytes,
-    _workspace: Option<Arc<dyn Send + Sync>>,
-}
-impl AsRef<[u8]> for WorkspaceWrite {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
 enum ResourceWake {
     Memory(OwnedSemaphorePermit),
     Workspace(Arc<crate::api::proxy::persistence::WorkspaceGuard>),
@@ -527,12 +515,13 @@ impl BodyCarrier {
                             if let Some(attempt) = source.prepare_offload(None).await? {
                                 pending_spill = Some(CaptureSpill::start(attempt, persistence));
                             } else {
-                                // No owned segment can release retained credit. Wait
-                                // for both original credit classes; global RAM alone
-                                // does not authorize another retained request segment.
-                                let (allocation, retained) =
-                                    source.memory.reserve_carrier_ingress(part.len()).await?;
-                                break (allocation, Some(retained));
+                                // No RAM segment is available to spill. Seed one
+                                // bounded segment with ordinary global credit;
+                                // the next miss must spill it before seeding again.
+                                break (
+                                    source.memory.reserve_carrier_bytes(part.len()).await?,
+                                    None,
+                                );
                             }
                         }
                         let spill = pending_spill.as_mut().expect("one owned spill");
@@ -685,19 +674,27 @@ impl BodyCarrier {
         let Segment::Ram(bytes) = self.segments[index].lock().unwrap().clone() else {
             unreachable!()
         };
-        let workspace = match prepaid {
-            Some(workspace) => Some(workspace),
-            None => self
-                .workspace
-                .as_ref()
-                .map(|owner| {
-                    owner
-                        .try_multipart_workspace(
-                            crate::api::proxy::persistence::WorkspaceRole::CarrierSpill,
-                        )
-                        .map_err(|_| AppError::storage("carrier_workspace_unavailable"))
-                })
-                .transpose()?,
+        // Reclassify the current generation under the spill lock. A waiter
+        // may have acquired a multipart envelope for a previous segment.
+        let transport = if spill::needs_multipart(&bytes) {
+            let workspace = match prepaid {
+                Some(workspace) => Some(workspace),
+                None => self
+                    .workspace
+                    .as_ref()
+                    .map(|owner| {
+                        owner
+                            .try_multipart_workspace(
+                                crate::api::proxy::persistence::WorkspaceRole::CarrierSpill,
+                            )
+                            .map_err(|_| AppError::storage("carrier_workspace_unavailable"))
+                    })
+                    .transpose()?,
+            };
+            spill::SpillTransport::Multipart(workspace)
+        } else {
+            drop(prepaid);
+            spill::SpillTransport::SinglePut
         };
         let locator = format!(
             "{}/carrier-{}",
@@ -717,7 +714,7 @@ impl BodyCarrier {
             bytes,
             owner,
             locator,
-            workspace,
+            transport,
             guard: _owner,
         }))
     }
@@ -1331,7 +1328,7 @@ mod tests {
 
     #[tokio::test]
     async fn published_handoff_preserves_old_readers_and_releases_only_real_ram_owners() {
-        let archive = ArchiveStore::memory_for_test();
+        let archive = ArchiveStore::single_put_memory_transport_for_test();
         let tenant = uuid::Uuid::now_v7();
         let request = uuid::Uuid::now_v7();
         let memory = Arc::new(ProxyMemoryBudget::new(256 * 1024));
@@ -1405,6 +1402,7 @@ mod tests {
         let previous = memory.reservation();
         let encoded = br#"{"input":"normalized"}"#.to_vec();
         assert!(previous.try_reserve_json_shape(encoded.capacity(), 8));
+        assert!(previous.try_extend_normalized_envelope(encoded.capacity()));
         let source = BodyCarrier::adopt_normalized(
             encoded,
             &previous,
@@ -1549,7 +1547,8 @@ mod tests {
     }
 
     async fn full_ram_source(memory: Arc<ProxyMemoryBudget>) -> Arc<BodyCarrier> {
-        full_ram_source_with_archive(memory, ArchiveStore::memory_for_test()).await
+        full_ram_source_with_archive(memory, ArchiveStore::single_put_memory_transport_for_test())
+            .await
     }
 
     async fn full_ram_source_with_archive(

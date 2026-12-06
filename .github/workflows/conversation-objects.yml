@@ -85,6 +85,17 @@ jobs:
       - run: cargo test --locked --lib api::proxy::request_source
       - run: cargo test --locked --lib api::proxy::buffered_upstream
       - run: cargo test --locked --lib api::proxy::tests::memory_metrics
+      - name: Verify paid carrier PUT under RustFS workspace pressure
+        env:
+          MTC_RUSTFS_TEST_ENDPOINT: http://127.0.0.1:19000
+          MTC_RUSTFS_TEST_BUCKET: conversation-contract-test
+          MTC_RUSTFS_TEST_ACCESS_KEY: rustfs-test-fixture
+          MTC_RUSTFS_TEST_SECRET_KEY: synthetic-test-only-secret-707
+        run: |
+          cargo test --locked --lib actual_put_is_not_cancelled_when_ram_wakes_and_lost_ack_keeps_source -- --ignored
+          cargo test --locked --lib credited_spill_observation_distinguishes_workspace_pressure_from_put_ack -- --ignored
+          cargo test --locked --lib real_s3_small_spill_uses_one_put_and_large_boundary_keeps_multipart -- --ignored
+          cargo test --locked --lib real_s3_small_spill_lost_ack_retains_source_and_routes_both_backends -- --ignored
       - run: cargo test --locked --lib gateway_body
       - run: cargo test --locked --lib json_source
       - run: cargo test --locked --lib api::proxy::routing::compact_file

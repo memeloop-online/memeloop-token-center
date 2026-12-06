@@ -87,7 +87,7 @@ async fn late_request_capture_retires_source_metadata_without_rebinding_after_co
     assert!(
         matches!(
             settlement,
-            crate::archive::RawPublicationSettlement::Retired { .. }
+            Some(crate::archive::RawPublicationSettlement::Retired { .. })
         ),
         "old root read is not a current publication ACK"
     );
@@ -165,15 +165,43 @@ async fn late_request_capture_retires_source_metadata_without_rebinding_after_co
     store.resume_writes_for_test(archive.clone());
     release.send(()).unwrap();
     assert!(source.upload_outcome().await);
+    let residency = &source.shared.residency;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while budget.snapshot().0 != 0 {
+        while !residency.durable_settled.load(Ordering::Acquire)
+            || residency.metadata.lock().unwrap().is_some()
+            || budget.snapshot().0 != REQUEST_SPOOL_CHUNK_BYTES
+        {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("verified original releases RAM before metadata slot");
+    .unwrap_or_else(|_| {
+        let residency = &source.shared.residency;
+        panic!(
+            "verified original must release RAM before metadata slot: used_bytes={} durable_settled={} metadata_owner={} parsed_owner={}",
+            budget.snapshot().0,
+            residency.durable_settled.load(Ordering::Acquire),
+            residency.metadata.lock().unwrap().is_some(),
+            source.shared.parsed_json.lock().unwrap().is_some(),
+        );
+    });
     assert!(database.try_request_source_completion().is_none());
+    // The parser independently owns one quantum until its consumer takes it.
+    let parse_memory = budget.reservation();
+    let parsed = source
+        .take_captured_json(&parse_memory, body.len(), 0)
+        .expect("durable handoff must preserve an unconsumed parse")
+        .unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    );
+    assert_eq!(budget.snapshot().0, REQUEST_SPOOL_CHUNK_BYTES);
+    drop(parsed);
+    drop(parse_memory);
+    assert_eq!(budget.snapshot().0, 0);
     assert_eq!(source.read_all().await.unwrap(), body);
+    assert_eq!(budget.snapshot().0, 0);
     drop(completion_slots);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -195,8 +223,14 @@ async fn late_request_capture_retires_source_metadata_without_rebinding_after_co
     // Replay a source completion whose SQL actually committed but lost its ACK.
     sqlx::query("INSERT INTO request_archive_spools (request_id,tenant_id,reservation_id,state,next_attempt_at,created_at,updated_at,expires_at,body_byte_count,body_blake3) VALUES ($1,$2,$3,'capturing',1,1,1,9223372036854775807,$4,$5)")
         .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(identity.reservation_id.to_string()).bind(body.len() as i64).bind(blake3::hash(&body).to_hex().to_string()).execute(&pool).await.unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(5),
+    let first_slot = database.request_source_completion().await;
+    let mut other_slots = Vec::new();
+    while let Some(slot) = database.try_request_source_completion() {
+        other_slots.push(slot);
+    }
+    drop(first_slot);
+    let replay = tokio::time::timeout(
+        Duration::from_secs(10),
         Database::with_semantic_coverage_fault(
             "retired_request_source_committed",
             database.complete_request_source(
@@ -207,9 +241,29 @@ async fn late_request_capture_retires_source_metadata_without_rebinding_after_co
                 true,
             ),
         ),
-    )
-    .await
-    .unwrap();
+    );
+    let observe_retry = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM request_archive_spools WHERE request_id=$1",
+            )
+            .bind(identity.request_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if count == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // The lost ACK is retried, but another task can take the only slot
+        // while the completion waits for its first (at least 5s) retry.
+        drop(database.request_source_completion().await);
+    });
+    let (replayed, observed) = tokio::join!(replay, observe_retry);
+    observed.expect("sleeping metadata retry must release its SQL admission");
+    replayed.unwrap();
+    drop(other_slots);
     database
         .complete_request_source(
             identity,
@@ -466,7 +520,9 @@ async fn failed_source_retries_the_original_bytes_without_releasing_their_budget
     database.migrate().await.unwrap();
     let held = database.saturate_gateway_persistence_for_test().await;
     let store = MemoryObjectStore::new();
-    store.fail_writes.store(true, Ordering::Release);
+    store.resume_writes_for_test(archive.clone());
+    store.fail_writes_for_test();
+    let retry = crate::archive::retry_test_gate::install(&archive);
     let admission =
         RequestSpoolAdmission::new(directory.path().to_owned()).with_memory_store(store.clone());
     let budget = ProxyMemoryBudget::new(512 * 1024);
@@ -534,11 +590,14 @@ async fn failed_source_retries_the_original_bytes_without_releasing_their_budget
         )
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), source.upload_outcome())
-            .await
-            .is_err()
-    );
+    tokio::time::timeout(Duration::from_secs(3), retry.entered(false))
+        .await
+        .expect("the real first staging write must fail before recovery");
+    assert_eq!(store.entered_writes.load(Ordering::Acquire), 1);
+    assert_eq!(store.writes.load(Ordering::Acquire), 1);
+    let mut outcome = Box::pin(source.upload_outcome());
+    assert!(futures_util::poll!(&mut outcome).is_pending());
+    drop(outcome);
     let locator = source.object_locator().unwrap().to_owned();
     source.release_retained();
     drop(source);
@@ -549,13 +608,23 @@ async fn failed_source_retries_the_original_bytes_without_releasing_their_budget
     );
     drop(held);
     store.resume_writes_for_test(archive);
+    retry.release();
     tokio::time::timeout(Duration::from_secs(3), async {
         while budget.snapshot().0 != 0 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "failed source must release RAM after retry: used_bytes={} entered_writes={} completed_writes={} staged_present={}",
+            budget.snapshot().0,
+            store.entered_writes.load(Ordering::Acquire),
+            store.writes.load(Ordering::Acquire),
+            store.objects.lock().unwrap().contains_key(&locator),
+        );
+    });
+    assert_eq!(store.writes.load(Ordering::Acquire), 2);
     assert_eq!(
         store.objects.lock().unwrap().get(&locator),
         Some(&Bytes::from(vec![b'x'; 128 * 1024]))

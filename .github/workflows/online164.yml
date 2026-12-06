@@ -34,3 +34,8 @@ jobs:
       - uses: ./.github/actions/checkout-plugin-examples
       - name: Verify low-lock partitioned migration with real PostgreSQL
         run: cargo test --locked --all-features --lib postgres164_nowait_preserves_frontend_and_resumes_partition_indexes -- --nocapture
+      - name: Verify bounded explicit parent wait with real PostgreSQL
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features --lib db::migrations::online164_tests::postgres164_explicit_parent_wait_is_bounded_and_keeps_leaf_nowait -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/online164-parent-wait.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/online164-parent-wait.log"

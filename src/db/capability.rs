@@ -27,7 +27,22 @@ pub enum SchemaTrack {
     Linear166,
     Linear167,
     Linear168,
+    Linear169,
 }
+impl SchemaTrack {
+    pub(crate) fn linear_generation(&self) -> i64 {
+        match self {
+            Self::Legacy163 => 163,
+            Self::Linear164 => 164,
+            Self::Linear165 => 165,
+            Self::Linear166 => 166,
+            Self::Linear167 => 167,
+            Self::Linear168 => 168,
+            Self::Linear169 => 169,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ColumnContract {
     pub table: &'static str,
@@ -81,7 +96,7 @@ pub fn manifest() -> CapabilityManifest {
             CapabilityRole::Maintenance,
         ]
         .into_iter()
-        .map(|role| (role, permissions::requirements_at(role, 168)))
+        .map(|role| (role, permissions::requirements_at(role, 169)))
         .collect(),
         nodes: vec![
             CapabilityNode {
@@ -113,6 +128,40 @@ pub fn manifest() -> CapabilityManifest {
             },
             history::baseline_receipt(),
             exact_import::receipt(),
+            CapabilityNode {
+                id: "archive.existing_session_anchor.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["archive.exact_import_receipt.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0169_existing_session_archive_anchor.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: [
+                    "request_id",
+                    "intent_id",
+                    "observation_id",
+                    "cluster_id",
+                    "tenant_id",
+                    "principal_id",
+                    "key_id",
+                    "observation_created_at",
+                    "leaf_node_hash",
+                    "publication_json",
+                ]
+                .into_iter()
+                .map(|name| ColumnContract {
+                    table: "existing_session_archive_anchors",
+                    name,
+                    postgres_type: if name == "observation_created_at" {
+                        "bigint"
+                    } else {
+                        "text"
+                    },
+                    nullable: false,
+                })
+                .collect(),
+            },
             CapabilityNode {
                 id: "oauth.rejected_generation.v1",
                 semantic_version: "1.0.0",

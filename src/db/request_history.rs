@@ -1,5 +1,7 @@
 mod activation;
 mod bootstrap;
+#[path = "../request_history/delivery_pool.rs"]
+mod delivery_pool;
 use super::*;
 
 pub(super) const EVENT_SOURCE_PAGE_SQL: &str = "SELECT 'event' AS source,event_id AS request_id,tenant_id,key_id,event_at AS created_at FROM request_events WHERE event_at >= $1 AND (event_at,event_id) > ($1,$2) ORDER BY event_at,event_id LIMIT $3";
