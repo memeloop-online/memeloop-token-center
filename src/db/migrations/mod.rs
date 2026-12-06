@@ -2376,6 +2376,16 @@ fn is_default_partition_overlap(error: &sqlx::Error) -> bool {
 async fn remove_post153_fixture_schema(database: &Database) {
     // These isolated fixtures replay migrations after deleting their ledger.
     // Remove later schema in dependency order, preserving real migration DDL.
+    for table in [
+        "operator_human_grants",
+        "operator_browser_sessions",
+        "operator_identity_links",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
     sqlx::query("DROP TABLE existing_session_archive_anchors")
         .execute(&database.pool)
         .await
