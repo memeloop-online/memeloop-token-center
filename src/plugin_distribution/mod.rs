@@ -93,6 +93,16 @@ pub struct InstallPluginOptions {
 
 pub use crate::plugin::CosignKeylessIdentity;
 
+/// In-process evidence minted only after the pinned keyless verifier succeeds.
+/// Never deserialize this type from an installer process or package sidecar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedArtifact {
+    source: String,
+    digest: String,
+    issuer: String,
+    identity: String,
+}
+
 struct CosignKeylessSignatureVerifier<'a> {
     identity: &'a CosignKeylessIdentity,
     runner: &'a dyn CosignRunner,
@@ -105,14 +115,14 @@ impl SignatureVerifier for CosignKeylessSignatureVerifier<'_> {
         reference: &str,
         expected_digest: &str,
         credentials: &RegistryCredentials,
-    ) -> Result<(), PluginDistributionError> {
+    ) -> Result<Option<VerifiedArtifact>, PluginDistributionError> {
         if !self.identity.valid() {
             return Err(PluginDistributionError::SignatureVerification);
         }
         let image: Reference = reference
             .parse()
             .map_err(|_| PluginDistributionError::SignatureVerification)?;
-        if image.digest() != Some(expected_digest) {
+        if !valid_sha256_digest(expected_digest) || image.digest() != Some(expected_digest) {
             return Err(PluginDistributionError::SignatureVerification);
         }
         let workspace = CosignWorkspace::new(image.registry(), credentials, &[])
@@ -153,7 +163,12 @@ impl SignatureVerifier for CosignKeylessSignatureVerifier<'_> {
             .await
             .map_err(|_| PluginDistributionError::SignatureVerification)?;
         if outcome.success {
-            Ok(())
+            Ok(Some(VerifiedArtifact {
+                source: format!("{}/{}", image.registry(), image.repository()),
+                digest: expected_digest.to_owned(),
+                issuer: self.identity.issuer.clone(),
+                identity: self.identity.identity.clone(),
+            }))
         } else {
             Err(PluginDistributionError::SignatureVerification)
         }
@@ -214,7 +229,7 @@ trait SignatureVerifier: Send + Sync {
         reference: &str,
         expected_digest: &str,
         credentials: &RegistryCredentials,
-    ) -> Result<(), PluginDistributionError>;
+    ) -> Result<Option<VerifiedArtifact>, PluginDistributionError>;
 }
 
 struct CosignPublicKeySignatureVerifier<'a> {
@@ -229,7 +244,7 @@ impl SignatureVerifier for CosignPublicKeySignatureVerifier<'_> {
         reference: &str,
         expected_digest: &str,
         credentials: &RegistryCredentials,
-    ) -> Result<(), PluginDistributionError> {
+    ) -> Result<Option<VerifiedArtifact>, PluginDistributionError> {
         if self.keys.is_empty() || self.keys.len() > MAX_PUBLIC_KEYS {
             return Err(PluginDistributionError::SignatureVerification);
         }
@@ -276,7 +291,7 @@ impl SignatureVerifier for CosignPublicKeySignatureVerifier<'_> {
                 .await
                 .map_err(|_| PluginDistributionError::SignatureVerification)?;
             if outcome.success {
-                return Ok(());
+                return Ok(None);
             }
         }
         Err(PluginDistributionError::SignatureVerification)
@@ -678,6 +693,15 @@ struct InstallReceipt<'a> {
 pub async fn install_plugin_oci(
     options: &InstallPluginOptions,
 ) -> Result<InstalledPlugin, PluginDistributionError> {
+    install_plugin_oci_verified(options)
+        .await
+        .map(|(installed, _)| installed)
+}
+
+/// Trusted in-process boundary; evidence is never part of the public DTO.
+pub(crate) async fn install_plugin_oci_verified(
+    options: &InstallPluginOptions,
+) -> Result<(InstalledPlugin, Option<VerifiedArtifact>), PluginDistributionError> {
     if let Some(proxy) = &options.egress_proxy {
         crate::network::validate_frozen_installer_proxy(proxy)
             .map_err(|_| PluginDistributionError::InvalidEgressProxy)?;
@@ -692,7 +716,7 @@ pub async fn install_plugin_oci(
         if !options.cosign_public_keys.is_empty() {
             return Err(PluginDistributionError::SignatureVerification);
         }
-        return install_plugin_oci_with_verifier(
+        return install_plugin_oci_with_verified_result(
             options,
             &CosignKeylessSignatureVerifier {
                 identity,
@@ -706,7 +730,7 @@ pub async fn install_plugin_oci(
         keys: &options.cosign_public_keys,
         runner: &runner,
     };
-    install_plugin_oci_with_verifier(options, &verifier, false).await
+    install_plugin_oci_with_verified_result(options, &verifier, false).await
 }
 
 fn registry_client_config(
@@ -733,11 +757,22 @@ fn registry_client_config(
     })
 }
 
+#[cfg(test)]
 async fn install_plugin_oci_with_verifier(
     options: &InstallPluginOptions,
     verifier: &dyn SignatureVerifier,
     allow_plain_http: bool,
 ) -> Result<InstalledPlugin, PluginDistributionError> {
+    install_plugin_oci_with_verified_result(options, verifier, allow_plain_http)
+        .await
+        .map(|(installed, _)| installed)
+}
+
+async fn install_plugin_oci_with_verified_result(
+    options: &InstallPluginOptions,
+    verifier: &dyn SignatureVerifier,
+    allow_plain_http: bool,
+) -> Result<(InstalledPlugin, Option<VerifiedArtifact>), PluginDistributionError> {
     let client_config = registry_client_config(options, allow_plain_http)?;
     if let Some(proxy) = &options.egress_proxy {
         crate::network::validate_frozen_installer_proxy(proxy)
@@ -767,7 +802,7 @@ async fn install_plugin_oci_with_verifier(
         .parse()
         .map_err(|_| PluginDistributionError::DigestPinRequired)?;
 
-    verifier
+    let verified_artifact = verifier
         .verify(&verified_reference, expected_digest, &options.credentials)
         .await?;
 
@@ -864,13 +899,16 @@ async fn install_plugin_oci_with_verifier(
     }
     sync_directory(&options.plugin_root).await?;
 
-    Ok(InstalledPlugin {
-        id: package.id,
-        version: package.version,
-        digest: expected_digest.to_owned(),
-        source,
-        path: target,
-    })
+    Ok((
+        InstalledPlugin {
+            id: package.id,
+            version: package.version,
+            digest: expected_digest.to_owned(),
+            source,
+            path: target,
+        },
+        verified_artifact,
+    ))
 }
 
 #[cfg(unix)]

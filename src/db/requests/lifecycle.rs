@@ -598,6 +598,7 @@ impl Database {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn publish_proxy_started_event(
         &self,
         identity: ArchiveSpoolIdentity,
@@ -1728,8 +1729,7 @@ impl Database {
                     input.tenant_id,
                     input.reservation.key_id,
                     input.reservation.id,
-                    None,
-                    true,
+                    (None, super::owner::TerminalLockScope::Pending),
                 )
                 .await?;
             if let Some(result) =
@@ -2599,23 +2599,6 @@ pub(crate) async fn claim_request_event_locator(
     }
 }
 
-pub(crate) async fn record_request_started_in_transaction(
-    transaction: &mut Transaction<'_, Any>,
-    request: &NewRequest,
-    now: i64,
-) -> Result<(), AppError> {
-    insert_request_started_record_in_transaction(transaction, request, now).await?;
-    publish_request_started_in_transaction(transaction, request, now).await
-}
-
-pub(crate) async fn publish_request_started_in_transaction(
-    transaction: &mut Transaction<'_, Any>,
-    request: &NewRequest,
-    now: i64,
-) -> Result<(), AppError> {
-    publish_request_started_with_obligation_in_transaction(transaction, request, now, false).await
-}
-
 pub(crate) async fn publish_request_started_with_obligation_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request: &NewRequest,
@@ -2688,6 +2671,7 @@ async fn insert_request_started_record_with_model_in_transaction(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn publish_pending_started_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
