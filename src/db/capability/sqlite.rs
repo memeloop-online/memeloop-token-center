@@ -225,11 +225,24 @@ impl Database {
                 }
             }
         }
+        if last.is_some_and(|version| version >= 173) {
+            let actual: Option<String> = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='index' AND name='request_record_locators_created_tenant_id_idx'")
+                .fetch_optional(&mut *tx).await?;
+            let expected =
+                include_str!("../../../migrations/common/0173_request_locator_window.sql");
+            if actual.as_deref().map(normalize) != Some(normalize(expected)) {
+                return Err(sqlx::Error::Protocol(
+                    "SQLite locator window index differs".into(),
+                ));
+            }
+        }
         tx.commit().await?;
         self.install_schema_track(if last == Some(166) {
             super::SchemaTrack::Linear166
         } else {
-            if last == Some(172) {
+            if last == Some(173) {
+                super::SchemaTrack::Linear173
+            } else if last == Some(172) {
                 super::SchemaTrack::Linear172
             } else if last == Some(171) {
                 super::SchemaTrack::Linear171

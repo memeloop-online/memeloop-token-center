@@ -31,6 +31,7 @@ pub enum SchemaTrack {
     Linear170,
     Linear171,
     Linear172,
+    Linear173,
 }
 impl SchemaTrack {
     pub(crate) fn linear_generation(&self) -> i64 {
@@ -45,6 +46,7 @@ impl SchemaTrack {
             Self::Linear170 => 170,
             Self::Linear171 => 171,
             Self::Linear172 => 172,
+            Self::Linear173 => 173,
         }
     }
 }
@@ -289,6 +291,17 @@ pub fn manifest() -> CapabilityManifest {
                     nullable,
                 })
                 .collect(),
+            },
+            CapabilityNode {
+                id: "model.native_request_window.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["schema.legacy163.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0173_request_locator_window.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: Vec::new(),
             },
         ],
     }

@@ -230,18 +230,12 @@ impl Database {
     }
 
     async fn model_counts_locator_window_index(&self) -> Result<bool, AppError> {
-        match self.backend {
-            DatabaseBackend::PostgreSql => Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace JOIN pg_am am ON am.oid=(SELECT relam FROM pg_class WHERE oid=i.indexrelid) JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=i.indkey[0] WHERE n.nspname=current_schema() AND t.relname='request_record_locators' AND a.attname='created_at' AND am.amname='btree' AND i.indisvalid AND i.indisready AND i.indpred IS NULL)").fetch_one(&self.pool).await?),
-            DatabaseBackend::Sqlite => {
-                let rows=sqlx::query("SELECT name FROM pragma_index_list('request_record_locators') WHERE partial=0").fetch_all(&self.pool).await?;
-                for row in rows {
-                    let name:String=row.try_get("name")?;
-                    let first:Option<String>=sqlx::query_scalar("SELECT name FROM pragma_index_info($1) WHERE seqno=0").bind(name).fetch_optional(&self.pool).await?;
-                    if first.as_deref()==Some("created_at") { return Ok(true); }
-                }
-                Ok(false)
-            }
-        }
+        // Startup/migration verifies the owned physical index once. A page read
+        // neither scans the catalog nor creates or repairs schema objects.
+        Ok(self
+            .schema_track
+            .get()
+            .is_some_and(|track| track.linear_generation() >= 173))
     }
 
     // Read the existing signed baseline binding; never issue a cutover proof,
@@ -353,15 +347,7 @@ mod tests {
             to_created_at: Some(now + 86_400_000),
             ..Default::default()
         };
-        let unindexed = database
-            .model_request_counts(Some("count-a"), &filter)
-            .await
-            .unwrap();
-        assert_eq!(unindexed.coverage, "unknown");
-        assert_eq!(unindexed.coverage_reason, "locator_coverage_unindexed");
-        assert_eq!(unindexed.observed_model_counts.len(), 151);
-        // Approved index is fixture-only: this application read never creates DDL.
-        sqlx::query("CREATE INDEX model_counts_locator_window ON request_record_locators(created_at,tenant_id,id)").execute(&database.pool).await.unwrap();
+        // Normal migrate installs and verifies the published 173 index.
         let counts = database
             .model_request_counts(Some("count-a"), &filter)
             .await
