@@ -1,65 +1,73 @@
 name: semantic-viewer-dependencies
 on:
-  push:
-    branches: [feat/semantic-react-viewer-20261114]
-    paths: [web/package.json, web/src/SemanticConversationViewer.tsx, .github/workflows/semantic-viewer-dependencies.yml]
   workflow_dispatch:
-    inputs:
-      source_revision:
-        description: Exact UI source to verify
-        required: true
-        type: string
-      contract:
-        description: Bounded browser contract set
-        required: true
-        type: choice
-        options: [viewer, account, network]
 permissions:
   contents: read
 jobs:
-  web:
+  table-scale-pair:
+    if: github.ref == 'refs/heads/ci/table-scale-pair-20261206'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: web
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ inputs.source_revision || github.sha }}
+          ref: a53a6790c1e97cbe580b828ee13e62dda0d646d6
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 1b7d03fab710c35ba93e5a038981a06bf0f29052
+          path: windowed
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Generate dependency lock in GHA
-        if: github.event_name != 'workflow_dispatch'
-        run: npm install --package-lock-only --ignore-scripts --no-audit
+      - name: Verify sources and use identical candidate fixtures
+        run: |
+          set -euo pipefail
+          test "$(git -C baseline rev-parse HEAD)" = a53a6790c1e97cbe580b828ee13e62dda0d646d6
+          test "$(git -C baseline rev-parse 'HEAD^{tree}')" = dc2ab53c78e1cb20dd2d39209ed2023d3f024c4c
+          test "$(git -C windowed rev-parse HEAD)" = 1b7d03fab710c35ba93e5a038981a06bf0f29052
+          test "$(git -C windowed rev-parse 'HEAD^{tree}')" = ea04722b8eb33e7c7d1d5a64f0edeed444edab57
+          cmp baseline/web/package-lock.json windowed/web/package-lock.json
+          for file in e2e/route-list-scope-browser-contract.test.ts e2e/fixtures/route-list-scope.tsx e2e/fixtures/route-list-scope.html e2e/support/isolated-vite-server.ts; do
+            cp "windowed/web/$file" "baseline/web/$file"
+            cmp "windowed/web/$file" "baseline/web/$file"
+          done
+      - name: Install identical dependencies and Chromium
+        run: |
+          set -euo pipefail
+          (cd baseline/web && npm ci --ignore-scripts --no-audit)
+          (cd windowed/web && npm ci --ignore-scripts --no-audit && npx playwright install --with-deps chromium)
+      - name: Run paired original table scale contract
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/table-scale-pair"
+          failed=0
+          for variant in baseline windowed; do
+            baseline_flag=0
+            if [ "$variant" = baseline ]; then baseline_flag=1; fi
+            log="$RUNNER_TEMP/table-scale-pair/$variant.log"
+            set +e
+            (cd "$variant/web" && MTC_REQUIRE_BROWSER=1 MTC_TABLE_SCALE_SIZES=1000,10000,100004 MTC_TABLE_BASELINE="$baseline_flag" timeout 240s node --import tsx --test --test-reporter=tap --test-concurrency=1 --test-name-pattern='^large route and request tables retain stable actions with a viewport-sized DOM$' e2e/route-list-scope-browser-contract.test.ts) >"$log" 2>&1
+            rc=$?
+            set -e
+            cat "$log"
+            printf '%s exit_code=%s\n' "$variant" "$rc" | tee "$RUNNER_TEMP/table-scale-pair/$variant.exit"
+            if [ "$rc" -ne 0 ]; then failed=1; fi
+            grep -E '^ok [0-9]+ - large route and request tables retain stable actions with a viewport-sized DOM$' "$log" || failed=1
+            grep -Fx '# pass 1' "$log" || failed=1
+            grep -Fx '# fail 0' "$log" || failed=1
+            grep -Fx '# cancelled 0' "$log" || failed=1
+            if [ -f "$variant/web/e2e-artifacts/route-list-scale/$variant.json" ]; then
+              cp "$variant/web/e2e-artifacts/route-list-scale/$variant.json" "$RUNNER_TEMP/table-scale-pair/"
+            fi
+          done
+          test "$failed" = 0
       - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
-        if: github.event_name != 'workflow_dispatch'
+        if: always()
         with:
-          name: semantic-viewer-package-lock
-          path: web/package-lock.json
-          retention-days: 3
-      - run: npm ci --ignore-scripts --no-audit
-      - run: npm run typecheck
-      - run: npm run build
-      - name: Install Chromium for bounded browser contracts
-        if: github.event_name == 'workflow_dispatch'
-        run: npx playwright install --with-deps chromium
-      - name: Verify semantic viewer pages, identity, export and existing session surfaces
-        if: inputs.contract == 'viewer'
-        run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/semantic-view-reader-contract.test.ts e2e/semantic-session-browser-contract.test.ts e2e/session-loading-browser-contract.test.ts e2e/operator-overview-drilldown-browser-contract.test.ts
-      - name: Verify quota consent, unknown recovery and retained observations
-        if: inputs.contract == 'account'
-        run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/upstream-quota-browser-contract.test.ts e2e/quota-discovery-browser-contract.test.ts e2e/quota-reads-browser-contract.test.ts e2e/quota-semantics-browser-contract.test.ts
-      - name: Verify network policies, navigation and successful request reads
-        if: inputs.contract == 'network'
-        run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/request-egress-contract.test.ts e2e/transport-proxy-groups-browser-contract.test.ts e2e/request-lifecycle-browser-contract.test.ts e2e/operator-overview-drilldown-browser-contract.test.ts
-      - name: Retain actual browser evidence
-        if: always() && github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
-        with:
-          name: operator-ui-${{ inputs.contract }}-${{ inputs.source_revision }}
-          path: web/e2e-artifacts/
+          name: table-scale-pair-a53-1b7
+          path: ${{ runner.temp }}/table-scale-pair/
           retention-days: 7
-          if-no-files-found: warn
+          if-no-files-found: error
