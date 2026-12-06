@@ -230,3 +230,66 @@ async fn postgres_unrecognized_identity_table_is_rejected_before_migration_write
     database.close().await;
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn postgres_registered170_wrong_name_or_legacy_shape_rejects_without_writing_successors() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let database = Database::connect_for_migration(fixture.url(), 5)
+        .await
+        .unwrap();
+    database.migrate().await.unwrap();
+    // Deliberately corrupt an isolated canonical fixture at the 170 boundary.
+    // This is a rejection test, never an upgrade or deployment receipt.
+    sqlx::raw_sql("DROP TABLE operator_human_grants; DROP TABLE operator_browser_sessions; DELETE FROM schema_migrations WHERE version IN (171,172)")
+        .execute(&database.pool).await.unwrap();
+    let canonical_name: String =
+        sqlx::query_scalar("SELECT name FROM schema_migrations WHERE version=170")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE schema_migrations SET name='unrecognized_identity170' WHERE version=170")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    assert_registered170_rejection_is_read_only(&database).await;
+    sqlx::query("UPDATE schema_migrations SET name=$1 WHERE version=170")
+        .bind(canonical_name)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE operator_identity_links DROP COLUMN link_id")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    assert_registered170_rejection_is_read_only(&database).await;
+    database.close().await;
+    fixture.cleanup().await;
+}
+
+async fn assert_registered170_rejection_is_read_only(database: &Database) {
+    let ledger: Vec<(i64, String, i64)> =
+        sqlx::query_as("SELECT version,name,applied_at FROM schema_migrations ORDER BY version")
+            .fetch_all(&database.pool)
+            .await
+            .unwrap();
+    let catalog: String = sqlx::query_scalar("SELECT jsonb_build_object('columns',(SELECT jsonb_agg(to_jsonb(a) ORDER BY attnum) FROM pg_attribute a WHERE attrelid='operator_identity_links'::regclass AND attnum>0),'constraints',(SELECT jsonb_agg(to_jsonb(c) ORDER BY conname) FROM pg_constraint c WHERE conrelid='operator_identity_links'::regclass))::text")
+        .fetch_one(&database.pool).await.unwrap();
+    assert!(database.migrate().await.is_err());
+    let after: Vec<(i64, String, i64)> =
+        sqlx::query_as("SELECT version,name,applied_at FROM schema_migrations ORDER BY version")
+            .fetch_all(&database.pool)
+            .await
+            .unwrap();
+    assert_eq!(after, ledger);
+    let after_catalog: String = sqlx::query_scalar("SELECT jsonb_build_object('columns',(SELECT jsonb_agg(to_jsonb(a) ORDER BY attnum) FROM pg_attribute a WHERE attrelid='operator_identity_links'::regclass AND attnum>0),'constraints',(SELECT jsonb_agg(to_jsonb(c) ORDER BY conname) FROM pg_constraint c WHERE conrelid='operator_identity_links'::regclass))::text")
+        .fetch_one(&database.pool).await.unwrap();
+    assert_eq!(after_catalog, catalog);
+    let successors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_class WHERE oid IN (to_regclass('operator_browser_sessions'),to_regclass('operator_human_grants'))")
+        .fetch_one(&database.pool).await.unwrap();
+    assert_eq!(
+        successors, 0,
+        "invalid170 must not create either successor table"
+    );
+}

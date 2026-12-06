@@ -15,7 +15,9 @@ pub(super) async fn inspect(
     let ledger =
         operator_identity_convergence::read_ledger(connection, DatabaseBackend::PostgreSql).await?;
     if ledger.iter().any(|(version, _)| *version == 170) {
-        return Ok(false); // Standard 170/172 re-entry never adopts or rewrites IDs.
+        operator_identity_convergence::classify(&ledger, migrations)?;
+        validate_registered_catalog(connection, &ledger).await?;
+        return Ok(false); // Valid standard/adopted re-entry never rewrites IDs.
     }
     let exists: bool =
         sqlx::query_scalar("SELECT to_regclass('operator_identity_links') IS NOT NULL")
@@ -25,12 +27,6 @@ pub(super) async fn inspect(
         return Ok(false);
     }
     operator_identity_convergence::classify(&ledger, migrations)?;
-    if !ledger
-        .iter()
-        .any(|(version, name)| super::is_data_conversion_receipt(*version, name))
-    {
-        return Err(rejected());
-    }
     let canonical169 = migrations
         .iter()
         .find(|migration| migration.version == 169)
@@ -38,6 +34,34 @@ pub(super) async fn inspect(
     if !ledger
         .iter()
         .any(|(version, name)| *version == 169 && name == canonical169.name)
+    {
+        return Err(rejected());
+    }
+    validate_source_receipt(connection, &ledger).await?;
+    sqlx::query("LOCK TABLE operator_identity_links IN ACCESS SHARE MODE NOWAIT")
+        .execute(&mut *connection)
+        .await?;
+    operator_identity_convergence::validate_legacy_catalog(connection, DatabaseBackend::PostgreSql)
+        .await?;
+    let defaults: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_attrdef WHERE adrelid=to_regclass('operator_identity_links')",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    if defaults != 0 {
+        return Err(rejected());
+    }
+    Ok(true)
+}
+
+/// Only the existing bridge's exact source receipt permits a compatibility default.
+async fn validate_source_receipt(
+    connection: &mut AnyConnection,
+    ledger: &[(i64, String)],
+) -> Result<(), sqlx::Error> {
+    if !ledger
+        .iter()
+        .any(|(version, name)| super::is_data_conversion_receipt(*version, name))
     {
         return Err(rejected());
     }
@@ -72,20 +96,67 @@ pub(super) async fn inspect(
     if receipts.len() != 1 || receipts[0].0 != 169 || receipts[0].1 != "operator_identity_links" {
         return Err(rejected());
     }
+    Ok(())
+}
+
+async fn validate_registered_catalog(
+    connection: &mut AnyConnection,
+    ledger: &[(i64, String)],
+) -> Result<(), sqlx::Error> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('operator_identity_links') IS NOT NULL")
+            .fetch_one(&mut *connection)
+            .await?;
+    if !exists {
+        return Err(rejected());
+    }
     sqlx::query("LOCK TABLE operator_identity_links IN ACCESS SHARE MODE NOWAIT")
         .execute(&mut *connection)
         .await?;
-    operator_identity_convergence::validate_legacy_catalog(connection, DatabaseBackend::PostgreSql)
-        .await?;
-    let defaults: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pg_attrdef WHERE adrelid=to_regclass('operator_identity_links')",
-    )
-    .fetch_one(&mut *connection)
-    .await?;
-    if defaults != 0 {
+    let columns: Vec<(String, bool, bool)> = sqlx::query("SELECT attname::text AS name, atttypid='text'::regtype AS text_type, attnotnull AS required FROM pg_attribute WHERE attrelid=to_regclass('operator_identity_links') AND attnum>0 AND NOT attisdropped ORDER BY attname")
+        .fetch_all(&mut *connection).await?.into_iter()
+        .map(|row| Ok((row.try_get("name")?, row.try_get("text_type")?, row.try_get("required")?)))
+        .collect::<Result<_, sqlx::Error>>()?;
+    if columns
+        != [
+            ("issuer".into(), true, true),
+            ("link_id".into(), true, true),
+            ("service_principal_id".into(), true, true),
+            ("subject".into(), true, true),
+        ]
+    {
         return Err(rejected());
     }
-    Ok(true)
+    let invalid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_constraint WHERE conrelid=to_regclass('operator_identity_links') AND (NOT convalidated OR condeferrable)")
+        .fetch_one(&mut *connection).await?;
+    let constraints: Vec<String> = sqlx::query_scalar("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=to_regclass('operator_identity_links') ORDER BY pg_get_constraintdef(oid)")
+        .fetch_all(&mut *connection).await?;
+    if invalid != 0
+        || constraints
+            != [
+                "FOREIGN KEY (service_principal_id) REFERENCES service_principals(id)",
+                "PRIMARY KEY (issuer, subject)",
+                "UNIQUE (link_id)",
+                "UNIQUE (service_principal_id)",
+            ]
+    {
+        return Err(rejected());
+    }
+    let defaults: Vec<(String, String)> = sqlx::query_as("SELECT a.attname::text,pg_get_expr(d.adbin,d.adrelid) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum WHERE d.adrelid=to_regclass('operator_identity_links') ORDER BY a.attname")
+        .fetch_all(&mut *connection).await?;
+    if defaults.is_empty() {
+        return Ok(());
+    }
+    if defaults.len() != 1
+        || defaults[0].0 != "link_id"
+        || !matches!(
+            defaults[0].1.as_str(),
+            "(gen_random_uuid())::text" | "gen_random_uuid()::text"
+        )
+    {
+        return Err(rejected());
+    }
+    validate_source_receipt(connection, ledger).await
 }
 
 pub(super) async fn adopt(

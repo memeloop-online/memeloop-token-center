@@ -1963,6 +1963,12 @@ impl Database {
                 }
             }
         }
+        if matches!(self.backend, DatabaseBackend::PostgreSql) && initial_identity_ledger.is_none()
+        {
+            // Hold the validated registered170 catalog through successor DDL,
+            // not only during the earlier read-only online-preparation preflight.
+            operator_identity170::inspect(&mut transaction, migrations).await?;
+        }
         apply_migration_range(&mut transaction, migrations, i64::MIN, 1).await?;
         // The legacy `*` policy is a snapshot of routes that existed at the
         // upgrade boundary, not a standing grant for routes created later.
