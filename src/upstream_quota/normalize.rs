@@ -336,13 +336,14 @@ mod tests {
     fn only_explicit_allowed_codex_window_is_recovery_evidence() {
         let mut result = snapshot();
         result.status = "ready";
+        result.freshness = "fresh";
         usage(
             &mut result,
             &json!({
                 "rate_limit": {
                     "allowed": true,
                     "limit_reached": false,
-                    "primary_window": {"used_percent": 42}
+                    "primary_window": {"used_percent": 42, "limit_window_seconds": 18_000}
                 }
             }),
             1_000,
@@ -362,8 +363,8 @@ mod tests {
         );
         result.windows[0].limit_reached = None;
         assert!(
-            result.conclusively_allows_codex(),
-            "explicit allowed evidence is conclusive when exhaustion is not explicitly reported"
+            !result.conclusively_allows_codex(),
+            "missing explicit non-exhaustion evidence cannot clear a cooldown"
         );
         result.stale = true;
         assert!(
