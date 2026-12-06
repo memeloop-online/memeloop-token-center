@@ -254,7 +254,9 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
                 .unwrap()
                 .starts_with("inline-json:")
         );
-        let projected = record.supplier_error.as_ref();
+        // Raw-object locators are not parsed by overview readers.
+        assert!(record.supplier_error.is_none());
+        let projected = refs.view.supplier_error.as_ref();
         if let Some(reason) =
             crate::supplier_error::SafeReason::from_supplier(Some(code), Some(message))
         {
@@ -268,7 +270,7 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
                 .unwrap()
                 .contains("must-not-retain")
         );
-        assert_eq!(refs.view.supplier_error.as_ref(), projected);
+        let expected_detail_supplier = projected.cloned();
         let download = crate::api::request_detail::request_archive_content_response(
             &fixture.state,
             &http::HeaderMap::new(),
@@ -283,7 +285,7 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
             .unwrap();
         assert_eq!(downloaded, stored);
         let detail = crate::api::request_detail::request_detail(&fixture.state, refs).await;
-        assert_eq!(detail.view.supplier_error.as_ref(), projected);
+        assert_eq!(detail.view.supplier_error, expected_detail_supplier);
         assert_eq!(detail.response_body, original);
         assert!(detail.archive.response.complete);
         let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();

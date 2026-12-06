@@ -158,6 +158,10 @@ async fn kimi_error_envelopes_preserve_original_bytes_and_safe_internal_classifi
                 .request_archive_refs(fixture.key_id, request_id)
                 .await
                 .unwrap();
+            assert!(
+                !refs.response_object.as_deref().unwrap().starts_with("inline-json:"),
+                "{label}"
+            );
             assert_eq!(
                 fixture
                     .state
@@ -207,9 +211,11 @@ async fn kimi_error_envelopes_preserve_original_bytes_and_safe_internal_classifi
                     .unwrap()
                     .contains(canary)
             );
-            assert_eq!(record.supplier_error, detail.view.supplier_error);
+            // Overview readers never fetch the separately archived supplier summary.
+            assert!(record.supplier_error.is_none(), "{label}");
             assert_eq!(
-                record
+                detail
+                    .view
                     .supplier_error
                     .as_ref()
                     .filter(|summary| summary.category != "upstream")
