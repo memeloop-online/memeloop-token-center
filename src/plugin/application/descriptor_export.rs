@@ -5,9 +5,11 @@ use std::{
     collections::BTreeMap,
     path::{Component, Path},
     sync::{Arc, LazyLock},
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{
     ADMISSION_WAIT, ApplicationPlugins, ApplicationRevision, COMPILATION_DEADLINE,
@@ -16,12 +18,35 @@ use super::{
 };
 use crate::{
     error::AppError,
-    plugin::{PluginRuntime, lifecycle, plugin_configuration_schema_digest},
+    plugin::{DescriptorCompilation, PluginRuntime, lifecycle, plugin_configuration_schema_digest},
     provider::ProviderCatalog,
 };
 
 static EXPORT_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
+
+// A waiting export can hold an Engine between inventory loads. Bound the
+// number of these contexts independently of the existing blocking-load limit.
+static REUSE_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+// Charges retained source buffers and mapped images; excludes engine metadata and peak working memory.
+static RETENTION_BUDGET: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(16 * 1024 * 1024)));
+
+struct ExportCompilation {
+    compiler: Option<DescriptorCompilation>,
+    retention: Arc<Semaphore>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl ExportCompilation {
+    fn try_reserve(slots: &Arc<Semaphore>, retention: &Arc<Semaphore>) -> Option<Self> {
+        Some(Self {
+            compiler: None,
+            retention: retention.clone(),
+            _slot: slots.clone().try_acquire_owned().ok()?,
+        })
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,9 +113,12 @@ impl ApplicationPlugins {
             return Err(AppError::Forbidden);
         }
         let mut inventories = BTreeMap::new();
+        let mut compilation = ExportCompilation::try_reserve(&REUSE_SLOTS, &RETENTION_BUDGET);
         for (inventory_id, source) in &inventory {
             validate_inventory_id(inventory_id)?;
-            let runtime = self.load_export_inventory(source).await?;
+            let (runtime, next_compilation) =
+                self.load_export_inventory(source, compilation).await?;
+            compilation = next_compilation;
             let mut providers = ProviderCatalog::builtins();
             providers.extend(runtime.provider_types())?;
             let identity_digest = plugin_configuration_schema_digest(&serde_json::json!({
@@ -116,6 +144,19 @@ impl ApplicationPlugins {
                 },
             );
         }
+        if let Some(compilation) = compilation
+            .as_ref()
+            .and_then(|context| context.compiler.as_ref())
+        {
+            tracing::debug!(
+                retained_unique_components = compilation.entries.len(),
+                compiled_components = compilation.stats.compiled,
+                reused_components = compilation.stats.reused,
+                charged_retained_bytes = compilation.charged_retained_bytes,
+                "plugin descriptor export component reuse"
+            );
+        }
+        drop(compilation);
         let descriptor = PluginInventoryDescriptor {
             format_version: PluginInventoryDescriptor::CURRENT_FORMAT_VERSION,
             inventories,
@@ -183,18 +224,31 @@ impl ApplicationPlugins {
     async fn load_export_inventory(
         &self,
         entry: &PreinstalledInventory,
-    ) -> Result<PluginRuntime, AppError> {
+        mut compilation: Option<ExportCompilation>,
+    ) -> Result<(PluginRuntime, Option<ExportCompilation>), AppError> {
         let entry = entry.clone();
         if !entry.root.is_absolute() {
             return Err(AppError::Forbidden);
         }
         let db = self.db.clone();
+        let admission_started = Instant::now();
         let permit = tokio::time::timeout(ADMISSION_WAIT, EXPORT_PERMITS.clone().acquire_owned())
             .await
-            .map_err(|_| AppError::capacity_error("plugin_export_capacity"))?
+            .map_err(|_| {
+                tracing::warn!(
+                    phase = "admission_timeout",
+                    queue_ms = admission_started.elapsed().as_millis() as u64,
+                    "plugin descriptor export capacity"
+                );
+                AppError::capacity_error("plugin_export_capacity")
+            })?
             .map_err(|_| AppError::internal("descriptor_export_load_export_inventory_1"))?;
         #[cfg(test)]
         let gate = self.compile_gate.lock().unwrap().take();
+        let admission_ms = admission_started.elapsed().as_millis() as u64;
+        let dispatched = Instant::now();
+        // Move the reuse slot with the context. Dropping the join handle cannot
+        // release it while a detached blocking load still owns the context.
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             #[cfg(test)]
@@ -204,19 +258,73 @@ impl ApplicationPlugins {
                     .recv()
                     .map_err(|_| AppError::internal("descriptor_export_load_export_inventory_2"))?;
             }
-            let metadata = std::fs::symlink_metadata(&entry.root)
-                .map_err(|_| AppError::internal("descriptor_export_load_export_inventory_3"))?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(AppError::Forbidden);
-            }
-            let root = entry.root.to_str().ok_or(AppError::Forbidden)?;
-            let runtime = PluginRuntime::load(Some(root), db).map_err(|_| AppError::Forbidden)?;
-            lifecycle::validate_grants(&runtime, &entry.grants)?;
-            Ok::<_, AppError>(runtime)
+            let worker_queue_ms = dispatched.elapsed().as_millis() as u64;
+            let started = Instant::now();
+            let compiler = match compilation.as_mut() {
+                Some(context) => {
+                    if context.compiler.is_none() {
+                        context.compiler = Some(
+                            DescriptorCompilation::new(context.retention.clone())
+                                .map_err(|_| AppError::Forbidden)?,
+                        );
+                    }
+                    context.compiler.as_mut()
+                }
+                None => None,
+            };
+            let previous = compiler.as_ref().map(|compiler| compiler.stats);
+            let runtime = (|| {
+                let metadata = std::fs::symlink_metadata(&entry.root)
+                    .map_err(|_| AppError::internal("descriptor_export_load_export_inventory_3"))?;
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err(AppError::Forbidden);
+                }
+                let root = entry.root.to_str().ok_or(AppError::Forbidden)?;
+                let runtime = match compiler {
+                    Some(compiler) => PluginRuntime::load_for_descriptor(root, db, compiler),
+                    None => PluginRuntime::load(Some(root), db),
+                }
+                .map_err(|_| AppError::Forbidden)?;
+                lifecycle::validate_grants(&runtime, &entry.grants)?;
+                Ok(runtime)
+            })();
+            let stats = compilation
+                .as_ref()
+                .and_then(|context| context.compiler.as_ref())
+                .zip(previous)
+                .map(|(compiler, previous)| {
+                    (
+                        compiler.stats.compile_time - previous.compile_time,
+                        compiler.stats.compiled - previous.compiled,
+                        compiler.stats.reused - previous.reused,
+                    )
+                });
+            let elapsed = started.elapsed();
+            tracing::debug!(
+                admission_ms,
+                worker_queue_ms,
+                load_ms = elapsed.as_millis() as u64,
+                read_verify_ms = ?stats.map(|(compile, _, _)| elapsed.saturating_sub(compile).as_millis()),
+                compile_ms = ?stats.map(|(compile, _, _)| compile.as_millis()),
+                compiled_components = ?stats.map(|(_, compiled, _)| compiled),
+                reused_components = ?stats.map(|(_, _, reused)| reused),
+                reuse_context = compilation.is_some(),
+                verified = runtime.is_ok(),
+                "plugin descriptor export inventory load"
+            );
+            runtime.map(|runtime| (runtime, compilation))
         });
         tokio::time::timeout(COMPILATION_DEADLINE, task)
             .await
-            .map_err(|_| AppError::capacity_error("plugin_export_capacity"))?
+            .map_err(|_| {
+                tracing::warn!(
+                    phase = "load_timeout",
+                    admission_ms,
+                    load_ms = dispatched.elapsed().as_millis() as u64,
+                    "plugin descriptor export capacity"
+                );
+                AppError::capacity_error("plugin_export_capacity")
+            })?
             .map_err(|_| AppError::internal("descriptor_export_load_export_inventory_4"))?
     }
 }

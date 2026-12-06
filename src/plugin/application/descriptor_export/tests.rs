@@ -185,6 +185,166 @@ async fn register_single_package(state: &AppState, directory: &Path) -> Preinsta
     entry
 }
 
+fn compilation_stats(
+    compilation: &Option<ExportCompilation>,
+) -> crate::plugin::DescriptorCompilationStats {
+    compilation
+        .as_ref()
+        .unwrap()
+        .compiler
+        .as_ref()
+        .unwrap()
+        .stats
+}
+
+#[tokio::test]
+async fn descriptor_export_missing_slot_or_budget_preserves_verified_output() {
+    let (directory, state) = fixture().await;
+    let source = register_single_package(&state, directory.path()).await;
+    let authority = state.application_plugins.as_ref().unwrap();
+    let slots = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Semaphore::new(0));
+    let reserved = ExportCompilation::try_reserve(&slots, &budget).unwrap();
+
+    let fallback = ExportCompilation::try_reserve(&slots, &budget);
+    assert!(fallback.is_none());
+    let (standalone, fallback) = authority
+        .load_export_inventory(&source, fallback)
+        .await
+        .unwrap();
+    assert!(fallback.is_none());
+    let expected = (
+        standalone.package_identities(),
+        contract_digest(&standalone).unwrap(),
+    );
+    drop(standalone);
+
+    let mut context = Some(reserved);
+    for compiled in 1..=2 {
+        let (runtime, next) = authority
+            .load_export_inventory(&source, context)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                runtime.package_identities(),
+                contract_digest(&runtime).unwrap()
+            ),
+            expected
+        );
+        assert_eq!(compilation_stats(&next).compiled, compiled);
+        assert_eq!(compilation_stats(&next).reused, 0);
+        context = next;
+    }
+    drop(context);
+    assert!(ExportCompilation::try_reserve(&slots, &budget).is_some());
+}
+
+#[tokio::test]
+async fn cancelled_descriptor_export_holds_reuse_slot_until_blocking_load_exits() {
+    let (_directory, state) = fixture().await;
+    register_empty(&state, "empty").await;
+    let authority = state.application_plugins.as_ref().unwrap().clone();
+    let source = authority.read_export_inventory().await.unwrap()["empty"].clone();
+    let slots = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Semaphore::new(0));
+    let context = ExportCompilation::try_reserve(&slots, &budget);
+    let (entered, entering) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    *authority.compile_gate.lock().unwrap() = Some((entered, released));
+    let exporting =
+        tokio::spawn(async move { authority.load_export_inventory(&source, context).await });
+    tokio::time::timeout(Duration::from_secs(10), entering)
+        .await
+        .unwrap()
+        .unwrap();
+    exporting.abort();
+    assert!(exporting.await.err().unwrap().is_cancelled());
+    assert!(ExportCompilation::try_reserve(&slots, &budget).is_none());
+
+    release.send(()).unwrap();
+    let _recovered = tokio::time::timeout(Duration::from_secs(10), slots.acquire())
+        .await
+        .expect("the detached worker must release its context when it finishes")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn descriptor_export_reuses_only_equal_bytes_and_revalidates_every_grant() {
+    let (directory, state) = fixture().await;
+    let source = register_single_package(&state, directory.path()).await;
+    let authority = state.application_plugins.as_ref().unwrap();
+
+    let duplicate_root = directory.path().join("equal-bytes");
+    std::fs::create_dir(&duplicate_root).unwrap();
+    for filename in ["plugin.json", "plugin.wasm", ".mtc-oci-install.json"] {
+        std::fs::copy(source.root.join(filename), duplicate_root.join(filename)).unwrap();
+    }
+    let mut duplicate = source.clone();
+    duplicate.root = duplicate_root;
+    let slots = Arc::new(Semaphore::new(1));
+    let budget = Arc::new(Semaphore::new(16 * 1024 * 1024));
+    let compilation = ExportCompilation::try_reserve(&slots, &budget);
+    let (first, compilation) = authority
+        .load_export_inventory(&source, compilation)
+        .await
+        .unwrap();
+    assert_eq!(compilation_stats(&compilation).compiled, 1);
+    let first_identities = first.package_identities();
+    drop(first);
+    let (second, compilation) = authority
+        .load_export_inventory(&duplicate, compilation)
+        .await
+        .unwrap();
+    assert_eq!(compilation_stats(&compilation).compiled, 1);
+    assert_eq!(compilation_stats(&compilation).reused, 1);
+    assert_eq!(first_identities, second.package_identities());
+    drop(second);
+
+    // A valid custom section changes the package identity without changing its ABI.
+    let wasm = duplicate.root.join("plugin.wasm");
+    let mut bytes = std::fs::read(&wasm).unwrap();
+    bytes.extend_from_slice(&[0, 2, 1, b'x']);
+    std::fs::write(&wasm, bytes).unwrap();
+    let updated = PluginRuntime::load(duplicate.root.to_str(), state.db.clone()).unwrap();
+    let new_identity = updated
+        .package_identities()
+        .remove("export-fixture")
+        .unwrap();
+    let previous_grants = duplicate.grants.clone();
+    duplicate.grants.get_mut("export-fixture").unwrap()[0].identity = new_identity.clone();
+    let (third, compilation) = authority
+        .load_export_inventory(&duplicate, compilation)
+        .await
+        .unwrap();
+    assert_eq!(compilation_stats(&compilation).compiled, 2);
+    assert_eq!(compilation_stats(&compilation).reused, 1);
+    assert_eq!(third.package_identities()["export-fixture"], new_identity);
+    drop((third, updated));
+
+    installation::append_inventory_file(
+        Path::new(state.config.plugin_inventory_file.as_ref().unwrap()),
+        "equal-bytes",
+        &duplicate,
+    )
+    .await
+    .unwrap();
+    let response = export(&state, Some("single"), 0).await;
+    assert_eq!(
+        response["descriptor"]["inventories"]["equal-bytes"]["packages"]["export-fixture"],
+        serde_json::to_value(new_identity).unwrap()
+    );
+
+    // These exact bytes are already cached, but the old grant must still fail.
+    duplicate.grants = previous_grants;
+    assert!(matches!(
+        authority
+            .load_export_inventory(&duplicate, compilation)
+            .await,
+        Err(AppError::Forbidden)
+    ));
+}
+
 #[cfg(feature = "plugin-distribution")]
 #[tokio::test]
 async fn descriptor_export_single_package_source_matches_strict_container_target() {
