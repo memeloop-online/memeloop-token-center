@@ -882,6 +882,7 @@ pub(in crate::api) async fn refresh_upstream_oauth(
         idempotency_key,
         query.expected_credential_generation,
         None,
+        (!headers.contains_key(header::AUTHORIZATION)).then_some(&headers),
     )
     .await?;
     super::restrict_transport_proxy_capability(&service, &mut account);
@@ -974,7 +975,7 @@ pub(crate) async fn refresh_managed_upstream_oauth(
     account_id: Uuid,
     idempotency_key: &str,
 ) -> Result<crate::provider::UpstreamAccountView, AppError> {
-    refresh_managed_upstream_oauth_impl(state, account_id, idempotency_key, None, None).await
+    refresh_managed_upstream_oauth_impl(state, account_id, idempotency_key, None, None, None).await
 }
 
 pub(crate) async fn refresh_managed_upstream_oauth_for_worker(
@@ -990,6 +991,7 @@ pub(crate) async fn refresh_managed_upstream_oauth_for_worker(
         idempotency_key,
         Some(expected_generation),
         Some(blocking),
+        None,
     )
     .await
 }
@@ -1000,10 +1002,17 @@ async fn refresh_managed_upstream_oauth_impl(
     idempotency_key: &str,
     expected_generation: Option<i64>,
     blocking: Option<&crate::worker::BlockingTasks>,
+    browser_headers: Option<&HeaderMap>,
 ) -> Result<crate::provider::UpstreamAccountView, AppError> {
     let pinned = state.clone().pin_application_plugins().await?;
     let state = &pinned;
     tracing::info!(stage = "oauth_claim_start", %account_id, expected_generation, "OAuth renewal phase");
+    if let Some(headers) = browser_headers {
+        let actor = require_service(headers, state, "oauth:write").await?;
+        if let Some(tenant) = actor.tenant_external_id.as_deref() {
+            state.db.require_upstream_tenant(account_id, tenant).await?;
+        }
+    }
     let claim = match state
         .db
         .claim_upstream_oauth_refresh_for_generation(

@@ -81,16 +81,14 @@ pub(super) async fn mode() -> Response {
         .into_response()
 }
 
-fn direct_human_grants_enabled() -> bool {
-    std::env::var("MTC_OPERATOR_HUMAN_GRANTS").as_deref() == Ok("true")
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct IdentityLink {
     subject: String,
     service_principal_id: Uuid,
-    scopes: Option<Vec<String>>,
+    scopes: Vec<String>,
+    #[serde(default)]
+    kind: SelectorKind,
     tenant_external_id: Option<String>,
 }
 
@@ -107,42 +105,50 @@ pub(super) async fn link(
     if !valid_uid(&input.subject) {
         return Err(AppError::BadRequest("Invalid authentik subject".into()));
     }
-    if direct_human_grants_enabled() {
-        let scopes = input.scopes.ok_or_else(|| {
-            AppError::BadRequest("Direct operator grants require explicit scopes".into())
-        })?;
-        state
-            .db
-            .create_operator_human_grant(
-                config.issuer.as_str(),
-                crate::db::OperatorGrantSelector::Subject(&input.subject),
-                input.service_principal_id,
-                &scopes,
-                input.tenant_external_id.as_deref(),
-            )
-            .await?;
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    if input.scopes.is_some() || input.tenant_external_id.is_some() {
-        return Err(AppError::BadRequest(
-            "Direct operator grants are not enabled".into(),
-        ));
-    }
     state
         .db
-        .link_operator_identity(
+        .create_operator_human_grant(
             config.issuer.as_str(),
-            &input.subject,
+            input.kind.selector(&input.subject),
             input.service_principal_id,
+            &input.scopes,
+            input.tenant_external_id.as_deref(),
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SelectorKind {
+    #[default]
+    Subject,
+    Group,
+    Role,
+}
+
+impl SelectorKind {
+    fn selector<'a>(&self, id: &'a str) -> crate::db::OperatorGrantSelector<'a> {
+        use crate::db::OperatorGrantSelector;
+        match self {
+            Self::Subject => OperatorGrantSelector::Subject(id),
+            Self::Group => OperatorGrantSelector::Group(id),
+            Self::Role => OperatorGrantSelector::Role(id),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct UnlinkQuery {
+    #[serde(default)]
+    kind: SelectorKind,
 }
 
 pub(super) async fn unlink(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(subject): Path<String>,
+    Query(query): Query<UnlinkQuery>,
 ) -> Result<StatusCode, AppError> {
     let service = super::auth::require_service(&headers, &state, "service_tokens:write").await?;
     super::auth::require_global_service(&service)?;
@@ -150,19 +156,9 @@ pub(super) async fn unlink(
     if !valid_uid(&subject) {
         return Err(AppError::BadRequest("Invalid authentik subject".into()));
     }
-    if direct_human_grants_enabled() {
-        state
-            .db
-            .revoke_operator_human_grant(
-                config.issuer.as_str(),
-                crate::db::OperatorGrantSelector::Subject(&subject),
-            )
-            .await?;
-        return Ok(StatusCode::NO_CONTENT);
-    }
     state
         .db
-        .unlink_operator_identity(config.issuer.as_str(), &subject)
+        .revoke_operator_human_grant(config.issuer.as_str(), query.kind.selector(&subject))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
