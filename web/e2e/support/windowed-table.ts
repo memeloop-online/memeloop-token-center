@@ -53,3 +53,15 @@ export async function readWindowedTableColumn(table: Locator, selector: string):
   }
   return values;
 }
+
+/** Preserve full request-count assertions without counting spacers or only resident rows. */
+export async function assertWindowedRequestCount(table: Locator, count: number): Promise<string[]> {
+  const element = await table.elementHandle();
+  assert.ok(element);
+  await table.page().waitForFunction(({ element, count }) => element.getAttribute('aria-rowcount') === String(count + 1), { element, count });
+  const ids = await readWindowedTableColumn(table, '.request-id-control.compact code');
+  assert.equal(ids.length, count);
+  assert.ok(ids.every(id => id.length > 0), 'each request ID is nonempty');
+  assert.equal(new Set(ids).size, count, 'every loaded request has a distinct readable ID');
+  return ids;
+}

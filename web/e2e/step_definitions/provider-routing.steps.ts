@@ -5,6 +5,7 @@ import type { Locator, Page, Request } from 'playwright';
 import type { RequestListResponse } from '../../src/types.js';
 import { baseURL, eventually, model, requestJson, runtime, tenant } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
+import { assertWindowedRequestCount } from '../support/windowed-table.js';
 import { appPreferenceControls, openAppRoute } from './app-route.support.js';
 import { openIndividualAuthorization } from './form-disclosure.support.js';
 
@@ -85,7 +86,7 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   assert.deepEqual(requestMetricLabels, ['总词元', '本地结算 ⓘ', '缓存率', '平均延迟']);
   assert.ok(!requestMetricLabels.includes('失败') && !requestMetricLabels.includes('请求数'), 'request metrics must not retain obsolete failure or request-count cards');
   const builder = requestPanel.locator('.typed-filter-builder');
-  await assertCount(requestPanel.locator('tbody tr'), 51);
+  await assertWindowedRequestCount(requestPanel.locator('.request-table'), 51);
   const dialog = await openTypedFilterDialog(builder);
 
   const protocol = await addTypedFilterCondition(dialog, 'protocol');
@@ -139,7 +140,7 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   assert.equal(priced.next_cursor, null);
   assert.ok(priced.requests.every((request) => request.status_code === 200 && request.cost !== null),
     'numeric cost bounds must include only the fifty financially known requests');
-  await assertCount(requestPanel.locator('tbody tr'), 50);
+  assert.deepEqual(await assertWindowedRequestCount(requestPanel.locator('.request-table'), 50), priced.requests.map(request => request.request_id));
 
   const errorDialog = await openTypedFilterDialog(builder);
   const costConditions = errorDialog.locator('.typed-filter-row').filter({
@@ -169,7 +170,7 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   assert.equal(rejected.requests[0].operational_terminal?.financial_state, 'unknown');
   assert.ok(!priced.requests.some((request) => request.request_id === rejected.requests[0].request_id),
     'unknown cost must not have matched a minimum cost of zero');
-  await assertCount(requestPanel.locator('tbody tr'), 1);
+  assert.deepEqual(await assertWindowedRequestCount(requestPanel.locator('.request-table'), 1), rejected.requests.map(request => request.request_id));
   await assertContains(requestPanel.locator('tbody'), '429');
   await assertContains(requestPanel.locator('tbody'), '已记录原因: 上游服务在响应开始时返回了错误状态');
   assert.doesNotMatch(await requestPanel.locator('tbody').innerText(), /http_429/);
@@ -181,7 +182,7 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   await requestDrawer.getByRole('button', { name: '关闭', exact: true }).click();
 
   await builder.getByRole('button', { name: '清除', exact: true }).click();
-  await assertCount(requestPanel.locator('tbody tr'), 51);
+  await assertWindowedRequestCount(requestPanel.locator('.request-table'), 51);
 });
 
 Then('租户边界和未认证请求在解析正文前生效', async function () {
