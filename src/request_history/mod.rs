@@ -11,7 +11,7 @@ mod session_tasks;
 mod sessions;
 mod statistics;
 mod target;
-pub(crate) use statistics::StatisticsAccumulator;
+pub(crate) use statistics::{NativeModelCountBatch, StatisticsAccumulator};
 pub(crate) use target::HistoryTargetIdentity;
 mod usage;
 

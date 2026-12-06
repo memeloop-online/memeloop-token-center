@@ -198,3 +198,182 @@ impl ClickHouse {
         expected.finish()
     }
 }
+
+/// One aggregate over the actual FINAL reader; fingerprints bind identities,
+/// revisions and ACK hashes, not merely equal model totals.
+pub(crate) struct NativeModelCountBatch {
+    pub counts: Vec<crate::model::ModelRequestCount>,
+    pub fingerprints: BTreeMap<(uuid::Uuid, String), String>,
+    pub unresolved: bool,
+}
+impl ClickHouse {
+    pub(crate) async fn native_model_request_counts(
+        &self,
+        query: &HistoryQuery,
+    ) -> Result<NativeModelCountBatch, HistoryError> {
+        #[derive(serde::Deserialize)]
+        struct Count {
+            tenant: String,
+            model: String,
+            requests: i64,
+            fingerprint: String,
+            unresolved: i64,
+        }
+        let mut bound = query.latest()?;
+        // Exclude only proven inline early rejections. Rooted/legacy rows remain
+        // candidates, not assumed accepted: complete requires their whole physical
+        // identity/revision/hash set to equal the PG accepted set. No object reads.
+        bound.sql = format!(
+            r#"
+WITH native AS (SELECT * FROM ({}) WHERE source='native'), classified AS (
+ SELECT *,
+ JSONExtractInt(snapshot,'read_model','native_original','version')=3
+ AND toString(JSONType(snapshot,'read_model','native_original','rows','request','delta','reservation_id'))='String' AS documented,
+ JSONExtractString(snapshot,'read_model','native_original','rows','request','delta','reservation_id')!='' AS has_reservation
+ FROM native
+)
+SELECT toString(tenant_id) AS tenant,model,CAST(count() AS Int64) AS requests,
+ lower(hex(MD5(arrayStringConcat(arraySort(groupArray(concat(toString(tenant_id),':',toString(key_id),':',toString(created_at),':',toString(request_id),':',toString(revision),':',toString(snapshot_hash),';'))),'')))) AS fingerprint,
+ CAST(0 AS Int64) AS unresolved
+ FROM classified WHERE (NOT documented OR has_reservation) AND model!='' GROUP BY tenant_id,model
+UNION ALL
+SELECT '' AS tenant,'' AS model,CAST(0 AS Int64) AS requests,'' AS fingerprint,
+ CAST(countIf((NOT documented OR has_reservation) AND model='') AS Int64) AS unresolved
+ FROM classified
+FORMAT JSONEachRow"#,
+            bound.sql
+        );
+        let rows: Vec<Count> = self.rows(bound).await?;
+        let mut batch = NativeModelCountBatch {
+            counts: Vec::new(),
+            fingerprints: BTreeMap::new(),
+            unresolved: false,
+        };
+        for row in rows {
+            batch.unresolved |= row.unresolved != 0;
+            if row.tenant.is_empty() {
+                continue;
+            }
+            let tenant_id = row.tenant.parse().map_err(|_| HistoryError::Mismatch)?;
+            batch
+                .fingerprints
+                .insert((tenant_id, row.model.clone()), row.fingerprint);
+            batch.counts.push(crate::model::ModelRequestCount {
+                tenant_id,
+                model: row.model,
+                observed_requests: row.requests,
+                requests: None,
+            });
+        }
+        batch.counts.sort_by(|a, b| {
+            b.observed_requests
+                .cmp(&a.observed_requests)
+                .then_with(|| a.tenant_id.cmp(&b.tenant_id))
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        Ok(batch)
+    }
+}
+
+#[cfg(test)]
+mod native_count_tests {
+    use super::*;
+    use crate::request_history::{HistoryIdentity, HistoryScope};
+    use serde_json::json;
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL and ClickHouse"]
+    async fn postgres_clickhouse_native_model_counts_bind_latest_tenant_window_and_exact_hashes() {
+        let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+        let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
+        let pg = sqlx::PgPool::connect(&postgres).await.unwrap();
+        let name = format!("model_counts_{}", uuid::Uuid::now_v7().simple());
+        let http = reqwest::Client::new();
+        http.post(&endpoint)
+            .body(format!("CREATE DATABASE {name}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let client = ClickHouse::new(
+            http.clone(),
+            &endpoint,
+            name.clone(),
+            "default".into(),
+            String::new(),
+        )
+        .unwrap();
+        client.initialize().await.unwrap();
+        let tenant_id = uuid::Uuid::new_v4();
+        let mut row = HistorySnapshot {
+            identity: HistoryIdentity {
+                source: "native".into(),
+                tenant_id,
+                key_id: uuid::Uuid::new_v4(),
+                request_id: uuid::Uuid::new_v4(),
+                created_at: 100,
+            },
+            revision: 1,
+            filter_cost_micros: None,
+            payload: Some(json!({"model":"first","protocol":"openai"})),
+            statistics: None,
+            read_model: json!({"native_original":{"version":3,"rows":{"request":{"delta":{"reservation_id":"accepted"}}}}}),
+        };
+        client.append(&[row.clone()]).await.unwrap();
+        row.revision = 2;
+        row.payload.as_mut().unwrap()["model"] = json!("latest");
+        // Rooted provenance is not read from CAS; exact source membership proves
+        // admission independently, including this representation.
+        row.read_model = json!({"native_original":{"version":2}});
+        let mut other = row.clone();
+        other.identity.tenant_id = uuid::Uuid::new_v4();
+        let mut outside = row.clone();
+        outside.identity.created_at = 201;
+        let mut generation = row.clone();
+        generation.identity.source = "generation".into();
+        client
+            .append(&[row.clone(), other, outside, generation])
+            .await
+            .unwrap();
+        let query = HistoryQuery {
+            scope: HistoryScope::Tenant(tenant_id),
+            from_created_at: Some(100),
+            to_created_at: Some(200),
+            cursor: None,
+            limit: 100,
+            predicates: Vec::new(),
+        };
+        let batch = client.native_model_request_counts(&query).await.unwrap();
+        assert!(!batch.unresolved);
+        assert_eq!(batch.counts.len(), 1);
+        assert_eq!(batch.counts[0].model, "latest");
+        assert_eq!(batch.counts[0].observed_requests, 1);
+        let hash = crate::request_history::canonical_hash(&row).unwrap();
+        let stamp = format!(
+            "{}:{}:{}:{}:{}:{};",
+            tenant_id, row.identity.key_id, 100, row.identity.request_id, 2, hash
+        );
+        let expected: String = sqlx::query_scalar("SELECT md5($1)")
+            .bind(stamp)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+        assert_eq!(
+            batch.fingerprints.get(&(tenant_id, "latest".into())),
+            Some(&expected)
+        );
+        assert!(
+            batch.counts[0].requests.is_none(),
+            "the CH aggregate alone cannot sign coverage"
+        );
+        http.post(&endpoint)
+            .body(format!("DROP DATABASE {name}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        pg.close().await;
+    }
+}

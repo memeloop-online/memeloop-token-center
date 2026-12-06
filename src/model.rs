@@ -2112,8 +2112,11 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Model-level request counts. A model shared by several routes has one entry.
-/// Missing models and null `requests` mean unknown; they never imply zero.
+/// Accepted native requests grouped by tenant and public model, not route attempts
+/// or generation jobs. `requests` is authoritative only with complete coverage.
+/// A missing model means zero only when `missing_model_requests == Some(0)`;
+/// otherwise both missing models and null counts remain unknown. `as_of` is the
+/// source statement snapshot time, not a promise of zero-lag delivery.
 #[derive(Clone, Debug, Serialize)]
 pub struct ModelRequestCounts {
     pub tenant_external_id: Option<String>,
@@ -2122,11 +2125,14 @@ pub struct ModelRequestCounts {
     pub dimension: String,
     pub coverage: String,
     pub coverage_reason: String,
+    pub as_of: Option<i64>,
+    pub missing_model_requests: Option<i64>,
     pub observed_model_counts: Vec<ModelRequestCount>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ModelRequestCount {
+    pub tenant_id: Uuid,
     pub model: String,
     pub observed_requests: i64,
     pub requests: Option<i64>,

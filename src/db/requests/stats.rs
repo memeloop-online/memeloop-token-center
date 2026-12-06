@@ -610,67 +610,6 @@ impl Database {
         self.source_history_stats(tenant_external_id, filter).await
     }
 
-    /// Complete enumeration of observed request-model buckets, with coverage kept explicit.
-    /// The caller supplies the inclusive UTC instants of the displayed local-day window.
-    pub async fn model_request_counts(
-        &self,
-        tenant_external_id: Option<&str>,
-        filter: &StatsFilter,
-    ) -> Result<crate::model::ModelRequestCounts, AppError> {
-        validate_stats_filter(filter)?;
-        let from = filter.from_created_at.ok_or_else(|| {
-            AppError::BadRequest("from_created_at is required for model counts".into())
-        })?;
-        let to = filter.to_created_at.ok_or_else(|| {
-            AppError::BadRequest("to_created_at is required for model counts".into())
-        })?;
-        let mut response = crate::model::ModelRequestCounts {
-            from_created_at: from,
-            to_created_at: to,
-            tenant_external_id: tenant_external_id.map(str::to_owned),
-            dimension: "model".into(),
-            coverage: "unknown".into(),
-            coverage_reason: "source_coverage_not_verified".into(),
-            observed_model_counts: Vec::new(),
-        };
-        // Never silently change authority or turn the historical reader's top 100 into zeroes.
-        match self.history_reader().await {
-            Ok(None) => {}
-            Ok(Some(_)) => {
-                response.coverage_reason = "history_model_count_projection_unavailable".into();
-                return Ok(response);
-            }
-            Err(_) => {
-                response.coverage_reason = "history_reader_unavailable".into();
-                return Ok(response);
-            }
-        }
-        let stats = match self
-            .source_stats_projection(tenant_external_id, filter, &self.pool, true)
-            .await
-        {
-            Ok(stats) => stats,
-            Err(_) => {
-                response.coverage_reason = "source_unavailable".into();
-                return Ok(response);
-            }
-        };
-        response.observed_model_counts = stats
-            .by_model
-            .into_iter()
-            .map(|bucket| {
-                crate::model::ModelRequestCount {
-                    model: bucket.name,
-                    observed_requests: bucket.requests,
-                    // Existing rollup/fact success is not a receipt proving complete coverage.
-                    // In particular, an absent model must remain unknown rather than become zero.
-                    requests: None,
-                }
-            })
-            .collect();
-        Ok(response)
-    }
-
     pub(crate) async fn source_history_stats(
         &self,
         tenant_external_id: Option<&str>,
@@ -685,20 +624,6 @@ impl Database {
         tenant_external_id: Option<&str>,
         filter: &StatsFilter,
         executor: E,
-    ) -> Result<OperatorStats, AppError>
-    where
-        E: sqlx::Executor<'e, Database = sqlx::Any>,
-    {
-        self.source_stats_projection(tenant_external_id, filter, executor, false)
-            .await
-    }
-
-    async fn source_stats_projection<'e, E>(
-        &self,
-        tenant_external_id: Option<&str>,
-        filter: &StatsFilter,
-        executor: E,
-        request_models_only: bool,
     ) -> Result<OperatorStats, AppError>
     where
         E: sqlx::Executor<'e, Database = sqlx::Any>,
@@ -742,15 +667,6 @@ impl Database {
                 "{base_activity_source}\nUNION ALL\n{OPERATIONAL_ACTIVITY_DELTA}\nUNION ALL\n{FILTERED_ACTIVITY_SOURCE_UNSETTLED}"
             )
         };
-        // `generation` is the reserved protocol assigned to every generation branch above.
-        // Filtering the shared activity relation preserves its original deduplication and scopes.
-        let activity_source = if request_models_only {
-            format!(
-                "SELECT * FROM ({activity_source}) request_activity WHERE protocol <> 'generation'"
-            )
-        } else {
-            activity_source
-        };
         const DAY_MILLIS: i64 = 86_400_000;
         let full_day_from = from_created_at
             .saturating_add(DAY_MILLIS - 1)
@@ -788,11 +704,6 @@ impl Database {
         // PostgreSQL GROUPING SETS computes all four response projections while reading the
         // selected rollup/fact source once. SQLite lacks GROUPING SETS, so its single statement
         // materializes that source once before the four bounded projections.
-        let projection_filter = if request_models_only {
-            "bucket_kind = 'model'"
-        } else {
-            "bucket_kind NOT IN ('model', 'error') OR bucket_rank <= 100"
-        };
         let stats_sql = match self.backend {
             DatabaseBackend::PostgreSql => format!(
                 r#"
@@ -864,7 +775,7 @@ ranked AS (
 SELECT bucket_kind, name, day_bucket, requests, successful_requests,
        failed_requests, input_tokens, output_tokens, cache_known_read_tokens, cache_known_input_tokens, cache_eligible_requests, cache_unknown_requests, cache_reported_read_tokens, cache_reported_requests, currency, cost_micros
   FROM ranked
- WHERE {projection_filter}
+ WHERE bucket_kind NOT IN ('model', 'error') OR bucket_rank <= 100
  ORDER BY CASE bucket_kind
               WHEN 'summary' THEN 0 WHEN 'model' THEN 1
               WHEN 'day' THEN 2 ELSE 3
@@ -931,7 +842,7 @@ ranked AS (
 SELECT bucket_kind, name, day_bucket, requests, successful_requests,
        failed_requests, input_tokens, output_tokens, cache_known_read_tokens, cache_known_input_tokens, cache_eligible_requests, cache_unknown_requests, cache_reported_read_tokens, cache_reported_requests, currency, cost_micros
   FROM ranked
- WHERE {projection_filter}
+ WHERE bucket_kind NOT IN ('model', 'error') OR bucket_rank <= 100
  ORDER BY CASE bucket_kind
               WHEN 'summary' THEN 0 WHEN 'model' THEN 1
               WHEN 'day' THEN 2 ELSE 3
@@ -1326,133 +1237,4 @@ mod operational_plan_tests {
     }
 }
 
-#[cfg(test)]
-mod model_count_tests {
-    use super::*;
-    use crate::db::test_support::PostgresTestDatabase;
-
-    async fn assert_complete_observed_models(database: &Database) {
-        let mut identities = Vec::new();
-        for tenant in ["model-count-a", "model-count-b"] {
-            let issued = database
-                .create_key(
-                    CreateKeyInput {
-                        tenant_external_id: tenant.into(),
-                        principal_external_id: "member".into(),
-                        alias: tenant.into(),
-                        currency: "USD".into(),
-                        policy: KeyPolicy::default(),
-                        initial_balance: rust_decimal::Decimal::ONE,
-                        idempotency_key: None,
-                    },
-                    b"model count contract",
-                )
-                .await
-                .unwrap();
-            let key = database
-                .authenticate_key(&issued.key, b"model count contract")
-                .await
-                .unwrap();
-            identities.push((key.tenant_id.to_string(), key.key_id.to_string()));
-        }
-        for (index, (tenant, key)) in identities.iter().enumerate() {
-            for model in 0..151 {
-                sqlx::query("INSERT INTO request_daily_aggregates (tenant_id,key_id,day_bucket,model,protocol,status_class,error_code,upstream_account_id,model_route_id,currency,requests,input_tokens,output_tokens,cost_micros) VALUES ($1,$2,10,$3,'openai','success','','','route-a','USD',$4,0,0,0)")
-                    .bind(tenant).bind(key).bind(format!("model-{model:03}"))
-                    .bind(if index == 0 { 1_i64 } else { 999_i64 })
-                    .execute(&database.pool).await.unwrap();
-            }
-        }
-        let (tenant, key) = &identities[0];
-        // Another route contributes to the same public model, not a second model/row.
-        sqlx::query("INSERT INTO request_daily_aggregates (tenant_id,key_id,day_bucket,model,protocol,status_class,error_code,upstream_account_id,model_route_id,currency,requests,input_tokens,output_tokens,cost_micros) VALUES ($1,$2,10,'model-150','openai','failure','','','route-b','USD',7,0,0,0)")
-            .bind(tenant).bind(key).execute(&database.pool).await.unwrap();
-        sqlx::query("INSERT INTO generation_daily_aggregates (tenant_id,key_id,day_bucket,model,status_class,error_code,upstream_account_id,currency,requests,billed_units,cost_micros) VALUES ($1,$2,10,'generation-only','success','','','USD',9999,0,0)")
-            .bind(tenant).bind(key).execute(&database.pool).await.unwrap();
-        let filter = StatsFilter {
-            from_created_at: Some(10 * 86_400_000),
-            to_created_at: Some(11 * 86_400_000 - 1),
-            ..Default::default()
-        };
-        let result = database
-            .model_request_counts(Some("model-count-a"), &filter)
-            .await
-            .unwrap();
-        assert_eq!(result.observed_model_counts.len(), 151);
-        assert_eq!(result.observed_model_counts[0].model, "model-150");
-        assert_eq!(result.observed_model_counts[0].observed_requests, 8);
-        assert_eq!(
-            result
-                .observed_model_counts
-                .iter()
-                .map(|r| r.observed_requests)
-                .sum::<i64>(),
-            158
-        );
-        assert!(
-            result
-                .observed_model_counts
-                .iter()
-                .all(|row| row.requests.is_none())
-        );
-        assert_eq!(result.coverage, "unknown");
-        assert_eq!(result.tenant_external_id.as_deref(), Some("model-count-a"));
-        let missing = database
-            .model_request_counts(Some("model-count-missing"), &filter)
-            .await
-            .unwrap();
-        assert!(missing.observed_model_counts.is_empty());
-        assert_eq!(missing.coverage, "unknown");
-
-        // Closed UTC instants supplied by the display-zone filter work for both DST day lengths.
-        for hours in [23_i64, 25] {
-            let from = (100 + hours) * 86_400_000 + 5 * 3_600_000;
-            let to = from + hours * 3_600_000 - 1;
-            for (position, at) in [from - 1, from, to, to + 1].into_iter().enumerate() {
-                sqlx::query("INSERT INTO request_stats_facts (request_id,tenant_id,key_id,created_at,model,protocol,status_class,error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,currency,cost_micros) VALUES ($1,$2,$3,$4,'dst-model','openai','success','','','',1,0,0,'USD',0)")
-                    .bind(format!("dst-{hours}-{position}")) .bind(tenant).bind(key).bind(at)
-                    .execute(&database.pool).await.unwrap();
-            }
-            let day = database
-                .model_request_counts(
-                    Some("model-count-a"),
-                    &StatsFilter {
-                        from_created_at: Some(from),
-                        to_created_at: Some(to),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(day.observed_model_counts.len(), 1);
-            assert_eq!(day.observed_model_counts[0].observed_requests, 2);
-        }
-    }
-
-    #[tokio::test]
-    async fn sqlite_request_model_counts_enumerate_all_models_without_false_zero() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Database::connect(&format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("models.db").display()
-        ))
-        .await
-        .unwrap();
-        database.migrate().await.unwrap();
-        assert_complete_observed_models(&database).await;
-        database.close().await;
-    }
-
-    #[tokio::test]
-    #[ignore = "requires isolated PostgreSQL"]
-    async fn postgres_request_model_counts_enumerate_all_models_without_false_zero() {
-        let url = std::env::var("MTC_TEST_POSTGRES_URL")
-            .expect("PostgreSQL contract requires MTC_TEST_POSTGRES_URL");
-        let isolated = PostgresTestDatabase::create(&url).await;
-        let database = Database::connect(isolated.url()).await.unwrap();
-        database.migrate().await.unwrap();
-        assert_complete_observed_models(&database).await;
-        database.close().await;
-        isolated.cleanup().await;
-    }
-}
+mod model_counts;

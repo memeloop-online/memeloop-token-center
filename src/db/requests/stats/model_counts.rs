@@ -1,0 +1,534 @@
+//! Accepted native calls, counted once per durable request identity rather than per
+//! route attempt, terminal fact, token count, or generation job.
+use super::*;
+
+fn native_count_sql(backend: DatabaseBackend, tenant_scoped: bool, history: bool) -> String {
+    let scope = if tenant_scoped {
+        "AND tenant_id = (SELECT id FROM tenants WHERE external_id = $1)"
+    } else {
+        "AND CAST($1 AS TEXT) = ''"
+    };
+    let clock = match backend {
+        DatabaseBackend::PostgreSql => {
+            "CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000 AS BIGINT)"
+        }
+        DatabaseBackend::Sqlite => "CAST((julianday('now') - 2440587.5) * 86400000 AS BIGINT)",
+    };
+    let (history_join, history_gap, stamp, fingerprint) = if history {
+        (
+            "LEFT JOIN request_history_identities h ON h.source='native' AND h.request_id=l.id LEFT JOIN request_history_export e ON e.source='native' AND e.request_id=l.id",
+            "WHEN h.request_id IS NULL OR h.tenant_id<>l.tenant_id OR h.key_id<>l.key_id OR h.created_at<>l.created_at OR h.acknowledged_revision IS NULL OR h.head_revision<>h.acknowledged_revision OR LENGTH(COALESCE(h.acknowledged_hash,''))<>64 THEN 1 WHEN e.request_id IS NOT NULL AND (e.revision<>h.acknowledged_revision OR e.tenant_id<>l.tenant_id OR e.key_id<>l.key_id OR e.created_at<>l.created_at) THEN 1",
+            "l.tenant_id || ':' || l.key_id || ':' || CAST(l.created_at AS TEXT) || ':' || l.id || ':' || CAST(h.head_revision AS TEXT) || ':' || h.acknowledged_hash || ';'",
+            "md5(string_agg(stamp, '' ORDER BY stamp COLLATE \"C\"))",
+        )
+    } else {
+        ("", "", "CAST(NULL AS TEXT)", "CAST(NULL AS TEXT)")
+    };
+    // Only closed SQL fragments above are interpolated. Window/scope values remain binds.
+    format!(
+        r#"
+WITH locator_window AS MATERIALIZED (
+    SELECT id, tenant_id, key_id, created_at FROM request_record_locators
+    WHERE created_at >= $2 AND created_at <= $3 {scope}
+), native_window AS MATERIALIZED (
+    SELECT id, tenant_id, key_id, created_at, model, reservation_id FROM request_records
+    WHERE created_at >= $2 AND created_at <= $3 {scope}
+), fact_window AS MATERIALIZED (
+    SELECT request_id, tenant_id, key_id, created_at, model FROM request_stats_facts
+    WHERE created_at >= $2 AND created_at <= $3 {scope}
+), resolved AS MATERIALIZED (
+    SELECT l.id, l.tenant_id, l.key_id, l.created_at,
+           COALESCE(r.model, f.model) AS model,
+           {stamp} AS stamp,
+           CASE WHEN r.id IS NOT NULL THEN CASE WHEN r.reservation_id <> '' THEN 1 ELSE 0 END
+                WHEN COALESCE(op.reservation_id, t.reservation_id, '') <> '' THEN 1
+                ELSE 0 END AS accepted,
+           CASE WHEN r.id IS NOT NULL AND r.reservation_id='' THEN 0
+                WHEN r.id IS NULL AND (f.request_id IS NULL OR COALESCE(op.reservation_id,t.reservation_id,'') = '') THEN 1
+                WHEN COALESCE(r.model, f.model, '') = '' THEN 1
+                WHEN u.id IS NULL OR a.id IS NULL THEN 1
+                {history_gap}
+                WHEN r.id IS NOT NULL AND f.request_id IS NOT NULL AND r.model <> f.model THEN 1
+                WHEN r.id IS NULL AND t.request_id IS NOT NULL AND t.model <> f.model THEN 1
+                WHEN op.reservation_id IS NOT NULL AND t.reservation_id IS NOT NULL AND op.reservation_id <> t.reservation_id THEN 1
+                ELSE 0 END AS unresolved
+      FROM locator_window l
+      LEFT JOIN native_window r ON r.id=l.id AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id AND r.created_at=l.created_at
+      LEFT JOIN fact_window f ON f.request_id=l.id AND f.tenant_id=l.tenant_id AND f.key_id=l.key_id AND f.created_at=l.created_at
+      LEFT JOIN proxy_operational_terminals op ON op.request_id=l.id AND op.tenant_id=l.tenant_id AND op.key_id=l.key_id AND op.request_created_at=l.created_at
+      LEFT JOIN terminal_projection_outbox t ON t.request_id=l.id AND t.tenant_id=l.tenant_id AND t.key_id=l.key_id AND t.created_at=l.created_at
+      LEFT JOIN usage_reservations u ON u.id=COALESCE(r.reservation_id,op.reservation_id,t.reservation_id) AND u.key_id=l.key_id
+      LEFT JOIN credit_accounts a ON a.id=u.account_id AND a.tenant_id=l.tenant_id
+      {history_join}
+), gaps AS (
+    SELECT 1 FROM resolved WHERE unresolved=1
+    UNION ALL
+    SELECT 1 FROM native_window r WHERE NOT EXISTS (
+        SELECT 1 FROM locator_window l WHERE l.id=r.id AND l.tenant_id=r.tenant_id AND l.key_id=r.key_id AND l.created_at=r.created_at)
+    UNION ALL
+    SELECT 1 FROM fact_window f WHERE NOT EXISTS (
+        SELECT 1 FROM locator_window l WHERE l.id=f.request_id AND l.tenant_id=f.tenant_id AND l.key_id=f.key_id AND l.created_at=f.created_at)
+), counts AS (
+    SELECT tenant_id,model,CAST(COUNT(*) AS BIGINT) AS requests,{fingerprint} AS fingerprint FROM resolved
+    WHERE unresolved=0 AND accepted=1 GROUP BY tenant_id,model
+), coverage AS (
+    SELECT CASE WHEN $1 <> '' AND NOT EXISTS(SELECT 1 FROM tenants WHERE external_id=$1) THEN 'tenant_unknown'
+                WHEN EXISTS(SELECT 1 FROM observability_prune_boundaries WHERE scope='global' AND before_day > $2 / 86400000) THEN 'pruned_window'
+                WHEN EXISTS(SELECT 1 FROM gaps) THEN 'identity_or_model_gap'
+                ELSE 'complete' END AS reason,
+           {clock} AS as_of
+)
+SELECT coverage.reason,coverage.as_of,counts.tenant_id,counts.model,counts.requests,counts.fingerprint
+FROM coverage LEFT JOIN counts ON 1=1
+ORDER BY counts.requests DESC,counts.tenant_id ASC,counts.model ASC
+"#
+    )
+}
+
+impl Database {
+    pub async fn model_request_counts(
+        &self,
+        tenant_external_id: Option<&str>,
+        filter: &StatsFilter,
+    ) -> Result<crate::model::ModelRequestCounts, AppError> {
+        // This read surface intentionally has only a scope and a time window; it must
+        // not silently accept a filter it cannot apply to the whole model directory.
+        if filter.key_id.is_some()
+            || filter.model.is_some()
+            || filter.protocol.is_some()
+            || filter.status.is_some()
+            || filter.error_code.is_some()
+            || filter.upstream_account_id.is_some()
+            || filter.route_id.is_some()
+            || filter.key_alias.is_some()
+            || filter.principal.is_some()
+            || filter.min_duration_ms.is_some()
+            || filter.max_duration_ms.is_some()
+            || filter.min_cost_micros.is_some()
+            || filter.max_cost_micros.is_some()
+        {
+            return Err(AppError::BadRequest(
+                "model counts accept only tenant and time window".into(),
+            ));
+        }
+        validate_stats_filter(filter)?;
+        let from = filter
+            .from_created_at
+            .ok_or_else(|| AppError::internal("model_counts_missing_window"))?;
+        let to = filter
+            .to_created_at
+            .ok_or_else(|| AppError::internal("model_counts_missing_window"))?;
+        let mut response = crate::model::ModelRequestCounts {
+            from_created_at: from,
+            to_created_at: to,
+            tenant_external_id: tenant_external_id.map(str::to_owned),
+            dimension: "tenant_model".into(),
+            coverage: "unknown".into(),
+            coverage_reason: "source_unavailable".into(),
+            as_of: None,
+            missing_model_requests: None,
+            observed_model_counts: Vec::new(),
+        };
+        let history = match self.history_reader().await {
+            Ok(client) => client,
+            Err(_) => {
+                response.coverage_reason = "history_reader_unavailable".into();
+                return Ok(response);
+            }
+        };
+        if history.is_some() && !matches!(self.backend, DatabaseBackend::PostgreSql) {
+            response.coverage_reason = "history_coverage_unavailable".into();
+            return Ok(response);
+        }
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(native_count_sql(
+            self.backend,
+            tenant_external_id.is_some(),
+            history.is_some(),
+        )))
+        .bind(tenant_external_id.unwrap_or_default())
+        .bind(from)
+        .bind(to)
+        .persistent(false)
+        .fetch_all(&self.pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(_) => return Ok(response),
+        };
+        let mut fingerprints = BTreeMap::new();
+        for row in rows {
+            let reason: String = row.try_get("reason")?;
+            let complete = reason == "complete";
+            response.coverage = if complete { "complete" } else { "unknown" }.into();
+            response.coverage_reason = reason;
+            response.as_of = Some(row.try_get("as_of")?);
+            response.missing_model_requests = complete.then_some(0);
+            if let Some(model) = row.try_get::<Option<String>, _>("model")? {
+                let count: i64 = row.try_get("requests")?;
+                let tenant_id = parse_uuid(row.try_get("tenant_id")?)?;
+                if let Some(fingerprint) = row.try_get::<Option<String>, _>("fingerprint")? {
+                    fingerprints.insert((tenant_id, model.clone()), fingerprint);
+                }
+                response
+                    .observed_model_counts
+                    .push(crate::model::ModelRequestCount {
+                        tenant_id,
+                        model,
+                        observed_requests: count,
+                        requests: complete.then_some(count),
+                    });
+            }
+        }
+        if let Some(client) = history {
+            let query = crate::request_history::HistoryQuery {
+                scope: self.history_scope(tenant_external_id).await?,
+                from_created_at: Some(from),
+                to_created_at: Some(to),
+                cursor: None,
+                limit: 100,
+                predicates: Vec::new(),
+            };
+            let target_proved = self
+                .model_counts_history_target(&client)
+                .await
+                .unwrap_or(false);
+            match client.native_model_request_counts(&query).await {
+                Ok(batch) => {
+                    let complete = response.coverage == "complete"
+                        && target_proved
+                        && history_counts_match(
+                            &response.observed_model_counts,
+                            &fingerprints,
+                            &batch,
+                        );
+                    response.observed_model_counts = batch.counts;
+                    if complete {
+                        for count in &mut response.observed_model_counts {
+                            count.requests = Some(count.observed_requests);
+                        }
+                    } else {
+                        response.coverage = "unknown".into();
+                        response.missing_model_requests = None;
+                        if response.coverage_reason == "complete" {
+                            response.coverage_reason = if target_proved {
+                                "history_delivery_gap"
+                            } else {
+                                "history_target_not_proved"
+                            }
+                            .into();
+                        }
+                    }
+                }
+                Err(_) => {
+                    response.coverage = "unknown".into();
+                    response.coverage_reason = "history_reader_unavailable".into();
+                    response.missing_model_requests = None;
+                    response.observed_model_counts.clear();
+                }
+            }
+        }
+        Ok(response)
+    }
+
+    // Read the existing signed baseline binding; never issue a cutover proof,
+    // lock state or advance a watermark from a statistics request.
+    async fn model_counts_history_target(
+        &self,
+        client: &crate::request_history::ClickHouse,
+    ) -> Result<bool, crate::request_history::HistoryError> {
+        self.history_check_export_target(client).await?;
+        let target = serde_json::to_value(client.target_identity().await?)?;
+        let row = sqlx::query("SELECT s.verified_revision,s.verification_json,r.target_identity,r.manifest_hash,r.read_model_version,a.epoch AS activation_epoch,a.baseline_owner,a.baseline_epoch FROM request_history_state s JOIN request_history_activation a ON a.id=s.id JOIN request_history_baseline_runs r ON r.owner=a.baseline_owner AND r.epoch=a.baseline_epoch WHERE s.id=1 AND s.mode='clickhouse' AND r.status='source_complete'")
+            .fetch_optional(&self.pool).await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let saved: Option<String> = row.try_get("verification_json")?;
+        let bound: Option<String> = row.try_get("target_identity")?;
+        let (Some(saved), Some(bound)) = (saved, bound) else {
+            return Ok(false);
+        };
+        let proof: Value = serde_json::from_str(&saved)?;
+        let bound: Value = serde_json::from_str(&bound)?;
+        Ok(proof["evidence_kind"] == "versioned_baseline"
+            && proof["cutover_ready"] == true
+            && proof["read_model_version"].as_i64()
+                == Some(crate::request_history::READ_MODEL_VERSION)
+            && row.try_get::<Option<i64>, _>("read_model_version")?
+                == Some(crate::request_history::READ_MODEL_VERSION)
+            && proof["watermark"].as_i64().is_some()
+            && proof["watermark"].as_i64() == row.try_get::<Option<i64>, _>("verified_revision")?
+            && proof["activation_epoch"].as_i64() == Some(row.try_get("activation_epoch")?)
+            && proof["baseline_owner"].as_str()
+                == Some(row.try_get::<String, _>("baseline_owner")?.as_str())
+            && proof["baseline_epoch"].as_i64()
+                == row.try_get::<Option<i64>, _>("baseline_epoch")?
+            && proof["baseline_manifest"].as_str()
+                == row
+                    .try_get::<Option<String>, _>("manifest_hash")?
+                    .as_deref()
+            && bound == target
+            && proof["target_identity"] == target)
+    }
+}
+
+fn history_counts_match(
+    expected: &[crate::model::ModelRequestCount],
+    fingerprints: &BTreeMap<(Uuid, String), String>,
+    actual: &crate::request_history::NativeModelCountBatch,
+) -> bool {
+    !actual.unresolved
+        && *fingerprints == actual.fingerprints
+        && expected
+            .iter()
+            .map(|r| ((r.tenant_id, r.model.clone()), r.observed_requests))
+            .collect::<BTreeMap<_, _>>()
+            == actual
+                .counts
+                .iter()
+                .map(|r| ((r.tenant_id, r.model.clone()), r.observed_requests))
+                .collect::<BTreeMap<_, _>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn assert_batch_counts(database: &Database) {
+        let pepper = b"model batch coverage";
+        let price = database
+            .upsert_model_price(
+                "count-price",
+                "USD",
+                rust_decimal::Decimal::ONE,
+                rust_decimal::Decimal::ONE,
+            )
+            .await
+            .unwrap();
+        let mut identities = Vec::new();
+        for (tenant, models) in [("count-a", 151), ("count-b", 1)] {
+            let issued = database
+                .create_key(
+                    CreateKeyInput {
+                        tenant_external_id: tenant.into(),
+                        principal_external_id: "member".into(),
+                        alias: tenant.into(),
+                        currency: "USD".into(),
+                        policy: KeyPolicy::default(),
+                        initial_balance: rust_decimal::Decimal::ONE,
+                        idempotency_key: None,
+                    },
+                    pepper,
+                )
+                .await
+                .unwrap();
+            let key = database
+                .authenticate_key(&issued.key, pepper)
+                .await
+                .unwrap();
+            for index in 0..models {
+                let request_id = Uuid::now_v7();
+                let model = format!("model-{index:03}");
+                database
+                    .start_proxy_request(StartProxyRequest {
+                        request_id,
+                        key: &key,
+                        price: &price,
+                        input_token_ceiling: 1,
+                        output_token_ceiling: 1,
+                        protocol: "openai",
+                        model: &model,
+                        request_object: "gap://model-count/request",
+                        upstream_account_id: None,
+                        model_route_id: None,
+                    })
+                    .await
+                    .unwrap();
+                identities.push((request_id, key.tenant_id, key.key_id));
+            }
+        }
+        // Use only a bounded recent source window; no fixture depends on top100.
+        let now: i64 = sqlx::query_scalar("SELECT MAX(created_at) FROM request_record_locators")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+        let filter = StatsFilter {
+            from_created_at: Some(now - 86_400_000),
+            to_created_at: Some(now + 86_400_000),
+            ..Default::default()
+        };
+        let counts = database
+            .model_request_counts(Some("count-a"), &filter)
+            .await
+            .unwrap();
+        assert_eq!(counts.coverage, "complete", "{}", counts.coverage_reason);
+        assert_eq!(counts.observed_model_counts.len(), 151);
+        assert_eq!(counts.missing_model_requests, Some(0));
+        assert!(
+            counts
+                .observed_model_counts
+                .iter()
+                .all(|r| r.requests == Some(1))
+        );
+        // Same model in two tenants is two independently scoped entries.
+        let global = database.model_request_counts(None, &filter).await.unwrap();
+        assert_eq!(global.coverage, "complete");
+        assert_eq!(
+            global
+                .observed_model_counts
+                .iter()
+                .filter(|r| r.model == "model-000")
+                .count(),
+            2
+        );
+        // Admission count does not await terminal facts or use generation totals.
+        let facts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_stats_facts")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+        assert_eq!(facts, 0);
+        let (request_id, _, _) = identities[0];
+        let mut tx = database.pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM request_record_locators WHERE id=$1")
+            .bind(request_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(native_count_sql(
+            database.backend,
+            true,
+            false,
+        )))
+        .bind("count-a")
+        .bind(filter.from_created_at.unwrap())
+        .bind(filter.to_created_at.unwrap())
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            rows.iter()
+                .all(|r| r.get::<String, _>("reason") == "identity_or_model_gap")
+        );
+        tx.rollback().await.unwrap();
+        // An authorized but empty tenant can establish a real zero; unknown tenant cannot.
+        database
+            .create_key(
+                CreateKeyInput {
+                    tenant_external_id: "count-empty".into(),
+                    principal_external_id: "member".into(),
+                    alias: "empty".into(),
+                    currency: "USD".into(),
+                    policy: KeyPolicy::default(),
+                    initial_balance: rust_decimal::Decimal::ONE,
+                    idempotency_key: None,
+                },
+                pepper,
+            )
+            .await
+            .unwrap();
+        let empty = database
+            .model_request_counts(Some("count-empty"), &filter)
+            .await
+            .unwrap();
+        assert_eq!(empty.coverage, "complete");
+        assert_eq!(empty.missing_model_requests, Some(0));
+        assert!(empty.observed_model_counts.is_empty());
+        let absent = database
+            .model_request_counts(Some("count-absent"), &filter)
+            .await
+            .unwrap();
+        assert_eq!(absent.coverage, "unknown");
+        assert_eq!(absent.missing_model_requests, None);
+        // The API consumes the exact UTC endpoints from the display-timezone filter,
+        // including a 23h spring day and a 25h autumn day, without rounding to 24h.
+        for hours in [23, 25] {
+            let window = StatsFilter {
+                from_created_at: Some(now),
+                to_created_at: Some(now + hours * 3_600_000 - 1),
+                ..Default::default()
+            };
+            let result = database
+                .model_request_counts(Some("count-empty"), &window)
+                .await
+                .unwrap();
+            assert_eq!(
+                result.to_created_at - result.from_created_at + 1,
+                hours * 3_600_000
+            );
+            assert_eq!(result.coverage, "complete");
+        }
+        sqlx::query("INSERT INTO observability_prune_boundaries (scope,before_day,recorded_at) VALUES ('global',$1,$2)")
+            .bind(now/86_400_000+1).bind(now).execute(&database.pool).await.unwrap();
+        let pruned = database
+            .model_request_counts(Some("count-a"), &filter)
+            .await
+            .unwrap();
+        assert_eq!(pruned.coverage, "unknown");
+        assert_eq!(pruned.coverage_reason, "pruned_window");
+        assert!(
+            pruned
+                .observed_model_counts
+                .iter()
+                .all(|r| r.requests.is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_model_request_batch_covers_all_models_and_keeps_gaps_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("models.db").display()
+        ))
+        .await
+        .unwrap();
+        database.migrate().await.unwrap();
+        assert_batch_counts(&database).await;
+        database.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn postgres_model_request_batch_covers_all_models_and_keeps_gaps_unknown() {
+        let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("isolated PostgreSQL required");
+        let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+        let database = Database::connect(isolated.url()).await.unwrap();
+        database.migrate().await.unwrap();
+        assert_batch_counts(&database).await;
+        database.close().await;
+        isolated.cleanup().await;
+    }
+
+    #[test]
+    fn history_model_counts_reject_equal_totals_with_different_identity_revision_hash() {
+        let tenant_id = Uuid::new_v4();
+        let make = || crate::model::ModelRequestCount {
+            tenant_id,
+            model: "same-model".into(),
+            observed_requests: 2,
+            requests: None,
+        };
+        let expected = vec![make()];
+        let fingerprints = BTreeMap::from([(
+            (tenant_id, "same-model".into()),
+            "exact-source-membership".into(),
+        )]);
+        let mut actual = crate::request_history::NativeModelCountBatch {
+            counts: vec![make()],
+            fingerprints: fingerprints.clone(),
+            unresolved: false,
+        };
+        assert!(history_counts_match(&expected, &fingerprints, &actual));
+        actual.fingerprints.insert(
+            (tenant_id, "same-model".into()),
+            "equal-count-different-revision".into(),
+        );
+        assert!(!history_counts_match(&expected, &fingerprints, &actual));
+        actual.fingerprints = fingerprints.clone();
+        actual.unresolved = true;
+        assert!(!history_counts_match(&expected, &fingerprints, &actual));
+        actual.unresolved = false;
+        actual.counts.clear();
+        assert!(!history_counts_match(&expected, &fingerprints, &actual));
+    }
+}
