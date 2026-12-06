@@ -276,7 +276,24 @@ impl Database {
                 Some(row) => Some(crate::db::history_immutable_outbox::EventDraft::from_row(row)?.prepare(&mut tx).await?),
                 None => None,
             };
+            if self.deferred_operational_events() {
+                let finished = prepared.ok_or_else(conflict)?;
+                let envelope = crate::db::history_immutable_outbox::FrozenOperationalEvents::freeze(
+                    &mut tx, pending_started, finished,
+                )
+                .await?;
+                let queued = sqlx::query("UPDATE proxy_operational_terminals SET finished_event_pending=1, finished_event_envelope_json=$1 WHERE request_id=$2 AND receipt_id=$3 AND finished_event_pending IS NULL")
+                    .bind(envelope)
+                    .bind(claim.request_id.to_string())
+                    .bind(receipt_id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+                if queued.rows_affected() != 1 {
+                    return Err(conflict());
+                }
+            } else {
             crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(&mut tx, pending_started, prepared, terminal.completed_at, terminal.completed_at).await?;
+            }
         }
         tx.commit().await?;
         Ok(PendingProxyOperationalTerminalAck {
