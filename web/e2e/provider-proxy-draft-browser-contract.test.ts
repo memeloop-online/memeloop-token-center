@@ -468,11 +468,10 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
       await details.getByRole('button', { name: chinese ? '技术详情' : 'Technical details', exact: true }).click();
       await details.locator('code').filter({ hasText: firstId }).waitFor();
       const copyAccountId = details.getByRole('button', { name: chinese ? '复制账号 ID' : 'Copy account ID', exact: true });
-      await page.evaluate(expected => {
-        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
-          writeText: async (value: string) => { document.documentElement.dataset.copiedAccountId = String(value === expected); },
-        } });
-      }, firstId);
+      await page.evaluate(`Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { async writeText(value) { document.documentElement.dataset.copiedAccountId = String(value === ${JSON.stringify(firstId)}); } },
+      })`);
       const credentialWrites: string[] = [];
       const observeWrite = (request: import('playwright').Request) => {
         if (request.method() !== 'GET') credentialWrites.push(new URL(request.url()).pathname);
