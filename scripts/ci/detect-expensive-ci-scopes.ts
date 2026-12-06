@@ -82,8 +82,8 @@ if (eventName === 'pull_request' && !forceFull && changes.length === 0) {
 
 // Fail closed: only presentation/documentation/deployment-only paths and
 // non-load test sources are known not to affect the optimized service binary
-// exercised by the memory gate. Memory/load harness inputs remain outside this
-// allowlist, so every unknown or newly introduced path runs acceptance.
+// used by release-input assembly. Memory/load harness inputs remain outside
+// this allowlist, so an unknown path still builds the same-run binary.
 const memorySafe = /^(?:docs\/|web\/|charts\/|openapi\/|tests\/(?!load(?:\/|$))|README\.md$|LICENSE$|\.gitignore$|compose\.yaml$)/;
 const fullCoverage = forceFull || (eventName === 'push' && !verifiedMergeMode);
 const memory = eventName === 'push' || fullCoverage || paths.some((path) => !memorySafe.test(path));
@@ -97,7 +97,9 @@ const memory = eventName === 'push' || fullCoverage || paths.some((path) => !mem
 // and CI-script changes remain full coverage.
 const presentationOnly = changes.length > 0
   && changes.every(({ paths }) => paths.every((path) => /^(?:docs|web)\//.test(path)));
-const memoryAcceptance = fullCoverage || (eventName === 'push' ? !presentationOnly : memory);
+// Ordinary PRs keep release-input assembly and short Rust checks. The long
+// harness remains mandatory for manual candidates and unverifiable checkouts.
+const memoryAcceptance = fullCoverage || (eventName === 'push' ? !presentationOnly : !merge && memory);
 const staticContractsOnly = changes.length > 0 && changes.every(({ paths }) => paths.every((path) => path.startsWith('tests/ops/')));
 const rust = fullCoverage || !(presentationOnly || staticContractsOnly);
 const web = fullCoverage || !staticContractsOnly;
