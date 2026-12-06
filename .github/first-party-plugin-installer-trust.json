@@ -1,0 +1,7 @@
+{
+  "format_version": 1,
+  "status": "ready",
+  "repository": "ghcr.io/memeloop-online/memeloop-token-center-plugin-installer",
+  "digest": "sha256:a55d798afc1aaf9db38283d8e4f75808dccf00cf78b52b1d1badad2705e4b5ca",
+  "source_revision": "48231e8409528d10072d2ca695ea4a2657dc17c7"
+}
