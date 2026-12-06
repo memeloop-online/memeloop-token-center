@@ -59,14 +59,11 @@ pub(in crate::api) fn gateway_router(state: AppState) -> Router<AppState> {
         )
         .route(
             "/v1/responses",
-            get(negotiate_openai_responses_websocket)
-                .post(proxy_openai_responses)
-                .layer(DefaultBodyLimit::max(MAX_RESPONSES_REQUEST_BODY)),
+            get(negotiate_openai_responses_websocket).post(proxy_openai_responses),
         )
         .route(
             "/v1/responses/compact",
-            post(proxy_openai_responses_compact)
-                .layer(DefaultBodyLimit::max(MAX_RESPONSES_REQUEST_BODY)),
+            post(proxy_openai_responses_compact),
         )
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(proxy_openai_chat))

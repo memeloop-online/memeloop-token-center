@@ -1516,6 +1516,7 @@ async fn proxy_with_cancellation_guard(
         model_route_id.ok_or(AppError::internal("proxy_site_3"))?,
     );
     let mut outbound_attempts = 0_usize;
+    let mut preexecution_recovery = routing::PreExecutionRecovery::new(recovery_wait_deadline);
     let mut rejected_models = std::collections::HashSet::new();
     let mut last_dispatch = None;
     let mut candidate_rank = 0_usize;
@@ -1676,6 +1677,8 @@ async fn proxy_with_cancellation_guard(
         active_route.inspect_stream_rejection = !route_candidates.as_slice().is_empty()
             || !deferred_shared_probes.is_empty()
             || independent_probe::TARGET.try_with(|_| ()).is_ok();
+        let additional_attempts_before = preexecution_recovery.additional_attempts();
+        let within_attempt_budget = attempt_budget.terminal_reason(outbound_attempt).is_none();
         let result = attempt_budget
             .send(
                 routing::codex::RESPONSE_ARCHIVE_IDENTITY.scope(
@@ -1692,6 +1695,8 @@ async fn proxy_with_cancellation_guard(
                         &active_route,
                         selected_candidate_rank,
                         outbound_attempt,
+                        &mut preexecution_recovery,
+                        within_attempt_budget,
                     ),
                 ),
                 active_route.wait_for_compaction,
@@ -1809,6 +1814,9 @@ async fn proxy_with_cancellation_guard(
                 | ProxySendError::CandidateUnavailable
                 | ProxySendError::CredentialUnavailable)
         ));
+        outbound_attempts += preexecution_recovery
+            .additional_attempts()
+            .saturating_sub(additional_attempts_before);
         if consumed_outbound_attempt {
             outbound_attempts += 1;
             last_dispatch = Some((active_route.route.account_id, active_route.route.route_id));
@@ -2941,7 +2949,13 @@ async fn execute_component_provider(
             body_consumption,
         );
         IndependentProbeTarget::dispatched(route);
+        let send_observation = proxy_diagnostics::UpstreamSend::start(
+            proxy_diagnostics::Context::for_request(request.request_id),
+            1,
+            1,
+        );
         let response = client.execute(prepared).await?;
+        send_observation.headers_available(response.status().as_u16());
         IndependentProbeTarget::response(response.status());
         Ok::<_, reqwest::Error>(response)
     }
