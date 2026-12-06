@@ -5004,14 +5004,26 @@ async fn codex_streaming_truncated_upstream_ends_with_a_safe_sse_error_frame() {
 
 fn assert_codex_supplier_failure_terminal(rendered: &str) {
     let mut failed = None;
-    for frame in rendered.split("\n\n").filter(|frame| !frame.is_empty()) {
+    let mut saw_done = false;
+    for framed in rendered.split_inclusive("\n\n") {
+        let frame = framed.strip_suffix("\n\n").unwrap_or(framed);
+        if frame.is_empty() {
+            continue;
+        }
         let event = frame.lines().find_map(|line| line.strip_prefix("event: "));
         let data = frame.lines().find_map(|line| line.strip_prefix("data: "));
         let Some(data) = data else {
             assert!(frame.lines().all(|line| line.starts_with(':')));
             continue;
         };
-        assert_ne!(data, "[DONE]");
+        // Responses may retain the upstream framing marker after a failed terminal.
+        assert!(!saw_done, "unexpected data after [DONE]");
+        if data == "[DONE]" {
+            assert!(failed.is_some(), "[DONE] must follow the failure terminal");
+            assert_eq!(framed, "data: [DONE]\n\n");
+            saw_done = true;
+            continue;
+        }
         let payload: serde_json::Value = serde_json::from_str(data).unwrap();
         assert_ne!(event, Some("response.completed"));
         assert_ne!(payload["type"], "response.completed");
@@ -5023,6 +5035,7 @@ fn assert_codex_supplier_failure_terminal(rendered: &str) {
                 "duplicate failure terminal"
             );
         } else {
+            assert!(failed.is_none(), "unexpected data after the failure terminal");
             assert_ne!(event, Some("error"));
             assert_ne!(payload["type"], "error");
             assert_ne!(event, Some("response.incomplete"));
@@ -5058,6 +5071,7 @@ async fn codex_streaming_natural_failure_then_truncation_emits_one_error_termina
         .expect("a post-terminal upstream error must still close the body cleanly");
     let rendered = String::from_utf8(body.to_vec()).unwrap();
     assert_codex_supplier_failure_terminal(&rendered);
+    assert!(!rendered.contains("data: [DONE]"));
 
     accepted.await.unwrap();
     let receipt = cancellation::single_unknown_receipt(&fixture).await;
