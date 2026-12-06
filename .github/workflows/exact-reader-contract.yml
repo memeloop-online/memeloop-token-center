@@ -10,6 +10,7 @@ on:
         required: true
         type: choice
         options:
+          - pr1214-cucumber-70e
           - arc-helm168
           - arc-duration-compat
           - request-events-997
@@ -38,6 +39,48 @@ on:
 permissions:
   contents: read
 jobs:
+  pr1214-cucumber-70e:
+    if: inputs.contract == 'pr1214-cucumber-70e' && inputs.source_revision == '70e49372ae70a02235a63af7250fccb3897bf5e9'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 70e49372ae70a02235a63af7250fccb3897bf5e9
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = 70e49372ae70a02235a63af7250fccb3897bf5e9
+      - uses: ./.github/actions/checkout-plugin-examples
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Prepare original browser and isolated service
+        id: prepare
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --prefix web
+          npm run typecheck --prefix web
+          npm run build --prefix web
+          cd web
+          npx playwright install --with-deps chromium
+          cd ..
+          cargo build --locked --features experimental-plugin-revisions --bin memeloop-token-center
+      - name: Original three Cucumber scenarios
+        id: cucumber
+        working-directory: web
+        env:
+          MTC_E2E_BINARY: ${{ github.workspace }}/target/debug/memeloop-token-center
+        run: |
+          set -o pipefail
+          npm run test:e2e -- --name '^(管理员维护统一上游、路由、凭据和计费|下游凭据只读查看自己的请求和统计|实时请求流跨越回看窗口后按双游标无损重连)$' 2>&1 | tee "$RUNNER_TEMP/pr1214-cucumber.log"
+          grep -E '^3 scenarios? \(3 passed\)' "$RUNNER_TEMP/pr1214-cucumber.log"
   arc-duration-compat:
     if: github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/master' && inputs.contract == 'arc-duration-compat' && inputs.source_revision == '001fd63a90979e737fa86973fb9fcd6017b46f24'
     runs-on: k3s-staging-runner
