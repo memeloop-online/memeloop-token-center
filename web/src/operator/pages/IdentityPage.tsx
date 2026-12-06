@@ -3,14 +3,63 @@ import { Tab, TabList } from '../../design-system';
 import { useI18n } from '../../i18n';
 import { useConfirmDialog } from '../../useConfirmDialog';
 import { useGuardedNavigation, useNavigationGuard } from '../../app/NavigationGuard';
+import { serviceCredentialScopeGroups, supportedServiceCredentialScopes } from '../serviceCredentialScopes';
 import { identityCopy } from '../identityCopy';
 import './identityWorkspace.css';
 
 export type IdentityTab = 'tenants' | 'service-credentials';
 
-export function IdentityPage({ tab, onNavigate, children }: {
+export interface CurrentSessionDetails {
+  displayName: string;
+  groups: readonly string[] | null;
+  roles: readonly string[] | null;
+  scopes: readonly string[] | null;
+}
+
+function SessionValues({ values, empty, unavailable }: {
+  values: readonly string[] | null;
+  empty: string;
+  unavailable: string;
+}) {
+  if (values === null) return <span className="muted">{unavailable}</span>;
+  if (values.length === 0) return <span className="muted">{empty}</span>;
+  return <ul>{[...new Set(values)].map((value) => <li key={value}>{value}</li>)}</ul>;
+}
+
+function SessionDetails({ session, headingId, locale }: {
+  session: CurrentSessionDetails;
+  headingId: string;
+  locale: string;
+}) {
+  const copy = identityCopy(locale);
+  const zh = locale.startsWith('zh');
+  const granted = new Set(session.scopes);
+  const otherScopes = [...granted].filter(scope => !supportedServiceCredentialScopes.has(scope));
+  return <section className="mtc-data-surface identity-session-details" aria-labelledby={headingId}>
+    <h3 id={headingId}>{copy.sessionTitle}</h3>
+    <dl>
+      <dt>{copy.displayName}</dt><dd>{session.displayName}</dd>
+      <dt>{copy.groups}</dt><dd><SessionValues values={session.groups} empty={copy.groupsEmpty} unavailable={copy.providerUnspecified} /></dd>
+      <dt>{copy.roles}</dt><dd><SessionValues values={session.roles} empty={copy.rolesEmpty} unavailable={copy.providerUnspecified} /></dd>
+      <dt>{copy.scopes}</dt><dd>
+        {granted.size === 0
+          ? <SessionValues values={session.scopes} empty={copy.scopesEmpty} unavailable={copy.scopesUnavailable} />
+          : <ul>{serviceCredentialScopeGroups.map((group) => {
+            const scopes = group.scopes.filter(scope => granted.has(scope.value));
+            return scopes.length > 0 && <li key={group.id}>
+              <h4>{zh ? group.title : group.titleEn}</h4>
+              <ul>{scopes.map((scope) => <li key={scope.value}>{zh ? scope.label : scope.labelEn}</li>)}</ul>
+            </li>;
+          })}{otherScopes.length > 0 && <li><h4>{copy.otherScopes}</h4><ul>{otherScopes.map(scope => <li key={scope}>{scope}</li>)}</ul></li>}</ul>}
+      </dd>
+    </dl>
+  </section>;
+}
+
+export function IdentityPage({ tab, onNavigate, session, children }: {
   tab: IdentityTab;
   onNavigate: (tab: IdentityTab) => void;
+  session?: CurrentSessionDetails;
   children: ReactNode;
 }) {
   const { locale } = useI18n();
@@ -50,6 +99,7 @@ export function IdentityPage({ tab, onNavigate, children }: {
   return <section ref={workspace} className="identity-workspace" aria-label={copy.title} onFocusCapture={trackDraft} onPointerDownCapture={trackDraft} onKeyDownCapture={trackDraft}>
     {confirmationDialog}
     <header className="panel-title"><div><h2>{copy.title}</h2><p className="muted">{copy.description}</p></div></header>
+    {session && <SessionDetails session={session} headingId={`${prefix}-session`} locale={locale} />}
     <TabList selectedValue={tab} aria-label={copy.title} onTabSelect={(_, data) => {
       const next = data.value;
       if (next !== tab && (next === 'tenants' || next === 'service-credentials')) void navigate(() => onNavigate(next));

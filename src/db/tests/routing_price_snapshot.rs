@@ -316,6 +316,10 @@ async fn optional_output_actual_usage_preserves_other_holds_budgets_and_once_fin
     let database = Database::connect(&database_url).await.unwrap();
     database.migrate().await.unwrap();
     let recovered_database = Database::connect(&database_url).await.unwrap();
+    recovered_database
+        .verify_startup_capabilities(crate::db::capability::CapabilityRole::Gateway)
+        .await
+        .unwrap();
     for (balance, budget) in [(20_000, None), (9_000, None), (20_000, Some(9_000))] {
         for cancelled in [false, true] {
             optional_output_financial_contract(
@@ -762,6 +766,10 @@ async fn postgres_same_amount_failover_replaces_price_snapshot_not_admission() {
         }
     }
     let recovered_database = Database::connect_with_max(isolated.as_str(), 4)
+        .await
+        .unwrap();
+    recovered_database
+        .verify_startup_capabilities(crate::db::capability::CapabilityRole::Gateway)
         .await
         .unwrap();
     for (balance, budget) in [(20_000, None), (9_000, None), (20_000, Some(9_000))] {

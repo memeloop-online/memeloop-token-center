@@ -120,6 +120,59 @@ pub(in crate::api::proxy) async fn with_failed_probe_preparation<F: std::future:
     FAIL_PROBE_PREPARATION.scope(true, future).await
 }
 
+#[cfg(test)]
+tokio::task_local! { static NATIVE_KIMI_MOCK_TARGET: String; }
+
+#[cfg(test)]
+pub(in crate::api::proxy) async fn with_native_kimi_mock_target<F: std::future::Future>(
+    target: String,
+    future: F,
+) -> F::Output {
+    NATIVE_KIMI_MOCK_TARGET.scope(target, future).await
+}
+
+#[cfg(test)]
+pub(in crate::api::proxy) async fn with_direct_deepseek_mock_target<F: std::future::Future>(
+    target: String,
+    future: F,
+) -> F::Output {
+    let url = url::Url::parse(&target).unwrap();
+    assert!(
+        url.host_str()
+            .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback())
+    );
+    NATIVE_KIMI_MOCK_TARGET.scope(target, future).await
+}
+
+#[cfg(test)]
+fn declared_deepseek_url(route: &PreparedProxyRoute) -> Option<url::Url> {
+    let url = url::Url::parse(&network::upstream_api_url(
+        &route.route.base_url,
+        route.upstream_path,
+    ))
+    .ok()?;
+    super::capacity::SupplierAdmissionAuthority::from_urls(
+        &route.route.driver,
+        route.route.credential.auth_kind(),
+        &url,
+        &url,
+    )?;
+    Some(url)
+}
+
+fn transport_base_url(route: &PreparedProxyRoute) -> String {
+    #[cfg(test)]
+    if ((route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
+        && route.route.base_url == crate::oauth::managed::kimi::BASE_URL)
+        || declared_deepseek_url(route).is_some())
+        && let Ok(target) = NATIVE_KIMI_MOCK_TARGET.try_with(Clone::clone)
+    {
+        return target;
+    }
+    route.route.base_url.clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_reqwest_proxy_route_once(
     state: &AppState,
@@ -161,7 +214,7 @@ async fn send_reqwest_proxy_route_once(
             }
             network::client_for_config_url_no_retry(
                 &crate::http_settings::inference(&state.http),
-                &route.route.base_url,
+                &transport_base_url(route),
                 &route.route.config,
                 transport_credential.proxy(),
                 state.config.allow_oauth_loopback,
@@ -198,7 +251,7 @@ where
         stage = "sse_framing_policy_snapshot",
         "upstream SSE framing policy frozen"
     );
-    let outbound_base_url = route.route.base_url.clone();
+    let outbound_base_url = transport_base_url(route);
     let outbound_http = match preparation.await {
         Ok(client) => client,
         Err(error) => {
@@ -294,36 +347,50 @@ where
             "upstream send failed before response headers"
         );
     };
-    let upstream_result = async {
-        let (client, request) = request.build_split();
-        let mut request = request?;
-        request_body.attach(&mut request);
-        egress_recorder = super::codex::egress::AttemptRecorder::begin_http(
-            state,
-            &route.route,
-            request_id,
-            outbound_attempt,
-            selected,
-            request_body,
-        );
-        IndependentProbeTarget::dispatched(&route.route);
-        let account_bearer =
-            super::oauth_rejection::uses_account_bearer(request.headers(), &route.route.credential);
-        let response = client.execute(request).await.inspect_err(|error| {
-            observe_error(Some(error));
-        })?;
-        super::oauth_rejection::observe(
-            state,
-            route.route.account_id,
-            route.route.credential_generation,
-            response.status(),
-            account_bearer,
-        )
-        .await;
-        IndependentProbeTarget::response(response.status());
-        Ok(response)
+    let (client, prepared) = request.build_split();
+    let upstream_result = match prepared {
+        Err(error) => Err(error),
+        Ok(mut request) => {
+            request_body.attach(&mut request);
+            egress_recorder = super::codex::egress::AttemptRecorder::begin_http(
+                state,
+                &route.route,
+                request_id,
+                outbound_attempt,
+                selected,
+                request_body,
+            );
+            IndependentProbeTarget::dispatched(&route.route);
+            let account_bearer = super::oauth_rejection::uses_account_bearer(
+                request.headers(),
+                &route.route.credential,
+            );
+            let send_observation = proxy_diagnostics::UpstreamSend::start(
+                proxy_diagnostics::Context::for_request(request_id),
+                outbound_attempt,
+                1,
+            );
+            match client.execute(request).await {
+                Err(error) => {
+                    observe_error(Some(&error));
+                    Err(error)
+                }
+                Ok(response) => {
+                    send_observation.headers_available(response.status().as_u16());
+                    super::oauth_rejection::observe(
+                        state,
+                        route.route.account_id,
+                        route.route.credential_generation,
+                        response.status(),
+                        account_bearer,
+                    )
+                    .await;
+                    IndependentProbeTarget::response(response.status());
+                    Ok(response)
+                }
+            }
+        }
     }
-    .await
     .map_err(classify_reqwest_send_error);
     state.metrics.observe_upstream(
         &route.route.driver,
@@ -333,6 +400,31 @@ where
     );
     match upstream_result {
         Ok(response) => {
+            let sent = url::Url::parse(&network::upstream_api_url(
+                &transport_base_url(route),
+                route.upstream_path,
+            ))
+            .ok();
+            let admission_authority = sent.as_ref().and_then(|sent| {
+                #[cfg(test)]
+                if NATIVE_KIMI_MOCK_TARGET.try_with(|_| ()).is_ok()
+                    && sent == response.url()
+                    && let Some(declared) = declared_deepseek_url(route)
+                {
+                    return super::capacity::SupplierAdmissionAuthority::from_urls(
+                        &route.route.driver,
+                        route.route.credential.auth_kind(),
+                        &declared,
+                        &declared,
+                    );
+                }
+                super::capacity::SupplierAdmissionAuthority::from_urls(
+                    &route.route.driver,
+                    route.route.credential.auth_kind(),
+                    sent,
+                    response.url(),
+                )
+            });
             let (response, egress_selection) = super::codex::egress::observe_response(
                 UpstreamResponse::Reqwest(response),
                 egress_recorder,
@@ -385,6 +477,7 @@ where
                 response
             };
             Ok(ProxyRouteResponse {
+                admission_authority,
                 codex_transient_bad_request: false,
                 preoutput_quota,
                 egress_selection,
@@ -1332,6 +1425,121 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn real_route_execute_observes_error_headers_and_disconnect_without_headers() {
+        use std::sync::{Arc, Mutex};
+        use tracing::instrument::WithSubscriber as _;
+        #[derive(Clone)]
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (state, _directory) = crate::api::tests::test_state().await;
+        for headers_arrive in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut input = [0u8; 4096];
+                let _ = socket.read(&mut input).await.unwrap();
+                if headers_arrive {
+                    socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                }
+            });
+            let request_id = Uuid::now_v7();
+            let account_id = Uuid::now_v7();
+            let route = PreparedProxyRoute {
+                request_workspace: None,
+                inspect_stream_rejection: false,
+                route: ResolvedUpstream {
+                    route_id: Uuid::now_v7(),
+                    account_id,
+                    transport_revision: 42,
+                    credential_generation: 7,
+                    driver: "http-json".into(),
+                    base_url: "http://unused.invalid".into(),
+                    config: json!({"timeout_seconds": 1}),
+                    upstream_model: "preparation-test".into(),
+                    credential: UpstreamCredential::None,
+                },
+                forwarded_body: Bytes::from_static(b"{}"),
+                component_input_bytes: 0,
+                upstream_stream: false,
+                codex: None,
+                component_request: None,
+                responses_chat: None,
+                upstream_path: "/v1/chat/completions",
+                wait_for_compaction: false,
+                compact_v2_bridge: false,
+                wrap_compact_as_sse: false,
+                responses_anthropic: None,
+            };
+
+            let mut route = route;
+            route.route.base_url = format!("http://{address}");
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let sink = Writer(captured.clone());
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .without_time()
+                .with_writer(move || sink.clone())
+                .finish();
+            let context = proxy_diagnostics::Context::new();
+            let result = proxy_diagnostics::CONTEXT
+                .scope(
+                    context,
+                    send_reqwest_proxy_route_with_preparation(
+                        &state,
+                        &HeaderMap::new(),
+                        Protocol::OpenAiChat,
+                        request_id,
+                        &route,
+                        3,
+                        None,
+                        async { Ok(reqwest::Client::new()) },
+                    ),
+                )
+                .with_subscriber(subscriber)
+                .await;
+            server.await.unwrap();
+            if headers_arrive {
+                assert!(result.is_ok());
+            } else {
+                assert!(result.is_err());
+            }
+            let bytes = captured.lock().unwrap();
+            let events: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|event| event["fields"]["message"] == "proxy upstream execute observation")
+                .collect();
+            assert_eq!(events.len(), if headers_arrive { 2 } else { 1 });
+            assert_eq!(events[0]["fields"]["phase"], "send_started");
+            for event in &events {
+                assert_eq!(event["fields"]["request_id"], request_id.to_string());
+                assert_eq!(event["fields"]["outbound_attempt"], 3);
+                assert_eq!(event["fields"]["connect_attempt"], 1);
+                assert!(!event.to_string().contains(&address.to_string()));
+            }
+            if headers_arrive {
+                assert_eq!(events[1]["fields"]["phase"], "headers_available");
+                assert_eq!(events[1]["fields"]["status"], 503);
+                assert!(
+                    events[1]["fields"]["elapsed_ms"].as_u64().unwrap()
+                        >= events[0]["fields"]["elapsed_ms"].as_u64().unwrap()
+                );
+            }
+        }
+    }
+
     async fn assert_preparation_failure_has_one_terminal_writer(drain_before_terminal: bool) {
         let (state, _directory) = crate::api::tests::test_state().await;
         let request_id = Uuid::now_v7();
@@ -1442,9 +1650,10 @@ mod tests {
         assert_eq!(diagnostic.transport_revision, 42);
         assert_eq!(diagnostic.failure_kind, "preparation");
         assert_eq!(diagnostic.failure_stage, "destination_rejected");
+        // The queue accepts both the diagnostic and the terminal probe completion.
         assert!(
             state.routing_persistence.render_routing().contains(
-                "memeloop_token_center_routing_persistence_total{outcome=\"accepted\"} 1\n"
+                "memeloop_token_center_routing_persistence_total{outcome=\"accepted\"} 2\n"
             )
         );
         pool.close().await;

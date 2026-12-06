@@ -237,6 +237,7 @@ impl ClickHouse {
 
     /// Maintenance proof lookup by the entire physical identity. Unlike public
     /// request lookup this includes events and cannot conflate source variants.
+    #[cfg(test)]
     pub(crate) async fn baseline_snapshot(
         &self,
         identity: &super::HistoryIdentity,

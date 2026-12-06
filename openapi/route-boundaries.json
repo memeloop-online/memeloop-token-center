@@ -56,7 +56,7 @@
       "exposure": "private-only",
       "authentication": "shell is static; human API calls require a service credential or scoped operator browser session",
       "in_openapi": false,
-      "exact_paths": ["/", "/operator"]
+      "exact_paths": ["/", "/operator", "/{operator_slug}"]
     },
     {
       "name": "transport-proxy-self-access",

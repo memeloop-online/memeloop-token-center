@@ -385,6 +385,7 @@ pub(super) async fn source_archive_envelope_in_transaction(
     Ok((history_identity, envelope))
 }
 
+#[cfg(test)]
 pub(super) async fn capture_event_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     event_id: &str,
@@ -430,7 +431,7 @@ async fn capture_event_envelope_in_transaction(
         (None, None, Value::Null)
     };
     let envelope = serde_json::json!({"originals":{"event":original_event},"version":1,"source":"event","revision":revision,"request_id":identity.request_id,"tenant_id":identity.tenant_id,"key_id":identity.key_id,"created_at":identity.created_at,"payload":payload,"read_model":null,"statistics":null,"filter_cost_micros":null,"archive_identity":archive_identity});
-    insert_envelope_in_transaction(transaction, &identity, revision, &envelope).await?;
+    insert_envelope_in_transaction(transaction, identity, revision, &envelope).await?;
     Ok(())
 }
 
@@ -634,21 +635,6 @@ impl Database {
 
     /// Materialize stable archive metadata after SQL snapshot capture. This
     /// shared path keeps baseline and ordinary delivery byte/hash compatible.
-    pub(crate) async fn history_materialize_envelope(
-        &self,
-        envelope: &Value,
-        identity: crate::request_history::HistoryIdentity,
-        revision: i64,
-    ) -> Result<crate::request_history::HistorySnapshot, crate::request_history::HistoryError> {
-        self.history_materialize_envelope_with_batch(
-            envelope,
-            identity,
-            revision,
-            &mut SummaryBatch::default(),
-        )
-        .await
-    }
-
     pub(crate) async fn history_materialize_envelope_with_batch(
         &self,
         envelope: &Value,
@@ -741,6 +727,7 @@ impl Database {
     /// Transfer a bounded journal page to immutable envelopes while locking the
     /// existing revision fence. Source triggers cannot commit a newer revision
     /// halfway through this SQL-only capture.
+    #[cfg(test)]
     pub(crate) async fn history_capture_pending(&self, page_size: i64) -> Result<(), AppError> {
         self.history_capture_pending_scoped(page_size, None, None)
             .await
@@ -879,6 +866,7 @@ impl Database {
 
     /// Resolve immutable object identities only after the producer committed.
     /// Once resolved, delivery bytes are frozen for retries and exact ACK.
+    #[cfg(test)]
     pub(crate) async fn history_immutable_pending(
         &self,
         page_size: i64,

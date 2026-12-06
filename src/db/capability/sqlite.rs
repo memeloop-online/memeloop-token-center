@@ -1,5 +1,8 @@
 //! SQLite runtime verification uses its own ledger and catalog, never PG roles.
-use crate::db::{Database, DatabaseBackend, migrations::SQLITE_MIGRATIONS};
+use crate::db::{
+    Database, DatabaseBackend,
+    migrations::{SQLITE_MIGRATIONS, forward_114},
+};
 use sqlx::Row;
 
 impl Database {
@@ -20,6 +23,19 @@ impl Database {
             .fetch_all(&mut *tx)
             .await?;
         let rows = super::sql_schema_rows(rows)?;
+        // The released #458 contract permits this exact forward replay after 116.
+        // It is not a registered migration: require both its ledger identity and DDL.
+        let mut canonical_rows = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.try_get::<i64, _>("version")? == forward_114::VERSION
+                && row.try_get::<String, _>("name")? == forward_114::NAME
+            {
+                verify_forward_114(&mut tx).await?;
+                continue;
+            }
+            canonical_rows.push(row);
+        }
+        let rows = canonical_rows;
         let last = rows
             .last()
             .map(|r| r.try_get::<i64, _>("version"))
@@ -204,6 +220,11 @@ impl Database {
                 "operator_browser_sessions",
                 include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
             ),
+            (
+                172,
+                "operator_human_grants",
+                include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
+            ),
         ] {
             if last.is_some_and(|v| v >= version) {
                 let actual: Option<String> = sqlx::query_scalar(
@@ -224,7 +245,9 @@ impl Database {
         self.install_schema_track(if last == Some(166) {
             super::SchemaTrack::Linear166
         } else {
-            if last == Some(171) {
+            if last == Some(172) {
+                super::SchemaTrack::Linear172
+            } else if last == Some(171) {
                 super::SchemaTrack::Linear171
             } else if last == Some(170) {
                 super::SchemaTrack::Linear170
@@ -240,9 +263,121 @@ impl Database {
     }
 }
 
+async fn verify_forward_114(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result<(), sqlx::Error> {
+    let statements: Vec<_> = forward_114::SQL
+        .split(';')
+        .map(str::trim)
+        .filter(|sql| !sql.is_empty())
+        .collect();
+    for ((kind, name), expected) in [
+        ("table", "ledger_resource_route_switches"),
+        ("index", "ledger_resource_route_switches_tenant_created_idx"),
+    ]
+    .into_iter()
+    .zip(statements)
+    {
+        let actual: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type=$1 AND name=$2 AND tbl_name='ledger_resource_route_switches'",
+        )
+        .bind(kind)
+        .bind(name)
+        .fetch_optional(&mut **tx)
+        .await?;
+        // sqlite_master preserves the released CREATE statements without their
+        // terminal semicolons. Keep string literals and constraints byte-exact.
+        if actual.as_deref().map(str::trim) != Some(expected) {
+            return Err(sqlx::Error::Protocol(
+                "SQLite forward migration 114 structure differs".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::db::Database;
+    #[tokio::test]
+    async fn sqlite_runtime_accepts_only_exact_optional_historical_114() {
+        use crate::db::migrations::forward_114;
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("forward-114-runtime.db").display()
+        );
+        // Run the alternating DDL and catalog checks on one SQLite connection.
+        let db = Database::connect_with_max(&url, 1).await.unwrap();
+        db.migrate().await.unwrap();
+        sqlx::query("INSERT INTO schema_migrations (version,name,applied_at) VALUES ($1,$2,0)")
+            .bind(forward_114::VERSION)
+            .bind(forward_114::NAME)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            db.verify_sqlite_runtime().await.is_err(),
+            "a name alone is not DDL proof"
+        );
+        sqlx::raw_sql(forward_114::SQL)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.verify_sqlite_runtime().await.unwrap());
+        sqlx::query("DROP INDEX ledger_resource_route_switches_tenant_created_idx")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.verify_sqlite_runtime().await.is_err());
+        sqlx::query("CREATE INDEX ledger_resource_route_switches_tenant_created_idx ON ledger_resource_route_switches(tenant_id,created_at,operation_id)")
+            .execute(&db.pool).await.unwrap();
+        assert!(
+            db.verify_sqlite_runtime().await.is_err(),
+            "index direction is part of the contract"
+        );
+        sqlx::query("DROP TABLE ledger_resource_route_switches")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(forward_114::SQL)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE ledger_resource_route_switches DROP COLUMN actor_service_id")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            db.verify_sqlite_runtime().await.is_err(),
+            "table shape is part of the contract"
+        );
+        sqlx::query("DROP TABLE ledger_resource_route_switches")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(forward_114::SQL)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE schema_migrations SET name='unrecognized historical migration' WHERE version=114")
+            .execute(&db.pool).await.unwrap();
+        assert!(db.verify_sqlite_runtime().await.is_err());
+        sqlx::query("UPDATE schema_migrations SET version=142,name=$1 WHERE version=114")
+            .bind(forward_114::NAME)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.verify_sqlite_runtime().await.is_err());
+        sqlx::query("DELETE FROM schema_migrations WHERE version=142")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM schema_migrations WHERE version=165")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.verify_sqlite_runtime().await.is_err());
+    }
+
     #[tokio::test]
     async fn sqlite_upgrade_rejects_missing_preexisting_marker_index() {
         let directory = tempfile::tempdir().unwrap();
@@ -251,39 +386,35 @@ mod tests {
             directory.path().join("upgrade.db").display()
         );
         let db = Database::connect(&url).await.unwrap();
-        db.migrate().await.unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN read_model_version")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN activation_epoch")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN chunk_count")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN manifest_hash")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN sources_complete")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN parity_json")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE request_history_baseline_runs DROP COLUMN target_identity")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM schema_migrations WHERE version=165")
-            .execute(&db.pool)
-            .await
-            .unwrap();
+        // Build the actual prior prefix: removing only v165 from a modern
+        // catalog leaves a broken ledger and never reaches the index check.
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query(
+            "CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        crate::db::migrations::apply_migration_range(
+            &mut tx,
+            crate::db::migrations::SQLITE_MIGRATIONS,
+            i64::MIN,
+            164,
+        )
+        .await
+        .unwrap();
+        // migrate() also establishes this v1 compatibility index outside the
+        // SQL registry. The empty fixture needs no routing-grant backfill.
+        sqlx::query(
+            "CREATE UNIQUE INDEX upstream_accounts_oauth_session_idx ON upstream_accounts (oauth_session_id) WHERE oauth_session_id IS NOT NULL",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        db.close().await;
+        // Reopen the prior prefix before introducing the specific catalog drift.
+        let db = Database::connect(&url).await.unwrap();
         sqlx::query("DROP INDEX request_records_started_pending")
             .execute(&db.pool)
             .await
@@ -291,9 +422,10 @@ mod tests {
         db.close().await;
         let old = Database::connect(&url).await.unwrap();
         assert!(old.legacy163_mode().is_err());
+        let error = old.migrate().await.unwrap_err();
         assert!(
-            old.migrate().await.is_err(),
-            "upgrade cannot authorize drifted prior schema"
+            matches!(error, sqlx::Error::Protocol(ref message) if message == "SQLite runtime started index differs"),
+            "upgrade must reject the missing started index: {error}"
         );
         assert!(old.legacy163_mode().is_err());
         old.close().await;

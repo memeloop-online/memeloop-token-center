@@ -7,7 +7,17 @@ import type { TenantView } from '../../types';
 
 type ScopeStatus = { kind: 'authenticating' | 'ready' | 'disconnected' }
   | { kind: 'failed' | 'unavailable'; message: string };
-type SessionDisplay = { displayName: string; authorizationScope: 'global' | 'tenant' };
+type SessionDisplay = {
+  displayName: string;
+  authorizationScope: 'global' | 'tenant';
+  scopes: readonly string[] | null;
+  groups: readonly string[] | null;
+  roles: readonly string[] | null;
+};
+
+function sessionList(value: unknown): readonly string[] | null {
+  return Array.isArray(value) && value.every((entry: unknown) => typeof entry === 'string') ? value : null;
+}
 
 interface ScopeState {
   /** Instance-owned in-memory key; never sent to the server. */
@@ -34,9 +44,12 @@ async function readSession(signal: AbortSignal): Promise<{ sessionEpoch: string;
   const sessionEpoch = value.session_epoch;
   const displayName = 'display_name' in value ? value.display_name : undefined;
   const authorizationScope = 'authorization_scope' in value ? value.authorization_scope : undefined;
+  const scopes = sessionList('scopes' in value ? value.scopes : null);
+  const groups = sessionList('groups' in value ? value.groups : null);
+  const roles = sessionList('roles' in value ? value.roles : null);
   const sessionDisplay = typeof displayName === 'string' && displayName.trim()
     && (authorizationScope === 'global' || authorizationScope === 'tenant')
-    ? { displayName, authorizationScope } satisfies SessionDisplay : undefined;
+    ? { displayName, authorizationScope, scopes, groups, roles } satisfies SessionDisplay : undefined;
   return { sessionEpoch, sessionDisplay };
 }
 

@@ -142,6 +142,7 @@ fn sanitizer_preserves_client_recovery_codes_and_original_provider_details() {
         "bio_policy",
         "server_is_overloaded",
         "slow_down",
+        "server_overloaded",
         "rate_limit_exceeded",
     ] {
         for event_type in ["response.failed", "response.error", "error"] {
@@ -172,36 +173,74 @@ fn sanitizer_preserves_client_recovery_codes_and_original_provider_details() {
             let payload: Value = serde_json::from_slice(&data.unwrap()).unwrap();
             assert_eq!(payload["type"], "response.failed");
             assert_eq!(payload["response"]["status"], "failed");
-            assert_eq!(payload["response"]["error"]["code"], code);
+            assert_eq!(
+                payload["response"]["error"]["code"],
+                crate::supplier_error::SafeReason::from_code(code)
+                    .unwrap()
+                    .client_code()
+            );
             assert!(payload.pointer("/response/id").is_none());
             let text = String::from_utf8(output).unwrap();
-            assert!(text.contains("secret-token"));
-            assert!(text.contains("Authorization"));
-            assert_eq!(payload["response"]["error"]["mtc_provider_details"], event);
+            assert!(!text.contains("secret-token"));
+            assert!(!text.contains("provider-secret"));
+            assert!(text.contains("secret-param"));
+            assert_eq!(payload["response"]["error"]["mtc_provider_code"], code);
+            let mut expected = event.clone();
+            let error = if event_type == "error" {
+                &mut expected["error"]
+            } else {
+                &mut expected["response"]["error"]
+            };
+            error.as_object_mut().unwrap().remove("token");
+            error["message"] = serde_json::json!("Authorization: Bearer [redacted]");
+            error["type"] = serde_json::json!("[redacted]-type");
+            assert_eq!(
+                payload["response"]["error"]["mtc_provider_details"],
+                expected
+            );
         }
     }
 }
 
 #[test]
-fn sanitizer_does_not_copy_unknown_or_malformed_provider_codes() {
+fn sanitizer_preserves_unknown_codes_but_redacts_credentials_from_details() {
     for code in [
-        serde_json::json!("secret_token"),
-        serde_json::json!("context_length_exceeded_secret"),
+        serde_json::json!("future_provider_code"),
+        serde_json::json!("context_length_exceeded_extension"),
         serde_json::json!("CONTEXT_LENGTH_EXCEEDED"),
-        serde_json::json!({"context_length_exceeded": "secret"}),
+        serde_json::json!({"future_code": "ordinary extension"}),
         Value::Null,
     ] {
         let event = serde_json::json!({
             "type": "response.failed",
-            "response": {"error": {"code": code, "message": "provider-secret"}},
+            "response": {"error": {
+                "code": code, "message": "ordinary provider explanation synthetic-credential",
+                "token": "synthetic-credential", "extension": "echo synthetic-credential"
+            }},
         });
+        let original = event.clone();
         let mut sanitizer = ResponsesStreamingSanitizer::default();
         let output = sanitizer
             .push(format!("data: {event}\n\n").as_bytes())
             .unwrap();
         let text = String::from_utf8(output.to_vec()).unwrap();
-        assert!(text.contains("\"code\":\"upstream_rejected\""));
-        assert!(!text.contains("secret"));
+        let data = text
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let projected: Value = serde_json::from_str(data).unwrap();
+        let error = &projected["response"]["error"];
+        assert_eq!(error["code"], code.as_str().unwrap_or("upstream_rejected"));
+        assert_eq!(error["message"], "ordinary provider explanation [redacted]");
+        let details = &error["mtc_provider_details"]["response"]["error"];
+        assert_eq!(details["code"], code);
+        assert_eq!(details["extension"], "echo [redacted]");
+        assert!(details.get("token").is_none());
+        assert!(!text.contains("synthetic-credential"));
+        if code.is_string() {
+            assert_eq!(error["mtc_provider_code"], code);
+        }
+        assert_eq!(event, original);
     }
 }
 
@@ -217,18 +256,40 @@ fn real_policy_rejection_after_progress_remains_a_terminal_client_policy_error()
         "event: error\n",
         "data: {\"type\":\"error\",\"error\":{\"code\":\"misalignment_policy_violation\",",
         "\"type\":\"invalid_request_error\",\"message\":\"This request was blocked by our safety systems. Reason: Potentially unintended activity.\",",
-        "\"misalignment\":{\"private\":\"provider-secret\"}}}\n\n",
+        "\"misalignment\":{\"detail\":\"provider explanation\",\"token\":\"provider-credential-canary\",\"echo\":\"echo provider-credential-canary\"}}}\n\n",
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"post-terminal-secret\"}\n\n"
     );
     let mut sanitizer = ResponsesStreamingSanitizer::default();
     let mut output = sanitizer.push(input.as_bytes()).unwrap().to_vec();
     output.extend_from_slice(&sanitizer.finish().unwrap());
     let text = String::from_utf8(output).unwrap();
-    assert_eq!(text.matches("\"type\":\"response.failed\"").count(), 1);
-    assert!(text.contains("\"code\":\"misalignment_policy_violation\""));
-    assert!(!text.contains("\"code\":\"upstream_rejected\""));
-    assert!(!text.contains("secret"));
-    assert!(!text.contains("\"misalignment\":"));
+    let mut failures = text
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("event: response.failed\ndata: "));
+    let failure: Value = serde_json::from_str(failures.next().expect("failed SSE event")).unwrap();
+    assert!(failures.next().is_none());
+    assert_eq!(text.matches("event: response.failed").count(), 1);
+    assert_eq!(failure["type"], "response.failed");
+    assert_eq!(failure["response"]["status"], "failed");
+    let error = &failure["response"]["error"];
+    assert_eq!(error["code"], "misalignment_policy_violation");
+    assert_eq!(
+        error["message"],
+        "This request was blocked by our safety systems. Reason: Potentially unintended activity."
+    );
+    let details = &error["mtc_provider_details"]["error"]["misalignment"];
+    assert_eq!(details["detail"], "provider explanation");
+    assert_eq!(details["echo"], "echo [redacted]");
+    assert!(details.get("token").is_none());
+    for forbidden in [
+        "upstream_rejected",
+        "provider-credential-canary",
+        "post-terminal-secret",
+        "response.completed",
+        "[DONE]",
+    ] {
+        assert!(!text.contains(forbidden));
+    }
 }
 
 #[test]

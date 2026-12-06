@@ -1,5 +1,22 @@
 use super::Database;
 
+/// A second runtime over an already migrated fixture must verify its own track.
+/// Do not share the migrating runtime's in-memory capability receipt.
+pub(crate) async fn connect_verified_projection_worker(
+    database_url: &str,
+    maximum_connections: u32,
+) -> Database {
+    let database = Database::connect_with_max(database_url, maximum_connections)
+        .await
+        .unwrap();
+    database
+        .verify_startup_capabilities(super::capability::CapabilityRole::Worker)
+        .await
+        .unwrap()
+        .expect("projection worker fixture requires an existing migrated PostgreSQL schema");
+    database
+}
+
 pub(crate) struct PostgresTestDatabase {
     administrative: Database,
     name: String,

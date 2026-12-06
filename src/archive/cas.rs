@@ -107,19 +107,10 @@ impl ArchiveStore {
         tenant_id: Uuid,
         staged: &StagedArchiveObject,
     ) -> Result<CasArchiveObject, AppError> {
-        if super::routing::split(&staged.object_locator)?.is_some() {
-            return Err(AppError::storage("archive_staging_backend_mismatch"));
-        }
-        let compressed = staged.object_locator.ends_with(super::compressed::SUFFIX);
-        let key = path::tenant_cas_location(tenant_id, &staged.blake3_digest, compressed)?;
-        // Promotion follows the durable staged identity, never the current
-        // default for new CAS writes. Cross-backend copy is not promotion.
-        let locator = match super::routing::split_staging(&staged.object_locator)? {
-            Some((identity, _)) => format!("{}{identity}/{key}", super::routing::PREFIX),
-            None => key,
-        };
+        let object = self.staged_cas_reference(tenant_id, staged)?;
+        let locator = &object.object_locator;
         let (store, source) = self.resolve(&staged.object_locator)?;
-        let (_, destination) = self.resolve(&locator)?;
+        let (_, destination) = self.resolve(locator)?;
 
         self.verify_exact_object(
             &staged.object_locator,
@@ -129,7 +120,7 @@ impl ArchiveStore {
         .await?;
         // Decoded size is not the encoded copy size, so leave bytes unknown.
         let mut observation = self
-            .write_context(&locator)
+            .write_context(locator)
             .start(super::write_observation::Operation::Copy, None);
         let result = store.copy_if_not_exists(&source, &destination).await;
         observation.result(&result);
@@ -138,8 +129,26 @@ impl ArchiveStore {
             Err(error) => return Err(error.into()),
         }
 
-        self.verify_exact_object(&locator, staged.size_bytes, &staged.blake3_digest)
+        self.verify_exact_object(locator, staged.size_bytes, &staged.blake3_digest)
             .await?;
+        Ok(object)
+    }
+
+    /// Expected destination only: callers must verify contents before handoff.
+    pub(crate) fn staged_cas_reference(
+        &self,
+        tenant_id: Uuid,
+        staged: &StagedArchiveObject,
+    ) -> Result<CasArchiveObject, AppError> {
+        if super::routing::split(&staged.object_locator)?.is_some() {
+            return Err(AppError::storage("archive_staging_backend_mismatch"));
+        }
+        let compressed = staged.object_locator.ends_with(super::compressed::SUFFIX);
+        let key = path::tenant_cas_location(tenant_id, &staged.blake3_digest, compressed)?;
+        let locator = match super::routing::split_staging(&staged.object_locator)? {
+            Some((identity, _)) => format!("{}{identity}/{key}", super::routing::PREFIX),
+            None => key,
+        };
         Ok(CasArchiveObject {
             object_locator: locator,
             blake3_digest: staged.blake3_digest.clone(),

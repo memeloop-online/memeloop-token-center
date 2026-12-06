@@ -1,5 +1,16 @@
 use super::*;
 
+async fn locked_capture_mode(tx: &mut Transaction<'_, Any>) -> Result<String, AppError> {
+    let sql = if tx.as_mut().backend_name() == "PostgreSQL" {
+        "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE"
+    } else {
+        "SELECT mode FROM request_history_state WHERE id=1"
+    };
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(&mut **tx)
+        .await?)
+}
+
 /// The exact event row prepared before taking the global commit-order cursor.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EventDraft {
@@ -55,14 +66,7 @@ impl EventDraft {
         self,
         tx: &mut Transaction<'_, Any>,
     ) -> Result<PreparedEventCapture, AppError> {
-        let mode_sql = if tx.as_mut().backend_name() == "PostgreSQL" {
-            "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE"
-        } else {
-            "SELECT mode FROM request_history_state WHERE id=1"
-        };
-        let mode: String = sqlx::query_scalar(sqlx::AssertSqlSafe(mode_sql))
-            .fetch_one(&mut **tx)
-            .await?;
+        let mode = locked_capture_mode(tx).await?;
         if mode == "off" {
             return Ok(PreparedEventCapture {
                 draft: self,
@@ -95,21 +99,52 @@ impl PreparedEventCapture {
         prepared: Option<Self>,
         now: i64,
     ) -> Result<u64, AppError> {
-        let Some(prepared) = prepared else {
-            return Ok(0);
-        };
-        let cursor = crate::db::allocate_request_event_cursor(
-            tx,
-            now,
-            &prepared.draft.tenant_id,
-            &prepared.draft.key_id,
-            &prepared.draft.request_id,
-        )
-        .await?;
-        prepared.insert(tx, &cursor).await?;
-        Ok(1)
+        Self::publish_pair(tx, None, prepared, now, now)
+            .await
+            .map(|(_, second)| second)
     }
-    pub async fn insert(
+
+    pub async fn publish_pair(
+        tx: &mut Transaction<'_, Any>,
+        first: Option<Self>,
+        second: Option<Self>,
+        first_now: i64,
+        second_now: i64,
+    ) -> Result<(u64, u64), AppError> {
+        if first.is_none() && second.is_none() {
+            return Ok((0, 0));
+        }
+        // Validate every moved off-mode draft before taking the global cursor.
+        // One transaction-level mode lock protects the entire ordered pair.
+        if first
+            .iter()
+            .chain(second.iter())
+            .any(|prepared| prepared.capture.is_none())
+            && locked_capture_mode(tx).await? != "off"
+        {
+            return Err(AppError::storage("history_event_capture_mode_changed"));
+        }
+        crate::db::requests::lock_request_event_cursor(tx).await?;
+        let mut inserted = [0, 0];
+        for (position, (prepared, now)) in [(first, first_now), (second, second_now)]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(prepared) = prepared else { continue };
+            let cursor = crate::db::requests::allocate_request_event_cursor_after_lock(
+                tx,
+                now,
+                &prepared.draft.tenant_id,
+                &prepared.draft.key_id,
+                &prepared.draft.request_id,
+            )
+            .await?;
+            prepared.insert(tx, &cursor).await?;
+            inserted[position] = 1;
+        }
+        Ok((inserted[0], inserted[1]))
+    }
+    async fn insert(
         mut self,
         tx: &mut Transaction<'_, Any>,
         cursor: &super::super::RequestEventCursor,
@@ -118,13 +153,17 @@ impl PreparedEventCapture {
         self.draft.event_at = cursor.event_at;
         self.draft.bind(sqlx::query("INSERT INTO request_events (event_id,tenant_id,key_id,request_id,event_at,event_kind,protocol,model,status_code,duration_ms,input_tokens,output_tokens,cost_micros,error_code) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)"))
             .execute(&mut **tx).await?;
+        // prepare() fixes the history mode in this write transaction (PG row
+        // share lock / SQLite write serialization). Off-mode event triggers
+        // do not enqueue an export. Do not touch the export relation while
+        // holding the cross-tenant commit-order cursor for an ordinary SSE row.
+        let Some((mut payload, archive_identity)) = self.capture else {
+            return Ok(());
+        };
         let revision: Option<i64> = sqlx::query_scalar("SELECT revision FROM request_history_export WHERE source='event' AND request_id=$1 AND created_at=$2 AND EXISTS(SELECT 1 FROM request_history_state WHERE id=1 AND mode<>'off')")
             .bind(&self.draft.event_id).bind(self.draft.event_at).fetch_optional(&mut **tx).await?;
         let Some(revision) = revision else {
             return Ok(());
-        };
-        let Some((mut payload, archive_identity)) = self.capture else {
-            return Err(AppError::storage("history_event_capture_mode_changed"));
         };
         if let Some(payload) = payload.as_object_mut() {
             payload.insert(

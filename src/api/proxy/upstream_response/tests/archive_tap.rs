@@ -63,11 +63,6 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                 state.persistence = Arc::new(persistence);
                 let (probe, fenced, release_fence) =
                     crate::response_archive_spool::fence_probe::install(&state);
-                let selected = if training {
-                    secondary.clone()
-                } else {
-                    primary.clone()
-                };
                 let producer =
                     crate::response_archive_spool::ResponseArchiveProducer::begin_original(
                         &state, identity,
@@ -87,17 +82,9 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                 let input = stream::iter(vec![
                     Ok(first.slice(..64 * 1024)),
                     Ok(first.slice(64 * 1024..)),
-                ])
-                .chain(stream::once(async move {
-                    tokio::time::timeout(Duration::from_secs(5), async {
-                        while selected.received_requests().await.unwrap().is_empty() {
-                            tokio::task::yield_now().await;
-                        }
-                    })
-                    .await
-                    .expect("actual selected S3 endpoint must receive a spill operation");
-                    Ok(rest)
-                }));
+                    // The supplier must not wait for the archive to issue HTTP.
+                    Ok(rest),
+                ]);
                 let mut customer = CapturedUpstream {
                     upstream: Some(Box::pin(input)),
                     capture: Some(producer),

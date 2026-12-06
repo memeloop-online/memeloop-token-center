@@ -975,6 +975,24 @@ impl Database {
         expected_generation: Option<i64>,
         key_material: &[u8],
     ) -> Result<ClaimUpstreamOAuthRefreshResult, AppError> {
+        self.claim_upstream_oauth_refresh_for_actor(
+            account_id,
+            idempotency_key,
+            expected_generation,
+            key_material,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn claim_upstream_oauth_refresh_for_actor(
+        &self,
+        account_id: Uuid,
+        idempotency_key: &str,
+        expected_generation: Option<i64>,
+        key_material: &[u8],
+        human_grant: Option<Uuid>,
+    ) -> Result<ClaimUpstreamOAuthRefreshResult, AppError> {
         validate_idempotency_key(idempotency_key, "Idempotency-Key")?;
         let idempotency_key = idempotency_key.trim();
         let now = unix_millis();
@@ -984,6 +1002,31 @@ impl Database {
         let mut tx = self
             .begin_upstream_oauth_write_transaction(account_id, OAuthRefreshWritePhase::Claim)
             .await?;
+        if let Some(grant_id) = human_grant {
+            // Serialize refresh admission against grant revocation. Once
+            // admitted, an in-flight exchange still follows its durable fence.
+            let query = match self.backend {
+                DatabaseBackend::PostgreSql => {
+                    "SELECT g.scopes_json FROM operator_human_grants g WHERE g.grant_id = $1 AND (g.tenant_external_id IS NULL OR EXISTS (SELECT 1 FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = $2 AND t.external_id = g.tenant_external_id AND t.status = 'active')) FOR SHARE OF g"
+                }
+                DatabaseBackend::Sqlite => {
+                    "SELECT g.scopes_json FROM operator_human_grants g WHERE g.grant_id = $1 AND (g.tenant_external_id IS NULL OR EXISTS (SELECT 1 FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = $2 AND t.external_id = g.tenant_external_id AND t.status = 'active'))"
+                }
+            };
+            let payload: String = sqlx::query_scalar(query)
+                .bind(grant_id.to_string())
+                .bind(account_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(AppError::Forbidden)?;
+            let scopes: Vec<String> =
+                serde_json::from_str(&payload).map_err(|_| AppError::Forbidden)?;
+            crate::db::credentials::validate_service_scopes(&scopes)
+                .map_err(|_| AppError::Forbidden)?;
+            if !scopes.iter().any(|scope| scope == "oauth:write") {
+                return Err(AppError::Forbidden);
+            }
+        }
         let replay = claim_credential_rotation(
             &mut tx,
             UPSTREAM_OAUTH_REFRESH_RESOURCE,
@@ -2200,7 +2243,8 @@ mod tests {
             eprintln!("MTC_TEST_POSTGRES_URL is unset; skipping OAuth/config lock-order test");
             return;
         };
-        let database = Database::connect_with_max(&database_url, 8).await.unwrap();
+        let isolated = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
+        let database = Database::connect_with_max(isolated.url(), 8).await.unwrap();
         database.migrate().await.unwrap();
         let unique = Uuid::now_v7();
         let tenant = format!("oauth-config-lock-{unique}");
@@ -2273,7 +2317,7 @@ mod tests {
         );
         *database.oauth_refresh_write_phase_seam.lock().await = None;
 
-        let lock_probe = Database::connect_with_max(&database_url, 1).await.unwrap();
+        let lock_probe = Database::connect_with_max(isolated.url(), 1).await.unwrap();
         let mut probe_transaction = lock_probe.begin_write_transaction().await.unwrap();
         let lock_error = sqlx::query(
             "SELECT credential_generation FROM upstream_accounts WHERE id = $1 FOR UPDATE NOWAIT",
@@ -2299,6 +2343,9 @@ mod tests {
                 .await,
             Err(AppError::Conflict(_))
         ));
+        lock_probe.close().await;
+        database.close().await;
+        isolated.cleanup().await;
     }
 
     #[tokio::test]

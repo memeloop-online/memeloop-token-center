@@ -14,6 +14,13 @@ use crate::{
 
 #[derive(Debug, Subcommand)]
 pub enum HistoryCommand {
+    /// Opt-in capped global incremental delivery; no session-only filtering or backfill.
+    DeliverIncremental {
+        #[arg(long, default_value_t = false)]
+        enabled: bool,
+        #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(i64).range(1..=64))]
+        page_size: i64,
+    },
     Start,
     /// Verify a consistent source baseline; this does not authorize cutover.
     BaselineSource {
@@ -117,6 +124,9 @@ fn require_receipt_capability(
 }
 
 pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, HistoryError> {
+    if let HistoryCommand::DeliverIncremental { enabled, page_size } = &command {
+        return super::delivery::command(config, *enabled, *page_size).await;
+    }
     let exact_scope = match &command {
         HistoryCommand::ExportExactEvent {
             request_id,
@@ -255,6 +265,9 @@ pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, 
     )?
     .ok_or(HistoryError::Invalid("MTC_REQUEST_HISTORY_URL is required"))?;
     match command {
+        HistoryCommand::DeliverIncremental { .. } => {
+            unreachable!("handled before database startup")
+        }
         HistoryCommand::BaselineSource {
             owner,
             page_size,
@@ -403,7 +416,7 @@ pub async fn export_page(
     export_page_with_lease(database, &lease_database, client, page_size).await
 }
 
-async fn export_page_with_lease(
+pub(super) async fn export_page_with_lease(
     database: &Database,
     lease_database: &Database,
     client: &ClickHouse,
@@ -415,20 +428,20 @@ async fn export_page_with_lease(
         .map_err(|failure| failure.error)
 }
 
-struct ExportReport {
-    attempted: usize,
-    acked: usize,
+pub(super) struct ExportReport {
+    pub(super) attempted: usize,
+    pub(super) acked: usize,
 }
-struct ExportFailure {
-    stage: &'static str,
-    attempted: usize,
-    acked: Option<usize>,
+pub(super) struct ExportFailure {
+    pub(super) stage: &'static str,
+    pub(super) attempted: usize,
+    pub(super) acked: Option<usize>,
     source: Option<String>,
     revision: Option<i64>,
-    error: HistoryError,
+    pub(super) error: HistoryError,
 }
 
-async fn export_batch(
+pub(super) async fn export_batch(
     database: &Database,
     lease_database: &Database,
     client: &ClickHouse,

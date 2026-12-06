@@ -314,6 +314,7 @@ test('reauthorization saves its proxy in place, copies device codes, polls autom
       await page.clock.fastForward(60_000); assert.equal(pollCount, 3, 'successful login stops polling');
       await reauthorize.click();
       await workspace.getByRole('button', { name: chinese ? '关闭' : 'Close', exact: true }).click();
+      await page.waitForFunction(() => document.activeElement?.getAttribute('data-reauthorization-trigger') === 'reauthorization-fixture');
       assert.equal(await reauthorize.evaluate(element => element === document.activeElement), true);
       assert.equal(writes.filter(write => write.path.endsWith('/start')).length, 2, 'reopening and closing never repeats login');
       expiredRecovery = true;

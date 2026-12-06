@@ -45,7 +45,9 @@ pub(super) async fn plugin_manifests(
 ) -> Result<impl IntoResponse, AppError> {
     require_service(&headers, &state, "plugins:read").await?;
     let state = state.pin_application_plugins().await?;
-    Ok(Json(state.plugins.manifests()))
+    let manifests = state.plugins.manifests();
+    super::web::prewarm_plugin_encodings(&state.plugins, &manifests);
+    Ok(Json(manifests))
 }
 
 pub(super) async fn configuration_schemas(

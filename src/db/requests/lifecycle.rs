@@ -598,6 +598,7 @@ impl Database {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn publish_proxy_started_event(
         &self,
         identity: ArchiveSpoolIdentity,
@@ -681,7 +682,11 @@ impl Database {
             model_route_id: input.model_route_id,
         };
         insert_request_started_record_in_transaction(&mut transaction, &started, now).await?;
-        insert_request_started_event_in_transaction(&mut transaction, &started, now).await?;
+        if self.legacy163_mode()? {
+            insert_request_started_event_in_transaction(&mut transaction, &started, now).await?;
+        } else {
+            mark_started_event_pending(&mut transaction, &started).await?;
+        }
         transaction.commit().await?;
         Ok(reservation)
     }
@@ -934,10 +939,11 @@ impl Database {
                 })?;
         }
         if !publish_started {
-            sqlx::query("UPDATE request_records SET started_event_pending = 1 WHERE id = $1 AND reservation_id = $2")
-                .bind(started_request.request_id.to_string())
-                .bind(started_request.reservation_id.to_string())
-                .execute(&mut *transaction).await.map_err(|error| admission_failure(input.request_id, "started_obligation", error.into()))?;
+            mark_started_event_pending(&mut transaction, &started_request)
+                .await
+                .map_err(|error| {
+                    admission_failure(input.request_id, "started_obligation", error)
+                })?;
         }
         // No cancellation deadline: only a positively observed COMMIT permits
         // dispatch. Unknown COMMIT returns unavailable, leaving orphan recovery
@@ -1723,8 +1729,7 @@ impl Database {
                     input.tenant_id,
                     input.reservation.key_id,
                     input.reservation.id,
-                    None,
-                    true,
+                    (None, super::owner::TerminalLockScope::Pending),
                 )
                 .await?;
             if let Some(result) =
@@ -2438,6 +2443,7 @@ const REQUEST_EVENT_CURSOR_LOCK_NAMESPACE: i32 = 0x4d54_4345;
 const REQUEST_EVENT_CURSOR_LOCK_KEY: i32 = 1;
 const UUID_V7_RANDOM_B_MASK: u64 = (1_u64 << 62) - 1;
 
+#[cfg(test)]
 pub(crate) async fn allocate_request_event_cursor(
     transaction: &mut Transaction<'_, Any>,
     now: i64,
@@ -2445,6 +2451,13 @@ pub(crate) async fn allocate_request_event_cursor(
     key_id: &str,
     request_id: &str,
 ) -> Result<RequestEventCursor, AppError> {
+    lock_request_event_cursor(transaction).await?;
+    allocate_request_event_cursor_after_lock(transaction, now, tenant_id, key_id, request_id).await
+}
+
+pub(crate) async fn lock_request_event_cursor(
+    transaction: &mut Transaction<'_, Any>,
+) -> Result<(), AppError> {
     if transaction.as_mut().backend_name() == "PostgreSQL" {
         // One fixed namespace/key pair serializes the global SSE cursor until
         // the caller commits. It is deliberately independent of tenant data.
@@ -2455,6 +2468,17 @@ pub(crate) async fn allocate_request_event_cursor(
             .await?;
     }
 
+    Ok(())
+}
+
+/// The caller must retain the ordering lock in this same transaction.
+pub(crate) async fn allocate_request_event_cursor_after_lock(
+    transaction: &mut Transaction<'_, Any>,
+    now: i64,
+    tenant_id: &str,
+    key_id: &str,
+    request_id: &str,
+) -> Result<RequestEventCursor, AppError> {
     let last = sqlx::query(
         "SELECT event_at, event_id FROM request_events ORDER BY event_at DESC, event_id DESC LIMIT 1",
     )
@@ -2594,26 +2618,22 @@ pub(crate) async fn claim_request_event_locator(
     }
 }
 
-pub(crate) async fn record_request_started_in_transaction(
+pub(crate) async fn publish_request_started_with_obligation_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request: &NewRequest,
     now: i64,
-) -> Result<(), AppError> {
-    insert_request_started_record_in_transaction(transaction, request, now).await?;
-    publish_request_started_in_transaction(transaction, request, now).await
-}
-
-pub(crate) async fn publish_request_started_in_transaction(
-    transaction: &mut Transaction<'_, Any>,
-    request: &NewRequest,
-    now: i64,
+    deferred: bool,
 ) -> Result<(), AppError> {
     super::super::history_immutable_outbox::capture_native_in_transaction(
         transaction,
         &request.request_id.to_string(),
     )
     .await?;
-    insert_request_started_event_in_transaction(transaction, request, now).await
+    if deferred {
+        mark_started_event_pending(transaction, request).await
+    } else {
+        insert_request_started_event_in_transaction(transaction, request, now).await
+    }
 }
 
 pub(crate) async fn insert_request_started_record_in_transaction(
@@ -2670,6 +2690,7 @@ async fn insert_request_started_record_with_model_in_transaction(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn publish_pending_started_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
@@ -2738,6 +2759,18 @@ pub(super) async fn prepare_pending_started_in_transaction(
     Ok(prepared)
 }
 
+async fn mark_started_event_pending(
+    transaction: &mut Transaction<'_, Any>,
+    request: &NewRequest,
+) -> Result<(), AppError> {
+    sqlx::query("UPDATE request_records SET started_event_pending = 1 WHERE id = $1 AND reservation_id = $2")
+        .bind(request.request_id.to_string())
+        .bind(request.reservation_id.to_string())
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
 async fn insert_request_started_event_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request: &NewRequest,
@@ -2788,12 +2821,29 @@ pub(crate) async fn record_request_finished_in_transaction(
     completed_at: i64,
     project_aggregates: bool,
 ) -> Result<bool, AppError> {
-    record_request_finished_with_basis_in_transaction(
+    record_request_finished_with_projection_in_transaction(
+        tx,
+        request,
+        completed_at,
+        Some(project_aggregates),
+    )
+    .await
+}
+
+pub(crate) async fn record_request_finished_with_projection_in_transaction(
+    tx: &mut Transaction<'_, Any>,
+    request: &FinishRequest,
+    completed_at: i64,
+    project_aggregates: Option<bool>,
+) -> Result<bool, AppError> {
+    record_request_finished_with_basis_and_metering_in_transaction(
         tx,
         request,
         completed_at,
         project_aggregates,
         None,
+        None,
+        TerminalMetadata::default(),
     )
     .await
 }
@@ -2815,25 +2865,6 @@ pub(super) async fn record_early_terminal_in_transaction(
             cause: Some(crate::model::RequestTerminalCause::GatewayPreAdmission),
             cache_coverage: None,
         },
-    )
-    .await
-}
-
-async fn record_request_finished_with_basis_in_transaction(
-    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-    request: &FinishRequest,
-    completed_at: i64,
-    project_aggregates: bool,
-    usage_basis: Option<crate::model::RequestUsageBasis>,
-) -> Result<bool, AppError> {
-    record_request_finished_with_basis_and_metering_in_transaction(
-        tx,
-        request,
-        completed_at,
-        Some(project_aggregates),
-        usage_basis,
-        None,
-        TerminalMetadata::default(),
     )
     .await
 }
@@ -3008,15 +3039,11 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
         ),
         None => None,
     };
-    crate::db::history_immutable_outbox::PreparedEventCapture::publish(
+    let (_, inserted) = crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
         tx,
         pending_started,
-        completed_at,
-    )
-    .await?;
-    let inserted = crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-        tx,
         prepared,
+        completed_at,
         completed_at,
     )
     .await?;

@@ -4,13 +4,16 @@ use crate::db::UpstreamFailureKind;
 mod admission;
 mod anthropic;
 mod candidates;
+mod capacity;
 mod clock;
 pub(super) mod codex;
 mod compact_file;
 pub(super) mod diagnostics;
 mod http;
 #[cfg(test)]
-pub(super) use http::with_failed_probe_preparation;
+pub(super) use http::{
+    with_direct_deepseek_mock_target, with_failed_probe_preparation, with_native_kimi_mock_target,
+};
 #[cfg(test)]
 mod component_workspace_tests;
 pub(super) mod kimi;
@@ -19,6 +22,10 @@ mod kimi_workspace_tests;
 mod oauth_rejection;
 pub(super) mod outcome;
 mod policy;
+pub(super) use capacity::SupplierAdmissionAuthority;
+pub(super) use policy::PreExecutionRecovery;
+#[cfg(test)]
+pub(super) use policy::test_preexecution_wait;
 mod probe;
 mod readiness;
 pub(super) mod recovery_wait;
@@ -535,6 +542,8 @@ pub(super) async fn send_proxy_route(
     route: &PreparedProxyRoute,
     candidate_rank: usize,
     outbound_attempt: usize,
+    recovery: &mut policy::PreExecutionRecovery,
+    within_attempt_budget: bool,
 ) -> Result<ProxyRouteResponse, ProxySendError> {
     // Catalog/quota support does not implement Cursor's AgentService Run
     // conversation protocol. Never send its OAuth token and an OpenAI payload
@@ -552,18 +561,100 @@ pub(super) async fn send_proxy_route(
             plan,
             candidate_rank,
             outbound_attempt,
+            recovery,
+            within_attempt_budget,
         )
         .await;
     }
-    http::send_reqwest_proxy_route(
-        state,
-        headers,
-        protocol,
-        request_id,
-        route,
-        outbound_attempt,
-    )
-    .await
+    let mut attempt = outbound_attempt;
+    loop {
+        let mut result =
+            http::send_reqwest_proxy_route(state, headers, protocol, request_id, route, attempt)
+                .await?;
+        let kimi = route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
+            && result.response.status() == StatusCode::FORBIDDEN;
+        let deepseek = result.admission_authority
+            == Some(SupplierAdmissionAuthority::DirectDeepSeek)
+            && result.response.status() == StatusCode::TOO_MANY_REQUESTS;
+        if !kimi && !deepseek {
+            return Ok(result);
+        }
+        let retry_at =
+            match codex::quota::parse_retry_after(result.response.headers(), unix_millis()) {
+                codex::quota::RetryAfter::Missing => None,
+                codex::quota::RetryAfter::Valid(at) => Some(at),
+                // A present but unusable header is not permission to shorten the
+                // supplier's delay to our fallback interval.
+                codex::quota::RetryAfter::Unusable => return Ok(result),
+            };
+        let (response, _, _, rejected_before_execution) = if deepseek {
+            codex::quota::inspect_deepseek_admission(result.response).await
+        } else {
+            codex::quota::inspect_supplier_quota(result.response).await
+        };
+        result.response = response;
+        if !rejected_before_execution {
+            return Ok(result);
+        }
+        let mut retained = PreExecutionWaitResponse {
+            result: Some(result),
+            state,
+        };
+        #[cfg(test)]
+        test_preexecution_wait(route.route.account_id).notify_one();
+        let retry = recovery
+            .wait_and_claim(within_attempt_budget, retry_at)
+            .await;
+        let result = retained
+            .result
+            .take()
+            .expect("rejection retained during wait");
+        if !retry {
+            return Ok(result);
+        }
+        if let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity) {
+            drop(
+                result.response.with_discarded_attempt_capture(
+                    state,
+                    identity,
+                    crate::archive::RawResponseAttempt {
+                        outbound_attempt: attempt,
+                        subattempt: 1,
+                        upstream_account_id: route.route.account_id,
+                        model_route_id: route.route.route_id,
+                        status_code: if deepseek {
+                            StatusCode::TOO_MANY_REQUESTS
+                        } else {
+                            StatusCode::FORBIDDEN
+                        }
+                        .as_u16(),
+                    },
+                ),
+            );
+        }
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+// Waiting keeps the same rejection and archive identity. Cancellation must
+// preserve the source through the existing capture path, not silently drop it.
+struct PreExecutionWaitResponse<'a> {
+    result: Option<ProxyRouteResponse>,
+    state: &'a AppState,
+}
+
+impl Drop for PreExecutionWaitResponse<'_> {
+    fn drop(&mut self) {
+        if let Some(result) = self.result.take()
+            && let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity)
+        {
+            drop(
+                result
+                    .response
+                    .with_original_archive_capture(self.state, identity),
+            );
+        }
+    }
 }
 
 pub(super) fn retryable_upstream_status(status: StatusCode) -> bool {
@@ -587,8 +678,11 @@ mod compact_bridge_tests {
         state.proxy_memory_budget = std::sync::Arc::new(ProxyMemoryBudget::new(256 * 1024));
         state.responses_request_spool = RequestSpoolAdmission::new(directory.path().to_owned())
             .with_memory_store(MemoryObjectStore::new());
+        let request_id = Uuid::now_v7();
+        let tenant_id = Uuid::now_v7();
         let memory = state.proxy_memory_budget.reservation();
         let original = Bytes::from(vec![b'x'; 128 * 1024]);
+        eprintln!("route_workspace_phase=capture");
         let source = state
             .responses_request_spool
             .capture_with_memory(
@@ -597,15 +691,36 @@ mod compact_bridge_tests {
                 Some(original.len()),
                 Some(&memory),
                 0,
-                Some("route-workspace-reclaim"),
+                Some(&request_id.to_string()),
             )
             .await
             .unwrap();
+        eprintln!("route_workspace_phase=staging_ack");
         assert!(source.upload_outcome().await);
         assert!(state.proxy_memory_budget.temporary(192 * 1024).is_err());
+        eprintln!("route_workspace_phase=typed_publication");
+        // A staging ACK alone does not authorize dropping the carrier's RAM.
+        // Use the same typed publication and verified handoff as archival completion.
+        let object = state
+            .archive
+            .put_tenant_content(tenant_id, original.clone())
+            .await
+            .unwrap();
+        state
+            .archive
+            .publish_raw_capture(tenant_id, request_id, "request", &object)
+            .await
+            .unwrap();
+        source
+            .carrier()
+            .unwrap()
+            .handoff_verified_publication(state.archive.clone(), object)
+            .unwrap();
+        eprintln!("route_workspace_phase=handoff_complete");
         let workspace = route_temporary_memory(&state, 192 * 1024).unwrap();
-        assert_eq!(source.read_all().await.unwrap(), original);
         drop(workspace);
+        assert_eq!(source.read_all().await.unwrap(), original);
+        eprintln!("route_workspace_phase=readback_complete");
         drop(source);
         drop(memory);
         assert_eq!(state.proxy_memory_budget.snapshot().0, 0);

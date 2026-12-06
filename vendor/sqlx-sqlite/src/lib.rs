@@ -181,3 +181,20 @@ pub fn describe_blocking(
 
     // SQLite database is closed immediately when `conn` is dropped
 }
+
+/// Current process-wide SQLite heap from this crate's linked SQLite instance.
+/// A zero result cannot establish that memory accounting is enabled.
+pub fn current_memory_used() -> Option<u64> {
+    let mut current = 0_i64;
+    let mut highwater = 0_i64;
+    // No connection is opened and resetFlag=0 preserves SQLite's counters.
+    let result = unsafe {
+        libsqlite3_sys::sqlite3_status64(
+            libsqlite3_sys::SQLITE_STATUS_MEMORY_USED,
+            &mut current,
+            &mut highwater,
+            0,
+        )
+    };
+    (result == libsqlite3_sys::SQLITE_OK && current > 0).then_some(current as u64)
+}

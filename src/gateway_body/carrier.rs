@@ -19,6 +19,22 @@ use crate::{
 
 pub(crate) type CarrierStream = Pin<Box<dyn Stream<Item = Result<Bytes, AppError>> + Send>>;
 
+/// Constructed only after this carrier has acquired the allocation lease, or
+/// verified that the original parent still owns it. Observers cannot wrap an
+/// uncharged transport frame through a production constructor.
+pub(super) struct LeasedCaptureSegment(Bytes);
+
+impl LeasedCaptureSegment {
+    pub(super) fn into_bytes(self) -> Bytes {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_leased_test_bytes(bytes: Bytes) -> Self {
+        Self(bytes)
+    }
+}
+
 pub(crate) struct CarrierCapture {
     memory: Arc<ProxyMemoryBudget>,
     workspace: Option<Arc<crate::api::proxy::persistence::Persistence>>,
@@ -26,6 +42,7 @@ pub(crate) struct CarrierCapture {
     staging: ArchiveStagingKey,
     parent: Option<Arc<BodyCarrier>>,
     background_spill: Option<Arc<crate::api::proxy::persistence::Persistence>>,
+    capture_json: Option<Box<super::capture_json::CaptureJson>>,
 }
 
 impl CarrierCapture {
@@ -41,6 +58,7 @@ impl CarrierCapture {
             staging,
             parent: None,
             background_spill: None,
+            capture_json: None,
         }
     }
 
@@ -67,6 +85,14 @@ impl CarrierCapture {
         self
     }
 
+    pub(crate) fn with_capture_json(
+        mut self,
+        observer: Option<Box<super::capture_json::CaptureJson>>,
+    ) -> Self {
+        self.capture_json = observer;
+        self
+    }
+
     /// Only pointer ranges owned by this sealed source may share its allocation
     /// credit. Copied or transformed bytes still acquire their own real lease.
     pub(crate) fn derived_from(source: &Arc<BodyCarrier>, staging: ArchiveStagingKey) -> Self {
@@ -77,6 +103,7 @@ impl CarrierCapture {
             staging,
             parent: Some(source.clone()),
             background_spill: None,
+            capture_json: None,
         }
     }
 }
@@ -117,18 +144,6 @@ pub(crate) struct BodyCarrier {
     _external_owner: Option<Arc<dyn Send + Sync>>,
     published: Mutex<Option<Arc<BodyCarrier>>>,
     readers: std::sync::atomic::AtomicUsize,
-}
-
-// The SDK may retain a body clone after a cancelled upload future. Its
-// envelope follows those exact Bytes until the final network owner releases it.
-struct WorkspaceWrite {
-    bytes: Bytes,
-    _workspace: Option<Arc<dyn Send + Sync>>,
-}
-impl AsRef<[u8]> for WorkspaceWrite {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
 }
 
 enum ResourceWake {
@@ -376,6 +391,7 @@ impl BodyCarrier {
         E: Display,
     {
         let background_spill = capture.background_spill;
+        let mut capture_json = capture.capture_json;
         let parent = capture.parent;
         let staging = match &capture.archive {
             Some(archive) => archive.select_staging_key(capture.staging)?,
@@ -471,6 +487,9 @@ impl BodyCarrier {
                 // an arbitrarily large input frame for the lifetime of a request.
                 let part = remaining.split_to(remaining.len().min(64 * 1024));
                 if parent.as_ref().is_some_and(|parent| parent.owns_ram(&part)) {
+                    if let Some(observer) = capture_json.as_mut() {
+                        observer.observe(LeasedCaptureSegment(part.clone())).await;
+                    }
                     source.segments.push(Mutex::new(Segment::Ram(part)));
                     continue;
                 }
@@ -496,12 +515,13 @@ impl BodyCarrier {
                             if let Some(attempt) = source.prepare_offload(None).await? {
                                 pending_spill = Some(CaptureSpill::start(attempt, persistence));
                             } else {
-                                // No owned segment can release retained credit. Wait
-                                // for both original credit classes; global RAM alone
-                                // does not authorize another retained request segment.
-                                let (allocation, retained) =
-                                    source.memory.reserve_carrier_ingress(part.len()).await?;
-                                break (allocation, Some(retained));
+                                // No RAM segment is available to spill. Seed one
+                                // bounded segment with ordinary global credit;
+                                // the next miss must spill it before seeding again.
+                                break (
+                                    source.memory.reserve_carrier_bytes(part.len()).await?,
+                                    None,
+                                );
                             }
                         }
                         let spill = pending_spill.as_mut().expect("one owned spill");
@@ -537,11 +557,17 @@ impl BodyCarrier {
                     }
                 };
                 let bytes = source.leased_bytes(Bytes::copy_from_slice(&part), lease, retained);
+                if let Some(observer) = capture_json.as_mut() {
+                    observer.observe(LeasedCaptureSegment(bytes.clone())).await;
+                }
                 source.segments.push(Mutex::new(Segment::Ram(bytes)));
             }
         }
         spill_observation.completed = true;
         source.digest = hash.finalize().to_hex().to_string();
+        if let Some(observer) = capture_json {
+            observer.finish(source.length, &source.digest).await;
+        }
         source.sealed_reference = match source.segments.as_slice() {
             [segment] => match &*segment.lock().unwrap() {
                 Segment::Object(reference) => Some(reference.clone()),
@@ -648,19 +674,27 @@ impl BodyCarrier {
         let Segment::Ram(bytes) = self.segments[index].lock().unwrap().clone() else {
             unreachable!()
         };
-        let workspace = match prepaid {
-            Some(workspace) => Some(workspace),
-            None => self
-                .workspace
-                .as_ref()
-                .map(|owner| {
-                    owner
-                        .try_multipart_workspace(
-                            crate::api::proxy::persistence::WorkspaceRole::CarrierSpill,
-                        )
-                        .map_err(|_| AppError::storage("carrier_workspace_unavailable"))
-                })
-                .transpose()?,
+        // Reclassify the current generation under the spill lock. A waiter
+        // may have acquired a multipart envelope for a previous segment.
+        let transport = if spill::needs_multipart(&bytes) {
+            let workspace = match prepaid {
+                Some(workspace) => Some(workspace),
+                None => self
+                    .workspace
+                    .as_ref()
+                    .map(|owner| {
+                        owner
+                            .try_multipart_workspace(
+                                crate::api::proxy::persistence::WorkspaceRole::CarrierSpill,
+                            )
+                            .map_err(|_| AppError::storage("carrier_workspace_unavailable"))
+                    })
+                    .transpose()?,
+            };
+            spill::SpillTransport::Multipart(workspace)
+        } else {
+            drop(prepaid);
+            spill::SpillTransport::SinglePut
         };
         let locator = format!(
             "{}/carrier-{}",
@@ -680,7 +714,7 @@ impl BodyCarrier {
             bytes,
             owner,
             locator,
-            workspace,
+            transport,
             guard: _owner,
         }))
     }
@@ -790,36 +824,35 @@ impl BodyCarrier {
                 code: "carrier_workspace_unavailable",
                 ..
             }
-        ) {
-            if let Some(persistence) = &target.workspace {
-                let winner = {
-                    let memory = self.memory.reserve_carrier_bytes(bytes);
-                    let workspace = persistence.multipart_workspace(
-                        crate::api::proxy::persistence::WorkspaceRole::CarrierSpill,
-                    );
-                    tokio::pin!(memory, workspace);
-                    tokio::select! {
-                        biased;
-                        lease = &mut memory => ResourceWake::Memory(lease?),
-                        workspace = &mut workspace => ResourceWake::Workspace(workspace?),
+        ) && let Some(persistence) = &target.workspace
+        {
+            let winner = {
+                let memory = self.memory.reserve_carrier_bytes(bytes);
+                let workspace = persistence.multipart_workspace(
+                    crate::api::proxy::persistence::WorkspaceRole::CarrierSpill,
+                );
+                tokio::pin!(memory, workspace);
+                tokio::select! {
+                    biased;
+                    lease = &mut memory => ResourceWake::Memory(lease?),
+                    workspace = &mut workspace => ResourceWake::Workspace(workspace?),
+                }
+            };
+            return match winner {
+                ResourceWake::Memory(lease) => Ok(Some(lease)),
+                ResourceWake::Workspace(workspace) => {
+                    match target.offload_one_with_workspace(Some(workspace)).await {
+                        Ok(_) => Ok(None),
+                        // The remote attempt has ended. Retain source and
+                        // receipt while real I/O retry remains throttled.
+                        Err(AppError::Storage {
+                            code: "carrier_spill_in_progress",
+                            ..
+                        }) => self.wait_for_spill_or_credit(target, bytes).await,
+                        Err(_) => self.memory_or_retry(bytes, retry).await,
                     }
-                };
-                return match winner {
-                    ResourceWake::Memory(lease) => Ok(Some(lease)),
-                    ResourceWake::Workspace(workspace) => {
-                        match target.offload_one_with_workspace(Some(workspace)).await {
-                            Ok(_) => Ok(None),
-                            // The remote attempt has ended. Retain source and
-                            // receipt while real I/O retry remains throttled.
-                            Err(AppError::Storage {
-                                code: "carrier_spill_in_progress",
-                                ..
-                            }) => self.wait_for_spill_or_credit(target, bytes).await,
-                            Err(_) => self.memory_or_retry(bytes, retry).await,
-                        }
-                    }
-                };
-            }
+                }
+            };
         }
         self.memory_or_retry(bytes, retry).await
     }
@@ -918,6 +951,17 @@ impl BodyCarrier {
     )]
     pub(crate) fn sealed_staged_reference(&self) -> Option<&StagedArchiveObject> {
         self.sealed_reference.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn object_segments_for_test(&self) -> Vec<StagedArchiveObject> {
+        self.segments
+            .iter()
+            .filter_map(|segment| match &*segment.lock().unwrap() {
+                Segment::Object(reference) => Some(reference.clone()),
+                Segment::Ram(_) => None,
+            })
+            .collect()
     }
 
     pub(crate) fn open_stream(self: &Arc<Self>) -> CarrierStream {
@@ -1284,7 +1328,7 @@ mod tests {
 
     #[tokio::test]
     async fn published_handoff_preserves_old_readers_and_releases_only_real_ram_owners() {
-        let archive = ArchiveStore::memory_for_test();
+        let archive = ArchiveStore::single_put_memory_transport_for_test();
         let tenant = uuid::Uuid::now_v7();
         let request = uuid::Uuid::now_v7();
         let memory = Arc::new(ProxyMemoryBudget::new(256 * 1024));
@@ -1358,6 +1402,7 @@ mod tests {
         let previous = memory.reservation();
         let encoded = br#"{"input":"normalized"}"#.to_vec();
         assert!(previous.try_reserve_json_shape(encoded.capacity(), 8));
+        assert!(previous.try_extend_normalized_envelope(encoded.capacity()));
         let source = BodyCarrier::adopt_normalized(
             encoded,
             &previous,
@@ -1502,7 +1547,8 @@ mod tests {
     }
 
     async fn full_ram_source(memory: Arc<ProxyMemoryBudget>) -> Arc<BodyCarrier> {
-        full_ram_source_with_archive(memory, ArchiveStore::memory_for_test()).await
+        full_ram_source_with_archive(memory, ArchiveStore::single_put_memory_transport_for_test())
+            .await
     }
 
     async fn full_ram_source_with_archive(

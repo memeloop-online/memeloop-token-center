@@ -6,6 +6,9 @@ use std::task::Poll;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+pub(super) mod pressure;
+use pressure::AllocationPool;
+
 // Charge raw bytes, bounded JSON trees/clones and encrypted batch copies before
 // retaining input. This is a process-wide admission budget, not a metric.
 pub(crate) const REQUEST_MEMORY_WEIGHT: usize = 3;
@@ -46,7 +49,7 @@ impl JsonMemoryScanner {
 pub(crate) struct ProxyMemoryBudget {
     capacity: usize,
     unit_bytes: usize,
-    permits: Arc<Semaphore>,
+    permits: Arc<AllocationPool>,
     retained_requests: Arc<Semaphore>,
 }
 
@@ -79,13 +82,41 @@ impl ProxyMemoryBudget {
         Self {
             capacity,
             unit_bytes,
-            permits: Arc::new(Semaphore::new(units)),
+            permits: Arc::new(AllocationPool::new(units)),
             retained_requests: Arc::new(Semaphore::new(capacity / 4 / unit_bytes)),
         }
     }
 
+    pub(super) fn register_snapshot(
+        &self,
+        owner: &Arc<dyn pressure::Revocable>,
+    ) -> Option<pressure::Registration> {
+        self.permits.register(owner)
+    }
+
+    pub(super) fn register_snapshot_at_epoch(
+        &self,
+        owner: &Arc<dyn pressure::Revocable>,
+        epoch: u64,
+    ) -> Option<pressure::Registration> {
+        self.permits.register_if_epoch(owner, Some(epoch))
+    }
+
+    pub(super) fn snapshot_epoch_live(&self, registration: &pressure::Registration) -> bool {
+        self.permits.unpressured(registration.epoch)
+    }
+
     pub(crate) fn reservation(&self) -> Arc<ProxyMemoryReservation> {
+        self.reservation_with_kind(false)
+    }
+
+    pub(crate) fn speculative_reservation(&self) -> Arc<ProxyMemoryReservation> {
+        self.reservation_with_kind(true)
+    }
+
+    fn reservation_with_kind(&self, speculative: bool) -> Arc<ProxyMemoryReservation> {
         Arc::new(ProxyMemoryReservation {
+            speculative,
             permits: self.permits.clone(),
             capacity: self.capacity,
             unit_bytes: self.unit_bytes,
@@ -97,6 +128,7 @@ impl ProxyMemoryBudget {
             json_body_ceiling: AtomicUsize::new(0),
             json_node_ceiling: AtomicUsize::new(0),
             json_reserved_bytes: AtomicUsize::new(0),
+            admission_live: AtomicBool::new(true),
             route_workspace_borrowed: AtomicBool::new(false),
         })
     }
@@ -117,6 +149,11 @@ impl ProxyMemoryBudget {
         let reservation = self.reservation();
         *reservation.held.lock().ok()? = (weighted, Some(permit));
         Some(reservation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn required_waiters_for_test(&self) -> usize {
+        self.permits.required_waiters_for_test()
     }
 
     pub(crate) fn snapshot(&self) -> (usize, usize, usize, usize) {
@@ -165,7 +202,15 @@ impl ProxyMemoryBudget {
             .clone()
             .try_acquire_many_owned(units)
             .ok()?;
-        let allocation = self.permits.clone().try_acquire_many_owned(units).ok()?;
+        let allocation = match self.permits.try_speculative(units) {
+            Ok(allocation) => allocation,
+            Err(tokio::sync::TryAcquireError::NoPermits) if units > 0 => {
+                drop(retained);
+                let _pressure = self.permits.pressure();
+                return None;
+            }
+            Err(_) => return None,
+        };
         Some((allocation, retained))
     }
 
@@ -189,7 +234,7 @@ impl ProxyMemoryBudget {
                 .acquire_many_owned(units)
                 .await
                 .map_err(|_| crate::error::AppError::internal("carrier_budget_closed"))?;
-            if let Ok(allocation) = self.permits.clone().try_acquire_many_owned(units) {
+            if let Ok(allocation) = self.permits.try_speculative(units) {
                 return Ok((allocation, retained));
             }
             drop(retained);
@@ -219,9 +264,10 @@ impl ProxyMemoryBudget {
 }
 
 pub(crate) struct ProxyMemoryReservation {
+    speculative: bool,
     capacity: usize,
     unit_bytes: usize,
-    permits: Arc<Semaphore>,
+    permits: Arc<AllocationPool>,
     held: Mutex<(usize, Option<OwnedSemaphorePermit>)>,
     response_reserved: AtomicBool,
     response_bytes: AtomicUsize,
@@ -230,6 +276,7 @@ pub(crate) struct ProxyMemoryReservation {
     json_body_ceiling: AtomicUsize,
     json_node_ceiling: AtomicUsize,
     json_reserved_bytes: AtomicUsize,
+    admission_live: AtomicBool,
     route_workspace_borrowed: AtomicBool,
 }
 
@@ -479,8 +526,8 @@ impl ProxyMemoryReservation {
     /// Memory is only an accelerator. Try once and return `None` when the
     /// permits are not available right now. Callers must spill or fail; they
     /// must not queue.
-    fn acquire(semaphore: &Arc<Semaphore>, units: u32) -> Option<OwnedSemaphorePermit> {
-        semaphore.clone().try_acquire_many_owned(units).ok()
+    fn acquire(semaphore: &Arc<AllocationPool>, units: u32) -> Option<OwnedSemaphorePermit> {
+        semaphore.try_speculative(units).ok()
     }
 
     pub(crate) fn has_buffered_response(&self) -> bool {
@@ -501,7 +548,7 @@ impl ProxyMemoryReservation {
             };
             units
         };
-        let Some(permit) = Self::acquire(&self.retained_requests, units) else {
+        let Ok(permit) = self.retained_requests.clone().try_acquire_many_owned(units) else {
             return false;
         };
         let Ok(mut retained) = self.retained.lock() else {
@@ -567,10 +614,83 @@ impl ProxyMemoryReservation {
         true
     }
 
+    fn acquire_required_attempt(
+        &self,
+        units: u32,
+        miss: &mut bool,
+    ) -> Option<OwnedSemaphorePermit> {
+        match self.permits.try_speculative(units) {
+            Ok(permit) => Some(permit),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                *miss = units != 0;
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn required_try<T>(&self, mut attempt: impl FnMut(&mut bool) -> Option<T>) -> Option<T> {
+        let mut missed_global = false;
+        if let Some(value) = attempt(&mut missed_global) {
+            return Some(value);
+        }
+        if self.speculative || !missed_global {
+            return None;
+        }
+        let _pressure = self.permits.pressure();
+        if !self.admission_live.load(Ordering::Acquire) {
+            return None;
+        }
+        attempt(&mut false)
+    }
+
     pub(crate) fn reserve_buffered_response(
         &self,
         maximum: usize,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        self.required_try(|miss| {
+            self.reserve_buffered_response_once(maximum, deadline, miss)
+                .then_some(())
+        })
+        .is_some()
+    }
+
+    pub(crate) fn reserve_buffered_response_with_projection(
+        &self,
+        maximum: usize,
+        projection_bytes: usize,
+        projection_weight: usize,
+        deadline: tokio::time::Instant,
+    ) -> Option<ConversationProjectionPermit> {
+        self.required_try(|miss| {
+            self.reserve_buffered_response_with_projection_once(
+                maximum,
+                projection_bytes,
+                projection_weight,
+                deadline,
+                miss,
+            )
+        })
+    }
+
+    fn resize_buffered_response(&self, required: usize, shrink: bool) -> bool {
+        self.required_try(|miss| {
+            self.resize_buffered_response_once(required, shrink, miss)
+                .then_some(())
+        })
+        .is_some()
+    }
+
+    pub(crate) fn own_response_bytes(&self, bytes: bytes::Bytes) -> Option<bytes::Bytes> {
+        self.required_try(|miss| self.own_response_bytes_once(bytes.clone(), miss))
+    }
+
+    pub(crate) fn reserve_buffered_response_once(
+        &self,
+        maximum: usize,
         _deadline: tokio::time::Instant,
+        miss: &mut bool,
     ) -> bool {
         if maximum > MAX_BUFFERED_RESPONSE_BYTES {
             return false;
@@ -578,6 +698,9 @@ impl ProxyMemoryReservation {
         let Ok(mut held) = self.held.lock() else {
             return false;
         };
+        if !self.admission_live.load(Ordering::Acquire) {
+            return false;
+        }
         if self.has_buffered_response() {
             return true;
         }
@@ -585,7 +708,7 @@ impl ProxyMemoryReservation {
             .saturating_mul(CAPTURE_MEMORY_WEIGHT)
             .max(self.unit_bytes);
         let units = bytes.div_ceil(self.unit_bytes) as u32;
-        let Some(permit) = Self::acquire(&self.permits, units) else {
+        let Some(permit) = self.acquire_required_attempt(units, miss) else {
             return false;
         };
         held.0 += units as usize * self.unit_bytes;
@@ -602,16 +725,20 @@ impl ProxyMemoryReservation {
     /// Admit a buffered response envelope and its terminal conversation
     /// projection as one try. A miss returns immediately so the caller can
     /// fail the already-executed response instead of queueing.
-    pub(crate) fn reserve_buffered_response_with_projection(
+    pub(crate) fn reserve_buffered_response_with_projection_once(
         &self,
         maximum: usize,
         projection_bytes: usize,
         projection_weight: usize,
         _deadline: tokio::time::Instant,
+        miss: &mut bool,
     ) -> Option<ConversationProjectionPermit> {
         let Ok(mut held) = self.held.lock() else {
             return None;
         };
+        if !self.admission_live.load(Ordering::Acquire) {
+            return None;
+        }
         if self.has_buffered_response() || maximum > MAX_BUFFERED_RESPONSE_BYTES {
             return None;
         }
@@ -622,7 +749,7 @@ impl ProxyMemoryReservation {
         let projection_bytes = projection_bytes.checked_mul(projection_weight)?;
         let projection_units = u32::try_from(projection_bytes.div_ceil(self.unit_bytes)).ok()?;
         let total_units = response_units.checked_add(projection_units)?;
-        let mut permit = Self::acquire(&self.permits, total_units)?;
+        let mut permit = self.acquire_required_attempt(total_units, miss)?;
         let projection = permit.split(projection_units as usize)?;
         held.0 = held
             .0
@@ -699,6 +826,9 @@ impl ProxyMemoryReservation {
     ) -> Option<ConversationProjectionPermit> {
         let projection = permit.split(projection_units as usize)?;
         let mut held = self.held.lock().ok()?;
+        if !self.admission_live.load(Ordering::Acquire) {
+            return None;
+        }
         held.0 = held
             .0
             .checked_add(response_units as usize * self.unit_bytes)?;
@@ -779,10 +909,18 @@ impl ProxyMemoryReservation {
         }
     }
 
-    fn resize_buffered_response(&self, required: usize, shrink: bool) -> bool {
+    fn resize_buffered_response_once(
+        &self,
+        required: usize,
+        shrink: bool,
+        miss: &mut bool,
+    ) -> bool {
         let Ok(mut held) = self.held.lock() else {
             return false;
         };
+        if !self.admission_live.load(Ordering::Acquire) {
+            return false;
+        }
         if !self.has_buffered_response() {
             return false;
         }
@@ -802,7 +940,7 @@ impl ProxyMemoryReservation {
             let Ok(units) = u32::try_from(extra / self.unit_bytes) else {
                 return false;
             };
-            let Some(permit) = Self::acquire(&self.permits, units) else {
+            let Some(permit) = self.acquire_required_attempt(units, miss) else {
                 return false;
             };
             match held.1.as_mut() {
@@ -863,7 +1001,11 @@ impl ProxyMemoryReservation {
         true
     }
 
-    pub(crate) fn own_response_bytes(&self, bytes: bytes::Bytes) -> Option<bytes::Bytes> {
+    pub(crate) fn own_response_bytes_once(
+        &self,
+        bytes: bytes::Bytes,
+        miss: &mut bool,
+    ) -> Option<bytes::Bytes> {
         struct Payload {
             bytes: bytes::Bytes,
             _permit: OwnedSemaphorePermit,
@@ -875,6 +1017,9 @@ impl ProxyMemoryReservation {
         }
         let required = bytes.len().checked_mul(CAPTURE_MEMORY_WEIGHT)?;
         let mut held = self.held.lock().ok()?;
+        if !self.admission_live.load(Ordering::Acquire) {
+            return None;
+        }
         let previous = self.response_bytes.load(Ordering::Acquire);
         let units = u32::try_from(required.div_ceil(self.unit_bytes)).ok()?;
         let previous_units = previous / self.unit_bytes;
@@ -883,7 +1028,7 @@ impl ProxyMemoryReservation {
         } else if units as usize <= previous_units {
             held.1.as_mut()?.split(units as usize)?
         } else {
-            let mut permit = Self::acquire(&self.permits, units - previous_units as u32)?;
+            let mut permit = self.acquire_required_attempt(units - previous_units as u32, miss)?;
             if previous_units > 0 {
                 permit.merge(held.1.as_mut()?.split(previous_units)?);
             }
@@ -924,6 +1069,7 @@ impl ProxyMemoryReservation {
     /// admission cannot use the capacity.
     pub(crate) fn release_rejected_request(&self) {
         if let Ok(mut held) = self.held.lock() {
+            self.admission_live.store(false, Ordering::Release);
             *held = (0, None);
         }
         if let Ok(mut retained) = self.retained.lock() {
@@ -1017,7 +1163,10 @@ impl ProxyMemoryReservation {
     ) -> Option<ConversationProjectionPermit> {
         let weighted = bytes.checked_mul(weight)?;
         let units = u32::try_from(weighted.div_ceil(self.unit_bytes)).ok()?;
-        Self::acquire(&self.permits, units)
+        self.permits
+            .clone()
+            .try_acquire_many_owned(units)
+            .ok()
             .map(|permit| ConversationProjectionPermit { _permit: permit })
     }
 
@@ -1072,6 +1221,79 @@ impl ProxyMemoryReservation {
         })
     }
 
+    /// Only the capture-local owner grows this envelope. A miss never waits
+    /// while holding a partial JSON tree; its observer exits and falls back.
+    pub(crate) fn try_extend_capture_json(&self, bytes: usize, nodes: usize) -> bool {
+        let Some(required) = bytes
+            .checked_mul(3)
+            .and_then(|n| nodes.checked_mul(256).and_then(|m| n.checked_add(m)))
+        else {
+            return false;
+        };
+        let current = self.json_reserved_bytes.load(Ordering::Acquire);
+        if required < current || !self.try_grow(required - current, 1) {
+            return false;
+        }
+        self.json_reserved_bytes.store(required, Ordering::Release);
+        self.json_body_ceiling.store(bytes, Ordering::Release);
+        self.json_node_ceiling.store(nodes, Ordering::Release);
+        true
+    }
+
+    /// Move already paid JSON credit exactly once. The donor is private to a
+    /// completed parser; no blocking reader or scratch allocation remains.
+    pub(crate) fn adopt_capture_json(&self, donor: &Self) -> bool {
+        if !Arc::ptr_eq(&self.permits, &donor.permits) || std::ptr::eq(self, donor) {
+            return false;
+        }
+        let Ok(mut target) = self.held.lock() else {
+            return false;
+        };
+        if !self.admission_live.load(Ordering::Acquire)
+            || self.json_reserved_bytes.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        let Ok(mut source) = donor.held.lock() else {
+            return false;
+        };
+        if !donor.admission_live.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(total) = target.0.checked_add(source.0) else {
+            return false;
+        };
+        let Some(credit) = source.1.take() else {
+            return false;
+        };
+        match target.1.as_mut() {
+            Some(existing) => existing.merge(credit),
+            None => target.1 = Some(credit),
+        }
+        // Separate rounded owners can hold one extra quantum. Reconcile only
+        // that rounding excess, never release and reacquire the tree's credit.
+        let units = total.div_ceil(self.unit_bytes);
+        if let Some(credit) = target.1.as_mut() {
+            drop(credit.split(credit.num_permits().saturating_sub(units)));
+        }
+        target.0 = total;
+        source.0 = 0;
+        self.json_body_ceiling.store(
+            donor.json_body_ceiling.swap(0, Ordering::AcqRel),
+            Ordering::Release,
+        );
+        self.json_node_ceiling.store(
+            donor.json_node_ceiling.swap(0, Ordering::AcqRel),
+            Ordering::Release,
+        );
+        self.json_reserved_bytes.store(
+            donor.json_reserved_bytes.swap(0, Ordering::AcqRel),
+            Ordering::Release,
+        );
+        donor.admission_live.store(false, Ordering::Release);
+        true
+    }
+
     pub(crate) fn try_reserve_json_shape(&self, bytes: usize, nodes: usize) -> bool {
         let Some(required) = bytes.checked_mul(3).and_then(|bytes| {
             nodes
@@ -1094,28 +1316,46 @@ impl ProxyMemoryReservation {
         let Some(weighted) = bytes.checked_mul(weight) else {
             return false;
         };
-        let Ok(mut held) = self.held.lock() else {
-            return false;
-        };
-        let Some(total) = held.0.checked_add(weighted) else {
-            return false;
-        };
-        let Ok(units) = u32::try_from(
-            total
-                .div_ceil(self.unit_bytes)
-                .saturating_sub(held.0.div_ceil(self.unit_bytes)),
-        ) else {
-            return false;
-        };
-        let Ok(permit) = self.permits.clone().try_acquire_many_owned(units) else {
-            return false;
-        };
-        match held.1.as_mut() {
-            Some(existing) => existing.merge(permit),
-            None => held.1 = Some(permit),
+        let mut pressure = None;
+        loop {
+            let Ok(mut held) = self.held.lock() else {
+                return false;
+            };
+            if !self.admission_live.load(Ordering::Acquire) {
+                return false;
+            }
+            // A revocation can release this owner's idle credits. Recompute
+            // both total and rounding from the current state on every retry.
+            let Some(total) = held.0.checked_add(weighted) else {
+                return false;
+            };
+            let Ok(units) = u32::try_from(
+                total
+                    .div_ceil(self.unit_bytes)
+                    .saturating_sub(held.0.div_ceil(self.unit_bytes)),
+            ) else {
+                return false;
+            };
+            match self.permits.try_speculative(units) {
+                Ok(permit) => {
+                    match held.1.as_mut() {
+                        Some(existing) => existing.merge(permit),
+                        None => held.1 = Some(permit),
+                    }
+                    held.0 = total;
+                    return true;
+                }
+                Err(tokio::sync::TryAcquireError::NoPermits) if units > 0 => {}
+                Err(_) => return false,
+            }
+            drop(held);
+            if self.speculative || pressure.is_some() {
+                return false;
+            }
+            // Never invoke a revocable owner's destructor while holding this
+            // reservation lock. A synchronous try does not join the FIFO.
+            pressure = Some(self.permits.pressure());
         }
-        held.0 = total;
-        true
     }
 }
 

@@ -322,6 +322,16 @@ pub(super) struct AppliedTraffic {
 }
 
 impl AppliedTraffic {
+    fn unchanged(request_json: Value, model: String) -> Self {
+        Self {
+            request_json,
+            requested_model: model.clone(),
+            model,
+            upstream_account_hint: None,
+            request_rewrite_supplied: false,
+        }
+    }
+
     pub(in crate::api) fn changes_pinned_envelope(&self, original: &Value) -> bool {
         self.request_rewrite_supplied
             || original != &self.request_json
@@ -379,7 +389,15 @@ async fn apply_traffic_policy_inner(
 ) -> Result<AppliedTraffic, AppError> {
     let requested_model = requested_traffic_model(&original_request_json)?;
     authorize_traffic_model(state, key, protocols.routing, &requested_model).await?;
+    let plugins = state.plugins.clone();
+    if !plugins.has_traffic_hooks() {
+        return Ok(AppliedTraffic::unchanged(
+            original_request_json,
+            requested_model,
+        ));
+    }
     let applied = apply_traffic_plugin(
+        plugins,
         state,
         key,
         protocols.client,
@@ -404,6 +422,7 @@ pub(super) async fn apply_traffic_plugin_for_existing_idempotency(
 ) -> Result<AppliedTraffic, AppError> {
     let requested_model = requested_traffic_model(&original_request_json)?;
     apply_traffic_plugin(
+        state.plugins.clone(),
         state,
         key,
         client_protocol,
@@ -459,6 +478,7 @@ fn requested_traffic_model(request_json: &Value) -> Result<String, AppError> {
 }
 
 async fn apply_traffic_plugin(
+    plugins: crate::plugin::PluginRuntime,
     state: &AppState,
     key: &AuthenticatedKey,
     client_protocol: &str,
@@ -466,15 +486,11 @@ async fn apply_traffic_plugin(
     requested_model: String,
     memory: Option<std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>>,
 ) -> Result<AppliedTraffic, AppError> {
-    let plugins = state.plugins.clone();
     if !plugins.has_traffic_hooks() {
-        return Ok(AppliedTraffic {
-            request_json: original_request_json,
-            requested_model: requested_model.clone(),
-            model: requested_model,
-            upstream_account_hint: None,
-            request_rewrite_supplied: false,
-        });
+        return Ok(AppliedTraffic::unchanged(
+            original_request_json,
+            requested_model,
+        ));
     }
     let plugin_configurations = plugins
         .resolved_traffic_configurations(key.tenant_id)

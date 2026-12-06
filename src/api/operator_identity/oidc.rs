@@ -154,6 +154,8 @@ struct Flow {
     state: String,
     nonce: String,
     verifier: String,
+    #[serde(default)]
+    return_to: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Session {
@@ -161,11 +163,65 @@ struct Session {
     issuer: String,
     subject: String,
     principal: Uuid,
-    generation: i64,
-    link_id: String,
+    human_grant_id: Uuid,
+    groups: Option<Vec<String>>,
+    roles: Option<Vec<String>>,
 }
 
-pub(in crate::api) async fn login(State(state): State<AppState>) -> Result<Response, AppError> {
+#[derive(Deserialize)]
+pub(in crate::api) struct LoginQuery {
+    return_to: Option<String>,
+}
+
+fn operator_return_to(value: &str) -> Option<String> {
+    if value.len() > 4096 || value.contains(['#', '\\']) || value.chars().any(char::is_control) {
+        return None;
+    }
+    let (path, query) = value.split_once('?').unwrap_or((value, ""));
+    let slug = path.strip_prefix('/')?;
+    if !crate::api::web::known_operator_slug(slug) {
+        return None;
+    }
+    if slug == "overview" {
+        return query.is_empty().then(|| "/".to_owned());
+    }
+    if query.is_empty() {
+        return Some(path.to_owned());
+    }
+    if path != "/proxy-groups" {
+        return None;
+    }
+    let mut account = None;
+    let mut tenant = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        let field = match key.as_ref() {
+            "account" => &mut account,
+            "tenant" => &mut tenant,
+            _ => return None,
+        };
+        if field.is_some()
+            || value.is_empty()
+            || value.len() > 200
+            || value.chars().any(|ch| ch.is_control() || ch == '\u{fffd}')
+        {
+            return None;
+        }
+        *field = Some(value);
+    }
+    let mut context = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in [("account", account), ("tenant", tenant)] {
+        if let Some(value) = value {
+            context.append_pair(key, &value);
+        }
+    }
+    let query = context.finish();
+    (!query.is_empty()).then(|| format!("{path}?{query}"))
+}
+
+pub(in crate::api) async fn login(
+    State(state): State<AppState>,
+    Query(query): Query<LoginQuery>,
+) -> Result<Response, AppError> {
     let config = OidcConfig::configured().ok_or(AppError::NotFound)?;
     start_cleanup(state.db.clone());
     let http = client()?;
@@ -174,6 +230,7 @@ pub(in crate::api) async fn login(State(state): State<AppState>) -> Result<Respo
         state: random()?,
         nonce: random()?,
         verifier: random()?,
+        return_to: query.return_to.as_deref().and_then(operator_return_to),
     };
     let binding = random()?;
     state
@@ -220,6 +277,55 @@ struct Claims {
     #[serde(default)]
     azp: Option<String>,
     aud: serde_json::Value,
+    #[serde(flatten)]
+    other: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+fn signed_membership(claims: &Claims, setting: &str) -> Result<Option<Vec<String>>, AppError> {
+    let claim = match std::env::var(setting) {
+        Ok(claim) => claim,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(_) => return Err(AppError::Unauthorized),
+    };
+    if claim.is_empty() || claim.len() > 128 || claim.chars().any(char::is_control) {
+        return Err(AppError::Unauthorized);
+    }
+    let values = claims
+        .other
+        .get(&claim)
+        .and_then(serde_json::Value::as_array)
+        .ok_or(AppError::Unauthorized)?;
+    if values.len() > 32 {
+        return Err(AppError::Unauthorized);
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for value in values {
+        let id = value
+            .as_str()
+            .filter(|id| super::valid_uid(id))
+            .ok_or(AppError::Unauthorized)?;
+        if !ids.insert(id.to_owned()) {
+            return Err(AppError::Unauthorized);
+        }
+    }
+    Ok(Some(ids.into_iter().collect()))
+}
+
+async fn matching_grant(
+    db: &crate::db::Database,
+    issuer: &str,
+    subject: &str,
+    groups: Option<&[String]>,
+    roles: Option<&[String]>,
+) -> Result<(Uuid, AuthenticatedService, String), AppError> {
+    use crate::db::OperatorGrantSelector::{Group, Role, Subject};
+    let selectors: Vec<_> = std::iter::once(Subject(subject))
+        .chain(groups.into_iter().flatten().map(|id| Group(id)))
+        .chain(roles.into_iter().flatten().map(|id| Role(id)))
+        .collect();
+    db.read_matching_operator_human_grant(issuer, &selectors)
+        .await?
+        .ok_or(AppError::Forbidden)
 }
 
 pub(in crate::api) async fn callback(
@@ -292,22 +398,24 @@ pub(in crate::api) async fn callback(
         now,
     )?;
     verify_access_token_hash(claims.at_hash.as_deref(), tokens.access_token.as_deref())?;
-    let identity = state
-        .db
-        .authenticate_operator_identity(config.issuer.as_str(), &claims.sub)
-        .await?;
+    let groups = signed_membership(&claims, "MTC_OPERATOR_OIDC_GROUP_IDS_CLAIM")?;
+    let roles = signed_membership(&claims, "MTC_OPERATOR_OIDC_ROLE_IDS_CLAIM")?;
+    let (human_grant_id, identity, _) = matching_grant(
+        &state.db,
+        config.issuer.as_str(),
+        &claims.sub,
+        groups.as_deref(),
+        roles.as_deref(),
+    )
+    .await?;
     let session = Session {
         session_epoch: Uuid::new_v4(),
         issuer: config.issuer.to_string(),
-        subject: claims.sub.clone(),
-        link_id: state
-            .db
-            .operator_identity_link_id(config.issuer.as_str(), &claims.sub)
-            .await?,
+        subject: claims.sub,
         principal: identity.service_id.ok_or(AppError::Unauthorized)?,
-        generation: identity
-            .credential_generation
-            .ok_or(AppError::Unauthorized)?,
+        human_grant_id,
+        groups,
+        roles,
     };
     let token = random()?;
     state
@@ -319,7 +427,8 @@ pub(in crate::api) async fn callback(
             (now + SESSION_SECONDS).min(claims.exp),
         )
         .await?;
-    let mut response = Redirect::to("/").into_response();
+    let return_to = flow.return_to.as_deref().and_then(operator_return_to);
+    let mut response = Redirect::to(return_to.as_deref().unwrap_or("/")).into_response();
     set_cookie(&mut response, COOKIE, &token, SESSION_SECONDS, "Strict")?;
     set_cookie(&mut response, FLOW_COOKIE, "", 0, "Lax")?;
     Ok(response)
@@ -331,6 +440,18 @@ pub(super) async fn authenticate_context(
 ) -> Result<(AuthenticatedService, Uuid), AppError> {
     let (identity, session, _) = validated_session(headers, state, config).await?;
     Ok((identity, session.session_epoch))
+}
+
+pub(super) async fn refresh_grant(
+    headers: &HeaderMap,
+    state: &AppState,
+    config: &OidcConfig,
+) -> Result<Uuid, AppError> {
+    let (identity, session, _) = validated_session(headers, state, config).await?;
+    if !identity.allows("oauth:write") {
+        return Err(AppError::Forbidden);
+    }
+    Ok(session.human_grant_id)
 }
 
 async fn validated_session(
@@ -351,14 +472,15 @@ async fn validated_session(
     if session.issuer != config.issuer.as_str() {
         return Err(AppError::Unauthorized);
     }
-    let (identity, display_name, link_id) = state
-        .db
-        .bound_operator_identity(&session.issuer, &session.subject)
-        .await?;
-    if link_id != session.link_id
-        || identity.service_id != Some(session.principal)
-        || identity.credential_generation != Some(session.generation)
-    {
+    let (current_grant, identity, display_name) = matching_grant(
+        &state.db,
+        &session.issuer,
+        &session.subject,
+        session.groups.as_deref(),
+        session.roles.as_deref(),
+    )
+    .await?;
+    if session.human_grant_id != current_grant || identity.service_id != Some(session.principal) {
         return Err(AppError::Unauthorized);
     }
     Ok((identity, session, display_name))
@@ -385,6 +507,9 @@ pub(in crate::api) async fn session_context(
                 "session_epoch": session.session_epoch,
                 "display_name": display_name,
                 "authorization_scope": authorization_scope,
+                "scopes": identity.scopes,
+                "groups": session.groups,
+                "roles": session.roles,
             }))
             .into_response(),
         )
@@ -546,16 +671,54 @@ mod tests {
             )
             .await
             .unwrap();
-        let issuer = "https://issuer.example.test/";
-        let subject = "route-boundary-fixture";
-        state
+        let copy_subject = "credential-copy-fixture";
+        let copy_grant = state
             .db
-            .link_operator_identity(issuer, subject, principal.service_id)
+            .create_operator_human_grant(
+                "https://issuer.example.test/",
+                crate::db::OperatorGrantSelector::Subject(copy_subject),
+                principal.service_id,
+                &["service_tokens:write".into()],
+                None,
+            )
             .await
             .unwrap();
-        let identity = state
+        let copy_cookie = random().unwrap();
+        let copy_session = Session {
+            session_epoch: Uuid::new_v4(),
+            issuer: "https://issuer.example.test/".into(),
+            subject: copy_subject.into(),
+            principal: principal.service_id,
+            human_grant_id: copy_grant,
+            groups: None,
+            roles: None,
+        };
+        state
             .db
-            .authenticate_operator_identity(issuer, subject)
+            .save_operator_session(
+                &format!("session:{}", digest(&copy_cookie)),
+                &serde_json::to_string(&copy_session).unwrap(),
+                crate::db::unix_millis() / 1000 + 900,
+            )
+            .await
+            .unwrap();
+        let issuer = "https://issuer.example.test/";
+        let subject = "route-boundary-fixture";
+        let selector = crate::db::OperatorGrantSelector::Subject(subject);
+        let human_grant_id = state
+            .db
+            .create_operator_human_grant(
+                issuer,
+                selector,
+                principal.service_id,
+                &[
+                    "keys:write".into(),
+                    "requests:read".into(),
+                    "metrics:read".into(),
+                    "upstreams:import:write".into(),
+                ],
+                None,
+            )
             .await
             .unwrap();
         let session = Session {
@@ -563,12 +726,9 @@ mod tests {
             issuer: issuer.into(),
             subject: subject.into(),
             principal: principal.service_id,
-            generation: identity.credential_generation.unwrap(),
-            link_id: state
-                .db
-                .operator_identity_link_id(issuer, subject)
-                .await
-                .unwrap(),
+            human_grant_id,
+            groups: None,
+            roles: None,
         };
         let token = random().unwrap();
         state
@@ -581,7 +741,64 @@ mod tests {
             .await
             .unwrap();
         let db = state.db.clone();
+        let gateway =
+            crate::api::router_for_role(state.clone(), crate::config::RuntimeRole::Gateway);
         let app = crate::api::router_for_role(state, crate::config::RuntimeRole::Control);
+        let page = |path: &str, host: &str| {
+            axum::http::Request::get(path)
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap()
+        };
+        for path in ["/sessions", "/plugin--fixture--workspace"] {
+            let response = app
+                .clone()
+                .oneshot(page(path, "operator.example.test"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                app.clone()
+                    .oneshot(page(path, "portal.example.test"))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                gateway
+                    .clone()
+                    .oneshot(page(path, "operator.example.test"))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        for path in [
+            "/unknown",
+            "/sessions/",
+            "/v1",
+            "/internal",
+            "/operator/auth/missing",
+        ] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(page(path, "operator.example.test"))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let overview = app
+            .clone()
+            .oneshot(page("/overview", "operator.example.test"))
+            .await
+            .unwrap();
+        assert_eq!(overview.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(overview.headers()[header::LOCATION], "/");
         let browser = |method: &str, path: &str, body: &str| {
             axum::http::Request::builder()
                 .method(method)
@@ -701,6 +918,42 @@ mod tests {
             app.clone().oneshot(no_cookie).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
+        let copy_path = format!("/internal/v1/service-tokens/{}/copy", principal.service_id);
+        let anonymous_copy = axum::http::Request::post(copy_path.as_str())
+            .header(header::ORIGIN, "https://operator.example.test")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(anonymous_copy).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(browser("POST", &copy_path, ""))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let mut permitted = browser("POST", &copy_path, "");
+        permitted.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{COOKIE}={copy_cookie}")).unwrap(),
+        );
+        let copied = app.clone().oneshot(permitted).await.unwrap();
+        assert_eq!(copied.status(), StatusCode::OK);
+        assert_eq!(copied.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = axum::body::to_bytes(copied.into_body(), 4096)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .expect("credential-copy response must decode without exposing credentials");
+        assert!(
+            value["token"].as_str() == Some(principal.token.as_str()),
+            "credential copy returns the original token"
+        );
+        assert_eq!(value["credential_generation"], 1);
         let mut epochs = Vec::new();
         for _ in 0..2 {
             let response = app
@@ -720,6 +973,9 @@ mod tests {
                     "session_epoch": session.session_epoch,
                     "display_name": "interactive and machine boundary fixture",
                     "authorization_scope": "global",
+                    "scopes": ["keys:write", "requests:read", "metrics:read", "upstreams:import:write"],
+                    "groups": null,
+                    "roles": null,
                 })
             );
             let epoch = value["session_epoch"].as_str().unwrap();
@@ -751,7 +1007,9 @@ mod tests {
         )
         .await
         .unwrap();
-        db.unlink_operator_identity(issuer, subject).await.unwrap();
+        db.revoke_operator_human_grant(issuer, selector)
+            .await
+            .unwrap();
         assert_eq!(
             app.clone()
                 .oneshot(browser("GET", "/operator/auth/session", ""))
@@ -760,9 +1018,15 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
-        db.link_operator_identity(issuer, subject, principal.service_id)
-            .await
-            .unwrap();
+        db.create_operator_human_grant(
+            issuer,
+            selector,
+            principal.service_id,
+            &["requests:read".into()],
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             app.oneshot(browser("GET", "/operator/auth/session", ""))
                 .await
@@ -771,6 +1035,36 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
     }
+    #[test]
+    fn return_to_accepts_only_builtin_routes_and_known_navigation_context() {
+        assert_eq!(
+            operator_return_to("/requests").as_deref(),
+            Some("/requests")
+        );
+        assert_eq!(
+            operator_return_to("/proxy-groups?tenant=team&account=account-1").as_deref(),
+            Some("/proxy-groups?account=account-1&tenant=team")
+        );
+        for rejected in [
+            "/",
+            "//external.example/requests",
+            "https://external.example/requests",
+            r"/\external.example",
+            "/%72equests",
+            "/requests/",
+            "/requests?token=example",
+            "/requests#fragment",
+            "/v1",
+            "/portal",
+            "/operator/auth/login",
+            "/unknown",
+            "/proxy-groups?account=a&account=b",
+            "/proxy-groups?tenant=%0a",
+        ] {
+            assert_eq!(operator_return_to(rejected), None, "{rejected}");
+        }
+    }
+
     #[test]
     fn client_secret_basic_encodes_reserved_characters() {
         assert_eq!(basic_component("id:with space+"), "id%3Awith+space%2B");
