@@ -385,6 +385,7 @@ pub(super) async fn source_archive_envelope_in_transaction(
     Ok((history_identity, envelope))
 }
 
+#[cfg(test)]
 pub(super) async fn capture_event_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     event_id: &str,

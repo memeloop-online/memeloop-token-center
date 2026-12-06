@@ -258,6 +258,7 @@ impl Database {
         Ok(Some(event))
     }
 
+    #[cfg(test)]
     pub(crate) async fn history_original_event_in_transaction(
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
