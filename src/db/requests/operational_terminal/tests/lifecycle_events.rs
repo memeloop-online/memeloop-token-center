@@ -384,6 +384,14 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
         .execute(&fixture.database.pool)
         .await
         .unwrap();
+    let locator_guard = match fixture.database.backend {
+        DatabaseBackend::PostgreSql => include_str!("staged_event_locator_guard.postgres.sql"),
+        DatabaseBackend::Sqlite => include_str!("staged_event_locator_guard.sqlite.sql"),
+    };
+    sqlx::raw_sql(locator_guard)
+        .execute(&fixture.database.pool)
+        .await
+        .unwrap();
     fixture.database.deferred_operational_events_test = true;
     let db = &fixture.database;
     let id = fixture.claim.request_id;

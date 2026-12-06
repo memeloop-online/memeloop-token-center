@@ -1850,6 +1850,12 @@ async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recover
     .execute(&db.pool)
     .await
     .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../requests/operational_terminal/tests/staged_event_locator_guard.postgres.sql"
+    ))
+    .execute(&db.pool)
+    .await
+    .unwrap();
     db.deferred_operational_events_test = true;
     let (key, reservation, id) = admitted(&db, false).await;
     let mut gate = db.pool.begin().await.unwrap();
@@ -1886,6 +1892,13 @@ async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recover
         db.history_refresh().await,
         Err(crate::request_history::HistoryError::Changed)
     ));
+    assert!(
+        sqlx::query("DELETE FROM request_record_locators WHERE id=$1")
+            .bind(id.to_string())
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
     sqlx::query("DELETE FROM request_records WHERE id=$1")
         .bind(id.to_string())
         .execute(&db.pool)
