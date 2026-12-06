@@ -204,7 +204,13 @@ async fn kimi_error_envelopes_preserve_original_bytes_and_safe_internal_classifi
                     assert_eq!(detail.response_body, original);
                 } else {
                     assert_eq!(detail.response_body, Value::Null);
-                    assert!(!detail.archive.response.complete);
+                    assert!(detail.archive.response.complete);
+                    assert_eq!(
+                        detail.archive.response.preview,
+                        Some(crate::model::RequestArchivePreviewView::Stream {
+                            bytes: body.len() as u64,
+                        })
+                    );
                 }
             } else {
                 assert_eq!(detail.response_body, Value::String(body.clone()));
