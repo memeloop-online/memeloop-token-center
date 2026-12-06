@@ -687,7 +687,7 @@ mod tests {
                     .unwrap();
             }
             let sql = native_count_sql(DatabaseBackend::PostgreSql, true, indexed);
-            let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            let plan_row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) {sql}"
             )))
             .bind("plan")
@@ -696,6 +696,11 @@ mod tests {
             .fetch_one(&pg)
             .await
             .unwrap();
+            // EXPLAIN FORMAT JSON returns PostgreSQL json (text wire format).
+            // Decode that fixed result as text without adding SQLx's optional
+            // JSON feature to the product dependency graph.
+            let plan_text: String = plan_row.try_get_unchecked(0).unwrap();
+            let plan: serde_json::Value = serde_json::from_str(&plan_text).unwrap();
             fn scans_old(plan: &serde_json::Value) -> bool {
                 if plan["Relation Name"] == "records_old"
                     && plan["Actual Loops"].as_u64().unwrap_or(0) > 0

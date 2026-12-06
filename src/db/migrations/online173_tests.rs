@@ -192,7 +192,7 @@ async fn postgres173_full_172_ledger_upgrade_preserves_business_and_reentry() {
     let pepper = b"upgrade173 contract";
     let issued = db
         .create_key(
-            crate::model::CreateKeyInput {
+            crate::db::CreateKeyInput {
                 tenant_external_id: "upgrade173".into(),
                 principal_external_id: "principal".into(),
                 alias: "upgrade173".into(),
