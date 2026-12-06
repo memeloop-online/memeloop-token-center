@@ -912,6 +912,11 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         name: "operator_browser_sessions",
         sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
     },
+    Migration {
+        version: 172,
+        name: "operator_human_grants",
+        sql: include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
+    },
 ];
 
 pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
@@ -1789,6 +1794,11 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         version: 171,
         name: "operator_browser_sessions",
         sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
+    },
+    Migration {
+        version: 172,
+        name: "operator_human_grants",
+        sql: include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
     },
 ];
 

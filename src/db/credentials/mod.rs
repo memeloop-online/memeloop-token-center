@@ -3,6 +3,7 @@ use super::*;
 mod copy;
 mod keys;
 mod lifecycle;
+mod operator_grants;
 mod operator_sessions;
 mod service_tokens;
 
