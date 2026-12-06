@@ -2,7 +2,6 @@
 //! No blocking task exists until every input byte has arrived.
 use std::{io, sync::Arc};
 
-use bytes::Bytes;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -389,6 +388,7 @@ impl CaptureJson {
 mod tests {
     use super::super::carrier::LeasedCaptureSegment;
     use super::*;
+    use bytes::Bytes;
 
     fn leased(budget: &ProxyMemoryBudget, bytes: Bytes) -> Bytes {
         struct Leased {
