@@ -508,14 +508,14 @@ async fn prepare_inner(
             &quota_candidates,
             crate::db::unix_millis(),
         );
-        let result = tokio::time::timeout_at(hook_deadline, async {
-            #[cfg(test)]
+        #[cfg(test)]
+        let observations = async {
             if let Ok(delay) = QUOTA_SNAPSHOT_READ_WAIT_FOR_TEST.try_with(|delay| *delay) {
                 tokio::time::sleep(delay).await;
             }
             observations.await
-        })
-        .await;
+        };
+        let result = tokio::time::timeout_at(hook_deadline, observations).await;
         quota_snapshot.finish(match &result {
             Ok(Ok(_)) => "returned",
             Ok(Err(_)) => "error",
