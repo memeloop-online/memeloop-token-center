@@ -90,3 +90,53 @@ async fn postgres173_online_upgrade_reuses_index_and_rejects_wrong_definition() 
     drop(connection);
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn sqlite173_normal_upgrade_and_replay_verify_owned_index() {
+    let database = Database::connect("sqlite::memory:").await.unwrap();
+    database.migrate().await.unwrap();
+    let mut connection = database.pool.acquire().await.unwrap();
+    sqlx::query("DROP INDEX request_record_locators_created_tenant_id_idx")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM schema_migrations WHERE version=173")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    let before: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations")
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    assert_eq!(before, 172);
+    let mut tx = connection.begin().await.unwrap();
+    apply_migration_range(&mut tx, SQLITE_MIGRATIONS, 173, 173)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let first: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE name='request_record_locators_created_tenant_id_idx'",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .unwrap();
+    let mut tx = connection.begin().await.unwrap();
+    apply_migration_range(&mut tx, SQLITE_MIGRATIONS, 173, 173)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let repeated: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE name='request_record_locators_created_tenant_id_idx'",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .unwrap();
+    assert_eq!(first, repeated);
+    drop(connection);
+    assert!(database.verify_sqlite_runtime().await.unwrap());
+    sqlx::query("DROP INDEX request_record_locators_created_tenant_id_idx")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    assert!(database.verify_sqlite_runtime().await.is_err());
+}
