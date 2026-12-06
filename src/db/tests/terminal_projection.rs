@@ -1758,3 +1758,78 @@ async fn postgres_terminal_writer_does_not_capture_sibling_events() {
         .await
         .unwrap();
 }
+
+/// Diagnostic for the ungated compatibility path on the release baseline.
+/// When that path is retired, replace the blocked-state assertion with a
+/// successful terminal commit while the same PostgreSQL cursor stays held.
+#[tokio::test]
+#[ignore = "requires CI PostgreSQL"]
+async fn postgres_synchronous_finish_waits_on_global_event_cursor() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect_with_max(isolated.url(), 6)
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    let (key, reservation, id) = admitted(&db, false).await;
+    let reservation_id = reservation.id;
+    let mut gate = db.pool.begin().await.unwrap();
+    let gate_pid: i64 = sqlx::query_scalar("SELECT pg_backend_pid()::BIGINT")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+        .bind(0x4d54_4345_i32)
+        .bind(1_i32)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let writer_db = db.clone().with_terminal_projection_enabled(false);
+    let writer = tokio::spawn(async move {
+        writer_db
+            .finish_proxy_request(finish(&key, &reservation, id))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks l
+                 WHERE l.locktype='advisory' AND NOT l.granted
+                   AND l.classid::BIGINT=$1 AND l.objid::BIGINT=$2 AND l.objsubid=2
+                   AND CAST($3 AS INTEGER)=ANY(pg_blocking_pids(l.pid))",
+            )
+            .bind(0x4d54_4345_i64)
+            .bind(1_i64)
+            .bind(gate_pid)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if blocked == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the synchronous request must reach the held SSE cursor");
+    let visible: (Option<i64>, i64, i64) = sqlx::query_as(
+        "SELECT q.completed_at,
+                (SELECT COUNT(*) FROM ledger_entries WHERE source=q.reservation_id AND kind='usage'),
+                (SELECT COUNT(*) FROM request_events WHERE request_id=q.id AND event_kind='finished')
+         FROM request_records q WHERE q.id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(visible, (None, 0, 0));
+    gate.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .expect("unlocking the SSE cursor releases the synchronous writer")
+        .unwrap()
+        .unwrap();
+    assert_counts_for_event(&db, id, reservation_id, 1, "finished").await;
+    db.close().await;
+    isolated.cleanup().await;
+}
