@@ -1886,8 +1886,13 @@ async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recover
     .unwrap();
     assert!(visible.0.is_some());
     assert_eq!((visible.1, visible.2, visible.3), (1, 1, 0));
-    let replay = db.finish_proxy_request(finish(&key, &reservation, id)).await;
-    assert!(matches!(replay, Ok(FinishProxyRequestResult::AlreadyFinished { .. })));
+    let replay = db
+        .finish_proxy_request(finish(&key, &reservation, id))
+        .await;
+    assert!(matches!(
+        replay,
+        Ok(FinishProxyRequestResult::AlreadyFinished { .. })
+    ));
     assert!(matches!(
         db.history_refresh().await,
         Err(crate::request_history::HistoryError::Changed)
@@ -1899,11 +1904,42 @@ async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recover
             .await
             .is_err()
     );
-    sqlx::query("DELETE FROM request_records WHERE id=$1")
-        .bind(id.to_string())
-        .execute(&db.pool)
+    // Retire the actual leaf used by the request rather than issuing a
+    // row DELETE. The frozen locator must outlive that schema operation.
+    let leaf: String = sqlx::query_scalar(
+        "SELECT c.relname::TEXT FROM request_records r JOIN pg_class c ON c.oid=r.tableoid WHERE r.id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let suffix = leaf
+        .strip_prefix("request_records_")
+        .expect("request lives in a request-record leaf partition");
+    assert!(suffix.len() == 8 && suffix.bytes().all(|byte| byte.is_ascii_digit()));
+    let mut retire = db.pool.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE request_records DETACH PARTITION {leaf}"
+    )))
+    .execute(&mut *retire)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {leaf}")))
+        .execute(&mut *retire)
         .await
         .unwrap();
+    retire.commit().await.unwrap();
+    let source_state: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM request_records WHERE id=$1),
+                (SELECT COUNT(*) FROM request_record_locators WHERE id=$1 AND finished_event_envelope_json IS NOT NULL),
+                CAST(CASE WHEN to_regclass($2) IS NULL THEN 1 ELSE 0 END AS BIGINT)",
+    )
+    .bind(id.to_string())
+    .bind(&leaf)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(source_state, (0, 1, 1));
     gate.rollback().await.unwrap();
     db.publish_pending_proxy_started_events().await.unwrap();
     db.publish_pending_proxy_started_events().await.unwrap();
