@@ -262,6 +262,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             let codex_responses_progress_heartbeat =
                 is_sse && is_codex_route && matches!(protocol, Protocol::OpenAiResponses);
             let mut transport_error: Option<&'static str> = None;
+            let mut output_capacity_rejection = None;
             let mut codex_chat_translation_error = None;
             let mut response_bytes = 0_usize;
             let mut billable_queued = false;
@@ -289,9 +290,9 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                         + sse_capture
                             .as_ref()
                             .map_or(0, |state| state.retained_framing_capacity())
-                        + terminal_frames.metadata_capacity()
-                        + terminal_delivery.retained_bytes();
+                        + terminal_frames.metadata_capacity();
                     if !budget.reconcile_retained(retained) {
+                        output_capacity_rejection = Some("stream_reconcile");
                         transport_error = Some("upstream_response_memory_capacity");
                         break;
                     }
@@ -335,6 +336,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                             };
                             let heartbeat = if let Some(budget) = _sse_streaming_memory.as_ref() {
                                 let Some(bytes) = budget.retain_output(heartbeat) else {
+                                    output_capacity_rejection = Some("heartbeat_output");
                                     transport_error = Some("upstream_response_memory_capacity");
                                     break;
                                 };
@@ -608,6 +610,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                                 match translator.translate_frame(&frame.bytes) {
                                     Ok(Some(bytes)) => {
                                         frame.bytes = bytes;
+                                        frame.output_charged = false;
                                         translated.push(frame);
                                     }
                                     Ok(None) => {}
@@ -657,8 +660,11 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                             continue;
                         }
                         for mut frame in delivery_frames {
-                            if let Some(budget) = _sse_streaming_memory.as_ref() {
+                            if !frame.output_charged
+                                && let Some(budget) = _sse_streaming_memory.as_ref()
+                            {
                                 let Some(bytes) = budget.retain_output(frame.bytes) else {
+                                    output_capacity_rejection = Some("delivery_output");
                                     transport_error = Some("upstream_response_memory_capacity");
                                     break;
                                 };
@@ -771,6 +777,26 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                 }
             }
             drop(upstream_stream);
+            if let Some(stage) = output_capacity_rejection {
+                tracing::warn!(
+                    %request_id,
+                    %upstream_account_id,
+                    stage,
+                    "upstream response output memory unavailable"
+                );
+                if matches!(protocol, Protocol::OpenAiResponses | Protocol::OpenAiResponsesCompact)
+                    && is_sse && !body_sender.is_closed()
+                {
+                    let _ = tokio::time::timeout(
+                        MAX_DOWNSTREAM_SEND_WAIT,
+                        body_sender.send(Ok(crate::api::sse::safe_failure_event(
+                            "upstream_response_memory_capacity",
+                            "upstream_response_memory_capacity",
+                        ))),
+                    )
+                    .await;
+                }
+            }
             stream_phase.finish(
                 transport_error.unwrap_or("completed"),
                 Some(status.as_u16()),

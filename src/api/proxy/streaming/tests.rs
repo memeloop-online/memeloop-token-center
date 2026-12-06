@@ -501,6 +501,7 @@ fn terminal_barrier_bounds_the_tail_and_preserves_terminal_billing_class() {
     assert!(
         held.hold(SseDeliveryFrame {
             bytes: Bytes::from_static(b"terminal-output"),
+            output_charged: false,
             billable: true,
             terminal: true,
         })
@@ -516,6 +517,7 @@ fn terminal_barrier_bounds_the_tail_and_preserves_terminal_billing_class() {
                 crate::api::limits::MAX_RESPONSES_SSE_TERMINAL_HOLD_BYTES
                     + 1
             ]),
+            output_charged: false,
             billable: false,
             terminal: true,
         })
@@ -548,7 +550,8 @@ async fn thirty_two_live_streams_deliver_small_fragmented_events_and_cancel_clea
             let frames = capture.push_delivery_frames(&output).unwrap();
             let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
             for frame in frames {
-                sender.send(allocation.retain_output(frame.bytes).unwrap()).await.unwrap();
+                assert!(frame.output_charged);
+                sender.send(frame.bytes).await.unwrap();
             }
             assert!(allocation.reconcile_retained(sanitizer.retained_capacity() + capture.retained_framing_capacity()));
             ready.wait().await;
