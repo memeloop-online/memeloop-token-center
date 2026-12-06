@@ -46,6 +46,7 @@ RUN mkdir -p src/bin tests \
     && cargo clean --release --package memeloop-token-center \
     && rm -rf src tests
 COPY src ./src
+COPY web/src/app/operatorRouteKeys.ts ./web/src/app/operatorRouteKeys.ts
 COPY migrations ./migrations
 COPY schemas ./schemas
 COPY openapi/openapi.json ./openapi/openapi.json

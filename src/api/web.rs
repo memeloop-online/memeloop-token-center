@@ -15,12 +15,13 @@ pub(super) fn known_operator_slug(slug: &str) -> bool {
     }
     fn plugin_component(value: &str) -> bool {
         (1..=64).contains(&value.len())
-            && value.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     }
     slug.strip_prefix("plugin--").is_some_and(|tail| {
-        tail.match_indices("--").any(|(at, _)| {
-            plugin_component(&tail[..at]) && plugin_component(&tail[at + 2..])
-        })
+        tail.match_indices("--")
+            .any(|(at, _)| plugin_component(&tail[..at]) && plugin_component(&tail[at + 2..]))
     })
 }
 

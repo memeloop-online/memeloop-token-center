@@ -638,7 +638,64 @@ mod tests {
             .await
             .unwrap();
         let db = state.db.clone();
+        let gateway =
+            crate::api::router_for_role(state.clone(), crate::config::RuntimeRole::Gateway);
         let app = crate::api::router_for_role(state, crate::config::RuntimeRole::Control);
+        let page = |path: &str, host: &str| {
+            axum::http::Request::get(path)
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap()
+        };
+        for path in ["/sessions", "/plugin--fixture--workspace"] {
+            let response = app
+                .clone()
+                .oneshot(page(path, "operator.example.test"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                app.clone()
+                    .oneshot(page(path, "portal.example.test"))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                gateway
+                    .clone()
+                    .oneshot(page(path, "operator.example.test"))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        for path in [
+            "/unknown",
+            "/sessions/",
+            "/v1",
+            "/internal",
+            "/operator/auth/missing",
+        ] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(page(path, "operator.example.test"))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let overview = app
+            .clone()
+            .oneshot(page("/overview", "operator.example.test"))
+            .await
+            .unwrap();
+        assert_eq!(overview.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(overview.headers()[header::LOCATION], "/");
         let browser = |method: &str, path: &str, body: &str| {
             axum::http::Request::builder()
                 .method(method)
@@ -830,7 +887,10 @@ mod tests {
     }
     #[test]
     fn return_to_accepts_only_builtin_routes_and_known_navigation_context() {
-        assert_eq!(operator_return_to("/requests").as_deref(), Some("/requests"));
+        assert_eq!(
+            operator_return_to("/requests").as_deref(),
+            Some("/requests")
+        );
         assert_eq!(
             operator_return_to("/proxy-groups?tenant=team&account=account-1").as_deref(),
             Some("/proxy-groups?account=account-1&tenant=team")
