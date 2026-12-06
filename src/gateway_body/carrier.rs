@@ -486,7 +486,7 @@ impl BodyCarrier {
                     // The accepted allocation already owns its ingress credit.
                     // Submit one existing spill without waiting for its PUT ACK;
                     // later input and EOF keep the same source responsibility.
-                    match source.prepare_offload(None).await {
+                    match source.prepare_offload_for_pressure(None, true).await {
                         Ok(Some(attempt)) => {
                             pending_spill = Some(CaptureSpill::start(attempt, persistence));
                         }
@@ -670,7 +670,15 @@ impl BodyCarrier {
 
     async fn prepare_offload(
         &self,
+        prepaid: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
+    ) -> Result<Option<PreparedSpill>, AppError> {
+        self.prepare_offload_for_pressure(prepaid, false).await
+    }
+
+    async fn prepare_offload_for_pressure(
+        &self,
         mut prepaid: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
+        prefer_largest: bool,
     ) -> Result<Option<PreparedSpill>, AppError> {
         let _owner = match self.offload.clone().try_lock_owned() {
             Ok(owner) => owner,
@@ -685,9 +693,22 @@ impl BodyCarrier {
         let Some(archive) = &self.archive else {
             return Ok(None);
         };
-        let Some(index) = self.segments.iter().position(
-            |segment| matches!(&*segment.lock().unwrap(), Segment::Ram(bytes) if !bytes.is_empty()),
-        ) else {
+        let candidates = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(index, segment)| match &*segment.lock().unwrap() {
+                Segment::Ram(bytes) if !bytes.is_empty() => Some((index, bytes.len())),
+                _ => None,
+            });
+        let selected = if prefer_largest {
+            // Replacing one larger paid allocation frees useful ingress credit
+            // without copying or reordering the original segment sequence.
+            candidates.max_by_key(|(_, length)| *length)
+        } else {
+            candidates.into_iter().next()
+        };
+        let Some((index, _)) = selected else {
             return Ok(None);
         };
         let Segment::Ram(bytes) = self.segments[index].lock().unwrap().clone() else {
