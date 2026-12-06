@@ -161,10 +161,10 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await clientCopy.getByText('Unlimited', { exact: true }).waitFor();
     await clientCopy.getByRole('button', { name: 'More actions', exact: true }).click();
     await clientCopy.getByRole('menuitem', { name: 'Current limit state', exact: true }).click();
-    const limits = clientCopy.locator('.limit-snapshot');
-    await limits.getByText('Unlimited', { exact: true }).waitFor();
-    await limits.getByRole('heading', { name: 'Recorded costs', exact: true }).waitFor();
-    assert.equal(await limits.getByText('RPM', { exact: true }).count(), 0);
+    const unlimitedSnapshot = clientCopy.locator('.limit-snapshot');
+    await unlimitedSnapshot.getByText('Unlimited', { exact: true }).waitFor();
+    await unlimitedSnapshot.getByRole('heading', { name: 'Recorded costs', exact: true }).waitFor();
+    assert.equal(await unlimitedSnapshot.getByText('RPM', { exact: true }).count(), 0);
     await clientCopy.locator('.create-journey [data-workspace-toggle]').getByText('Close', { exact: true }).click();
     await clientCopy.getByRole('button', { name: 'Copy credential', exact: true }).click();
     const copyPanel = clientCopy.locator('.credential-secret-priority');
