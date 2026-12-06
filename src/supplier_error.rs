@@ -483,6 +483,32 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn unknown_code_is_preserved_unless_it_echoes_an_explicit_credential() {
+        let ordinary = json!({"error": {"code": "future_code", "message": "ordinary detail"}});
+        let projected = upstream_error_value(&ordinary);
+        assert_eq!(projected["code"], "future_code");
+        assert_eq!(projected["mtc_provider_code"], "future_code");
+        assert_eq!(projected["mtc_provider_details"], ordinary);
+
+        let source = json!({"error": {"code": "synthetic-credential",
+            "token": "synthetic-credential", "message": "ordinary detail synthetic-credential"}});
+        let projected = upstream_error_value(&source);
+        assert_eq!(projected["code"], "[redacted]");
+        assert_eq!(projected["mtc_provider_code"], "[redacted]");
+        assert_eq!(projected["message"], "ordinary detail [redacted]");
+        assert_eq!(
+            projected["mtc_provider_details"]["error"]["code"],
+            "[redacted]"
+        );
+        assert!(!projected.to_string().contains("synthetic-credential"));
+        assert!(
+            projected["mtc_provider_details"]["error"]
+                .get("token")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn inline_credentials_are_collected_without_a_structured_secret() {
         let raw = json!({"error": {
             "message": "token=inline-canary; ordinary detail",

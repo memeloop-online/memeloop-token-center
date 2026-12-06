@@ -203,25 +203,44 @@ fn sanitizer_preserves_client_recovery_codes_and_original_provider_details() {
 }
 
 #[test]
-fn sanitizer_does_not_copy_unknown_or_malformed_provider_codes() {
+fn sanitizer_preserves_unknown_codes_but_redacts_credentials_from_details() {
     for code in [
-        serde_json::json!("secret_token"),
-        serde_json::json!("context_length_exceeded_secret"),
+        serde_json::json!("future_provider_code"),
+        serde_json::json!("context_length_exceeded_extension"),
         serde_json::json!("CONTEXT_LENGTH_EXCEEDED"),
-        serde_json::json!({"context_length_exceeded": "secret"}),
+        serde_json::json!({"future_code": "ordinary extension"}),
         Value::Null,
     ] {
         let event = serde_json::json!({
             "type": "response.failed",
-            "response": {"error": {"code": code, "message": "provider-secret"}},
+            "response": {"error": {
+                "code": code, "message": "ordinary provider explanation synthetic-credential",
+                "token": "synthetic-credential", "extension": "echo synthetic-credential"
+            }},
         });
+        let original = event.clone();
         let mut sanitizer = ResponsesStreamingSanitizer::default();
         let output = sanitizer
             .push(format!("data: {event}\n\n").as_bytes())
             .unwrap();
         let text = String::from_utf8(output.to_vec()).unwrap();
-        assert!(text.contains("\"code\":\"upstream_rejected\""));
-        assert!(!text.contains("secret"));
+        let data = text
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let projected: Value = serde_json::from_str(data).unwrap();
+        let error = &projected["response"]["error"];
+        assert_eq!(error["code"], code.as_str().unwrap_or("upstream_rejected"));
+        assert_eq!(error["message"], "ordinary provider explanation [redacted]");
+        let details = &error["mtc_provider_details"]["response"]["error"];
+        assert_eq!(details["code"], code);
+        assert_eq!(details["extension"], "echo [redacted]");
+        assert!(details.get("token").is_none());
+        assert!(!text.contains("synthetic-credential"));
+        if code.is_string() {
+            assert_eq!(error["mtc_provider_code"], code);
+        }
+        assert_eq!(event, original);
     }
 }
 
