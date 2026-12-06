@@ -12,7 +12,6 @@ pub struct MeteredUsageProjectionTask {
     pub reservation_id: Uuid,
 }
 
-const METERED_USAGE_PROJECTION_BATCH_LIMIT: i64 = 32;
 const METERED_USAGE_PROJECTION_LEASE_MILLIS: i64 = 5 * 60 * 1_000;
 
 impl Database {

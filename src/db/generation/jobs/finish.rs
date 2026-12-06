@@ -508,8 +508,8 @@ impl Database {
         .await?;
         publish_generation_terminal_effects(&mut transaction, &input.job_id.to_string(), now)
             .await?;
-        let tenant_id: String = job.try_get("tenant_id")?;
-        let key_id = key_id.to_string();
+        let _tenant_id: String = job.try_get("tenant_id")?;
+        let _key_id = key_id.to_string();
         let request_id = input.job_id.to_string();
         super::super::super::history_immutable_outbox::capture_generation_in_transaction(
             &mut transaction,
