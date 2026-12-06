@@ -1523,7 +1523,18 @@ async fn archive_session_body_with_lease(
             biased;
             result = &mut archive => return result,
             _ = heartbeat.tick() => {
-                if !state.db.renew_session_body_archive(lease_owner, request_id).await? { return Ok(false); }
+                // The archive may hold the write lock needed by its renewal.
+                // Keep polling it while renewal waits, so it can commit and
+                // release that lock rather than waiting on itself until busy.
+                tracing::debug!(%request_id, %lease_owner, stage = "archive_heartbeat_renew_start", "conversation projection stage");
+                tokio::select! {
+                    biased;
+                    result = &mut archive => return result,
+                    renewed = state.db.renew_session_body_archive(lease_owner, request_id) => {
+                        tracing::debug!(%request_id, %lease_owner, succeeded = renewed.is_ok(), stage = "archive_heartbeat_renew_done", "conversation projection stage");
+                        if !renewed? { return Ok(false); }
+                    }
+                }
             }
         }
     }
