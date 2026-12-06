@@ -784,8 +784,20 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                     stage,
                     "upstream response output memory unavailable"
                 );
-                if matches!(protocol, Protocol::OpenAiResponses | Protocol::OpenAiResponsesCompact)
-                    && is_sse && !body_sender.is_closed()
+                let closed = downstream_closed_observed || body_sender.is_closed();
+                transport_error = Some(transport_error_with_downstream_precedence(
+                    closed,
+                    "upstream_response_memory_capacity",
+                ));
+                if !closed
+                    && is_sse
+                    && matches!(
+                        protocol,
+                        Protocol::OpenAiResponses | Protocol::OpenAiResponsesCompact
+                    )
+                    && !responses_streaming_sanitizer.as_ref().is_some_and(
+                        crate::api::sse::ResponsesStreamingSanitizer::has_failed_terminal,
+                    )
                 {
                     let _ = tokio::time::timeout(
                         MAX_DOWNSTREAM_SEND_WAIT,
