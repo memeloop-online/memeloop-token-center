@@ -902,6 +902,21 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../../../migrations/sqlite/0168_exact_import_receipt.sql"),
     },
     EXISTING_SESSION_ANCHOR,
+    Migration {
+        version: 170,
+        name: "operator_identity_links",
+        sql: include_str!("../../../migrations/common/0170_operator_identity_links.sql"),
+    },
+    Migration {
+        version: 171,
+        name: "operator_browser_sessions",
+        sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
+    },
+    Migration {
+        version: 172,
+        name: "operator_human_grants",
+        sql: include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
+    },
 ];
 
 const EXISTING_SESSION_ANCHOR: Migration = Migration {
@@ -1772,6 +1787,21 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../../../migrations/postgres/0168_exact_import_receipt.sql"),
     },
     EXISTING_SESSION_ANCHOR,
+    Migration {
+        version: 170,
+        name: "operator_identity_links",
+        sql: include_str!("../../../migrations/common/0170_operator_identity_links.sql"),
+    },
+    Migration {
+        version: 171,
+        name: "operator_browser_sessions",
+        sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
+    },
+    Migration {
+        version: 172,
+        name: "operator_human_grants",
+        sql: include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
+    },
 ];
 
 pub(super) async fn validate_started_capability(
@@ -2026,7 +2056,7 @@ impl Database {
                 ));
             }
         } else {
-            self.install_schema_track(super::capability::SchemaTrack::Linear169)?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear172)?;
         }
         Ok(())
     }
