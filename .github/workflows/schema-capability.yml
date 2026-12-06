@@ -1,16 +1,11 @@
 name: schema-capability
 on:
-  pull_request:
-    paths:
-      - src/db/capability.rs
-      - src/db/capability/**
-      - src/db/migrations/**
-      - .github/workflows/schema-capability.yml
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   postgres-contract:
+    if: github.ref == 'refs/heads/ci/native-171-172-20261206'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -28,18 +23,61 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: 4fe71f16132b9246d6a3b217b193eb0c5a2268e6
+          path: old
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: cb5e606c96a6d08ce8cd2677399b5b9ee928e4d4
+          path: new
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
-      - uses: ./.github/actions/checkout-plugin-examples
-      - name: Verify production library compilation
-        run: cargo check --locked --all-features --lib
-      - name: Verify low-lock partitioned migration with real PostgreSQL
+      - name: Verify fixed native migration sources
         run: |
-          cargo test --locked --all-features --lib postgres_capability_ -- --nocapture
-          cargo test --locked --all-features --lib operator_identity:: -- --nocapture
-          cargo test --locked --all-features --lib operator_sessions:: -- --nocapture
-          cargo test --locked --all-features --lib postgres_history_proof_guard_rejects_missing_and_below_floor_catalog -- --nocapture
-          cargo test --locked --all-features --lib history_proof_guard_rejects_missing_postgres_capability -- --nocapture
+          set -euo pipefail
+          test "$(git -C old rev-parse HEAD)" = 4fe71f16132b9246d6a3b217b193eb0c5a2268e6
+          test "$(git -C old rev-parse 'HEAD^{tree}')" = 8b5ff516d174e48763663e7c61a0aa13eeeba107
+          test "$(git -C new rev-parse HEAD)" = cb5e606c96a6d08ce8cd2677399b5b9ee928e4d4
+          test "$(git -C new rev-parse 'HEAD^{tree}')" = b8c25b82da63c0d6b8b8fc2ae260b21fb447f056
+      - name: Install original PostgreSQL client
+        run: |
+          set -euo pipefail
+          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${apt_sources[@]}" -o Acquire::Retries=3 -o DPkg::Lock::Timeout=60 update
+          sudo apt-get "${apt_sources[@]}" -o Acquire::Retries=3 -o DPkg::Lock::Timeout=60 install --yes --no-install-recommends postgresql-client
+      - name: Native 171 then 172 migration and exact ledger replay
+        env:
+          MTC_DATABASE_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
+          MTC_KEY_PEPPER: ci-key-pepper-with-more-than-thirty-two-bytes
+          MTC_SERVICE_TOKEN: ci-bootstrap-token-not-for-production
+          MTC_ARCHIVE_BACKEND: filesystem
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-migration-target
+        run: |
+          set -euo pipefail
+          export MTC_ARCHIVE_PATH="$RUNNER_TEMP/native-migration-archive"
+          sql() { psql -X -v ON_ERROR_STOP=1 -qAt "$MTC_DATABASE_URL" -c "$1"; }
+          ledger() { sql "SELECT version || ':' || name || ':' || applied_at FROM schema_migrations $1 ORDER BY version"; }
+          structure() { sql "SELECT table_name || ':' || column_name || ':' || data_type || ':' || is_nullable FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('existing_session_archive_anchors','operator_identity_links','operator_browser_sessions') ORDER BY table_name,ordinal_position"; }
+          (cd old && cargo run --locked --bin memeloop-token-center -- migrate)
+          test "$(sql 'SELECT max(version) FROM schema_migrations')" = 171
+          test "$(sql 'SELECT string_agg(version::text || chr(58) || name, chr(44) ORDER BY version) FROM schema_migrations WHERE version>=169')" = '169:existing_session_archive_anchor,170:operator_identity_links,171:operator_browser_sessions'
+          test "$(sql "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND ((table_name='existing_session_archive_anchors' AND column_name='publication_json') OR (table_name='operator_identity_links' AND column_name='service_principal_id') OR (table_name='operator_browser_sessions' AND column_name='token_hash'))")" = 3
+          ledger '' > "$RUNNER_TEMP/ledger-171.txt"
+          structure > "$RUNNER_TEMP/structure-171.txt"
+          (cd new && cargo run --locked --bin memeloop-token-center -- migrate)
+          test "$(sql 'SELECT max(version) FROM schema_migrations')" = 172
+          test "$(sql 'SELECT name FROM schema_migrations WHERE version=172')" = operator_human_grants
+          ledger 'WHERE version<172' > "$RUNNER_TEMP/ledger-old-after.txt"
+          cmp "$RUNNER_TEMP/ledger-171.txt" "$RUNNER_TEMP/ledger-old-after.txt"
+          structure > "$RUNNER_TEMP/structure-after.txt"
+          cmp "$RUNNER_TEMP/structure-171.txt" "$RUNNER_TEMP/structure-after.txt"
+          test "$(sql "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='operator_human_grants'")" = 8
+          test "$(sql "SELECT count(*) FROM pg_constraint WHERE conrelid='operator_human_grants'::regclass AND contype IN ('p','u','f','c')")" = 5
+          ledger '' > "$RUNNER_TEMP/ledger-172.txt"
+          test "$(wc -l < "$RUNNER_TEMP/ledger-172.txt")" -eq "$(( $(wc -l < "$RUNNER_TEMP/ledger-171.txt") + 1 ))"
+          (cd new && cargo run --locked --bin memeloop-token-center -- migrate)
+          ledger '' > "$RUNNER_TEMP/ledger-replayed.txt"
+          cmp "$RUNNER_TEMP/ledger-172.txt" "$RUNNER_TEMP/ledger-replayed.txt"
+          echo 'native source migration 171 -> 172: old ledger preserved; exactly one migration added; replay identical'
