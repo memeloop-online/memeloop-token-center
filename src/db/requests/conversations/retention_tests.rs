@@ -36,6 +36,86 @@ pub(super) async fn expired_outbox_contract(
         .await
         .unwrap()
         .unwrap();
+    // The recovery bridge must survive until its exact raw staging owners
+    // have completed the ordinary durable cleanup, independently of CAS retirement.
+    let attempts: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT attempt_id,purpose,state,backend_identity FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND purpose IN ('request','response') ORDER BY purpose"
+    ).bind(fixture.request_id.to_string()).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    let mut staging = Vec::new();
+    for (attempt, purpose, state, backend) in &attempts {
+        assert_eq!(
+            state, "cleanup_pending",
+            "the real CAS handoff must release its staging owner"
+        );
+        let purpose = match purpose.as_str() {
+            "request" => crate::archive_staging::ArchiveStagingPurpose::Request,
+            "response" => crate::archive_staging::ArchiveStagingPurpose::Response,
+            _ => unreachable!(),
+        };
+        staging.push(
+            crate::archive_staging::ArchiveStagingKey::new(
+                crate::archive_staging::ArchiveStagingOwner::ProxyRequest(fixture.request_id),
+                purpose,
+                Uuid::parse_str(attempt).unwrap(),
+            )
+            .unwrap()
+            .with_backend_identity(backend.as_deref())
+            .unwrap(),
+        );
+    }
+    assert_eq!(
+        db.delete_durably_retired_conversation_outbox(100, i64::MAX)
+            .await
+            .unwrap(),
+        0,
+        "live raw staging must retain its real coverage ACK bridge"
+    );
+    let reaper = crate::archive_reaper::ArchiveReaper::new(
+        db.clone(),
+        fixture.state.archive.clone(),
+        crate::archive_staging::ArchiveStagingLeaseOwner::new("coverage-retention-test").unwrap(),
+    );
+    assert_eq!(reaper.reap_once().await.unwrap().cleaned, 0);
+    for key in &staging {
+        assert!(
+            fixture
+                .state
+                .archive
+                .archive_staging_segment_is_empty(*key)
+                .await
+                .unwrap()
+        );
+        // Reuse the staging reaper fixture's durable-clock technique only
+        // after this exact segment has actually been observed empty.
+        let advanced = sqlx::query("UPDATE archive_staging_attempts SET created_at=created_at-61000,empty_observed_at=empty_observed_at-61000,next_cleanup_at=next_cleanup_at-61000 WHERE attempt_id=$1 AND owner_id=$2 AND state='cleanup_pending' AND empty_observed_at IS NOT NULL")
+            .bind(key.attempt_id.to_string()).bind(fixture.request_id.to_string())
+            .execute(&db.pool).await.unwrap().rows_affected();
+        assert_eq!(
+            advanced, 1,
+            "first native cleanup must record a real empty observation"
+        );
+    }
+    assert_eq!(reaper.reap_once().await.unwrap().cleaned, 2);
+    for key in &staging {
+        let state: String = sqlx::query_scalar(
+            "SELECT state FROM archive_staging_attempts WHERE attempt_id=$1 AND owner_id=$2",
+        )
+        .bind(key.attempt_id.to_string())
+        .bind(fixture.request_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "cleaned");
+        assert!(
+            fixture
+                .state
+                .archive
+                .archive_staging_segment_is_empty(*key)
+                .await
+                .unwrap()
+        );
+    }
     // The proof is deliberately paused before its original owner row
     // fence. A claim, a new source/revision, or a changed row generation
     // must invalidate deletion without losing its recovery obligation.

@@ -104,16 +104,8 @@ mod tests {
     async fn request_history_real_services_acceptance_activation_horizon_covers_old_no_xid_snapshots()
      {
         let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
-        let admin = sqlx::PgPool::connect(&postgres).await.unwrap();
-        let schema = format!("history_activation_{}", Uuid::now_v7().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let mut url = url::Url::parse(&postgres).unwrap();
-        url.query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
-        let database = Database::connect_with_max(url.as_str(), 1).await.unwrap();
+        let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+        let database = Database::connect_with_max(fixture.url(), 1).await.unwrap();
         database.migrate().await.unwrap();
         database.history_bootstrap_capture().await.unwrap();
         // Simulate the known deployed v1 functions; trigger/partition OIDs stay
@@ -136,7 +128,7 @@ mod tests {
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $history${old}$history$; COMMENT ON FUNCTION {}() IS '{manifest}';",definition.name,definition.name))).execute(&database.pool).await.unwrap();
         }
         let roots_before:Vec<i64>=sqlx::query_scalar("SELECT t.oid::BIGINT FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE c.relnamespace=to_regnamespace(current_schema()) AND t.tgname LIKE 'history_%' ORDER BY t.oid").fetch_all(&database.pool).await.unwrap();
-        let writers = Database::connect_with_max(url.as_str(), 2).await.unwrap();
+        let writers = Database::connect_with_max(fixture.url(), 2).await.unwrap();
         let mut rr = writers.pool.begin().await.unwrap();
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *rr)
@@ -195,7 +187,7 @@ mod tests {
             database.history_switch(true).await.is_err(),
             "horizon alone is not baseline or cutover proof"
         );
-        let source = Database::connect_with_max(url.as_str(), 1).await.unwrap();
+        let source = Database::connect_with_max(fixture.url(), 1).await.unwrap();
         let owner = Uuid::now_v7();
         let snapshot = database
             .history_begin_source_snapshot(&source, owner)
@@ -222,10 +214,6 @@ mod tests {
         source.close().await;
         writers.close().await;
         database.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
+        fixture.cleanup().await;
     }
 }
