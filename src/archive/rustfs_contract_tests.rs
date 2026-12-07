@@ -261,6 +261,7 @@ async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
     );
     let database = crate::db::Database::connect(&database_url).await.unwrap();
     database.migrate().await.unwrap();
+    let database = database.with_archive(store.clone());
     let lost_request = Uuid::now_v7();
     let committed = super::multipart_test_gate::lose_next_projection_complete(lost_request);
     let lost = store
@@ -274,13 +275,19 @@ async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
             false,
         )
         .await;
-    assert!(matches!(
-        lost,
-        Err(crate::error::AppError::Storage {
-            code: "fixture_multipart_complete_ack_lost",
-            ..
-        })
-    ));
+    let lost = lost
+        .err()
+        .expect("projection must report the unknown CompleteMultipart ACK");
+    assert!(
+        matches!(
+            &lost,
+            crate::error::AppError::Storage {
+                code: "fixture_multipart_complete_ack_lost",
+                ..
+            }
+        ),
+        "unexpected projection error in isolated fixture: {lost:?}"
+    );
     let committed = committed.await.unwrap();
     assert!(store.source_object_exists(&committed).await.unwrap());
     assert!(
@@ -327,11 +334,13 @@ async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
     );
     // The real grace period protects an unknown in-flight PUT. Fast-forward
     // only the fixture's cleanup timestamp after verifying the stale transition.
-    sqlx::query("UPDATE archive_staging_attempts SET next_cleanup_at = 0 WHERE attempt_id = $1")
-        .bind(attempt.to_string())
-        .execute(&fixture_pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE archive_staging_attempts SET next_cleanup_at = created_at WHERE attempt_id = $1",
+    )
+    .bind(attempt.to_string())
+    .execute(&fixture_pool)
+    .await
+    .unwrap();
     let reaper = crate::archive_reaper::ArchiveReaper::new(
         database,
         ArchiveStore::from_config(&config).await.unwrap(),
