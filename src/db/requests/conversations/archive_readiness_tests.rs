@@ -1072,11 +1072,42 @@ impl Fixture {
     }
 
     async fn assert_completed_by(&self, owner: Uuid, assistant: bool) {
-        assert!(
-            crate::worker::archive_session_body(&self.state, owner, self.request_id)
+        let before = sqlx::query_as::<_, (Option<String>, Option<i64>, Option<String>, Option<i64>, Option<i64>, Option<String>, i64)>(
+            "SELECT lease_owner, lease_expires_at, terminal_lease_owner, terminal_lease_expires_at, projected_at, statistics_outcome, attempts FROM conversation_projection_outbox WHERE request_id = $1",
+        )
+        .bind(self.request_id.to_string())
+        .fetch_one(&self.state.db.pool)
+        .await
+        .unwrap();
+        let projected = crate::worker::archive_session_body(&self.state, owner, self.request_id)
+            .await
+            .unwrap();
+        if !projected {
+            let after = sqlx::query_as::<_, (Option<String>, Option<i64>, Option<String>, Option<i64>, Option<i64>, Option<String>, i64)>(
+                "SELECT lease_owner, lease_expires_at, terminal_lease_owner, terminal_lease_expires_at, projected_at, statistics_outcome, attempts FROM conversation_projection_outbox WHERE request_id = $1",
+            )
+            .bind(self.request_id.to_string())
+            .fetch_one(&self.state.db.pool)
+            .await
+            .unwrap();
+            let readiness = self
+                .state
+                .db
+                .session_body_locators(self.request_id)
                 .await
                 .unwrap()
-        );
+                .map(|source| {
+                    (
+                        source.pending,
+                        source.source_failed,
+                        source.source_recorded,
+                        source.response.is_some(),
+                    )
+                });
+            panic!(
+                "session body projection rejected owner={owner}; before={before:?}; after={after:?}; readiness(pending,failed,recorded,response)={readiness:?}"
+            );
+        }
         assert!(
             !crate::worker::archive_session_body(&self.state, owner, self.request_id)
                 .await
@@ -2807,11 +2838,42 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
         .unwrap()
     );
     let owner = resumed_owner;
-    assert!(
-        crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id)
+    let before = sqlx::query_as::<_, (Option<String>, Option<i64>, Option<String>, Option<i64>, Option<i64>, Option<String>, i64)>(
+        "SELECT lease_owner, lease_expires_at, terminal_lease_owner, terminal_lease_expires_at, projected_at, statistics_outcome, attempts FROM conversation_projection_outbox WHERE request_id = $1",
+    )
+    .bind(fixture.request_id.to_string())
+    .fetch_one(&fixture.state.db.pool)
+    .await
+    .unwrap();
+    let projected = crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id)
+        .await
+        .unwrap();
+    if !projected {
+        let after = sqlx::query_as::<_, (Option<String>, Option<i64>, Option<String>, Option<i64>, Option<i64>, Option<String>, i64)>(
+            "SELECT lease_owner, lease_expires_at, terminal_lease_owner, terminal_lease_expires_at, projected_at, statistics_outcome, attempts FROM conversation_projection_outbox WHERE request_id = $1",
+        )
+        .bind(fixture.request_id.to_string())
+        .fetch_one(&fixture.state.db.pool)
+        .await
+        .unwrap();
+        let readiness = fixture
+            .state
+            .db
+            .session_body_locators(fixture.request_id)
             .await
             .unwrap()
-    );
+            .map(|source| {
+                (
+                    source.pending,
+                    source.source_failed,
+                    source.source_recorded,
+                    source.response.is_some(),
+                )
+            });
+        panic!(
+            "session body projection rejected owner={owner}; before={before:?}; after={after:?}; readiness(pending,failed,recorded,response)={readiness:?}"
+        );
+    }
     let snapshot: String = sqlx::query_scalar("SELECT semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NOT NULL")
         .bind(fixture.request_id.to_string()).fetch_one(&db.pool).await.unwrap();
     let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
