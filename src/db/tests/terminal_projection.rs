@@ -630,6 +630,16 @@ async fn admitted_with_request(
     request: Option<&serde_json::Value>,
     fallback_locator: &str,
 ) -> (AuthenticatedKey, UsageReservation, Uuid) {
+    admit_request(database, metered, request, fallback_locator, false).await
+}
+
+async fn admit_request(
+    database: &Database,
+    metered: bool,
+    request: Option<&serde_json::Value>,
+    fallback_locator: &str,
+    forwarding: bool,
+) -> (AuthenticatedKey, UsageReservation, Uuid) {
     let unique = Uuid::now_v7().to_string();
     let pepper = b"terminal projection acceptance test pepper";
     let issued = database
@@ -668,23 +678,26 @@ async fn admitted_with_request(
     } else {
         None
     };
-    let reservation = database
-        .start_proxy_request(StartProxyRequest {
-            request_id,
-            key: &key,
-            price: &price,
-            input_token_ceiling: 10,
-            output_token_ceiling: 10,
-            protocol: "openai",
-            model: &unique,
-            request_object: request_object
-                .as_ref()
-                .map_or(fallback_locator, |object| object.object_locator.as_str()),
-            upstream_account_id: None,
-            model_route_id: None,
-        })
-        .await
-        .unwrap();
+    let input = StartProxyRequest {
+        request_id,
+        key: &key,
+        price: &price,
+        input_token_ceiling: 10,
+        output_token_ceiling: 10,
+        protocol: "openai",
+        model: &unique,
+        request_object: request_object
+            .as_ref()
+            .map_or(fallback_locator, |object| object.object_locator.as_str()),
+        upstream_account_id: None,
+        model_route_id: None,
+    };
+    let reservation = if forwarding {
+        database.start_proxy_forwarding_request(input, None).await
+    } else {
+        database.start_proxy_request(input).await
+    }
+    .unwrap();
     (key, reservation, request_id)
 }
 
@@ -2158,9 +2171,9 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
     db.migrate().await.unwrap();
     db.deferred_operational_events_test = (true, true);
     db.history_start().await.unwrap();
-    let (key, reservation, id) = admitted(&db, false).await;
+    let (key, reservation, id) =
+        admit_request(&db, false, None, "gap://terminal-projection/request", true).await;
     let rid = id.to_string();
-    // This fixture uses the synchronous admission helper, before taking the cursor.
     let events_before_cursor = sqlx::query_scalar::<_, String>(
         "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
     )
@@ -2168,7 +2181,11 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
     .fetch_all(&db.pool)
     .await
     .unwrap();
-    assert_eq!(events_before_cursor, ["started"]);
+    assert!(events_before_cursor.is_empty());
+    let started_pending: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS BIGINT) FROM request_records WHERE id=$1 AND started_event_pending=1",
+    ).bind(&rid).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(started_pending, 1);
     assert!(
         db.begin_response_archive_spool(crate::db::archive_spool::ArchiveSpoolIdentity {
             request_id: id,
