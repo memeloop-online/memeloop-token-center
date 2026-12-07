@@ -133,7 +133,7 @@ impl Database {
         self.has_pending_request_events(tx, request_id).await
     }
 
-    async fn has_pending_request_events(
+    pub(in crate::db) async fn has_pending_request_events(
         &self,
         tx: &mut Transaction<'_, Any>,
         request_id: &str,
@@ -141,9 +141,9 @@ impl Database {
         // Only the verified 175 catalog has the archive carrier. Both producer
         // modes must honor every receipt accepted before a rollout rollback.
         let statement = if self.can_drain_archive_events() {
-            "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.archive_event_envelope_json IS NOT NULL OR l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1) OR EXISTS (SELECT 1 FROM request_records r WHERE r.id=l.id AND r.started_event_pending=1))"
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.archive_event_envelope_json IS NOT NULL OR l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1))"
         } else {
-            "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1) OR EXISTS (SELECT 1 FROM request_records r WHERE r.id=l.id AND r.started_event_pending=1))"
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1))"
         };
         let pending: i64 = sqlx::query_scalar(statement)
             .bind(request_id)
@@ -171,7 +171,23 @@ impl Database {
             deferred = self.has_pending_request_events(tx, request).await?;
         }
         if !deferred {
-            return PreparedEventCapture::publish(tx, Some(prepared), now).await;
+            let (_, _, request) = prepared.request_identity();
+            // A 174 consumer may drain historical terminal receipts, but has no
+            // archive carrier to preserve their order. Never overtake them.
+            if self.can_drain_deferred_terminal_events()
+                && !self.can_drain_archive_events()
+                && self.has_pending_request_events(tx, request).await?
+            {
+                return Err(AppError::storage("archive_event_predecessor_requires_175"));
+            }
+            let started = if self.can_drain_deferred_terminal_events() {
+                super::lifecycle::prepare_pending_started_in_transaction(tx, request, true).await?
+            } else {
+                None
+            };
+            let (_, inserted) =
+                PreparedEventCapture::publish_pair(tx, started, Some(prepared), now, now).await?;
+            return Ok(inserted);
         }
         self.defer_archive_event_in_transaction(tx, purpose, previous_state, transition, prepared)
             .await?;

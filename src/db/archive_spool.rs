@@ -1294,8 +1294,8 @@ impl Database {
         let id: String = row.try_get("request_id")?;
         let now: i64 = row.try_get("db_now")?;
         let previous_state: String = row.try_get("state")?;
-        let deferred_event = self.can_drain_archive_events();
-        if deferred_event
+        let may_continue_events = self.can_drain_archive_events();
+        if may_continue_events
             && matches!(self.backend, DatabaseBackend::PostgreSql)
             && !matches!(previous_state.as_str(), "bound" | "gap")
         {
@@ -1325,6 +1325,10 @@ impl Database {
                 }
             }
         }
+        // Resolve continuation under the request/locator locks, before budget
+        // acquisition. Catalog support alone must not reorder synchronous Off.
+        let deferred_event = self.should_defer_archive_events()
+            || (may_continue_events && self.has_pending_request_events(&mut tx, &id).await?);
         let retained: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(spool_sql(
             purpose,
             "SELECT COUNT(*) FROM response_archive_spool_chunks WHERE request_id = $1",

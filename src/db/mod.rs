@@ -507,7 +507,8 @@ impl Database {
         use crate::config::DeferredRequestEvents;
         let minimum = match mode {
             DeferredRequestEvents::Off => 0,
-            DeferredRequestEvents::Terminal => 174,
+            // Archive producers must be able to retain accepted terminal predecessors.
+            DeferredRequestEvents::Terminal => 175,
             DeferredRequestEvents::TerminalAndArchive => 175,
         };
         if minimum != 0

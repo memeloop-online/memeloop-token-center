@@ -2193,6 +2193,54 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
     assert!(!rollback_db.should_defer_archive_events());
     assert!(rollback_db.can_drain_archive_events());
     db.history_start().await.unwrap();
+    // A bare #1249 start marker is not an accepted deferred envelope. Off
+    // retains the original atomic started+finished publication even when the
+    // publisher is held; it must not silently enable terminal deferral.
+    let (sync_key, sync_reservation, sync_id) = admit_request(
+        &rollback_db,
+        false,
+        None,
+        "gap://terminal-projection/request",
+        true,
+    )
+    .await;
+    let mut publisher = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+        .bind(0x4d54_4345_i32)
+        .bind(1_i32)
+        .execute(&mut *publisher)
+        .await
+        .unwrap();
+    let sync_finish =
+        rollback_db.finish_proxy_request(finish(&sync_key, &sync_reservation, sync_id));
+    tokio::pin!(sync_finish);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut sync_finish)
+            .await
+            .is_err()
+    );
+    let frozen: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT finished_event_envelope_json,archive_event_envelope_json FROM request_record_locators WHERE id=$1",
+    ).bind(sync_id.to_string()).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(frozen, (None, None));
+    publisher.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), &mut sync_finish)
+        .await
+        .unwrap()
+        .unwrap();
+    let synchronous_events: Vec<String> = sqlx::query_scalar(
+        "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
+    )
+    .bind(sync_id.to_string())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(synchronous_events, ["started", "finished"]);
+    let frozen: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT finished_event_envelope_json,archive_event_envelope_json FROM request_record_locators WHERE id=$1",
+    ).bind(sync_id.to_string()).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(frozen, (None, None));
+    assert_counts_for_event(&rollback_db, sync_id, sync_reservation.id, 1, "finished").await;
     let (key, reservation, id) =
         admit_request(&db, false, None, "gap://terminal-projection/request", true).await;
     let rid = id.to_string();
@@ -2277,7 +2325,7 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
             .bind(&rid).fetch_one(&mut *request_lock).await.unwrap();
         assert_eq!(rollback_db.cleanup_response_archive_spools(1).await.unwrap(), 0);
         request_lock.rollback().await.unwrap();
-        assert_eq!(rollback_db.cleanup_response_archive_spools(1).await.unwrap(), 1);
+        assert_eq!(db.cleanup_response_archive_spools(1).await.unwrap(), 1);
         assert_eq!(rollback_db.cleanup_response_archive_spools(1).await.unwrap(), 0);
         let state: (String, i64) = sqlx::query_as(
             "SELECT state,cipher_bytes FROM response_archive_spools WHERE request_id=$1 AND cleaned_at IS NOT NULL",
