@@ -500,6 +500,125 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn shared_tcp_peer_serves_http1_connections_and_http2_streams() {
+        const HTTP1_CONNECTIONS: usize = 1_024;
+        const HTTP2_CONNECTIONS: usize = 4;
+        const STREAMS_PER_CONNECTION: usize = 192;
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+            let release = Arc::new(Semaphore::new(0));
+            let handler_release = release.clone();
+            let app = Router::new().route(
+                "/{id}",
+                get(move |axum::extract::Path(id): axum::extract::Path<usize>| {
+                    let entered = entered.clone();
+                    let release = handler_release.clone();
+                    async move {
+                        entered.send(id).unwrap();
+                        release.acquire().await.unwrap().forget();
+                        format!("request-{id}")
+                    }
+                }),
+            );
+            let (shutdown, shutdown_received) = oneshot::channel();
+            let server = tokio::spawn(serve(listener, app, async move {
+                shutdown_received.await.unwrap();
+            }));
+
+            let mut clients = JoinSet::new();
+            for id in 0..HTTP1_CONNECTIONS {
+                let mut socket = TcpStream::connect(address).await.unwrap();
+                let request =
+                    format!("GET /{id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                socket.write_all(request.as_bytes()).await.unwrap();
+                clients.spawn(async move {
+                    let mut response = Vec::new();
+                    socket.read_to_end(&mut response).await.unwrap();
+                    let response = std::str::from_utf8(&response).unwrap();
+                    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+                    assert_eq!(
+                        response.split_once("\r\n\r\n").unwrap().1,
+                        format!("request-{id}")
+                    );
+                });
+            }
+            release_arrived_requests(&mut arrivals, &release, 0..HTTP1_CONNECTIONS).await;
+            while let Some(result) = clients.join_next().await {
+                result.unwrap();
+            }
+
+            for index in 0..HTTP2_CONNECTIONS {
+                let socket = TcpStream::connect(address).await.unwrap();
+                clients.spawn(async move {
+                    let (mut sender, connection) = h2::client::Builder::new()
+                        .handshake::<_, axum::body::Bytes>(socket)
+                        .await
+                        .unwrap();
+                    let driver = tokio::spawn(connection);
+                    let first = HTTP1_CONNECTIONS + index * STREAMS_PER_CONNECTION;
+                    let mut responses = Vec::with_capacity(STREAMS_PER_CONNECTION);
+                    for id in first..first + STREAMS_PER_CONNECTION {
+                        sender = sender.ready().await.unwrap();
+                        let request = http::Request::builder()
+                            .uri(format!("http://{address}/{id}"))
+                            .body(())
+                            .unwrap();
+                        let (response, _) = sender.send_request(request, true).unwrap();
+                        responses.push(async move {
+                            let mut response = response.await.unwrap();
+                            assert_eq!(response.status(), http::StatusCode::OK);
+                            let mut body = Vec::new();
+                            while let Some(chunk) = response.body_mut().data().await {
+                                body.extend_from_slice(&chunk.unwrap());
+                            }
+                            assert_eq!(body, format!("request-{id}").into_bytes());
+                        });
+                    }
+                    futures_util::future::join_all(responses).await;
+                    driver.abort();
+                });
+            }
+            release_arrived_requests(
+                &mut arrivals,
+                &release,
+                HTTP1_CONNECTIONS..HTTP1_CONNECTIONS + HTTP2_CONNECTIONS * STREAMS_PER_CONNECTION,
+            )
+            .await;
+            while let Some(result) = clients.join_next().await {
+                result.unwrap();
+            }
+            assert!(
+                arrivals.try_recv().is_err(),
+                "unexpected extra handler call"
+            );
+            shutdown.send(()).unwrap();
+            server.await.unwrap().unwrap();
+        })
+        .await
+        .expect("all requests must enter the handler before their batch is released");
+    }
+
+    async fn release_arrived_requests(
+        arrivals: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,
+        release: &Semaphore,
+        ids: std::ops::Range<usize>,
+    ) {
+        let mut seen = vec![false; ids.len()];
+        for _ in ids.clone() {
+            let id = arrivals.recv().await.unwrap();
+            assert!(ids.contains(&id), "unexpected request {id}");
+            assert!(
+                !std::mem::replace(&mut seen[id - ids.start], true),
+                "duplicate request {id}"
+            );
+        }
+        release.add_permits(seen.len());
+    }
+
     #[test]
     fn connection_limits_reject_invalid_values() {
         let name = "MTC_MAX_HTTP2_CONCURRENT_STREAMS";
