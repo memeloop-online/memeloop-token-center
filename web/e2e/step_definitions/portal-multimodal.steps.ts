@@ -812,13 +812,15 @@ Then('普通凭据在英文暗色主题下仍无法访问管理端', async funct
   await assertAttribute(operatorPage.locator('html'), 'lang', 'en');
   await assertAttribute(operatorPage.locator('html'), 'data-theme', 'dark');
   const signOut = operatorPage.getByRole('button', { name: 'Sign out', exact: true });
+  const signIn = operatorPage.getByRole('link', { name: 'Sign in', exact: true });
+  await signOut.or(signIn).waitFor();
   if (await signOut.isVisible()) {
     const logout = operatorPage.waitForResponse(response => response.request().method() === 'POST'
       && new URL(response.url()).pathname === '/operator/auth/logout');
     await signOut.click();
     assert.equal((await logout).status(), 204);
   }
-  await operatorPage.getByRole('link', { name: 'Sign in', exact: true }).waitFor();
+  await signIn.waitFor();
   const denied = await operatorPage.evaluate(async (credential) => {
     const response = await fetch('/internal/v1/tenants', {
       credentials: 'omit', cache: 'no-store', headers: { Authorization: `Bearer ${credential}` },

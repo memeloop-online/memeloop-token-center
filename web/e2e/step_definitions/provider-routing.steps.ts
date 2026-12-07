@@ -14,7 +14,12 @@ When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示�
   const page = this.requirePage();
   await connectOperator(this, 'dark');
   await page.route('**/internal/v1/provider-types', async (route) => {
-    const response = await route.fetch();
+    const request = route.request();
+    const headers = await request.allHeaders();
+    assert.equal(new URL(request.url()).origin, runtime.oidc!.origin);
+    assert.equal(headers['sec-fetch-site'], 'same-origin');
+    assert.equal(headers.authorization, undefined);
+    const response = await route.fetch({ headers });
     assert.equal(response.status(), 200, 'authenticated provider-types response must succeed');
     const providerTypes: unknown = await response.json();
     assert.ok(Array.isArray(providerTypes), 'provider-types success DTO must be an array');
