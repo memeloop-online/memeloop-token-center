@@ -377,6 +377,7 @@ impl DeferredOriginalCapture {
                         &intent.state, intent.identity, source.clone(), staging,
                     );
                     intent.armed = false;
+                    drop(intent);
                     if let Some(send) = send {
                         let _ = send.send(Ok(BufferedOriginalCapture {
                             source,
