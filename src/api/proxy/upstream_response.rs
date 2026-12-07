@@ -268,8 +268,149 @@ pub(in crate::api) struct UpstreamResponseParts {
     pub(super) validated_compact: Option<super::routing::ValidatedCompact>,
 }
 
+pub(super) struct BufferedOriginalCapture {
+    pub(super) source: std::sync::Arc<crate::gateway_body::carrier::BodyCarrier>,
+    pub(super) length: usize,
+    pub(super) nodes: usize,
+}
+
+// The response retains the original obligation until a consumer chooses the
+// shared raw carrier. All other consumers activate the existing streaming tap.
+pub(in crate::api) struct DeferredOriginalCapture {
+    response: Option<UpstreamResponse>,
+    intent: Option<OriginalCaptureIntent>,
+}
+
+struct OriginalCaptureIntent {
+    state: crate::AppState,
+    identity: crate::db::ArchiveSpoolIdentity,
+    scope: Option<crate::archive::TrustedArchiveWriteScope>,
+    _activity: super::persistence::ArchiveActivity,
+    armed: bool,
+}
+
+impl Drop for OriginalCaptureIntent {
+    fn drop(&mut self) {
+        if self.armed {
+            super::persistence::record_capture_failure_target(
+                &self.state,
+                self.identity,
+                crate::response_archive_spool::CaptureTarget::Response,
+            );
+        }
+    }
+}
+
+impl DeferredOriginalCapture {
+    fn activate(&mut self) -> UpstreamResponse {
+        let response = self.response.take().unwrap();
+        let mut intent = self.intent.take().unwrap();
+        let response = response.with_archive_target_scoped(
+            &intent.state,
+            intent.identity,
+            crate::response_archive_spool::CaptureTarget::Response,
+            intent.scope,
+        );
+        intent.armed = false;
+        response
+    }
+
+    fn start_buffered(
+        &mut self,
+        maximum: usize,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<BufferedOriginalCapture, super::buffered_upstream::BoundedUpstreamError>,
+    > {
+        use super::buffered_upstream::BoundedUpstreamError;
+        let response = self.response.take().unwrap();
+        let mut intent = self.intent.take().unwrap();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        // This registered owner, rather than the waiting client, owns the
+        // original stream through EOF. Dropping receive never cancels capture.
+        tokio::spawn(async move {
+            let mut send = Some(send);
+            let staging = match intent
+                .state
+                .archive
+                .new_response_staging_key(intent.identity.request_id, intent.scope)
+            {
+                Ok(staging) => staging,
+                Err(_) => {
+                    let _ = send
+                        .take()
+                        .unwrap()
+                        .send(Err(BoundedUpstreamError::ObjectStore));
+                    return;
+                }
+            };
+            let mut scanner = crate::gateway_body::memory::JsonMemoryScanner::default();
+            let mut length = 0usize;
+            let mut failure = None;
+            let stream = response.bytes_stream().map(|chunk| {
+                let chunk = chunk.inspect_err(|code| {
+                    failure = Some(BoundedUpstreamError::from_stream_error(code));
+                })?;
+                length = length.saturating_add(chunk.len());
+                if length > maximum {
+                    if let Some(send) = send.take() {
+                        let _ = send.send(Err(BoundedUpstreamError::ResponseTooLarge));
+                    }
+                } else if send.as_ref().is_some_and(|send| !send.is_closed()) {
+                    scanner.observe(&chunk);
+                }
+                Ok::<_, &'static str>(chunk)
+            });
+            let source = crate::gateway_body::carrier::BodyCarrier::capture(
+                stream,
+                crate::gateway_body::carrier::CarrierCapture::new(
+                    intent.state.proxy_memory_budget.clone(),
+                    Some(intent.state.archive.clone()),
+                    staging,
+                ),
+            )
+            .await;
+            match source {
+                Ok(source) => {
+                    // EOF and the carrier digest precede both publication and
+                    // conversion. Neither consumer duplicates the raw source.
+                    crate::response_archive_spool::ResponseArchiveProducer::publish_captured_original(
+                        &intent.state, intent.identity, source.clone(), staging,
+                    );
+                    intent.armed = false;
+                    drop(intent);
+                    if let Some(send) = send {
+                        let _ = send.send(Ok(BufferedOriginalCapture {
+                            source,
+                            length,
+                            nodes: scanner.observe(&[]),
+                        }));
+                    }
+                }
+                Err(_) => {
+                    if let Some(send) = send {
+                        let _ =
+                            send.send(Err(failure.unwrap_or(BoundedUpstreamError::ObjectStore)));
+                    }
+                }
+            }
+        });
+        receive
+    }
+}
+
+impl Drop for DeferredOriginalCapture {
+    fn drop(&mut self) {
+        if self.response.is_some() {
+            // Includes header rejection and cancellation before selection:
+            // CapturedUpstream::drop retains the old drain-to-EOF policy.
+            drop(self.activate());
+        }
+    }
+}
+
 /// A small response surface. Native Codex and every other upstream use reqwest.
 pub(in crate::api) enum UpstreamResponse {
+    DeferredOriginal(Box<DeferredOriginalCapture>),
     Reqwest(reqwest::Response),
     Codex(reqwest::Response),
     Prefetched {
@@ -311,6 +452,7 @@ impl UpstreamResponse {
 
     pub(super) fn status(&self) -> StatusCode {
         match self {
+            Self::DeferredOriginal(capture) => capture.response.as_ref().unwrap().status(),
             Self::Reqwest(response) => response.status(),
             Self::Codex(response) => response.status(),
             Self::Prefetched { status, .. } | Self::ValidatedCompact { status, .. } => *status,
@@ -319,6 +461,7 @@ impl UpstreamResponse {
 
     pub(super) fn headers(&self) -> &HeaderMap {
         match self {
+            Self::DeferredOriginal(capture) => capture.response.as_ref().unwrap().headers(),
             Self::Reqwest(response) => response.headers(),
             Self::Codex(response) => response.headers(),
             Self::Prefetched { headers, .. } | Self::ValidatedCompact { headers, .. } => headers,
@@ -327,6 +470,7 @@ impl UpstreamResponse {
 
     pub(super) fn version(&self) -> Version {
         match self {
+            Self::DeferredOriginal(capture) => capture.response.as_ref().unwrap().version(),
             Self::Reqwest(response) => response.version(),
             Self::Codex(response) => response.version(),
             Self::Prefetched { version, .. } | Self::ValidatedCompact { version, .. } => *version,
@@ -335,6 +479,7 @@ impl UpstreamResponse {
 
     pub(in crate::api) fn content_length(&self) -> Option<u64> {
         match self {
+            Self::DeferredOriginal(capture) => capture.response.as_ref().unwrap().content_length(),
             Self::Reqwest(response) => response.content_length(),
             Self::Codex(response) => response.content_length(),
             Self::Prefetched { content_length, .. }
@@ -344,6 +489,9 @@ impl UpstreamResponse {
 
     pub(super) fn validated_compact(&self) -> Option<&super::routing::ValidatedCompact> {
         match self {
+            Self::DeferredOriginal(capture) => {
+                capture.response.as_ref().unwrap().validated_compact()
+            }
             Self::ValidatedCompact { evidence, .. } => Some(evidence),
             _ => None,
         }
@@ -421,12 +569,37 @@ impl UpstreamResponse {
         identity: crate::db::ArchiveSpoolIdentity,
         scope: Option<crate::archive::TrustedArchiveWriteScope>,
     ) -> Self {
-        self.with_archive_target_scoped(
-            state,
-            identity,
-            crate::response_archive_spool::CaptureTarget::Response,
-            scope,
-        )
+        Self::DeferredOriginal(Box::new(DeferredOriginalCapture {
+            response: Some(self),
+            intent: Some(OriginalCaptureIntent {
+                state: state.clone(),
+                identity,
+                scope: scope.filter(|scope| scope.belongs_to(identity.tenant_id)),
+                _activity: state.persistence.register_archive(),
+                armed: true,
+            }),
+        }))
+    }
+
+    pub(super) fn activate_original_capture(self) -> Self {
+        match self {
+            Self::DeferredOriginal(mut capture) => capture.activate(),
+            response => response,
+        }
+    }
+
+    pub(super) fn start_buffered_original(
+        &mut self,
+        maximum: usize,
+    ) -> Option<
+        tokio::sync::oneshot::Receiver<
+            Result<BufferedOriginalCapture, super::buffered_upstream::BoundedUpstreamError>,
+        >,
+    > {
+        match self {
+            Self::DeferredOriginal(capture) => Some(capture.start_buffered(maximum)),
+            _ => None,
+        }
     }
 
     fn with_archive_target(
@@ -588,6 +761,7 @@ impl UpstreamResponse {
 
     pub(in crate::api) fn bytes_stream(self) -> UpstreamByteStream {
         match self {
+            Self::DeferredOriginal(mut capture) => capture.activate().bytes_stream(),
             Self::Reqwest(response) => Box::pin(response.bytes_stream().map(|chunk| {
                 chunk.map_err(|error| {
                     codex_http2_failure(&error)

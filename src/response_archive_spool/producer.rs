@@ -929,6 +929,47 @@ impl ResponseArchiveProducer {
         }
     }
 
+    // Buffered delivery has already captured this exact raw source. Keep the
+    // existing publisher and recovery path, without enqueueing its bytes again.
+    pub(crate) fn publish_captured_original(
+        state: &AppState,
+        identity: ArchiveSpoolIdentity,
+        source: Arc<crate::gateway_body::carrier::BodyCarrier>,
+        staging: crate::archive_staging::ArchiveStagingKey,
+    ) {
+        let activity = state.persistence.register_archive();
+        let mut state = state.clone();
+        state.db = state.persistence_db.clone();
+        state.db.refresh_closed_persistence_pool();
+        drop(super::OwnedTask::spawn(
+            async move {
+                let _activity = activity;
+                #[cfg(test)]
+                pause_begin_ack_for_test(&state).await;
+                let memory = Arc::new(CaptureQueueMemory {
+                    _local_metrics: None,
+                    _archive_permit: None,
+                    reservation: None,
+                    _workspace: None,
+                });
+                let result = publish_captured_response(
+                    state.clone(),
+                    identity,
+                    CapturedResponse { source, staging },
+                    memory,
+                    CaptureTarget::Response,
+                )
+                .await;
+                if result.is_err() {
+                    let _ = fence_failed_capture(&state, identity, CaptureTarget::Response).await;
+                }
+                result.map(|_| ())
+            },
+            "response_spool_writer",
+            None,
+        ));
+    }
+
     #[cfg(test)]
     pub(crate) fn begin(
         state: &AppState,
@@ -1530,7 +1571,7 @@ async fn response_upload_workspace(state: &AppState) -> Result<Arc<CaptureQueueM
 }
 
 async fn run_response_archive_writer(
-    mut state: AppState,
+    state: AppState,
     identity: ArchiveSpoolIdentity,
     mut source_task: super::OwnedTask<CapturedResponse>,
     progress: tokio::sync::watch::Receiver<(u64, bool)>,
@@ -1550,6 +1591,16 @@ async fn run_response_archive_writer(
     else {
         return Ok(WriterOutcome::Abandoned);
     };
+    publish_captured_response(state, identity, captured, memory, target).await
+}
+
+async fn publish_captured_response(
+    mut state: AppState,
+    identity: ArchiveSpoolIdentity,
+    captured: CapturedResponse,
+    memory: Arc<CaptureQueueMemory>,
+    target: CaptureTarget,
+) -> Result<WriterOutcome, AppError> {
     let source = captured.source;
     let publication_started = std::time::Instant::now();
     let mut publication_attempt = 0_u64;
