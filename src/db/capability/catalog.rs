@@ -42,7 +42,7 @@ pub(in crate::db) async fn inspect(
         return Ok(None);
     }
     let last = *versions.last().unwrap();
-    if !(163..=172).contains(&last) {
+    if !(163..=173).contains(&last) {
         return Err(drift("unsupported migration sequence"));
     }
     let expected: Vec<_> = POSTGRES_MIGRATIONS
@@ -69,7 +69,8 @@ pub(in crate::db) async fn inspect(
         169 => SchemaTrack::Linear169,
         170 => SchemaTrack::Linear170,
         171 => SchemaTrack::Linear171,
-        _ => SchemaTrack::Linear172,
+        172 => SchemaTrack::Linear172,
+        _ => SchemaTrack::Linear173,
     };
     let mut signatures = Vec::new();
     for requirement in permissions::requirements_at(role, last) {
@@ -135,6 +136,9 @@ pub(in crate::db) async fn inspect(
                 return Err(drift("unregistered capability column; provenance required"));
             }
         }
+    }
+    if last >= 173 {
+        crate::db::migrations::validate_locator_window_capability(c).await?;
     }
     if last >= 168 {
         super::exact_import::verify_postgres(c).await?;
@@ -211,6 +215,9 @@ pub(in crate::db) async fn inspect(
             if last >= 172 {
                 ids.push("operator.human_grants.v1".to_owned());
             }
+            if last >= 173 {
+                ids.push("model.native_request_window.v1".to_owned());
+            }
             ids
         },
         verified_at: crate::db::unix_millis(),
@@ -263,7 +270,10 @@ impl Database {
             ));
         }
         if role == CapabilityRole::Control
-            && self.schema_track.get() != Some(&SchemaTrack::Linear172)
+            && self
+                .schema_track
+                .get()
+                .is_none_or(|track| track.linear_generation() < 172)
         {
             return Err(drift(
                 "Control requires verified operator human grants schema 172",

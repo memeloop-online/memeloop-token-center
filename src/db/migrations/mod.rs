@@ -15,6 +15,9 @@ mod online147_tests;
 mod online164;
 #[cfg(test)]
 mod online164_tests;
+mod online173;
+#[cfg(test)]
+mod online173_tests;
 mod operator_identity170;
 #[cfg(test)]
 mod operator_identity170_tests;
@@ -920,6 +923,11 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         name: "operator_human_grants",
         sql: include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
     },
+    Migration {
+        version: 173,
+        name: "request locator window index",
+        sql: include_str!("../../../migrations/common/0173_request_locator_window.sql"),
+    },
 ];
 
 const EXISTING_SESSION_ANCHOR: Migration = Migration {
@@ -1805,7 +1813,18 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         name: "operator_human_grants",
         sql: include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
     },
+    Migration {
+        version: 173,
+        name: "request locator window index",
+        sql: include_str!("../../../migrations/common/0173_request_locator_window.sql"),
+    },
 ];
+
+pub(super) async fn validate_locator_window_capability(
+    connection: &mut AnyConnection,
+) -> Result<(), sqlx::Error> {
+    online173::verify(connection).await
+}
 
 pub(super) async fn validate_started_capability(
     connection: &mut AnyConnection,
@@ -1924,6 +1943,7 @@ impl Database {
             } else {
                 online164::prepare(&mut connection).await?;
             }
+            online173::prepare(&mut connection).await?;
             identity
         } else {
             None
@@ -2081,7 +2101,8 @@ impl Database {
                 ));
             }
         } else {
-            self.install_schema_track(super::capability::SchemaTrack::Linear172)?;
+            online173::verify(&mut connection).await?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear173)?;
         }
         Ok(())
     }
@@ -2218,6 +2239,8 @@ pub(super) async fn apply_migration_range(
                     .await
                     .map(|_| ())
             }
+        } else if migration.version == 173 && transaction.as_mut().backend_name() == "PostgreSQL" {
+            online173::apply(&mut *transaction, migration.sql).await
         } else {
             sqlx::raw_sql(migration.sql)
                 .execute(&mut **transaction)
