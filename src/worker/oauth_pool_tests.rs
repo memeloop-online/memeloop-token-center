@@ -327,14 +327,16 @@ async fn assert_oauth_batch_uses_auxiliary_budget(budget: u32) {
     }
     // All slots wait on real supplier responses, after their claim transactions
     // committed. The same auxiliary pool must remain available to other work.
-    let value: i32 = tokio::time::timeout(
+    let (held_account, _) = tokio::time::timeout(
         Duration::from_secs(2),
-        sqlx::query_scalar("SELECT 1").fetch_one(&state.routing_persistence_db.pool),
+        state
+            .routing_persistence_db
+            .upstream_account_with_credential(ids[0], state.config.key_pepper.as_bytes()),
     )
     .await
     .expect("supplier waits must not hold auxiliary pool connections")
     .unwrap();
-    assert_eq!(value, 1);
+    assert_eq!(held_account.credential_generation, 1);
     // The next account cannot start until one of the occupied slots is released.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
@@ -399,16 +401,22 @@ async fn assert_oauth_batch_uses_auxiliary_budget(budget: u32) {
             2
         );
     }
-    // Each selected generation has exactly one completed worker receipt.
+    // The original worker keys replay their committed result locally, without
+    // creating another claim or advancing a credential generation.
     for id in &ids {
-        let completed: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM credential_rotation_replays WHERE idempotency_key = $1 AND response_ciphertext IS NOT NULL",
-        )
-        .bind(format!("oauth-worker-{id}-generation-1"))
-        .fetch_one(&state.routing_persistence_db.pool)
-        .await
-        .unwrap();
-        assert_eq!(completed, 1);
+        let replay = state
+            .routing_persistence_db
+            .claim_upstream_oauth_refresh(
+                *id,
+                &format!("oauth-worker-{id}-generation-1"),
+                state.config.key_pepper.as_bytes(),
+            )
+            .await
+            .unwrap();
+        let crate::db::ClaimUpstreamOAuthRefreshResult::Replay(replay) = replay else {
+            panic!("completed worker key must replay without another claim");
+        };
+        assert_eq!(replay.credential_generation, 2);
     }
     server.verify().await;
     drop(tasks);
