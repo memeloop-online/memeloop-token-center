@@ -92,9 +92,21 @@ test('real form composition keeps OAuth proxy optional and route drafts across d
       assert.equal(await create.evaluate(element => element.classList.contains('panel')), false, 'editor directly occupies the main area, without an outer card');
       assert.ok(await create.locator('fieldset').count() > 0);
       assert.ok(await create.locator('fieldset').evaluateAll(elements => elements.every(element => getComputedStyle(element).borderTopWidth === '0px')), 'form groups use headings, not nested frames');
+      const routeHelp = create.getByRole('button', {
+        name: locale === 'en' ? 'Protocol compatibility details' : '协议兼容性说明', exact: true,
+      });
       for (const theme of ['light', 'dark']) for (const width of [320, 390, 1440]) {
         await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
         await page.setViewportSize({ width, height: 1000 });
+        // setViewportSize updates Chromium's viewport before Fluent's resize
+        // observer can recompute the position of an already open portal.
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        if (view === 'routes' && theme === 'dark' && width === 320) {
+          const tooltip = page.getByRole('tooltip');
+          assert.equal(await tooltip.isVisible(), true, 'protocol help stays visible after shrinking the viewport');
+          const bounds = await tooltip.boundingBox();
+          assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width, 'open protocol help fits the narrow viewport');
+        }
         const layout = await page.evaluate(() => ({
           viewport: innerWidth, scrollWidth: document.documentElement.scrollWidth,
           overflow: [...document.querySelectorAll<HTMLElement>('body *')].filter(element => {
@@ -112,6 +124,13 @@ test('real form composition keeps OAuth proxy optional and route drafts across d
         assert.ok(layout.scrollWidth <= layout.viewport, JSON.stringify({ locale, view, theme, width, ...layout }));
         assert.ok(await create.evaluate(element => element.scrollWidth <= element.clientWidth), 'form contents fit their work surface');
         await page.screenshot({ path: `${artifacts}/${view}-${locale}-${theme}-${width}-round3.png`, fullPage: true });
+        if (view === 'routes' && theme === 'light' && width === 1440) {
+          await routeHelp.focus();
+          await page.getByRole('tooltip').waitFor();
+        } else if (view === 'routes' && theme === 'dark' && width === 320) {
+          await routeHelp.press('Escape');
+          await page.getByRole('tooltip').waitFor({ state: 'hidden' });
+        }
       }
       await toggle.click();
       if (view === 'credentials') {
