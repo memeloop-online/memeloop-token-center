@@ -1294,7 +1294,8 @@ impl Database {
         let id: String = row.try_get("request_id")?;
         let now: i64 = row.try_get("db_now")?;
         let previous_state: String = row.try_get("state")?;
-        if self.should_defer_archive_events()
+        let deferred_event = self.should_defer_archive_events();
+        if deferred_event
             && self.backend == DatabaseBackend::PostgreSql
             && !matches!(previous_state.as_str(), "bound" | "gap")
         {
@@ -1386,20 +1387,36 @@ impl Database {
         sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, "UPDATE response_archive_spools SET state = $1, cleaned_at = $2, cipher_bytes = cipher_bytes - $3, updated_at = $4, expires_at = CASE WHEN $5 = 1 THEN expires_at ELSE $4 END, lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL WHERE request_id = $6")))
             .bind(if bound { "bound" } else { "gap" }).bind(cleaned.then_some(now))
             .bind(released).bind(now).bind(i64::from(bound)).bind(&id).execute(&mut *tx).await?;
-        // The shared budget and this bounded spool mutation still commit or
-        // roll back together; acquire it before the global request-event
-        // cursor to preserve the budget -> cursor order used by admission and
-        // buffered terminal transactions. Empty polls still touch neither.
+        let transition_request = if matches!(previous_state.as_str(), "bound" | "gap") {
+            None
+        } else {
+            Some(Uuid::parse_str(&id).map_err(|_| AppError::internal("archive_spool_site_1"))?)
+        };
+        if deferred_event && let Some(request_id) = transition_request {
+            // Wake, freeze and enqueue before taking the shared budget. A
+            // failed final decrement rolls back this obligation with the spool.
+            hold.phase("event_enqueue");
+            emit_response_archive_transition_event_in_transaction(
+                self,
+                &mut tx,
+                purpose,
+                request_id,
+                now,
+                &previous_state,
+                ArchiveEventTransition::Gap,
+            )
+            .await?;
+        }
+        // The legacy publisher still needs budget -> cursor ordering. The
+        // deferred path has no remaining event work after this final decrement.
         hold.phase("budget_update");
         let budget = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, "UPDATE response_archive_spool_budget SET cipher_bytes = cipher_bytes - $1 WHERE singleton = 1 AND cipher_bytes >= $1")))
             .bind(released).execute(&mut *tx).await?;
         if budget.rows_affected() != 1 {
             return Err(AppError::internal("archive_spool_site_5"));
         }
-        if !matches!(previous_state.as_str(), "bound" | "gap") {
+        if !deferred_event && let Some(request_id) = transition_request {
             hold.phase("event_cursor");
-            let request_id =
-                Uuid::parse_str(&id).map_err(|_| AppError::internal("archive_spool_site_1"))?;
             emit_response_archive_transition_event_in_transaction(
                 self,
                 &mut tx,
