@@ -21,6 +21,15 @@ impl ArchiveStore {
     }
 
     pub async fn put(&self, location: &str, data: Bytes) -> Result<(), AppError> {
+        self.put_payload(location, PutPayload::from_bytes(data))
+            .await
+    }
+
+    pub(crate) async fn put_payload(
+        &self,
+        location: &str,
+        payload: PutPayload,
+    ) -> Result<(), AppError> {
         if location.starts_with(super::routing::PREFIX) {
             return Err(AppError::storage("archive_training_requires_immutable_cas"));
         }
@@ -32,9 +41,9 @@ impl ArchiveStore {
         let (store, path) = self.resolve(location)?;
         let mut observation = self.write_context(location).start(
             super::write_observation::Operation::Put,
-            Some(data.len() as u64),
+            Some(payload.content_length() as u64),
         );
-        let result = store.put(&path, PutPayload::from_bytes(data)).await;
+        let result = store.put(&path, payload).await;
         observation.result(&result);
         result?;
         Ok(())
