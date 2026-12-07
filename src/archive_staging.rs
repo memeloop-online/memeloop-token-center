@@ -8,6 +8,9 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 
+// The marker for backend-qualified staging locators already stored on disk.
+pub(crate) const LEGACY_STAGING_PREFIX: &str = "stores/staging/";
+
 pub const ARCHIVE_STAGING_WRITE_LEASE_MILLIS: i64 = 90_000;
 pub const ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS: i64 = 20_000;
 pub const ARCHIVE_STAGING_CLEANUP_LEASE_MILLIS: i64 = 5 * 60 * 1_000;
@@ -583,6 +586,3 @@ mod tests {
         assert_eq!(cleanup_backoff_millis(63), 6 * 60 * 60 * 1_000);
     }
 }
-
-// The marker for backend-qualified staging locators already stored on disk.
-pub(crate) const LEGACY_STAGING_PREFIX: &str = "stores/staging/";
