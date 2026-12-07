@@ -636,24 +636,11 @@ async fn postgres_media_lifecycle() {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
-    let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let schema = format!("media_lifecycle_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut isolated = url::Url::parse(&database_url).unwrap();
-    isolated
-        .query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
-    let database_url = isolated.to_string();
-    shared_media_contract(&database_url).await;
-    fenced_media_contract(&database_url).await;
-    concurrent_media_contract(&database_url).await;
-    media_reference_rollback_contract(&database_url).await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    // Advisory projection locks are database scoped, not schema scoped.
+    let database = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
+    shared_media_contract(database.url()).await;
+    fenced_media_contract(database.url()).await;
+    concurrent_media_contract(database.url()).await;
+    media_reference_rollback_contract(database.url()).await;
+    database.cleanup().await;
 }
