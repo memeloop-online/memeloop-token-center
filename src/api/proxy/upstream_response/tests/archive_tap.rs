@@ -13,17 +13,32 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
     for slow_primary in [true, false] {
         for training in [false, true] {
             for sse in [false, true] {
-                let primary = Arc::new(MockServer::start().await);
                 let secondary = Arc::new(MockServer::start().await);
-                let response = if slow_primary {
-                    ResponseTemplate::new(503).set_delay(Duration::from_secs(60))
-                } else {
-                    ResponseTemplate::new(503)
-                };
-                Mock::given(any())
-                    .respond_with(response)
-                    .mount(&primary)
-                    .await;
+                let primary_requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                let (release_http, http_released) = tokio::sync::watch::channel(!slow_primary);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let primary_uri = format!("http://{}", listener.local_addr().unwrap());
+                let primary_app = axum::Router::new().fallback({
+                    let requests = primary_requests.clone();
+                    move |request: axum::extract::Request| {
+                        let requests = requests.clone();
+                        let mut released = http_released.clone();
+                        async move {
+                            requests.lock().unwrap().push(format!(
+                                "{} {}",
+                                request.method(),
+                                request.uri().path()
+                            ));
+                            if !*released.borrow_and_update() {
+                                let _ = released.changed().await;
+                            }
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE
+                        }
+                    }
+                });
+                let primary_server = tokio::spawn(async move {
+                    axum::serve(listener, primary_app).await.unwrap();
+                });
                 Mock::given(any())
                     .respond_with(ResponseTemplate::new(503))
                     .mount(&secondary)
@@ -32,7 +47,7 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                     crate::response_archive_spool::tests::fixture().await;
                 let mut config = (*state.config).clone();
                 config.archive_backend = ArchiveBackend::S3;
-                config.s3_endpoint = Some(primary.uri());
+                config.s3_endpoint = Some(primary_uri);
                 config.s3_bucket = Some("tap-contract".into());
                 config.s3_access_key = Some("synthetic".into());
                 config.s3_secret_key = Some("synthetic".into());
@@ -69,6 +84,7 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                     )
                     .await
                     .unwrap();
+                let source = producer.local_source_owner_for_test();
                 let first = Bytes::from(vec![b'x'; 128 * 1024]);
                 let rest = if sse {
                     Bytes::from(format!(
@@ -111,16 +127,36 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                     "overflow must invoke the real failure fence"
                 );
                 let root_suffix = format!("/raw/v1/{}/response.json", identity.request_id);
-                for server in [&primary, &secondary] {
-                    assert!(
-                        !server.received_requests().await.unwrap().iter().any(|r| r
-                            .method
-                            .as_str()
-                            == "PUT"
-                            && r.url.path().ends_with(&root_suffix)),
-                        "an incomplete prefix cannot publish a raw root"
-                    );
-                }
+                let no_root = |requests: &[String]| {
+                    !requests.iter().any(|request| {
+                        request.starts_with("PUT ") && request.ends_with(&root_suffix)
+                    })
+                };
+                assert!(
+                    no_root(&primary_requests.lock().unwrap()),
+                    "an incomplete prefix cannot publish a raw root"
+                );
+                assert!(!secondary.received_requests().await.unwrap().iter().any(|r| r.method.as_str() == "PUT" && r.url.path().ends_with(&root_suffix)), "an incomplete prefix cannot publish a raw root");
+                assert_eq!(
+                    state.proxy_memory_budget.snapshot().0,
+                    0,
+                    "archive tap must not charge delivery"
+                );
+                // EOF and fence entry do not imply the independent capture and
+                // owned PUT have exited. Release real HTTP, then observe both.
+                release_http.send(true).unwrap();
+                release_fence.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while source.upgrade().is_some() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("abandoned source owner must exit after fence release");
+                state.persistence.drain_for_test().await;
+                assert_eq!(probe.calls(), 1, "teardown must not create a second fence");
+                assert!(no_root(&primary_requests.lock().unwrap()));
+                assert!(!secondary.received_requests().await.unwrap().iter().any(|r| r.method.as_str() == "PUT" && r.url.path().ends_with(&root_suffix)));
                 assert_eq!(
                     state.persistence.stream_memory.snapshot().0,
                     0,
@@ -131,7 +167,8 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                     0,
                     "archive tap must not charge delivery"
                 );
-                release_fence.send(()).unwrap();
+                primary_server.abort();
+                let _ = primary_server.await;
             }
         }
     }
