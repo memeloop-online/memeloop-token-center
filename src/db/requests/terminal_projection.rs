@@ -130,11 +130,25 @@ impl Database {
         if !self.can_drain_deferred_terminal_events() {
             return Ok(false);
         }
-        // Callers already own the request/job CAS. Off stops new deferred work,
-        // but cannot let synchronous publication overtake accepted receipts.
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1))",
-        ).bind(request_id).fetch_one(&mut **tx).await?;
+        self.has_pending_request_events(tx, request_id).await
+    }
+
+    async fn has_pending_request_events(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        request_id: &str,
+    ) -> Result<bool, AppError> {
+        // Only the verified 175 catalog has the archive carrier. Both producer
+        // modes must honor every receipt accepted before a rollout rollback.
+        let statement = if self.can_drain_archive_events() {
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.archive_event_envelope_json IS NOT NULL OR l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1) OR EXISTS (SELECT 1 FROM request_records r WHERE r.id=l.id AND r.started_event_pending=1))"
+        } else {
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1) OR EXISTS (SELECT 1 FROM request_records r WHERE r.id=l.id AND r.started_event_pending=1))"
+        };
+        let pending: i64 = sqlx::query_scalar(statement)
+            .bind(request_id)
+            .fetch_one(&mut **tx)
+            .await?;
         Ok(pending != 0)
     }
 
@@ -154,10 +168,7 @@ impl Database {
         let mut deferred = self.should_defer_archive_events();
         if !deferred && self.can_drain_archive_events() {
             let (_, _, request) = prepared.request_identity();
-            let pending: i64 = sqlx::query_scalar(
-                "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.archive_event_envelope_json IS NOT NULL OR l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1))",
-            ).bind(request).fetch_one(&mut **tx).await?;
-            deferred = pending != 0;
+            deferred = self.has_pending_request_events(tx, request).await?;
         }
         if !deferred {
             return PreparedEventCapture::publish(tx, Some(prepared), now).await;

@@ -2275,10 +2275,10 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
         let mut request_lock = db.pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
             .bind(&rid).fetch_one(&mut *request_lock).await.unwrap();
-        assert_eq!(db.cleanup_response_archive_spools(1).await.unwrap(), 0);
+        assert_eq!(rollback_db.cleanup_response_archive_spools(1).await.unwrap(), 0);
         request_lock.rollback().await.unwrap();
-        assert_eq!(db.cleanup_response_archive_spools(1).await.unwrap(), 1);
-        assert_eq!(db.cleanup_response_archive_spools(1).await.unwrap(), 0);
+        assert_eq!(rollback_db.cleanup_response_archive_spools(1).await.unwrap(), 1);
+        assert_eq!(rollback_db.cleanup_response_archive_spools(1).await.unwrap(), 0);
         let state: (String, i64) = sqlx::query_as(
             "SELECT state,cipher_bytes FROM response_archive_spools WHERE request_id=$1 AND cleaned_at IS NOT NULL",
         ).bind(&rid).fetch_one(&db.pool).await.unwrap();
@@ -2292,7 +2292,11 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
             .bind(&rid).fetch_one(&mut *row).await.unwrap();
         row.rollback().await.unwrap();
         mode.rollback().await.unwrap();
-        db.finish_proxy_request(finish(&key, &reservation, id))
+        let archive_pending: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators WHERE id=$1 AND archive_event_envelope_json IS NOT NULL AND finished_event_envelope_json IS NULL",
+        ).bind(&rid).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(archive_pending, 1);
+        rollback_db.finish_proxy_request(finish(&key, &reservation, id))
             .await
             .unwrap();
         accept_archive("archive_bound", "gap", ArchiveEventTransition::Bound).await;

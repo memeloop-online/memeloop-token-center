@@ -794,8 +794,7 @@ impl Database {
         let purpose = BufferedArchivePurpose::Response;
         let mut tx = self.archive_state_transaction().await?;
         let now = archive_clock(&mut tx, self.backend).await?;
-        if self.should_defer_archive_events() && matches!(self.backend, DatabaseBackend::PostgreSql)
-        {
+        if self.can_drain_archive_events() && matches!(self.backend, DatabaseBackend::PostgreSql) {
             sqlx::query("SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND reservation_id=$3 FOR UPDATE")
                 .bind(identity.request_id.to_string())
                 .bind(identity.tenant_id.to_string())
@@ -1295,7 +1294,7 @@ impl Database {
         let id: String = row.try_get("request_id")?;
         let now: i64 = row.try_get("db_now")?;
         let previous_state: String = row.try_get("state")?;
-        let deferred_event = self.should_defer_archive_events();
+        let deferred_event = self.can_drain_archive_events();
         if deferred_event
             && matches!(self.backend, DatabaseBackend::PostgreSql)
             && !matches!(previous_state.as_str(), "bound" | "gap")
