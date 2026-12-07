@@ -272,6 +272,11 @@ async fn quota_context_is_manifest_opted_in_without_changing_the_routing_world()
 #[tokio::test]
 async fn independent_routing_world_runs_without_old_exports_and_is_deterministic() {
     let (_directory, runtime) = runtime(r#"{"candidates":[]}"#, false).await;
+    let diagnostics = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .finish();
+    let _diagnostics = tracing::subscriber::set_default(diagnostics);
     let pinned = runtime.clone();
     assert_eq!(
         pinned.group_routing_strategies()[0].version,

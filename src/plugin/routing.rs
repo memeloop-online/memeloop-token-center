@@ -837,8 +837,13 @@ impl PluginRuntime {
         }
         let output =
             self.call_group_routing(plugin_id, input, input.remaining_deadline_ms, false)?;
-        let plan: GroupRoutingPlan = serde_json::from_str(&output).map_err(|_| invalid())?;
-        validate_group_routing_plan(input, &plan)?;
+        let plan: GroupRoutingPlan = serde_json::from_str(&output).map_err(|error| {
+            tracing::debug!(%plugin_id, category = ?error.classify(), "group routing plan JSON rejected");
+            invalid()
+        })?;
+        validate_group_routing_plan(input, &plan).inspect_err(|_| {
+            tracing::debug!(%plugin_id, "group routing plan does not match offered candidates");
+        })?;
         Ok(GroupRoutingExecutionPlan {
             candidates: plan
                 .candidates
@@ -1000,7 +1005,8 @@ impl PluginRuntime {
         let timeout = EXECUTION_LIMIT
             .min(self.execution_timeout)
             .min(Duration::from_millis(remaining_deadline_ms));
-        let deadline = Instant::now() + timeout;
+        let started_at = Instant::now();
+        let deadline = started_at + timeout;
         let mut store = Store::new(
             engine,
             HostState {
@@ -1053,8 +1059,17 @@ impl PluginRuntime {
             guest.call_plan(&mut store, &encoded)
         }
         .map_err(|error| plugin_failure(plugin_id, error))?
-        .map_err(|_| invalid())?;
-        if Instant::now() >= deadline || output.len() > MAX_GROUP_ROUTING_JSON_BYTES {
+        .map_err(|_| {
+            tracing::debug!(%plugin_id, observe, "group routing guest returned an error");
+            invalid()
+        })?;
+        let elapsed = started_at.elapsed();
+        if elapsed >= timeout {
+            tracing::debug!(%plugin_id, observe, ?elapsed, ?timeout, "group routing guest exceeded its deadline");
+            return Err(invalid());
+        }
+        if output.len() > MAX_GROUP_ROUTING_JSON_BYTES {
+            tracing::debug!(%plugin_id, observe, output_bytes = output.len(), "group routing guest output exceeded its byte budget");
             return Err(invalid());
         }
         Ok(output)
