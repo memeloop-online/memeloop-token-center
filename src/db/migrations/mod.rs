@@ -19,6 +19,7 @@ mod online173;
 #[cfg(test)]
 mod online173_tests;
 mod online174;
+mod online175;
 mod operator_identity170;
 #[cfg(test)]
 mod operator_identity170_tests;
@@ -937,6 +938,14 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
             include_str!("../../../migrations/sqlite/0174_deferred_request_events_guard.sql"),
         ),
     },
+    Migration {
+        version: 175,
+        name: "deferred archive event receipts",
+        sql: concat!(
+            include_str!("../../../migrations/common/0175_deferred_archive_events.sql"),
+            include_str!("../../../migrations/sqlite/0175_deferred_archive_events_guard.sql"),
+        ),
+    },
 ];
 
 const EXISTING_SESSION_ANCHOR: Migration = Migration {
@@ -1835,11 +1844,24 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
             include_str!("../../../migrations/postgres/0174_deferred_request_events_guard.sql"),
         ),
     },
+    Migration {
+        version: 175,
+        name: "deferred archive event receipts",
+        sql: concat!(
+            include_str!("../../../migrations/common/0175_deferred_archive_events.sql"),
+            include_str!("../../../migrations/postgres/0175_deferred_archive_events_guard.sql"),
+        ),
+    },
 ];
 
 pub(super) use online174::{
     verify as validate_deferred_event_capability,
     verify_sqlite as validate_sqlite_deferred_event_capability,
+};
+
+pub(super) use online175::{
+    verify as validate_archive_event_capability,
+    verify_sqlite as validate_sqlite_archive_event_capability,
 };
 
 pub(super) async fn validate_locator_window_capability(
@@ -1967,6 +1989,7 @@ impl Database {
             }
             online173::prepare(&mut connection).await?;
             online174::prepare(&mut connection).await?;
+            online175::prepare(&mut connection).await?;
             identity
         } else {
             None
@@ -2132,7 +2155,8 @@ impl Database {
         } else {
             online173::verify(&mut connection).await?;
             online174::verify(&mut connection).await?;
-            self.install_schema_track(super::capability::SchemaTrack::Linear174)?;
+            online175::verify(&mut connection).await?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear175)?;
         }
         Ok(())
     }
@@ -2273,6 +2297,8 @@ pub(super) async fn apply_migration_range(
             online173::apply(&mut *transaction, migration.sql).await
         } else if migration.version == 174 && transaction.as_mut().backend_name() == "PostgreSQL" {
             online174::apply(&mut *transaction, migration.sql).await
+        } else if migration.version == 175 && transaction.as_mut().backend_name() == "PostgreSQL" {
+            online175::apply(&mut *transaction, migration.sql).await
         } else {
             sqlx::raw_sql(migration.sql)
                 .execute(&mut **transaction)

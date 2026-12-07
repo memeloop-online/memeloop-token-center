@@ -251,14 +251,19 @@ impl Database {
                 ));
             }
         }
-        if last == Some(174) {
+        if last.is_some_and(|version| version >= 174) {
             crate::db::migrations::validate_sqlite_deferred_event_capability(&mut tx).await?;
+        }
+        if last == Some(175) {
+            crate::db::migrations::validate_sqlite_archive_event_capability(&mut tx).await?;
         }
         tx.commit().await?;
         self.install_schema_track(if last == Some(166) {
             super::SchemaTrack::Linear166
         } else {
-            if last == Some(174) {
+            if last == Some(175) {
+                super::SchemaTrack::Linear175
+            } else if last == Some(174) {
                 super::SchemaTrack::Linear174
             } else if last == Some(173) {
                 super::SchemaTrack::Linear173

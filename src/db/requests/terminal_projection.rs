@@ -105,10 +105,9 @@ pub(super) async fn statistics_pruned_in_transaction(
 }
 
 impl Database {
-    // The staged archive extension will use the same rollout authority as 174.
-    // Verify its own registered schema capability before enabling this consumer.
     pub(crate) fn can_drain_archive_events(&self) -> bool {
-        false
+        self.can_drain_deferred_terminal_events()
+            && self.schema_track.get() == Some(&crate::db::capability::SchemaTrack::Linear175)
     }
 
     pub(crate) fn should_defer_archive_events(&self) -> bool {
@@ -273,7 +272,10 @@ impl Database {
                 let Some(envelope) = envelope else {
                     continue;
                 };
-                FrozenOperationalEvents::lock_mode(&mut transaction).await?;
+                if !FrozenOperationalEvents::try_lock_mode(&mut transaction).await? {
+                    transaction.rollback().await?;
+                    continue;
+                }
                 if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
                     transaction.rollback().await?;
                     continue;
@@ -317,8 +319,9 @@ impl Database {
                 use crate::db::history_immutable_outbox::{
                     FrozenOperationalEvents, TerminalEventAuthority,
                 };
-                if archives {
-                    FrozenOperationalEvents::lock_mode(&mut transaction).await?;
+                if archives && !FrozenOperationalEvents::try_lock_mode(&mut transaction).await? {
+                    transaction.rollback().await?;
+                    continue;
                 }
                 let archive_column = if archives {
                     "archive_event_envelope_json"
@@ -408,7 +411,12 @@ impl Database {
                         continue;
                     }
                     let identity = (tenant_id.as_str(), key_id.as_str(), id.as_str());
-                    FrozenOperationalEvents::lock_mode(&mut transaction).await?;
+                    if !archives
+                        && !FrozenOperationalEvents::try_lock_mode(&mut transaction).await?
+                    {
+                        transaction.rollback().await?;
+                        continue;
+                    }
                     if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
                         transaction.rollback().await?;
                         continue;

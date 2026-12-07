@@ -2156,17 +2156,24 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
         .unwrap()
         .with_terminal_projection_enabled(false);
     db.migrate().await.unwrap();
-    sqlx::raw_sql(concat!(
-        include_str!("../../../migrations/staged/deferred_archive_events/common.sql"),
-        include_str!("../../../migrations/staged/deferred_archive_events/postgres.sql"),
-    ))
-    .execute(&db.pool)
-    .await
-    .unwrap();
     db.deferred_operational_events_test = (true, true);
     db.history_start().await.unwrap();
     let (key, reservation, id) = admitted(&db, false).await;
     let rid = id.to_string();
+    assert!(
+        db.begin_response_archive_spool(crate::db::archive_spool::ArchiveSpoolIdentity {
+            request_id: id,
+            tenant_id: key.tenant_id,
+            reservation_id: reservation.id,
+        })
+        .await
+        .unwrap()
+    );
+    sqlx::query("UPDATE response_archive_spools SET expires_at=0 WHERE request_id=$1")
+        .bind(&rid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let mut cursor = db.pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
         .bind(0x4d54_4345_i32)
@@ -2216,12 +2223,31 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
         }
     };
     tokio::time::timeout(Duration::from_secs(5), async {
-        accept_archive("archive_gap", "capturing", ArchiveEventTransition::Gap).await;
+        let mut request_lock = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+            .bind(&rid).fetch_one(&mut *request_lock).await.unwrap();
+        assert_eq!(db.cleanup_response_archive_spools(1).await.unwrap(), 0);
+        request_lock.rollback().await.unwrap();
+        assert_eq!(db.cleanup_response_archive_spools(1).await.unwrap(), 1);
+        assert_eq!(db.cleanup_response_archive_spools(1).await.unwrap(), 0);
+        let state: (String, i64) = sqlx::query_as(
+            "SELECT state,cipher_bytes FROM response_archive_spools WHERE request_id=$1 AND cleaned_at IS NOT NULL",
+        ).bind(&rid).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(state, ("gap".into(), 0));
+        let mut mode = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_history_state WHERE id=1 FOR UPDATE")
+            .fetch_one(&mut *mode).await.unwrap();
+        db.publish_pending_proxy_started_events().await.unwrap();
+        let mut row = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE NOWAIT")
+            .bind(&rid).fetch_one(&mut *row).await.unwrap();
+        row.rollback().await.unwrap();
+        mode.rollback().await.unwrap();
         db.finish_proxy_request(finish(&key, &reservation, id))
             .await
             .unwrap();
         accept_archive("archive_bound", "gap", ArchiveEventTransition::Bound).await;
-        db.publish_pending_request_events(true).await.unwrap();
+        db.publish_pending_proxy_started_events().await.unwrap();
     })
     .await
     .expect("archive and settled receipts commit before the global cursor is released");
@@ -2231,9 +2257,6 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
         .await
         .unwrap();
     assert_eq!(before, 0);
-    cursor.rollback().await.unwrap();
-    db.publish_pending_request_events(true).await.unwrap();
-    db.publish_pending_request_events(true).await.unwrap();
     let mut deletion = db.pool.begin().await.unwrap();
     let error = sqlx::query("DELETE FROM request_record_locators WHERE id=$1")
         .bind(&rid)
@@ -2244,8 +2267,9 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
         matches!(error, sqlx::Error::Database(ref cause) if cause.message().contains("unpublished archive event"))
     );
     deletion.rollback().await.unwrap();
-    for _ in 0..2 {
-        db.publish_pending_request_events(true).await.unwrap();
+    cursor.rollback().await.unwrap();
+    for _ in 0..4 {
+        db.publish_pending_proxy_started_events().await.unwrap();
     }
     let events: Vec<String> = sqlx::query_scalar(
         "SELECT e.event_kind FROM request_events e
