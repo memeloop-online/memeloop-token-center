@@ -58,7 +58,7 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     const copyFailure = page.getByRole('status').filter({ hasText: /^Request failed$/ });
     await copyFailure.waitFor({ state: 'visible' });
     assert.equal(await copyFailure.getAttribute('aria-live'), 'polite');
-    assert.equal(await page.evaluate(() => (window as Window & { fixtureCopyWrites: number }).fixtureCopyWrites), 1, 'clipboard refusal does not repeat the secret write');
+    assert.equal(await page.evaluate(() => (window as Window & { fixtureCopyWrites?: number }).fixtureCopyWrites), 1, 'clipboard refusal does not repeat the secret write');
     assert.equal(await copyFailure.textContent(), 'Request failed', 'visible copy feedback never includes the credential');
     await page.getByRole('button', { name: 'Continue', exact: true }).click();
     await page.getByRole('button', { name: 'Clear credential', exact: true }).click();
