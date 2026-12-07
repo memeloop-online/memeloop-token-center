@@ -484,44 +484,75 @@ async fn session_preferences_are_scoped_cached_and_explicit_hints_win_without_sq
 
 #[tokio::test]
 async fn response_headers_and_eof_do_not_wait_for_operator_stage_observation() {
-    let upstream = MockServer::start().await;
     let original = json!({
         "id": "stage-observation",
         "object": "chat.completion",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
     });
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(&original))
-        .expect(1)
-        .mount(&upstream)
-        .await;
-    let fixture = response_usage_fixture("operator-stage-observation", &upstream, 0).await;
-    fixture.state.routing_persistence.drain_for_test().await;
-    let holders = fixture
-        .state
-        .routing_persistence_db
-        .hold_group_snapshot_pool_for_tests()
-        .await;
-    let delivered = tokio::time::timeout(Duration::from_secs(2), async {
-        let response = send_chat_usage_request(
-            &fixture,
-            &json!({
-                "model": fixture.model,
-                "messages": [{"role": "user", "content": "stage observation"}],
-                "max_tokens": 16,
-                "stream": false
-            }),
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_uri = format!("http://{}", listener.local_addr().unwrap());
+    let (release_headers, headers) = tokio::sync::oneshot::channel::<()>();
+    let (post_seen, post) = tokio::sync::oneshot::channel::<()>();
+    let pending = std::sync::Arc::new(std::sync::Mutex::new(Some((post_seen, headers))));
+    let payload = original.clone();
+    let upstream = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move || {
+                    let (post_seen, headers) =
+                        pending.lock().unwrap().take().expect("one upstream POST");
+                    let payload = payload.clone();
+                    async move {
+                        post_seen.send(()).unwrap();
+                        headers.await.unwrap();
+                        axum::Json(payload)
+                    }
+                }),
+            ),
         )
-        .await;
+        .await
+        .unwrap();
+    });
+    let fixture =
+        response_usage_fixture_with_uri("operator-stage-observation", upstream_uri, 0).await;
+    let request = json!({
+        "model": fixture.model,
+        "messages": [{"role": "user", "content": "stage observation"}],
+        "max_tokens": 16,
+        "stream": false
+    });
+    let sending = send_chat_usage_request(&fixture, &request);
+    tokio::pin!(sending);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            _ = post => {},
+            _ = &mut sending => panic!("upstream headers are still held"),
+        }
+    })
+    .await
+    .expect("the admitted request must reach its single upstream POST");
+    let admitted = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(admitted.len(), 1);
+    let request_id = admitted[0].request_id;
+    let gate = crate::db::Database::gate_in_flight_stage_for_test(request_id);
+    release_headers.send(()).unwrap();
+    let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+        let (_, response) = tokio::join!(gate.0.notified(), &mut sending);
         assert_eq!(response.status(), StatusCode::OK);
         to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
             .unwrap()
     })
     .await
-    .expect("operator observation must not delay response headers or EOF");
+    .expect("the exact blocked operator UPDATE must not delay headers or EOF");
     assert_eq!(
         serde_json::from_slice::<Value>(&delivered).unwrap(),
         original
@@ -533,22 +564,14 @@ async fn response_headers_and_eof_do_not_wait_for_operator_stage_observation() {
         .list_requests(fixture.key_id, 10)
         .await
         .unwrap();
-    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].request_id, request_id);
     assert_eq!(before[0].status_code, Some(200));
     assert_eq!(
         before[0].in_flight_stage.as_deref(),
         Some("upstream_response_headers")
     );
-    assert!(
-        fixture
-            .state
-            .routing_persistence
-            .drain()
-            .now_or_never()
-            .is_none(),
-        "the accepted observation must still be waiting for its database connection"
-    );
-    drop(holders);
+    assert_exactly_once_side_effects(&fixture, request_id, Some("stage-observation")).await;
+    gate.1.notify_one();
     fixture.state.routing_persistence.drain_for_test().await;
     let after = fixture
         .state
@@ -560,7 +583,6 @@ async fn response_headers_and_eof_do_not_wait_for_operator_stage_observation() {
         after[0].in_flight_stage, before[0].in_flight_stage,
         "late operator observation must not rewrite a completed request"
     );
-    assert_exactly_once_side_effects(&fixture, before[0].request_id, Some("stage-observation"))
-        .await;
-    upstream.verify().await;
+    upstream.abort();
+    assert!(upstream.await.unwrap_err().is_cancelled());
 }
