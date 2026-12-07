@@ -323,19 +323,9 @@ mod tests {
     async fn request_history_real_services_acceptance_bootstrap_partial_recovery_and_activation_barrier()
      {
         let postgres = std::env::var("MTC_TEST_POSTGRES_URL").expect("PostgreSQL acceptance URL");
-        let admin = sqlx::PgPool::connect(&postgres).await.unwrap();
-        let schema = format!("history_bootstrap_{}", Uuid::now_v7().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let mut isolated = url::Url::parse(&postgres).unwrap();
-        isolated
-            .query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
-        let database = Database::connect_with_max(isolated.as_str(), 1)
-            .await
-            .unwrap();
+        let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+        let admin = sqlx::PgPool::connect(fixture.url()).await.unwrap();
+        let database = Database::connect_with_max(fixture.url(), 1).await.unwrap();
         database.migrate().await.unwrap();
         let writers = database
             .clone()
@@ -367,9 +357,7 @@ mod tests {
         );
         writer.commit().await.unwrap();
         // Persisted partial catalogs survive a CLI/pool restart, without reset.
-        let resumed = Database::connect_with_max(isolated.as_str(), 1)
-            .await
-            .unwrap();
+        let resumed = Database::connect_with_max(fixture.url(), 1).await.unwrap();
         let complete = resumed.history_bootstrap_capture().await.unwrap();
         assert!(complete["pending"].as_array().unwrap().is_empty());
         assert_eq!(
@@ -566,11 +554,8 @@ mod tests {
         resumed.close().await;
         writers.close().await;
         database.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await
-            .unwrap();
         admin.close().await;
+        fixture.cleanup().await;
     }
 }
 
