@@ -11,7 +11,9 @@ export function DetailTooltip({ children, content }: {
   children: ReactElement<HTMLAttributes<HTMLElement>>; content: ReactNode;
 }) {
   const [visible, setVisible] = useState(false);
-  return <Tooltip content={{ children: content }} relationship="description" withArrow
+  return <Tooltip content={{ children: content, style: { maxWidth: 'min(240px, calc(100vw - 16px))', overflowWrap: 'anywhere' } }}
+    positioning={{ overflowBoundary: 'window', flipBoundary: 'window', overflowBoundaryPadding: 8, autoSize: 'width' }}
+    relationship="description" withArrow
     visible={visible} onVisibleChange={(_, data) => setVisible(data.visible)}>
     {cloneElement(children, {
       onClick: (event) => {
