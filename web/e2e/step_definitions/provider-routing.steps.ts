@@ -343,7 +343,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
       && url.pathname === `/internal/v1/upstreams/${seed.upstreamId}`;
   });
   await providerWorkspace.getByRole('button', { name: '危险操作', exact: true }).click();
-  const disabledQuotaBatch = expectQuotaBatch([quotaPaths[1]]);
+  const disabledQuotaBatch = expectQuotaBatch(quotaPaths.filter(path => path !== quotaPaths[0]));
   await providerWorkspace.getByRole('button', { name: '停用', exact: true }).click();
   assert.equal((await disabledProvider).status(), 200);
   await assertContains(providerWorkspace, '已停用');
