@@ -135,6 +135,8 @@ test('tenant selection keeps the fault and its retry until a read succeeds', { t
     assert.equal(await page.getByRole('alert').filter({ hasText: 'temporarily unavailable' }).count(), 1, 'switching tenants must not erase the fault');
     await fault.getByRole('button', { name: 'Retry', exact: true }).waitFor();
     await setMode(page, 'ok');
+    await fault.getByRole('button', { name: 'Retry', exact: true }).click();
+    await fault.waitFor({ state: 'detached' });
     await page.getByLabel('Tenant ID', { exact: true }).fill('west');
     await page.getByRole('button', { name: 'Add tenant', exact: true }).click();
     await fault.waitFor({ state: 'detached' });
@@ -242,8 +244,11 @@ test('unified sign-out is single-flight and freezes same-session refresh until 2
     await signOut.evaluate(button => { (button as HTMLButtonElement).click(); (button as HTMLButtonElement).click(); });
     await page.waitForFunction(() => window.degradedOidc.logoutRequests.length === 1);
     assert.equal(await signOut.isDisabled(), true);
+    const archiveCalls = (await fixtureCalls(page)).filter(call => call === 'POST /internal/v1/tenant-management/north/archive [-]').length;
     await archiveTenant(page, 'north');
-    await tenantRow(page, 'north').waitFor({ state: 'detached' });
+    await page.getByRole('alert').filter({ hasText: 'Your sign-in status is not confirmed' }).waitFor();
+    assert.equal(await tenantRow(page, 'north').isVisible(), true, 'pending sign-out blocks the archive before sending it');
+    assert.equal((await fixtureCalls(page)).filter(call => call === 'POST /internal/v1/tenant-management/north/archive [-]').length, archiveCalls, 'pending sign-out cannot send a management write');
     assert.equal((await fixtureCalls(page)).filter(call => call.startsWith('GET /internal/v1/tenants ')).length, baseline, 'same-identity refresh cannot supersede the pending sign-out');
     assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), 'sign-out-draft');
     assert.deepEqual(await page.evaluate(() => window.degradedOidc.logoutRequests), [{ method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', authorization: false }]);

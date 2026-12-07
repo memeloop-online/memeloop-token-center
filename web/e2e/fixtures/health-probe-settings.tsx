@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
+import { useLayoutEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { I18nProvider } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system/MtcFluentProvider';
@@ -32,6 +33,7 @@ function Fixture() {
   const [account, setAccount] = useState(0);
   const [tenant, setTenant] = useState(0);
   const [token, setToken] = useState(0);
+  useLayoutEffect(() => activateOperatorFixtureSession(`fixture-${token}`), [token]);
   return <main>
     <button onClick={() => setAccount(value => value + 1)}>Switch account</button>
     <button onClick={() => setTenant(value => value + 1)}>Switch tenant</button>

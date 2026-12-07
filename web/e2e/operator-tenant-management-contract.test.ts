@@ -120,7 +120,7 @@ test('tenant management has one sidebar route and single-default scope stays imp
     assert.equal((await fixtureCalls(page)).filter((call) => call === 'GET /internal/v1/tenant-management').length, lifecycleCallsBeforeBack + 1, 'Back to tenants remounts only the selected entity');
     progress('Back: overview');
     await page.goBack();
-    await page.waitForFunction(() => new URL(location.href).searchParams.get('view') === 'overview');
+    await page.waitForURL(url => url.pathname === '/' && url.search === '');
     await page.locator('.identity-workspace').waitFor({ state: 'detached' });
     assert.equal(await page.locator('.identity-workspace').count(), 0);
     assert.equal((await fixtureCalls(page)).filter((call) => call === 'GET /internal/v1/tenant-management').length, lifecycleCallsBeforeBack + 1, 'leaving identity must not fetch tenant CRUD');

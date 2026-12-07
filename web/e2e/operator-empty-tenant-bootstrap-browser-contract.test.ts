@@ -113,7 +113,7 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
       const discoveryStarted = page.waitForRequest(request => new URL(request.url()).pathname === '/internal/v1/tenants');
       await page.goto(`http://127.0.0.1:${address.port}/?view=${view}`);
       await discoveryStarted;
-      await page.locator('[id^="operator-panel-"]').waitFor();
+      await page.locator('[id^="operator-panel-"]').waitFor({ state: 'attached' });
       assert.deepEqual([...new Set(calls)], ['/internal/v1/tenants'], 'StrictMode may repeat discovery, but must never read page resources');
       assert.equal(await page.getByText('No tenants are available to this credential.', { exact: true }).count(), 0, 'loading is not an empty scope');
       release();

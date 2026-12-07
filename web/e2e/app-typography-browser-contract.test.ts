@@ -53,7 +53,7 @@ test('production AppShell typography and actions share Fluent tokens in both the
         return original(input, init);
       };
     });
-    await page.goto(`${origin}/?view=requests`);
+    await page.goto(`${origin}/requests`);
     const heading = page.locator('.request-page-surface .traffic-heading h2');
     await heading.waitFor();
     const activityTabs = page.getByRole('tablist', { name: '实时活动', exact: true });
@@ -107,7 +107,7 @@ test('production AppShell typography and actions share Fluent tokens in both the
     // graph. Visual keyboard-focus acceptance belongs at this real entry.
     for (const locale of ['en', 'zh-CN']) {
       await page.evaluate(value => localStorage.setItem('mtc-locale', value), locale);
-      await page.goto(`${origin}/?view=overview`);
+      await page.goto(`${origin}/`);
       const card = page.locator('.overview-trend-card').first();
       await card.locator('canvas').waitFor();
       const chartTab = card.locator('[role="tab"][id$="-chart-tab"]');
