@@ -422,7 +422,7 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
             let mut projection = db.begin_write_transaction().await.unwrap();
             assert!(
             crate::db::requests::terminal_projection::terminal_events_are_delivered_in_transaction(
-                &mut projection, &id.to_string(),
+                &mut projection, &id.to_string(), false,
             ).await.unwrap()
         );
             let mut foreground = db.begin_write_transaction().await.unwrap();

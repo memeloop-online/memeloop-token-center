@@ -2668,6 +2668,7 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
             || !super::terminal_projection::terminal_events_are_delivered_in_transaction(
                 transaction,
                 &request_id,
+                deferred_events.1,
             )
             .await?)
     {
