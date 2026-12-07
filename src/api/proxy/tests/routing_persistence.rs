@@ -570,7 +570,8 @@ async fn response_headers_and_eof_do_not_wait_for_operator_stage_observation() {
         before[0].in_flight_stage.as_deref(),
         Some("upstream_response_headers")
     );
-    assert_exactly_once_side_effects(&fixture, request_id, Some("stage-observation")).await;
+    // Chat completion ids are not Responses conversation anchors.
+    assert_exactly_once_side_effects(&fixture, request_id, None).await;
     gate.1.notify_one();
     fixture.state.routing_persistence.drain_for_test().await;
     let after = fixture
