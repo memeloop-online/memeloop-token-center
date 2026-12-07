@@ -2145,6 +2145,18 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
             "SELECT p.projected_at, p.lease_owner, o.leaf_node_hash FROM conversation_projection_outbox p JOIN conversation_observations o ON o.request_id=p.request_id WHERE p.request_id=$1"
         ).bind(fixture.request_id.to_string()).fetch_one(&db.pool).await.unwrap();
         assert_eq!(before.1, "semantic-coverage-v2");
+        let mut transaction = db.pool.begin().await.unwrap();
+        assert!(
+            !crate::db::archive_staging::conversation_archive_committed(
+                &mut transaction,
+                &fixture.request_id.to_string()
+            )
+            .await
+            .unwrap(),
+            "pending coverage must protect staging"
+        );
+        transaction.rollback().await.unwrap();
+
         assert_eq!(
             db.delete_durably_retired_conversation_outbox(100, i64::MAX)
                 .await
@@ -2200,6 +2212,29 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
             "recovery must not reproject the leaf or SQL acknowledgement"
         );
         assert_eq!(after.1.as_deref(), Some("semantic-raw-retire-v1"));
+        let mut transaction = db.pool.begin().await.unwrap();
+        assert!(
+            crate::db::archive_staging::conversation_archive_committed(
+                &mut transaction,
+                &fixture.request_id.to_string()
+            )
+            .await
+            .unwrap(),
+            "actual coverage receipt ACK permits staging cleanup"
+        );
+        sqlx::query("UPDATE conversation_projection_outbox SET statistics_outcome = 'skip_session_body_archive' WHERE request_id = $1")
+            .bind(fixture.request_id.to_string()).execute(&mut *transaction).await.unwrap();
+        assert!(
+            !crate::db::archive_staging::conversation_archive_committed(
+                &mut transaction,
+                &fixture.request_id.to_string()
+            )
+            .await
+            .unwrap(),
+            "projected skip must not authorize staging cleanup"
+        );
+        transaction.rollback().await.unwrap();
+
         // An unrelated global carrier receipt is deliberately unreadable as
         // ownership metadata. Logical retirement must not enumerate that
         // namespace, and must leave its bytes/cleanup responsibility untouched.
