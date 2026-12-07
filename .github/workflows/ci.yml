@@ -21,6 +21,7 @@ jobs:
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
       web: ${{ steps.scope.outputs.web }}
+      browser_contracts: ${{ steps.scope.outputs.browser_contracts }}
       migration: ${{ steps.scope.outputs.migration }}
       memory: ${{ steps.scope.outputs.memory }}
       memory_acceptance: ${{ steps.scope.outputs.memory_acceptance }}
@@ -185,9 +186,10 @@ jobs:
         timeout-minutes: 15
         run: npx playwright install --with-deps chromium
       - name: Run browser-backed web contracts
+        if: needs.changes.outputs.browser_contracts == 'true'
         run: MTC_REQUIRE_BROWSER=1 npm run test:localization
       - name: Retain Overview trend browser evidence
-        if: always()
+        if: always() && needs.changes.outputs.browser_contracts == 'true'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: overview-trends-browser-${{ github.sha }}
@@ -195,7 +197,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Retain Request diagnostics browser failure evidence
-        if: always()
+        if: always() && needs.changes.outputs.browser_contracts == 'true'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: request-diagnostics-browser-${{ github.sha }}
@@ -203,7 +205,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Retain monitoring interaction browser evidence
-        if: always()
+        if: always() && needs.changes.outputs.browser_contracts == 'true'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: monitoring-interactions-browser-${{ github.sha }}
@@ -890,7 +892,7 @@ jobs:
             MTC_BUILD_TIMESTAMP_INPUT=${{ steps.release-input.outputs.timestamp }}
             MTC_BUILD_TARGET_INPUT=${{ steps.release-input.outputs.target }}
           cache-from: type=gha,scope=service-release-input
-          cache-to: type=gha,mode=max,scope=service-release-input,ignore-error=true
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=service-release-input,ignore-error=true' || '' }}
       - name: Seal the binary identity for same-run acceptance
         run: >-
           node scripts/ci/create-memory-binary-manifest.ts
