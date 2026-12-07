@@ -587,6 +587,9 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     const stuckReads = await stuckCatalog.evaluate(() => window.credentialFixture.calls.filter((call) => call.startsWith('/internal/v1/model-routes?')).length);
     assert.equal(stuckReads, 2, 'a non-advancing cursor fails after the repeated page instead of paging forever');
     await stuckCatalog.close();
+  } catch (error) {
+    context.diagnostic(error instanceof Error ? error.stack ?? error.message : String(error));
+    throw error;
   } finally {
     await browser.close();
     await server.close();

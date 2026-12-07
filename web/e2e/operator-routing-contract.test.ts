@@ -58,7 +58,7 @@ test('mutation scopes remain explicit and shared local filters retain their pref
   // user-driven transitions are covered by the actual workspace browser test.
   assert.match(resourceListStatusFilter, /return window\.localStorage\.getItem\(key\) === 'all' \? 'all' : 'normal';/);
   assert.match(resourceListStatusFilter, /const \[selection, setStoredSelection\] = useState<ResourceListStatusSelection>\(\(\) => readSelection\(storageKey\)\)/);
-  assert.match(scope, /const writeTenant = state\.tenant;/);
+  assert.match(scope, /writeTenant: state\.tenant,/);
   assert.doesNotMatch(operator, /<option value="">/);
 });
 
