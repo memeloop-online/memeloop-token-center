@@ -217,11 +217,8 @@ jobs:
           retention-days: 14
       - name: Build the browser-test service before Cucumber.js starts it
         run: cargo build --locked --manifest-path ../Cargo.toml --features experimental-plugin-revisions --bin memeloop-token-center
-      - name: Install the existing HTTPS fixture trust tool
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libnss3-tools
       - run: npm run test:e2e
         env:
-          MTC_E2E_OIDC_FIXTURE: '1'
           MTC_E2E_BINARY: ${{ github.workspace }}/target/debug/memeloop-token-center
 
   rust:

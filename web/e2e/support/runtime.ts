@@ -257,6 +257,9 @@ class E2ERuntime {
 
   async start(): Promise<void> {
     assert.equal(this.server, undefined, 'the e2e runtime must start only once');
+    // Existing browser journeys use the signed HTTPS fixture by default.
+    // Missing binary or NSS tooling remains a startup error.
+    process.env.MTC_E2E_OIDC_FIXTURE ??= '1';
     const serverPath = fileURLToPath(new URL('../server.mjs', import.meta.url));
     const webRoot = resolve(dirname(serverPath), '..');
     const server = spawn(process.execPath, [serverPath], {
