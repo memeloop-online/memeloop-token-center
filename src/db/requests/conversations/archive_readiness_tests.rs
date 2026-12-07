@@ -2123,28 +2123,6 @@ async fn postgres_archive_binding_and_financial_terminal_preserve_bodies_in_both
 }
 
 async fn semantic_coverage_committed_recovery_contract(database_url: String) {
-    let skipped = Fixture::new(database_url.clone(), true).await;
-    skipped.capture().await;
-    let owner = skipped.claim().await;
-    assert!(
-        skipped
-            .state
-            .db
-            .skip_session_body_archive(owner, skipped.request_id, "missing_source")
-            .await
-            .unwrap()
-    );
-    let mut transaction = skipped.state.db.pool.begin().await.unwrap();
-    assert!(
-        !crate::db::archive_staging::conversation_archive_committed(
-            &mut transaction,
-            &skipped.request_id.to_string()
-        )
-        .await
-        .unwrap(),
-        "real skip records session_body but is not a coverage ACK"
-    );
-    transaction.rollback().await.unwrap();
     for fault in ["projection_commit_ack", "coverage_put"] {
         let fixture = Fixture::new(database_url.clone(), true).await;
         fixture.capture().await;
@@ -2152,6 +2130,25 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
         // before exercising the separate semantic projection boundary.
         assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
         assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+        let locators = fixture
+            .state
+            .db
+            .session_body_locators(fixture.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !locators.pending,
+            "the fault must exercise this request's completed raw publications"
+        );
+        assert!(!locators.request.starts_with("gap:"));
+        assert!(
+            locators
+                .response
+                .as_deref()
+                .is_some_and(|locator| !locator.starts_with("gap:"))
+        );
+
         let owner = fixture.claim().await;
         let result = Database::with_semantic_coverage_fault(
             fault,
@@ -2486,6 +2483,27 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
         )
         .await;
     }
+    let skipped = Fixture::new(database_url.clone(), true).await;
+    let owner = skipped.claim().await;
+    assert!(
+        skipped
+            .state
+            .db
+            .skip_session_body_archive(owner, skipped.request_id, "missing_source")
+            .await
+            .unwrap()
+    );
+    let mut transaction = skipped.state.db.pool.begin().await.unwrap();
+    assert!(
+        !crate::db::archive_staging::conversation_archive_committed(
+            &mut transaction,
+            &skipped.request_id.to_string()
+        )
+        .await
+        .unwrap(),
+        "real skip records session_body but is not a coverage ACK"
+    );
+    transaction.rollback().await.unwrap();
 }
 
 #[tokio::test]
