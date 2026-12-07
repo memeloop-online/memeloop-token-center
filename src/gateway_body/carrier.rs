@@ -43,6 +43,7 @@ pub(crate) struct CarrierCapture {
     parent: Option<Arc<BodyCarrier>>,
     background_spill: Option<Arc<crate::api::proxy::persistence::Persistence>>,
     capture_json: Option<Box<super::capture_json::CaptureJson>>,
+    response_spill_groups: bool,
 }
 
 impl CarrierCapture {
@@ -59,6 +60,7 @@ impl CarrierCapture {
             parent: None,
             background_spill: None,
             capture_json: None,
+            response_spill_groups: false,
         }
     }
 
@@ -74,6 +76,11 @@ impl CarrierCapture {
             .as_ref()
             .filter(|_| self.memory.snapshot().3 != 0)
             .map(|_| persistence);
+        self
+    }
+
+    pub(crate) fn with_response_spill_groups(mut self) -> Self {
+        self.response_spill_groups = true;
         self
     }
 
@@ -394,6 +401,7 @@ impl BodyCarrier {
         S: Stream<Item = Result<(Bytes, Option<OwnedSemaphorePermit>), E>> + Send,
         E: Display,
     {
+        let response_spill_groups = capture.response_spill_groups;
         let background_spill = capture.background_spill;
         let mut capture_json = capture.capture_json;
         let parent = capture.parent;
@@ -440,10 +448,10 @@ impl BodyCarrier {
                         // ACK has actually released paid backing. Continue the
                         // existing owner over paid backlog without waiting for
                         // another foreground frame to wake capture.
-                        if pressure && spill_error.is_none()
+                        if response_spill_groups && pressure && spill_error.is_none()
                             && let Some(persistence) = &background_spill
                         {
-                            match source.prepare_capture_spill().await {
+                            match source.prepare_spill(None, true, response_spill_groups).await {
                                 Ok(Some(attempt)) => pending_spill = Some(CaptureSpill::start(attempt, persistence)),
                                 Ok(None) => pressure = false,
                                 Err(error) => { spill::observe_failure(&error); spill_error = Some(error); }
@@ -507,7 +515,10 @@ impl BodyCarrier {
                     // The accepted allocation already owns its ingress credit.
                     // Submit one existing spill without waiting for its PUT ACK;
                     // later input and EOF keep the same source responsibility.
-                    match source.prepare_capture_spill().await {
+                    match source
+                        .prepare_spill(None, true, response_spill_groups)
+                        .await
+                    {
                         Ok(Some(attempt)) => {
                             pending_spill = Some(CaptureSpill::start(attempt, persistence));
                         }
@@ -607,15 +618,16 @@ impl BodyCarrier {
                     .push(Arc::new(Mutex::new(Segment::Ram(bytes))));
             }
         }
-        if pending_spill
-            .as_ref()
-            .is_some_and(CaptureSpill::has_grouped_slots)
-        {
-            let mut spill = pending_spill.take().unwrap();
-            if let Err(error) = spill.completed().await {
-                spill::observe_failure(&error);
-            }
+        // No reader can see a partially attached group. Under the same ledger
+        // lock as ACK attachment, freeze any still-running group to cleanup-only.
+        // Its real PUT continues; EOF keeps the original RAM without joining I/O.
+        if let Some(spill) = &pending_spill {
+            let _ledger = source.owned_objects.lock().unwrap();
+            spill.freeze_group_attachment();
         }
+        source.segments.retain(
+            |slot| !matches!(&*slot.lock().unwrap(), Segment::Ram(bytes) if bytes.is_empty()),
+        );
         spill_observation.completed = true;
         source.digest = hash.finalize().to_hex().to_string();
         if let Some(observer) = capture_json {
@@ -714,12 +726,6 @@ impl BodyCarrier {
         prefer_largest: bool,
     ) -> Result<Option<PreparedSpill>, AppError> {
         self.prepare_spill(prepaid, prefer_largest, false).await
-    }
-
-    // This source has not escaped capture; grouped slots must settle before
-    // exposing a reader. Published carriers keep single-slot replacement.
-    async fn prepare_capture_spill(&self) -> Result<Option<PreparedSpill>, AppError> {
-        self.prepare_spill(None, true, true).await
     }
 
     async fn prepare_spill(
@@ -832,6 +838,7 @@ impl BodyCarrier {
             owned_objects: Arc::downgrade(&self.owned_objects),
             bytes,
             following,
+            attach_allowed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             owner,
             locator,
             transport,

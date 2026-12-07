@@ -8,6 +8,7 @@ pub(super) struct CaptureSpill {
     activity: Option<crate::api::proxy::persistence::ArchiveActivity>,
     runtime: tokio::runtime::Handle,
     grouped_slots: bool,
+    attach_allowed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CaptureSpill {
@@ -16,6 +17,7 @@ impl CaptureSpill {
         persistence: &Arc<crate::api::proxy::persistence::Persistence>,
     ) -> Self {
         let grouped_slots = !attempt.following.is_empty();
+        let attach_allowed = attempt.attach_allowed.clone();
         let activity = persistence.register_archive();
         let archive = attempt.archive.clone();
         Self {
@@ -24,6 +26,7 @@ impl CaptureSpill {
             activity: Some(activity),
             runtime: tokio::runtime::Handle::current(),
             grouped_slots,
+            attach_allowed,
         }
     }
 
@@ -33,8 +36,11 @@ impl CaptureSpill {
         result.map_err(|_| AppError::storage("carrier_spill_task_failed"))?
     }
 
-    pub(super) fn has_grouped_slots(&self) -> bool {
-        self.grouped_slots
+    pub(super) fn freeze_group_attachment(&self) {
+        if self.grouped_slots {
+            self.attach_allowed
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     #[cfg(test)]
@@ -97,6 +103,7 @@ pub(super) struct PreparedSpill {
     pub(super) owned_objects: Weak<Mutex<OwnedCarrierObjects>>,
     pub(super) bytes: Bytes,
     pub(super) following: Vec<(Arc<Mutex<Segment>>, Bytes)>,
+    pub(super) attach_allowed: Arc<std::sync::atomic::AtomicBool>,
     pub(super) owner: CarrierObjectOwner,
     pub(super) locator: String,
     pub(super) transport: SpillTransport,
@@ -135,6 +142,7 @@ impl PreparedSpill {
             owned_objects,
             bytes,
             following,
+            attach_allowed,
             owner,
             locator,
             transport,
@@ -185,7 +193,9 @@ impl PreparedSpill {
             // BodyCarrier::drop takes this same ledger. Exactly one side
             // keeps responsibility for releasing the confirmed object.
             let mut owned_objects = owned_objects.lock().unwrap();
-            if let Some((_, settled)) = owned_objects
+            if !attach_allowed.load(std::sync::atomic::Ordering::Acquire) {
+                false
+            } else if let Some((_, settled)) = owned_objects
                 .iter_mut()
                 .find(|(candidate, _)| candidate == &owner)
             {

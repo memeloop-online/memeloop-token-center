@@ -964,3 +964,111 @@ async fn prepaid_response_spill_failure_does_not_retry_on_later_ingress() {
     assert_eq!(persistence.pending_archives_for_test(), 0);
     assert_eq!(persistence.upload_workspace.snapshot().0, 0);
 }
+
+#[tokio::test]
+#[ignore = "requires isolated RustFS fixture"]
+async fn paid_capture_group_uses_one_owner_and_keeps_all_frames_on_unknown_ack() {
+    for (lose_ack, expose_before_ack) in [(false, false), (true, false), (false, true)] {
+        let proxy = crate::recovery_object_proxy::RecoveryObjectProxy::start(
+            &std::env::var("MTC_RUSTFS_TEST_ENDPOINT").unwrap(),
+        )
+        .await;
+        let archive = real_archive_at(proxy.endpoint()).await;
+        let memory = Arc::new(ProxyMemoryBudget::new(8 * 1024 * 1024));
+        let persistence = Arc::new(Persistence::default());
+        let expected = (0..256 * 1024).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+        let staging = archive
+            .new_response_staging_key(uuid::Uuid::now_v7(), None)
+            .unwrap();
+        let chunks = expected
+            .chunks(16 * 1024)
+            .map(|part| {
+                Ok::<_, std::io::Error>((
+                    Bytes::copy_from_slice(part),
+                    Some(memory.try_reserve_ingress_bytes(part.len() + 256).unwrap()),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let source = BodyCarrier::capture_owned(
+            stream::iter(chunks),
+            CarrierCapture::new(memory.clone(), Some(archive), staging),
+        )
+        .await
+        .unwrap();
+        // Exercise the capture-only grouped representation before creating a
+        // reader. No aggregate body allocation or synthetic object identity.
+        let attempt = source
+            .prepare_spill(None, true, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempt.following.len(), 15);
+        let put = proxy.gate_body_put();
+        proxy.lose_body_put_ack(lose_ack);
+        let mut spill = CaptureSpill::start(attempt, &persistence);
+        tokio::time::timeout(std::time::Duration::from_secs(10), put.entered())
+            .await
+            .unwrap();
+        assert!(
+            source
+                .segments
+                .iter()
+                .all(|slot| matches!(&*slot.lock().unwrap(), Segment::Ram(_)))
+        );
+        if expose_before_ack {
+            {
+                let _ledger = source.owned_objects.lock().unwrap();
+                spill.freeze_group_attachment();
+            }
+            // The original ordered RAM is readable while PUT is still gated.
+            let mut replay = source.open_stream();
+            let mut before_ack = Vec::new();
+            while let Some(chunk) = replay.next().await {
+                before_ack.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(before_ack, expected);
+            drop(replay);
+            spill.handoff(source.clone());
+            put.release();
+            persistence.drain_for_test().await;
+        } else {
+            put.release();
+            let result = spill.completed().await;
+            if lose_ack {
+                assert!(result.is_err());
+                assert!(
+                    source
+                        .segments
+                        .iter()
+                        .all(|slot| matches!(&*slot.lock().unwrap(), Segment::Ram(_)))
+                );
+            } else {
+                assert_eq!(result.unwrap().bytes, expected.len());
+                assert_eq!(proxy.counts()["body_put"], 1);
+                assert_eq!(source.object_segments_for_test().len(), 1);
+            }
+            drop(spill);
+        }
+        {
+            let ledger = source.owned_objects.lock().unwrap();
+            assert_eq!(
+                ledger.len(),
+                1,
+                "one typed owner covers the complete ordered group"
+            );
+            assert_eq!(ledger[0].1, !lose_ack && !expose_before_ack);
+        }
+        let mut replay = source.open_stream();
+        let mut actual = Vec::new();
+        while let Some(chunk) = replay.next().await {
+            actual.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(source.digest(), blake3::hash(&expected).to_hex().as_str());
+        drop(replay);
+        drop(source);
+        persistence.drain_for_test().await;
+        assert_eq!(memory.snapshot().0, 0);
+        assert_eq!(persistence.upload_workspace.snapshot().0, 0);
+    }
+}
