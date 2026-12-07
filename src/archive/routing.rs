@@ -78,6 +78,29 @@ impl ArchiveStore {
             None => Ok((&self.inner, path::archive_path(location)?)),
         }
     }
+    pub(super) fn resolve_read(
+        &self,
+        location: &str,
+    ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
+        if let Some((identity, key)) = split(location)? {
+            return Ok((
+                &self.bound_backend_for_read(identity)?.store,
+                path::archive_path(key)?,
+            ));
+        }
+        self.resolve(location)
+    }
+
+    pub(super) fn bound_backend_for_read(
+        &self,
+        identity: &str,
+    ) -> Result<&BoundObjectBackend, AppError> {
+        match self.historical_objects.as_ref() {
+            Some(backend) if backend.identity == identity => Ok(backend),
+            _ => self.bound_backend(identity),
+        }
+    }
+
     pub(super) fn bound_backend(&self, identity: &str) -> Result<&BoundObjectBackend, AppError> {
         let backend = self
             .bound_objects

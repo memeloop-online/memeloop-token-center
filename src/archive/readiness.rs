@@ -824,6 +824,7 @@ mod tests {
         ArchiveStore {
             inner: Arc::new(InMemory::new()),
             bound_objects: None,
+            historical_objects: None,
             readiness: Arc::new(tokio::sync::Mutex::new(
                 super::super::ReadinessCache::default(),
             )),

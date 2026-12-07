@@ -5,6 +5,85 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 #[tokio::test]
+async fn historical_qualified_cas_is_exact_and_read_only() {
+    use futures_util::TryStreamExt;
+
+    let mut archive = super::ArchiveStore::bound_object_memory_for_test();
+    let historical = Arc::new(InMemory::new());
+    let historical_identity = "b".repeat(64);
+    archive.historical_objects = Some(BoundObjectBackend {
+        store: historical.clone(),
+        identity: historical_identity.clone(),
+    });
+    let body = Bytes::from_static(b"canonical");
+    let canonical = archive
+        .put_tenant_content(Uuid::now_v7(), body.clone())
+        .await
+        .unwrap();
+    let locator = canonical.object_locator.as_str();
+    let (active_identity, key) = super::routing::split(locator).unwrap().unwrap();
+    assert_eq!(active_identity, "a".repeat(64));
+    let historical_locator = format!("stores/training/{historical_identity}/{key}");
+    let path = Path::from(key);
+    archive
+        .inner
+        .put(&path, Bytes::from_static(b"primary").into())
+        .await
+        .unwrap();
+    historical
+        .put(&path, Bytes::from_static(b"historical").into())
+        .await
+        .unwrap();
+    for (location, expected) in [
+        (key, &b"primary"[..]),
+        (&historical_locator, &b"historical"[..]),
+        (locator, body.as_ref()),
+    ] {
+        assert_eq!(
+            archive.head_size(location).await.unwrap(),
+            expected.len() as u64
+        );
+        let download = archive.open_stream(location, None).await.unwrap();
+        let bytes: Vec<Bytes> = download.stream.try_collect().await.unwrap();
+        assert_eq!(bytes.concat(), expected);
+        assert_eq!(archive.get(location).await.unwrap().as_ref(), expected);
+    }
+    let wrong = format!("stores/training/{}/{key}", "c".repeat(64));
+    assert!(archive.open_stream(&wrong, None).await.is_err());
+    assert!(archive.resolve(&historical_locator).is_err());
+    let historical_default = serde_json::json!({
+        "version": 1, "rules": [], "defaults": {"cas_backend_identity": historical_identity}
+    });
+    assert!(
+        archive
+            .set_response_write_rules_for_test(Some(&historical_default.to_string()))
+            .is_err()
+    );
+
+    let configured = archive.historical_objects.take();
+    assert!(
+        archive
+            .open_stream(&historical_locator, None)
+            .await
+            .is_err()
+    );
+    archive.historical_objects = configured;
+    historical.delete(&path).await.unwrap();
+    assert!(
+        !archive
+            .source_object_exists(&historical_locator)
+            .await
+            .unwrap()
+    );
+    assert!(
+        archive
+            .open_stream(&historical_locator, None)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn qualified_cas_reads_preserve_backend_tenant_and_stream_integrity() {
     let mut archive = memory_store();
     let tenant = Uuid::now_v7();

@@ -341,7 +341,7 @@ impl super::ArchiveStore {
             None => &self.inner,
             Some(identity) => {
                 &self
-                    .bound_backend(identity)
+                    .bound_backend_for_read(identity)
                     .map_err(|_| AppError::storage("semantic_manifest_backend_mismatch"))?
                     .store
             }

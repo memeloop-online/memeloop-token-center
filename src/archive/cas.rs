@@ -166,7 +166,7 @@ impl ArchiveStore {
         locator: &str,
         object: &CasArchiveObject,
     ) -> Result<bool, AppError> {
-        let (store, path) = self.resolve(locator)?;
+        let (store, path) = self.resolve_read(locator)?;
         let before = store.head(&path).await?;
         if before.e_tag.is_none() && before.version.is_none() {
             return Ok(false);
