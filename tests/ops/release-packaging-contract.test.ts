@@ -147,7 +147,7 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(!read('src/plugin_runtime_companions.rs').includes('/usr/local/bin/cosign'));
   assert.ok(!read('Dockerfile.release').includes('npm run build'));
   assert.equal(memoryBinary?.if, "needs.changes.outputs.memory == 'true'");
-  assert.equal(memoryAcceptance?.if, "needs.changes.outputs.memory_acceptance == 'true' && !inputs.stage_only");
+  assert.match(String(memoryAcceptance?.if), /^needs\.changes\.outputs\.memory_acceptance == 'true' &&/);
   assert.equal(rust?.if, "needs.changes.outputs.rust == 'true'");
   assert.equal(web?.if, "needs.changes.outputs.web == 'true'");
   assert.equal(migration?.if, "needs.changes.outputs.migration == 'true'");
@@ -288,6 +288,13 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   needs['publish-ghcr']!.result = 'success';
   inputs.stage_only = true;
   needs['memory-acceptance']!.result = 'skipped';
+  for (const patch of [{ ref: 'refs/heads/feature' }, { ref: 'refs/tags/v0.1.3' }, { ref_protected: false }, { repository: 'fork/memeloop-token-center' }]) {
+    const previous = { ...github };
+    Object.assign(github, patch);
+    assert.equal(admits(jobs['memory-acceptance']?.if), true, 'untrusted pilot input must not skip full acceptance');
+    assert.equal(admits(jobs['publish-ghcr']?.if), false, 'untrusted pilot cannot publish');
+    Object.assign(github, previous);
+  }
   assert.equal(admits(jobs['memory-acceptance']?.if), false);
   assert.equal(admits(jobs['publish-ghcr']?.if), true);
   assert.equal(admits(jobs['verify-ghcr-release']?.if), false);

@@ -935,7 +935,10 @@ jobs:
           retention-days: 1
 
   memory-acceptance:
-    if: needs.changes.outputs.memory_acceptance == 'true' && !inputs.stage_only
+    if: >-
+      needs.changes.outputs.memory_acceptance == 'true' &&
+      !(github.event_name == 'workflow_dispatch' && github.repository == 'memeloop-online/memeloop-token-center' &&
+        github.ref == 'refs/heads/master' && github.ref_protected == true && inputs.stage_only)
     # The harness consumes only the sealed same-run binary. Keep its critical
     # path independent from unrelated Rust, browser, migration, and security
     # gates; publish still waits for every existing release check below.
