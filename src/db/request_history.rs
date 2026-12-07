@@ -512,9 +512,14 @@ impl Database {
             return Ok(());
         }
         let mut tx = self.pool.begin().await?;
-        let mode = super::history_immutable_outbox::locked_capture_mode(&mut tx)
-            .await
-            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .execute(&mut *tx)
+                .await?;
+        }
+        let mode: String = sqlx::query_scalar("SELECT mode FROM request_history_state WHERE id=1")
+            .fetch_one(&mut *tx)
+            .await?;
         if mode != "off" {
             let definition = self
                 .generation_receipt_capture_definition(true)

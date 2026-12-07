@@ -4,7 +4,6 @@ use super::*;
 use sqlx::{Column, ValueRef};
 
 mod event_capture;
-pub(super) use event_capture::locked_capture_mode;
 mod summary_batch;
 pub(crate) use event_capture::{
     EventDraft, FrozenGenerationEvents, FrozenOperationalEvents, PreparedEventCapture,
