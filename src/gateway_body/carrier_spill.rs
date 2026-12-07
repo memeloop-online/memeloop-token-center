@@ -7,6 +7,8 @@ pub(super) struct CaptureSpill {
     archive: ArchiveStore,
     activity: Option<crate::api::proxy::persistence::ArchiveActivity>,
     runtime: tokio::runtime::Handle,
+    grouped_slots: bool,
+    attach_allowed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CaptureSpill {
@@ -14,6 +16,8 @@ impl CaptureSpill {
         attempt: PreparedSpill,
         persistence: &Arc<crate::api::proxy::persistence::Persistence>,
     ) -> Self {
+        let grouped_slots = !attempt.following.is_empty();
+        let attach_allowed = attempt.attach_allowed.clone();
         let activity = persistence.register_archive();
         let archive = attempt.archive.clone();
         Self {
@@ -21,6 +25,8 @@ impl CaptureSpill {
             archive,
             activity: Some(activity),
             runtime: tokio::runtime::Handle::current(),
+            grouped_slots,
+            attach_allowed,
         }
     }
 
@@ -28,6 +34,13 @@ impl CaptureSpill {
         let result = self.task.as_mut().expect("one active spill").await;
         self.task.take();
         result.map_err(|_| AppError::storage("carrier_spill_task_failed"))?
+    }
+
+    pub(super) fn freeze_group_attachment(&self) {
+        if self.grouped_slots {
+            self.attach_allowed
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     #[cfg(test)]
@@ -89,6 +102,8 @@ pub(super) struct PreparedSpill {
     pub(super) slot: Arc<Mutex<Segment>>,
     pub(super) owned_objects: Weak<Mutex<OwnedCarrierObjects>>,
     pub(super) bytes: Bytes,
+    pub(super) following: Vec<(Arc<Mutex<Segment>>, Bytes)>,
+    pub(super) attach_allowed: Arc<std::sync::atomic::AtomicBool>,
     pub(super) owner: CarrierObjectOwner,
     pub(super) locator: String,
     pub(super) transport: SpillTransport,
@@ -126,21 +141,37 @@ impl PreparedSpill {
             slot,
             owned_objects,
             bytes,
+            following,
+            attach_allowed,
             owner,
             locator,
             transport,
             guard,
         } = self;
         archive.begin_carrier_object(&owner).await?;
+        let length = bytes.len()
+            + following
+                .iter()
+                .map(|(_, bytes)| bytes.len())
+                .sum::<usize>();
+        let mut digest = blake3::Hasher::new();
+        digest.update(&bytes);
+        for (_, next) in &following {
+            digest.update(next);
+        }
+        let expected_digest = digest.finalize().to_hex().to_string();
         let staged = match transport {
             SpillTransport::SinglePut => {
                 // The transport clone keeps the original allocation and its
                 // source credit alive, even if the caller is cancelled.
-                archive.put(&locator, bytes.clone()).await?;
+                let payload = std::iter::once(bytes.clone())
+                    .chain(following.iter().map(|(_, bytes)| bytes.clone()))
+                    .collect();
+                archive.put_payload(&locator, payload).await?;
                 StagedArchiveObject {
                     object_locator: locator,
-                    size_bytes: bytes.len() as u64,
-                    blake3_digest: blake3::hash(&bytes).to_hex().to_string(),
+                    size_bytes: length as u64,
+                    blake3_digest: expected_digest.clone(),
                 }
             }
             SpillTransport::Multipart(workspace) => {
@@ -155,26 +186,36 @@ impl PreparedSpill {
                 writer.finish_staged().await?
             }
         };
-        if staged.size_bytes != bytes.len() as u64
-            || staged.blake3_digest != blake3::hash(&bytes).to_hex().as_str()
-        {
+        if staged.size_bytes != length as u64 || staged.blake3_digest != expected_digest {
             return Err(AppError::storage("carrier_stage_identity_mismatch"));
         }
-        let length = bytes.len();
         let attached = if let Some(owned_objects) = owned_objects.upgrade() {
             // BodyCarrier::drop takes this same ledger. Exactly one side
             // keeps responsibility for releasing the confirmed object.
             let mut owned_objects = owned_objects.lock().unwrap();
-            if let Some((_, settled)) = owned_objects
+            if !attach_allowed.load(std::sync::atomic::Ordering::Acquire) {
+                false
+            } else if let Some((_, settled)) = owned_objects
                 .iter_mut()
                 .find(|(candidate, _)| candidate == &owner)
             {
                 let mut current = slot.lock().unwrap();
-                if !matches!(&*current, Segment::Ram(existing) if existing.as_ptr() == bytes.as_ptr() && existing.len() == length)
+                if !matches!(&*current, Segment::Ram(existing) if existing.as_ptr() == bytes.as_ptr() && existing.len() == bytes.len())
                 {
                     return Err(AppError::storage("carrier_spill_generation_changed"));
                 }
+                // Only unexposed capture sources may group slots. The spill
+                // lock excludes all competing replacement owners throughout.
+                for (slot, expected) in &following {
+                    if !matches!(&*slot.lock().unwrap(), Segment::Ram(existing) if existing.as_ptr() == expected.as_ptr() && existing.len() == expected.len())
+                    {
+                        return Err(AppError::storage("carrier_spill_generation_changed"));
+                    }
+                }
                 *current = Segment::Object(staged);
+                for (slot, _) in &following {
+                    *slot.lock().unwrap() = Segment::Ram(Bytes::new());
+                }
                 *settled = true;
                 true
             } else {
@@ -186,6 +227,7 @@ impl PreparedSpill {
         // The writer, not its observer, returns the confirmed RAM credit.
         // Old readers retain their own clone and naturally keep their lease.
         drop(bytes);
+        drop(following);
         drop(slot);
         drop(guard);
         Ok(CompletedSpill {

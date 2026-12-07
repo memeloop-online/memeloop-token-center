@@ -1067,16 +1067,21 @@ async fn cancelled_producer_fences_a_begin_that_committed_late() {
         .await
         .expect("writer begin must commit before the deterministic pause")
         .unwrap();
-    assert_eq!(state.persistence.pending_archives_for_test(), 1);
-    assert_archive_activity_metric(&state, 1);
+    // The capture task and the paused publisher each own a registered activity.
+    assert_eq!(state.persistence.pending_archives_for_test(), 2);
+    assert_archive_activity_metric(&state, 2);
     let mut draining = Box::pin(state.persistence.drain());
     assert!(futures_util::poll!(&mut draining).is_pending());
     drop(producer);
     release.send(()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), fence_entered)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        fence_entered.await.unwrap();
+        while state.persistence.pending_archives_for_test() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(fence_probe.calls(), 1);
     assert_eq!(state.persistence.pending_archives_for_test(), 1);
     assert_archive_activity_metric(&state, 1);
@@ -1214,12 +1219,13 @@ async fn terminal_tail_survives_observer_cancellation_without_waiting_for_databa
             .unwrap()
             .is_none()
     );
+    // The open capture input and the paused publisher each own an activity.
+    assert_eq!(state.persistence.pending_archives_for_test(), 2);
+    assert_archive_activity_metric(&state, 2);
     let settlement = producer
         .seal()
         .expect("terminal handoff must not wait for SQL");
     drop(settlement);
-    assert_eq!(state.persistence.pending_archives_for_test(), 1);
-    assert_archive_activity_metric(&state, 1);
     let mut draining = Box::pin(state.persistence.drain());
     assert!(
         futures_util::poll!(&mut draining).is_pending(),
@@ -1577,9 +1583,20 @@ async fn concurrent_byte_charged_taps_preserve_every_original() {
 async fn exhausted_archival_credit_records_failure_without_a_prefix_root() {
     let (_dir, state, _pool, identity) = fixture().await;
     let capacity = state.persistence.stream_memory.snapshot().1;
-    let occupied = state.persistence.stream_memory.temporary(capacity).unwrap();
     let mut producer = ResponseArchiveProducer::begin_original(&state, identity)
         .await
+        .unwrap();
+    let source_owner = producer.local_source_owner_for_test();
+    // This paid prefix is still pending in the real producer when the next
+    // frame exhausts source credit. It must drain without becoming a raw root.
+    assert!(producer.try_offer(Bytes::from(vec![b'p'; 64 * 1024])));
+    let paid_prefix = state.persistence.stream_memory.snapshot().0;
+    assert!(paid_prefix > 0);
+    let occupied_bytes = capacity - paid_prefix;
+    let occupied = state
+        .persistence
+        .stream_memory
+        .temporary(occupied_bytes)
         .unwrap();
     assert!(!producer.try_offer(Bytes::from_static(b"not a complete original")));
     assert!(!producer.try_offer(Bytes::from_static(b"a later fragment")));
@@ -1602,6 +1619,25 @@ async fn exhausted_archival_credit_records_failure_without_a_prefix_root() {
     })
     .await
     .unwrap();
+    assert!(
+        state
+            .archive
+            .raw_capture_reference(identity.tenant_id, identity.request_id, "response")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    state.persistence.drain_for_test().await;
+    assert!(
+        source_owner.upgrade().is_none(),
+        "the actual capture owner has exited"
+    );
+    assert_eq!(state.persistence.pending_archives_for_test(), 0);
+    assert_eq!(
+        state.persistence.stream_memory.snapshot().0,
+        occupied_bytes,
+        "zero activity cannot hide the fenced prefix in a completed JoinHandle"
+    );
     assert!(
         state
             .archive
