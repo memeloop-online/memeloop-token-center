@@ -123,7 +123,7 @@ impl ScratchScope {
     fn locator(&self, page: u64) -> String {
         format!("{}/scratch/page-{page:016x}", self.key.canonical_prefix())
     }
-    fn check(&self) -> Result<(), AppError> {
+    pub(super) fn check(&self) -> Result<(), AppError> {
         if self.fenced.load(Ordering::Acquire) {
             Err(AppError::storage("compact_scratch_writer_fenced"))
         } else {

@@ -1677,7 +1677,8 @@ async fn archive_session_body_with_result(
     tracing::debug!(%request_id, %lease_owner, stage = "source_stream_start", "conversation projection stage");
     let prepared = state
         .archive
-        .prepare_session_body_streamed(
+        .prepare_session_body_streamed_with_database(
+            Some(state.db.clone()),
             tenant_id,
             request_id,
             hints,
