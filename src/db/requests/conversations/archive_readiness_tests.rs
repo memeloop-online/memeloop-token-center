@@ -2123,6 +2123,28 @@ async fn postgres_archive_binding_and_financial_terminal_preserve_bodies_in_both
 }
 
 async fn semantic_coverage_committed_recovery_contract(database_url: String) {
+    let skipped = Fixture::new(database_url.clone(), true).await;
+    skipped.capture().await;
+    let owner = skipped.claim().await;
+    assert!(
+        skipped
+            .state
+            .db
+            .skip_session_body_archive(owner, skipped.request_id, "missing_source")
+            .await
+            .unwrap()
+    );
+    let mut transaction = skipped.state.db.pool.begin().await.unwrap();
+    assert!(
+        !crate::db::archive_staging::conversation_archive_committed(
+            &mut transaction,
+            &skipped.request_id.to_string()
+        )
+        .await
+        .unwrap(),
+        "real skip records session_body but is not a coverage ACK"
+    );
+    transaction.rollback().await.unwrap();
     for fault in ["projection_commit_ack", "coverage_put"] {
         let fixture = Fixture::new(database_url.clone(), true).await;
         fixture.capture().await;
@@ -2154,6 +2176,22 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
             .await
             .unwrap(),
             "pending coverage must protect staging"
+        );
+        sqlx::query(
+            "UPDATE conversation_projection_outbox SET lease_owner=NULL WHERE request_id=$1",
+        )
+        .bind(fixture.request_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        assert!(
+            !crate::db::archive_staging::conversation_archive_committed(
+                &mut transaction,
+                &fixture.request_id.to_string()
+            )
+            .await
+            .unwrap(),
+            "projected pending publication with NULL owner is not receipt acknowledgement"
         );
         transaction.rollback().await.unwrap();
 
@@ -2221,17 +2259,6 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
             .await
             .unwrap(),
             "actual coverage receipt ACK permits staging cleanup"
-        );
-        sqlx::query("UPDATE conversation_projection_outbox SET statistics_outcome = 'skip_session_body_archive' WHERE request_id = $1")
-            .bind(fixture.request_id.to_string()).execute(&mut *transaction).await.unwrap();
-        assert!(
-            !crate::db::archive_staging::conversation_archive_committed(
-                &mut transaction,
-                &fixture.request_id.to_string()
-            )
-            .await
-            .unwrap(),
-            "projected skip must not authorize staging cleanup"
         );
         transaction.rollback().await.unwrap();
 
