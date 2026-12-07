@@ -2143,3 +2143,112 @@ async fn generation_capture_revision(db: &Database, id: Uuid, expected_status: &
     );
     revision
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
+    use crate::db::history_immutable_outbox::{ArchiveEventTransition, EventDraft};
+    use crate::response_archive_spool::BufferedArchivePurpose;
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("isolated PG required");
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let mut db = Database::connect_with_max(fixture.url(), 6)
+        .await
+        .unwrap()
+        .with_terminal_projection_enabled(false);
+    db.migrate().await.unwrap();
+    sqlx::raw_sql(concat!(
+        include_str!("../../../migrations/staged/deferred_archive_events/common.sql"),
+        include_str!("../../../migrations/staged/deferred_archive_events/postgres.sql"),
+    ))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    db.deferred_operational_events_test = (true, true);
+    db.history_start().await.unwrap();
+    let (key, reservation, id) = admitted(&db, false).await;
+    let rid = id.to_string();
+    let mut cursor = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+        .bind(0x4d54_4345_i32)
+        .bind(1_i32)
+        .execute(&mut *cursor)
+        .await
+        .unwrap();
+
+    let accept_archive = |kind: &'static str, previous, transition| {
+        let (db, key, rid) = (&db, &key, &rid);
+        async move {
+            let mut tx = db.begin_write_transaction().await.unwrap();
+            sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+                .bind(rid)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            let prepared = EventDraft {
+                event_id: Uuid::nil().to_string(),
+                tenant_id: key.tenant_id.to_string(),
+                key_id: key.key_id.to_string(),
+                request_id: rid.clone(),
+                event_at: unix_millis(),
+                event_kind: kind.into(),
+                protocol: "openai".into(),
+                model: "archive-event-fixture".into(),
+                status_code: None,
+                duration_ms: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_micros: 0,
+                error_code: None,
+            }
+            .prepare(&mut tx)
+            .await
+            .unwrap();
+            db.defer_archive_event_in_transaction(
+                &mut tx,
+                BufferedArchivePurpose::Request,
+                previous,
+                transition,
+                prepared,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        accept_archive("archive_gap", "capturing", ArchiveEventTransition::Gap).await;
+        db.finish_proxy_request(finish(&key, &reservation, id))
+            .await
+            .unwrap();
+        accept_archive("archive_bound", "gap", ArchiveEventTransition::Bound).await;
+        db.publish_pending_request_events(true).await.unwrap();
+    })
+    .await
+    .expect("archive and settled receipts commit before the global cursor is released");
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id=$1")
+        .bind(&rid)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(before, 0);
+    cursor.rollback().await.unwrap();
+    for _ in 0..4 {
+        db.publish_pending_request_events(true).await.unwrap();
+    }
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT e.event_kind FROM request_events e
+         JOIN request_history_export h ON h.source='event' AND h.request_id=e.event_id
+         JOIN request_history_immutable_outbox o ON o.source=h.source AND o.request_id=h.request_id AND o.revision=h.revision
+         WHERE e.request_id=$1 ORDER BY e.event_at,e.event_id",
+    ).bind(&rid).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(
+        events,
+        ["started", "archive_gap", "finished", "archive_bound"]
+    );
+    let pending: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT archive_event_envelope_json,finished_event_envelope_json FROM request_record_locators WHERE id=$1",
+    ).bind(&rid).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(pending, (None, None));
+    db.close().await;
+    fixture.cleanup().await;
+}

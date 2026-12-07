@@ -128,15 +128,27 @@ impl Database {
         prepared: Option<crate::db::history_immutable_outbox::PreparedEventCapture>,
         now: i64,
     ) -> Result<u64, AppError> {
-        use crate::db::history_immutable_outbox::{
-            ArchiveEventAcceptance, FrozenArchiveEvents, PreparedEventCapture,
-        };
+        use crate::db::history_immutable_outbox::PreparedEventCapture;
         if !self.should_defer_archive_events() {
             return PreparedEventCapture::publish(tx, prepared, now).await;
         }
         let Some(prepared) = prepared else {
             return Ok(0);
         };
+        self.defer_archive_event_in_transaction(tx, purpose, previous_state, transition, prepared)
+            .await?;
+        Ok(1)
+    }
+
+    pub(in crate::db) async fn defer_archive_event_in_transaction(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        purpose: crate::response_archive_spool::BufferedArchivePurpose,
+        previous_state: &str,
+        transition: crate::db::history_immutable_outbox::ArchiveEventTransition,
+        prepared: crate::db::history_immutable_outbox::PreparedEventCapture,
+    ) -> Result<(), AppError> {
+        use crate::db::history_immutable_outbox::{ArchiveEventAcceptance, FrozenArchiveEvents};
         let (tenant, key, request) = prepared.request_identity();
         let (tenant, key, request) = (tenant.to_owned(), key.to_owned(), request.to_owned());
         // Producers have already locked the exact request row. The locator serializes
@@ -180,17 +192,24 @@ impl Database {
         if written.rows_affected() != 1 {
             return Err(AppError::storage("history_archive_event_enqueue"));
         }
-        Ok(1)
+        Ok(())
     }
 }
 
 impl Database {
     pub(crate) async fn publish_pending_proxy_started_events(&self) -> Result<(), AppError> {
+        self.publish_pending_request_events(self.can_drain_archive_events())
+            .await
+    }
+
+    pub(in crate::db) async fn publish_pending_request_events(
+        &self,
+        archives: bool,
+    ) -> Result<(), AppError> {
         if self.legacy163_mode()? {
             return Ok(());
         }
         let deferred = self.can_drain_deferred_terminal_events();
-        let archives = self.can_drain_archive_events();
         let candidates = if deferred {
             "SELECT id, created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
                 SELECT id, created_at, tenant_id, key_id FROM request_records
