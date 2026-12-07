@@ -256,13 +256,11 @@ async fn resolve_payload(
             let reference: crate::archive::ConversationBodyReference =
                 serde_json::from_str(&stored)
                     .map_err(|_| AppError::storage("semantic_payload_reference_invalid"))?;
-            // Version two is exclusively qualified training CAS, never a bare
-            // legacy key or an inline JSON document that happens to parse.
-            if !reference
-                .conversation_body_v1
-                .object_locator
-                .starts_with("stores/training/")
-                || encoded_bytes < 2
+            // Version two is exclusively backend-qualified CAS, never a bare
+            // primary key or an inline JSON document that happens to parse.
+            if !crate::archive::has_qualified_cas_prefix(
+                &reference.conversation_body_v1.object_locator,
+            ) || encoded_bytes < 2
                 || u64::try_from(encoded_bytes).ok()
                     != Some(reference.conversation_body_v1.size_bytes)
                 || row.try_get::<String, _>("tenant_id")? != tenant_id

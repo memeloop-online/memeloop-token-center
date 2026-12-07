@@ -43,7 +43,8 @@ pub(crate) fn request_body_staging_key(
     locator: &str,
 ) -> Option<crate::archive_staging::ArchiveStagingKey> {
     use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
-    let (identity, bare) = match locator.strip_prefix("stores/staging/") {
+    let (identity, bare) = match locator.strip_prefix(crate::archive_staging::LEGACY_STAGING_PREFIX)
+    {
         Some(qualified) => {
             let (identity, bare) = qualified.split_once('/')?;
             (Some(identity), bare)
@@ -229,7 +230,7 @@ impl DurableRequestBodies {
     async fn delete(&self, key: &str) {
         match self {
             Self::Archive(archive) => {
-                if key.starts_with("stores/staging/") {
+                if key.starts_with(crate::archive_staging::LEGACY_STAGING_PREFIX) {
                     if let Some(typed) = request_body_staging_key(key) {
                         let _ = archive.delete_archive_staging_object(typed, key).await;
                     }

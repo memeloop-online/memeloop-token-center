@@ -663,7 +663,7 @@ async fn archive_source_keys_match_the_existing_typed_cleanup_prefix() {
 #[tokio::test]
 async fn qualified_request_source_streams_to_training_and_cleans_only_its_object() {
     let directory = tempfile::tempdir().unwrap();
-    let archive = crate::archive::ArchiveStore::training_staging_memory_for_test();
+    let archive = crate::archive::ArchiveStore::bound_staging_memory_for_test();
     let admission =
         RequestSpoolAdmission::new(directory.path().to_owned()).with_archive(archive.clone());
     let budget = ProxyMemoryBudget::new(512 * 1024);
@@ -724,7 +724,7 @@ fn request_source_identity_accepts_only_the_exact_legacy_or_qualified_body() {
 
 async fn qualified_source_receipt_contract(database_url: &str) {
     use crate::archive_staging::{ArchiveStagingLeaseOwner, ArchiveStagingReferenceProof};
-    let archive = crate::archive::ArchiveStore::training_staging_memory_for_test();
+    let archive = crate::archive::ArchiveStore::bound_staging_memory_for_test();
     let database = Database::connect_with_max(database_url, 4).await.unwrap();
     database.migrate().await.unwrap();
     let database = database.with_archive(archive.clone());

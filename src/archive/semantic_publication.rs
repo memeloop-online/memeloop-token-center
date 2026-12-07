@@ -100,10 +100,8 @@ impl ArchiveStore {
             None => &self.inner,
             Some(identity) => {
                 &self
-                    .training
-                    .as_ref()
-                    .filter(|training| training.identity == identity)
-                    .ok_or_else(|| AppError::storage("semantic_manifest_backend_mismatch"))?
+                    .bound_backend(identity)
+                    .map_err(|_| AppError::storage("semantic_manifest_backend_mismatch"))?
                     .store
             }
         };
