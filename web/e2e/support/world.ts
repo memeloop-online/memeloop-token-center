@@ -60,6 +60,14 @@ export class DogfoodWorld extends World {
     });
     this.page.on('response', (response) => {
       const url = new URL(response.url());
+      if (runtime.oidc && !this.sessionEstablished && url.origin === runtime.oidc.origin
+        && url.pathname === '/operator/auth/session' && response.request().method() === 'GET'
+        && response.status() === 401) {
+        // The initial anonymous probe is rejected before readSession consumes its
+        // body. clearLocal then aborts that exact response; keep every other
+        // cancellation, including a failed probe without a response, observable.
+        this.expectedCredentialSupersessionAborts.add(response.request());
+      }
       if (runtime.oidc && url.origin === runtime.oidc.origin && url.pathname === '/operator/auth/session'
         && response.request().method() === 'GET' && response.status() === 200) this.sessionEstablished = true;
       if (runtime.oidc && url.origin === runtime.oidc.origin && url.pathname === '/operator/auth/logout'
