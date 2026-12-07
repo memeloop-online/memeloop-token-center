@@ -10,6 +10,7 @@ on:
         required: true
         type: choice
         options:
+          - stage-pilot-87a68
           - arc-helm168
           - arc-duration-compat
           - request-events-997
@@ -38,6 +39,25 @@ on:
 permissions:
   contents: read
 jobs:
+  stage-pilot-87a68:
+    if: inputs.contract == 'stage-pilot-87a68' && inputs.source_revision == '87a68860b33b89a7594c9f628b0fbae49b803895' && github.ref == 'refs/heads/ci/exact-stage-pilot-87a68'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ inputs.source_revision }}
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = 87a68860b33b89a7594c9f628b0fbae49b803895
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit
+      - name: Verify original Stage admission, release manifest, and write boundaries
+        run: node --test tests/ops/ghcr-release-contract.test.ts tests/ops/release-packaging-contract.test.ts tests/ops/github-workflow-policy-fixtures.test.ts tests/ops/ci-scope-contract.test.ts
   arc-duration-compat:
     if: github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/master' && inputs.contract == 'arc-duration-compat' && inputs.source_revision == '001fd63a90979e737fa86973fb9fcd6017b46f24'
     runs-on: k3s-staging-runner
