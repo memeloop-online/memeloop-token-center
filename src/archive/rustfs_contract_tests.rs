@@ -207,6 +207,161 @@ async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
         }
     }
 
+    // The COPY precondition preserves an existing key even if its bytes
+    // are corrupt, and target verification prevents publishing a raw root.
+    let corrupt_tenant = Uuid::now_v7();
+    let corrupt_request = Uuid::now_v7();
+    let corrupt_key =
+        super::path::tenant_cas_location(corrupt_tenant, &source.blake3_digest, false).unwrap();
+    let corrupt_locator = store.new_cas_locator(corrupt_key).unwrap();
+    let (backend, physical) = store.resolve(&corrupt_locator).unwrap();
+    {
+        use object_store::ObjectStoreExt;
+        backend
+            .put(&physical, Bytes::from_static(b"corrupt target").into())
+            .await
+            .unwrap();
+    }
+    assert!(
+        store
+            .prepare_session_body_streamed(
+                corrupt_tenant,
+                corrupt_request,
+                crate::conversation::ConversationHints::default(),
+                source.object_locator.clone(),
+                None,
+                false,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .raw_capture_reference(corrupt_tenant, corrupt_request, "request")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.get_bounded(&corrupt_locator, 64).await.unwrap(),
+        "corrupt target"
+    );
+    assert!(
+        old.source_object_exists(&source.object_locator)
+            .await
+            .unwrap()
+    );
+
+    // Lose the ACK only after RustFS has persisted the target stage. The
+    // relational scratch attempt exists before PUT and survives reopening.
+    let directory = tempfile::tempdir().unwrap();
+    let database_url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("scratch.db").display()
+    );
+    let database = crate::db::Database::connect(&database_url).await.unwrap();
+    let lost_request = Uuid::now_v7();
+    let committed = super::multipart_test_gate::lose_next_projection_complete(lost_request);
+    let lost = store
+        .prepare_session_body_streamed_with_database(
+            Some(database.clone()),
+            tenant,
+            lost_request,
+            crate::conversation::ConversationHints::default(),
+            source.object_locator.clone(),
+            None,
+            false,
+        )
+        .await;
+    assert!(matches!(
+        lost,
+        Err(crate::error::AppError::Storage {
+            code: "fixture_multipart_complete_ack_lost",
+            ..
+        })
+    ));
+    let committed = committed.await.unwrap();
+    assert!(store.source_object_exists(&committed).await.unwrap());
+    assert!(
+        store
+            .raw_capture_reference(tenant, lost_request, "request")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        old.source_object_exists(&source.object_locator)
+            .await
+            .unwrap()
+    );
+    let (_, physical) = super::routing::split_staging(&committed).unwrap().unwrap();
+    let attempt = Uuid::parse_str(physical.split('/').nth(4).unwrap()).unwrap();
+    drop(database);
+    let database = crate::db::Database::connect(&database_url).await.unwrap();
+    let persisted = database
+        .archive_staging_attempt(attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        persisted.state,
+        crate::archive_staging::ArchiveStagingState::Writing
+    );
+    assert!(crate::archive_staging::locator_matches_prefix(
+        &committed,
+        &persisted.key.canonical_prefix()
+    ));
+    let fixture_pool = sqlx::AnyPool::connect(&database_url).await.unwrap();
+    sqlx::query("UPDATE archive_staging_attempts SET lease_expires_at = 0 WHERE attempt_id = $1")
+        .bind(attempt.to_string())
+        .execute(&fixture_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        database
+            .promote_stale_archive_staging_attempts()
+            .await
+            .unwrap(),
+        1
+    );
+    // The real grace period protects an unknown in-flight PUT. Fast-forward
+    // only the fixture's cleanup timestamp after verifying the stale transition.
+    sqlx::query("UPDATE archive_staging_attempts SET next_cleanup_at = 0 WHERE attempt_id = $1")
+        .bind(attempt.to_string())
+        .execute(&fixture_pool)
+        .await
+        .unwrap();
+    let lease = database
+        .claim_archive_staging_cleanup(
+            crate::archive_staging::ArchiveStagingLeaseOwner::new("rustfs-test".into()).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.attempt.key, persisted.key);
+    assert!(
+        database
+            .prove_archive_staging_unreferenced(&lease)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    store
+        .delete_archive_staging_segment(lease.attempt.key)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .archive_staging_segment_is_empty(lease.attempt.key)
+            .await
+            .unwrap()
+    );
+    assert!(
+        old.source_object_exists(&source.object_locator)
+            .await
+            .unwrap()
+    );
+
     let previous_request = Uuid::now_v7();
     let previous = old
         .promote_staged_text_to_cas(tenant, &source)

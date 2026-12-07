@@ -134,14 +134,15 @@ impl ArchiveStore {
         Ok(object)
     }
 
-    pub(super) fn same_staging_backend(
-        &self,
-        source: &str,
-        target: &str,
-    ) -> Result<bool, AppError> {
+    pub(super) fn projection_source_needs_restaging(&self, source: &str) -> Result<bool, AppError> {
+        let Some(identity) = self.cas_backend_identity()? else {
+            return Ok(false);
+        };
         let (source, _) = self.resolve(source)?;
-        let (target, _) = self.resolve(target)?;
-        Ok(std::sync::Arc::ptr_eq(source, target))
+        Ok(!std::sync::Arc::ptr_eq(
+            source,
+            &self.bound_backend(identity)?.store,
+        ))
     }
 
     /// Projection uses an exact source locator and a fresh typed target.

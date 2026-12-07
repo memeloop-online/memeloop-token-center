@@ -1,10 +1,14 @@
 //! Worker-only semantic projection. Raw captures are temporary extraction sources;
 //! decoded long strings spill in fixed chunks instead of being accumulated in
 //! Bytes, RawValue and Value at the same time. Markers never leave this module.
-use super::{ArchiveStore, ArchiveWriter, CasArchiveObject, ConversationBodyReference};
+use super::{
+    ArchiveStore, ArchiveWriter, CasArchiveObject, ConversationBodyReference,
+    scratch_scope::ScratchScope,
+};
 use crate::{
     archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose},
     conversation::{PrefixNode, SemanticAtom, SessionMediaLocator},
+    db::Database,
     error::AppError,
 };
 use bytes::Bytes;
@@ -72,12 +76,16 @@ impl<'a> Sink<'a> {
             return Ok(());
         }
         if self.writer.is_none() {
-            self.staging_key = self
+            let staging = match self
                 .context
-                .canonical_staging_key(ArchiveStagingPurpose::Media)
-                .map_err(io::Error::other)?;
-            let staging = match self.staging_key {
-                Some(key) => format!("{}/body", key.canonical_prefix()),
+                .runtime
+                .block_on(self.context.canonical_staging())
+                .map_err(io::Error::other)?
+            {
+                Some((key, staging)) => {
+                    self.staging_key = Some(key);
+                    staging
+                }
                 None => format!(
                     "conversation-staging/v1/{}/{}",
                     self.context.tenant,
@@ -170,7 +178,8 @@ struct Context {
     archive: ArchiveStore,
     runtime: tokio::runtime::Handle,
     tenant: Uuid,
-    request: Uuid,
+    scratch: Option<ScratchScope>,
+    scratch_key: tokio::sync::OnceCell<ArchiveStagingKey>,
     temporary: std::sync::Mutex<Vec<(Option<ArchiveStagingKey>, String)>>,
 }
 impl Drop for Context {
@@ -631,21 +640,31 @@ pub(crate) struct PreparedSessionBody {
 }
 
 impl Context {
-    fn canonical_staging_key(
-        &self,
-        purpose: ArchiveStagingPurpose,
-    ) -> Result<Option<ArchiveStagingKey>, AppError> {
-        self.archive
-            .cas_backend_identity()?
-            .map(|identity| {
-                ArchiveStagingKey::new(
-                    ArchiveStagingOwner::ProxyRequest(self.request),
-                    purpose,
-                    Uuid::now_v7(),
-                )?
-                .with_backend_identity(Some(identity))
+    async fn canonical_staging(&self) -> Result<Option<(ArchiveStagingKey, String)>, AppError> {
+        let Some(scratch) = &self.scratch else {
+            return Ok(None);
+        };
+        let key = *self
+            .scratch_key
+            .get_or_try_init(|| async {
+                // A failed DB acquisition returns to the existing projection
+                // retry rather than holding the Worker indefinitely.
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(
+                        crate::archive_staging::ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS as u64,
+                    ),
+                    scratch.begin_body_write(),
+                )
+                .await
+                .map_err(|_| AppError::storage("projection_scratch_lease_unavailable"))?
+                .map(|(_, key)| key)
             })
-            .transpose()
+            .await?;
+        scratch.check()?;
+        Ok(Some((
+            key,
+            format!("{}/body-{}", key.canonical_prefix(), Uuid::now_v7()),
+        )))
     }
 
     async fn promote_temporary(
@@ -669,28 +688,27 @@ impl Context {
         if cleanup.is_err() {
             self.temporary.lock().unwrap().push((key, locator.clone()));
         }
+        if key.is_none() && promoted.is_ok() {
+            cleanup?;
+        }
         promoted
     }
 
     fn promote_source(
         &self,
-        side: &str,
         source: &super::StagedArchiveObject,
     ) -> Result<CasArchiveObject, AppError> {
         self.runtime.block_on(async {
-            let purpose = ArchiveStagingPurpose::parse(side)?;
-            if let Some(key) = self.canonical_staging_key(purpose)? {
-                let target = format!("{}/body", key.canonical_prefix());
-                if !self
+            if self
+                .archive
+                .projection_source_needs_restaging(&source.object_locator)?
+                && let Some((key, target)) = self.canonical_staging().await?
+            {
+                let staged = self
                     .archive
-                    .same_staging_backend(&source.object_locator, &target)?
-                {
-                    let staged = self
-                        .archive
-                        .restage_projection_source(source, &target)
-                        .await?;
-                    return self.promote_temporary(Some(key), &staged).await;
-                }
+                    .restage_projection_source(source, &target)
+                    .await?;
+                return self.promote_temporary(Some(key), &staged).await;
             }
             self.archive
                 .promote_staged_text_to_cas(self.tenant, source)
@@ -749,14 +767,11 @@ impl Context {
                 size_bytes: size,
             }
         } else {
-            self.promote_source(
-                side,
-                &super::StagedArchiveObject {
-                    object_locator: locator.into(),
-                    blake3_digest: digest,
-                    size_bytes: size,
-                },
-            )?
+            self.promote_source(&super::StagedArchiveObject {
+                object_locator: locator.into(),
+                blake3_digest: digest,
+                size_bytes: size,
+            })?
         };
         self.runtime.block_on(self.archive.settle_raw_capture(
             self.tenant,
@@ -1050,6 +1065,7 @@ impl<R: BufRead> Read for SseFrame<'_, R> {
 impl ArchiveStore {
     /// Parse retained source objects without a whole-body read or a total body
     /// ceiling. Each long decoded string is written through a bounded writer.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_session_body_streamed(
         &self,
@@ -1060,21 +1076,67 @@ impl ArchiveStore {
         response_locator: Option<String>,
         response_complete: bool,
     ) -> Result<Option<PreparedSessionBody>, AppError> {
+        self.prepare_session_body_streamed_with_database(
+            None,
+            tenant,
+            request,
+            hints,
+            request_locator,
+            response_locator,
+            response_complete,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_session_body_streamed_with_database(
+        &self,
+        database: Option<Database>,
+        tenant: Uuid,
+        request: Uuid,
+        hints: crate::conversation::ConversationHints,
+        request_locator: String,
+        response_locator: Option<String>,
+        response_complete: bool,
+    ) -> Result<Option<PreparedSessionBody>, AppError> {
+        let scratch = self
+            .cas_backend_identity()?
+            .map(|identity| -> Result<_, AppError> {
+                let key = ArchiveStagingKey::new(
+                    ArchiveStagingOwner::ProxyRequest(request),
+                    ArchiveStagingPurpose::Media,
+                    Uuid::now_v7(),
+                )?
+                .with_backend_identity(Some(identity))?;
+                match database {
+                    Some(database) => ScratchScope::new(self.clone(), database, key),
+                    #[cfg(test)]
+                    None => Ok(ScratchScope::for_test(self.clone(), key)),
+                    #[cfg(not(test))]
+                    None => Err(AppError::internal("projection_scratch_database_required")),
+                }
+            })
+            .transpose()?;
         let context = Context {
             archive: self.clone(),
             runtime: tokio::runtime::Handle::current(),
             tenant,
-            request,
+            scratch,
+            scratch_key: tokio::sync::OnceCell::new(),
             temporary: std::sync::Mutex::new(Vec::new()),
         };
         tokio::task::spawn_blocking(move || {
-            context.prepare(
+            let prepared = context.prepare(
                 request,
                 hints,
                 &request_locator,
                 response_locator.as_deref(),
                 response_complete,
-            )
+            )?;
+            if context.scratch_key.get().is_some() {
+                context.scratch.as_ref().unwrap().confirm_body_write()?;
+            }
+            Ok(prepared)
         })
         .await
         .map_err(|_| AppError::storage("session_body_projection_task_failed"))?
