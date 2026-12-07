@@ -1374,13 +1374,6 @@ impl Database {
 
         let mut transaction = self.begin_write_transaction().await?;
         let result: Result<bool, ConversationContentError> = async {
-        if self.can_drain_deferred_terminal_events()
-            && !super::terminal_projection::try_fence_operational_events_in_transaction(
-                &mut transaction, &request_id.to_string(),
-            ).await?
-        {
-            return Ok(false);
-        }
         if !super::super::projection_lock::try_lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await? {
             return Err(ConversationContentError::ProjectionBusy);
         }
@@ -2671,7 +2664,12 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         None => None,
     };
     if defer_on_cursor_contention
-        && !super::lifecycle::try_request_event_cursor(transaction).await?
+        && (!super::lifecycle::try_request_event_cursor(transaction).await?
+            || !super::terminal_projection::terminal_events_are_delivered_in_transaction(
+                transaction,
+                &request_id,
+            )
+            .await?)
     {
         return Ok(false);
     }

@@ -19,30 +19,25 @@ pub(super) fn terminal_claim_eligibility(
     )
 }
 
-pub(super) async fn try_fence_operational_events_in_transaction(
+// The event cursor serializes the publication attempt. A durable obligation
+// visible at this boundary takes priority over projected. A producer
+// concurrent with the publication can register later without waiting on
+// projection; the original drain still serializes its actual receipt and ACK.
+pub(super) async fn terminal_events_are_delivered_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
 ) -> Result<bool, AppError> {
-    if transaction.as_mut().backend_name() == "PostgreSQL" {
-        let locked = sqlx::query("SELECT q.id FROM request_records q JOIN request_record_locators l ON l.id=q.id AND l.created_at=q.created_at AND l.tenant_id=q.tenant_id AND l.key_id=q.key_id WHERE l.id=$1 FOR UPDATE OF q SKIP LOCKED")
-            .bind(request_id).fetch_optional(&mut **transaction).await?;
-        if locked.is_none() {
-            let live: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM request_records q JOIN request_record_locators l ON l.id=q.id AND l.created_at=q.created_at AND l.tenant_id=q.tenant_id AND l.key_id=q.key_id WHERE l.id=$1",
-            ).bind(request_id).fetch_one(&mut **transaction).await?;
-            if live != 0 {
-                return Ok(false);
-            }
-        }
-    }
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT (SELECT COUNT(*) FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1)
-             + (SELECT COUNT(*) FROM request_record_locators WHERE id=$1 AND finished_event_envelope_json IS NOT NULL)",
+    let clear: i64 = sqlx::query_scalar(
+        "SELECT CAST(CASE WHEN EXISTS (
+            SELECT 1 FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1
+         ) OR EXISTS (
+            SELECT 1 FROM request_record_locators WHERE id=$1 AND finished_event_envelope_json IS NOT NULL
+         ) THEN 0 ELSE 1 END AS BIGINT)",
     )
     .bind(request_id)
     .fetch_one(&mut **transaction)
     .await?;
-    Ok(pending == 0)
+    Ok(clear == 1)
 }
 
 pub(super) async fn enqueue_unknown_terminal_projection_in_transaction(
@@ -420,13 +415,6 @@ impl Database {
         lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
         let request_id = request_id.to_string();
         let owner = lease_owner.to_string();
-        if self.can_drain_deferred_terminal_events()
-            && !try_fence_operational_events_in_transaction(&mut transaction, &request_id).await?
-        {
-            transaction.rollback().await?;
-            self.release_terminal_projection_lease(&request_id, &owner).await?;
-            return Ok(false);
-        }
         timings.enter(ProjectionStage::OutboxClaim);
         let now = unix_millis();
         let claimed = sqlx::query(
@@ -548,7 +536,8 @@ impl Database {
             None => None,
         };
         if self.can_drain_deferred_terminal_events()
-            && !super::lifecycle::try_request_event_cursor(&mut transaction).await?
+            && (!super::lifecycle::try_request_event_cursor(&mut transaction).await?
+                || !terminal_events_are_delivered_in_transaction(&mut transaction, &request_id).await?)
         {
             transaction.rollback().await?;
             self.release_terminal_projection_lease(&request_id, &owner).await?;

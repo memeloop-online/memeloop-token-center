@@ -415,18 +415,44 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
     fixture.database.deferred_operational_events_test = (true, true);
     let db = &fixture.database;
     let id = fixture.claim.request_id;
-    let mut gate = if matches!(db.backend, DatabaseBackend::PostgreSql) {
-        let mut tx = db.begin_write_transaction().await.unwrap();
-        sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
-            .bind(0x4d54_4345_i32)
-            .bind(1_i32)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        Some(tx)
-    } else {
-        None
-    };
+    let mut gate =
+        if matches!(db.backend, DatabaseBackend::PostgreSql) {
+            // Hold the projection's empty-obligation check open on a separate
+            // connection. A late foreground owner must still write this same row.
+            let mut projection = db.begin_write_transaction().await.unwrap();
+            assert!(
+            crate::db::requests::terminal_projection::terminal_events_are_delivered_in_transaction(
+                &mut projection, &id.to_string(),
+            ).await.unwrap()
+        );
+            let mut foreground = db.begin_write_transaction().await.unwrap();
+            let row =
+                sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
+                    .bind(id.to_string())
+                    .fetch_one(&mut *foreground)
+                    .await
+                    .unwrap();
+            assert_eq!(row.try_get::<String, _>("id").unwrap(), id.to_string());
+            let updated =
+                sqlx::query("UPDATE request_records SET duration_ms=duration_ms WHERE id=$1")
+                    .bind(id.to_string())
+                    .execute(&mut *foreground)
+                    .await
+                    .unwrap();
+            assert_eq!(updated.rows_affected(), 1);
+            foreground.commit().await.unwrap();
+            projection.rollback().await.unwrap();
+            let mut tx = db.begin_write_transaction().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+                .bind(0x4d54_4345_i32)
+                .bind(1_i32)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            Some(tx)
+        } else {
+            None
+        };
     let receipt = Uuid::now_v7();
     let terminal = fixture.operational(499);
     tokio::time::timeout(
@@ -457,6 +483,19 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
     db.mark_pending_proxy_settlement_unknown(&fixture.claim)
         .await
         .unwrap();
+    if let Some(tx) = gate.take() {
+        db.publish_pending_proxy_started_events().await.unwrap();
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT finished_event_pending FROM proxy_operational_terminals WHERE request_id=$1",
+        )
+        .bind(id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 1);
+        tx.rollback().await.unwrap();
+    }
+
     // Model a preexisting lease and verify the projector fences it again
     // inside the write transaction, independently of the claim filter.
     let owner = Uuid::now_v7();
@@ -475,18 +514,6 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
             .unwrap()
             .is_empty()
     );
-    if let Some(tx) = gate.take() {
-        db.publish_pending_proxy_started_events().await.unwrap();
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT finished_event_pending FROM proxy_operational_terminals WHERE request_id=$1",
-        )
-        .bind(id.to_string())
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(pending, 1);
-        tx.rollback().await.unwrap();
-    }
 
     db.publish_pending_proxy_started_events().await.unwrap();
     fixture.record(receipt, &terminal).await.unwrap();
