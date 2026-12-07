@@ -30,8 +30,8 @@ test('sessions are a first-class operator route and all page keys are explicit',
     'pricing', 'tenants', 'credentials', 'service-credentials', 'plugins', 'system-settings',
   ]);
   assert.match(operator, /case 'sessions': page = <SessionsPage/);
-  assert.match(operator, /case 'tenants': page = <IdentityPage tab="tenants"/);
-  assert.match(operator, /case 'service-credentials': page = <IdentityPage tab="service-credentials"/);
+  assert.match(operator, /case 'tenants': page = <IdentityPage session=\{sessionDisplay\} tab="tenants"/);
+  assert.match(operator, /case 'service-credentials': page = <IdentityPage session=\{sessionDisplay\} tab="service-credentials"/);
   assert.match(operator, /case 'proxy-groups': page = <ProxyGroupsPage/);
   // Requests and generations share one RequestWorkspace; its mode switch only
   // navigates between those two routes, so sessions keep an independent page.
@@ -57,8 +57,8 @@ test('mutation scopes remain explicit and shared local filters retain their pref
   // Credential status is now server-paginated. Its initial active query and
   // user-driven transitions are covered by the actual workspace browser test.
   assert.match(resourceListStatusFilter, /return window\.localStorage\.getItem\(key\) === 'all' \? 'all' : 'normal';/);
-  assert.match(resourceListStatusFilter, /useState<ResourceListStatusSelection>\(\(\) => readSelection\(storageKey\)\)/);
-  assert.match(scope, /const writeTenant = state\.tenant;/);
+  assert.match(resourceListStatusFilter, /const \[selection, setStoredSelection\] = useState<ResourceListStatusSelection>\(\(\) => readSelection\(storageKey\)\)/);
+  assert.match(scope, /writeTenant: state\.tenant,/);
   assert.doesNotMatch(operator, /<option value="">/);
 });
 

@@ -88,12 +88,13 @@ test('hard reload restores applied filters only after current login and tenant r
           await page.waitForFunction(() => window.overviewDrilldownFixture.authPending);
           await page.evaluate(() => window.overviewDrilldownFixture.releaseTenants(undefined, 503));
           await page.getByRole('alert').filter({ hasText: 'temporarily unavailable' }).waitFor();
+          const confirmedQueries = await page.evaluate(() => window.overviewDrilldownFixture.requestQueryBodies);
           await page.evaluate(() => window.overviewDrilldownFixture.openOverview());
           const nextChart = page.locator('.overview-trend-card').first();
           await nextChart.getByRole('tab', { name: 'Data', exact: true }).click();
           await nextChart.locator('.overview-trend-data tbody button').nth(1).click();
-          await page.getByText('drilled-model', { exact: true }).waitFor();
-          assert.notDeepEqual(await page.evaluate(() => window.overviewDrilldownFixture.requestQueryBodies.at(-1)), applied);
+          await page.getByRole('alert').filter({ hasText: 'Your sign-in status is not confirmed' }).waitFor();
+          assert.deepEqual(await page.evaluate(() => window.overviewDrilldownFixture.requestQueryBodies), confirmedQueries, 'an unknown session cannot send a replacement query');
         }
         await page.reload();
         await page.waitForFunction(() => window.overviewDrilldownFixture.authPending);
