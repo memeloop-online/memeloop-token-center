@@ -9,7 +9,7 @@ import { baseURL, eventually, generationMockCounts, model, requestJson, runtime,
 import type { DogfoodWorld } from '../support/world.js';
 import { assertWindowedRequestCount, revealWindowedTableRow } from '../support/windowed-table.js';
 import { appPreferenceControls, openAppRoute } from './app-route.support.js';
-import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertGenerationDownload, assertNoCount, assertNoHorizontalOverflow, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, connectOperator, generationTableFor, metric, multimodalObservations, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, requestEventFixture, realtimeReconnectObservations, requireMultimodalObservation, serviceCredentialInput, sseRequestEvent, submitPortalGeneration, uuidPattern, waitForGenerationStatus } from './dogfood.support.js';
+import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertGenerationDownload, assertNoCount, assertNoHorizontalOverflow, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, connectOperator, generationTableFor, metric, multimodalObservations, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, requestEventFixture, realtimeReconnectObservations, requireMultimodalObservation, sseRequestEvent, submitPortalGeneration, uuidPattern, waitForGenerationStatus } from './dogfood.support.js';
 
 const operatorGenerationCancellations = new WeakMap<DogfoodWorld, { status: number; body: { status: string } }>();
 
@@ -19,7 +19,7 @@ async function completeSelfRequestQuery(page: Page, filters: RequestFilters, act
     return page.waitForResponse((response) => {
       const request = response.request();
       const url = new URL(response.url());
-      return url.origin === baseURL.origin
+      return url.origin === (runtime.oidc?.origin ?? baseURL.origin)
         && url.pathname === expected.pathname
         && url.search === expected.search
         && request.method() === 'GET';
@@ -41,7 +41,7 @@ async function rejectInvalidSelfCredential(page: Page, action: () => Promise<unk
   const rejected = page.waitForResponse((response) => {
     const request = response.request();
     const url = new URL(response.url());
-    return url.origin === baseURL.origin && url.pathname === '/self/v1/key' && request.method() === 'GET';
+    return url.origin === (runtime.oidc?.origin ?? baseURL.origin) && url.pathname === '/self/v1/key' && request.method() === 'GET';
   });
   const consoleError = page.waitForEvent('console', (message) =>
     message.type() === 'error' && message.text().includes('401 (Unauthorized)'));
@@ -57,7 +57,7 @@ async function completeOperatorRequestQuery(page: Page, scopedTenant: string, ac
   const completed = page.waitForResponse((response) => {
     const request = response.request();
     const url = new URL(response.url());
-    return url.origin === baseURL.origin
+    return url.origin === (runtime.oidc?.origin ?? baseURL.origin)
       && url.pathname === '/internal/v1/requests/query'
       && request.method() === 'POST'
       && request.postDataJSON()?.tenant_external_id === scopedTenant;
@@ -806,26 +806,30 @@ Then('普通凭据在英文暗色主题下仍无法访问管理端', async funct
   const operatorPage = await this.context.newPage();
   operatorPage.on('console', (message) => { if (message.type() === 'error') this.consoleErrors.push(message.text()); });
   operatorPage.on('pageerror', (reason) => this.consoleErrors.push(reason.message));
-  await operatorPage.goto('/operator?view=system-settings');
+  await operatorPage.goto('/system-settings');
   await page.close();
   this.page = operatorPage;
   await assertAttribute(operatorPage.locator('html'), 'lang', 'en');
   await assertAttribute(operatorPage.locator('html'), 'data-theme', 'dark');
-  const clearRememberedOperatorCredential = operatorPage.getByRole('button', { name: 'Clear credential', exact: true });
-  await assertVisible(clearRememberedOperatorCredential);
-  await clearRememberedOperatorCredential.click();
+  const signOut = operatorPage.getByRole('button', { name: 'Sign out', exact: true });
+  if (await signOut.isVisible()) {
+    const logout = operatorPage.waitForResponse(response => response.request().method() === 'POST'
+      && new URL(response.url()).pathname === '/operator/auth/logout');
+    await signOut.click();
+    assert.equal((await logout).status(), 204);
+  }
+  await operatorPage.getByRole('link', { name: 'Sign in', exact: true }).waitFor();
+  const denied = await operatorPage.evaluate(async (credential) => {
+    const response = await fetch('/internal/v1/tenants', {
+      credentials: 'omit', cache: 'no-store', headers: { Authorization: `Bearer ${credential}` },
+    });
+    return response.status;
+  }, observation.clientCredential);
+  assert.equal(denied, 401, 'a portal client credential cannot authorize management');
+  await assertNoCount(operatorPage.locator('form.operator-credential'));
   await assertNoCount(operatorPage.locator('.tenant-picker'));
-  await serviceCredentialInput(operatorPage.locator('.operator-credential')).fill(observation.clientCredential);
-  await operatorPage.getByRole('button', { name: 'Connect', exact: true }).click();
-  await eventually(async () => {
-    const messages = (await operatorPage.getByRole('alert').allTextContents()).join(' ');
-    assert.match(messages, /unauthorized|authentication required|HTTP 401|invalid|credential|permission denied/i);
-  });
-  await assertNoCount(operatorPage.locator('.tenant-picker'));
-  await operatorPage.waitForTimeout(100);
-  assert.ok(this.consoleErrors.length > 0, 'the browser must observe rejected management resource requests');
-  assert.ok(this.consoleErrors.every((message) => message.includes('401 (Unauthorized)')),
-    `unexpected console error while checking management isolation: ${JSON.stringify(this.consoleErrors)}`);
+  assert.ok(this.consoleErrors.every(message => message.includes('401 (Unauthorized)')),
+    'only the expected management rejection may reach the console');
   this.consoleErrors.splice(0);
   this.assertNoBrowserFailures();
 });

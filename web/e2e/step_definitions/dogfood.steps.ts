@@ -6,7 +6,7 @@ import { baseURL, eventually, model, requestJson, runtime, tenant } from '../sup
 import type { DogfoodWorld } from '../support/world.js';
 
 import { appPreferenceControls, openAppRoute, openUsageDimension } from './app-route.support.js';
-import { addTypedFilterCondition, applyUsageTypedFilter, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertOperatorTenantScope, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, clearStrictUsageFilters, clearUsageFilters, connectOperator, credentialGroupObservations, emptyUsageFixture, groupedModel, localizationUsageFixture, metric, nextStrictUsageUrl, openCatalogModelPicker, openTypedFilterDialog, requireStrictUsageObservation, strictDimensionUsageFixture, strictUsageObservations, serviceCredentialInput, usageDimension, usageFilterBuilder, uuidPattern, type StrictUsageObservation } from './dogfood.support.js';
+import { addTypedFilterCondition, applyUsageTypedFilter, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertOperatorTenantScope, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, clearStrictUsageFilters, clearUsageFilters, connectOperator, credentialGroupObservations, emptyUsageFixture, groupedModel, localizationUsageFixture, metric, nextStrictUsageUrl, openCatalogModelPicker, openTypedFilterDialog, requireStrictUsageObservation, strictDimensionUsageFixture, strictUsageObservations, usageDimension, usageFilterBuilder, uuidPattern, type StrictUsageObservation } from './dogfood.support.js';
 
 Given('dogfood 服务已有隔离租户、统一上游、请求记录和多模态价格', function () {
   runtime.requireSeed();
@@ -16,11 +16,12 @@ When('管理员和下游用户验证凭据记忆与手动清空', async function
   const page = this.requirePage();
   const seed = runtime.requireSeed();
   await connectOperator(this, 'dark');
-  await assertValue(serviceCredentialInput(page.locator('.operator-credential')), '');
-  await assertVisible(page.getByRole('button', { name: '清空凭据', exact: true }));
+  await assertNoCount(page.locator('form.operator-credential'));
+  await assertVisible(page.getByRole('button', { name: '退出登录', exact: true }));
+  this.expectSessionReadCancellation();
   await page.reload();
-  await assertValue(serviceCredentialInput(page.locator('.operator-credential')), '');
-  await assertVisible(page.getByRole('button', { name: '清空凭据', exact: true }));
+  await assertNoCount(page.locator('form.operator-credential'));
+  await assertVisible(page.getByRole('button', { name: '退出登录', exact: true }));
   await assertOperatorTenantScope(page, tenant, 'hidden');
 
   await this.open('/portal', { theme: 'light', locale: 'zh-CN', viewport: { width: 375, height: 812 } });
@@ -29,6 +30,7 @@ When('管理员和下游用户验证凭据记忆与手动清空', async function
   await assertNoCount(clientCredentialInput(page));
   await assertContains(page.locator('.console-context'), 'Browser E2E credential');
   await assertContains(page.locator('.console-context'), '已连接');
+  this.expectSessionReadCancellation();
   await page.reload();
   await assertNoCount(clientCredentialInput(page));
   await assertContains(page.locator('.console-context'), 'Browser E2E credential');
@@ -38,19 +40,27 @@ When('管理员和下游用户验证凭据记忆与手动清空', async function
   assert.deepEqual(await page.evaluate(() => ({
     operator: localStorage.getItem('mtc.operator.service-credential.v1'),
     self: localStorage.getItem('mtc.self.client-credential.v1'),
-  })), { operator: seed.serviceCredential, self: null });
+  })), { operator: null, self: null });
+  this.expectSessionReadCancellation();
   await page.reload();
   await assertValue(clientCredentialInput(page), '');
   await assertNoCount(page.locator('.console-context'));
 
-  await this.open('/operator?view=system-settings', { theme: 'dark', locale: 'zh-CN' });
-  await assertValue(serviceCredentialInput(page.locator('.operator-credential')), '');
+  await this.open('/system-settings', { theme: 'dark', locale: 'zh-CN' });
+  await assertNoCount(page.locator('form.operator-credential'));
   await assertOperatorTenantScope(page, tenant, 'hidden');
-  await page.getByRole('button', { name: '清空凭据', exact: true }).click();
-  await assertNoCount(page.locator('.console-context'));
+  const logout = page.waitForResponse(response => response.request().method() === 'POST'
+    && new URL(response.url()).pathname === '/operator/auth/logout');
+  this.expectSessionReadCancellation();
+  await page.getByRole('button', { name: '退出登录', exact: true }).click();
+  assert.equal((await logout).status(), 204);
+  await page.getByRole('link', { name: '登录', exact: true }).waitFor();
+  this.expectSessionReadCancellation();
   await page.reload();
-  await assertValue(serviceCredentialInput(page.locator('.operator-credential')), '');
-  await assertNoCount(page.locator('.console-context'));
+  await page.getByRole('link', { name: '登录', exact: true }).waitFor();
+  const anonymous = await page.evaluate(async () => (await fetch('/operator/auth/session', { credentials: 'same-origin', cache: 'no-store' })).status);
+  assert.equal(anonymous, 401);
+  await assertNoCount(page.locator('.tenant-picker'));
   assert.deepEqual(await page.evaluate(() => ({
     operator: localStorage.getItem('mtc.operator.service-credential.v1'),
     self: localStorage.getItem('mtc.self.client-credential.v1'),
@@ -462,7 +472,7 @@ When('管理员将请求统计切换为英文', async function (this: DogfoodWor
   const page = this.requirePage();
   await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
   await assertAttribute(page.locator('html'), 'lang', 'en');
-  await assertVisible(page.locator('.app-navigation a[href="/operator?view=usage"]'));
+  await assertVisible(page.locator('.app-navigation a[href="/usage"]'));
   await page.getByRole('tab', { name: 'Overview', exact: true }).click();
 });
 

@@ -184,7 +184,7 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   const clearedResponse = page.waitForResponse((response) => {
     const request = response.request();
     const url = new URL(response.url());
-    return url.origin === baseURL.origin && url.pathname === '/internal/v1/requests/query'
+    return url.origin === (runtime.oidc?.origin ?? baseURL.origin) && url.pathname === '/internal/v1/requests/query'
       && request.method() === 'POST' && request.postDataJSON()?.tenant_external_id === tenant
       && request.postDataJSON()?.ast?.conditions?.length === 0;
   });
@@ -221,7 +221,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   const startedQuotaReads = new Map(quotaPaths.map(path => [path, 0]));
   const trackBulkQuotaRead = (request: Request) => {
     const url = new URL(request.url());
-    if (request.method() !== 'GET' || url.origin !== baseURL.origin || !startedQuotaReads.has(url.pathname)
+    if (request.method() !== 'GET' || url.origin !== (runtime.oidc?.origin ?? baseURL.origin) || !startedQuotaReads.has(url.pathname)
       || url.searchParams.get('tenant_external_id') !== tenant
       || url.searchParams.get('fresh') !== 'true' || url.searchParams.get('trigger') !== 'bulk') return;
     startedQuotaReads.set(url.pathname, startedQuotaReads.get(url.pathname)! + 1);
@@ -278,7 +278,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
     const menu = page.locator('.app-mobile-menu');
     if (await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
   }
-  const proxyGroupsLink = page.locator('.app-navigation a[href="/operator?view=proxy-groups"]');
+  const proxyGroupsLink = page.locator('.app-navigation a[href="/proxy-groups"]');
   const firstQuotaCount = await firstQuotaBatch();
   await proxyGroupsLink.click();
   assertQuotaBatchClosed(firstQuotaCount);

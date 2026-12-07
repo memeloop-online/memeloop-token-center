@@ -30,7 +30,7 @@ Then('cold Operator and Portal documents preserve preload and authorization boun
         if (request.resourceType() === 'script') scripts.push(url.pathname);
         if (/\/inference\/|\/v1\/chat\/completions|\/v1\/responses/.test(url.pathname)) business.push(url.pathname);
       });
-      const response = await page.goto(new URL(`/${surface}${surface === 'operator' ? '?view=system-settings' : ''}`, baseURL).toString());
+      const response = await page.goto(new URL(surface === 'operator' ? '/system-settings' : '/portal', runtime.oidc?.origin ?? baseURL).toString());
       assert.equal(response?.status(), 200);
       assert.match(response!.headers()['content-type'], /text\/html/);
       assert.equal(response!.headers()['cache-control'], 'no-store');
@@ -41,7 +41,7 @@ Then('cold Operator and Portal documents preserve preload and authorization boun
         const operatorLinks = hrefs.filter(href => /\/Operator-[^/]+\.js$/.test(new URL(href).pathname));
         assert.equal(operatorLinks.length, 1);
         operatorPath = new URL(operatorLinks[0]).pathname;
-        await page.locator('form.operator-credential').waitFor();
+        await page.getByRole('link', { name: /^(登录|Sign in)$/, exact: true }).waitFor();
         assert.equal(scripts.filter(path => path === operatorPath).length, 1);
         const timing = await page.evaluate(path => {
           const resources = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
