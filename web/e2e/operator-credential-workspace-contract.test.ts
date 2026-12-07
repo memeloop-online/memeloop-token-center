@@ -159,7 +159,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await clientCopy.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await clientCopy.goto(fixture('client-copy'));
     await clientCopy.getByText('Copyable client', { exact: true }).waitFor();
-    await clientCopy.getByText(translationCatalogs.en['credentials.meteredUnlimited'], { exact: true }).waitFor();
+    await clientCopy.getByText(translationCatalogs.en['policy.unlimited'], { exact: true }).waitFor();
     await clientCopy.getByRole('button', { name: 'More actions', exact: true }).click();
     await clientCopy.getByRole('menuitem', { name: 'Current limit state', exact: true }).click();
     const unlimitedSnapshot = clientCopy.locator('.limit-snapshot');
