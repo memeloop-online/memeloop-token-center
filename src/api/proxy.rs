@@ -751,26 +751,29 @@ fn requested_service_tier(
     Ok(requested)
 }
 
-async fn note_in_flight_stage(request: &BufferedRequest<'_>, stage: &'static str) {
-    if let Err(error) = request
+fn note_in_flight_stage(request: &BufferedRequest<'_>, stage: &'static str) {
+    let db = request.state.routing_persistence_db.clone();
+    let (request_id, tenant_id, key_id, reservation_id) = (
+        request.request_id,
+        request.tenant_id,
+        request.reservation.key_id,
+        request.reservation.id,
+    );
+    request
         .state
-        .db
-        .record_proxy_in_flight_stage(
-            request.request_id,
-            request.tenant_id,
-            request.reservation.key_id,
-            request.reservation.id,
-            stage,
-        )
-        .await
-    {
-        tracing::warn!(
-            request_id = %request.request_id,
-            stage,
-            error_category = error.diagnostic_category(),
-            "in-flight request stage was not stored"
-        );
-    }
+        .routing_persistence
+        .submit_observation(1024, async move {
+            db.record_proxy_in_flight_stage(request_id, tenant_id, key_id, reservation_id, stage)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        %request_id,
+                        stage,
+                        error_category = error.diagnostic_category(),
+                        "in-flight request stage was not stored"
+                    );
+                })
+        });
 }
 
 async fn execute_component_primary(
@@ -1767,7 +1770,6 @@ async fn dispatch_admitted_proxy_request(
             .await;
         if result.is_ok() {
             cancellation.response_headers_received();
-            note_in_flight_stage(&buffered_request, "upstream_response_body").await;
         }
         let (result, rate_limit) = match result {
             Ok(mut result)
@@ -2024,6 +2026,7 @@ async fn dispatch_admitted_proxy_request(
                 if let Some(selection) = &result.egress_selection {
                     selection.select();
                 }
+                note_in_flight_stage(&buffered_request, "upstream_response_body");
                 break (
                     active_route,
                     result.response,
@@ -3105,27 +3108,7 @@ async fn execute_component_provider(
         }
     };
     let upstream_status = upstream.status();
-    let stage_db = request.state.routing_persistence_db.clone();
-    let (stage_request, stage_tenant, stage_key, stage_reservation) = (
-        request.request_id,
-        request.tenant_id,
-        request.reservation.key_id,
-        request.reservation.id,
-    );
-    request
-        .state
-        .routing_persistence
-        .submit_observation(1024, async move {
-            stage_db
-                .record_proxy_in_flight_stage(
-                    stage_request,
-                    stage_tenant,
-                    stage_key,
-                    stage_reservation,
-                    "upstream_response_body",
-                )
-                .await
-        });
+    note_in_flight_stage(&request, "upstream_response_body");
     let upstream = request.capture_original_response(upstream).await;
 
     IndependentProbeTarget::response(upstream_status);

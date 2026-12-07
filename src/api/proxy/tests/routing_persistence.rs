@@ -481,3 +481,86 @@ async fn session_preferences_are_scoped_cached_and_explicit_hints_win_without_sq
     }
     fixture.state.routing_persistence.drain_for_test().await;
 }
+
+#[tokio::test]
+async fn response_headers_and_eof_do_not_wait_for_operator_stage_observation() {
+    let upstream = MockServer::start().await;
+    let original = json!({
+        "id": "stage-observation",
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    });
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&original))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let fixture = response_usage_fixture("operator-stage-observation", &upstream, 0).await;
+    fixture.state.routing_persistence.drain_for_test().await;
+    let holders = fixture
+        .state
+        .routing_persistence_db
+        .hold_group_snapshot_pool_for_tests()
+        .await;
+    let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+        let response = send_chat_usage_request(
+            &fixture,
+            &json!({
+                "model": fixture.model,
+                "messages": [{"role": "user", "content": "stage observation"}],
+                "max_tokens": 16,
+                "stream": false
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("operator observation must not delay response headers or EOF");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&delivered).unwrap(),
+        original
+    );
+    wait_for_request_settlement(&fixture, 1).await;
+    let before = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].status_code, Some(200));
+    assert_eq!(
+        before[0].in_flight_stage.as_deref(),
+        Some("upstream_response_headers")
+    );
+    assert!(
+        fixture
+            .state
+            .routing_persistence
+            .drain()
+            .now_or_never()
+            .is_none(),
+        "the accepted observation must still be waiting for its database connection"
+    );
+    drop(holders);
+    fixture.state.routing_persistence.drain_for_test().await;
+    let after = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        after[0].in_flight_stage, before[0].in_flight_stage,
+        "late operator observation must not rewrite a completed request"
+    );
+    assert_exactly_once_side_effects(&fixture, before[0].request_id, Some("stage-observation"))
+        .await;
+    upstream.verify().await;
+}
