@@ -19,7 +19,8 @@ When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示�
     assert.equal(new URL(request.url()).origin, runtime.oidc!.origin);
     assert.equal(headers['sec-fetch-site'], 'same-origin');
     assert.equal(headers.authorization, undefined);
-    const response = await route.fetch({ headers });
+    assert.ok(headers.cookie, 'authenticated browser request must carry its session cookie');
+    const response = await route.fetch({ headers, maxRedirects: 0 });
     assert.equal(response.status(), 200, 'authenticated provider-types response must succeed');
     const providerTypes: unknown = await response.json();
     assert.ok(Array.isArray(providerTypes), 'provider-types success DTO must be an array');
