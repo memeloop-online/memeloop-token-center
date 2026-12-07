@@ -83,12 +83,12 @@ impl ArchiveStore {
         &mut self,
         input: Option<&str>,
     ) -> Result<(), AppError> {
-        self.write_rules = super::routing::ArchiveWriteRules::parse(
+        self.write_rules = Arc::new(super::routing::ArchiveWriteRules::parse(
             input,
             self.bound_objects
                 .as_ref()
                 .map(|store| store.identity.as_str()),
-        )?;
+        )?);
         Ok(())
     }
 
@@ -199,7 +199,7 @@ impl ArchiveStore {
         Ok(Self {
             inner,
             bound_objects,
-            write_rules,
+            write_rules: Arc::new(write_rules),
             readiness: Arc::new(tokio::sync::Mutex::new(ReadinessCache::default())),
             readiness_path,
             readiness_deadline: Duration::from_millis(config.s3_timeouts.readiness_millis.into()),

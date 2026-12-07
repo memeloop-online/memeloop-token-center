@@ -132,13 +132,12 @@ impl ArchiveStore {
             .bound_objects
             .as_ref()
             .map(|store| store.identity.clone());
+        let defaults = &mut Arc::make_mut(&mut self.write_rules).defaults;
         if let Some(cas) = cas {
-            self.write_rules.defaults.cas_backend_identity =
-                if cas { identity.clone() } else { None };
+            defaults.cas_backend_identity = if cas { identity.clone() } else { None };
         }
         if let Some(staging) = staging {
-            self.write_rules.defaults.staging_backend_identity =
-                if staging { identity } else { None };
+            defaults.staging_backend_identity = if staging { identity } else { None };
         }
     }
 

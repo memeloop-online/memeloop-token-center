@@ -14,8 +14,8 @@ async fn synthetic_scoped_response_route_preserves_binding_and_revert_reads() {
     let b = trusted_scope(tenant, Uuid::now_v7());
     let identity = archive.bound_objects.as_ref().unwrap().identity.clone();
     let input = serde_json::json!({"version":1,"rules":[{"tenant":tenant,"key":a_key,"purpose":"response","backend_identity":identity}]}).to_string();
-    let rules = routing::ArchiveWriteRules::parse(Some(&input), Some(&identity)).unwrap();
-    let empty = routing::ArchiveWriteRules::parse(None, Some(&identity)).unwrap();
+    let rules = Arc::new(routing::ArchiveWriteRules::parse(Some(&input), Some(&identity)).unwrap());
+    let empty = Arc::new(routing::ArchiveWriteRules::parse(None, Some(&identity)).unwrap());
     let wrong_default = serde_json::json!({
         "version": 1, "rules": [], "defaults": { "staging_backend_identity": "b".repeat(64) }
     });

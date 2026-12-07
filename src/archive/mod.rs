@@ -107,7 +107,7 @@ pub use staging::ArchiveStagingObjectStore;
 pub struct ArchiveStore {
     inner: Arc<dyn ObjectStore>,
     bound_objects: Option<routing::BoundObjectBackend>,
-    write_rules: routing::ArchiveWriteRules,
+    write_rules: Arc<routing::ArchiveWriteRules>,
     readiness: Arc<tokio::sync::Mutex<ReadinessCache>>,
     readiness_path: object_store::path::Path,
     readiness_deadline: Duration,
