@@ -2160,6 +2160,15 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
     db.history_start().await.unwrap();
     let (key, reservation, id) = admitted(&db, false).await;
     let rid = id.to_string();
+    // This fixture uses the synchronous admission helper, before taking the cursor.
+    let events_before_cursor = sqlx::query_scalar::<_, String>(
+        "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
+    )
+    .bind(&rid)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(events_before_cursor, ["started"]);
     assert!(
         db.begin_response_archive_spool(crate::db::archive_spool::ArchiveSpoolIdentity {
             request_id: id,
@@ -2251,12 +2260,14 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
     })
     .await
     .expect("archive and settled receipts commit before the global cursor is released");
-    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id=$1")
-        .bind(&rid)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    assert_eq!(before, 0);
+    let held = sqlx::query_scalar::<_, String>(
+        "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
+    )
+    .bind(&rid)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(held, events_before_cursor);
     let mut deletion = db.pool.begin().await.unwrap();
     let error = sqlx::query("DELETE FROM request_record_locators WHERE id=$1")
         .bind(&rid)
