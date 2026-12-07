@@ -75,11 +75,11 @@ test('constructing and paging a loader does not fetch content or follow continua
     return new Response(JSON.stringify(page(33, 64)), { status: 200, headers: { 'Content-Type': 'application/json' } });
   };
   try {
-    const loader = createSessionContextLoader('s', 'test', (request, content) => `/scope/${request}/${content ? 'content' : 'page'}?tenant=one`);
+    const loader = createSessionContextLoader('s', 'test', (request, content) => `/internal/v1/sessions/s/requests/${request}/context${content ? '/content' : ''}?tenant_external_id=one`);
     assert.equal(requests.length, 0);
     await loader.page('r', undefined, false, new AbortController().signal);
     assert.equal(requests.length, 1);
-    assert.match(requests[0], /tenant=one&details=false/);
+    assert.match(requests[0], /tenant_external_id=one&details=false/);
     assert.doesNotMatch(requests[0], /content|cursor/);
   } finally { globalThis.fetch = original; }
 });
@@ -117,7 +117,7 @@ test('response status polling is scoped and skips context pages and archive cont
     } }));
   };
   try {
-    const loader = createSessionContextLoader('s', 'test', () => '/context?key_id=owned');
+    const loader = createSessionContextLoader('s', 'test', () => '/internal/v1/sessions/s/requests/r/context?key_id=owned');
     const response = await loader.response!('r', new AbortController().signal);
     assert.equal(response.text, 'Final');
     assert.equal(requests.length, 1);
@@ -145,7 +145,7 @@ test('context pages, response polling and content share one four-read concurrenc
     return new Response(JSON.stringify(value));
   };
   try {
-    const loader = createSessionContextLoader('s', 'test', (_request, content) => content ? '/content' : '/context');
+    const loader = createSessionContextLoader('s', 'test', (request, content) => `/internal/v1/sessions/s/requests/${request}/context${content ? '/content' : ''}`);
     const signal = new AbortController().signal;
     const reads = [
       loader.page('r', undefined, false, signal),

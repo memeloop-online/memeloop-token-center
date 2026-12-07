@@ -7,6 +7,7 @@ import test from 'node:test';
 
 import { chromium, type Page } from 'playwright';
 import { localChromiumExecutable } from './support/browser-executable.js';
+import { translationCatalogs } from '../src/i18n.js';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
 
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -158,7 +159,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await clientCopy.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await clientCopy.goto(fixture('client-copy'));
     await clientCopy.getByText('Copyable client', { exact: true }).waitFor();
-    await clientCopy.getByText('Unlimited', { exact: true }).waitFor();
+    await clientCopy.getByText(translationCatalogs.en['policy.unlimited'], { exact: true }).waitFor();
     await clientCopy.getByRole('button', { name: 'More actions', exact: true }).click();
     await clientCopy.getByRole('menuitem', { name: 'Current limit state', exact: true }).click();
     const unlimitedSnapshot = clientCopy.locator('.limit-snapshot');

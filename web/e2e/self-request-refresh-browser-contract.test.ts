@@ -47,6 +47,19 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/self-request-refresh.html`);
     const credential = page.getByLabel('Client credential', { exact: true });
     await credential.fill('first');
+    await page.evaluate(() => {
+      let writes = 0;
+      Object.defineProperty(window, 'fixtureCopyWrites', { get: () => writes });
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: async () => { writes += 1; throw new DOMException('Clipboard denied', 'NotAllowedError'); },
+      } });
+    });
+    await page.getByRole('button', { name: 'Copy credential', exact: true }).click();
+    const copyFailure = page.getByRole('status').filter({ hasText: /^Request failed$/ });
+    await copyFailure.waitFor({ state: 'visible' });
+    assert.equal(await copyFailure.getAttribute('aria-live'), 'polite');
+    assert.equal(await page.evaluate(() => (window as Window & { fixtureCopyWrites?: number }).fixtureCopyWrites), 1, 'clipboard refusal does not repeat the secret write');
+    assert.equal(await copyFailure.textContent(), 'Request failed', 'visible copy feedback never includes the credential');
     await page.getByRole('button', { name: 'Continue', exact: true }).click();
     await page.getByRole('button', { name: 'Clear credential', exact: true }).click();
     await credential.fill('second');
