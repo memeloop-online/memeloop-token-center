@@ -464,6 +464,7 @@ async fn postgres_request_admission_lost_commit_ack_never_dispatches_and_orphan_
         terminal_projection_enabled: false,
         // Reopening the same mapped schema preserves its migration-verified track.
         schema_track: fixture.db.schema_track.clone(),
+        deferred_operational_events_test: fixture.db.deferred_operational_events_test,
         gateway_persistence: isolated_gateway_persistence(&fixture.url, &fixture.schema),
         oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
     };
@@ -859,6 +860,7 @@ impl PgFixture {
             backend: DatabaseBackend::PostgreSql,
             terminal_projection_enabled: false,
             schema_track: std::sync::Arc::new(std::sync::OnceLock::new()),
+            deferred_operational_events_test: (false, false),
             gateway_persistence: isolated_gateway_persistence(&url, &schema),
             oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         };
@@ -1041,6 +1043,7 @@ async fn postgres_seal_precedes_terminal_delivery_and_survives_producer_loss() {
         terminal_projection_enabled: false,
         // Reopening the same mapped schema preserves its migration-verified track.
         schema_track: fixture.db.schema_track.clone(),
+        deferred_operational_events_test: fixture.db.deferred_operational_events_test,
         gateway_persistence: isolated_gateway_persistence(&fixture.url, &fixture.schema),
         oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
     };
@@ -1118,6 +1121,7 @@ async fn postgres_seal_cancelled_inside_commit_remains_recoverable_after_reconne
         terminal_projection_enabled: false,
         // Reopening the same mapped schema preserves its migration-verified track.
         schema_track: fixture.db.schema_track.clone(),
+        deferred_operational_events_test: fixture.db.deferred_operational_events_test,
         gateway_persistence: isolated_gateway_persistence(&fixture.url, &fixture.schema),
         oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
     };

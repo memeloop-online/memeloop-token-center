@@ -1,6 +1,6 @@
 use super::*;
 
-async fn locked_capture_mode(tx: &mut Transaction<'_, Any>) -> Result<String, AppError> {
+pub(super) async fn locked_capture_mode(tx: &mut Transaction<'_, Any>) -> Result<String, AppError> {
     let sql = if tx.as_mut().backend_name() == "PostgreSQL" {
         "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE"
     } else {
@@ -88,9 +88,267 @@ impl EventDraft {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct PreparedEventCapture {
     draft: EventDraft,
     capture: Option<(Value, Value)>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TerminalEventAuthority {
+    #[default]
+    Operational,
+    Settled,
+}
+
+/// The minimum material needed to resume an accepted terminal event.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FrozenOperationalEvents {
+    version: u8,
+    mode: String,
+    #[serde(default)]
+    authority: TerminalEventAuthority,
+    #[serde(default)]
+    follows_operational: bool,
+    started: Option<PreparedEventCapture>,
+    finished: PreparedEventCapture,
+}
+
+impl FrozenOperationalEvents {
+    pub(crate) async fn lock_mode(tx: &mut Transaction<'_, Any>) -> Result<(), AppError> {
+        locked_capture_mode(tx).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn freeze(
+        tx: &mut Transaction<'_, Any>,
+        started: Option<PreparedEventCapture>,
+        finished: PreparedEventCapture,
+    ) -> Result<String, AppError> {
+        Self::freeze_as(
+            tx,
+            started,
+            finished,
+            TerminalEventAuthority::Operational,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn freeze_as(
+        tx: &mut Transaction<'_, Any>,
+        started: Option<PreparedEventCapture>,
+        finished: PreparedEventCapture,
+        authority: TerminalEventAuthority,
+        follows_operational: bool,
+    ) -> Result<String, AppError> {
+        let frozen = Self {
+            version: 1,
+            authority,
+            follows_operational,
+            mode: locked_capture_mode(tx).await?,
+            started,
+            finished,
+        };
+        serde_json::to_string(&frozen)
+            .map_err(|_| AppError::storage("history_operational_event_envelope"))
+    }
+
+    pub(crate) async fn publish(
+        tx: &mut Transaction<'_, Any>,
+        envelope: &str,
+        identity: (&str, &str, &str),
+    ) -> Result<(), AppError> {
+        Self::publish_as(tx, envelope, identity, TerminalEventAuthority::Operational).await
+    }
+
+    pub(crate) fn follows_operational(envelope: &str) -> Result<bool, AppError> {
+        let frozen: Self = serde_json::from_str(envelope)
+            .map_err(|_| AppError::storage("history_operational_event_envelope"))?;
+        Ok(frozen.follows_operational)
+    }
+
+    pub(crate) async fn publish_as(
+        tx: &mut Transaction<'_, Any>,
+        envelope: &str,
+        identity: (&str, &str, &str),
+        authority: TerminalEventAuthority,
+    ) -> Result<(), AppError> {
+        let frozen: Self = serde_json::from_str(envelope)
+            .map_err(|_| AppError::storage("history_operational_event_envelope"))?;
+        let captures = match frozen.mode.as_str() {
+            "off" => false,
+            "shadow" | "clickhouse" => true,
+            _ => return Err(AppError::storage("history_operational_event_envelope")),
+        };
+        let matches = |prepared: &PreparedEventCapture, kind: &str| {
+            let draft = &prepared.draft;
+            (
+                draft.tenant_id.as_str(),
+                draft.key_id.as_str(),
+                draft.request_id.as_str(),
+            ) == identity
+                && draft.event_kind == kind
+                && (if kind == "started" || authority == TerminalEventAuthority::Operational {
+                    draft.input_tokens == 0 && draft.output_tokens == 0 && draft.cost_micros == 0
+                } else {
+                    draft.input_tokens >= 0 && draft.output_tokens >= 0 && draft.cost_micros >= 0
+                })
+                && prepared.capture.is_some() == captures
+                && if kind == "started" {
+                    draft.status_code.is_none()
+                        && draft.duration_ms.is_none()
+                        && draft.error_code.is_none()
+                } else {
+                    draft
+                        .status_code
+                        .is_some_and(|status| (200..=599).contains(&status))
+                        && draft.duration_ms.is_some_and(|duration| duration >= 0)
+                }
+        };
+        if frozen.version != 1
+            || frozen.authority != authority
+            || !matches(&frozen.finished, "finished")
+            || frozen.started.as_ref().is_some_and(|started| {
+                !matches(started, "started")
+                    || started.draft.event_at > frozen.finished.draft.event_at
+            })
+        {
+            return Err(AppError::storage("history_operational_event_envelope"));
+        }
+        let current = locked_capture_mode(tx).await?;
+        if (current == "off") == captures {
+            return Err(AppError::storage("history_event_capture_mode_changed"));
+        }
+        let event_at = frozen.finished.draft.event_at;
+        PreparedEventCapture::publish_pair_inner(
+            tx,
+            frozen.started,
+            Some(frozen.finished),
+            event_at,
+            event_at,
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// At most one admission and one terminal event can be pending on a job.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FrozenGenerationEvents {
+    version: u8,
+    captures: bool,
+    started: Option<PreparedEventCapture>,
+    finished: Option<PreparedEventCapture>,
+}
+
+impl FrozenGenerationEvents {
+    pub(crate) async fn append(
+        tx: &mut Transaction<'_, Any>,
+        previous: Option<&str>,
+        next: PreparedEventCapture,
+        identity: (&str, &str, &str),
+    ) -> Result<String, AppError> {
+        let captures = locked_capture_mode(tx).await? != "off";
+        let mut batch = match previous {
+            Some(json) => Self::decode(json, identity, captures)?,
+            None => Self {
+                version: 1,
+                captures,
+                started: None,
+                finished: None,
+            },
+        };
+        match next.draft.event_kind.as_str() {
+            "started" if previous.is_none() => batch.started = Some(next),
+            "finished" if batch.finished.is_none() => batch.finished = Some(next),
+            _ => return Err(AppError::storage("history_generation_event_order")),
+        }
+        batch.validate(identity, captures)?;
+        serde_json::to_string(&batch)
+            .map_err(|_| AppError::storage("history_generation_event_envelope"))
+    }
+
+    fn decode(json: &str, identity: (&str, &str, &str), captures: bool) -> Result<Self, AppError> {
+        let batch: Self = serde_json::from_str(json)
+            .map_err(|_| AppError::storage("history_generation_event_envelope"))?;
+        batch.validate(identity, captures)?;
+        Ok(batch)
+    }
+
+    fn validate(&self, identity: (&str, &str, &str), captures: bool) -> Result<(), AppError> {
+        if self.version != 1
+            || self.captures != captures
+            || (self.started.is_none() && self.finished.is_none())
+        {
+            return Err(AppError::storage("history_generation_event_envelope"));
+        }
+        for (prepared, kind) in [
+            (self.started.as_ref(), "started"),
+            (self.finished.as_ref(), "finished"),
+        ] {
+            let Some(prepared) = prepared else {
+                continue;
+            };
+            let event = &prepared.draft;
+            let shape = if kind == "started" {
+                event.status_code.is_none()
+                    && event.duration_ms.is_none()
+                    && event.error_code.is_none()
+                    && event.cost_micros == 0
+            } else {
+                event
+                    .status_code
+                    .is_some_and(|code| (200..=599).contains(&code))
+                    && event.duration_ms.is_some_and(|ms| ms >= 0)
+                    && event.cost_micros >= 0
+            };
+            if (
+                event.tenant_id.as_str(),
+                event.key_id.as_str(),
+                event.request_id.as_str(),
+            ) != identity
+                || event.protocol != "generation"
+                || event.event_kind != kind
+                || event.input_tokens != 0
+                || event.output_tokens != 0
+                || prepared.capture.is_some() != captures
+                || !shape
+            {
+                return Err(AppError::storage("history_generation_event_envelope"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn publish(
+        tx: &mut Transaction<'_, Any>,
+        json: &str,
+        identity: (&str, &str, &str),
+    ) -> Result<(), AppError> {
+        let captures = locked_capture_mode(tx).await? != "off";
+        let batch = Self::decode(json, identity, captures)?;
+        let first_at = batch
+            .started
+            .as_ref()
+            .map_or(0, |event| event.draft.event_at);
+        let second_at = batch
+            .finished
+            .as_ref()
+            .map_or(0, |event| event.draft.event_at);
+        PreparedEventCapture::publish_pair_inner(
+            tx,
+            batch.started,
+            batch.finished,
+            first_at,
+            second_at,
+            true,
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 impl PreparedEventCapture {
@@ -110,6 +368,17 @@ impl PreparedEventCapture {
         second: Option<Self>,
         first_now: i64,
         second_now: i64,
+    ) -> Result<(u64, u64), AppError> {
+        Self::publish_pair_inner(tx, first, second, first_now, second_now, false).await
+    }
+
+    async fn publish_pair_inner(
+        tx: &mut Transaction<'_, Any>,
+        first: Option<Self>,
+        second: Option<Self>,
+        first_now: i64,
+        second_now: i64,
+        require_capture_revision: bool,
     ) -> Result<(u64, u64), AppError> {
         if first.is_none() && second.is_none() {
             return Ok((0, 0));
@@ -139,7 +408,9 @@ impl PreparedEventCapture {
                 &prepared.draft.request_id,
             )
             .await?;
-            prepared.insert(tx, &cursor).await?;
+            prepared
+                .insert(tx, &cursor, require_capture_revision)
+                .await?;
             inserted[position] = 1;
         }
         Ok((inserted[0], inserted[1]))
@@ -148,6 +419,7 @@ impl PreparedEventCapture {
         mut self,
         tx: &mut Transaction<'_, Any>,
         cursor: &super::super::RequestEventCursor,
+        require_capture_revision: bool,
     ) -> Result<(), AppError> {
         self.draft.event_id = cursor.event_id.to_string();
         self.draft.event_at = cursor.event_at;
@@ -163,6 +435,11 @@ impl PreparedEventCapture {
         let revision: Option<i64> = sqlx::query_scalar("SELECT revision FROM request_history_export WHERE source='event' AND request_id=$1 AND created_at=$2 AND EXISTS(SELECT 1 FROM request_history_state WHERE id=1 AND mode<>'off')")
             .bind(&self.draft.event_id).bind(self.draft.event_at).fetch_optional(&mut **tx).await?;
         let Some(revision) = revision else {
+            if require_capture_revision {
+                return Err(AppError::storage(
+                    "history_operational_event_revision_missing",
+                ));
+            }
             return Ok(());
         };
         if let Some(payload) = payload.as_object_mut() {
