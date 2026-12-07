@@ -153,16 +153,19 @@ impl FrozenArchiveEvent {
             ) == identity
                 && item.capture.is_some() == captures
         };
-        let state_ok = match self.transition {
-            ArchiveEventTransition::Gap => matches!(
-                self.previous_state.as_str(),
-                "capturing" | "pending" | "uploading"
-            ),
-            ArchiveEventTransition::Bound => matches!(
-                self.previous_state.as_str(),
-                "capturing" | "uploading" | "gap"
-            ),
-        };
+        // The gateway source CAS can INSERT a missing request-side spool
+        // during receipt replay. Response bind/gap only updates known owners.
+        let state_ok = (self.side == "request" && self.previous_state == "absent")
+            || match self.transition {
+                ArchiveEventTransition::Gap => matches!(
+                    self.previous_state.as_str(),
+                    "capturing" | "pending" | "uploading"
+                ),
+                ArchiveEventTransition::Bound => matches!(
+                    self.previous_state.as_str(),
+                    "capturing" | "uploading" | "gap"
+                ),
+            };
         if self.captures != captures
             || !matches!(self.side.as_str(), "request" | "response")
             || !state_ok
