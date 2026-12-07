@@ -822,12 +822,16 @@ impl BodyCarrier {
         );
         // Register exact ownership before any remote operation: a finish whose
         // acknowledgement is lost must not orphan an object outside cleanup.
-        let owner = CarrierObjectOwner::from_identity(
-            self.staging,
-            locator.clone(),
-            length as u64,
-            digest.finalize().to_hex().to_string(),
-        )?;
+        let owner = if following.is_empty() {
+            CarrierObjectOwner::new(self.staging, locator.clone(), &bytes)?
+        } else {
+            CarrierObjectOwner::from_identity(
+                self.staging,
+                locator.clone(),
+                length as u64,
+                digest.finalize().to_hex().to_string(),
+            )?
+        };
         self.owned_objects
             .lock()
             .unwrap()

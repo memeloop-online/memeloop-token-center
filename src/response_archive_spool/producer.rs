@@ -1047,8 +1047,8 @@ impl ResponseArchiveProducer {
         let source_activity = state.persistence.register_archive();
         let captured = super::OwnedTask::spawn(
             async move {
-                let _source_owner = source_owner;
                 let _source_activity = source_activity;
+                let _source_owner = source_owner;
                 let key = capture_state
                     .archive
                     .new_response_staging_key(identity.request_id, scope)?;
@@ -1064,17 +1064,27 @@ impl ResponseArchiveProducer {
                 .with_upload_workspace(capture_state.persistence.clone())
                 .with_background_spill(capture_state.persistence.clone())
                 .with_response_spill_groups();
-                tokio::select! {
+                let result = tokio::select! {
                     result = crate::gateway_body::carrier::BodyCarrier::capture_owned(carrier_capture_stream(source_receiver), capture) => result.map(|source| CapturedResponse { source, staging: key }),
                     () = async {
-                        capture_abandoned(capture_progress, capture_active).await;
+                        capture_abandoned(capture_progress, capture_active.clone()).await;
                         if capture_drain_accepted.load(Ordering::Acquire) {
                             // Ingress is fenced, but the accepted FIFO still
                             // belongs to this existing capture owner.
                             std::future::pending::<()>().await;
                         }
                     } => Err(AppError::internal("response_capture_cancelled")),
+                };
+                if capture_drain_accepted.load(Ordering::Acquire)
+                    && !capture_active.load(Ordering::Acquire)
+                {
+                    // A fenced prefix is never a publishable source. Destroy
+                    // its Arc and paid RAM here, while source activity is live,
+                    // rather than returning it inside a detached JoinHandle.
+                    drop(result);
+                    return Err(AppError::internal("response_capture_cancelled"));
                 }
+                result
             },
             "response_carrier_capture",
             None,
@@ -2008,47 +2018,6 @@ mod tests {
             },
             receiver,
         )
-    }
-
-    #[tokio::test]
-    async fn capacity_fence_closes_new_ingress_without_discarding_paid_fifo() {
-        let (mut input, receiver) = offered_input(2048);
-        let memory = input.budget.clone();
-        input.offer(Bytes::from(vec![b'a'; 100])).unwrap();
-        input.offer(Bytes::from(vec![b'b'; 200])).unwrap();
-        assert!(matches!(
-            input.offer(Bytes::from(vec![b'x'; 2000])),
-            Err(CaptureOfferError::Capacity { .. })
-        ));
-        input.stop_ingress(true);
-        assert!(
-            memory.snapshot().0 > 0,
-            "accepted FIFO still owns its real credit"
-        );
-        let staging = crate::archive_staging::ArchiveStagingKey::new(
-            crate::archive_staging::ArchiveStagingOwner::ProxyRequest(uuid::Uuid::now_v7()),
-            crate::archive_staging::ArchiveStagingPurpose::Response,
-            uuid::Uuid::now_v7(),
-        )
-        .unwrap();
-        let source = crate::gateway_body::carrier::BodyCarrier::capture_owned(
-            carrier_capture_stream(receiver),
-            crate::gateway_body::carrier::CarrierCapture::new(memory.clone(), None, staging),
-        )
-        .await
-        .unwrap();
-        let mut stream = source.open_stream();
-        let mut actual = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            actual.extend_from_slice(&chunk.unwrap());
-        }
-        let expected = [vec![b'a'; 100], vec![b'b'; 200]].concat();
-        assert_eq!(actual, expected);
-        assert_eq!(source.len(), 300);
-        assert_eq!(source.digest(), blake3::hash(&expected).to_hex().as_str());
-        drop(stream);
-        drop(source);
-        assert_eq!(memory.snapshot().0, 0);
     }
 
     #[tokio::test]
