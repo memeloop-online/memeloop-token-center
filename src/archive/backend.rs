@@ -45,6 +45,42 @@ pub(crate) fn set_backend_defaults_for_test(config: &mut Config, cas: bool, stag
     );
 }
 
+fn build_bound_object_backend(
+    settings: &crate::config::ArchiveObjectS3Config,
+    config: &Config,
+) -> Result<super::routing::BoundObjectBackend, AppError> {
+    let identity = archive_object_backend_identity(settings)?;
+    let store = AmazonS3Builder::new()
+        .with_endpoint(&settings.endpoint)
+        .with_bucket_name(&settings.bucket)
+        .with_region(&settings.region)
+        .with_access_key_id(&settings.access_key)
+        .with_secret_access_key(&settings.secret_key)
+        .with_allow_http(settings.allow_http)
+        .with_copy_if_not_exists(S3CopyIfNotExists::Multipart)
+        .with_client_options(
+            ClientOptions::new()
+                .with_allow_http(settings.allow_http)
+                .with_connect_timeout(Duration::from_millis(
+                    config.s3_timeouts.connect_millis.into(),
+                ))
+                .with_timeout(Duration::from_millis(
+                    config.s3_timeouts.request_millis.into(),
+                )),
+        )
+        .with_retry(RetryConfig {
+            max_retries: 3,
+            retry_timeout: Duration::from_secs(10),
+            ..RetryConfig::default()
+        })
+        .build()
+        .map_err(|_| AppError::storage("archive_object_backend_configuration_invalid"))?;
+    Ok(super::routing::BoundObjectBackend {
+        store: Arc::new(store),
+        identity,
+    })
+}
+
 impl ArchiveStore {
     #[cfg(test)]
     pub(crate) fn memory_for_test() -> Self {
@@ -152,44 +188,24 @@ impl ArchiveStore {
             }
         };
 
+        let build_backend = |settings| build_bound_object_backend(settings, config);
         let bound_objects = config
             .archive_object_s3
             .as_ref()
-            .map(|settings| {
-                let identity = archive_object_backend_identity(settings)?;
-                let store = AmazonS3Builder::new()
-                    .with_endpoint(&settings.endpoint)
-                    .with_bucket_name(&settings.bucket)
-                    .with_region(&settings.region)
-                    .with_access_key_id(&settings.access_key)
-                    .with_secret_access_key(&settings.secret_key)
-                    .with_allow_http(settings.allow_http)
-                    .with_copy_if_not_exists(S3CopyIfNotExists::Multipart)
-                    .with_client_options(
-                        ClientOptions::new()
-                            .with_allow_http(settings.allow_http)
-                            .with_connect_timeout(Duration::from_millis(
-                                config.s3_timeouts.connect_millis.into(),
-                            ))
-                            .with_timeout(Duration::from_millis(
-                                config.s3_timeouts.request_millis.into(),
-                            )),
-                    )
-                    .with_retry(RetryConfig {
-                        max_retries: 3,
-                        retry_timeout: Duration::from_secs(10),
-                        ..RetryConfig::default()
-                    })
-                    .build()
-                    .map_err(|_| {
-                        AppError::storage("archive_object_backend_configuration_invalid")
-                    })?;
-                Ok::<_, AppError>(super::routing::BoundObjectBackend {
-                    store: Arc::new(store),
-                    identity,
-                })
-            })
+            .map(build_backend)
             .transpose()?;
+        let historical_objects = config
+            .archive_historical_object_s3
+            .as_ref()
+            .map(build_backend)
+            .transpose()?;
+        if let (Some(active), Some(historical)) = (&bound_objects, &historical_objects)
+            && active.identity == historical.identity
+        {
+            return Err(AppError::storage(
+                "archive_historical_backend_identity_duplicate",
+            ));
+        }
 
         let write_rules = super::routing::ArchiveWriteRules::parse(
             config.archive_response_write_rules.as_deref(),
@@ -199,6 +215,7 @@ impl ArchiveStore {
         Ok(Self {
             inner,
             bound_objects,
+            historical_objects,
             write_rules: Arc::new(write_rules),
             readiness: Arc::new(tokio::sync::Mutex::new(ReadinessCache::default())),
             readiness_path,

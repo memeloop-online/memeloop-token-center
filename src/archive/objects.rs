@@ -12,7 +12,7 @@ const DEFAULT_ARCHIVE_READ_LIMIT: usize = 16 * 1024 * 1024;
 
 impl ArchiveStore {
     pub(crate) async fn source_object_exists(&self, location: &str) -> Result<bool, AppError> {
-        let (store, path) = self.resolve(location)?;
+        let (store, path) = self.resolve_read(location)?;
         match store.head(&path).await {
             Ok(_) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
@@ -83,7 +83,7 @@ impl ArchiveStore {
             }
             return Ok(body.freeze());
         }
-        let (store, path) = self.resolve(location)?;
+        let (store, path) = self.resolve_read(location)?;
         let metadata = store.head(&path).await?;
         if metadata.size > maximum as u64 {
             return Err(AppError::storage("archive_object_exceeds_byte_read_limit"));
@@ -111,7 +111,7 @@ impl ArchiveStore {
         if location.ends_with(super::compressed::SUFFIX) {
             return self.compressed_size(location).await;
         }
-        let (store, path) = self.resolve(location)?;
+        let (store, path) = self.resolve_read(location)?;
         Ok(store.head(&path).await?.size)
     }
 }
