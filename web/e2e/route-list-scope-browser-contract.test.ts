@@ -8,6 +8,9 @@ import { createIsolatedFixtureServer as createServer } from './support/isolated-
 
 declare global { interface Window {
   routeListWrites: number;
+  dailyModelReads: Array<{ tenant: string | null; from: number; to: number; bearer: boolean; credentials?: RequestCredentials }>;
+  releaseDailyModelCounts: () => void;
+  dailyModelForbidden: boolean;
   tableScale: { count: number; kind: string; startedAt: number; pageReads: number; longTasks: number; longTaskMs: number; longestTaskMs: number };
 } }
 
@@ -225,4 +228,57 @@ test('large route and request tables retain stable actions with a viewport-sized
     await writeFile(`${artifacts}/${baseline ? 'baseline' : 'windowed'}.json`, JSON.stringify(results, null, 2));
     await browser.close(); await server.close();
   }
+});
+
+test('route model daily totals use one scoped DST-day batch, exact identities and unknown coverage', { timeout: 60_000 }, async () => {
+  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen(); const address = server.httpServer!.address(); assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ timezoneId: 'America/New_York', viewport: { width: 1440, height: 900 } });
+    await page.clock.setFixedTime(new Date('2026-03-08T16:00:00Z'));
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-list-scope.html?scale=101&daily=1`);
+    const table = page.locator('.model-route-list');
+    await page.waitForFunction(() => window.dailyModelReads.length === 1 && window.tableScale.pageReads === 2);
+    await page.waitForFunction(() => document.querySelector('.model-route-list')?.getAttribute('aria-rowcount') === '102');
+    assert.ok(await table.locator('tbody tr[data-route-id]').count() < 101, 'the complete paged directory stays windowed while stats are pending');
+    const trace = await page.evaluate(() => window.dailyModelReads[0]);
+    assert.deepEqual(trace, { tenant: 'fixture', from: Date.parse('2026-03-08T05:00:00Z'),
+      to: Date.parse('2026-03-09T04:00:00Z') - 1, bearer: false, credentials: 'same-origin' });
+    await page.evaluate(() => window.releaseDailyModelCounts());
+    const hot = table.locator('[data-route-id="00000000-0000-4000-8000-000000000063"]');
+    await hot.locator('[data-model-requests-today]').getByText('42', { exact: true }).waitFor();
+    const hotPeer = table.locator('[data-route-id="00000000-0000-4000-8000-000000000064"]');
+    assert.equal(await hotPeer.locator('[data-model-requests-today]').innerText(), '42', 'same model routes share one model count without adding it twice');
+    assert.equal(await hot.getAttribute('aria-rowindex'), '2', 'a model from the second route page ranks first');
+    assert.equal(await hotPeer.getAttribute('aria-rowindex'), '3');
+    const todayHeader = table.locator('th').filter({ has: page.getByRole('button', { name: 'Today’s model requests', exact: true }) });
+    assert.equal(await todayHeader.getAttribute('aria-sort'), 'descending');
+    for (const id of ['000000000000', '000000000001']) {
+      assert.equal(await table.locator(`[data-route-id="00000000-0000-4000-8000-${id}"] [data-model-requests-today]`).innerText(), '0', 'explicit and complete-coverage missing zero are both real zero');
+    }
+    const modelHeader = table.locator('th').filter({ has: page.getByRole('button', { name: 'Public model', exact: true }) });
+    await modelHeader.getByRole('textbox').fill('Scale model 000002');
+    await table.locator('tbody tr[data-route-id]').first().locator('[data-model-requests-today]').getByText('—', { exact: true }).waitFor();
+    await modelHeader.getByRole('textbox').fill('');
+    await modelHeader.getByRole('button').click();
+    assert.equal(await modelHeader.getAttribute('aria-sort'), 'ascending');
+    await page.getByRole('button', { name: 'Switch daily tenant', exact: true }).click();
+    await page.getByRole('status').filter({ hasText: 'Synthetic count permission denied' }).waitFor();
+    assert.equal(await page.evaluate(() => window.dailyModelReads.length), 2, 'scope switch makes a single batch, with no per-route requests');
+    assert.equal(await table.locator('[data-model-requests-today]').filter({ hasText: /^42$/ }).count(), 0, 'previous tenant counts do not survive a denied new scope');
+    await page.evaluate(() => { window.dailyModelForbidden = false; });
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+    await page.waitForFunction(() => window.dailyModelReads.length === 3);
+    await page.getByRole('status').filter({ hasText: 'Synthetic count permission denied' }).waitFor({ state: 'hidden' });
+    const firstRow = table.locator('tbody tr[data-route-id]').first();
+    assert.equal(await firstRow.locator('[data-model-requests-today]').innerText(), '—', 'unknown coverage never uses the observed subtotal or manufactures zero');
+    await firstRow.getByRole('button', { name: 'Edit', exact: true }).click();
+    await page.getByRole('region', { name: 'Edit Scale model 000000', exact: true }).waitFor();
+    await page.locator('.create-journey[data-open="true"]').getByRole('button', { name: 'Close', exact: true }).click();
+    assert.equal(await page.evaluate(() => window.routeListWrites), 0);
+    const scopes = await page.evaluate(() => window.dailyModelReads.map(read => read.tenant));
+    assert.deepEqual(scopes, ['fixture', 'fixture-b', 'fixture-b']);
+  } finally { await browser.close(); await server.close(); }
 });
