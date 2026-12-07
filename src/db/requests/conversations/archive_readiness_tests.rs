@@ -2130,6 +2130,25 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
         // before exercising the separate semantic projection boundary.
         assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
         assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+        let locators = fixture
+            .state
+            .db
+            .session_body_locators(fixture.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !locators.pending,
+            "the fault must exercise this request's completed raw publications"
+        );
+        assert!(!locators.request.starts_with("gap:"));
+        assert!(
+            locators
+                .response
+                .as_deref()
+                .is_some_and(|locator| !locator.starts_with("gap:"))
+        );
+
         let owner = fixture.claim().await;
         let result = Database::with_semantic_coverage_fault(
             fault,
@@ -2145,6 +2164,34 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
             "SELECT p.projected_at, p.lease_owner, o.leaf_node_hash FROM conversation_projection_outbox p JOIN conversation_observations o ON o.request_id=p.request_id WHERE p.request_id=$1"
         ).bind(fixture.request_id.to_string()).fetch_one(&db.pool).await.unwrap();
         assert_eq!(before.1, "semantic-coverage-v2");
+        let mut transaction = db.pool.begin().await.unwrap();
+        assert!(
+            !crate::db::archive_staging::conversation_archive_committed(
+                &mut transaction,
+                &fixture.request_id.to_string()
+            )
+            .await
+            .unwrap(),
+            "pending coverage must protect staging"
+        );
+        sqlx::query(
+            "UPDATE conversation_projection_outbox SET lease_owner=NULL WHERE request_id=$1",
+        )
+        .bind(fixture.request_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+        assert!(
+            !crate::db::archive_staging::conversation_archive_committed(
+                &mut transaction,
+                &fixture.request_id.to_string()
+            )
+            .await
+            .unwrap(),
+            "projected pending publication with NULL owner is not receipt acknowledgement"
+        );
+        transaction.rollback().await.unwrap();
+
         assert_eq!(
             db.delete_durably_retired_conversation_outbox(100, i64::MAX)
                 .await
@@ -2200,6 +2247,18 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
             "recovery must not reproject the leaf or SQL acknowledgement"
         );
         assert_eq!(after.1.as_deref(), Some("semantic-raw-retire-v1"));
+        let mut transaction = db.pool.begin().await.unwrap();
+        assert!(
+            crate::db::archive_staging::conversation_archive_committed(
+                &mut transaction,
+                &fixture.request_id.to_string()
+            )
+            .await
+            .unwrap(),
+            "actual coverage receipt ACK permits staging cleanup"
+        );
+        transaction.rollback().await.unwrap();
+
         // An unrelated global carrier receipt is deliberately unreadable as
         // ownership metadata. Logical retirement must not enumerate that
         // namespace, and must leave its bytes/cleanup responsibility untouched.
@@ -2424,6 +2483,27 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
         )
         .await;
     }
+    let skipped = Fixture::new(database_url.clone(), true).await;
+    let owner = skipped.claim().await;
+    assert!(
+        skipped
+            .state
+            .db
+            .skip_session_body_archive(owner, skipped.request_id, "missing_source")
+            .await
+            .unwrap()
+    );
+    let mut transaction = skipped.state.db.pool.begin().await.unwrap();
+    assert!(
+        !crate::db::archive_staging::conversation_archive_committed(
+            &mut transaction,
+            &skipped.request_id.to_string()
+        )
+        .await
+        .unwrap(),
+        "real skip records session_body but is not a coverage ACK"
+    );
+    transaction.rollback().await.unwrap();
 }
 
 #[tokio::test]
