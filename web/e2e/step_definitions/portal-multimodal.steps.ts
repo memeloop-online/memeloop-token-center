@@ -647,7 +647,7 @@ When('普通凭据用户通过中文亮色门户创建图片和两种视频任�
   const observation = requireMultimodalObservation(this);
   page.on('response', (response) => {
     const url = new URL(response.url());
-    if (url.origin !== new URL(baseURL).origin) return;
+    if (url.origin !== new URL(runtime.oidc?.origin ?? baseURL).origin) return;
     if (!url.pathname.startsWith('/self/v1/generations')
       && url.pathname !== '/v1/images/generations'
       && url.pathname !== '/v1/videos/generations') return;
