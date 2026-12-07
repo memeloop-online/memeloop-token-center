@@ -433,7 +433,7 @@ mod tests {
             .await
             .unwrap();
         if training {
-            state.archive = crate::archive::ArchiveStore::training_staging_memory_for_test();
+            state.archive = crate::archive::ArchiveStore::bound_staging_memory_for_test();
             state.db = state.db.clone().with_archive(state.archive.clone());
             state.persistence_db = state
                 .persistence_db

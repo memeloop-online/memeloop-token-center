@@ -30,7 +30,7 @@ async fn reclaim(database: &Database, request_id: Uuid) -> Uuid {
 
 async fn recovery_contract(database_url: &str, reference_v2: bool) {
     let archive = if reference_v2 {
-        crate::archive::ArchiveStore::training_memory_for_test()
+        crate::archive::ArchiveStore::bound_object_memory_for_test()
     } else {
         crate::archive::ArchiveStore::from_config(&crate::config::Config::for_test(
             database_url.to_owned(),
@@ -331,7 +331,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
         // An unavailable object backend must leave pending and financial state intact.
         let unavailable = database
             .clone()
-            .with_archive(crate::archive::ArchiveStore::training_memory_for_test());
+            .with_archive(crate::archive::ArchiveStore::bound_object_memory_for_test());
         let owner = reclaim(&database, request_id).await;
         assert!(
             unavailable

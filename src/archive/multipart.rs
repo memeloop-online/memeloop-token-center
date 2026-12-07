@@ -39,8 +39,10 @@ pub struct StagedArchiveObject {
 
 impl ArchiveStore {
     pub async fn start_writer(&self, location: &str) -> Result<ArchiveWriter, AppError> {
-        if location.starts_with(super::routing::PREFIX) {
-            return Err(AppError::storage("archive_training_requires_immutable_cas"));
+        if location.starts_with(super::routing::LEGACY_QUALIFIED_CAS_PREFIX) {
+            return Err(AppError::storage(
+                "archive_qualified_location_requires_immutable_cas",
+            ));
         }
         if super::path::is_any_v1_cas_location(location)
             || super::path::is_durable_root_location(location)
@@ -192,7 +194,7 @@ impl ArchiveWriter {
         if self.compressed
             || self
                 .staging_locator
-                .starts_with(super::routing::STAGING_PREFIX)
+                .starts_with(super::routing::LEGACY_STAGING_PREFIX)
         {
             return Err(AppError::storage("archive_writer_requires_staged_finish"));
         }

@@ -1,4 +1,4 @@
-use super::{routing::TrainingStore, tests::memory_store};
+use super::{routing::BoundObjectBackend, tests::memory_store};
 use bytes::Bytes;
 use object_store::{ObjectStoreExt, PutPayload, memory::InMemory, path::Path};
 use std::sync::Arc;
@@ -13,11 +13,11 @@ async fn qualified_cas_reads_preserve_backend_tenant_and_stream_integrity() {
         .await
         .unwrap();
     let training = Arc::new(InMemory::new());
-    archive.training = Some(TrainingStore {
+    archive.bound_objects = Some(BoundObjectBackend {
         store: training.clone(),
         identity: "a".repeat(64),
     });
-    archive.training_cas_writes = true;
+    archive.set_write_defaults_for_test(Some(true), None);
     let object = archive
         .put_tenant_content(tenant, Bytes::from_static(b"training body"))
         .await
@@ -97,7 +97,7 @@ async fn qualified_cas_reads_preserve_backend_tenant_and_stream_integrity() {
             .await
             .is_err()
     );
-    archive.training = None;
+    archive.bound_objects = None;
     assert!(
         archive
             .source_object_exists(&object.object_locator)
@@ -118,11 +118,11 @@ async fn qualified_cas_reads_preserve_backend_tenant_and_stream_integrity() {
 #[tokio::test]
 async fn staging_remains_legacy_after_direct_cas_write_switch() {
     let mut archive = memory_store();
-    archive.training = Some(TrainingStore {
+    archive.bound_objects = Some(BoundObjectBackend {
         store: Arc::new(InMemory::new()),
         identity: "a".repeat(64),
     });
-    archive.training_cas_writes = true;
+    archive.set_write_defaults_for_test(Some(true), None);
     let mut writer = archive.start_writer("staging/legacy-body").await.unwrap();
     writer.write(Bytes::from_static(b"staged")).await.unwrap();
     let staged = writer.finish_staged().await.unwrap();
@@ -152,7 +152,7 @@ async fn qualified_compressed_reads_and_cache_keys_keep_training_identity() {
     let mut archive = memory_store();
     let training = Arc::new(InMemory::new());
     let identity = "a".repeat(64);
-    archive.training = Some(TrainingStore {
+    archive.bound_objects = Some(BoundObjectBackend {
         store: training.clone(),
         identity: identity.clone(),
     });
@@ -203,7 +203,7 @@ async fn qualified_compressed_reads_and_cache_keys_keep_training_identity() {
         .await
         .unwrap();
     assert!(key.ends_with(&format!("/training-{identity}")));
-    archive.training.as_mut().unwrap().identity = "b".repeat(64);
+    archive.bound_objects.as_mut().unwrap().identity = "b".repeat(64);
     assert!(archive.head_size(&object.object_locator).await.is_err());
 }
 
@@ -212,7 +212,7 @@ async fn qualified_compressed_reads_and_cache_keys_keep_training_identity() {
 async fn training_cas_real_s3_configuration_and_reader() {
     let mut config = crate::config::Config::for_test("sqlite::memory:".to_owned());
     let required = |name| std::env::var(name).expect("RustFS fixture configuration");
-    config.training_s3 = Some(crate::config::TrainingS3Config {
+    config.archive_object_s3 = Some(crate::config::ArchiveObjectS3Config {
         endpoint: required("MTC_RUSTFS_TEST_ENDPOINT"),
         bucket: required("MTC_RUSTFS_TEST_BUCKET"),
         region: "us-east-1".to_owned(),
@@ -220,7 +220,7 @@ async fn training_cas_real_s3_configuration_and_reader() {
         secret_key: required("MTC_RUSTFS_TEST_SECRET_KEY"),
         allow_http: true,
     });
-    config.training_cas_writes = true;
+    crate::archive::set_backend_defaults_for_test(&mut config, true, false);
     let archive = super::ArchiveStore::from_config(&config).await.unwrap();
     let tenant = Uuid::now_v7();
     let bytes = Bytes::from_static(b"training fixture plaintext");
@@ -240,7 +240,7 @@ async fn training_cas_real_s3_configuration_and_reader() {
     // Exercise actual S3 multipart and copy-if-not-exists on the configured
     // training backend; staged ownership remains fixed if defaults change.
     let mut staged_config = config.clone();
-    staged_config.training_staging_writes = true;
+    crate::archive::set_backend_defaults_for_test(&mut staged_config, true, true);
     let staged_archive = super::ArchiveStore::from_config(&staged_config)
         .await
         .unwrap();
@@ -273,11 +273,13 @@ async fn training_cas_real_s3_configuration_and_reader() {
     );
     let mut changed = config.clone();
     changed
-        .training_s3
+        .archive_object_s3
         .as_mut()
         .unwrap()
         .bucket
         .push_str("-changed");
+    assert!(super::ArchiveStore::from_config(&changed).await.is_err());
+    changed.archive_response_write_rules = None;
     let wrong = super::ArchiveStore::from_config(&changed).await.unwrap();
     assert!(wrong.head_size(&reference.object_locator).await.is_err());
 }
@@ -285,14 +287,20 @@ async fn training_cas_real_s3_configuration_and_reader() {
 #[tokio::test]
 async fn typed_staging_keeps_durable_backend_through_writer_promotion_and_cleanup() {
     use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
-    let mut archive = super::ArchiveStore::training_staging_memory_for_test();
+    let mut archive = super::ArchiveStore::bound_staging_memory_for_test();
     let bare = ArchiveStagingKey::new(
         ArchiveStagingOwner::ProxyRequest(Uuid::now_v7()),
         ArchiveStagingPurpose::Request,
         Uuid::now_v7(),
     )
     .unwrap();
+    // A persisted NULL identity remains primary even when fresh writes are bound.
+    let historical = archive.validate_staging_key(bare).unwrap();
+    assert!(historical.backend_identity.is_none());
+    let (backend, _) = archive.resolve(&historical.canonical_prefix()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(backend, &archive.inner));
     let key = archive.select_staging_key(bare).unwrap();
+    assert!(key.backend_identity.is_some());
     let location = format!("{}/body", key.canonical_prefix());
     let legacy = format!("{}/body", bare.canonical_prefix());
     archive
@@ -301,8 +309,8 @@ async fn typed_staging_keeps_durable_backend_through_writer_promotion_and_cleanu
         .unwrap();
     let mut writer = archive.start_compressed_writer(&location).await.unwrap();
     // Switching defaults after multipart creation cannot move its object.
-    archive.training_staging_writes = false;
-    archive.training_cas_writes = false;
+    archive.set_write_defaults_for_test(None, Some(false));
+    archive.set_write_defaults_for_test(Some(false), None);
     writer
         .write(Bytes::from_static(b"training staged plaintext"))
         .await
@@ -340,7 +348,7 @@ async fn typed_staging_keeps_durable_backend_through_writer_promotion_and_cleanu
         .unwrap();
     archive.delete_archive_staging_segment(bare).await.unwrap();
     assert_eq!(archive.get(&location).await.unwrap(), "training twin");
-    archive.training = None;
+    archive.bound_objects = None;
     assert!(archive.get(&location).await.is_err());
     assert!(archive.delete_archive_staging_segment(key).await.is_err());
 }
@@ -348,7 +356,7 @@ async fn typed_staging_keeps_durable_backend_through_writer_promotion_and_cleanu
 #[tokio::test]
 async fn staging_identity_and_typed_segments_are_fail_closed() {
     use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
-    let archive = super::ArchiveStore::training_staging_memory_for_test();
+    let archive = super::ArchiveStore::bound_staging_memory_for_test();
     let key = ArchiveStagingKey::new(
         ArchiveStagingOwner::GenerationJob(Uuid::now_v7()),
         ArchiveStagingPurpose::Assets,
@@ -391,11 +399,11 @@ async fn streamed_legacy_body_uses_current_metadata_backend_and_survives_switchb
         .put("legacy/response.json", response_bytes.clone())
         .await
         .unwrap();
-    archive.training = Some(TrainingStore {
+    archive.bound_objects = Some(BoundObjectBackend {
         store: Arc::new(InMemory::new()),
         identity: "c".repeat(64),
     });
-    archive.training_cas_writes = true;
+    archive.set_write_defaults_for_test(Some(true), None);
     let prepared = archive
         .prepare_session_body_streamed(
             tenant,
@@ -448,7 +456,7 @@ async fn streamed_legacy_body_uses_current_metadata_backend_and_survives_switchb
             .iter()
             .any(|d| d.contains("partial legacy answer"))
     );
-    archive.training_cas_writes = false;
+    archive.set_write_defaults_for_test(Some(false), None);
     let existing = archive
         .get_semantic_manifest_streamed(tenant, &prepared.publication.manifest)
         .await

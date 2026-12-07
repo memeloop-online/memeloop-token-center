@@ -164,7 +164,7 @@ async fn original_stream_capture_uses_selected_backend_without_legacy_body_copy(
     for training in [false, true] {
         let (_directory, mut state, pool, identity) = fixture().await;
         if training {
-            state.archive = crate::archive::ArchiveStore::training_staging_memory_for_test();
+            state.archive = crate::archive::ArchiveStore::bound_staging_memory_for_test();
             state.db = state.db.clone().with_archive(state.archive.clone());
             state.persistence_db = state
                 .persistence_db

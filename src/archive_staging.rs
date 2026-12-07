@@ -134,7 +134,7 @@ impl ArchiveStagingKey {
             self.attempt_id
         );
         match self.backend_identity_text() {
-            Some(identity) => format!("stores/staging/{identity}/{key}"),
+            Some(identity) => format!("{LEGACY_STAGING_PREFIX}{identity}/{key}"),
             None => key,
         }
     }
@@ -583,3 +583,6 @@ mod tests {
         assert_eq!(cleanup_backoff_millis(63), 6 * 60 * 60 * 1_000);
     }
 }
+
+// The marker for backend-qualified staging locators already stored on disk.
+pub(crate) const LEGACY_STAGING_PREFIX: &str = "stores/staging/";
