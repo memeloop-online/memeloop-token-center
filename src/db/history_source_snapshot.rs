@@ -833,27 +833,12 @@ mod tests {
     #[ignore = "existing CI supplies the real PostgreSQL service"]
     async fn request_history_real_services_acceptance_source_snapshot_barrier_order() {
         let postgres = std::env::var("MTC_TEST_POSTGRES_URL").expect("PostgreSQL acceptance URL");
-        let admin = sqlx::PgPool::connect(&postgres).await.unwrap();
-        let schema = format!("history_snapshot_{}", Uuid::now_v7().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let mut isolated = url::Url::parse(&postgres).unwrap();
-        isolated
-            .query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
-        let database = Database::connect_with_max(isolated.as_str(), 1)
-            .await
-            .unwrap();
+        let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+        let database = Database::connect_with_max(fixture.url(), 1).await.unwrap();
         database.migrate().await.unwrap();
         database.history_start().await.unwrap();
-        let source = Database::connect_with_max(isolated.as_str(), 1)
-            .await
-            .unwrap();
-        let writer = Database::connect_with_max(isolated.as_str(), 1)
-            .await
-            .unwrap();
+        let source = Database::connect_with_max(fixture.url(), 1).await.unwrap();
+        let writer = Database::connect_with_max(fixture.url(), 1).await.unwrap();
         // Deterministically race the successful horizon preflight with a new
         // activation epoch before either source barrier is acquired.
         let rejected = database
@@ -939,10 +924,6 @@ mod tests {
         source.pool.close().await;
         writer.pool.close().await;
         database.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
+        fixture.cleanup().await;
     }
 }

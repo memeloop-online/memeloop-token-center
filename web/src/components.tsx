@@ -1,4 +1,7 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { WindowedTableBody } from './tables/WindowedTableBody';
+import { TableColumnHeader } from './tables/TableColumnHeader';
+import { useTableRows, type TableColumn } from './tables/useTableRows';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Popover, PopoverSurface, PopoverTrigger, PortalMountNodeProvider } from '@fluentui/react-components';
 import { CopyButton } from './CopyButton.js';
 import type { RequestView, StatsBucket } from './types.js';
@@ -298,6 +301,8 @@ export function RequestDiagnostics({
   </div>;
 }
 
+const requestTableKey = (request: RequestView) => request.request_id;
+
 export function RequestTable({
   requests,
   onSelect,
@@ -314,18 +319,31 @@ export function RequestTable({
   upstreamNames?: ReadonlyMap<string, string>;
 }) {
   const { locale, t } = useI18n();
-  if (!requests.length) return <div className="empty">{t('common.noRequests')}</div>;
   const showsSession = requests.some((request) => request.session_context !== undefined);
+  const columns = useMemo<TableColumn<RequestView>[]>(() => [
+    { id: 'receivedAt', label: t('request.receivedAt'), value: request => request.created_at, search: request => new Date(request.created_at).toLocaleString(locale) },
+    { id: 'credential', label: t('self.credential'), value: request => { const value = requestCredentialLabel(request, credentialAlias); return 'label' in value ? value.label : t(value.key); } },
+    { id: 'model', label: t('request.model'), value: request => request.model },
+    { id: 'tokens', label: t('request.tokens'), value: request => requestUsageIsActual(request) ? request.input_tokens + request.output_tokens : null },
+    { id: 'cost', label: t('request.cost'), value: request => requestIsPending(request) || requestCostCopy(request, locale).unknown ? null : Number(requestDisplayedCost(request)) },
+    ...(showsSession ? [{ id: 'session', label: t('request.session'), value: (request: RequestView) => request.session_context?.association === 'confirmed' ? request.session_context.session_name?.trim() || unnamedSessionName(t, locale, request.created_at, request.credential_identity ? credentialDisplayName(request.credential_identity.key_alias, t) : undefined) : t('sessions.unlinkedRequests') }] : []),
+    { id: 'status', label: t('request.status'), value: request => request.status_code },
+    { id: 'duration', label: t('request.duration'), value: request => request.duration_ms },
+    { id: 'tps', label: 'TPS', value: request => generationRequestOutputTps(request) },
+  ], [t, locale, credentialAlias, showsSession]);
+  const table = useTableRows(requests, columns, requestTableKey, locale);
+  if (!requests.length) return <div className="empty">{t('common.noRequests')}</div>;
+
   const copy = {
     tpsHint: `${t('request.generationTpsHint')} ${t('request.averageTpsHint')}`,
     pendingUsage: t('request.pendingUsage'),
   };
   return (
-    <div className="table-scroll request-table-scroll" role="region" aria-label={t('request.table')} tabIndex={0}>
+    <div className="table-scroll request-table-scroll windowed-table-scroll" role="region" aria-label={t('request.table')} tabIndex={0}>
       <table className="request-table">
-        <thead><tr><th>{t('request.receivedAt')}</th><th>{t('self.credential')}</th><th>{t('request.model')}</th><th>{t('request.tokens')}</th><th>{t('request.cost')}</th>{showsSession && <th>{t('request.session')}</th>}<th>{t('request.status')}</th><th>{t('request.duration')}</th><th><DetailTooltip content={copy.tpsHint}><span tabIndex={0}>TPS</span></DetailTooltip></th>{onSelect && <th><span className="visually-hidden">{t('request.actions')}</span></th>}</tr></thead>
-        <tbody>
-          {requests.map((request) => {
+        <thead><tr>{columns.map(column => <TableColumnHeader key={column.id} column={column} table={table} hint={column.id === 'tps' ? copy.tpsHint : undefined} />)}{onSelect && <th><span className="visually-hidden">{t('request.actions')}</span></th>}</tr></thead>
+        <WindowedTableBody rows={table.values} rowKey={requestTableKey} columnCount={columns.length + Number(Boolean(onSelect))}>
+          {(request) => {
             const context = request.session_context;
             const sessionCredential = request.credential_identity ? credentialDisplayName(request.credential_identity.key_alias, t) : undefined;
             const sessionLabel = context?.association === 'confirmed'
@@ -376,9 +394,10 @@ export function RequestTable({
               <td className="request-tps-cell" data-label="TPS"><RequestOutputRate request={request} /></td>
               {onSelect && <td className="request-actions-cell"><button className="secondary table-action" type="button" onClick={() => onSelect(request)} aria-label={t('request.openDetail', { model: request.model })}>{t('request.inspect')}</button></td>}
             </tr>
-          })}
-        </tbody>
+          }}
+        </WindowedTableBody>
       </table>
+      {!table.values.length && <div className="empty" role="status">{t('common.noRequests')}</div>}
     </div>
   );
 }
