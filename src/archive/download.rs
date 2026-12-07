@@ -25,7 +25,7 @@ impl ArchiveStore {
         if location.ends_with(super::compressed::SUFFIX) {
             return self.compressed_stream(location, range).await;
         }
-        let (store, path) = self.resolve(location)?;
+        let (store, path) = self.resolve_read(location)?;
         let requested_range = range.clone();
         let result = store
             .get_opts(

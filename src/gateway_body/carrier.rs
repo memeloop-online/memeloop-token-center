@@ -43,6 +43,7 @@ pub(crate) struct CarrierCapture {
     parent: Option<Arc<BodyCarrier>>,
     background_spill: Option<Arc<crate::api::proxy::persistence::Persistence>>,
     capture_json: Option<Box<super::capture_json::CaptureJson>>,
+    response_spill_groups: bool,
 }
 
 impl CarrierCapture {
@@ -59,6 +60,7 @@ impl CarrierCapture {
             parent: None,
             background_spill: None,
             capture_json: None,
+            response_spill_groups: false,
         }
     }
 
@@ -74,6 +76,11 @@ impl CarrierCapture {
             .as_ref()
             .filter(|_| self.memory.snapshot().3 != 0)
             .map(|_| persistence);
+        self
+    }
+
+    pub(crate) fn with_response_spill_groups(mut self) -> Self {
+        self.response_spill_groups = true;
         self
     }
 
@@ -104,6 +111,7 @@ impl CarrierCapture {
             parent: Some(source.clone()),
             background_spill: None,
             capture_json: None,
+            response_spill_groups: false,
         }
     }
 }
@@ -334,6 +342,7 @@ impl BodyCarrier {
     /// gone; unknown multipart results must never be passed to this constructor.
     pub(crate) fn from_owned_staged(
         reference: StagedArchiveObject,
+        staging: ArchiveStagingKey,
         capture: CarrierCapture,
         owner: Arc<dyn Send + Sync>,
     ) -> Result<Arc<Self>, AppError> {
@@ -341,7 +350,7 @@ impl BodyCarrier {
             .archive
             .as_ref()
             .ok_or_else(|| AppError::internal("carrier_staged_archive_missing"))?;
-        let staging = archive.select_staging_key(capture.staging)?;
+        let staging = archive.validate_staging_key(staging)?;
         let prefix = format!("{}/", staging.canonical_prefix());
         if !reference.object_locator.starts_with(&prefix)
             || reference.blake3_digest.len() != 64
@@ -394,6 +403,7 @@ impl BodyCarrier {
         S: Stream<Item = Result<(Bytes, Option<OwnedSemaphorePermit>), E>> + Send,
         E: Display,
     {
+        let response_spill_groups = capture.response_spill_groups;
         let background_spill = capture.background_spill;
         let mut capture_json = capture.capture_json;
         let parent = capture.parent;
@@ -426,6 +436,7 @@ impl BodyCarrier {
         let mut hash = blake3::Hasher::new();
         let mut pending_spill: Option<CaptureSpill> = None;
         let mut spill_error = None;
+        let mut pressure = false;
         futures_util::pin_mut!(input);
         loop {
             let next = if let Some(spill) = pending_spill.as_mut() {
@@ -436,6 +447,18 @@ impl BodyCarrier {
                             Err(error) => { spill::observe_failure(&error); spill_error = Some(error); }
                         }
                         pending_spill.take();
+                        // ACK has actually released paid backing. Continue the
+                        // existing owner over paid backlog without waiting for
+                        // another foreground frame to wake capture.
+                        if response_spill_groups && pressure && spill_error.is_none()
+                            && let Some(persistence) = &background_spill
+                        {
+                            match source.prepare_spill(None, true, response_spill_groups) {
+                                Ok(Some(attempt)) => pending_spill = Some(CaptureSpill::start(attempt, persistence)),
+                                Ok(None) => pressure = false,
+                                Err(error) => { spill::observe_failure(&error); spill_error = Some(error); }
+                            }
+                        }
                         continue;
                     }
                     chunk = input.next() => chunk,
@@ -479,6 +502,7 @@ impl BodyCarrier {
                     }
                 }
                 let needs_spill = retained.is_none();
+                pressure |= needs_spill;
                 let length = chunk.len();
                 let bytes = source.leased_bytes(chunk, credit, retained);
                 source
@@ -493,7 +517,7 @@ impl BodyCarrier {
                     // The accepted allocation already owns its ingress credit.
                     // Submit one existing spill without waiting for its PUT ACK;
                     // later input and EOF keep the same source responsibility.
-                    match source.prepare_offload_for_pressure(None, true).await {
+                    match source.prepare_spill(None, true, response_spill_groups) {
                         Ok(Some(attempt)) => {
                             pending_spill = Some(CaptureSpill::start(attempt, persistence));
                         }
@@ -593,6 +617,16 @@ impl BodyCarrier {
                     .push(Arc::new(Mutex::new(Segment::Ram(bytes))));
             }
         }
+        // No reader can see a partially attached group. Under the same ledger
+        // lock as ACK attachment, freeze any still-running group to cleanup-only.
+        // Its real PUT continues; EOF keeps the original RAM without joining I/O.
+        if let Some(spill) = &pending_spill {
+            let _ledger = source.owned_objects.lock().unwrap();
+            spill.freeze_group_attachment();
+        }
+        source.segments.retain(
+            |slot| !matches!(&*slot.lock().unwrap(), Segment::Ram(bytes) if bytes.is_empty()),
+        );
         spill_observation.completed = true;
         source.digest = hash.finalize().to_hex().to_string();
         if let Some(observer) = capture_json {
@@ -682,13 +716,14 @@ impl BodyCarrier {
         &self,
         prepaid: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
     ) -> Result<Option<PreparedSpill>, AppError> {
-        self.prepare_offload_for_pressure(prepaid, false).await
+        self.prepare_spill(prepaid, false, false)
     }
 
-    async fn prepare_offload_for_pressure(
+    fn prepare_spill(
         &self,
         mut prepaid: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
         prefer_largest: bool,
+        capture_only: bool,
     ) -> Result<Option<PreparedSpill>, AppError> {
         let _owner = match self.offload.clone().try_lock_owned() {
             Ok(owner) => owner,
@@ -713,7 +748,11 @@ impl BodyCarrier {
                 }
                 _ => None,
             });
-        let selected = if prefer_largest {
+        let selected = if capture_only {
+            // Start at the earliest paid single-PUT slot so a tail of small
+            // adjacent frames can share one ACK, rather than issuing tiny PUTs.
+            candidates.max_by_key(|(index, _, single_put)| (*single_put, std::cmp::Reverse(*index)))
+        } else if prefer_largest {
             // Replacing one larger paid allocation frees useful ingress credit
             // without copying or reordering the original segment sequence.
             candidates.max_by_key(|(_, length, single_put)| (*single_put, *length))
@@ -726,6 +765,25 @@ impl BodyCarrier {
         let Segment::Ram(bytes) = self.segments[index].lock().unwrap().clone() else {
             unreachable!()
         };
+        let mut following = Vec::new();
+        let mut length = bytes.len();
+        let mut digest = blake3::Hasher::new();
+        digest.update(&bytes);
+        if capture_only && !spill::needs_multipart(&bytes) {
+            for slot in &self.segments[index + 1..] {
+                let Segment::Ram(next) = slot.lock().unwrap().clone() else {
+                    break;
+                };
+                if next.is_empty()
+                    || next.len() > crate::archive::ARCHIVE_MULTIPART_PART_BYTES - length
+                {
+                    break;
+                }
+                length += next.len();
+                digest.update(&next);
+                following.push((slot.clone(), next));
+            }
+        }
         // Reclassify the current generation under the spill lock. A waiter
         // may have acquired a multipart envelope for a previous segment.
         let transport = if spill::needs_multipart(&bytes) {
@@ -755,7 +813,16 @@ impl BodyCarrier {
         );
         // Register exact ownership before any remote operation: a finish whose
         // acknowledgement is lost must not orphan an object outside cleanup.
-        let owner = CarrierObjectOwner::new(self.staging, locator.clone(), &bytes)?;
+        let owner = if following.is_empty() {
+            CarrierObjectOwner::new(self.staging, locator.clone(), &bytes)?
+        } else {
+            CarrierObjectOwner::from_identity(
+                self.staging,
+                locator.clone(),
+                length as u64,
+                digest.finalize().to_hex().to_string(),
+            )?
+        };
         self.owned_objects
             .lock()
             .unwrap()
@@ -765,6 +832,8 @@ impl BodyCarrier {
             slot: self.segments[index].clone(),
             owned_objects: Arc::downgrade(&self.owned_objects),
             bytes,
+            following,
+            attach_allowed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             owner,
             locator,
             transport,

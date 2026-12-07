@@ -50,8 +50,7 @@ fn retry_after(headers: &HeaderMap, now: i64) -> Option<i64> {
     }
 }
 
-fn classify(headers: &HeaderMap, body: Option<&[u8]>, now: i64) -> UpstreamFailureKind {
-    let evidence = quota_evidence(headers, body, now);
+fn quota_failure_kind(evidence: &SupplierQuotaEvidence) -> UpstreamFailureKind {
     match (evidence.exhausted, evidence.reset_at) {
         (false, None) => UpstreamFailureKind::RateLimited,
         (exhausted, deadline) => UpstreamFailureKind::RateLimitedUntil {
@@ -581,7 +580,7 @@ async fn inspect_supplier_rejection(
     let kind = if forbidden && !evidence.exhausted && !concurrency_rejected {
         UpstreamFailureKind::Authentication
     } else {
-        classify(&parts.headers, complete.then_some(body.as_slice()), now)
+        quota_failure_kind(&evidence)
     };
     let response = UpstreamResponse::Prefetched {
         status: parts.status,
@@ -1119,7 +1118,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                classify(&headers, Some(body.as_bytes()), NOW),
+                quota_failure_kind(&quota_evidence(&headers, Some(body.as_bytes()), NOW)),
                 UpstreamFailureKind::RateLimitedUntil {
                     exhausted: true,
                     until: NOW + seconds * 1000
@@ -1133,14 +1132,14 @@ mod tests {
             "not json",
         ] {
             assert_eq!(
-                classify(&headers, Some(body.as_bytes()), NOW),
+                quota_failure_kind(&quota_evidence(&headers, Some(body.as_bytes()), NOW)),
                 UpstreamFailureKind::RateLimited
             );
         }
         let mut headers = HeaderMap::new();
         headers.insert(header::RETRY_AFTER, HeaderValue::from_static("999999999"));
         assert_eq!(
-            classify(&headers, None, NOW),
+            quota_failure_kind(&quota_evidence(&headers, None, NOW)),
             UpstreamFailureKind::RateLimitedUntil {
                 exhausted: false,
                 until: NOW + 999999999000
@@ -1148,7 +1147,7 @@ mod tests {
         );
         headers.insert(header::RETRY_AFTER, HeaderValue::from_static("-1"));
         assert_eq!(
-            classify(&headers, None, NOW),
+            quota_failure_kind(&quota_evidence(&headers, None, NOW)),
             UpstreamFailureKind::RateLimited
         );
         headers.insert(
@@ -1156,7 +1155,7 @@ mod tests {
             HeaderValue::from_static("Tue, 14 Nov 2023 23:13:20 GMT"),
         );
         assert_eq!(
-            classify(&headers, None, NOW),
+            quota_failure_kind(&quota_evidence(&headers, None, NOW)),
             UpstreamFailureKind::RateLimitedUntil {
                 exhausted: false,
                 until: NOW + 3_600_000
@@ -1164,7 +1163,7 @@ mod tests {
         );
         headers.append(header::RETRY_AFTER, HeaderValue::from_static("1"));
         assert_eq!(
-            classify(&headers, None, NOW),
+            quota_failure_kind(&quota_evidence(&headers, None, NOW)),
             UpstreamFailureKind::RateLimited
         );
     }

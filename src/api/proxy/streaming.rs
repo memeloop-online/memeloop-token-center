@@ -17,6 +17,16 @@ use lifecycle::{
 };
 use terminal_delivery::{ResponsesTerminalDelivery, TerminalEof};
 
+fn live_sse_parser_bytes(
+    sanitizer: Option<&crate::api::sse::ResponsesStreamingSanitizer>,
+    capture: Option<&ResponsesSseCapture>,
+    terminal_frames: &delivery::TerminalFrames,
+) -> usize {
+    sanitizer.map_or(0, |state| state.retained_capacity())
+        + capture.map_or(0, |state| state.retained_framing_capacity())
+        + terminal_frames.metadata_capacity()
+}
+
 enum DownstreamAwarePoll<T> {
     Upstream { value: T, downstream_closed: bool },
     DownstreamClosed,
@@ -284,13 +294,11 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             let mut progress_heartbeat_deadline = None;
             loop {
                 if let Some(budget) = _sse_streaming_memory.as_ref() {
-                    let retained = responses_streaming_sanitizer
-                        .as_ref()
-                        .map_or(0, |state| state.retained_capacity())
-                        + sse_capture
-                            .as_ref()
-                            .map_or(0, |state| state.retained_framing_capacity())
-                        + terminal_frames.metadata_capacity();
+                    let retained = live_sse_parser_bytes(
+                        responses_streaming_sanitizer.as_ref(),
+                        sse_capture.as_ref(),
+                        &terminal_frames,
+                    );
                     if !budget.reconcile_retained(retained) {
                         output_capacity_rejection = Some("stream_reconcile");
                         transport_error = Some("upstream_response_memory_capacity");
@@ -490,7 +498,25 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                             // channel backpressure own the live working set.
                             if let Some(sanitizer) = responses_streaming_sanitizer.as_mut() {
                                 match sanitizer.push(&raw_chunk) {
-                                    Ok(chunk) => chunk,
+                                    Ok(chunk) => {
+                                        // The sanitized backing carries its own credit.
+                                        // All other first-pass scratch has been dropped. Do not keep that
+                                        // parse's scratch charged during the second parse.
+                                        if let Some(budget) = _sse_streaming_memory.as_ref()
+                                            && !budget.reconcile_retained(
+                                                live_sse_parser_bytes(
+                                                    Some(&*sanitizer),
+                                                    sse_capture.as_ref(),
+                                                    &terminal_frames,
+                                                ),
+                                            )
+                                        {
+                                            output_capacity_rejection = Some("sanitizer_handoff");
+                                            transport_error = Some("upstream_response_memory_capacity");
+                                            break;
+                                        }
+                                        chunk
+                                    }
                                     Err(error_code) => {
                                         // `error_code` is a fixed parser
                                         // classification, never an upstream
@@ -577,6 +603,12 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                         ) {
                             Ok(delivery) => delivery,
                             Err(rejection) => {
+                                tracing::warn!(
+                                    %request_id,
+                                    %upstream_account_id,
+                                    stage = rejection.error_code(),
+                                    "Responses upstream stream rejected by delivery capture"
+                                );
                                 transport_error = Some(transport_error_with_downstream_precedence(
                                     downstream_closed_observed || body_sender.is_closed(),
                                     rejection.error_code(),

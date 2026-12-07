@@ -272,6 +272,11 @@ impl ResponsesStreamingSanitizer {
                 return Err(rejection.code);
             }
         }
+        if let Some(budget) = self.framer.allocation_budget() {
+            return budget
+                .transfer_output(output)
+                .ok_or("upstream_response_memory_capacity");
+        }
         Ok(Bytes::from(output))
     }
 

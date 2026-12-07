@@ -146,7 +146,10 @@ impl ArchiveStore {
         let compressed = staged.object_locator.ends_with(super::compressed::SUFFIX);
         let key = path::tenant_cas_location(tenant_id, &staged.blake3_digest, compressed)?;
         let locator = match super::routing::split_staging(&staged.object_locator)? {
-            Some((identity, _)) => format!("{}{identity}/{key}", super::routing::PREFIX),
+            Some((identity, _)) => format!(
+                "{}{identity}/{key}",
+                super::routing::LEGACY_QUALIFIED_CAS_PREFIX
+            ),
             None => key,
         };
         Ok(CasArchiveObject {
@@ -163,7 +166,7 @@ impl ArchiveStore {
         locator: &str,
         object: &CasArchiveObject,
     ) -> Result<bool, AppError> {
-        let (store, path) = self.resolve(locator)?;
+        let (store, path) = self.resolve_read(locator)?;
         let before = store.head(&path).await?;
         if before.e_tag.is_none() && before.version.is_none() {
             return Ok(false);
