@@ -199,11 +199,18 @@ async fn postgres_oauth_auto_recovery_uses_existing_pool_while_primary_is_exhaus
 #[tokio::test]
 #[ignore = "requires a dedicated CI PostgreSQL service"]
 async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
+    for budget in [2, 3] {
+        assert_oauth_batch_uses_auxiliary_budget(budget).await;
+    }
+}
+
+async fn assert_oauth_batch_uses_auxiliary_budget(budget: u32) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
     let isolated = PostgresTestDatabase::create(&url).await;
     let server = MockServer::start().await;
     let mut config = Config::for_test(isolated.url().into());
+    config.database_aux_pool_max_connections = budget;
     config.pricing_models_dev_url = format!("{}/prices", server.uri());
     config.pricing_litellm_url = config.pricing_models_dev_url.clone();
     config.pricing_openrouter_url = config.pricing_models_dev_url.clone();
@@ -225,7 +232,7 @@ async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
     let mut gates = Vec::new();
     let mut endpoints = Vec::new();
     let mut exchanges = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..budget {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         endpoints.push(format!("http://{}/refresh", listener.local_addr().unwrap()));
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -274,23 +281,20 @@ async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
         .mount(&server)
         .await;
     let mut ids = Vec::new();
-    for (name, expiry, endpoint) in [
-        ("slow", 1, endpoints[0].clone()),
-        ("second", 2, endpoints[1].clone()),
-        ("replacement", 3, format!("{}/fast", server.uri())),
-    ] {
+    endpoints.push(format!("{}/fast", server.uri()));
+    for (index, endpoint) in endpoints.into_iter().enumerate() {
         let account = state
             .db
             .create_upstream_account(
                 CreateUpstreamAccountInput {
                     tenant_external_id: "oauth-fairness".into(),
-                    name: name.into(),
+                    name: format!("budget-{budget}-account-{index}"),
                     driver: "http-json".into(),
                     config: json!({"base_url":server.uri()}),
                     credential: UpstreamCredential::OAuth {
                         access_token: "synthetic-old".into(),
                         refresh_token: Some("synthetic-refresh".into()),
-                        expires_at: Some(expiry),
+                        expires_at: Some(index as i64 + 1),
                         header: "authorization".into(),
                         prefix: "Bearer ".into(),
                         adapter_state: None,
@@ -313,18 +317,25 @@ async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
         refresh_oauth_batch(&worker, &shutdown, &BlockingTasks::new()).await
     }));
     tasks.0.push(batch.abort_handle());
-    let (second_entered, second_release) = gates.pop().unwrap();
-    let (first_entered, first_release) = gates.pop().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), first_entered)
-        .await
-        .unwrap()
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), second_entered)
-        .await
-        .unwrap()
-        .unwrap();
-    // Both slots are held by real supplier responses. A third request must not
-    // start until a slot is released; the old page-sized execution fails here.
+    let mut releases = Vec::new();
+    for (entered, release) in gates {
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("every configured slot must reach the supplier")
+            .unwrap();
+        releases.push(release);
+    }
+    // All slots wait on real supplier responses, after their claim transactions
+    // committed. The same auxiliary pool must remain available to other work.
+    let value: i32 = tokio::time::timeout(
+        Duration::from_secs(2),
+        sqlx::query_scalar("SELECT 1").fetch_one(&state.routing_persistence_db.pool),
+    )
+    .await
+    .expect("supplier waits must not hold auxiliary pool connections")
+    .unwrap();
+    assert_eq!(value, 1);
+    // The next account cannot start until one of the occupied slots is released.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         !server
@@ -334,14 +345,17 @@ async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
             .iter()
             .any(|r| r.url.path() == "/fast")
     );
-    assert_eq!(active.load(Ordering::SeqCst), 2);
-    assert_eq!(peak.load(Ordering::SeqCst), 2);
-    second_release.send(()).unwrap();
+    assert_eq!(active.load(Ordering::SeqCst), budget as usize);
+    assert_eq!(peak.load(Ordering::SeqCst), budget as usize);
+    releases.pop().unwrap().send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let account = state
                 .routing_persistence_db
-                .upstream_account_with_credential(ids[2], state.config.key_pepper.as_bytes())
+                .upstream_account_with_credential(
+                    ids[budget as usize],
+                    state.config.key_pepper.as_bytes(),
+                )
                 .await
                 .unwrap()
                 .0;
@@ -361,7 +375,9 @@ async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
         .0
         .credential_generation;
     assert_eq!(slow_generation, 1);
-    first_release.send(()).unwrap();
+    for release in releases {
+        release.send(()).unwrap();
+    }
     tokio::time::timeout(Duration::from_secs(10), batch)
         .await
         .unwrap()
@@ -370,18 +386,29 @@ async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
     for exchange in exchanges {
         exchange.await.unwrap();
     }
-    assert_eq!(peak.load(Ordering::SeqCst), 2);
-    for id in ids {
+    assert_eq!(peak.load(Ordering::SeqCst), budget as usize);
+    for id in &ids {
         assert_eq!(
             state
                 .routing_persistence_db
-                .upstream_account_with_credential(id, state.config.key_pepper.as_bytes())
+                .upstream_account_with_credential(*id, state.config.key_pepper.as_bytes())
                 .await
                 .unwrap()
                 .0
                 .credential_generation,
             2
         );
+    }
+    // Each selected generation has exactly one completed worker receipt.
+    for id in &ids {
+        let completed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM credential_rotation_replays WHERE idempotency_key = $1 AND response_ciphertext IS NOT NULL",
+        )
+        .bind(format!("oauth-worker-{id}-generation-1"))
+        .fetch_one(&state.routing_persistence_db.pool)
+        .await
+        .unwrap();
+        assert_eq!(completed, 1);
     }
     server.verify().await;
     drop(tasks);
