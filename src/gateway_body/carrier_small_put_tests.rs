@@ -112,7 +112,7 @@ async fn real_s3_small_spill_lost_ack_retains_source_and_routes_both_backends() 
         };
         let mut c = config(&legacy_proxy).await;
         if training {
-            c.training_s3 = Some(crate::config::TrainingS3Config {
+            c.archive_object_s3 = Some(crate::config::ArchiveObjectS3Config {
                 endpoint: proxy.endpoint().into(),
                 bucket: c.s3_bucket.clone().unwrap(),
                 region: "us-east-1".into(),
@@ -120,8 +120,7 @@ async fn real_s3_small_spill_lost_ack_retains_source_and_routes_both_backends() 
                 secret_key: c.s3_secret_key.clone().unwrap(),
                 allow_http: true,
             });
-            c.training_staging_writes = true;
-            c.training_cas_writes = true;
+            crate::archive::set_backend_defaults_for_test(&mut c, true, true);
         }
         let archive = ArchiveStore::from_config(&c).await.unwrap();
         let upload = Arc::new(crate::api::proxy::persistence::Persistence::default());

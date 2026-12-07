@@ -982,7 +982,7 @@ mod tests {
         )))
         .await
         .unwrap();
-        state.archive = crate::archive::ArchiveStore::training_memory_for_test();
+        state.archive = crate::archive::ArchiveStore::bound_object_memory_for_test();
         let tenant = "reset-recovery-fixture";
         let credential = UpstreamCredential::OAuth {
             access_token: "fixture-only".into(),
