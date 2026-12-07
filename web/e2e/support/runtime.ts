@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser } from 'playwright';
@@ -255,6 +257,7 @@ class E2ERuntime {
   oidcOAuthAccount?: { id: string; credential_generation: number };
   oidcOtherAccount?: { id: string; tenant_external_id: string };
   oidc?: { origin: string; issuer: string; chromiumHome: string; ca: string };
+  private originalNodeCertificates?: string[];
   private server?: ChildProcess;
   private serverExit?: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
@@ -290,6 +293,11 @@ class E2ERuntime {
       server.once('exit', (code, signal) => resolveExit({ code, signal }));
     });
     await Promise.all([this.waitUntilMockOwned(), oidcReady]);
+    if (this.oidc) {
+      // route.fetch runs in this Node process, outside Chromium's NSS store.
+      this.originalNodeCertificates = getCACertificates('default');
+      setDefaultCACertificates([...this.originalNodeCertificates, await readFile(this.oidc.ca, 'utf8')]);
+    }
     await this.waitUntilReady();
     this.seed = await seedThroughHttp();
     if (this.oidc) {
@@ -337,6 +345,10 @@ class E2ERuntime {
     const browser = this.browser;
     this.browser = undefined;
     if (browser) await browser.close();
+    if (this.originalNodeCertificates) {
+      setDefaultCACertificates(this.originalNodeCertificates);
+      this.originalNodeCertificates = undefined;
+    }
 
     const server = this.server;
     const serverExit = this.serverExit;

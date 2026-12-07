@@ -571,8 +571,7 @@ When('管理员用键盘创建提供商组和路由组', { timeout: 120_000 }, a
       });
       return;
     }
-    const response = await route.fetch();
-    await route.fulfill({ response });
+    await route.continue();
   });
 
   const existingRoute = page.locator('tbody tr').filter({ hasText: model });
