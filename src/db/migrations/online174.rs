@@ -1,0 +1,332 @@
+use super::*;
+
+const COMMON: &str = include_str!("../../../migrations/common/0174_deferred_request_events.sql");
+const PG_GUARD: &str =
+    include_str!("../../../migrations/postgres/0174_deferred_request_events_guard.sql");
+const SQLITE_GUARD: &str =
+    include_str!("../../../migrations/sqlite/0174_deferred_request_events_guard.sql");
+
+const COLUMNS: [(&str, &str, &str); 4] = [
+    (
+        "proxy_operational_terminals",
+        "finished_event_pending",
+        "bigint",
+    ),
+    (
+        "proxy_operational_terminals",
+        "finished_event_envelope_json",
+        "text",
+    ),
+    (
+        "request_record_locators",
+        "finished_event_envelope_json",
+        "text",
+    ),
+    ("generation_jobs", "request_event_envelope_json", "text"),
+];
+const CHECKS: [(&str, &str); 2] = [
+    (
+        "proxy_operational_terminal_event_state",
+        "finished_event_pending = 0 OR finished_event_pending = 1",
+    ),
+    (
+        "proxy_operational_terminal_event_envelope",
+        "(COALESCE(finished_event_pending, 0) = 1 AND finished_event_envelope_json IS NOT NULL) OR (COALESCE(finished_event_pending, 0) = 0 AND finished_event_envelope_json IS NULL)",
+    ),
+];
+const INDEXES: [(&str, &str, &str, &str); 3] = [
+    (
+        "proxy_operational_terminals_finished_pending_idx",
+        "proxy_operational_terminals",
+        "request_created_at, request_id",
+        "(finished_event_pending = 1)",
+    ),
+    (
+        "request_record_locators_finished_pending_idx",
+        "request_record_locators",
+        "created_at, id",
+        "(finished_event_envelope_json IS NOT NULL)",
+    ),
+    (
+        "generation_jobs_request_event_pending_idx",
+        "generation_jobs",
+        "created_at, id",
+        "(request_event_envelope_json IS NOT NULL)",
+    ),
+];
+
+fn drift() -> sqlx::Error {
+    sqlx::Error::Protocol("migration174 deferred request event catalog differs".into())
+}
+
+async fn metadata_present(connection: &mut AnyConnection) -> Result<bool, sqlx::Error> {
+    let mut count = 0;
+    for (table, column, ty) in COLUMNS {
+        let status: Option<bool> = sqlx::query_scalar(
+            "SELECT format_type(atttypid, atttypmod)=$3 AND NOT attnotnull AND NOT atthasdef AND attgenerated='' AND attidentity=''
+             FROM pg_attribute WHERE attrelid=to_regclass($1) AND attname=$2 AND NOT attisdropped",
+        )
+        .bind(table).bind(column).bind(ty).fetch_optional(&mut *connection).await?;
+        match status {
+            Some(true) => count += 1,
+            Some(false) => return Err(drift()),
+            None => {}
+        }
+    }
+    if count == 0 {
+        return Ok(false);
+    }
+    if count != COLUMNS.len() {
+        return Err(drift());
+    }
+    for (name, expected) in CHECKS {
+        let expression: Option<String> = sqlx::query_scalar(
+            "SELECT pg_get_expr(conbin,conrelid,true) FROM pg_constraint
+             WHERE conrelid='proxy_operational_terminals'::regclass AND conname=$1
+               AND contype='c' AND NOT connoinherit",
+        )
+        .bind(name)
+        .fetch_optional(&mut *connection)
+        .await?;
+        let normalized = |sql: &str| {
+            sql.to_ascii_lowercase()
+                .replace("'0'::bigint", "0")
+                .replace("'1'::bigint", "1")
+                .replace("::bigint", "")
+        };
+        let expected = if name == CHECKS[1].0 {
+            "COALESCE(finished_event_pending, 0) = 1 AND finished_event_envelope_json IS NOT NULL OR COALESCE(finished_event_pending, 0) = 0 AND finished_event_envelope_json IS NULL"
+        } else {
+            expected
+        };
+        if expression.as_deref().map(normalized) != Some(normalized(expected)) {
+            return Err(drift());
+        }
+    }
+    let guard: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+         JOIN pg_language l ON l.oid=p.prolang
+         WHERE t.tgrelid='request_record_locators'::regclass
+           AND t.tgname='request_locator_finished_event_delete_guard' AND NOT t.tgisinternal
+           AND t.tgtype=11 AND t.tgenabled='O' AND t.tgnargs=0 AND t.tgqual IS NULL
+           AND p.proname='guard_request_locator_finished_event' AND l.lanname='plpgsql'
+           AND p.prosrc=$1 AND NOT p.prosecdef AND p.proconfig IS NULL)",
+    )
+    .bind(PG_GUARD.split("$$").nth(1).ok_or_else(drift)?)
+    .fetch_one(&mut *connection)
+    .await?;
+    if !guard {
+        return Err(drift());
+    }
+    Ok(true)
+}
+
+async fn install_metadata(connection: &mut AnyConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("LOCK TABLE generation_jobs, proxy_operational_terminals, request_record_locators IN ACCESS EXCLUSIVE MODE NOWAIT")
+        .execute(&mut *connection).await?;
+    for (table, column, ty) in COLUMNS {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {ty}"
+        )))
+        .execute(&mut *connection)
+        .await?;
+    }
+    for (name, predicate) in CHECKS {
+        sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE proxy_operational_terminals ADD CONSTRAINT {name} CHECK ({predicate}) NOT VALID")))
+            .execute(&mut *connection).await?;
+    }
+    sqlx::raw_sql(PG_GUARD).execute(connection).await?;
+    Ok(())
+}
+
+async fn validate_checks(connection: &mut AnyConnection) -> Result<(), sqlx::Error> {
+    for (name, _) in CHECKS {
+        let valid: bool = sqlx::query_scalar("SELECT convalidated FROM pg_constraint WHERE conrelid='proxy_operational_terminals'::regclass AND conname=$1")
+            .bind(name).fetch_one(&mut *connection).await?;
+        if !valid {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE proxy_operational_terminals VALIDATE CONSTRAINT {name}"
+            )))
+            .execute(&mut *connection)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn index_status(
+    connection: &mut AnyConnection,
+    name: &str,
+    table: &str,
+    keys: &str,
+    predicate: &str,
+) -> Result<Option<(bool, bool, String)>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname) AS qualified,
+         COALESCE(i.indisvalid AND i.indisready AND i.indislive,false) AS usable,
+         COALESCE(i.indrelid=to_regclass($1) AND a.amname='btree' AND NOT i.indisunique
+           AND NOT i.indisprimary AND NOT i.indisexclusion AND i.indexprs IS NULL
+           AND i.indnkeyatts=i.indnatts AND c.reloptions IS NULL
+           AND (SELECT string_agg(pg_get_indexdef(c.oid,p,true), ', ' ORDER BY p)
+             FROM generate_series(1,i.indnkeyatts) p)=$3 AND pg_get_expr(i.indpred,i.indrelid)=$4,false) AS correct
+         FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+         LEFT JOIN pg_index i ON i.indexrelid=c.oid LEFT JOIN pg_am a ON a.oid=c.relam
+         WHERE c.relname=$2 AND c.relnamespace=(SELECT relnamespace FROM pg_class WHERE oid=to_regclass($1))",
+    ).bind(table).bind(name).bind(keys).bind(predicate).fetch_optional(connection).await?;
+    row.map(|r| {
+        Ok((
+            r.try_get("correct")?,
+            r.try_get("usable")?,
+            r.try_get("qualified")?,
+        ))
+    })
+    .transpose()
+}
+
+async fn install_indexes(connection: &mut AnyConnection) -> Result<(), sqlx::Error> {
+    for (name, table, keys, predicate) in INDEXES {
+        match index_status(connection, name, table, keys, predicate).await? {
+            Some((true, true, _)) => continue,
+            Some((true, false, qualified)) => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP INDEX CONCURRENTLY {qualified}"
+                )))
+                .execute(&mut *connection)
+                .await?;
+            }
+            Some(_) => return Err(drift()),
+            None => {}
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE INDEX CONCURRENTLY {name} ON {table} ({keys}) WHERE {predicate}"
+        )))
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn prepare(connection: &mut AnyConnection) -> Result<(), sqlx::Error> {
+    let ledger_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('schema_migrations') IS NOT NULL")
+            .fetch_one(&mut *connection)
+            .await?;
+    if !ledger_exists {
+        return Ok(());
+    }
+    let applied: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version=174)")
+            .fetch_one(&mut *connection)
+            .await?;
+    if applied {
+        return verify(connection).await;
+    }
+    for table in [
+        "generation_jobs",
+        "proxy_operational_terminals",
+        "request_record_locators",
+    ] {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(&mut *connection)
+            .await?;
+        if !exists {
+            return Ok(());
+        }
+    }
+    if !metadata_present(connection).await? {
+        let mut tx = connection.begin().await?;
+        install_metadata(&mut tx).await?;
+        tx.commit().await?;
+    }
+    validate_checks(connection).await?;
+    install_indexes(connection).await?;
+    verify(connection).await
+}
+
+pub(super) async fn apply(connection: &mut AnyConnection, source: &str) -> Result<(), sqlx::Error> {
+    if !metadata_present(connection).await? {
+        // A fresh database creates these same objects inside its unpublished setup transaction.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(source))
+            .execute(&mut *connection)
+            .await?;
+    }
+    verify(connection).await
+}
+
+pub(in crate::db) async fn verify(connection: &mut AnyConnection) -> Result<(), sqlx::Error> {
+    if !metadata_present(connection).await? {
+        return Err(drift());
+    }
+    for (name, _) in CHECKS {
+        let valid: bool = sqlx::query_scalar("SELECT convalidated FROM pg_constraint WHERE conrelid='proxy_operational_terminals'::regclass AND conname=$1")
+            .bind(name).fetch_one(&mut *connection).await?;
+        if !valid {
+            return Err(drift());
+        }
+    }
+    for (name, table, keys, predicate) in INDEXES {
+        if !index_status(connection, name, table, keys, predicate)
+            .await?
+            .is_some_and(|(correct, usable, _)| correct && usable)
+        {
+            return Err(drift());
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::db) async fn verify_sqlite(
+    connection: &mut AnyConnection,
+) -> Result<(), sqlx::Error> {
+    // sqlite_master retains the added CHECK constraints in the table definition.
+    let operational: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='proxy_operational_terminals'",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    let compact = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tight = |sql: &str| {
+        sql.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    for (name, predicate) in CHECKS {
+        if !tight(&operational).contains(&tight(&format!("CONSTRAINT {name} CHECK ({predicate})")))
+        {
+            return Err(drift());
+        }
+    }
+    for (table, column, ty) in COLUMNS {
+        let actual: Option<i64> = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM pragma_table_info($1) WHERE name=$2 AND upper(type)=upper($3) AND [notnull]=0 AND dflt_value IS NULL",
+        ).bind(table).bind(column).bind(ty).fetch_optional(&mut *connection).await?;
+        if actual != Some(1) {
+            return Err(drift());
+        }
+    }
+    for (name, table, _, _) in INDEXES {
+        let expected = COMMON
+            .split(';')
+            .filter_map(|s| s.split_once("CREATE INDEX "))
+            .map(|(_, s)| s)
+            .find(|s| s.starts_with(name))
+            .ok_or_else(drift)?;
+        let actual: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name=$1 AND tbl_name=$2",
+        )
+        .bind(name)
+        .bind(table)
+        .fetch_optional(&mut *connection)
+        .await?;
+        if actual.as_deref().map(compact) != Some(compact(&format!("CREATE INDEX {expected}"))) {
+            return Err(drift());
+        }
+    }
+    let guard: Option<String> = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='request_locator_finished_event_delete_guard' AND tbl_name='request_record_locators'")
+        .fetch_optional(connection).await?;
+    if guard.as_deref().map(compact) != Some(compact(SQLITE_GUARD.trim().trim_end_matches(';'))) {
+        return Err(drift());
+    }
+    Ok(())
+}

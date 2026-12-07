@@ -1,10 +1,10 @@
--- The worker and producer capability gate must ship before this migration is registered.
+-- Register the consumer schema before activating any deferred producers.
 -- NULL identifies a receipt written by the synchronous publisher. An exact retry
 -- preserves the receipt's marker and envelope. Only a new deferred receipt starts at 1;
 -- the common publisher changes 1 to 0 in the same transaction as event insertion.
 ALTER TABLE proxy_operational_terminals
     ADD COLUMN finished_event_pending BIGINT
-    CHECK (finished_event_pending IN (0, 1));
+    CONSTRAINT proxy_operational_terminal_event_state CHECK (finished_event_pending = 0 OR finished_event_pending = 1);
 
 -- Frozen at acceptance, before allocating a cursor. Version 1 contains the
 -- locked history mode and ordered prepared events: optional started, required
@@ -14,7 +14,7 @@ ALTER TABLE proxy_operational_terminals
 -- must coordinate pending obligations before changing event capture triggers.
 ALTER TABLE proxy_operational_terminals
     ADD COLUMN finished_event_envelope_json TEXT
-    CHECK (
+    CONSTRAINT proxy_operational_terminal_event_envelope CHECK (
         (COALESCE(finished_event_pending, 0) = 1 AND finished_event_envelope_json IS NOT NULL)
         OR (COALESCE(finished_event_pending, 0) = 0 AND finished_event_envelope_json IS NULL)
     );

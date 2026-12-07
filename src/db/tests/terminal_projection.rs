@@ -1884,20 +1884,6 @@ async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recover
         .unwrap()
         .with_terminal_projection_enabled(false);
     db.migrate().await.unwrap();
-    sqlx::raw_sql(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/migrations/staged/deferred_request_events/common.sql"
-    )))
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/migrations/staged/deferred_request_events/postgres.sql"
-    )))
-    .execute(&db.pool)
-    .await
-    .unwrap();
     db.deferred_operational_events_test = (true, true);
     let (key, reservation, id) = admitted(&db, false).await;
     let mut gate = db.pool.begin().await.unwrap();
@@ -2014,13 +2000,6 @@ async fn postgres_generation_admission_and_preparation_failure_commit_under_sse_
     let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
     let mut db = Database::connect_with_max(fixture.url(), 6).await.unwrap();
     db.migrate().await.unwrap();
-    sqlx::raw_sql(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/migrations/staged/deferred_request_events/common.sql"
-    )))
-    .execute(&db.pool)
-    .await
-    .unwrap();
     let (key, _, _) = admitted(&db, false).await;
     let tenant: String = sqlx::query_scalar("SELECT external_id FROM tenants WHERE id=$1")
         .bind(key.tenant_id.to_string())

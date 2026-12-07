@@ -42,7 +42,7 @@ pub(in crate::db) async fn inspect(
         return Ok(None);
     }
     let last = *versions.last().unwrap();
-    if !(163..=173).contains(&last) {
+    if !(163..=174).contains(&last) {
         return Err(drift("unsupported migration sequence"));
     }
     let expected: Vec<_> = POSTGRES_MIGRATIONS
@@ -70,7 +70,8 @@ pub(in crate::db) async fn inspect(
         170 => SchemaTrack::Linear170,
         171 => SchemaTrack::Linear171,
         172 => SchemaTrack::Linear172,
-        _ => SchemaTrack::Linear173,
+        173 => SchemaTrack::Linear173,
+        _ => SchemaTrack::Linear174,
     };
     let mut signatures = Vec::new();
     for requirement in permissions::requirements_at(role, last) {
@@ -139,6 +140,9 @@ pub(in crate::db) async fn inspect(
     }
     if last >= 173 {
         crate::db::migrations::validate_locator_window_capability(c).await?;
+    }
+    if last >= 174 {
+        crate::db::migrations::validate_deferred_event_capability(c).await?;
     }
     if last >= 168 {
         super::exact_import::verify_postgres(c).await?;
@@ -218,6 +222,9 @@ pub(in crate::db) async fn inspect(
             if last >= 173 {
                 ids.push("model.native_request_window.v1".to_owned());
             }
+            if last >= 174 {
+                ids.push("history.deferred_request_events.v1".to_owned());
+            }
             ids
         },
         verified_at: crate::db::unix_millis(),
@@ -245,7 +252,7 @@ impl Database {
         }
         #[cfg(not(test))]
         {
-            false
+            self.schema_track.get() == Some(&SchemaTrack::Linear174)
         }
     }
 

@@ -382,7 +382,6 @@ async fn postgres_deferred_operational_terminal_commits_while_cursor_is_locked()
 #[tokio::test]
 async fn ready_consumer_accepts_old_synchronous_operational_producer() {
     let mut fixture = Fixture::sqlite().await;
-    install_staged_event_schema(&fixture).await;
     fixture.database.deferred_operational_events_test = (true, false);
     let db = &fixture.database;
     let id = fixture.claim.request_id.to_string();
@@ -412,32 +411,7 @@ async fn ready_consumer_accepts_old_synchronous_operational_producer() {
     fixture.close().await;
 }
 
-async fn install_staged_event_schema(fixture: &Fixture) {
-    sqlx::raw_sql(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/migrations/staged/deferred_request_events/common.sql"
-    )))
-    .execute(&fixture.database.pool)
-    .await
-    .unwrap();
-    let locator_guard = match fixture.database.backend {
-        DatabaseBackend::PostgreSql => include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/migrations/staged/deferred_request_events/postgres.sql"
-        )),
-        DatabaseBackend::Sqlite => include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/migrations/staged/deferred_request_events/sqlite.sql"
-        )),
-    };
-    sqlx::raw_sql(locator_guard)
-        .execute(&fixture.database.pool)
-        .await
-        .unwrap();
-}
-
 async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
-    install_staged_event_schema(&fixture).await;
     fixture.database.deferred_operational_events_test = (true, true);
     let db = &fixture.database;
     let id = fixture.claim.request_id;
