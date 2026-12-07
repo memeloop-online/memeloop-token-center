@@ -520,7 +520,7 @@ mod tests {
                     async move {
                         entered.send(id).unwrap();
                         release.acquire().await.unwrap().forget();
-                        format!("request-{id}")
+                        ([("x-request-id", id.to_string())], shared_peer_response(id))
                     }
                 }),
             );
@@ -540,10 +540,14 @@ mod tests {
                     socket.read_to_end(&mut response).await.unwrap();
                     let response = std::str::from_utf8(&response).unwrap();
                     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
-                    assert_eq!(
-                        response.split_once("\r\n\r\n").unwrap().1,
-                        format!("request-{id}")
+                    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+                    let id_header = format!("x-request-id: {id}");
+                    assert!(
+                        headers
+                            .lines()
+                            .any(|line| line.eq_ignore_ascii_case(&id_header))
                     );
+                    assert_eq!(body, shared_peer_response(id));
                 });
             }
             release_arrived_requests(&mut arrivals, &release, 0..HTTP1_CONNECTIONS).await;
@@ -571,11 +575,21 @@ mod tests {
                         responses.push(async move {
                             let mut response = response.await.unwrap();
                             assert_eq!(response.status(), http::StatusCode::OK);
+                            assert_eq!(
+                                response.headers()["x-request-id"].to_str().unwrap(),
+                                id.to_string()
+                            );
                             let mut body = Vec::new();
                             while let Some(chunk) = response.body_mut().data().await {
-                                body.extend_from_slice(&chunk.unwrap());
+                                let chunk = chunk.unwrap();
+                                response
+                                    .body_mut()
+                                    .flow_control()
+                                    .release_capacity(chunk.len())
+                                    .unwrap();
+                                body.extend_from_slice(&chunk);
                             }
-                            assert_eq!(body, format!("request-{id}").into_bytes());
+                            assert_eq!(body, shared_peer_response(id).into_bytes());
                         });
                     }
                     futures_util::future::join_all(responses).await;
@@ -600,6 +614,12 @@ mod tests {
         })
         .await
         .expect("all requests must enter the handler before their batch is released");
+    }
+
+    fn shared_peer_response(id: usize) -> String {
+        // A single burst of tiny DATA frames can exhaust the h2 client's budget
+        // for unread frames before the client tasks are polled.
+        format!("request-{id} {:0>512}", "")
     }
 
     async fn release_arrived_requests(
