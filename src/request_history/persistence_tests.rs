@@ -277,6 +277,9 @@ async fn request_history_real_services_acceptance() {
     let database = Database::connect(fixture.url()).await.unwrap();
     database.migrate().await.unwrap();
     database.history_start().await.unwrap();
+    // Freeze the empty activation cohort before AppState starts same-database
+    // background work. New transactions are covered by the installed triggers.
+    assert!(database.history_capture_horizon_ready().await.unwrap());
     let (key, request_id, credential) = seed(&database).await;
     let state =
         crate::AppState::initialize(crate::config::Config::for_test(fixture.url().to_owned()))

@@ -30,16 +30,21 @@ impl CaptureSpill {
         result.map_err(|_| AppError::storage("carrier_spill_task_failed"))?
     }
 
+    #[cfg(test)]
+    pub(super) fn writer_finished(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| task.is_finished())
+    }
+
     pub(super) fn handoff(mut self, source: Arc<BodyCarrier>) {
         let task = self.task.take().expect("one active spill");
         let activity = self.activity.take();
+        let archive = self.archive.clone();
         self.runtime.spawn(async move {
             let _activity = activity;
             match task.await {
                 Ok(Ok(completed)) => {
-                    if let Err(error) = source.apply_spill(completed) {
-                        observe_failure(&error);
-                    }
+                    source.release_published_ram();
+                    completed.finish_abandoned(&archive).await;
                 }
                 Ok(Err(error)) => observe_failure(&error),
                 Err(_) => observe_failure(&AppError::storage("carrier_spill_task_failed")),
@@ -61,11 +66,7 @@ impl Drop for CaptureSpill {
         self.runtime.spawn(async move {
             let _activity = activity;
             match task.await {
-                Ok(Ok(completed)) => {
-                    if let Err(error) = archive.release_carrier_object(&completed.owner).await {
-                        observe_failure(&error);
-                    }
-                }
+                Ok(Ok(completed)) => completed.finish_abandoned(&archive).await,
                 Ok(Err(error)) => observe_failure(&error),
                 Err(_) => observe_failure(&AppError::storage("carrier_spill_task_failed")),
             }
@@ -85,7 +86,8 @@ pub(super) fn observe_failure(error: &AppError) {
 // capture loop. The original bytes/credit and mutex generation survive I/O.
 pub(super) struct PreparedSpill {
     pub(super) archive: ArchiveStore,
-    pub(super) index: usize,
+    pub(super) slot: Arc<Mutex<Segment>>,
+    pub(super) owned_objects: Weak<Mutex<OwnedCarrierObjects>>,
     pub(super) bytes: Bytes,
     pub(super) owner: CarrierObjectOwner,
     pub(super) locator: String,
@@ -103,18 +105,26 @@ pub(super) fn needs_multipart(bytes: &Bytes) -> bool {
 }
 
 pub(super) struct CompletedSpill {
-    pub(super) index: usize,
-    pub(super) bytes: Bytes,
-    pub(super) owner: CarrierObjectOwner,
-    pub(super) staged: StagedArchiveObject,
-    pub(super) _guard: tokio::sync::OwnedMutexGuard<()>,
+    pub(super) bytes: usize,
+    abandoned_owner: Option<CarrierObjectOwner>,
+}
+
+impl CompletedSpill {
+    async fn finish_abandoned(self, archive: &ArchiveStore) {
+        if let Some(owner) = self.abandoned_owner
+            && let Err(error) = archive.release_carrier_object(&owner).await
+        {
+            observe_failure(&error);
+        }
+    }
 }
 
 impl PreparedSpill {
     pub(super) async fn execute(self) -> Result<CompletedSpill, AppError> {
         let Self {
             archive,
-            index,
+            slot,
+            owned_objects,
             bytes,
             owner,
             locator,
@@ -150,12 +160,37 @@ impl PreparedSpill {
         {
             return Err(AppError::storage("carrier_stage_identity_mismatch"));
         }
+        let length = bytes.len();
+        let attached = if let Some(owned_objects) = owned_objects.upgrade() {
+            // BodyCarrier::drop takes this same ledger. Exactly one side
+            // keeps responsibility for releasing the confirmed object.
+            let mut owned_objects = owned_objects.lock().unwrap();
+            if let Some((_, settled)) = owned_objects
+                .iter_mut()
+                .find(|(candidate, _)| candidate == &owner)
+            {
+                let mut current = slot.lock().unwrap();
+                if !matches!(&*current, Segment::Ram(existing) if existing.as_ptr() == bytes.as_ptr() && existing.len() == length)
+                {
+                    return Err(AppError::storage("carrier_spill_generation_changed"));
+                }
+                *current = Segment::Object(staged);
+                *settled = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        // The writer, not its observer, returns the confirmed RAM credit.
+        // Old readers retain their own clone and naturally keep their lease.
+        drop(bytes);
+        drop(slot);
+        drop(guard);
         Ok(CompletedSpill {
-            index,
-            bytes,
-            owner,
-            staged,
-            _guard: guard,
+            bytes: length,
+            abandoned_owner: (!attached).then_some(owner),
         })
     }
 }
