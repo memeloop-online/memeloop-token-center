@@ -531,3 +531,66 @@ async fn postgres_admission_model_insert_matches_previous_final_record() {
     assert_eq!(values[0], values[1]);
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reservation() {
+    let Some(fixture) = Fixture::postgres().await else {
+        return;
+    };
+    let request_id = Uuid::now_v7();
+    let input = || StartProxyRequest {
+        request_id,
+        key: &fixture.key,
+        price: &fixture.price,
+        input_token_ceiling: 10,
+        output_token_ceiling: 20,
+        protocol: "openai",
+        model: "admission-model",
+        request_object: "gap://admission-owner/request",
+        upstream_account_id: None,
+        model_route_id: None,
+    };
+    let started = fixture
+        .database
+        .start_proxy_forwarding_admission(input(), None, None, true)
+        .await
+        .unwrap();
+    let (owner, _) = started.initial_owner.unwrap();
+    assert_eq!(owner.request_id, request_id);
+    assert_eq!(owner.reservation_id, started.reservation.id);
+    let committed: (String, String, i64) = sqlx::query_as(
+        "SELECT reservation_id,proxy_owner_token,proxy_owner_expires_at FROM request_records WHERE id=$1",
+    ).bind(request_id.to_string()).fetch_one(&fixture.contender.pool).await.unwrap();
+    assert_eq!(committed.0, owner.reservation_id.to_string());
+    assert_eq!(committed.1, owner.token.to_string());
+
+    // A second admission for the same request cannot replace the committed
+    // owner or reserve more credit on another connection.
+    assert!(
+        fixture
+            .contender
+            .start_proxy_forwarding_admission(input(), None, None, true)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.amounts().await, (999_970, 30, 0, 30));
+    let impostor = ProxyRequestOwner {
+        token: Uuid::now_v7(),
+        ..owner.clone()
+    };
+    assert!(
+        fixture
+            .contender
+            .claim_pending_proxy_settlement(&impostor, 10, 20, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .contender
+            .claim_pending_proxy_settlement(&owner, 10, 20, None)
+            .await
+            .is_ok()
+    );
+    fixture.close().await;
+}

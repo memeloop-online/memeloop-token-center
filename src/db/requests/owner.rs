@@ -8,7 +8,7 @@ pub(crate) const REQUEST_OWNER_LEASE_MILLIS: i64 =
 pub(crate) const REQUEST_OWNER_HEARTBEAT_MILLIS: i64 =
     crate::archive_staging::ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ProxyRequestOwner {
     pub(crate) request_id: Uuid,
     pub(crate) tenant_id: Uuid,
@@ -114,6 +114,26 @@ impl Database {
         Ok(sqlx::query_scalar(query).fetch_one(connection).await?)
     }
 
+    pub(super) async fn initialize_proxy_request_owner(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        owner: &ProxyRequestOwner,
+        created_at: i64,
+    ) -> Result<(), AppError> {
+        // Only the transaction that created this exact request may initialize
+        // its owner. No acquisition retry may take over an existing request.
+        let now = self.request_owner_now(tx).await?;
+        let updated = sqlx::query("UPDATE request_records SET proxy_owner_token=$6,proxy_owner_expires_at=$7 WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND reservation_id=$5 AND completed_at IS NULL AND submission_started_at IS NULL AND proxy_owner_token IS NULL")
+            .bind(owner.request_id.to_string()).bind(created_at).bind(owner.tenant_id.to_string())
+            .bind(owner.key_id.to_string()).bind(owner.reservation_id.to_string()).bind(owner.token.to_string())
+            .bind(now.saturating_add(REQUEST_OWNER_LEASE_MILLIS)).execute(&mut **tx).await?;
+        if updated.rows_affected() != 1 {
+            return Err(AppError::Conflict("new request ownership changed".into()));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) async fn acquire_proxy_request_owner(
         &self,
         owner: &ProxyRequestOwner,
