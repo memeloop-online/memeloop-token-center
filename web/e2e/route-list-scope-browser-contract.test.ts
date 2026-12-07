@@ -258,11 +258,17 @@ test('route model daily totals use one scoped DST-day batch, exact identities an
     for (const id of ['000000000000', '000000000001']) {
       assert.equal(await table.locator(`[data-route-id="00000000-0000-4000-8000-${id}"] [data-model-requests-today]`).innerText(), '0', 'explicit and complete-coverage missing zero are both real zero');
     }
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await page.evaluate(() => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth) <= window.innerWidth + 1),
+      'daily counts keep the page within the narrow viewport while the table can scroll');
     const modelHeader = table.locator('th').filter({ has: page.getByRole('button', { name: 'Public model', exact: true }) });
     await modelHeader.getByRole('textbox').fill('Scale model 000002');
     await table.locator('tbody tr[data-route-id]').first().locator('[data-model-requests-today]').getByText('—', { exact: true }).waitFor();
     await modelHeader.getByRole('textbox').fill('');
-    await modelHeader.getByRole('button').click();
+    const modelSortButton = modelHeader.getByRole('button');
+    await modelSortButton.focus();
+    await modelSortButton.press('Enter');
+    assert.equal(await modelSortButton.evaluate(button => button === document.activeElement), true);
     assert.equal(await modelHeader.getAttribute('aria-sort'), 'ascending');
     await page.getByRole('button', { name: 'Switch daily tenant', exact: true }).click();
     await page.getByRole('status').filter({ hasText: 'Synthetic count permission denied' }).waitFor();
