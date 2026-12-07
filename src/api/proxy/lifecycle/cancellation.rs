@@ -28,37 +28,22 @@ struct CancelledRequest {
 }
 
 impl CancellationGuard {
-    pub(in crate::api::proxy) async fn acquire_owner(&mut self) -> Result<(), AppError> {
-        let owner = self
-            .owner
-            .as_mut()
-            .ok_or(AppError::internal("cancellation_acquire_owner_1"))?;
-        owner
-            .permit
-            .acquire_owner(
-                owner.database.clone(),
-                owner.identity.clone(),
-                self.lost.clone(),
-            )
-            .await
-    }
-
     pub(in crate::api::proxy) fn arm(
         &mut self,
         database: Database,
         pending: std::sync::Arc<crate::proxy_lifecycle::pending_terminal::Journal>,
         context: proxy_diagnostics::Context,
-        tenant_id: Uuid,
         reservation: UsageReservation,
-        permit: crate::proxy_lifecycle::ProxyLifecycleActivity,
+        mut permit: crate::proxy_lifecycle::ProxyLifecycleActivity,
+        (identity, lease_started): (crate::db::ProxyRequestOwner, tokio::time::Instant),
     ) {
-        let identity = crate::db::ProxyRequestOwner {
-            request_id: context.request_id,
-            tenant_id,
-            key_id: reservation.key_id,
-            reservation_id: reservation.id,
-            token: Uuid::now_v7(),
-        };
+        permit.track_admitted_owner(
+            database.clone(),
+            identity.clone(),
+            lease_started,
+            self.lost.clone(),
+        );
+        let tenant_id = identity.tenant_id;
         self.owner = Some(CancelledRequest {
             database,
             pending,
@@ -94,25 +79,6 @@ impl CancellationGuard {
         // Each candidate's in-flight claim starts without delivery evidence.
         // Cancellation during its send must retain financial uncertainty.
         owner.pending.register_claim(claim);
-        let request_id = owner.context.request_id;
-        if let Err(error) = owner
-            .database
-            .record_proxy_in_flight_stage(
-                request_id,
-                owner.tenant_id,
-                owner.reservation.key_id,
-                owner.reservation.id,
-                owner.stage,
-            )
-            .await
-        {
-            tracing::warn!(
-                %request_id,
-                stage = owner.stage,
-                error_category = error.diagnostic_category(),
-                "in-flight request stage was not stored"
-            );
-        }
         Ok(())
     }
 

@@ -1633,8 +1633,12 @@ impl Database {
                     self.defer_session_body_archive(lease_owner, request_id)
                         .await?;
                 } else if rollback_confirmed && error.retry_after_confirmed_rollback() {
-                    self.try_schedule_rolled_back_conversation_retry(request_id, lease_owner)
-                        .await;
+                    self.try_schedule_rolled_back_conversation_retry(
+                        request_id,
+                        lease_owner,
+                        &error,
+                    )
+                    .await;
                 }
                 Err(error.into())
             }
@@ -3430,7 +3434,7 @@ impl Database {
                 "conversation content transaction failed"
             );
             if rollback_confirmed && retryable_sqlstate.is_some() {
-                self.try_schedule_rolled_back_conversation_retry(request_id, lease_owner)
+                self.try_schedule_rolled_back_conversation_retry(request_id, lease_owner, &error)
                     .await;
             }
             return Err(error.into());

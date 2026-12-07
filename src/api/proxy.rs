@@ -1372,16 +1372,19 @@ async fn proxy_with_cancellation_guard(
             return Err(error);
         }
     };
+    let Some(initial_owner) = started_request.initial_owner else {
+        admission.finish("owner_unavailable", None, Some(request_body_length));
+        return Err(AppError::internal("initial_proxy_owner_missing"));
+    };
     super::early_request::mark_admitted();
     cancellation.arm(
         state.db.clone(),
         state.pending_terminals.clone(),
         diagnostic_context,
-        key.tenant_id,
         started_request.reservation.clone(),
         proxy_lifecycle_permit,
+        initial_owner,
     );
-    cancellation.acquire_owner().await?;
     match started_request.archive_admission {
         crate::db::RequestArchiveAdmission::Captured
         | crate::db::RequestArchiveAdmission::Queued => {}

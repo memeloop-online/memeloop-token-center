@@ -7,11 +7,11 @@ use object_store::{ObjectStoreExt, PutMode, PutOptions, PutPayload};
 
 pub(crate) const PREFIX: &str = "quota-reset-results/v1/";
 impl ArchiveStore {
-    // Receipt durability is explicitly the configured RustFS training backend,
-    // independent of legacy archive/CAS rollout flags. A backend switch must
+    // Receipt durability is explicitly the configured object backend,
+    // independent of the write placement policy. A backend switch must
     // drain the old identity with its old configuration before retiring it.
     pub(crate) fn quota_reset_backend_identity(&self) -> String {
-        self.training
+        self.bound_objects
             .as_ref()
             .map(|store| store.identity.clone())
             .unwrap_or_default()
@@ -20,14 +20,12 @@ impl ArchiveStore {
         &self,
         identity: &str,
     ) -> Result<&std::sync::Arc<dyn object_store::ObjectStore>, AppError> {
-        let store = self
-            .training
-            .as_ref()
-            .ok_or_else(|| AppError::storage("quota_reset_receipt_backend_missing"))?;
-        if identity != store.identity {
-            return Err(AppError::storage("quota_reset_receipt_backend_mismatch"));
+        if self.bound_objects.is_none() {
+            return Err(AppError::storage("quota_reset_receipt_backend_missing"));
         }
-        Ok(&store.store)
+        self.bound_backend(identity)
+            .map(|backend| &backend.store)
+            .map_err(|_| AppError::storage("quota_reset_receipt_backend_mismatch"))
     }
     pub(crate) async fn publish_quota_reset_receipt(
         &self,

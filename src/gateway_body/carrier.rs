@@ -334,6 +334,7 @@ impl BodyCarrier {
     /// gone; unknown multipart results must never be passed to this constructor.
     pub(crate) fn from_owned_staged(
         reference: StagedArchiveObject,
+        staging: ArchiveStagingKey,
         capture: CarrierCapture,
         owner: Arc<dyn Send + Sync>,
     ) -> Result<Arc<Self>, AppError> {
@@ -341,7 +342,7 @@ impl BodyCarrier {
             .archive
             .as_ref()
             .ok_or_else(|| AppError::internal("carrier_staged_archive_missing"))?;
-        let staging = archive.select_staging_key(capture.staging)?;
+        let staging = archive.validate_staging_key(staging)?;
         let prefix = format!("{}/", staging.canonical_prefix());
         if !reference.object_locator.starts_with(&prefix)
             || reference.blake3_digest.len() != 64

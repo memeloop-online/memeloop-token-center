@@ -29,7 +29,7 @@ async fn contract(database_url: &str) {
     assert!(legacy.key.backend_identity.is_none());
     let training = database
         .clone()
-        .with_archive(ArchiveStore::training_staging_memory_for_test());
+        .with_archive(ArchiveStore::bound_staging_memory_for_test());
     // A retry after enabling new writes must return the stored NULL legacy key.
     let BeginArchiveStagingResult::Replayed(replayed) = training
         .begin_archive_staging_attempt(legacy_input)

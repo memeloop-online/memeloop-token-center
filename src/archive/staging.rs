@@ -29,8 +29,8 @@ pub trait ArchiveStagingObjectStore: Send + Sync {
 
 impl ArchiveStore {
     pub async fn delete_prefix(&self, prefix: &str) -> Result<(), AppError> {
-        if prefix.starts_with(super::routing::PREFIX)
-            || prefix.starts_with(super::routing::STAGING_PREFIX)
+        if prefix.starts_with(super::routing::LEGACY_QUALIFIED_CAS_PREFIX)
+            || prefix.starts_with(super::routing::LEGACY_STAGING_PREFIX)
         {
             return Err(AppError::storage("archive_cas_objects_are_immutable"));
         }

@@ -57,14 +57,15 @@ fn is_lower_hex_digest(digest: &str) -> bool {
 }
 
 pub(super) fn is_any_v1_cas_location(location: &str) -> bool {
-    let location = if let Some(rest) = location.strip_prefix(super::routing::PREFIX) {
-        let Some((_, key)) = rest.split_once('/') else {
-            return true;
+    let location =
+        if let Some(rest) = location.strip_prefix(super::routing::LEGACY_QUALIFIED_CAS_PREFIX) {
+            let Some((_, key)) = rest.split_once('/') else {
+                return true;
+            };
+            key
+        } else {
+            location
         };
-        key
-    } else {
-        location
-    };
     let mut segments = location.split('/');
     matches!(
         (
@@ -135,14 +136,15 @@ pub(super) fn may_include_v1_cas_location(location: &str) -> bool {
     if location.split('/').next() == Some("request-source-recovery") {
         return true;
     }
-    let location = if let Some(rest) = location.strip_prefix(super::routing::PREFIX) {
-        let Some((_, key)) = rest.split_once('/') else {
-            return false;
+    let location =
+        if let Some(rest) = location.strip_prefix(super::routing::LEGACY_QUALIFIED_CAS_PREFIX) {
+            let Some((_, key)) = rest.split_once('/') else {
+                return false;
+            };
+            key
+        } else {
+            location
         };
-        key
-    } else {
-        location
-    };
     let mut segments = location.split('/');
     if segments.next() != Some("tenants") {
         return false;
