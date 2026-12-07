@@ -370,6 +370,25 @@ impl SseAllocationBudget {
         }))
     }
 
+    /// Move an already charged backing allocation into the output owner.
+    /// The request reservation total stays unchanged until the last Bytes
+    /// clone drops; subsequent framing reconciliation excludes this backing.
+    pub(crate) fn transfer_output(&self, bytes: Vec<u8>) -> Option<axum::body::Bytes> {
+        let capacity = bytes.capacity();
+        if bytes.is_empty() {
+            return Some(axum::body::Bytes::new());
+        }
+        let mut memory = self.memory.lock().ok()?;
+        memory.bytes = memory.bytes.checked_sub(capacity)?;
+        Some(axum::body::Bytes::from_owner(ChargedStreamBytes {
+            bytes: axum::body::Bytes::from(bytes),
+            _memory: ArchiveOutputMemory {
+                reservation: memory.reservation.clone(),
+                bytes: capacity,
+            },
+        }))
+    }
+
     pub(crate) fn reserve_allocation(&self, bytes: usize) -> bool {
         let Ok(mut memory) = self.memory.lock() else {
             return false;
@@ -1691,6 +1710,27 @@ mod tests {
                 .try_reserve_archive_json_transform(&large_frame)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn charged_sse_backing_transfers_at_full_capacity_until_last_clone() {
+        let budget = ProxyMemoryBudget::new(UNIT_BYTES as u64);
+        let request = budget.reservation();
+        let allocation = SseAllocationBudget::new(request.try_reserve_sse_streaming(0).unwrap());
+        let backing = vec![b'a'; UNIT_BYTES];
+        assert!(allocation.reserve_allocation(backing.capacity()));
+        let pointer = backing.as_ptr();
+        assert_eq!(budget.snapshot().0, UNIT_BYTES);
+        let downstream = allocation.transfer_output(backing).unwrap();
+        let clone = downstream.clone();
+        assert_eq!(downstream.as_ptr(), pointer);
+        assert!(allocation.reconcile_retained(0));
+        assert_eq!(budget.snapshot().0, UNIT_BYTES);
+        drop(allocation);
+        drop(downstream);
+        assert_eq!(budget.snapshot().0, UNIT_BYTES);
+        drop(clone);
+        assert_eq!(budget.snapshot().0, 0);
     }
 
     #[test]

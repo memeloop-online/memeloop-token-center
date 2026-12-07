@@ -165,6 +165,7 @@ pub(super) fn capture_sse_delivery(
         return Ok(CapturedSseDelivery {
             frames: vec![SseDeliveryFrame {
                 bytes: chunk,
+                output_charged: false,
                 billable: true,
                 terminal: false,
             }],
@@ -207,6 +208,7 @@ mod backpressure_tests {
                     },
                     SseDeliveryFrame {
                         bytes: Bytes::from_static(b"next"),
+                        output_charged: false,
                         billable: true,
                         terminal: false,
                     },
@@ -241,6 +243,7 @@ mod backpressure_tests {
                 },
                 SseDeliveryFrame {
                     bytes: Bytes::from_static(b"next"),
+                    output_charged: false,
                     billable: true,
                     terminal: false,
                 },

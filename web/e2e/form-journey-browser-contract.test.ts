@@ -95,7 +95,21 @@ test('real form composition keeps OAuth proxy optional and route drafts across d
       for (const theme of ['light', 'dark']) for (const width of [320, 390, 1440]) {
         await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
         await page.setViewportSize({ width, height: 1000 });
-        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        const layout = await page.evaluate(() => ({
+          viewport: innerWidth, scrollWidth: document.documentElement.scrollWidth,
+          overflow: [...document.querySelectorAll<HTMLElement>('body *')].filter(element => {
+            const bounds = element.getBoundingClientRect();
+            if (!bounds.width || (bounds.left >= 0 && bounds.right <= innerWidth)) return false;
+            const scroll = element.closest('.table-scroll')?.getBoundingClientRect();
+            return !scroll || scroll.left < 0 || scroll.right > innerWidth;
+          }).slice(0, 24).map(element => {
+            const bounds = element.getBoundingClientRect(); const style = getComputedStyle(element);
+            return { tag: element.tagName, class: element.className, role: element.getAttribute('role'),
+              left: bounds.left, right: bounds.right, width: bounds.width, minWidth: style.minWidth,
+              display: style.display, whiteSpace: style.whiteSpace, overflowX: style.overflowX };
+          }),
+        }));
+        assert.ok(layout.scrollWidth <= layout.viewport, JSON.stringify({ locale, view, theme, width, ...layout }));
         assert.ok(await create.evaluate(element => element.scrollWidth <= element.clientWidth), 'form contents fit their work surface');
         await page.screenshot({ path: `${artifacts}/${view}-${locale}-${theme}-${width}-round3.png`, fullPage: true });
       }

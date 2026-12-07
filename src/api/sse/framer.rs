@@ -92,7 +92,7 @@ pub(in crate::api) enum SseEventMetadataPolicy {
 pub(in crate::api) fn redacted_sse_event_bytes(
     event: &BoundedSseEvent,
     metadata_policy: SseEventMetadataPolicy,
-) -> Bytes {
+) -> Vec<u8> {
     let mut output = Vec::with_capacity(event.bytes.len());
     for line in &event.lines {
         if line.value.starts_with(b":") {
@@ -108,7 +108,7 @@ pub(in crate::api) fn redacted_sse_event_bytes(
         output.extend_from_slice(&line.ending);
     }
     output.extend_from_slice(&event.terminator);
-    Bytes::from(output)
+    output
 }
 
 struct PendingSseEvent {

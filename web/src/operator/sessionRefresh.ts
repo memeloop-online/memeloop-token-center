@@ -80,7 +80,8 @@ export function sessionEventsStartNewActiveMember(
   const loaded = new Set(current.map(sessionIdentityKey));
   return [...eventIdentities].some(value => {
     const event = JSON.parse(value) as SessionEventIdentity;
-    return event.event_kind === 'started' && event.association === 'confirmed' && event.session_id !== null
+    return event.event_kind === 'started' && (event.association === 'confirmed' || event.association === 'unlinked')
+      && event.session_id !== null
       && (!keyId || keyId === event.key_id) && !loaded.has(sessionIdentityKey({ key_id: event.key_id, session_id: event.session_id }));
   });
 }
@@ -116,6 +117,38 @@ export function sessionSummaryTargets(
     identities: [...targets.values()],
     requiresFullReload: unknown || activeMembershipChanged || targets.size > maxSessionSummaryIdentities,
   };
+}
+
+/** Select the first read without changing the active page's server filters. */
+export function planSessionListRefresh({
+  events, current, filters, firstPageSize, firstPageLimit, forceFullList = false,
+}: {
+  events: ReadonlySet<string>;
+  current: ReadonlyArray<SessionIdentity>;
+  filters: { state: '' | 'active' | 'has_errors'; q: string; model: string; keyId: string };
+  firstPageSize: number;
+  firstPageLimit: number;
+  forceFullList?: boolean;
+}) {
+  const targets = sessionSummaryTargets(events, filters.state);
+  const newActiveMember = firstPageSize < firstPageLimit && filters.state === 'active'
+    && !filters.q.trim() && !filters.model.trim()
+    && sessionEventsStartNewActiveMember(events, current, filters.keyId.trim());
+  return { identities: targets.identities, requiresFullReload: forceFullList || targets.requiresFullReload || newActiveMember };
+}
+
+/** Run the selected read, including the necessary membership fallback. */
+export async function readSessionListRefresh<T extends object>(plan: ReturnType<typeof planSessionListRefresh>, reads: {
+  list: () => Promise<boolean>;
+  summaries: (identities: SessionIdentity[]) => Promise<T | undefined>;
+  applySummaries: (response: T) => boolean;
+}): Promise<boolean> {
+  if (plan.requiresFullReload) return reads.list();
+  if (plan.identities.length === 0) return true;
+  const response = await reads.summaries(plan.identities);
+  if (!response) return false;
+  if (reads.applySummaries(response)) return true;
+  return reads.list();
 }
 
 function compareUtf8(left: string, right: string) {
