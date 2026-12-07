@@ -260,6 +260,7 @@ async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
         directory.path().join("scratch.db").display()
     );
     let database = crate::db::Database::connect(&database_url).await.unwrap();
+    database.migrate().await.unwrap();
     let lost_request = Uuid::now_v7();
     let committed = super::multipart_test_gate::lose_next_projection_complete(lost_request);
     let lost = store
@@ -331,28 +332,15 @@ async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
         .execute(&fixture_pool)
         .await
         .unwrap();
-    let lease = database
-        .claim_archive_staging_cleanup(
-            crate::archive_staging::ArchiveStagingLeaseOwner::new("rustfs-test".into()).unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(lease.attempt.key, persisted.key);
-    assert!(
-        database
-            .prove_archive_staging_unreferenced(&lease)
-            .await
-            .unwrap()
-            .is_some()
+    let reaper = crate::archive_reaper::ArchiveReaper::new(
+        database,
+        ArchiveStore::from_config(&config).await.unwrap(),
+        crate::archive_staging::ArchiveStagingLeaseOwner::new("rustfs-test").unwrap(),
     );
-    store
-        .delete_archive_staging_segment(lease.attempt.key)
-        .await
-        .unwrap();
+    assert_eq!(reaper.reap_once().await.unwrap().claimed, 1);
     assert!(
         store
-            .archive_staging_segment_is_empty(lease.attempt.key)
+            .archive_staging_segment_is_empty(persisted.key)
             .await
             .unwrap()
     );
