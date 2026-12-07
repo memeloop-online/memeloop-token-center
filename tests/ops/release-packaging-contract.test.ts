@@ -235,7 +235,10 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(githubRelease?.steps?.some((step) => step.run?.includes('gh release create')));
   const packaging = parsed.jobs?.packaging;
   const cachedPluginBuild = packaging?.steps?.find((step) => step.name === 'Build the cached hardened plugin installer contract image');
-  assert.equal(cachedPluginBuild?.with?.['cache-from'], 'type=gha,scope=plugin-installer');
+  assert.deepEqual(String(cachedPluginBuild?.with?.['cache-from']).trim().split('\n'), [
+    'type=gha,scope=plugin-installer',
+    'type=gha,scope=service-release-input',
+  ]);
   assert.equal(cachedPluginBuild?.with?.['cache-to'], 'type=gha,mode=max,scope=plugin-installer');
   assert.equal(cachedPluginBuild?.with?.load, true);
   for (const line of workflow.split('\n').filter((line) => /cargo (?:build|clippy|test|run|tree)(?:\s|$)/.test(line))) assert.ok(line.includes('--locked'), `Cargo command lacks --locked: ${line}`);
