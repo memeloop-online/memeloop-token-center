@@ -146,7 +146,10 @@ impl ArchiveStore {
         let compressed = staged.object_locator.ends_with(super::compressed::SUFFIX);
         let key = path::tenant_cas_location(tenant_id, &staged.blake3_digest, compressed)?;
         let locator = match super::routing::split_staging(&staged.object_locator)? {
-            Some((identity, _)) => format!("{}{identity}/{key}", super::routing::PREFIX),
+            Some((identity, _)) => format!(
+                "{}{identity}/{key}",
+                super::routing::LEGACY_QUALIFIED_CAS_PREFIX
+            ),
             None => key,
         };
         Ok(CasArchiveObject {

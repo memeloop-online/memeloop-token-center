@@ -30,8 +30,10 @@ impl ArchiveStore {
         location: &str,
         payload: PutPayload,
     ) -> Result<(), AppError> {
-        if location.starts_with(super::routing::PREFIX) {
-            return Err(AppError::storage("archive_training_requires_immutable_cas"));
+        if location.starts_with(super::routing::LEGACY_QUALIFIED_CAS_PREFIX) {
+            return Err(AppError::storage(
+                "archive_qualified_location_requires_immutable_cas",
+            ));
         }
         if is_any_v1_cas_location(location) || is_durable_root_location(location) {
             return Err(AppError::BadRequest(
@@ -56,8 +58,8 @@ impl ArchiveStore {
     }
 
     pub async fn delete(&self, location: &str) -> Result<(), AppError> {
-        if location.starts_with(super::routing::PREFIX)
-            || location.starts_with(super::routing::STAGING_PREFIX)
+        if location.starts_with(super::routing::LEGACY_QUALIFIED_CAS_PREFIX)
+            || location.starts_with(super::routing::LEGACY_STAGING_PREFIX)
         {
             return Err(AppError::storage(
                 "archive_typed_objects_require_cleanup_capability",

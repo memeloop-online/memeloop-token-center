@@ -574,6 +574,16 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
             .is_err()
     );
     assert_eq!(fixture.amounts().await, (999_970, 30, 0, 30));
+    let dispatch_stage = || async {
+        sqlx::query_as::<_, (Option<String>, Option<i64>)>(
+            "SELECT in_flight_stage, submission_started_at FROM request_records WHERE id=$1",
+        )
+        .bind(request_id.to_string())
+        .fetch_one(&fixture.contender.pool)
+        .await
+        .unwrap()
+    };
+    let initial_stage = dispatch_stage().await;
     let impostor = ProxyRequestOwner {
         token: Uuid::now_v7(),
         ..owner.clone()
@@ -585,6 +595,26 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
             .await
             .is_err()
     );
+    assert_eq!(dispatch_stage().await, initial_stage);
+    sqlx::query("UPDATE request_records SET proxy_owner_expires_at=0 WHERE id=$1")
+        .bind(request_id.to_string())
+        .execute(&fixture.contender.pool)
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .contender
+            .claim_pending_proxy_settlement(&owner, 10, 20, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(dispatch_stage().await, initial_stage);
+    sqlx::query("UPDATE request_records SET proxy_owner_expires_at=$1 WHERE id=$2")
+        .bind(committed.2)
+        .bind(request_id.to_string())
+        .execute(&fixture.contender.pool)
+        .await
+        .unwrap();
     assert!(
         fixture
             .contender
@@ -592,5 +622,10 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
             .await
             .is_ok()
     );
+    assert_eq!(
+        dispatch_stage().await,
+        (Some("upstream_response_headers".to_owned()), None)
+    );
+    assert_eq!(fixture.amounts().await, (999_970, 30, 0, 30));
     fixture.close().await;
 }
