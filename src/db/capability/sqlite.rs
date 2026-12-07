@@ -27,8 +27,7 @@ impl Database {
         // It is not a registered migration: require both its ledger identity and DDL.
         let mut canonical_rows = Vec::with_capacity(rows.len());
         for row in rows {
-            if row.try_get::<i64, _>("version")? == forward_114::VERSION
-                && row.try_get::<String, _>("name")? == forward_114::NAME
+            if forward_114::is_receipt(row.try_get("version")?, &row.try_get::<String, _>("name")?)
             {
                 verify_forward_114(&mut tx).await?;
                 continue;

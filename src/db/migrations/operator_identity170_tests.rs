@@ -293,3 +293,111 @@ async fn assert_registered170_rejection_is_read_only(database: &Database) {
         "invalid170 must not create either successor table"
     );
 }
+
+#[tokio::test]
+async fn postgres_optional_forward114_requires_entities_before_migration_and_capability_acceptance()
+{
+    use crate::db::capability::{CapabilityRole, SchemaTrack};
+    let url = std::env::var("MTC_TEST_POSTGRES_URL")
+        .expect("optional114 PostgreSQL contract requires PostgreSQL");
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let database = Database::connect_for_migration(fixture.url(), 5)
+        .await
+        .unwrap();
+    database.migrate().await.unwrap();
+    // Return this synthetic entity to real canonical169, leaving no successor DDL.
+    sqlx::raw_sql("DROP TABLE operator_human_grants; DROP TABLE operator_browser_sessions; DROP TABLE operator_identity_links; DELETE FROM schema_migrations WHERE version IN (170,171,172)")
+        .execute(&database.pool).await.unwrap();
+    sqlx::query("INSERT INTO schema_migrations(version,name,applied_at) VALUES($1,$2,7)")
+        .bind(forward_114::VERSION)
+        .bind(forward_114::NAME)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let ledger = |database: Database| async move {
+        sqlx::query_as::<_, (i64, String, i64)>(
+            "SELECT version,name,applied_at FROM schema_migrations ORDER BY version",
+        )
+        .fetch_all(&database.pool)
+        .await
+        .unwrap()
+    };
+    let before = ledger(database.clone()).await;
+    assert!(
+        database.migrate().await.is_err(),
+        "a name alone is not entity proof"
+    );
+    assert_eq!(ledger(database.clone()).await, before);
+    let successors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_class WHERE oid IN (to_regclass('operator_identity_links'),to_regclass('operator_browser_sessions'),to_regclass('operator_human_grants'))")
+        .fetch_one(&database.pool).await.unwrap();
+    assert_eq!(successors, 0, "reject before successor DDL");
+    assert!(
+        database
+            .verify_capabilities(CapabilityRole::Control)
+            .await
+            .is_err()
+    );
+    sqlx::raw_sql(forward_114::SQL)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    database.migrate().await.unwrap();
+    database.migrate().await.unwrap();
+    assert_eq!(
+        database
+            .verify_capabilities(CapabilityRole::Control)
+            .await
+            .unwrap()
+            .unwrap()
+            .track,
+        SchemaTrack::Linear172
+    );
+    let before = ledger(database.clone()).await;
+    let valid_bindings = bindings(&database).await;
+    // Wrong identity, missing/reversed index, and a changed constraint each
+    // reject in migration and runtime verification without rewriting receipts.
+    for mutation in [
+        "UPDATE schema_migrations SET name='unknown optional114' WHERE version=114",
+        "DROP INDEX ledger_resource_route_switches_tenant_created_idx",
+        "DROP INDEX ledger_resource_route_switches_tenant_created_idx; CREATE INDEX ledger_resource_route_switches_tenant_created_idx ON ledger_resource_route_switches(tenant_id,created_at,operation_id)",
+        "ALTER TABLE ledger_resource_route_switches DROP CONSTRAINT ledger_resource_route_switches_expected_grant_revision_check",
+        "ALTER TABLE ledger_resource_route_switches DROP CONSTRAINT ledger_resource_route_switches_status_check; ALTER TABLE ledger_resource_route_switches ADD CONSTRAINT ledger_resource_route_switches_status_check CHECK(status IN ('planned','ap plied','rolled_back'))",
+    ] {
+        sqlx::raw_sql(mutation)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        let mutated = ledger(database.clone()).await;
+        assert!(
+            database.migrate().await.is_err(),
+            "accepted mutation: {mutation}"
+        );
+        assert!(
+            database
+                .verify_capabilities(CapabilityRole::Control)
+                .await
+                .is_err(),
+            "runtime accepted mutation: {mutation}"
+        );
+        assert_eq!(ledger(database.clone()).await, mutated);
+        assert_eq!(bindings(&database).await, valid_bindings);
+        sqlx::query("UPDATE schema_migrations SET name=$1 WHERE version=114")
+            .bind(forward_114::NAME)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE ledger_resource_route_switches")
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(forward_114::SQL)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        assert_eq!(ledger(database.clone()).await, before);
+    }
+    database.migrate().await.unwrap();
+    assert_eq!(ledger(database.clone()).await, before);
+    database.close().await;
+    fixture.cleanup().await;
+}

@@ -20,6 +20,20 @@ pub(in crate::db) async fn inspect(
         .fetch_all(&mut *c)
         .await?;
     let rows = super::sql_schema_rows(rows)?;
+    let mut canonical_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let version: i64 = row.try_get("version")?;
+        let name: String = row.try_get("name")?;
+        if version == crate::db::migrations::forward_114::VERSION {
+            if !crate::db::migrations::forward_114::is_receipt(version, &name) {
+                return Err(drift("optional migration 114 identity differs"));
+            }
+            crate::db::migrations::forward_114::verify_postgres(c).await?;
+            continue;
+        }
+        canonical_rows.push(row);
+    }
+    let rows = canonical_rows;
     let versions: Vec<i64> = rows
         .iter()
         .map(|r| r.try_get("version"))

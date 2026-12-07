@@ -342,6 +342,7 @@ impl Database {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn authenticate_operator_identity(
         &self,
         issuer: &str,
@@ -351,6 +352,7 @@ impl Database {
         Ok(identity)
     }
 
+    #[cfg(test)]
     pub(crate) async fn bound_operator_identity(
         &self,
         issuer: &str,
@@ -377,6 +379,7 @@ impl Database {
         Ok((identity, row.try_get("name")?, row.try_get("link_id")?))
     }
 
+    #[cfg(test)]
     pub(crate) async fn link_operator_identity(
         &self,
         issuer: &str,
@@ -402,6 +405,7 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn unlink_operator_identity(
         &self,
         issuer: &str,

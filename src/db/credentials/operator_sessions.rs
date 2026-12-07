@@ -1,6 +1,7 @@
 use super::*;
 
 impl Database {
+    #[cfg(test)]
     pub(crate) async fn operator_identity_link_id(
         &self,
         issuer: &str,

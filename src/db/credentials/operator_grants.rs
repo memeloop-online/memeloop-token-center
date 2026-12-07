@@ -57,6 +57,7 @@ impl Database {
         Ok(grant_id)
     }
 
+    #[cfg(test)]
     pub(crate) async fn read_operator_human_grant(
         &self,
         issuer: &str,
