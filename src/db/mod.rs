@@ -512,10 +512,10 @@ impl Database {
             DeferredRequestEvents::TerminalAndArchive => 175,
         };
         if minimum != 0
-            && !self
+            && self
                 .schema_track
                 .get()
-                .is_some_and(|track| track.linear_generation() >= minimum)
+                .is_none_or(|track| track.linear_generation() < minimum)
         {
             return Err(AppError::storage("deferred_event_catalog_not_verified"));
         }
