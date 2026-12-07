@@ -1,7 +1,7 @@
 //! Request-history half of PR699's analysis interface. The session owner keeps
 //! identity authorization, relationship expansion and timezone validation.
 use super::*;
-use chrono::NaiveDate;
+use ::time::{Date, Month};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -141,13 +141,15 @@ impl ClickHouse {
                     {
                         continue;
                     }
-                    let date = NaiveDate::parse_from_str(&row.local_date, "%Y-%m-%d")
-                        .map_err(|_| HistoryError::Mismatch)?;
-                    let day = date
-                        .signed_duration_since(
-                            NaiveDate::from_ymd_opt(1970, 1, 1).ok_or(HistoryError::Mismatch)?,
-                        )
-                        .num_days();
+                    let date = Date::parse(
+                        &row.local_date,
+                        ::time::macros::format_description!("[year]-[month]-[day]"),
+                    )
+                    .map_err(|_| HistoryError::Mismatch)?;
+                    let day = (date
+                        - Date::from_calendar_date(1970, Month::January, 1)
+                            .expect("Unix epoch date"))
+                    .whole_days();
                     let at = snapshot.identity.created_at;
                     first = Some(first.map_or(at, |v| v.min(at)));
                     last = Some(last.map_or(at, |v| v.max(at)));

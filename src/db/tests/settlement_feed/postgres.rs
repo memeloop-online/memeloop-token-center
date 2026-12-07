@@ -309,9 +309,11 @@ async fn postgres_contract_ceiling_preview_keeps_financial_decision_pending() {
         .join("\n");
     let partition = format!(
         "request_records_{}",
-        chrono::DateTime::from_timestamp_millis(created_at)
-            .unwrap()
-            .format("%Y%m%d")
+        crate::db::time::format_utc_day(
+            crate::db::time::utc_day_from_millis(created_at).unwrap(),
+            true
+        )
+        .unwrap()
     );
     assert!(
         plan.contains(&partition),

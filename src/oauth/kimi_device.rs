@@ -490,9 +490,7 @@ fn issued_credential(
         .checked_add((seconds * 1000.0) as i64)
         .filter(|at| *at > now)
         .ok_or_else(failed)?;
-    let expired = chrono::DateTime::from_timestamp_millis(expires_at)
-        .ok_or_else(failed)?
-        .to_rfc3339();
+    let expired = crate::db::format_rfc3339_millis(expires_at).ok_or_else(failed)?;
     // Reuse the native credential parser/schema and refresh metadata. Device ID
     // is a transport identity, not proof of the user's Kimi account identity.
     kimi::credential_from_native_import(&json!({

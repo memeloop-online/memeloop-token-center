@@ -141,10 +141,9 @@ impl ClickHouse {
                     .entry(payload["model"].as_str().unwrap_or_default().into())
                     .or_default()
                     .accumulate(snapshot)?;
-                let day = chrono::DateTime::from_timestamp_millis(snapshot.identity.created_at)
-                    .ok_or(HistoryError::Invalid("statistics date"))?
-                    .format("%Y-%m-%d")
-                    .to_string();
+                let day = crate::db::utc_day_from_millis(snapshot.identity.created_at)
+                    .and_then(|day| crate::db::format_utc_day(day, false))
+                    .ok_or(HistoryError::Invalid("statistics date"))?;
                 days.entry(day).or_default().accumulate(snapshot)?;
                 if let Some(error) = payload["error_code"]
                     .as_str()

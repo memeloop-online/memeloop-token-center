@@ -632,15 +632,20 @@ jobs:
           database="$RUNNER_TEMP/migration-smoke.sqlite"
           export MTC_DATABASE_URL="sqlite://$database?mode=rwc"
           cargo run --locked --bin memeloop-token-center -- migrate
-          # Recreate schema 159, removing only activation metadata.
+          # Remove only activation migration 160; preserve every later migration receipt.
+          current_version="$(sqlite3 "$database" 'SELECT max(version) FROM schema_migrations')"
+          original_count="$(sqlite3 "$database" 'SELECT count(*) FROM schema_migrations')"
           sqlite3 "$database" 'DROP TABLE request_history_activation; DELETE FROM schema_migrations WHERE version = 160;'
-          test "$(sqlite3 "$database" 'SELECT max(version) FROM schema_migrations')" = 159
+          test "$(sqlite3 "$database" 'SELECT count(*) FROM schema_migrations WHERE version = 160')" = 0
+          test "$(sqlite3 "$database" 'SELECT max(version) FROM schema_migrations')" = "$current_version"
           cargo run --locked --bin memeloop-token-center -- migrate
-          test "$(sqlite3 "$database" 'SELECT max(version) FROM schema_migrations')" = 160
+          test "$(sqlite3 "$database" 'SELECT count(*) FROM schema_migrations WHERE version = 160')" = 1
+          test "$(sqlite3 "$database" "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'request_history_activation'")" = 1
+          test "$(sqlite3 "$database" 'SELECT max(version) FROM schema_migrations')" = "$current_version"
           first_count="$(sqlite3 "$database" 'SELECT count(*) FROM schema_migrations')"
           cargo run --locked --bin memeloop-token-center -- migrate
           second_count="$(sqlite3 "$database" 'SELECT count(*) FROM schema_migrations')"
-          test "$first_count" -gt 0
+          test "$first_count" = "$original_count"
           test "$second_count" = "$first_count"
       - name: PostgreSQL migration and replay smoke test
         env:
@@ -651,17 +656,22 @@ jobs:
           MTC_ARCHIVE_PATH: /tmp/mtc-migration-smoke-archive
         run: |
           cargo run --locked --bin memeloop-token-center -- migrate
-          # Exercise upgrade from 159, then replay migration 160 unchanged.
+          # Restore missing activation migration 160 without relabelling the later schema.
+          current_version="$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" -c 'SELECT max(version) FROM schema_migrations')"
+          original_count="$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" -c 'SELECT count(*) FROM schema_migrations')"
           psql -X --no-psqlrc -v ON_ERROR_STOP=1 "$MTC_DATABASE_URL" -c 'DROP TABLE request_history_activation; DELETE FROM schema_migrations WHERE version = 160;'
-          test "$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" -c 'SELECT max(version) FROM schema_migrations')" = 159
+          test "$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" -c 'SELECT count(*) FROM schema_migrations WHERE version = 160')" = 0
+          test "$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" -c 'SELECT max(version) FROM schema_migrations')" = "$current_version"
           cargo run --locked --bin memeloop-token-center -- migrate
-          test "$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" -c 'SELECT max(version) FROM schema_migrations')" = 160
+          test "$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" -c 'SELECT count(*) FROM schema_migrations WHERE version = 160')" = 1
+          test "$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" -c "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'request_history_activation'")" = 1
+          test "$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" -c 'SELECT max(version) FROM schema_migrations')" = "$current_version"
           first_count="$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" \
             -c 'SELECT count(*) FROM schema_migrations')"
           cargo run --locked --bin memeloop-token-center -- migrate
           second_count="$(psql -X --no-psqlrc -qAt "$MTC_DATABASE_URL" \
             -c 'SELECT count(*) FROM schema_migrations')"
-          test "$first_count" -gt 0
+          test "$first_count" = "$original_count"
           test "$second_count" = "$first_count"
       - name: Seed 100k-row observability scale fixture
         env:
