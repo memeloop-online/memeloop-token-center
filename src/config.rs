@@ -220,6 +220,8 @@ pub struct Config {
     /// Optional object backend. Primary S3 settings retain their meaning.
     #[serde(default)]
     pub archive_object_s3: Option<ArchiveObjectS3Config>,
+    /// Optional read-only binding for existing qualified archive objects.
+    #[serde(default)]
     pub archive_historical_object_s3: Option<ArchiveObjectS3Config>,
     #[serde(default)]
     pub archive_response_write_rules: Option<String>,

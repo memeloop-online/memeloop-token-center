@@ -199,12 +199,12 @@ impl ArchiveStore {
             .as_ref()
             .map(build_backend)
             .transpose()?;
-        if let (Some(active), Some(historical)) = (&bound_objects, &historical_objects) {
-            if active.identity == historical.identity {
-                return Err(AppError::storage(
-                    "archive_historical_backend_identity_duplicate",
-                ));
-            }
+        if let (Some(active), Some(historical)) = (&bound_objects, &historical_objects)
+            && active.identity == historical.identity
+        {
+            return Err(AppError::storage(
+                "archive_historical_backend_identity_duplicate",
+            ));
         }
 
         let write_rules = super::routing::ArchiveWriteRules::parse(
