@@ -929,6 +929,47 @@ impl ResponseArchiveProducer {
         }
     }
 
+    // Buffered delivery has already captured this exact raw source. Keep the
+    // existing publisher and recovery path, without enqueueing its bytes again.
+    pub(crate) fn publish_captured_original(
+        state: &AppState,
+        identity: ArchiveSpoolIdentity,
+        source: Arc<crate::gateway_body::carrier::BodyCarrier>,
+        staging: crate::archive_staging::ArchiveStagingKey,
+    ) {
+        let activity = state.persistence.register_archive();
+        let mut state = state.clone();
+        state.db = state.persistence_db.clone();
+        state.db.refresh_closed_persistence_pool();
+        drop(super::OwnedTask::spawn(
+            async move {
+                let _activity = activity;
+                #[cfg(test)]
+                pause_begin_ack_for_test(&state).await;
+                let memory = Arc::new(CaptureQueueMemory {
+                    _local_metrics: None,
+                    _archive_permit: None,
+                    reservation: None,
+                    _workspace: None,
+                });
+                let result = publish_captured_response(
+                    state.clone(),
+                    identity,
+                    CapturedResponse { source, staging },
+                    memory,
+                    CaptureTarget::Response,
+                )
+                .await;
+                if result.is_err() {
+                    let _ = fence_failed_capture(&state, identity, CaptureTarget::Response).await;
+                }
+                result.map(|_| ())
+            },
+            "response_spool_writer",
+            None,
+        ));
+    }
+
     #[cfg(test)]
     pub(crate) fn begin(
         state: &AppState,
