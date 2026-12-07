@@ -1063,7 +1063,6 @@ async fn cancelled_producer_fences_a_begin_that_committed_late() {
     let (entering, release) = pause_next_begin_ack_for_test(&state);
     let memory = state.proxy_memory_budget.reservation();
     let producer = ResponseArchiveProducer::begin(&state, identity, memory).unwrap();
-    let source_owner = producer.local_source_owner_for_test();
     tokio::time::timeout(std::time::Duration::from_secs(1), entering)
         .await
         .expect("writer begin must commit before the deterministic pause")
@@ -1077,7 +1076,7 @@ async fn cancelled_producer_fences_a_begin_that_committed_late() {
     release.send(()).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         fence_entered.await.unwrap();
-        while source_owner.upgrade().is_some() {
+        while state.persistence.pending_archives_for_test() != 1 {
             tokio::task::yield_now().await;
         }
     })
@@ -1220,13 +1219,13 @@ async fn terminal_tail_survives_observer_cancellation_without_waiting_for_databa
             .unwrap()
             .is_none()
     );
+    // The open capture input and the paused publisher each own an activity.
+    assert_eq!(state.persistence.pending_archives_for_test(), 2);
+    assert_archive_activity_metric(&state, 2);
     let settlement = producer
         .seal()
         .expect("terminal handoff must not wait for SQL");
     drop(settlement);
-    // The capture task and the paused publisher each own a registered activity.
-    assert_eq!(state.persistence.pending_archives_for_test(), 2);
-    assert_archive_activity_metric(&state, 2);
     let mut draining = Box::pin(state.persistence.drain());
     assert!(
         futures_util::poll!(&mut draining).is_pending(),
