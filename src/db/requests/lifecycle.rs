@@ -574,6 +574,7 @@ impl Database {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn start_proxy_forwarding_request_with_output_limit(
         &self,
         input: StartProxyRequest<'_>,
