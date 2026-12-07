@@ -730,7 +730,12 @@ jobs:
                 <(sql 'SELECT version FROM schema_migrations WHERE version <> 142 ORDER BY version')
               test "$(sql 'SELECT name FROM schema_migrations WHERE version = 142')" = 'plaintext state instead of sealed envelopes'
             }
-            cargo run --locked --bin memeloop-token-center -- migrate
+            if ! cargo run --locked --bin memeloop-token-center -- migrate; then
+              if [ "$backend" = sqlite ]; then
+                cargo test --locked --lib db::migrations::tests::sqlite_empty_catalog_migration_failure_report -- --ignored --exact --nocapture
+              fi
+              exit 1
+            fi
             check_migration_ledger
 
             # Restore the schema-159 activation fixture by undoing all known later

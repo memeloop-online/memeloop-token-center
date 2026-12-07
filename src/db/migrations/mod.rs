@@ -2526,6 +2526,57 @@ mod proxy_group_tests;
 mod tests {
     use super::{Database, Migration, apply_migration_range};
 
+    // Used only after the migration-smoke CLI failed. This opens its own empty
+    // synthetic catalog, never the caller's configured database or user rows.
+    #[tokio::test]
+    #[ignore = "migration-smoke failure report"]
+    async fn sqlite_empty_catalog_migration_failure_report() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory
+                .path()
+                .join("migration-failure-report.db")
+                .display()
+        );
+        let database = Database::connect_for_migration(&url, 8).await.unwrap();
+        let result = database.migrate().await;
+        if let Err(error) = &result {
+            match error {
+                sqlx::Error::Database(error) => {
+                    let code = error.code();
+                    let code = code
+                        .as_deref()
+                        .filter(|value| {
+                            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                        .unwrap_or("unknown");
+                    let reason = match error.message() {
+                        message if message.contains("duplicate column name") => "duplicate_column",
+                        message if message.contains("already exists") => "object_already_exists",
+                        message if message.contains("no such column") => "missing_column",
+                        message if message.contains("no such table") => "missing_table",
+                        message if message.contains("syntax error") => "syntax_error",
+                        message if message.contains("constraint failed") => "constraint_failed",
+                        _ => "unclassified",
+                    };
+                    eprintln!(
+                        "sqlite_empty_catalog_migration type=database code={code} reason={reason}"
+                    );
+                }
+                sqlx::Error::Protocol(_) => {
+                    eprintln!("sqlite_empty_catalog_migration type=protocol code=none");
+                }
+                _ => eprintln!("sqlite_empty_catalog_migration type=other code=none"),
+            }
+        }
+        database.close().await;
+        assert!(
+            result.is_ok(),
+            "empty SQLite catalog migration failed; see safe report"
+        );
+    }
+
     #[tokio::test]
     async fn raw_sql_migrations_accept_semicolons_in_comments_and_literals() {
         let directory = tempfile::tempdir().unwrap();
