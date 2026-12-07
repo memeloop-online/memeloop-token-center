@@ -6,8 +6,8 @@ use sqlx::{Column, ValueRef};
 mod event_capture;
 mod summary_batch;
 pub(crate) use event_capture::{
-    EventDraft, FrozenGenerationEvents, FrozenOperationalEvents, PreparedEventCapture,
-    TerminalEventAuthority,
+    ArchiveEventAcceptance, ArchiveEventTransition, EventDraft, FrozenArchiveEvents,
+    FrozenGenerationEvents, FrozenOperationalEvents, PreparedEventCapture, TerminalEventAuthority,
 };
 pub(super) use summary_batch::SummaryBatch;
 

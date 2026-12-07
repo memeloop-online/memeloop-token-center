@@ -1589,7 +1589,7 @@ impl Database {
             tenant_id,
             key_id,
             !self.legacy163_mode()?,
-            self.can_drain_deferred_terminal_events(),
+            (self.can_drain_deferred_terminal_events(), self.can_drain_archive_events()),
         )
         .await? {
             return Ok(false);
@@ -2610,7 +2610,7 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     tenant_id: Uuid,
     key_id: Uuid,
     started_marker: bool,
-    defer_on_cursor_contention: bool,
+    deferred_events: (bool, bool),
 ) -> Result<bool, AppError> {
     // Take the cursor timestamp only after semantic materialization and the
     // outbox acknowledgement have succeeded. Reusing the projector's lease
@@ -2663,7 +2663,7 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         ),
         None => None,
     };
-    if defer_on_cursor_contention
+    if deferred_events.0
         && (!super::lifecycle::try_request_event_cursor(transaction).await?
             || !super::terminal_projection::terminal_events_are_delivered_in_transaction(
                 transaction,

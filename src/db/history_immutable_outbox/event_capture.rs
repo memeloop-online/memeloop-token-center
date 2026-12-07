@@ -1,5 +1,8 @@
 use super::*;
 
+mod archive;
+pub(crate) use archive::{ArchiveEventAcceptance, ArchiveEventTransition, FrozenArchiveEvents};
+
 pub(super) async fn locked_capture_mode(tx: &mut Transaction<'_, Any>) -> Result<String, AppError> {
     let sql = if tx.as_mut().backend_name() == "PostgreSQL" {
         "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE"
