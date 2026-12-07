@@ -330,3 +330,68 @@ pub(in crate::db) async fn verify_sqlite(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn postgres174_prepares_partial_indexes_and_verifies_before_ledger_commit() {
+        let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("isolated PG fixture required");
+        let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+        let database = Database::connect_for_migration(fixture.url(), 4)
+            .await
+            .unwrap();
+        let mut conn = database.pool.acquire().await.unwrap();
+        // The three preexisting relations are sufficient to exercise the real
+        // registration and reentry without unrelated setup.
+        let mut tx = conn.begin().await.unwrap();
+        sqlx::raw_sql("CREATE TABLE schema_migrations(version BIGINT PRIMARY KEY,name TEXT NOT NULL,applied_at BIGINT NOT NULL);
+            INSERT INTO schema_migrations VALUES (173,'request locator window index',1);
+            CREATE TABLE generation_jobs (id TEXT PRIMARY KEY,created_at BIGINT NOT NULL);
+            CREATE TABLE request_record_locators (id TEXT PRIMARY KEY,created_at BIGINT NOT NULL);
+            CREATE TABLE proxy_operational_terminals (request_id TEXT PRIMARY KEY,request_created_at BIGINT NOT NULL)")
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        prepare(&mut conn).await.unwrap();
+        let before: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT c.relname::text,c.oid::bigint FROM pg_class c
+             JOIN pg_index i ON i.indexrelid=c.oid JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname=current_schema() AND c.relname IN
+               ('proxy_operational_terminals_finished_pending_idx','request_record_locators_finished_pending_idx',
+                'generation_jobs_request_event_pending_idx') ORDER BY c.relname",
+        ).fetch_all(&mut *conn).await.unwrap();
+        assert_eq!(before.len(), 3);
+        let pending: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version=174")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(pending, 0);
+        let mut tx = conn.begin().await.unwrap();
+        apply_migration_range(&mut tx, POSTGRES_MIGRATIONS, 174, 174)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        prepare(&mut conn).await.unwrap();
+        let after: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT c.relname::text,c.oid::bigint FROM pg_class c
+             JOIN pg_index i ON i.indexrelid=c.oid JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname=current_schema() AND c.relname IN
+               ('proxy_operational_terminals_finished_pending_idx','request_record_locators_finished_pending_idx',
+                'generation_jobs_request_event_pending_idx') ORDER BY c.relname",
+        ).fetch_all(&mut *conn).await.unwrap();
+        assert_eq!(before, after);
+        sqlx::raw_sql(
+            "DROP INDEX request_record_locators_finished_pending_idx;
+             CREATE INDEX request_record_locators_finished_pending_idx ON request_record_locators(created_at,id)
+             WHERE finished_event_envelope_json IS NULL",
+        ).execute(&mut *conn).await.unwrap();
+        assert!(verify(&mut conn).await.is_err());
+        drop(conn);
+        database.close().await;
+        fixture.cleanup().await;
+    }
+}
