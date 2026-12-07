@@ -1530,7 +1530,7 @@ async fn response_upload_workspace(state: &AppState) -> Result<Arc<CaptureQueueM
 }
 
 async fn run_response_archive_writer(
-    mut state: AppState,
+    state: AppState,
     identity: ArchiveSpoolIdentity,
     mut source_task: super::OwnedTask<CapturedResponse>,
     progress: tokio::sync::watch::Receiver<(u64, bool)>,
@@ -1550,6 +1550,16 @@ async fn run_response_archive_writer(
     else {
         return Ok(WriterOutcome::Abandoned);
     };
+    publish_captured_response(state, identity, captured, memory, target).await
+}
+
+async fn publish_captured_response(
+    mut state: AppState,
+    identity: ArchiveSpoolIdentity,
+    captured: CapturedResponse,
+    memory: Arc<CaptureQueueMemory>,
+    target: CaptureTarget,
+) -> Result<WriterOutcome, AppError> {
     let source = captured.source;
     let publication_started = std::time::Instant::now();
     let mut publication_attempt = 0_u64;
