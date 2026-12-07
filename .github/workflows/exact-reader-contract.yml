@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   rust-suite:
-    if: github.ref == 'refs/heads/ci/oidc-1f5-projection-diagnostic-20261207' && inputs.source_revision == '1f5f79d44c41fdf6514310596fc2a21078c1e30a'
+    if: github.ref == 'refs/heads/ci/67a1-compaction-diagnostic-20261207' && inputs.source_revision == '771cd8ef84cadc499843b740de03d8b3ec5d0141'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -44,12 +44,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 1f5f79d44c41fdf6514310596fc2a21078c1e30a
+          ref: 771cd8ef84cadc499843b740de03d8b3ec5d0141
           persist-credentials: false
       - name: Verify pinned product source and tree
         run: |
-          test "$(git rev-parse HEAD)" = 1f5f79d44c41fdf6514310596fc2a21078c1e30a
-          test "$(git rev-parse 'HEAD^{tree}')" = 4d81f98d45568dc9221a6af0459f5b94f2415309
+          test "$(git rev-parse HEAD)" = 771cd8ef84cadc499843b740de03d8b3ec5d0141
+          test "$(git rev-parse 'HEAD^{tree}')" = b342869497c0ed014de1d4892969b59b0313234b
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
@@ -152,7 +152,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/oidc-projection-diagnostic"
           log="$RUNNER_TEMP/oidc-projection-diagnostic/cucumber.log"
           rc=0
-          cargo test --locked --all-features --test cucumber -- --name '^Explicit turn ancestry survives client-side context compaction$' 2>&1 | tee "$log" || rc=$?
+          cargo test --locked --all-features --test cucumber -- --name '^Consecutive compactions and a later branch retain their ancestry$' 2>&1 | tee "$log" || rc=$?
           printf '%s\n' "$rc" > "$RUNNER_TEMP/oidc-projection-diagnostic/exit-code.txt"
           sed -E 's/\x1B\[[0-9;]*[mK]//g' "$log" > "$RUNNER_TEMP/oidc-projection-diagnostic/clean.log"
           test "$rc" -eq 0
@@ -161,7 +161,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         with:
-          name: oidc-1f5-projection-diagnostic
+          name: compaction-67a1-projection-diagnostic
           path: ${{ runner.temp }}/oidc-projection-diagnostic/
           retention-days: 14
           if-no-files-found: warn
