@@ -745,7 +745,9 @@ jobs:
             # changes, on an empty smoke database. Keep the boundary fixed so the
             # upgrade still exercises history activation as migrations advance.
             if [ "$backend" = postgres ]; then
-              deferred174_guard_undo='DROP TRIGGER request_locator_finished_event_delete_guard ON request_record_locators;
+              deferred174_guard_undo='DROP TRIGGER request_locator_archive_event_delete_guard ON request_record_locators;
+                DROP FUNCTION guard_request_locator_archive_event();
+                DROP TRIGGER request_locator_finished_event_delete_guard ON request_record_locators;
                 DROP FUNCTION guard_request_locator_finished_event();'
               import168_undo='DROP TRIGGER request_locator_exact_import_guard ON request_record_locators;
                 DROP TRIGGER unlinked_exact_import_insert_guard ON session_archive_unlinked_requests;
@@ -755,7 +757,8 @@ jobs:
                 DROP TABLE exact_import_receipts;
                 DROP TABLE request_identity_claims;'
             else
-              deferred174_guard_undo='DROP TRIGGER request_locator_finished_event_delete_guard;'
+              deferred174_guard_undo='DROP TRIGGER request_locator_archive_event_delete_guard;
+                DROP TRIGGER request_locator_finished_event_delete_guard;'
               import168_undo='DROP TRIGGER request_locator_exact_import_guard;
                 DROP TRIGGER unlinked_exact_import_insert_guard;
                 DROP TRIGGER unlinked_exact_import_update_guard;
@@ -763,6 +766,8 @@ jobs:
                 DROP TABLE request_identity_claims;'
             fi
             sql "BEGIN; $deferred174_guard_undo
+              DROP INDEX request_record_locators_archive_event_pending_idx;
+              ALTER TABLE request_record_locators DROP COLUMN archive_event_envelope_json;
               DROP INDEX proxy_operational_terminals_finished_pending_idx;
               DROP INDEX request_record_locators_finished_pending_idx;
               DROP INDEX generation_jobs_request_event_pending_idx;

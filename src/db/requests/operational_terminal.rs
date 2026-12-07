@@ -276,7 +276,7 @@ impl Database {
                 Some(row) => Some(crate::db::history_immutable_outbox::EventDraft::from_row(row)?.prepare(&mut tx).await?),
                 None => None,
             };
-            if self.should_defer_terminal_events() {
+            if self.defer_terminal_events_for_request(&mut tx, &claim.request_id.to_string()).await? {
                 let finished = prepared.ok_or_else(conflict)?;
                 let envelope = crate::db::history_immutable_outbox::FrozenOperationalEvents::freeze(
                     &mut tx, pending_started, finished,

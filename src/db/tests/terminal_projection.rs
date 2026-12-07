@@ -1897,7 +1897,9 @@ async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recover
         .unwrap()
         .with_terminal_projection_enabled(false);
     db.migrate().await.unwrap();
-    db.deferred_operational_events_test = (true, true);
+    db = db
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Terminal)
+        .unwrap();
     let (key, reservation, id) = admitted(&db, false).await;
     let mut gate = db.pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
@@ -1981,6 +1983,11 @@ async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recover
     .await
     .unwrap();
     assert_eq!(source_state, (0, 1, 1));
+    db = db
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Off)
+        .unwrap();
+    assert!(!db.should_defer_terminal_events());
+    assert!(db.can_drain_deferred_terminal_events());
     gate.rollback().await.unwrap();
     db.publish_pending_proxy_started_events().await.unwrap();
     db.publish_pending_proxy_started_events().await.unwrap();
@@ -2054,6 +2061,10 @@ async fn postgres_generation_admission_and_preparation_failure_commit_under_sse_
         .execute(&mut *gate)
         .await
         .unwrap();
+    let rollback_db = db
+        .clone()
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Off)
+        .unwrap();
     let id = Uuid::now_v7();
     let (started_revision, finished_revision) =
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2080,7 +2091,7 @@ async fn postgres_generation_admission_and_preparation_failure_commit_under_sse_
                 .unwrap();
             assert!(matches!(started, CreateGenerationJobResult::Created(_)));
             let started_revision = generation_capture_revision(&db, id, "preparing").await;
-            let failed = db
+            let failed = rollback_db
                 .fail_generation_job_preparation(key.key_id, id, "generation_archive_failed")
                 .await
                 .unwrap();
@@ -2101,7 +2112,10 @@ async fn postgres_generation_admission_and_preparation_failure_commit_under_sse_
     assert_eq!(event_count, 0);
     gate.rollback().await.unwrap();
     for _ in 0..2 {
-        db.publish_pending_proxy_started_events().await.unwrap();
+        rollback_db
+            .publish_pending_proxy_started_events()
+            .await
+            .unwrap();
     }
     let events: Vec<String> = sqlx::query_scalar(
         "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
@@ -2169,7 +2183,15 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
         .unwrap()
         .with_terminal_projection_enabled(false);
     db.migrate().await.unwrap();
-    db.deferred_operational_events_test = (true, true);
+    db = db
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::TerminalAndArchive)
+        .unwrap();
+    let rollback_db = db
+        .clone()
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Off)
+        .unwrap();
+    assert!(!rollback_db.should_defer_archive_events());
+    assert!(rollback_db.can_drain_archive_events());
     db.history_start().await.unwrap();
     let (key, reservation, id) =
         admit_request(&db, false, None, "gap://terminal-projection/request", true).await;
@@ -2209,7 +2231,7 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
         .unwrap();
 
     let accept_archive = |kind: &'static str, previous, transition| {
-        let (db, key, rid) = (&db, &key, &rid);
+        let (db, key, rid) = (&rollback_db, &key, &rid);
         async move {
             let mut tx = db.begin_write_transaction().await.unwrap();
             sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
@@ -2236,12 +2258,13 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
             .prepare(&mut tx)
             .await
             .unwrap();
-            db.defer_archive_event_in_transaction(
+            db.publish_or_defer_archive_event_in_transaction(
                 &mut tx,
                 BufferedArchivePurpose::Request,
                 previous,
                 transition,
-                prepared,
+                Some(prepared),
+                unix_millis(),
             )
             .await
             .unwrap();
@@ -2297,7 +2320,10 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
     deletion.rollback().await.unwrap();
     cursor.rollback().await.unwrap();
     for _ in 0..4 {
-        db.publish_pending_proxy_started_events().await.unwrap();
+        rollback_db
+            .publish_pending_proxy_started_events()
+            .await
+            .unwrap();
     }
     let events: Vec<String> = sqlx::query_scalar(
         "SELECT e.event_kind FROM request_events e

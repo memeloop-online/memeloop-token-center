@@ -274,7 +274,8 @@ impl Database {
         }
         #[cfg(not(test))]
         {
-            false
+            self.can_drain_deferred_terminal_events()
+                && self.deferred_request_events != crate::config::DeferredRequestEvents::Off
         }
     }
 

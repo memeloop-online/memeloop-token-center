@@ -462,6 +462,7 @@ async fn postgres_request_admission_lost_commit_ack_never_dispatches_and_orphan_
         connection_profile: crate::db::ConnectionProfile::Serve,
         backend: DatabaseBackend::PostgreSql,
         terminal_projection_enabled: false,
+        deferred_request_events: crate::config::DeferredRequestEvents::Off,
         // Reopening the same mapped schema preserves its migration-verified track.
         schema_track: fixture.db.schema_track.clone(),
         deferred_operational_events_test: fixture.db.deferred_operational_events_test,
@@ -859,6 +860,7 @@ impl PgFixture {
             connection_profile: crate::db::ConnectionProfile::Serve,
             backend: DatabaseBackend::PostgreSql,
             terminal_projection_enabled: false,
+            deferred_request_events: crate::config::DeferredRequestEvents::Off,
             schema_track: std::sync::Arc::new(std::sync::OnceLock::new()),
             deferred_operational_events_test: (false, false),
             gateway_persistence: isolated_gateway_persistence(&url, &schema),
@@ -1041,6 +1043,7 @@ async fn postgres_seal_precedes_terminal_delivery_and_survives_producer_loss() {
         connection_profile: crate::db::ConnectionProfile::Serve,
         backend: DatabaseBackend::PostgreSql,
         terminal_projection_enabled: false,
+        deferred_request_events: crate::config::DeferredRequestEvents::Off,
         // Reopening the same mapped schema preserves its migration-verified track.
         schema_track: fixture.db.schema_track.clone(),
         deferred_operational_events_test: fixture.db.deferred_operational_events_test,
@@ -1119,6 +1122,7 @@ async fn postgres_seal_cancelled_inside_commit_remains_recoverable_after_reconne
         connection_profile: crate::db::ConnectionProfile::Serve,
         backend: DatabaseBackend::PostgreSql,
         terminal_projection_enabled: false,
+        deferred_request_events: crate::config::DeferredRequestEvents::Off,
         // Reopening the same mapped schema preserves its migration-verified track.
         schema_track: fixture.db.schema_track.clone(),
         deferred_operational_events_test: fixture.db.deferred_operational_events_test,

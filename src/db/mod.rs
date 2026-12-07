@@ -328,6 +328,7 @@ pub struct Database {
     connection_profile: ConnectionProfile,
     backend: DatabaseBackend,
     terminal_projection_enabled: bool,
+    deferred_request_events: crate::config::DeferredRequestEvents,
     schema_track: std::sync::Arc<std::sync::OnceLock<capability::SchemaTrack>>,
     gateway_persistence: std::sync::Arc<gateway_persistence::GatewayPersistence>,
     #[cfg(test)]
@@ -497,6 +498,37 @@ impl Database {
     pub fn with_terminal_projection_enabled(mut self, enabled: bool) -> Self {
         self.terminal_projection_enabled = enabled;
         self
+    }
+
+    pub(crate) fn with_deferred_request_events(
+        mut self,
+        mode: crate::config::DeferredRequestEvents,
+    ) -> Result<Self, AppError> {
+        use crate::config::DeferredRequestEvents;
+        let minimum = match mode {
+            DeferredRequestEvents::Off => 0,
+            DeferredRequestEvents::Terminal => 174,
+            DeferredRequestEvents::TerminalAndArchive => 175,
+        };
+        if minimum != 0
+            && !self
+                .schema_track
+                .get()
+                .is_some_and(|track| track.linear_generation() >= minimum)
+        {
+            return Err(AppError::storage("deferred_event_catalog_not_verified"));
+        }
+        #[cfg(test)]
+        {
+            self.deferred_operational_events_test = (
+                self.schema_track
+                    .get()
+                    .is_some_and(|track| track.linear_generation() >= 174),
+                mode != DeferredRequestEvents::Off,
+            );
+        }
+        self.deferred_request_events = mode;
+        Ok(self)
     }
 
     #[cfg(test)]
@@ -785,6 +817,7 @@ impl Database {
             },
             backend,
             terminal_projection_enabled: false,
+            deferred_request_events: crate::config::DeferredRequestEvents::Off,
             schema_track: std::sync::Arc::new(std::sync::OnceLock::new()),
             auxiliary_pool_max_connections: 2,
             connection_profile: profile,
@@ -969,6 +1002,7 @@ impl Database {
             },
             backend: self.backend,
             terminal_projection_enabled: self.terminal_projection_enabled,
+            deferred_request_events: self.deferred_request_events,
             schema_track: self.schema_track.clone(),
             auxiliary_pool_max_connections: self.auxiliary_pool_max_connections,
             connection_profile: self.connection_profile,

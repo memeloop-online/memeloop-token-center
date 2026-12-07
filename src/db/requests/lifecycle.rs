@@ -2247,6 +2247,9 @@ impl Database {
             input.usage_basis
         };
         BudgetHold::set_phase(&mut hold, "terminal_facts_and_event");
+        let defer_finished_event = self
+            .defer_terminal_events_for_request(&mut transaction, &input.request_id.to_string())
+            .await?;
         let finished = record_request_finished_with_basis_and_metering_in_transaction(
             &mut transaction,
             &FinishRequest {
@@ -2279,7 +2282,7 @@ impl Database {
                 }),
             TerminalMetadata {
                 started_marker: !self.legacy163_mode()?,
-                defer_finished_event: self.should_defer_terminal_events(),
+                defer_finished_event,
                 cause: input.terminal_cause,
                 cache_coverage: usage.cache_coverage.filter(|coverage| {
                     usage_basis == Some(crate::model::RequestUsageBasis::ProviderReported)

@@ -111,7 +111,31 @@ impl Database {
     }
 
     pub(crate) fn should_defer_archive_events(&self) -> bool {
-        self.can_drain_archive_events() && self.should_defer_terminal_events()
+        self.can_drain_archive_events()
+            && self.should_defer_terminal_events()
+            && (self.deferred_request_events
+                == crate::config::DeferredRequestEvents::TerminalAndArchive
+                || (cfg!(test)
+                    && self.deferred_request_events == crate::config::DeferredRequestEvents::Off))
+    }
+
+    pub(in crate::db) async fn defer_terminal_events_for_request(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        request_id: &str,
+    ) -> Result<bool, AppError> {
+        if self.should_defer_terminal_events() {
+            return Ok(true);
+        }
+        if !self.can_drain_deferred_terminal_events() {
+            return Ok(false);
+        }
+        // Callers already own the request/job CAS. Off stops new deferred work,
+        // but cannot let synchronous publication overtake accepted receipts.
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1))",
+        ).bind(request_id).fetch_one(&mut **tx).await?;
+        Ok(pending != 0)
     }
 
     pub(crate) async fn publish_or_defer_archive_event_in_transaction(
@@ -124,12 +148,20 @@ impl Database {
         now: i64,
     ) -> Result<u64, AppError> {
         use crate::db::history_immutable_outbox::PreparedEventCapture;
-        if !self.should_defer_archive_events() {
-            return PreparedEventCapture::publish(tx, prepared, now).await;
-        }
         let Some(prepared) = prepared else {
             return Ok(0);
         };
+        let mut deferred = self.should_defer_archive_events();
+        if !deferred && self.can_drain_archive_events() {
+            let (_, _, request) = prepared.request_identity();
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.archive_event_envelope_json IS NOT NULL OR l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1))",
+            ).bind(request).fetch_one(&mut **tx).await?;
+            deferred = pending != 0;
+        }
+        if !deferred {
+            return PreparedEventCapture::publish(tx, Some(prepared), now).await;
+        }
         self.defer_archive_event_in_transaction(tx, purpose, previous_state, transition, prepared)
             .await?;
         Ok(1)

@@ -76,12 +76,20 @@ impl Database {
         now: i64,
     ) -> Result<u64, AppError> {
         use crate::db::history_immutable_outbox::{FrozenGenerationEvents, PreparedEventCapture};
-        if !self.should_defer_terminal_events() {
-            return PreparedEventCapture::publish(tx, prepared, now).await;
-        }
         let Some(prepared) = prepared else {
             return Ok(0);
         };
+        if !self.should_defer_terminal_events() {
+            let pending: i64 = if self.can_drain_deferred_terminal_events() {
+                sqlx::query_scalar("SELECT CAST(COUNT(*) AS BIGINT) FROM generation_jobs WHERE id=$1 AND request_event_envelope_json IS NOT NULL")
+                    .bind(job_id.to_string()).fetch_one(&mut **tx).await?
+            } else {
+                0
+            };
+            if pending == 0 {
+                return PreparedEventCapture::publish(tx, Some(prepared), now).await;
+            }
+        }
         // The caller has just inserted or changed this job in the same
         // transaction. The consumer takes the same row before reading the batch.
         let id = job_id.to_string();

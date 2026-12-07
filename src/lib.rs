@@ -309,6 +309,9 @@ impl AppState {
                 ));
             }
         }
+        let db = db
+            .with_deferred_request_events(config.deferred_request_events)
+            .map_err(InitializationError::Database)?;
         db.refresh_http_settings()
             .await
             .map_err(InitializationError::Database)?;
