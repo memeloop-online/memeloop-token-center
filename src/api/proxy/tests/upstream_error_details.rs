@@ -219,40 +219,21 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
             .expect(1)
             .mount(&upstream)
             .await;
-        use std::io::Write;
-        let preparing = response_usage_fixture_with_uri(label, upstream.uri(), 0);
-        writeln!(
-            std::io::stderr(),
-            "http-error-contract fixture_pending future_bytes={}",
-            std::mem::size_of_val(&preparing)
+        let fixture = response_usage_fixture_with_uri(label, upstream.uri(), 0).await;
+        let response = send_chat_usage_request(
+            &fixture,
+            &json!({
+                "model": fixture.model,
+                "messages": [{ "role": "user", "content": "submitted-private-canary" }],
+                "max_tokens": 64,
+                "stream": false
+            }),
         )
-        .unwrap();
-        let fixture = preparing.await;
-        writeln!(std::io::stderr(), "http-error-contract fixture_ready").unwrap();
-        let request_body = json!({
-            "model": fixture.model,
-            "messages": [{ "role": "user", "content": "submitted-private-canary" }],
-            "max_tokens": 64,
-            "stream": false
-        });
-        let sending = send_chat_usage_request(&fixture, &request_body);
-        writeln!(
-            std::io::stderr(),
-            "http-error-contract send_pending future_bytes={}",
-            std::mem::size_of_val(&sending)
-        )
-        .unwrap();
-        let response = sending.await;
-        writeln!(std::io::stderr(), "http-error-contract response_received").unwrap();
+        .await;
         assert_eq!(response.status().as_u16(), status);
         let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
             .unwrap();
-        writeln!(
-            std::io::stderr(),
-            "http-error-contract response_body_complete"
-        )
-        .unwrap();
         cancellation::assert_single_unknown_receipt(
             &fixture,
             i64::from(status),
@@ -279,15 +260,7 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
         assert_eq!(record.route_id, Some(fixture.route_id));
         assert!(record.usage.tokens.is_none());
         assert_eq!(record.billing.cost, None);
-        let restoring = restored_rejection(&fixture, record.request_id);
-        writeln!(
-            std::io::stderr(),
-            "http-error-contract original_pending future_bytes={}",
-            std::mem::size_of_val(&restoring)
-        )
-        .unwrap();
-        let stored = restoring.await;
-        writeln!(std::io::stderr(), "http-error-contract original_complete").unwrap();
+        let stored = restored_rejection(&fixture, record.request_id).await;
         let original = json!({
             "error": { "message": message, "code": code, "api_key": "must-not-retain" },
             "usage": { "prompt_tokens": 500, "completion_tokens": 100 }
@@ -328,34 +301,20 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
                 .contains("must-not-retain")
         );
         let expected_detail_supplier = projected.cloned();
-        let headers = http::HeaderMap::new();
-        let downloading = crate::api::request_detail::request_archive_content_response(
+        let download = crate::api::request_detail::request_archive_content_response(
             &fixture.state,
-            &headers,
+            &http::HeaderMap::new(),
             &refs,
             crate::api::request_detail::RequestArchiveSide::Response,
-        );
-        writeln!(
-            std::io::stderr(),
-            "http-error-contract download_pending future_bytes={}",
-            std::mem::size_of_val(&downloading)
         )
+        .await
         .unwrap();
-        let download = downloading.await.unwrap();
         assert_eq!(download.status().as_u16(), 200);
         let downloaded = to_bytes(download.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
             .unwrap();
         assert_eq!(downloaded, stored);
-        let detailing = crate::api::request_detail::request_detail(&fixture.state, refs);
-        writeln!(
-            std::io::stderr(),
-            "http-error-contract detail_pending future_bytes={}",
-            std::mem::size_of_val(&detailing)
-        )
-        .unwrap();
-        let detail = detailing.await;
-        writeln!(std::io::stderr(), "http-error-contract detail_complete").unwrap();
+        let detail = crate::api::request_detail::request_detail(&fixture.state, refs).await;
         assert_eq!(detail.view.supplier_error, expected_detail_supplier);
         assert_eq!(detail.response_body, original);
         assert!(detail.archive.response.complete);
