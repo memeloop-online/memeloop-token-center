@@ -1053,6 +1053,7 @@ impl PluginRuntime {
                 .map_err(|error| plugin_failure(plugin_id, error))?
         };
         let guest = bindings.memeloop_token_center_group_routing_v1();
+        let execution_started = Instant::now();
         let output = if observe {
             guest.call_observe(&mut store, &encoded)
         } else {
@@ -1063,9 +1064,11 @@ impl PluginRuntime {
             tracing::debug!(%plugin_id, observe, "group routing guest returned an error");
             invalid()
         })?;
-        let elapsed = started_at.elapsed();
-        if elapsed >= timeout {
-            tracing::debug!(%plugin_id, observe, ?elapsed, ?timeout, "group routing guest exceeded its deadline");
+        let finished_at = Instant::now();
+        if finished_at >= deadline {
+            let setup = execution_started.duration_since(started_at);
+            let execution = finished_at.duration_since(execution_started);
+            tracing::debug!(%plugin_id, observe, ?setup, ?execution, ?timeout, "group routing guest exceeded its deadline");
             return Err(invalid());
         }
         if output.len() > MAX_GROUP_ROUTING_JSON_BYTES {
