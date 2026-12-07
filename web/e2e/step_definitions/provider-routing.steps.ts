@@ -289,14 +289,14 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await assertVisible(proxyGroupDenial);
   await assertExactText(proxyGroupDenial, '你没有管理代理组的权限，请联系管理员开通。');
   assert.equal(await proxyGroupsLink.getAttribute('aria-current'), 'page');
-  assert.equal(new URL(page.url()).searchParams.get('view'), 'proxy-groups');
+  assert.equal(new URL(page.url()).pathname, '/proxy-groups');
   await assertNoCount(proxyGroups.getByRole('button', { name: '新建代理组', exact: true }));
   await assertNoCount(proxyGroups.locator('form'));
   assert.deepEqual(groupListRequests, []);
   const returnedQuotaBatch = expectQuotaBatch(quotaPaths);
   await proxyGroups.getByRole('button', { name: '返回上游账号', exact: true }).click();
   await assertVisible(page.locator('.provider-list'));
-  assert.equal(new URL(page.url()).searchParams.get('view'), 'providers');
+  assert.equal(new URL(page.url()).pathname, '/providers');
   await returnedQuotaBatch();
   const onboarding = page.locator('.create-journey');
   await onboarding.locator('[data-workspace-toggle]').click();
@@ -376,7 +376,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
     (async () => {
       await assertVisible(leaveAuthorization);
       await assertExactText(leaveAuthorization.locator('p'), '离开授权页？授权可能尚未完成。已提交的请求会继续处理，结果可能仍未确认。返回后先检查账号状态。结果未确认时，先不要再提交一次。');
-      assert.equal(new URL(page.url()).searchParams.get('view'), 'providers');
+      assert.equal(new URL(page.url()).pathname, '/providers');
       await leaveAuthorization.getByRole('button', { name: '确认继续', exact: true }).click();
     })(),
   ]);

@@ -293,7 +293,7 @@ When('连续新请求进入活跃状态并分别完成为成功和错误', async
   observation.baselineSessionListRequests = observation.sessionListRequests.length;
   observation.baselineSessionSummaryRequests = observation.sessionSummaryRequests.length;
   recordSessionRefresh(observation, 'baseline');
-  const sendCall = (index: number) => fetch(new URL('/v1/chat/completions', page.url()), {
+  const sendCall = (index: number) => fetch(new URL('/v1/chat/completions', baseURL), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${seed.sessionClientCredential}`,
