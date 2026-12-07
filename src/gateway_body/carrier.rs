@@ -453,7 +453,7 @@ impl BodyCarrier {
                         if response_spill_groups && pressure && spill_error.is_none()
                             && let Some(persistence) = &background_spill
                         {
-                            match source.prepare_spill(None, true, response_spill_groups).await {
+                            match source.prepare_spill(None, true, response_spill_groups) {
                                 Ok(Some(attempt)) => pending_spill = Some(CaptureSpill::start(attempt, persistence)),
                                 Ok(None) => pressure = false,
                                 Err(error) => { spill::observe_failure(&error); spill_error = Some(error); }
@@ -517,10 +517,7 @@ impl BodyCarrier {
                     // The accepted allocation already owns its ingress credit.
                     // Submit one existing spill without waiting for its PUT ACK;
                     // later input and EOF keep the same source responsibility.
-                    match source
-                        .prepare_spill(None, true, response_spill_groups)
-                        .await
-                    {
+                    match source.prepare_spill(None, true, response_spill_groups) {
                         Ok(Some(attempt)) => {
                             pending_spill = Some(CaptureSpill::start(attempt, persistence));
                         }
@@ -719,18 +716,10 @@ impl BodyCarrier {
         &self,
         prepaid: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
     ) -> Result<Option<PreparedSpill>, AppError> {
-        self.prepare_offload_for_pressure(prepaid, false).await
+        self.prepare_spill(prepaid, false, false)
     }
 
-    async fn prepare_offload_for_pressure(
-        &self,
-        prepaid: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
-        prefer_largest: bool,
-    ) -> Result<Option<PreparedSpill>, AppError> {
-        self.prepare_spill(prepaid, prefer_largest, false).await
-    }
-
-    async fn prepare_spill(
+    fn prepare_spill(
         &self,
         mut prepaid: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
         prefer_largest: bool,
