@@ -2232,7 +2232,19 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
         .unwrap();
     assert_eq!(before, 0);
     cursor.rollback().await.unwrap();
-    for _ in 0..4 {
+    db.publish_pending_request_events(true).await.unwrap();
+    db.publish_pending_request_events(true).await.unwrap();
+    let mut deletion = db.pool.begin().await.unwrap();
+    let error = sqlx::query("DELETE FROM request_record_locators WHERE id=$1")
+        .bind(&rid)
+        .execute(&mut *deletion)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, sqlx::Error::Database(ref cause) if cause.message().contains("unpublished archive event"))
+    );
+    deletion.rollback().await.unwrap();
+    for _ in 0..2 {
         db.publish_pending_request_events(true).await.unwrap();
     }
     let events: Vec<String> = sqlx::query_scalar(
