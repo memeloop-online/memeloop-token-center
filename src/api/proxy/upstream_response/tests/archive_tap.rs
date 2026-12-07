@@ -13,6 +13,13 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
     for slow_primary in [true, false] {
         for training in [false, true] {
             for sse in [false, true] {
+                let (_dir, mut state, _pool, identity) =
+                    crate::response_archive_spool::tests::fixture().await;
+                let failure_path = format!(
+                    "/tap-contract/tenants/{}/raw/v1/{}/response.json.failed",
+                    identity.tenant_id, identity.request_id
+                );
+                let failure_acked = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let secondary = Arc::new(MockServer::start().await);
                 let primary_requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
                 let (release_http, http_released) = tokio::sync::watch::channel(!slow_primary);
@@ -20,9 +27,13 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                 let primary_uri = format!("http://{}", listener.local_addr().unwrap());
                 let primary_app = axum::Router::new().fallback({
                     let requests = primary_requests.clone();
+                    let failure_path = failure_path.clone();
+                    let failure_acked = failure_acked.clone();
                     move |request: axum::extract::Request| {
                         let requests = requests.clone();
                         let mut released = http_released.clone();
+                        let failure_path = failure_path.clone();
+                        let failure_acked = failure_acked.clone();
                         async move {
                             requests.lock().unwrap().push(format!(
                                 "{} {}",
@@ -31,6 +42,28 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                             ));
                             if !*released.borrow_and_update() {
                                 let _ = released.changed().await;
+                            }
+                            if request.uri().path() == failure_path {
+                                if request.method() == axum::http::Method::PUT {
+                                    let bytes = axum::body::to_bytes(request.into_body(), 4096)
+                                        .await
+                                        .unwrap();
+                                    assert_eq!(
+                                        bytes.as_ref(),
+                                        br#"{"format_version":1,"reason":"capture_failed"}"#
+                                    );
+                                    failure_acked.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    return axum::http::StatusCode::OK;
+                                }
+                                if request.method() == axum::http::Method::HEAD {
+                                    return if failure_acked
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                    {
+                                        axum::http::StatusCode::OK
+                                    } else {
+                                        axum::http::StatusCode::NOT_FOUND
+                                    };
+                                }
                             }
                             axum::http::StatusCode::SERVICE_UNAVAILABLE
                         }
@@ -43,8 +76,6 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                     .respond_with(ResponseTemplate::new(503))
                     .mount(&secondary)
                     .await;
-                let (_dir, mut state, _pool, identity) =
-                    crate::response_archive_spool::tests::fixture().await;
                 let mut config = (*state.config).clone();
                 config.archive_backend = ArchiveBackend::S3;
                 config.s3_endpoint = Some(primary_uri);
@@ -155,6 +186,17 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                 .expect("abandoned source owner must exit after fence release");
                 state.persistence.drain_for_test().await;
                 assert_eq!(probe.calls(), 1, "teardown must not create a second fence");
+                assert!(
+                    failure_acked.load(std::sync::atomic::Ordering::SeqCst),
+                    "drain must follow the real failure-marker ACK"
+                );
+                assert!(
+                    state
+                        .archive
+                        .raw_capture_failed(identity.tenant_id, identity.request_id, "response")
+                        .await
+                        .unwrap()
+                );
                 assert!(no_root(&primary_requests.lock().unwrap()));
                 assert!(!secondary.received_requests().await.unwrap().iter().any(|r| r.method.as_str() == "PUT" && r.url.path().ends_with(&root_suffix)));
                 assert_eq!(
