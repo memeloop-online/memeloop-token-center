@@ -251,11 +251,16 @@ impl Database {
                 ));
             }
         }
+        if last == Some(174) {
+            crate::db::migrations::validate_sqlite_deferred_event_capability(&mut tx).await?;
+        }
         tx.commit().await?;
         self.install_schema_track(if last == Some(166) {
             super::SchemaTrack::Linear166
         } else {
-            if last == Some(173) {
+            if last == Some(174) {
+                super::SchemaTrack::Linear174
+            } else if last == Some(173) {
                 super::SchemaTrack::Linear173
             } else if last == Some(172) {
                 super::SchemaTrack::Linear172

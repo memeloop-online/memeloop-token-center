@@ -32,6 +32,7 @@ pub enum SchemaTrack {
     Linear171,
     Linear172,
     Linear173,
+    Linear174,
 }
 impl SchemaTrack {
     pub(crate) fn linear_generation(&self) -> i64 {
@@ -47,6 +48,7 @@ impl SchemaTrack {
             Self::Linear171 => 171,
             Self::Linear172 => 172,
             Self::Linear173 => 173,
+            Self::Linear174 => 174,
         }
     }
 }
@@ -301,6 +303,28 @@ pub fn manifest() -> CapabilityManifest {
                 ))
                 .to_hex()
                 .to_string(),
+                columns: Vec::new(),
+            },
+            CapabilityNode {
+                id: "history.deferred_request_events.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["proxy.started_pending.v1", "model.native_request_window.v1"],
+                migration_source_digest: blake3::hash(
+                    concat!(
+                        include_str!("../../migrations/common/0174_deferred_request_events.sql"),
+                        include_str!(
+                            "../../migrations/postgres/0174_deferred_request_events_guard.sql"
+                        ),
+                        include_str!(
+                            "../../migrations/sqlite/0174_deferred_request_events_guard.sql"
+                        ),
+                    )
+                    .as_bytes(),
+                )
+                .to_hex()
+                .to_string(),
+                // The resumable preparation may stage these columns before ledger 174.
+                // The registered capability validates the more exact 174 catalog.
                 columns: Vec::new(),
             },
         ],

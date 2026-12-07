@@ -1800,3 +1800,346 @@ async fn postgres_terminal_writer_does_not_capture_sibling_events() {
         .await
         .unwrap();
 }
+
+/// Diagnostic for the ungated compatibility path on the release baseline.
+/// When that path is retired, replace the blocked-state assertion with a
+/// successful terminal commit while the same PostgreSQL cursor stays held.
+#[tokio::test]
+#[ignore = "requires CI PostgreSQL"]
+async fn postgres_synchronous_finish_waits_on_global_event_cursor() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect_with_max(isolated.url(), 6).await.unwrap();
+    db.migrate().await.unwrap();
+    let (key, reservation, id) = admitted(&db, false).await;
+    let reservation_id = reservation.id;
+    let mut gate = db.pool.begin().await.unwrap();
+    let gate_pid: i64 = sqlx::query_scalar("SELECT pg_backend_pid()::BIGINT")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+        .bind(0x4d54_4345_i32)
+        .bind(1_i32)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let writer_db = db.clone().with_terminal_projection_enabled(false);
+    let writer = tokio::spawn(async move {
+        writer_db
+            .finish_proxy_request(finish(&key, &reservation, id))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks l
+                 WHERE l.locktype='advisory' AND NOT l.granted
+                   AND l.classid::BIGINT=$1 AND l.objid::BIGINT=$2 AND l.objsubid=2
+                   AND CAST($3 AS INTEGER)=ANY(pg_blocking_pids(l.pid))",
+            )
+            .bind(0x4d54_4345_i64)
+            .bind(1_i64)
+            .bind(gate_pid)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if blocked == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the synchronous request must reach the held SSE cursor");
+    let visible: (Option<i64>, i64, i64) = sqlx::query_as(
+        "SELECT q.completed_at,
+                (SELECT COUNT(*) FROM ledger_entries WHERE source=q.reservation_id AND kind='usage'),
+                (SELECT COUNT(*) FROM request_events WHERE request_id=q.id AND event_kind='finished')
+         FROM request_records q WHERE q.id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(visible, (None, 0, 0));
+    gate.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .expect("unlocking the SSE cursor releases the synchronous writer")
+        .unwrap()
+        .unwrap();
+    assert_counts_for_event(&db, id, reservation_id, 1, "finished").await;
+    db.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CI PostgreSQL"]
+async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recovers_without_source() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let mut db = Database::connect_with_max(isolated.url(), 6)
+        .await
+        .unwrap()
+        .with_terminal_projection_enabled(false);
+    db.migrate().await.unwrap();
+    db.deferred_operational_events_test = (true, true);
+    let (key, reservation, id) = admitted(&db, false).await;
+    let mut gate = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+        .bind(0x4d54_4345_i32)
+        .bind(1_i32)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        db.finish_proxy_request(finish(&key, &reservation, id)),
+    )
+    .await
+    .expect("the terminal transaction must commit independently of the SSE cursor")
+    .unwrap();
+    db.publish_pending_proxy_started_events().await.unwrap();
+    let visible: (Option<i64>, i64, i64, i64) = sqlx::query_as(
+        "SELECT q.completed_at,
+                (SELECT COUNT(*) FROM ledger_entries WHERE source=q.reservation_id AND kind='usage'),
+                (SELECT COUNT(*) FROM request_stats_facts WHERE request_id=q.id),
+                (SELECT COUNT(*) FROM request_events WHERE request_id=q.id AND event_kind='finished')
+         FROM request_records q WHERE q.id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(visible.0.is_some());
+    assert_eq!((visible.1, visible.2, visible.3), (1, 1, 0));
+    let replay = db
+        .finish_proxy_request(finish(&key, &reservation, id))
+        .await;
+    assert!(matches!(
+        replay,
+        Ok(FinishProxyRequestResult::AlreadyFinished { .. })
+    ));
+    assert!(matches!(
+        db.history_refresh().await,
+        Err(crate::request_history::HistoryError::Changed)
+    ));
+    assert!(
+        sqlx::query("DELETE FROM request_record_locators WHERE id=$1")
+            .bind(id.to_string())
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
+    // Retire the actual leaf used by the request rather than issuing a
+    // row DELETE. The frozen locator must outlive that schema operation.
+    let leaf: String = sqlx::query_scalar(
+        "SELECT c.relname::TEXT FROM request_records r JOIN pg_class c ON c.oid=r.tableoid WHERE r.id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let suffix = leaf
+        .strip_prefix("request_records_")
+        .expect("request lives in a request-record leaf partition");
+    assert!(suffix.len() == 8 && suffix.bytes().all(|byte| byte.is_ascii_digit()));
+    let mut retire = db.pool.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE request_records DETACH PARTITION {leaf}"
+    )))
+    .execute(&mut *retire)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {leaf}")))
+        .execute(&mut *retire)
+        .await
+        .unwrap();
+    retire.commit().await.unwrap();
+    let source_state: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM request_records WHERE id=$1),
+                (SELECT COUNT(*) FROM request_record_locators WHERE id=$1 AND finished_event_envelope_json IS NOT NULL),
+                CAST(CASE WHEN to_regclass($2) IS NULL THEN 1 ELSE 0 END AS BIGINT)",
+    )
+    .bind(id.to_string())
+    .bind(&leaf)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(source_state, (0, 1, 1));
+    gate.rollback().await.unwrap();
+    db.publish_pending_proxy_started_events().await.unwrap();
+    db.publish_pending_proxy_started_events().await.unwrap();
+    assert_counts_for_event(&db, id, reservation.id, 1, "finished").await;
+    let usage: (i64, i64, i64) = sqlx::query_as(
+        "SELECT input_tokens,output_tokens,cost_micros FROM request_events WHERE request_id=$1 AND event_kind='finished'",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((usage.0, usage.1), (7, 3));
+    assert!(usage.2 > 0);
+    let pending: Option<String> = sqlx::query_scalar(
+        "SELECT finished_event_envelope_json FROM request_record_locators WHERE id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(pending.is_none());
+    db.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CI PostgreSQL"]
+async fn postgres_generation_admission_and_preparation_failure_commit_under_sse_cursor() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let mut db = Database::connect_with_max(fixture.url(), 6).await.unwrap();
+    db.migrate().await.unwrap();
+    let (key, _, _) = admitted(&db, false).await;
+    let tenant: String = sqlx::query_scalar("SELECT external_id FROM tenants WHERE id=$1")
+        .bind(key.tenant_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let upstream = db
+        .create_upstream_account(
+            CreateUpstreamAccountInput {
+                tenant_external_id: tenant,
+                name: "generation-events".into(),
+                driver: "comfyui".into(),
+                config: serde_json::json!({"base_url": "http://127.0.0.1:1"}),
+                credential: UpstreamCredential::None,
+                oauth_session_id: None,
+                oauth_driver: None,
+                oauth_refresh_url: None,
+            },
+            b"generation event acceptance test pepper",
+        )
+        .await
+        .unwrap();
+    let price = db
+        .upsert_generation_price("generation-events", "USD", "job", Decimal::ONE)
+        .await
+        .unwrap();
+    db.history_start().await.unwrap();
+    db.deferred_operational_events_test = (true, true);
+    assert!(matches!(
+        db.verify_generation_receipt_capture().await,
+        Err(sqlx::Error::Protocol(message)) if message == "generation receipt capture trigger must be upgraded before startup"
+    ));
+    db.migrate().await.unwrap();
+    db.verify_generation_receipt_capture().await.unwrap();
+    let mut gate = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+        .bind(0x4d54_4345_i32)
+        .bind(1_i32)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let id = Uuid::now_v7();
+    let (started_revision, finished_revision) =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let started = db
+                .start_generation_job(
+                    StartGenerationJobInput {
+                        routing_snapshot: None,
+                        job_id: id,
+                        key: key.clone(),
+                        model_route_id: Uuid::now_v7(),
+                        upstream_account_id: upstream.id,
+                        reservation_price: price.reservation_price().unwrap(),
+                        public_model: "generation-events".into(),
+                        upstream_model: "workflow".into(),
+                        driver: "comfyui".into(),
+                        request_hash: "a".repeat(64),
+                        estimated_units: 1,
+                        billing_unit: price.billing_unit.clone(),
+                        micros_per_unit: price.micros_per_unit,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(started, CreateGenerationJobResult::Created(_)));
+            let started_revision = generation_capture_revision(&db, id, "preparing").await;
+            let failed = db
+                .fail_generation_job_preparation(key.key_id, id, "generation_archive_failed")
+                .await
+                .unwrap();
+            assert_eq!(failed.status, "failed");
+            let finished_revision = generation_capture_revision(&db, id, "failed").await;
+            db.publish_pending_proxy_started_events().await.unwrap();
+            (started_revision, finished_revision)
+        })
+        .await
+        .expect("generation admission, failure and drain must not wait on the SSE cursor");
+    let event_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id=$1")
+            .bind(id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(finished_revision > started_revision);
+    assert_eq!(event_count, 0);
+    gate.rollback().await.unwrap();
+    for _ in 0..2 {
+        db.publish_pending_proxy_started_events().await.unwrap();
+    }
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
+    )
+    .bind(id.to_string())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, ["started", "finished"]);
+    assert_eq!(
+        generation_capture_revision(&db, id, "failed").await,
+        finished_revision
+    );
+    let immutable_events: Vec<String> = sqlx::query_scalar(
+        "SELECT e.event_kind FROM request_events e
+         JOIN request_history_export x ON x.source='event' AND x.request_id=e.event_id
+         JOIN request_history_immutable_outbox o ON o.source=x.source AND o.request_id=x.request_id AND o.revision=x.revision
+         WHERE e.request_id=$1 ORDER BY e.event_at,e.event_id",
+    )
+    .bind(id.to_string())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(immutable_events, ["started", "finished"]);
+    let pending: Option<String> =
+        sqlx::query_scalar("SELECT request_event_envelope_json FROM generation_jobs WHERE id=$1")
+            .bind(id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(pending.is_none());
+    db.close().await;
+    fixture.cleanup().await;
+}
+
+async fn generation_capture_revision(db: &Database, id: Uuid, expected_status: &str) -> i64 {
+    let (revision, snapshot): (i64, String) = sqlx::query_as(
+        "SELECT x.revision,o.snapshot FROM request_history_export x
+         JOIN request_history_immutable_outbox o ON o.source=x.source AND o.request_id=x.request_id AND o.revision=x.revision
+         WHERE x.source='generation' AND x.request_id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap_or_else(|error| panic!("generation {id} in {expected_status} has no current immutable business revision: {error}"));
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(snapshot["originals"]["request"]["status"], expected_status);
+    assert!(
+        snapshot["originals"]["request"]
+            .get("request_event_envelope_json")
+            .is_none()
+    );
+    revision
+}
