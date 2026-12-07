@@ -80,7 +80,8 @@ export function sessionEventsStartNewActiveMember(
   const loaded = new Set(current.map(sessionIdentityKey));
   return [...eventIdentities].some(value => {
     const event = JSON.parse(value) as SessionEventIdentity;
-    return event.event_kind === 'started' && event.association === 'confirmed' && event.session_id !== null
+    return event.event_kind === 'started' && (event.association === 'confirmed' || event.association === 'unlinked')
+      && event.session_id !== null
       && (!keyId || keyId === event.key_id) && !loaded.has(sessionIdentityKey({ key_id: event.key_id, session_id: event.session_id }));
   });
 }

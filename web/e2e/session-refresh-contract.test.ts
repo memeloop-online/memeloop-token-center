@@ -329,22 +329,36 @@ test('an unseen summary inside a loaded tail is inserted without invalidating it
 });
 
 
-test('only a real new confirmed start can preselect active-page membership', () => {
-  const events = new Set<string>();
-  enqueueSessionEventIdentity(events, {
-    key_id: 'key-a', request_id: 'new-request', event_kind: 'started', status_code: null, archive_state: 'pending',
-    session_context: { association: 'confirmed', session_id: 'new-session' },
-  });
-  assert.equal(sessionEventsStartNewActiveMember(events, [], ''), true);
-  assert.equal(sessionEventsStartNewActiveMember(events, [], 'key-a'), true);
-  assert.equal(sessionEventsStartNewActiveMember(events, [], 'other-key'), false);
-  assert.equal(sessionEventsStartNewActiveMember(events, [{ key_id: 'key-a', session_id: 'new-session' }], ''), false);
-  for (const kind of ['projected', 'finished', 'archive_bound'] as const) {
-    const projected = new Set<string>();
-    enqueueSessionEventIdentity(projected, {
-      key_id: 'key-a', request_id: 'new-request', event_kind: kind, status_code: 200, archive_state: 'pending',
-      session_context: { association: 'confirmed', session_id: 'new-session' },
+test('only a real new resolved start can preselect active-page membership', () => {
+  for (const context of [
+    { association: 'confirmed', session_id: 'new-session' },
+    { association: 'unlinked', session_id: null },
+  ] as const) {
+    const events = new Set<string>();
+    enqueueSessionEventIdentity(events, {
+      key_id: 'key-a', request_id: 'new-request', event_kind: 'started', status_code: null, archive_state: 'pending',
+      session_context: context,
     });
-    assert.equal(sessionEventsStartNewActiveMember(projected, [], ''), false, kind);
+    const sessionId = context.association === 'unlinked' ? 'unlinked:key-a' : context.session_id;
+    assert.equal(sessionEventsStartNewActiveMember(events, [], ''), true);
+    assert.equal(sessionEventsStartNewActiveMember(events, [], 'key-a'), true);
+    assert.equal(sessionEventsStartNewActiveMember(events, [], 'other-key'), false);
+    assert.equal(sessionEventsStartNewActiveMember(events, [{ key_id: 'key-a', session_id: sessionId }], ''), false);
+    for (const kind of ['projected', 'finished', 'archive_bound'] as const) {
+      const later = new Set<string>();
+      enqueueSessionEventIdentity(later, {
+        key_id: 'key-a', request_id: 'new-request', event_kind: kind, status_code: 200, archive_state: 'pending',
+        session_context: context,
+      });
+      assert.equal(sessionEventsStartNewActiveMember(later, [], ''), false, kind);
+    }
   }
+  const unknown = new Set<string>();
+  enqueueSessionEventIdentity(unknown, {
+    key_id: 'key-a', request_id: 'unknown-request', event_kind: 'started', status_code: null, archive_state: 'pending',
+    session_context: null,
+  });
+  assert.equal(sessionEventsStartNewActiveMember(unknown, [], ''), false);
+  assert.equal(sessionSummaryTargets(unknown, 'active').requiresFullReload, true,
+    'unknown ownership retains the authoritative fallback instead of inventing a member');
 });
