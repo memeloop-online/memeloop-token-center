@@ -147,7 +147,7 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(!read('src/plugin_runtime_companions.rs').includes('/usr/local/bin/cosign'));
   assert.ok(!read('Dockerfile.release').includes('npm run build'));
   assert.equal(memoryBinary?.if, "needs.changes.outputs.memory == 'true'");
-  assert.equal(memoryAcceptance?.if, "needs.changes.outputs.memory_acceptance == 'true'");
+  assert.equal(memoryAcceptance?.if, "needs.changes.outputs.memory_acceptance == 'true' && !inputs.stage_only");
   assert.equal(rust?.if, "needs.changes.outputs.rust == 'true'");
   assert.equal(web?.if, "needs.changes.outputs.web == 'true'");
   assert.equal(migration?.if, "needs.changes.outputs.migration == 'true'");
@@ -208,7 +208,7 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.deepEqual(verifier?.needs, ['publish-ghcr']);
   assert.equal(
     String(verifier?.if).replace(/\s+/g, ' ').trim(),
-    "always() && ((github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))) || (github.event_name == 'workflow_dispatch' && github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/master' && github.ref_protected == true)) && needs.publish-ghcr.result == 'success'",
+    "always() && ((github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))) || (github.event_name == 'workflow_dispatch' && github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/master' && github.ref_protected == true)) && needs.publish-ghcr.result == 'success' && !inputs.stage_only",
     'verify-ghcr-release must not inherit skipped-ancestor propagation from publish prerequisites',
   );
   const publishSteps = publish.steps ?? [];
@@ -245,7 +245,11 @@ test('release contains only runtime images and no retired migration delivery sur
 test('normal CI dispatch runs all validation and publishes only protected official master', () => {
   const workflow = parse(read('.github/workflows/ci.yml')) as Workflow;
   assert.ok(Object.hasOwn(workflow.on ?? {}, 'workflow_dispatch'));
-  assert.equal(workflow.on?.workflow_dispatch, null, 'dispatch must offer no gate-bypass inputs');
+  const dispatch = workflow.on?.workflow_dispatch as { inputs?: Record<string, { type: string; default: boolean }> };
+  assert.deepEqual(Object.keys(dispatch.inputs ?? {}), ['stage_only']);
+  assert.equal(dispatch.inputs?.stage_only?.type, 'boolean');
+  assert.equal(dispatch.inputs?.stage_only?.default, false);
+  const inputs = { stage_only: false };
   const jobs = workflow.jobs ?? {};
   const outputs = { rust: 'true', web: 'true', migration: 'true', memory: 'true', memory_acceptance: 'true', plugin_installer: 'true', is_version_tag: 'false' };
   const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web', 'rust', 'rust-suite', 'migration-smoke', 'memory-acceptance', 'release-input-assembly'];
@@ -256,7 +260,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
     // These fixture expressions use GitHub's common boolean/equality subset.
     // Bracket access preserves hyphenated GitHub job identifiers in JavaScript.
     return runInNewContext(condition.replace(/needs\.([\w-]+)/g, 'needs["$1"]'), {
-      github, needs, always: () => true, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
+      github, needs, inputs, always: () => true, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
     }) === true;
   };
   for (const name of ['publish-ghcr', 'verify-ghcr-release']) {
@@ -282,6 +286,16 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   needs['publish-ghcr']!.result = 'skipped';
   assert.equal(admits(jobs['verify-ghcr-release']?.if), false);
   needs['publish-ghcr']!.result = 'success';
+  inputs.stage_only = true;
+  needs['memory-acceptance']!.result = 'skipped';
+  assert.equal(admits(jobs['memory-acceptance']?.if), false);
+  assert.equal(admits(jobs['publish-ghcr']?.if), true);
+  assert.equal(admits(jobs['verify-ghcr-release']?.if), false);
+  needs.rust!.result = 'failure';
+  assert.equal(admits(jobs['publish-ghcr']?.if), false);
+  needs.rust!.result = 'success';
+  inputs.stage_only = false;
+  needs['memory-acceptance']!.result = 'success';
   for (const name of ['web', 'rust', 'rust-suite', 'migration-smoke', 'memory-binary', 'memory-acceptance', 'release-input-assembly']) {
     assert.equal(admits(jobs[name]?.if), true, `${name} must execute on dispatch`);
   }

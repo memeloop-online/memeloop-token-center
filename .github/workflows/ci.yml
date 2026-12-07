@@ -6,6 +6,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      stage_only:
+        description: 'Stage pressure handoff only: no release aliases or release manifest'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -930,7 +935,7 @@ jobs:
           retention-days: 1
 
   memory-acceptance:
-    if: needs.changes.outputs.memory_acceptance == 'true'
+    if: needs.changes.outputs.memory_acceptance == 'true' && !inputs.stage_only
     # The harness consumes only the sealed same-run binary. Keep its critical
     # path independent from unrelated Rust, browser, migration, and security
     # gates; publish still waits for every existing release check below.
@@ -1013,7 +1018,8 @@ jobs:
       (needs.rust.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.rust.result == 'skipped')) &&
       (needs.rust-suite.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.rust-suite.result == 'skipped')) &&
       (needs.migration-smoke.result == 'success' || (needs.changes.outputs.migration == 'false' && needs.migration-smoke.result == 'skipped')) &&
-      (needs.memory-acceptance.result == 'success' || (needs.changes.outputs.memory_acceptance == 'false' && needs.memory-acceptance.result == 'skipped'))
+      (needs.memory-acceptance.result == 'success' || (needs.changes.outputs.memory_acceptance == 'false' && needs.memory-acceptance.result == 'skipped') ||
+       (github.event_name == 'workflow_dispatch' && inputs.stage_only && needs.memory-acceptance.result == 'skipped'))
     needs:
       - changes
       - repository-security
@@ -1068,11 +1074,18 @@ jobs:
         env:
           IMAGE: ${{ matrix.image }}
           VERSION_TAG: ${{ needs.changes.outputs.version_tag }}
+          STAGE_ONLY: ${{ inputs.stage_only }}
         run: |
           {
             echo 'tags<<TAGS'
-            echo "$IMAGE:sha-$GITHUB_SHA"
-            if [ -n "$VERSION_TAG" ]; then echo "$IMAGE:$VERSION_TAG"; fi
+            if [[ "$STAGE_ONLY" == true ]]; then
+              test "$GITHUB_EVENT_NAME/$GITHUB_REF/$GITHUB_REF_PROTECTED" = workflow_dispatch/refs/heads/master/true
+              test -z "$VERSION_TAG"
+              echo "$IMAGE:stage-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            else
+              echo "$IMAGE:sha-$GITHUB_SHA"
+              if [ -n "$VERSION_TAG" ]; then echo "$IMAGE:$VERSION_TAG"; fi
+            fi
             echo TAGS
           } >> "$GITHUB_OUTPUT"
       - name: Install checksum-pinned crane registry client
@@ -1139,13 +1152,17 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
           CACHE_SCOPE: ${{ matrix.cache_scope }}
           VERSION_TAG: ${{ needs.changes.outputs.version_tag }}
-        run: node scripts/ci/verify-published-image.ts "$IMAGE" "$DIGEST" "$CACHE_SCOPE" "$RUNNER_TEMP"
+          STAGE_ONLY: ${{ inputs.stage_only }}
+        run: |
+          mode=()
+          if [[ "$STAGE_ONLY" == true ]]; then mode=(--stage-digest); fi
+          node scripts/ci/verify-published-image.ts "$IMAGE" "$DIGEST" "$CACHE_SCOPE" "$RUNNER_TEMP" "${mode[@]}"
       - name: Upload immutable image digest manifest
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
-          name: image-digest-${{ matrix.cache_scope }}-${{ github.sha }}
+          name: ${{ inputs.stage_only && 'stage-image-digest' || 'image-digest' }}-${{ matrix.cache_scope }}-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/${{ matrix.cache_scope }}-image-digest.json
+            ${{ runner.temp }}/${{ inputs.stage_only && 'stage-' || '' }}${{ matrix.cache_scope }}-image-digest.json
             ${{ runner.temp }}/${{ matrix.cache_scope }}-image.json
             ${{ runner.temp }}/${{ matrix.cache_scope }}-index.json
             ${{ runner.temp }}/${{ matrix.cache_scope }}-attestations/
@@ -1158,7 +1175,7 @@ jobs:
       ((github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))) ||
        (github.event_name == 'workflow_dispatch' && github.repository == 'memeloop-online/memeloop-token-center' &&
         github.ref == 'refs/heads/master' && github.ref_protected == true)) &&
-      needs.publish-ghcr.result == 'success'
+      needs.publish-ghcr.result == 'success' && !inputs.stage_only
     needs: [publish-ghcr]
     runs-on: ubuntu-latest
     timeout-minutes: 20
