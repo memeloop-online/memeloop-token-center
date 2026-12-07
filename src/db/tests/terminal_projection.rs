@@ -2032,7 +2032,7 @@ async fn postgres_generation_admission_and_preparation_failure_commit_under_sse_
         db.verify_generation_receipt_capture().await,
         Err(sqlx::Error::Protocol(message)) if message == "generation receipt capture trigger must be upgraded before startup"
     ));
-    db.history_start().await.unwrap();
+    db.migrate().await.unwrap();
     db.verify_generation_receipt_capture().await.unwrap();
     let mut gate = db.pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")

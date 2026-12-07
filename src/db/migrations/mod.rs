@@ -2097,6 +2097,12 @@ impl Database {
         }
         apply_migration_range(&mut transaction, migrations, 44, 109).await?;
         apply_migration_range(&mut transaction, migrations, 110, i64::MAX).await?;
+        self.upgrade_generation_receipt_capture(&mut transaction)
+            .await
+            .map_err(|error| match error {
+                crate::request_history::HistoryError::Sql(error) => error,
+                other => sqlx::Error::Protocol(other.to_string()),
+            })?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             maintain_postgres_partitions(&mut transaction).await?;
             if initial_identity_ledger.is_some() {
