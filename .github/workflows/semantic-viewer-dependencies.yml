@@ -1,65 +1,84 @@
 name: semantic-viewer-dependencies
 on:
-  push:
-    branches: [feat/semantic-react-viewer-20261114]
-    paths: [web/package.json, web/src/SemanticConversationViewer.tsx, .github/workflows/semantic-viewer-dependencies.yml]
   workflow_dispatch:
     inputs:
       source_revision:
-        description: Exact UI source to verify
         required: true
         type: string
       contract:
-        description: Bounded browser contract set
         required: true
         type: choice
-        options: [viewer, account, network]
+        options: [session-refresh-8643]
 permissions:
   contents: read
 jobs:
   web:
+    if: github.ref == 'refs/heads/ci/session-refresh-8643-20261207' && inputs.contract == 'session-refresh-8643' && inputs.source_revision == '864335d7d39af2e11dd5fccf3be3b344cba0e0c6'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: web
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ inputs.source_revision || github.sha }}
+          ref: 864335d7d39af2e11dd5fccf3be3b344cba0e0c6
           persist-credentials: false
+      - name: Verify fixed product source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = 864335d7d39af2e11dd5fccf3be3b344cba0e0c6
+          test "$(git rev-parse 'HEAD^{tree}')" = 51aed35818c281638cff5a4106f1855d3bcfca7d
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Generate dependency lock in GHA
-        if: github.event_name != 'workflow_dispatch'
-        run: npm install --package-lock-only --ignore-scripts --no-audit
-      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
-        if: github.event_name != 'workflow_dispatch'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
-          name: semantic-viewer-package-lock
-          path: web/package-lock.json
-          retention-days: 3
-      - run: npm ci --ignore-scripts --no-audit
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - run: npm ci --no-audit
       - run: npm run typecheck
       - run: npm run build
-      - name: Install Chromium for bounded browser contracts
-        if: github.event_name == 'workflow_dispatch'
+      - name: Install original Chromium driver
         run: npx playwright install --with-deps chromium
-      - name: Verify semantic viewer pages, identity, export and existing session surfaces
-        if: inputs.contract == 'viewer'
-        run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/semantic-view-reader-contract.test.ts e2e/semantic-session-browser-contract.test.ts e2e/session-loading-browser-contract.test.ts e2e/operator-overview-drilldown-browser-contract.test.ts
-      - name: Verify quota consent, unknown recovery and retained observations
-        if: inputs.contract == 'account'
-        run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/upstream-quota-browser-contract.test.ts e2e/quota-discovery-browser-contract.test.ts e2e/quota-reads-browser-contract.test.ts e2e/quota-semantics-browser-contract.test.ts
-      - name: Verify network policies, navigation and successful request reads
-        if: inputs.contract == 'network'
-        run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/request-egress-contract.test.ts e2e/transport-proxy-groups-browser-contract.test.ts e2e/request-lifecycle-browser-contract.test.ts e2e/operator-overview-drilldown-browser-contract.test.ts
-      - name: Retain actual browser evidence
-        if: always() && github.event_name == 'workflow_dispatch'
+      - name: Execute the original 26 session contracts
+        run: |
+          set -euo pipefail
+          mkdir -p e2e-artifacts/session-refresh-8643
+          rc=0
+          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 e2e/session-loading-browser-contract.test.ts e2e/session-refresh-contract.test.ts e2e/session-event-channel-contract.test.ts 2>&1 | tee e2e-artifacts/session-refresh-8643/contracts.log || rc=$?
+          printf '%s\n' "$rc" > e2e-artifacts/session-refresh-8643/contracts.exit
+      - name: Build the same-source browser-test service
+        run: cargo build --locked --manifest-path ../Cargo.toml --features experimental-plugin-revisions --bin memeloop-token-center
+      - name: Execute only the original four-request session lifecycle scenario
+        env:
+          MTC_E2E_BINARY: ${{ github.workspace }}/target/debug/memeloop-token-center
+        run: |
+          set -euo pipefail
+          rc=0
+          npm run test:e2e -- --name '^连续实时事件有界刷新且状态筛选不残留$' --format json:e2e-artifacts/session-refresh-8643/cucumber.json 2>&1 | tee e2e-artifacts/session-refresh-8643/cucumber.log || rc=$?
+          printf '%s\n' "$rc" > e2e-artifacts/session-refresh-8643/cucumber.exit
+      - name: Require actual 26 passes and one passing scenario without skips
+        run: |
+          set -euo pipefail
+          evidence=e2e-artifacts/session-refresh-8643
+          test "$(cat "$evidence/contracts.exit")" = 0
+          test "$(cat "$evidence/cucumber.exit")" = 0
+          grep -Ex '# tests 26' "$evidence/contracts.log"
+          grep -Ex '# pass 26' "$evidence/contracts.log"
+          for field in fail cancelled skipped; do grep -Ex "# $field 0" "$evidence/contracts.log"; done
+          node --input-type=module -e 'import fs from "node:fs";import assert from "node:assert/strict";const rows=JSON.parse(fs.readFileSync("e2e-artifacts/session-refresh-8643/cucumber.json","utf8")).flatMap(f=>f.elements??[]).filter(x=>x.type==="scenario");assert.equal(rows.length,1);assert.equal(rows[0].name,"连续实时事件有界刷新且状态筛选不残留");assert.ok(rows[0].steps.length>0);for(const s of rows[0].steps)assert.equal(s.result.status,"passed");console.log("exact scenario: 1 passed, 0 failed, 0 skipped");'
+      - name: Preserve independent actual results
+        if: always()
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         with:
-          name: operator-ui-${{ inputs.contract }}-${{ inputs.source_revision }}
-          path: web/e2e-artifacts/
-          retention-days: 7
+          name: session-refresh-8643-results
+          path: web/e2e-artifacts/session-refresh-8643/
           if-no-files-found: warn
+          retention-days: 14
