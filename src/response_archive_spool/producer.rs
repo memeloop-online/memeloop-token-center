@@ -1005,7 +1005,8 @@ impl ResponseArchiveProducer {
                     Some(capture_state.archive.clone()),
                     key,
                 )
-                .with_upload_workspace(capture_state.persistence.clone());
+                .with_upload_workspace(capture_state.persistence.clone())
+                .with_background_spill(capture_state.persistence.clone());
                 tokio::select! {
                     result = crate::gateway_body::carrier::BodyCarrier::capture_owned(carrier_capture_stream(source_receiver), capture) => result.map(|source| CapturedResponse { source, staging: key }),
                     () = capture_abandoned(capture_progress, capture_active) => Err(AppError::internal("response_capture_cancelled")),

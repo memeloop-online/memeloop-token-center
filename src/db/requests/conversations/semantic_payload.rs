@@ -6,11 +6,12 @@ pub(super) fn completed_receipt(snapshot: &str) -> String {
     let mut receipt = serde_json::json!({
         "completed_snapshot_digest_v1": blake3::hash(snapshot.as_bytes()).to_hex().to_string()
     });
-    if let Some(publication) = serde_json::from_str::<serde_json::Value>(snapshot)
-        .ok()
-        .and_then(|mut value| value.as_object_mut()?.remove("semantic_coverage_pending"))
-    {
-        receipt["semantic_coverage_pending"] = publication;
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(snapshot) {
+        for field in ["semantic_coverage_pending", "semantic_coverage_ack"] {
+            if let Some(value) = value.get(field) {
+                receipt[field] = value.clone();
+            }
+        }
     }
     let receipt = receipt.to_string();
     if receipt.len() < snapshot.len() {

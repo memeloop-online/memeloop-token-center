@@ -204,7 +204,7 @@ impl Database {
                 }
                 // Raw producers have independent durable ownership; until that
                 // ownership is terminal it is not safe to drop this bridge.
-                let busy:i64=sqlx::query_scalar("SELECT CAST(CASE WHEN EXISTS(SELECT 1 FROM request_archive_spools WHERE request_id=$1 AND (state IN ('capturing','pending','uploading') OR lease_owner IS NOT NULL)) OR EXISTS(SELECT 1 FROM response_archive_spools WHERE request_id=$1 AND (state IN ('capturing','pending','uploading') OR lease_owner IS NOT NULL)) OR EXISTS(SELECT 1 FROM archive_staging_attempts WHERE owner_id=$1 AND state='writing') THEN 1 ELSE 0 END AS BIGINT)")
+                let busy:i64=sqlx::query_scalar("SELECT CAST(CASE WHEN EXISTS(SELECT 1 FROM request_archive_spools WHERE request_id=$1 AND (state IN ('capturing','pending','uploading') OR lease_owner IS NOT NULL)) OR EXISTS(SELECT 1 FROM response_archive_spools WHERE request_id=$1 AND (state IN ('capturing','pending','uploading') OR lease_owner IS NOT NULL)) OR EXISTS(SELECT 1 FROM archive_staging_attempts WHERE owner_id=$1 AND state='writing') OR EXISTS(SELECT 1 FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND purpose IN ('request','response') AND state IN ('bound','cleanup_pending')) THEN 1 ELSE 0 END AS BIGINT)")
                     .bind(&request).fetch_one(&mut *tx).await?;
                 if busy != 0 {
                     tx.rollback().await?;
