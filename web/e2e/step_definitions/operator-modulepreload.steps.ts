@@ -23,7 +23,18 @@ Then('cold Operator and Portal documents preserve preload and authorization boun
       const errors: string[] = [];
       const business: string[] = [];
       page.on('response', response => { if (response.status() >= 500) errors.push(`HTTP ${response.status()} ${new URL(response.url()).pathname}`); });
-      page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+      page.on('console', message => {
+        if (message.type() !== 'error') return;
+        const location = message.location().url;
+        // This context is deliberately anonymous throughout module discovery.
+        // Keep every other resource rejection and script failure observable.
+        if (surface === 'operator' && runtime.oidc && location
+          && /401 \(Unauthorized\)/.test(message.text())) {
+          const url = new URL(location);
+          if (url.origin === runtime.oidc.origin && url.pathname === '/operator/auth/session') return;
+        }
+        errors.push(message.text());
+      });
       page.on('pageerror', error => errors.push(error.message));
       page.on('request', request => {
         const url = new URL(request.url());
