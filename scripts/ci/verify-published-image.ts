@@ -6,7 +6,9 @@ import {
 } from './release-evidence.ts';
 
 const SCOPE = 'published image verification';
-const [image = '', digestValue = '', cacheScope = '', runnerTemporary = ''] = process.argv.slice(2);
+const [image = '', digestValue = '', cacheScope = '', runnerTemporary = '', ...options] = process.argv.slice(2);
+const stageOnly = options.length === 1 && options[0] === '--stage-digest';
+if (options.length && !stageOnly) fail(SCOPE, 'unexpected verification mode');
 const revision = requireRevision(process.env.RELEASE_SOURCE_SHA ?? process.env.GITHUB_SHA, SCOPE);
 if (process.env.GITHUB_REPOSITORY !== 'memeloop-online/memeloop-token-center') fail(SCOPE, 'unexpected GitHub repository');
 const owner = process.env.GITHUB_REPOSITORY_OWNER;
@@ -24,8 +26,13 @@ if (image !== expectedImage) fail(SCOPE, `image must be ${expectedImage}`);
 const digest = requireDigest(digestValue, SCOPE, 'published image digest');
 const runner = requireCanonicalDirectory(runnerTemporary, SCOPE, 'runner temporary directory');
 const tag = `sha-${revision}`;
-const taggedReference = `${image}:${tag}`;
-const resolved = run('crane', ['digest', taggedReference], SCOPE, 'immutable tag resolution').trim();
+if (stageOnly && (process.env.GITHUB_REF !== 'refs/heads/master' || process.env.GITHUB_REF_PROTECTED !== 'true'
+    || !['push', 'workflow_dispatch'].includes(process.env.GITHUB_EVENT_NAME ?? '')
+    || process.env.GITHUB_SHA !== revision || process.env.VERSION_TAG)) {
+  fail(SCOPE, 'Stage digest requires the protected master source with no release tag');
+}
+const referenceToCheck = stageOnly ? `${image}@${digest}` : `${image}:${tag}`;
+const resolved = run('crane', ['digest', referenceToCheck], SCOPE, 'immutable reference resolution').trim();
 if (resolved !== digest) fail(SCOPE, 'immutable tag does not resolve to the build digest');
 const versionTag = process.env.VERSION_TAG ?? '';
 if (versionTag !== '') {
@@ -64,6 +71,9 @@ if ((labels as JsonObject)['org.opencontainers.image.source'] !== `${server}/${p
   fail(SCOPE, 'platform source or revision label does not match the release');
 }
 writeExclusive(join(runner, `${cacheScope}-image.json`), `${JSON.stringify(imageEvidence)}\n`, SCOPE);
-const manifest = { schema_version: 1, image, tag, digest, revision, reference: `${image}@${digest}` };
-writeExclusive(join(runner, `${cacheScope}-image-digest.json`), `${JSON.stringify(manifest)}\n`, SCOPE);
+// Stage evidence must not satisfy the normal release manifest reader.
+const manifest = stageOnly
+  ? { schema_version: 1, purpose: 'stage-candidate', image, digest, revision, reference: `${image}@${digest}` }
+  : { schema_version: 1, image, tag, digest, revision, reference: `${image}@${digest}` };
+writeExclusive(join(runner, `${stageOnly ? 'stage-' : ''}${cacheScope}-image-digest.json`), `${JSON.stringify(manifest)}\n`, SCOPE);
 console.log(`Verified immutable image evidence for ${manifest.reference}`);

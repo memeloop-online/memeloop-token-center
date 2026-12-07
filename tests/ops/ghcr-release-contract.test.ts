@@ -49,6 +49,7 @@ test('GHCR evidence binds each tag and OCI subject before sealing the two-image 
       writeFileSync(join(fixtures, `${scope}-spdx.json`), JSON.stringify(statement('https://spdx.dev/Document', { SPDXID: 'SPDXRef-DOCUMENT', spdxVersion: 'SPDX-2.3' })));
       writeFileSync(join(fixtures, `${scope}-slsa.json`), JSON.stringify(statement('https://slsa.dev/provenance/v1', { buildDefinition: {}, runDetails: {} })));
       mapping[`digest|${image}:sha-${revision}`] = published;
+      mapping[`digest|${image}@${published}`] = published;
       mapping[`manifest|${image}@${published}`] = `file:${indexFile}`;
       mapping[`manifest|${image}@${attestation}`] = `file:${attestationFile}`;
       mapping[`blob|${image}@${spdx}`] = `file:${scope}-spdx.json`;
@@ -83,6 +84,22 @@ test('GHCR evidence binds each tag and OCI subject before sealing the two-image 
         assert.equal(result.status, 0, `${result.stderr}\nDirect attestation diagnostic:\n${direct.stderr}`);
       }
     }
+    const stageRunner = join(temporary, 'stage-runner'); mkdirSync(stageRunner);
+    const stageEnv = { ...environment, GITHUB_REF: 'refs/heads/master', GITHUB_REF_PROTECTED: 'true', GITHUB_EVENT_NAME: 'push', VERSION_TAG: '' };
+    for (const [scope, name] of Object.entries(names)) {
+      const digest = sha(scope === 'service' ? '1' : '2');
+      const image = `ghcr.io/memeloop-online/${name}`;
+      const stage = spawnSync(process.execPath, ['scripts/ci/verify-published-image.ts', image, digest, scope, stageRunner, '--stage-digest'], {
+        cwd: repository, encoding: 'utf8', env: stageEnv, shell: false,
+      });
+      assert.equal(stage.status, 0, stage.stderr);
+      assert.deepEqual(JSON.parse(readFileSync(join(stageRunner, `stage-${scope}-image-digest.json`), 'utf8')),
+        { schema_version: 1, purpose: 'stage-candidate', image, digest, revision, reference: `${image}@${digest}` });
+    }
+    const notARelease = spawnSync(process.execPath, ['scripts/ci/verify-ghcr-release.ts', stageRunner, join(temporary, 'invalid-release.json')], {
+      cwd: repository, encoding: 'utf8', env: stageEnv, shell: false,
+    });
+    assert.notEqual(notARelease.status, 0);
     const release = join(temporary, 'release-manifest.json');
     const complete = spawnSync(process.execPath, ['scripts/ci/verify-ghcr-release.ts', runner, release], {
       cwd: repository, encoding: 'utf8', env: environment, shell: false,
