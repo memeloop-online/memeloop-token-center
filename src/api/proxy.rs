@@ -1510,7 +1510,7 @@ async fn proxy_with_cancellation_guard(
         )
         .await;
     }
-    Box::pin(dispatch_admitted_proxy_request(
+    dispatch_admitted_proxy_request(
         &state,
         &headers,
         &key,
@@ -1533,24 +1533,27 @@ async fn proxy_with_cancellation_guard(
         dispatch_permit,
         requested_native_stream,
         request_body_length,
-    ))
+    )
     .await
 }
 
+// Construct the dispatch future outside the caller's poll frame. This
+// boundary must remain out of line so its large state is allocated here.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_admitted_proxy_request(
-    state: &AppState,
-    headers: &HeaderMap,
-    key: &AuthenticatedKey,
-    model: &str,
-    price: &crate::model::ModelPrice,
+fn dispatch_admitted_proxy_request<'a>(
+    state: &'a AppState,
+    headers: &'a HeaderMap,
+    key: &'a AuthenticatedKey,
+    model: &'a str,
+    price: &'a crate::model::ModelPrice,
     protocol: Protocol,
     request_id: Uuid,
     diagnostic_context: proxy_diagnostics::Context,
     request_json: Value,
     codex_multi_agent_v2_request: bool,
-    mut buffered_request: BufferedRequest<'_>,
-    cancellation: &mut lifecycle::CancellationGuard,
+    mut buffered_request: BufferedRequest<'a>,
+    cancellation: &'a mut lifecycle::CancellationGuard,
     primary: PlannedProxyRoute,
     remaining_candidates: std::vec::IntoIter<AuthorizedUpstreamCandidate>,
     output_choice_count: i64,
@@ -1561,258 +1564,246 @@ async fn dispatch_admitted_proxy_request(
     mut dispatch_permit: Option<crate::codex_clients::DispatchPermit>,
     requested_native_stream: bool,
     request_body_length: usize,
-) -> Result<Response, AppError> {
-    let request_context = ProxyRequestContext {
-        state,
-        key,
-        model,
-        protocol,
-        request_id,
-        request_json: &request_json,
-        request_memory: Some(&buffered_request.memory),
-        codex_multi_agent_v2_request,
-    };
-    let mut planned_candidate = Some(primary);
-    let mut route_candidates = remaining_candidates;
-    let mut assigned_route = (
-        upstream_account_id.ok_or(AppError::internal("proxy_site_2"))?,
-        model_route_id.ok_or(AppError::internal("proxy_site_3"))?,
-    );
-    let mut outbound_attempts = 0_usize;
-    let mut preexecution_recovery = routing::PreExecutionRecovery::new(recovery_wait_deadline);
-    let mut rejected_models = std::collections::HashSet::new();
-    let mut last_dispatch = None;
-    let mut candidate_rank = 0_usize;
-    let mut deferred_shared_probes = std::collections::VecDeque::new();
-    let mut next_failover_reason = None;
-    let (
-        mut active_route,
-        upstream,
-        upstream_activity,
-        mut codex_retry,
-        sse_framing_limits,
-        mut upstream_attempt,
-    ) = loop {
-        if let Some(reason) = attempt_budget.terminal_reason(outbound_attempts) {
-            tracing::warn!(%request_id, outbound_attempts, stage = reason,
-                policy_version = attempt_budget.version, "proxy request budget exhausted");
-            return finish_unavailable(&buffered_request, reason, last_dispatch).await;
-        }
-        let selection = proxy_diagnostics::Phase::new(diagnostic_context, "candidate_selection");
-        let selected = match next_sendable_proxy_route(NextSendableProxyRouteInput {
-            request: request_context,
-            price,
-            reservation: &mut buffered_request.reservation,
-            input_token_ceiling: &mut buffered_request.input_token_ceiling,
-            output_token_ceiling: &mut buffered_request.output_token_ceiling,
-            output_token_limit: &mut buffered_request.output_token_limit,
-            original_body_length: request_body_length,
-            output_choice_count,
-            assigned_route: &mut assigned_route,
-            planned_candidate: &mut planned_candidate,
-            candidates: &mut route_candidates,
-            failover_reason: next_failover_reason.take(),
-            candidate_rank: &mut candidate_rank,
-            outbound_attempts,
-            recovery_wait_deadline,
-            deferred_shared_probes: &mut deferred_shared_probes,
-        })
-        .await
-        {
-            Ok(selected) => selected,
-            Err(error) => {
-                selection.finish(error.diagnostic_category(), None, None);
-                tracing::warn!(
-                    %request_id,
-                    error_category = error.diagnostic_category(),
-                    failure_domain = "local_admission",
-                    stage = "upstream_candidate_selection",
-                    "proxy candidate selection failed"
-                );
-                if matches!(error, AppError::Capacity { .. } | AppError::Overloaded) {
-                    let code = error.diagnostic_category().to_owned();
-                    let response = error.into_response();
-                    let (parts, body) = response.into_parts();
-                    let body = axum::body::to_bytes(body, 64 * 1024)
-                        .await
-                        .map_err(|_| AppError::internal("local_admission_error_body"))?;
-                    let mut response = finish_buffered_request(
-                        &buffered_request,
-                        parts.status,
-                        body,
-                        "application/json",
-                        (
-                            TokenUsage::default(),
-                            crate::model::RequestUsageBasis::NotObserved,
-                        ),
-                        Some(code),
-                    )
-                    .await?;
-                    response
-                        .headers_mut()
-                        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-                    return Ok(response);
-                }
-                return finish_proxy_failure(&buffered_request, "upstream_candidate_invalid").await;
-            }
+) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<Response, AppError>> + Send + 'a>> {
+    Box::pin(async move {
+        let request_context = ProxyRequestContext {
+            state,
+            key,
+            model,
+            protocol,
+            request_id,
+            request_json: &request_json,
+            request_memory: Some(&buffered_request.memory),
+            codex_multi_agent_v2_request,
         };
-        selection.finish(
-            if selected.is_some() {
-                "completed"
-            } else {
-                "unavailable"
-            },
-            None,
-            None,
+        let mut planned_candidate = Some(primary);
+        let mut route_candidates = remaining_candidates;
+        let mut assigned_route = (
+            upstream_account_id.ok_or(AppError::internal("proxy_site_2"))?,
+            model_route_id.ok_or(AppError::internal("proxy_site_3"))?,
         );
-        let Some((
+        let mut outbound_attempts = 0_usize;
+        let mut preexecution_recovery = routing::PreExecutionRecovery::new(recovery_wait_deadline);
+        let mut rejected_models = std::collections::HashSet::new();
+        let mut last_dispatch = None;
+        let mut candidate_rank = 0_usize;
+        let mut deferred_shared_probes = std::collections::VecDeque::new();
+        let mut next_failover_reason = None;
+        let (
             mut active_route,
+            upstream,
+            upstream_activity,
+            mut codex_retry,
+            sse_framing_limits,
             mut upstream_attempt,
-            selected_candidate_rank,
-            outbound_attempt,
-        )) = selected
-        else {
-            return finish_unavailable(&buffered_request, "upstream_unavailable", last_dispatch)
-                .await;
-        };
-        let candidate_model = (
-            active_route.route.account_id,
-            active_route.route.upstream_model.clone(),
-            active_route.route.credential_generation,
-            active_route.route.transport_revision,
-        );
-        if rejected_models.contains(&candidate_model) {
-            upstream_attempt
-                .complete(UpstreamAttemptTerminal::Inconclusive)
-                .await;
-            continue;
-        }
-        if !active_route.is_codex()
-            || !dispatch_permit
-                .as_ref()
-                .is_some_and(|permit| permit.matches(&active_route.route))
-        {
-            // Never occupy two account/endpoint lanes during failover.
-            drop(dispatch_permit.take());
-            if active_route.is_codex() {
-                match state
-                    .codex_clients
-                    .acquire_dispatch(&active_route.route, &state.metrics)
-                    .await
-                {
-                    Ok(permit) => dispatch_permit = Some(permit),
-                    Err(error) => {
-                        upstream_attempt
-                            .complete(UpstreamAttemptTerminal::Inconclusive)
-                            .await;
-                        return lifecycle::finish_dispatch_failure(
+        ) = loop {
+            if let Some(reason) = attempt_budget.terminal_reason(outbound_attempts) {
+                tracing::warn!(%request_id, outbound_attempts, stage = reason,
+                policy_version = attempt_budget.version, "proxy request budget exhausted");
+                return finish_unavailable(&buffered_request, reason, last_dispatch).await;
+            }
+            let selection =
+                proxy_diagnostics::Phase::new(diagnostic_context, "candidate_selection");
+            let selected = match next_sendable_proxy_route(NextSendableProxyRouteInput {
+                request: request_context,
+                price,
+                reservation: &mut buffered_request.reservation,
+                input_token_ceiling: &mut buffered_request.input_token_ceiling,
+                output_token_ceiling: &mut buffered_request.output_token_ceiling,
+                output_token_limit: &mut buffered_request.output_token_limit,
+                original_body_length: request_body_length,
+                output_choice_count,
+                assigned_route: &mut assigned_route,
+                planned_candidate: &mut planned_candidate,
+                candidates: &mut route_candidates,
+                failover_reason: next_failover_reason.take(),
+                candidate_rank: &mut candidate_rank,
+                outbound_attempts,
+                recovery_wait_deadline,
+                deferred_shared_probes: &mut deferred_shared_probes,
+            })
+            .await
+            {
+                Ok(selected) => selected,
+                Err(error) => {
+                    selection.finish(error.diagnostic_category(), None, None);
+                    tracing::warn!(
+                        %request_id,
+                        error_category = error.diagnostic_category(),
+                        failure_domain = "local_admission",
+                        stage = "upstream_candidate_selection",
+                        "proxy candidate selection failed"
+                    );
+                    if matches!(error, AppError::Capacity { .. } | AppError::Overloaded) {
+                        let code = error.diagnostic_category().to_owned();
+                        let response = error.into_response();
+                        let (parts, body) = response.into_parts();
+                        let body = axum::body::to_bytes(body, 64 * 1024)
+                            .await
+                            .map_err(|_| AppError::internal("local_admission_error_body"))?;
+                        let mut response = finish_buffered_request(
                             &buffered_request,
-                            error,
-                            last_dispatch,
+                            parts.status,
+                            body,
+                            "application/json",
+                            (
+                                TokenUsage::default(),
+                                crate::model::RequestUsageBasis::NotObserved,
+                            ),
+                            Some(code),
                         )
+                        .await?;
+                        response
+                            .headers_mut()
+                            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                        return Ok(response);
+                    }
+                    return finish_proxy_failure(&buffered_request, "upstream_candidate_invalid")
                         .await;
+                }
+            };
+            selection.finish(
+                if selected.is_some() {
+                    "completed"
+                } else {
+                    "unavailable"
+                },
+                None,
+                None,
+            );
+            let Some((
+                mut active_route,
+                mut upstream_attempt,
+                selected_candidate_rank,
+                outbound_attempt,
+            )) = selected
+            else {
+                return finish_unavailable(
+                    &buffered_request,
+                    "upstream_unavailable",
+                    last_dispatch,
+                )
+                .await;
+            };
+            let candidate_model = (
+                active_route.route.account_id,
+                active_route.route.upstream_model.clone(),
+                active_route.route.credential_generation,
+                active_route.route.transport_revision,
+            );
+            if rejected_models.contains(&candidate_model) {
+                upstream_attempt
+                    .complete(UpstreamAttemptTerminal::Inconclusive)
+                    .await;
+                continue;
+            }
+            if !active_route.is_codex()
+                || !dispatch_permit
+                    .as_ref()
+                    .is_some_and(|permit| permit.matches(&active_route.route))
+            {
+                // Never occupy two account/endpoint lanes during failover.
+                drop(dispatch_permit.take());
+                if active_route.is_codex() {
+                    match state
+                        .codex_clients
+                        .acquire_dispatch(&active_route.route, &state.metrics)
+                        .await
+                    {
+                        Ok(permit) => dispatch_permit = Some(permit),
+                        Err(error) => {
+                            upstream_attempt
+                                .complete(UpstreamAttemptTerminal::Inconclusive)
+                                .await;
+                            return lifecycle::finish_dispatch_failure(
+                                &buffered_request,
+                                error,
+                                last_dispatch,
+                            )
+                            .await;
+                        }
                     }
                 }
             }
-        }
-        if let Some(reason) = attempt_budget.terminal_reason(outbound_attempts) {
-            tracing::warn!(%request_id, outbound_attempts, stage = reason,
+            if let Some(reason) = attempt_budget.terminal_reason(outbound_attempts) {
+                tracing::warn!(%request_id, outbound_attempts, stage = reason,
                 failure_domain = "local_admission", delivery_evidence = "candidate_not_dispatched",
                 "proxy request budget expired during candidate selection");
-            upstream_attempt
-                .complete(UpstreamAttemptTerminal::Inconclusive)
-                .await;
-            return finish_unavailable(&buffered_request, reason, last_dispatch).await;
-        }
-        let attempt = proxy_diagnostics::Phase::account(
-            diagnostic_context,
-            "upstream_response_admission",
-            Some(active_route.route.account_id),
-            Some(active_route.route.credential_generation),
-        );
-        if let Err(error) = cancellation.prepare_dispatch(&buffered_request).await {
-            attempt.finish(error.diagnostic_category(), None, None);
-            let response = error.into_response();
-            cancellation.record_dispatch_failure(&response);
-            return Ok(response);
-        }
-        IndependentProbeTarget::validate_target(&active_route.route)?;
-        active_route.inspect_stream_rejection = !route_candidates.as_slice().is_empty()
-            || !deferred_shared_probes.is_empty()
-            || independent_probe::TARGET.try_with(|_| ()).is_ok();
-        let additional_attempts_before = preexecution_recovery.additional_attempts();
-        let within_attempt_budget = attempt_budget.terminal_reason(outbound_attempt).is_none();
-        let result = attempt_budget
-            .send(
-                routing::codex::RESPONSE_ARCHIVE_IDENTITY.scope(
-                    crate::db::ArchiveSpoolIdentity {
-                        request_id,
-                        tenant_id: buffered_request.tenant_id,
-                        reservation_id: buffered_request.reservation.id,
-                    },
-                    send_proxy_route(
-                        state,
-                        headers,
-                        protocol,
-                        request_id,
-                        &active_route,
-                        selected_candidate_rank,
-                        outbound_attempt,
-                        &mut preexecution_recovery,
-                        within_attempt_budget,
+                upstream_attempt
+                    .complete(UpstreamAttemptTerminal::Inconclusive)
+                    .await;
+                return finish_unavailable(&buffered_request, reason, last_dispatch).await;
+            }
+            let attempt = proxy_diagnostics::Phase::account(
+                diagnostic_context,
+                "upstream_response_admission",
+                Some(active_route.route.account_id),
+                Some(active_route.route.credential_generation),
+            );
+            if let Err(error) = cancellation.prepare_dispatch(&buffered_request).await {
+                attempt.finish(error.diagnostic_category(), None, None);
+                let response = error.into_response();
+                cancellation.record_dispatch_failure(&response);
+                return Ok(response);
+            }
+            IndependentProbeTarget::validate_target(&active_route.route)?;
+            active_route.inspect_stream_rejection = !route_candidates.as_slice().is_empty()
+                || !deferred_shared_probes.is_empty()
+                || independent_probe::TARGET.try_with(|_| ()).is_ok();
+            let additional_attempts_before = preexecution_recovery.additional_attempts();
+            let within_attempt_budget = attempt_budget.terminal_reason(outbound_attempt).is_none();
+            let result = attempt_budget
+                .send(
+                    routing::codex::RESPONSE_ARCHIVE_IDENTITY.scope(
+                        crate::db::ArchiveSpoolIdentity {
+                            request_id,
+                            tenant_id: buffered_request.tenant_id,
+                            reservation_id: buffered_request.reservation.id,
+                        },
+                        send_proxy_route(
+                            state,
+                            headers,
+                            protocol,
+                            request_id,
+                            &active_route,
+                            selected_candidate_rank,
+                            outbound_attempt,
+                            &mut preexecution_recovery,
+                            within_attempt_budget,
+                        ),
                     ),
-                ),
-                active_route.wait_for_compaction,
-            )
-            .await;
-        if result.is_ok() {
-            cancellation.response_headers_received();
-            note_in_flight_stage(&buffered_request, "upstream_response_body").await;
-        }
-        let (result, rate_limit) = match result {
-            Ok(mut result)
-                if result.response.status() == StatusCode::FORBIDDEN
-                    || (active_route.is_codex()
-                        && result.response.status() == StatusCode::TOO_MANY_REQUESTS) =>
-            {
-                let observed_at = unix_millis();
-                let (response, kind, evidence) =
-                    routing::classify_supplier_quota(result.response).await;
-                if response.status() == StatusCode::TOO_MANY_REQUESTS || evidence.exhausted {
-                    publish_supplier_quota(
-                        state,
-                        &active_route.route,
-                        request_id,
-                        observed_at,
-                        evidence,
-                    );
+                    active_route.wait_for_compaction,
+                )
+                .await;
+            if result.is_ok() {
+                cancellation.response_headers_received();
+                note_in_flight_stage(&buffered_request, "upstream_response_body").await;
+            }
+            let (result, rate_limit) = match result {
+                Ok(mut result)
+                    if result.response.status() == StatusCode::FORBIDDEN
+                        || (active_route.is_codex()
+                            && result.response.status() == StatusCode::TOO_MANY_REQUESTS) =>
+                {
+                    let observed_at = unix_millis();
+                    let (response, kind, evidence) =
+                        routing::classify_supplier_quota(result.response).await;
+                    if response.status() == StatusCode::TOO_MANY_REQUESTS || evidence.exhausted {
+                        publish_supplier_quota(
+                            state,
+                            &active_route.route,
+                            request_id,
+                            observed_at,
+                            evidence,
+                        );
+                    }
+                    result.response = response;
+                    (Ok(result), Some(kind))
                 }
-                result.response = response;
-                (Ok(result), Some(kind))
-            }
-            Ok(mut result) if result.response.status() == StatusCode::TOO_MANY_REQUESTS => {
-                let observed_at = unix_millis();
-                let evidence =
-                    routing::quota_evidence(result.response.headers(), None, observed_at);
-                publish_supplier_quota(
-                    state,
-                    &active_route.route,
-                    request_id,
-                    observed_at,
-                    evidence,
-                );
-                result.response = observe_quota_body(
-                    result.response,
-                    state,
-                    &active_route.route,
-                    request_id,
-                    observed_at,
-                );
-                (Ok(result), None)
-            }
-            Ok(mut result) if result.response.status().is_success() => {
-                let observed_at = unix_millis();
-                let kind = result.preoutput_quota.take().map(|(kind, evidence)| {
+                Ok(mut result) if result.response.status() == StatusCode::TOO_MANY_REQUESTS => {
+                    let observed_at = unix_millis();
+                    let evidence =
+                        routing::quota_evidence(result.response.headers(), None, observed_at);
                     publish_supplier_quota(
                         state,
                         &active_route.route,
@@ -1820,273 +1811,299 @@ async fn dispatch_admitted_proxy_request(
                         observed_at,
                         evidence,
                     );
-                    kind
-                });
-                (Ok(result), kind)
-            }
-            result => (result, None),
-        };
-        let (result, model_rejected) = match result {
-            Ok(mut result)
-                if !(route_candidates.as_slice().is_empty()
-                    && deferred_shared_probes.is_empty()
-                    || active_route.is_codex()
-                        && result.response.status() == StatusCode::BAD_REQUEST) =>
+                    result.response = observe_quota_body(
+                        result.response,
+                        state,
+                        &active_route.route,
+                        request_id,
+                        observed_at,
+                    );
+                    (Ok(result), None)
+                }
+                Ok(mut result) if result.response.status().is_success() => {
+                    let observed_at = unix_millis();
+                    let kind = result.preoutput_quota.take().map(|(kind, evidence)| {
+                        publish_supplier_quota(
+                            state,
+                            &active_route.route,
+                            request_id,
+                            observed_at,
+                            evidence,
+                        );
+                        kind
+                    });
+                    (Ok(result), kind)
+                }
+                result => (result, None),
+            };
+            let (result, model_rejected) = match result {
+                Ok(mut result)
+                    if !(route_candidates.as_slice().is_empty()
+                        && deferred_shared_probes.is_empty()
+                        || active_route.is_codex()
+                            && result.response.status() == StatusCode::BAD_REQUEST) =>
+                {
+                    let (response, rejected) =
+                        upstream_error::inspect_model_rejection(result.response).await;
+                    result.response = response;
+                    (Ok(result), rejected)
+                }
+                result => (result, false),
+            };
+            if active_route.is_codex()
+                && let Ok(response) = &result
             {
-                let (response, rejected) =
-                    upstream_error::inspect_model_rejection(result.response).await;
-                result.response = response;
-                (Ok(result), rejected)
+                transport_protocol::record_response(
+                    request_id,
+                    &active_route.route,
+                    selected_candidate_rank,
+                    outbound_attempt,
+                    response.response.version(),
+                    response.response.status(),
+                );
             }
-            result => (result, false),
-        };
-        if active_route.is_codex()
-            && let Ok(response) = &result
-        {
-            transport_protocol::record_response(
+            attempt.finish(
+                if result.is_ok() {
+                    "completed"
+                } else {
+                    "failed"
+                },
+                result
+                    .as_ref()
+                    .ok()
+                    .map(|response| response.response.status().as_u16()),
+                None,
+            );
+            let consumed_outbound_attempt = !matches!(
+                &result,
+                Err(ProxySendError::CandidateUnavailable | ProxySendError::CredentialUnavailable)
+            );
+            // Only the transport's pre-delivery classification proves that an
+            // attempted send did not execute. Preserve uncertainty from any prior
+            // candidate even if the final connection fails before delivery.
+            cancellation.record_transport_non_delivery(matches!(
+                &result,
+                Err(ProxySendError::RetryableConnection(_)
+                    | ProxySendError::CandidateUnavailable
+                    | ProxySendError::CredentialUnavailable)
+            ));
+            outbound_attempts += preexecution_recovery
+                .additional_attempts()
+                .saturating_sub(additional_attempts_before);
+            if consumed_outbound_attempt {
+                outbound_attempts += 1;
+                last_dispatch = Some((active_route.route.account_id, active_route.route.route_id));
+            }
+            let failure = routing::classify_attempt_failure(&result, rate_limit);
+            routing::diagnostics::observe_send(
                 request_id,
-                &active_route.route,
                 selected_candidate_rank,
                 outbound_attempt,
-                response.response.version(),
-                response.response.status(),
-            );
-        }
-        attempt.finish(
-            if result.is_ok() {
-                "completed"
-            } else {
-                "failed"
-            },
-            result
-                .as_ref()
-                .ok()
-                .map(|response| response.response.status().as_u16()),
-            None,
-        );
-        let consumed_outbound_attempt = !matches!(
-            &result,
-            Err(ProxySendError::CandidateUnavailable | ProxySendError::CredentialUnavailable)
-        );
-        // Only the transport's pre-delivery classification proves that an
-        // attempted send did not execute. Preserve uncertainty from any prior
-        // candidate even if the final connection fails before delivery.
-        cancellation.record_transport_non_delivery(matches!(
-            &result,
-            Err(ProxySendError::RetryableConnection(_)
-                | ProxySendError::CandidateUnavailable
-                | ProxySendError::CredentialUnavailable)
-        ));
-        outbound_attempts += preexecution_recovery
-            .additional_attempts()
-            .saturating_sub(additional_attempts_before);
-        if consumed_outbound_attempt {
-            outbound_attempts += 1;
-            last_dispatch = Some((active_route.route.account_id, active_route.route.route_id));
-        }
-        let failure = routing::classify_attempt_failure(&result, rate_limit);
-        routing::diagnostics::observe_send(
-            request_id,
-            selected_candidate_rank,
-            outbound_attempt,
-            &result,
-            rate_limit,
-            model_rejected,
-        );
-        let candidate_unavailable = matches!(
-            &result,
-            Err(ProxySendError::CandidateUnavailable | ProxySendError::CredentialUnavailable)
-        );
-        if candidate_unavailable {
-            tracing::warn!(
-                %request_id,
-                upstream_account_id = %active_route.route.account_id,
-                candidate_rank = selected_candidate_rank,
-                outbound_attempt,
-                send_error = ?result.as_ref().err(),
-                stage = "upstream_send_preparation_skip",
-                "proxy candidate became unusable before an outbound attempt"
-            );
-            upstream_attempt
-                .complete(UpstreamAttemptTerminal::Inconclusive)
-                .await;
-            state.metrics.observe_upstream_health(
-                UpstreamHealthEvent::Skipped,
-                UpstreamHealthReason::Unavailable,
-            );
-        }
-        if let Some((kind, reason)) = failure {
-            let status = result
-                .as_ref()
-                .ok()
-                .map(|result| result.response.status().as_u16());
-            tracing::warn!(
-                %request_id,
-                upstream_account_id = %active_route.route.account_id,
-                candidate_rank = selected_candidate_rank,
-                outbound_attempt,
-                failure_kind = kind.as_str(),
-                ?status,
-                send_error = ?result.as_ref().err(),
-                stage = "upstream_send_failure",
-                "proxy upstream attempt failed"
-            );
-            upstream_attempt
-                .complete(UpstreamAttemptTerminal::Failed {
-                    kind,
-                    reason,
-                    failure_stage: routing::attempt_failure_stage(&result),
-                })
-                .await;
-        }
-        let shared_supplier_limit = result.as_ref().is_ok_and(|response| {
-            response.admission_authority
-                == Some(routing::SupplierAdmissionAuthority::DirectDeepSeek)
-                && response.response.status() == StatusCode::TOO_MANY_REQUESTS
-        });
-        let disposition = if shared_supplier_limit {
-            // Distinct keys/user_id are not evidence of independent supplier
-            // capacity. Preserve the actual rejection after the one retry.
-            routing::outcome::FailoverDisposition::Stop
-        } else if model_rejected {
-            routing::outcome::FailoverDisposition::ModelRejected
-        } else {
-            routing::failover_disposition(
-                result.as_ref().ok().map(|result| result.response.status()),
-                result.as_ref().err(),
+                &result,
                 rate_limit,
-            )
-        };
-        if disposition.is_definite_rejection() {
-            attempt_budget.note_definite_rejection();
-            rejected_models.insert(candidate_model);
-        }
-        let has_standby =
-            !route_candidates.as_slice().is_empty() || !deferred_shared_probes.is_empty();
-        let failover_reason = disposition.reason().filter(|_| has_standby);
-        if disposition.is_definite_rejection()
-            || !result
-                .as_ref()
-                .is_ok_and(|result| result.response.status().is_success())
-        {
-            tracing::warn!(%request_id, route_id = %active_route.route.route_id,
+                model_rejected,
+            );
+            let candidate_unavailable = matches!(
+                &result,
+                Err(ProxySendError::CandidateUnavailable | ProxySendError::CredentialUnavailable)
+            );
+            if candidate_unavailable {
+                tracing::warn!(
+                    %request_id,
+                    upstream_account_id = %active_route.route.account_id,
+                    candidate_rank = selected_candidate_rank,
+                    outbound_attempt,
+                    send_error = ?result.as_ref().err(),
+                    stage = "upstream_send_preparation_skip",
+                    "proxy candidate became unusable before an outbound attempt"
+                );
+                upstream_attempt
+                    .complete(UpstreamAttemptTerminal::Inconclusive)
+                    .await;
+                state.metrics.observe_upstream_health(
+                    UpstreamHealthEvent::Skipped,
+                    UpstreamHealthReason::Unavailable,
+                );
+            }
+            if let Some((kind, reason)) = failure {
+                let status = result
+                    .as_ref()
+                    .ok()
+                    .map(|result| result.response.status().as_u16());
+                tracing::warn!(
+                    %request_id,
+                    upstream_account_id = %active_route.route.account_id,
+                    candidate_rank = selected_candidate_rank,
+                    outbound_attempt,
+                    failure_kind = kind.as_str(),
+                    ?status,
+                    send_error = ?result.as_ref().err(),
+                    stage = "upstream_send_failure",
+                    "proxy upstream attempt failed"
+                );
+                upstream_attempt
+                    .complete(UpstreamAttemptTerminal::Failed {
+                        kind,
+                        reason,
+                        failure_stage: routing::attempt_failure_stage(&result),
+                    })
+                    .await;
+            }
+            let shared_supplier_limit = result.as_ref().is_ok_and(|response| {
+                response.admission_authority
+                    == Some(routing::SupplierAdmissionAuthority::DirectDeepSeek)
+                    && response.response.status() == StatusCode::TOO_MANY_REQUESTS
+            });
+            let disposition = if shared_supplier_limit {
+                // Distinct keys/user_id are not evidence of independent supplier
+                // capacity. Preserve the actual rejection after the one retry.
+                routing::outcome::FailoverDisposition::Stop
+            } else if model_rejected {
+                routing::outcome::FailoverDisposition::ModelRejected
+            } else {
+                routing::failover_disposition(
+                    result.as_ref().ok().map(|result| result.response.status()),
+                    result.as_ref().err(),
+                    rate_limit,
+                )
+            };
+            if disposition.is_definite_rejection() {
+                attempt_budget.note_definite_rejection();
+                rejected_models.insert(candidate_model);
+            }
+            let has_standby =
+                !route_candidates.as_slice().is_empty() || !deferred_shared_probes.is_empty();
+            let failover_reason = disposition.reason().filter(|_| has_standby);
+            if disposition.is_definite_rejection()
+                || !result
+                    .as_ref()
+                    .is_ok_and(|result| result.response.status().is_success())
+            {
+                tracing::warn!(%request_id, route_id = %active_route.route.route_id,
                 upstream_account_id = %active_route.route.account_id,
                 candidate_rank = selected_candidate_rank, outbound_attempt,
                 policy_version = attempt_budget.version,
                 disposition = disposition.as_str(), has_standby,
                 budget_terminal = attempt_budget.terminal_reason(outbound_attempts),
                 stage = "upstream_failover_decision", "proxy evaluated delivery evidence");
-        }
-        if let Some(reason) = failover_reason
-            && (!consumed_outbound_attempt
-                || attempt_budget.terminal_reason(outbound_attempts).is_none())
-        {
-            // Same-account transport retries happen inside send_proxy_route.
-            // A candidate transition is different: release before selection
-            // can wait on health/database admission, then rejoin the new lane.
-            drop(dispatch_permit.take());
-            if let Ok(discarded) = result {
-                let attempt = crate::archive::RawResponseAttempt {
-                    subattempt: 0,
-                    outbound_attempt,
-                    upstream_account_id: active_route.route.account_id,
-                    model_route_id: active_route.route.route_id,
-                    status_code: discarded.response.status().as_u16(),
-                };
-                // A definite supplier rejection remains original evidence even
-                // if the next candidate fails local admission. The immutable
-                // attempt root is independent of the final response root.
-                let response = discarded.response.with_discarded_attempt_capture(
-                    state,
-                    crate::db::ArchiveSpoolIdentity {
-                        request_id,
-                        tenant_id: key.tenant_id,
-                        reservation_id: buffered_request.reservation.id,
-                    },
-                    attempt,
-                );
-                if response.status() == StatusCode::TOO_MANY_REQUESTS && !active_route.is_codex() {
-                    state
-                        .routing_persistence
-                        .submit(upstream_error::MAX_ERROR_BYTES, async move {
-                            let _ = upstream_error::read_rejection(response).await;
-                            Ok(())
-                        });
-                } else {
-                    drop(response);
+            }
+            if let Some(reason) = failover_reason
+                && (!consumed_outbound_attempt
+                    || attempt_budget.terminal_reason(outbound_attempts).is_none())
+            {
+                // Same-account transport retries happen inside send_proxy_route.
+                // A candidate transition is different: release before selection
+                // can wait on health/database admission, then rejoin the new lane.
+                drop(dispatch_permit.take());
+                if let Ok(discarded) = result {
+                    let attempt = crate::archive::RawResponseAttempt {
+                        subattempt: 0,
+                        outbound_attempt,
+                        upstream_account_id: active_route.route.account_id,
+                        model_route_id: active_route.route.route_id,
+                        status_code: discarded.response.status().as_u16(),
+                    };
+                    // A definite supplier rejection remains original evidence even
+                    // if the next candidate fails local admission. The immutable
+                    // attempt root is independent of the final response root.
+                    let response = discarded.response.with_discarded_attempt_capture(
+                        state,
+                        crate::db::ArchiveSpoolIdentity {
+                            request_id,
+                            tenant_id: key.tenant_id,
+                            reservation_id: buffered_request.reservation.id,
+                        },
+                        attempt,
+                    );
+                    if response.status() == StatusCode::TOO_MANY_REQUESTS
+                        && !active_route.is_codex()
+                    {
+                        state.routing_persistence.submit(
+                            upstream_error::MAX_ERROR_BYTES,
+                            async move {
+                                let _ = upstream_error::read_rejection(response).await;
+                                Ok(())
+                            },
+                        );
+                    } else {
+                        drop(response);
+                    }
+                }
+                next_failover_reason = Some(reason);
+                continue;
+            }
+            match result {
+                Ok(result) => {
+                    if let Some(selection) = &result.egress_selection {
+                        selection.select();
+                    }
+                    break (
+                        active_route,
+                        result.response,
+                        result.upstream_activity,
+                        result.codex_retry,
+                        result.sse_framing_limits,
+                        upstream_attempt,
+                    );
+                }
+                Err(ProxySendError::Credential) => {
+                    upstream_attempt
+                        .complete(UpstreamAttemptTerminal::invalid_response())
+                        .await;
+                    return finish_proxy_failure(&buffered_request, "provider_credential").await;
+                }
+                Err(ProxySendError::CredentialUnavailable) => {
+                    return finish_unavailable(
+                        &buffered_request,
+                        "upstream_credential_unavailable",
+                        last_dispatch,
+                    )
+                    .await;
+                }
+                Err(ProxySendError::RetryableConnection(stage)) => {
+                    return finish_unavailable(
+                        &buffered_request,
+                        connection_stage_code(stage),
+                        last_dispatch,
+                    )
+                    .await;
+                }
+                Err(ProxySendError::CandidateUnavailable) => {
+                    return finish_unavailable(
+                        &buffered_request,
+                        "upstream_connection",
+                        last_dispatch,
+                    )
+                    .await;
+                }
+                Err(ProxySendError::AmbiguousResponse(error_code)) => {
+                    upstream_attempt
+                        .complete(UpstreamAttemptTerminal::Inconclusive)
+                        .await;
+                    return finish_proxy_failure_with_cause(
+                        &buffered_request,
+                        error_code,
+                        upstream_response::terminal_cause_from_stream_error(error_code),
+                    )
+                    .await;
+                }
+                Err(ProxySendError::NonRetryableTransport(kind)) => {
+                    upstream_attempt
+                        .complete(UpstreamAttemptTerminal::Inconclusive)
+                        .await;
+                    return finish_proxy_failure_with_cause(
+                        &buffered_request,
+                        kind.error_code(),
+                        Some(kind.terminal_cause()),
+                    )
+                    .await;
                 }
             }
-            next_failover_reason = Some(reason);
-            continue;
-        }
-        match result {
-            Ok(result) => {
-                if let Some(selection) = &result.egress_selection {
-                    selection.select();
-                }
-                break (
-                    active_route,
-                    result.response,
-                    result.upstream_activity,
-                    result.codex_retry,
-                    result.sse_framing_limits,
-                    upstream_attempt,
-                );
-            }
-            Err(ProxySendError::Credential) => {
-                upstream_attempt
-                    .complete(UpstreamAttemptTerminal::invalid_response())
-                    .await;
-                return finish_proxy_failure(&buffered_request, "provider_credential").await;
-            }
-            Err(ProxySendError::CredentialUnavailable) => {
-                return finish_unavailable(
-                    &buffered_request,
-                    "upstream_credential_unavailable",
-                    last_dispatch,
-                )
-                .await;
-            }
-            Err(ProxySendError::RetryableConnection(stage)) => {
-                return finish_unavailable(
-                    &buffered_request,
-                    connection_stage_code(stage),
-                    last_dispatch,
-                )
-                .await;
-            }
-            Err(ProxySendError::CandidateUnavailable) => {
-                return finish_unavailable(&buffered_request, "upstream_connection", last_dispatch)
-                    .await;
-            }
-            Err(ProxySendError::AmbiguousResponse(error_code)) => {
-                upstream_attempt
-                    .complete(UpstreamAttemptTerminal::Inconclusive)
-                    .await;
-                return finish_proxy_failure_with_cause(
-                    &buffered_request,
-                    error_code,
-                    upstream_response::terminal_cause_from_stream_error(error_code),
-                )
-                .await;
-            }
-            Err(ProxySendError::NonRetryableTransport(kind)) => {
-                upstream_attempt
-                    .complete(UpstreamAttemptTerminal::Inconclusive)
-                    .await;
-                return finish_proxy_failure_with_cause(
-                    &buffered_request,
-                    kind.error_code(),
-                    Some(kind.terminal_cause()),
-                )
-                .await;
-            }
-        }
-    };
-    // Keep response processing out of the candidate-dispatch poll frame. At
-    // this boundary the upstream headers are available and the dispatch loop
-    // has ended; move its existing owners without copying request/response bytes.
-    Box::pin(async move {
+        };
+        // Keep response processing out of the candidate-dispatch poll frame. At
+        // this boundary the upstream headers are available and the dispatch loop
+        // has ended; move its existing owners without copying request/response bytes.
+        Box::pin(async move {
         let strict_openai_chat_usage = requires_strict_openai_chat_usage(
             protocol,
             &active_route.route.driver,
@@ -2413,6 +2430,7 @@ async fn dispatch_admitted_proxy_request(
         .await
     })
     .await
+    })
 }
 
 fn trusted_input_token_overhead_ceiling(
