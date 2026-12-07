@@ -197,7 +197,6 @@ async fn postgres_oauth_auto_recovery_uses_existing_pool_while_primary_is_exhaus
 }
 
 #[tokio::test]
-#[ignore = "requires a dedicated CI PostgreSQL service"]
 async fn postgres_oauth_batch_slow_exchange_does_not_block_next_account() {
     for budget in [2, 3] {
         assert_oauth_batch_uses_auxiliary_budget(budget).await;
