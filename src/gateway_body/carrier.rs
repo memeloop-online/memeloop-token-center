@@ -111,6 +111,7 @@ impl CarrierCapture {
             parent: Some(source.clone()),
             background_spill: None,
             capture_json: None,
+            response_spill_groups: false,
         }
     }
 }
