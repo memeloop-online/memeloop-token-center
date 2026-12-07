@@ -42,7 +42,7 @@ jobs:
       - name: Require an exact source commit
         env:
           SOURCE_REVISION: ${{ inputs.source_revision }}
-        run: 'test "$SOURCE_REVISION" = "1b3debdcb4b3ce59fe0d909dd45b8a094a0a425d"'
+        run: 'test "$SOURCE_REVISION" = "b5dd21f1d57c389d5f0fb9e2b1bd4dc2fe75fc04"'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ inputs.source_revision }}
@@ -62,8 +62,8 @@ jobs:
       - name: Verify bounded owned OAuth renewal contracts
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "1b3debdcb4b3ce59fe0d909dd45b8a094a0a425d"
-          test "$(git rev-parse HEAD^{tree})" = "2d10e0331a42a9f70d7c984483b3b9529c81d222"
+          test "$(git rev-parse HEAD)" = "b5dd21f1d57c389d5f0fb9e2b1bd4dc2fe75fc04"
+          test "$(git rev-parse HEAD^{tree})" = "c066dd499d113c257448beeb2ad36c0d4c67d377"
           mkdir -p "$RUNNER_TEMP/pr1041-writer-evidence"
           cargo test --locked --all-features --lib db::providers::oauth::tests::sqlite_oauth_refresh_waits_for_write_admission_and_replays_once -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/pr1041-writer-evidence/sqlite-cursor.log"
           grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/pr1041-writer-evidence/sqlite-cursor.log"
@@ -73,7 +73,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: oauth-bounded-owned-1b3debdc
+          name: oauth-bounded-owned-b5dd21f1
           path: ${{ runner.temp }}/pr1041-writer-evidence/
           if-no-files-found: warn
           retention-days: 7
