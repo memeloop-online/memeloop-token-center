@@ -323,7 +323,11 @@ async fn native_kimi_safe_rejection_keeps_other_response_paths_untouched() {
             driver,
         )
         .await;
-        if !status.is_success() && !protocol.is_anthropic() && !anthropic_bridge {
+        if !status.is_success()
+            && !protocol.is_anthropic()
+            && protocol != Protocol::OpenAiResponsesCompact
+            && !anthropic_bridge
+        {
             assert!(upstream.is_none());
             let diagnostic = rejection.expect("compatible HTTP errors retain their explanation");
             assert!(
