@@ -119,6 +119,38 @@ export function sessionSummaryTargets(
   };
 }
 
+/** Select the first read without changing the active page's server filters. */
+export function planSessionListRefresh({
+  events, current, filters, firstPageSize, firstPageLimit, forceFullList = false,
+}: {
+  events: ReadonlySet<string>;
+  current: ReadonlyArray<SessionIdentity>;
+  filters: { state: '' | 'active' | 'has_errors'; q: string; model: string; keyId: string };
+  firstPageSize: number;
+  firstPageLimit: number;
+  forceFullList?: boolean;
+}) {
+  const targets = sessionSummaryTargets(events, filters.state);
+  const newActiveMember = firstPageSize < firstPageLimit && filters.state === 'active'
+    && !filters.q.trim() && !filters.model.trim()
+    && sessionEventsStartNewActiveMember(events, current, filters.keyId.trim());
+  return { identities: targets.identities, requiresFullReload: forceFullList || targets.requiresFullReload || newActiveMember };
+}
+
+/** Run the selected read, including the necessary membership fallback. */
+export async function readSessionListRefresh<T extends object>(plan: ReturnType<typeof planSessionListRefresh>, reads: {
+  list: () => Promise<boolean>;
+  summaries: (identities: SessionIdentity[]) => Promise<T | undefined>;
+  applySummaries: (response: T) => boolean;
+}): Promise<boolean> {
+  if (plan.requiresFullReload) return reads.list();
+  if (plan.identities.length === 0) return true;
+  const response = await reads.summaries(plan.identities);
+  if (!response) return false;
+  if (reads.applySummaries(response)) return true;
+  return reads.list();
+}
+
 function compareUtf8(left: string, right: string) {
   const leftBytes = new TextEncoder().encode(left);
   const rightBytes = new TextEncoder().encode(right);
