@@ -659,24 +659,13 @@ mod tests {
     async fn request_history_real_services_acceptance_source_baseline_receipts_and_abort() {
         let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
         let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
-        let admin = sqlx::PgPool::connect(&postgres).await.unwrap();
+        let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+        // ClickHouse keeps its own per-test database independently of PG.
         let schema = format!("history_baseline_{}", Uuid::now_v7().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let mut isolated = url::Url::parse(&postgres).unwrap();
-        isolated
-            .query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
-        let database = Database::connect_with_max(isolated.as_str(), 1)
-            .await
-            .unwrap();
+        let database = Database::connect_with_max(fixture.url(), 1).await.unwrap();
         database.migrate().await.unwrap();
         database.history_start().await.unwrap();
-        let source = Database::connect_with_max(isolated.as_str(), 1)
-            .await
-            .unwrap();
+        let source = Database::connect_with_max(fixture.url(), 1).await.unwrap();
         let request = Uuid::now_v7();
         // The canonical operator view requires a tenant and an eligible key
         // (or reservation/account), exactly as real request admission does.
@@ -822,11 +811,7 @@ mod tests {
             .unwrap();
         source.pool.close().await;
         database.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
+        fixture.cleanup().await;
     }
 
     #[tokio::test]

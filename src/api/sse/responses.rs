@@ -179,10 +179,10 @@ impl ResponseTerminalHold {
         Ok(())
     }
 
-    fn release(&mut self) -> Bytes {
+    fn release(&mut self) -> Vec<u8> {
         match std::mem::replace(&mut self.state, ResponseTerminalHoldState::Idle) {
-            ResponseTerminalHoldState::Idle => Bytes::new(),
-            ResponseTerminalHoldState::Holding(held) => Bytes::from(held),
+            ResponseTerminalHoldState::Idle => Vec::new(),
+            ResponseTerminalHoldState::Holding(held) => held,
         }
     }
 }
@@ -303,10 +303,10 @@ impl ResponsesStreamingSanitizer {
         self.progress_heartbeat = None;
         if let Some(budget) = self.framer.allocation_budget() {
             return budget
-                .retain_output(terminal)
+                .transfer_output(terminal)
                 .ok_or("upstream_response_memory_capacity");
         }
-        Ok(terminal)
+        Ok(Bytes::from(terminal))
     }
 
     pub(in crate::api) fn saw_protocol_event(&self) -> bool {
