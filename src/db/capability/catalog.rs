@@ -252,9 +252,7 @@ impl Database {
         }
         #[cfg(not(test))]
         {
-            self.schema_track
-                .get()
-                .is_some_and(|track| track.linear_generation() >= 174)
+            self.schema_track.get() == Some(&SchemaTrack::Linear174)
         }
     }
 
