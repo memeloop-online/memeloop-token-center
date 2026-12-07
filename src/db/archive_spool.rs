@@ -794,7 +794,8 @@ impl Database {
         let purpose = BufferedArchivePurpose::Response;
         let mut tx = self.archive_state_transaction().await?;
         let now = archive_clock(&mut tx, self.backend).await?;
-        if self.should_defer_archive_events() && self.backend == DatabaseBackend::PostgreSql {
+        if self.should_defer_archive_events() && matches!(self.backend, DatabaseBackend::PostgreSql)
+        {
             sqlx::query("SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND reservation_id=$3 FOR UPDATE")
                 .bind(identity.request_id.to_string())
                 .bind(identity.tenant_id.to_string())
@@ -1296,7 +1297,7 @@ impl Database {
         let previous_state: String = row.try_get("state")?;
         let deferred_event = self.should_defer_archive_events();
         if deferred_event
-            && self.backend == DatabaseBackend::PostgreSql
+            && matches!(self.backend, DatabaseBackend::PostgreSql)
             && !matches!(previous_state.as_str(), "bound" | "gap")
         {
             // GC already owns s. Never wait for q behind that lock, and never
