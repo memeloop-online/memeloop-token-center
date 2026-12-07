@@ -296,8 +296,6 @@ for (const scenario of ['saved', 'edited-member', 'tenant-switch', 'missing-memb
     const writes: { path: string; body: any }[] = [];
     let releaseSave: () => void = () => undefined;
     const saveGate = new Promise<void>(resolve => { releaseSave = resolve; });
-    let saved: () => void = () => undefined;
-    const saveStarted = new Promise<void>(resolve => { saved = resolve; });
     try {
       await page.route('**/internal/v1/**', async route => {
         const request = route.request();
@@ -314,7 +312,6 @@ for (const scenario of ['saved', 'edited-member', 'tenant-switch', 'missing-memb
         const body = request.postDataJSON();
         writes.push({ path, body });
         if (path.endsWith('/installer-network')) {
-          saved();
           if (scenario === 'tenant-switch') await saveGate;
           await route.fulfill({ json: body });
         } else if (path.endsWith('/release-resolutions')) {
@@ -334,9 +331,9 @@ for (const scenario of ['saved', 'edited-member', 'tenant-switch', 'missing-memb
       }
       if (scenario === 'edited-member') await page.getByLabel(/^Proxy server/).selectOption('member-b');
       assert.equal(await read.isEnabled(), true);
+      const saveRequest = page.waitForRequest(request => request.method() === 'PUT' && new URL(request.url()).pathname === '/internal/v1/plugin-runtime/installer-network');
       const resolutionResponse = scenario === 'tenant-switch' ? undefined : page.waitForResponse(response => response.url().endsWith('/release-resolutions'));
-      await read.click();
-      await saveStarted;
+      await Promise.all([saveRequest, read.click(), ...(resolutionResponse ? [resolutionResponse] : [])]);
       if (scenario === 'tenant-switch') {
         await page.getByLabel('Fixture tenant').fill('other-tenant');
         releaseSave();
@@ -348,7 +345,6 @@ for (const scenario of ['saved', 'edited-member', 'tenant-switch', 'missing-memb
         assert.equal(await read.isDisabled(), true);
         assert.equal(writes.length, 1);
       } else {
-        await resolutionResponse;
         assert.deepEqual(writes.map(write => write.path), ['/internal/v1/plugin-runtime/installer-network', '/internal/v1/plugin-runtime/release-resolutions']);
       }
       assert.deepEqual(writes[0].body, { mode: 'group', tenant_external_id: 'tenant', group_id: 'group', group_version: 3, member_id: scenario === 'edited-member' ? 'member-b' : 'member-a' });
