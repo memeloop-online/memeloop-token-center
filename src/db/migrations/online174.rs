@@ -154,7 +154,7 @@ async fn validate_checks(connection: &mut AnyConnection) -> Result<(), sqlx::Err
     Ok(())
 }
 
-async fn index_status(
+pub(super) async fn index_status(
     connection: &mut AnyConnection,
     name: &str,
     table: &str,

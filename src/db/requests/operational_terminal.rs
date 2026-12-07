@@ -282,6 +282,14 @@ impl Database {
                     &mut tx, pending_started, finished,
                 )
                 .await?;
+                // The exact owner row already serializes with ordinary request
+                // settlement. The locator also fences archive acceptance.
+                if self.should_defer_archive_events() && matches!(self.backend, DatabaseBackend::PostgreSql) {
+                    sqlx::query("SELECT id FROM request_record_locators WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE")
+                        .bind(claim.request_id.to_string()).bind(created_at)
+                        .bind(claim.tenant_id.to_string()).bind(claim.key_id.to_string())
+                        .fetch_one(&mut *tx).await?;
+                }
                 let queued = sqlx::query("UPDATE proxy_operational_terminals SET finished_event_pending=1, finished_event_envelope_json=$1 WHERE request_id=$2 AND receipt_id=$3 AND finished_event_pending IS NULL")
                     .bind(envelope)
                     .bind(claim.request_id.to_string())

@@ -1,5 +1,8 @@
 use super::*;
 
+mod archive;
+pub(crate) use archive::{ArchiveEventAcceptance, ArchiveEventTransition, FrozenArchiveEvents};
+
 pub(super) async fn locked_capture_mode(tx: &mut Transaction<'_, Any>) -> Result<String, AppError> {
     let sql = if tx.as_mut().backend_name() == "PostgreSQL" {
         "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE"
@@ -116,9 +119,21 @@ pub(crate) struct FrozenOperationalEvents {
 }
 
 impl FrozenOperationalEvents {
-    pub(crate) async fn lock_mode(tx: &mut Transaction<'_, Any>) -> Result<(), AppError> {
-        locked_capture_mode(tx).await?;
-        Ok(())
+    pub(crate) async fn try_lock_mode(tx: &mut Transaction<'_, Any>) -> Result<bool, AppError> {
+        if tx.as_mut().backend_name() != "PostgreSQL" {
+            locked_capture_mode(tx).await?;
+            return Ok(true);
+        }
+        match sqlx::query("SELECT mode FROM request_history_state WHERE id=1 FOR SHARE NOWAIT")
+            .fetch_one(&mut **tx)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) async fn freeze(

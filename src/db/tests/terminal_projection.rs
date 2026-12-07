@@ -630,6 +630,16 @@ async fn admitted_with_request(
     request: Option<&serde_json::Value>,
     fallback_locator: &str,
 ) -> (AuthenticatedKey, UsageReservation, Uuid) {
+    admit_request(database, metered, request, fallback_locator, false).await
+}
+
+async fn admit_request(
+    database: &Database,
+    metered: bool,
+    request: Option<&serde_json::Value>,
+    fallback_locator: &str,
+    forwarding: bool,
+) -> (AuthenticatedKey, UsageReservation, Uuid) {
     let unique = Uuid::now_v7().to_string();
     let pepper = b"terminal projection acceptance test pepper";
     let issued = database
@@ -668,23 +678,26 @@ async fn admitted_with_request(
     } else {
         None
     };
-    let reservation = database
-        .start_proxy_request(StartProxyRequest {
-            request_id,
-            key: &key,
-            price: &price,
-            input_token_ceiling: 10,
-            output_token_ceiling: 10,
-            protocol: "openai",
-            model: &unique,
-            request_object: request_object
-                .as_ref()
-                .map_or(fallback_locator, |object| object.object_locator.as_str()),
-            upstream_account_id: None,
-            model_route_id: None,
-        })
-        .await
-        .unwrap();
+    let input = StartProxyRequest {
+        request_id,
+        key: &key,
+        price: &price,
+        input_token_ceiling: 10,
+        output_token_ceiling: 10,
+        protocol: "openai",
+        model: &unique,
+        request_object: request_object
+            .as_ref()
+            .map_or(fallback_locator, |object| object.object_locator.as_str()),
+        upstream_account_id: None,
+        model_route_id: None,
+    };
+    let reservation = if forwarding {
+        database.start_proxy_forwarding_request(input, None).await
+    } else {
+        database.start_proxy_request(input).await
+    }
+    .unwrap();
     (key, reservation, request_id)
 }
 
@@ -2142,4 +2155,164 @@ async fn generation_capture_revision(db: &Database, id: Uuid, expected_status: &
             .is_none()
     );
     revision
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
+    use crate::db::history_immutable_outbox::{ArchiveEventTransition, EventDraft};
+    use crate::response_archive_spool::BufferedArchivePurpose;
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("isolated PG required");
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let mut db = Database::connect_with_max(fixture.url(), 6)
+        .await
+        .unwrap()
+        .with_terminal_projection_enabled(false);
+    db.migrate().await.unwrap();
+    db.deferred_operational_events_test = (true, true);
+    db.history_start().await.unwrap();
+    let (key, reservation, id) =
+        admit_request(&db, false, None, "gap://terminal-projection/request", true).await;
+    let rid = id.to_string();
+    let events_before_cursor = sqlx::query_scalar::<_, String>(
+        "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
+    )
+    .bind(&rid)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert!(events_before_cursor.is_empty());
+    let started_pending: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS BIGINT) FROM request_records WHERE id=$1 AND started_event_pending=1",
+    ).bind(&rid).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(started_pending, 1);
+    assert!(
+        db.begin_response_archive_spool(crate::db::archive_spool::ArchiveSpoolIdentity {
+            request_id: id,
+            tenant_id: key.tenant_id,
+            reservation_id: reservation.id,
+        })
+        .await
+        .unwrap()
+    );
+    sqlx::query("UPDATE response_archive_spools SET expires_at=0 WHERE request_id=$1")
+        .bind(&rid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut cursor = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+        .bind(0x4d54_4345_i32)
+        .bind(1_i32)
+        .execute(&mut *cursor)
+        .await
+        .unwrap();
+
+    let accept_archive = |kind: &'static str, previous, transition| {
+        let (db, key, rid) = (&db, &key, &rid);
+        async move {
+            let mut tx = db.begin_write_transaction().await.unwrap();
+            sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+                .bind(rid)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            let prepared = EventDraft {
+                event_id: Uuid::nil().to_string(),
+                tenant_id: key.tenant_id.to_string(),
+                key_id: key.key_id.to_string(),
+                request_id: rid.clone(),
+                event_at: unix_millis(),
+                event_kind: kind.into(),
+                protocol: "openai".into(),
+                model: "archive-event-fixture".into(),
+                status_code: None,
+                duration_ms: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_micros: 0,
+                error_code: None,
+            }
+            .prepare(&mut tx)
+            .await
+            .unwrap();
+            db.defer_archive_event_in_transaction(
+                &mut tx,
+                BufferedArchivePurpose::Request,
+                previous,
+                transition,
+                prepared,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut request_lock = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+            .bind(&rid).fetch_one(&mut *request_lock).await.unwrap();
+        assert_eq!(db.cleanup_response_archive_spools(1).await.unwrap(), 0);
+        request_lock.rollback().await.unwrap();
+        assert_eq!(db.cleanup_response_archive_spools(1).await.unwrap(), 1);
+        assert_eq!(db.cleanup_response_archive_spools(1).await.unwrap(), 0);
+        let state: (String, i64) = sqlx::query_as(
+            "SELECT state,cipher_bytes FROM response_archive_spools WHERE request_id=$1 AND cleaned_at IS NOT NULL",
+        ).bind(&rid).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(state, ("gap".into(), 0));
+        let mut mode = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_history_state WHERE id=1 FOR UPDATE")
+            .fetch_one(&mut *mode).await.unwrap();
+        db.publish_pending_proxy_started_events().await.unwrap();
+        let mut row = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE NOWAIT")
+            .bind(&rid).fetch_one(&mut *row).await.unwrap();
+        row.rollback().await.unwrap();
+        mode.rollback().await.unwrap();
+        db.finish_proxy_request(finish(&key, &reservation, id))
+            .await
+            .unwrap();
+        accept_archive("archive_bound", "gap", ArchiveEventTransition::Bound).await;
+        db.publish_pending_proxy_started_events().await.unwrap();
+    })
+    .await
+    .expect("archive and settled receipts commit before the global cursor is released");
+    let held = sqlx::query_scalar::<_, String>(
+        "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
+    )
+    .bind(&rid)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(held, events_before_cursor);
+    let mut deletion = db.pool.begin().await.unwrap();
+    let error = sqlx::query("DELETE FROM request_record_locators WHERE id=$1")
+        .bind(&rid)
+        .execute(&mut *deletion)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, sqlx::Error::Database(ref cause) if cause.message().contains("unpublished archive event"))
+    );
+    deletion.rollback().await.unwrap();
+    cursor.rollback().await.unwrap();
+    for _ in 0..4 {
+        db.publish_pending_proxy_started_events().await.unwrap();
+    }
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT e.event_kind FROM request_events e
+         JOIN request_history_export h ON h.source='event' AND h.request_id=e.event_id
+         JOIN request_history_immutable_outbox o ON o.source=h.source AND o.request_id=h.request_id AND o.revision=h.revision
+         WHERE e.request_id=$1 ORDER BY e.event_at,e.event_id",
+    ).bind(&rid).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(
+        events,
+        ["started", "archive_gap", "finished", "archive_bound"]
+    );
+    let pending: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT archive_event_envelope_json,finished_event_envelope_json FROM request_record_locators WHERE id=$1",
+    ).bind(&rid).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(pending, (None, None));
+    db.close().await;
+    fixture.cleanup().await;
 }
