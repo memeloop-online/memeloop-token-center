@@ -437,9 +437,9 @@ async fn streamed_legacy_body_uses_current_metadata_backend_and_survives_switchb
     for atom in &prepared.atoms {
         let reference: super::ConversationBodyReference =
             serde_json::from_value(atom.content.clone()).unwrap();
-        // Streaming promotion preserves the legacy staging source backend.
+        // Newly projected semantic bodies use the canonical CAS backend.
         assert!(
-            !reference
+            reference
                 .conversation_body_v1
                 .object_locator
                 .starts_with("stores/training/")

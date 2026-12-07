@@ -3,6 +3,7 @@
 //! Bytes, RawValue and Value at the same time. Markers never leave this module.
 use super::{ArchiveStore, ArchiveWriter, CasArchiveObject, ConversationBodyReference};
 use crate::{
+    archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose},
     conversation::{PrefixNode, SemanticAtom, SessionMediaLocator},
     error::AppError,
 };
@@ -50,6 +51,7 @@ impl Read for ObjectReader {
 struct Sink<'a> {
     context: &'a Context,
     writer: Option<ArchiveWriter>,
+    staging_key: Option<ArchiveStagingKey>,
     pending: Vec<u8>,
     chars: u64,
     digest: blake3::Hasher,
@@ -59,6 +61,7 @@ impl<'a> Sink<'a> {
         Self {
             context,
             writer: None,
+            staging_key: None,
             pending: Vec::with_capacity(CHUNK),
             chars: 0,
             digest: blake3::Hasher::new(),
@@ -69,11 +72,18 @@ impl<'a> Sink<'a> {
             return Ok(());
         }
         if self.writer.is_none() {
-            let staging = format!(
-                "conversation-staging/v1/{}/{}",
-                self.context.tenant,
-                Uuid::now_v7()
-            );
+            self.staging_key = self
+                .context
+                .canonical_staging_key(ArchiveStagingPurpose::Media)
+                .map_err(io::Error::other)?;
+            let staging = match self.staging_key {
+                Some(key) => format!("{}/body", key.canonical_prefix()),
+                None => format!(
+                    "conversation-staging/v1/{}/{}",
+                    self.context.tenant,
+                    Uuid::now_v7()
+                ),
+            };
             self.writer = Some(
                 self.context
                     .runtime
@@ -107,7 +117,7 @@ impl<'a> Sink<'a> {
             .temporary
             .lock()
             .unwrap()
-            .push(staged.object_locator.clone());
+            .push((self.staging_key, staged.object_locator.clone()));
         Ok(staged)
     }
 
@@ -126,14 +136,10 @@ impl<'a> Sink<'a> {
             .context
             .runtime
             .block_on(self.writer.take().unwrap().finish_staged())?;
-        let object = self.context.runtime.block_on(
-            self.context
-                .archive
-                .promote_staged_text_to_cas(self.context.tenant, &staged),
-        )?;
-        self.context
+        let object = self
+            .context
             .runtime
-            .block_on(self.context.archive.delete(&staged.object_locator))?;
+            .block_on(self.context.promote_temporary(self.staging_key, &staged))?;
         Ok((
             object,
             self.chars,
@@ -164,7 +170,8 @@ struct Context {
     archive: ArchiveStore,
     runtime: tokio::runtime::Handle,
     tenant: Uuid,
-    temporary: std::sync::Mutex<Vec<String>>,
+    request: Uuid,
+    temporary: std::sync::Mutex<Vec<(Option<ArchiveStagingKey>, String)>>,
 }
 impl Drop for Context {
     fn drop(&mut self) {
@@ -176,8 +183,12 @@ impl Drop for Context {
         self.runtime.spawn(async move {
             // Only this projection's exact UUID staging objects are temporary.
             // Tenant CAS and raw/conversation roots are never eviction targets.
-            for locator in objects {
-                if archive.delete(&locator).await.is_err() {
+            for (key, locator) in objects {
+                let result = match key {
+                    Some(key) => archive.delete_archive_staging_object(key, &locator).await,
+                    None => archive.delete(&locator).await,
+                };
+                if result.is_err() {
                     tracing::warn!("temporary session projection cleanup deferred");
                 }
             }
@@ -620,19 +631,88 @@ pub(crate) struct PreparedSessionBody {
 }
 
 impl Context {
+    fn canonical_staging_key(
+        &self,
+        purpose: ArchiveStagingPurpose,
+    ) -> Result<Option<ArchiveStagingKey>, AppError> {
+        self.archive
+            .cas_backend_identity()?
+            .map(|identity| {
+                ArchiveStagingKey::new(
+                    ArchiveStagingOwner::ProxyRequest(self.request),
+                    purpose,
+                    Uuid::now_v7(),
+                )?
+                .with_backend_identity(Some(identity))
+            })
+            .transpose()
+    }
+
+    async fn promote_temporary(
+        &self,
+        key: Option<ArchiveStagingKey>,
+        staged: &super::StagedArchiveObject,
+    ) -> Result<CasArchiveObject, AppError> {
+        let promoted = self
+            .archive
+            .promote_staged_text_to_cas(self.tenant, staged)
+            .await;
+        let locator = &staged.object_locator;
+        let cleanup = match key {
+            Some(key) => {
+                self.archive
+                    .delete_archive_staging_object(key, locator)
+                    .await
+            }
+            None => self.archive.delete(locator).await,
+        };
+        if cleanup.is_err() {
+            self.temporary.lock().unwrap().push((key, locator.clone()));
+        }
+        promoted
+    }
+
+    fn promote_source(
+        &self,
+        side: &str,
+        source: &super::StagedArchiveObject,
+    ) -> Result<CasArchiveObject, AppError> {
+        self.runtime.block_on(async {
+            let purpose = ArchiveStagingPurpose::parse(side)?;
+            if let Some(key) = self.canonical_staging_key(purpose)? {
+                let target = format!("{}/body", key.canonical_prefix());
+                if !self
+                    .archive
+                    .same_staging_backend(&source.object_locator, &target)?
+                {
+                    let staged = self
+                        .archive
+                        .restage_projection_source(source, &target)
+                        .await?;
+                    return self.promote_temporary(Some(key), &staged).await;
+                }
+            }
+            self.archive
+                .promote_staged_text_to_cas(self.tenant, source)
+                .await
+        })
+    }
+
     fn source_object(
         &self,
         request: Uuid,
         side: &str,
         locator: &str,
     ) -> Result<CasArchiveObject, AppError> {
-        if let Some(object) = self.runtime.block_on(self.archive.raw_capture_reference(
+        let published = self.runtime.block_on(self.archive.raw_capture_reference(
             self.tenant,
             request,
             side,
-        ))? && object.object_locator == locator
+        ))?;
+        if let Some(object) = &published
+            && object.object_locator == locator
         {
-            return Ok(object);
+            return Ok(object.clone());
         }
         let mut reader = self.reader(locator)?;
         let mut digest = blake3::Hasher::new();
@@ -647,6 +727,16 @@ impl Context {
             digest.update(&buffer[..count]);
         }
         let digest = digest.finalize().to_hex().to_string();
+        if let Some(object) = published {
+            if object.size_bytes != size || object.blake3_digest != digest {
+                return Err(AppError::Conflict(
+                    "raw archive root content conflict".into(),
+                ));
+            }
+            self.runtime
+                .block_on(self.archive.verify_tenant_content(self.tenant, &object))?;
+            return Ok(object);
+        }
         let object = if locator.strip_prefix("inline-json:").is_some() {
             self.runtime.block_on(self.archive.put_tenant_content(
                 self.tenant,
@@ -659,15 +749,14 @@ impl Context {
                 size_bytes: size,
             }
         } else {
-            self.runtime
-                .block_on(self.archive.promote_staged_text_to_cas(
-                    self.tenant,
-                    &super::StagedArchiveObject {
-                        object_locator: locator.into(),
-                        blake3_digest: digest,
-                        size_bytes: size,
-                    },
-                ))?
+            self.promote_source(
+                side,
+                &super::StagedArchiveObject {
+                    object_locator: locator.into(),
+                    blake3_digest: digest,
+                    size_bytes: size,
+                },
+            )?
         };
         self.runtime.block_on(self.archive.settle_raw_capture(
             self.tenant,
@@ -975,6 +1064,7 @@ impl ArchiveStore {
             archive: self.clone(),
             runtime: tokio::runtime::Handle::current(),
             tenant,
+            request,
             temporary: std::sync::Mutex::new(Vec::new()),
         };
         tokio::task::spawn_blocking(move || {
