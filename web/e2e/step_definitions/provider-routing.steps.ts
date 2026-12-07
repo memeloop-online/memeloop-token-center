@@ -217,7 +217,9 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   const page = this.requirePage();
   const seed = runtime.requireSeed();
   const bulkQuotaReads = new Set<Promise<void>>();
-  const quotaPaths = [seed.upstreamId, seed.otherUpstreamId].map(id => `/internal/v1/upstreams/${id}/quota`);
+  const accountIds = [seed.upstreamId, seed.otherUpstreamId];
+  if (runtime.oidcOAuthAccount) accountIds.push(runtime.oidcOAuthAccount.id);
+  const quotaPaths = accountIds.map(id => `/internal/v1/upstreams/${id}/quota`);
   const startedQuotaReads = new Map(quotaPaths.map(path => [path, 0]));
   const trackBulkQuotaRead = (request: Request) => {
     const url = new URL(request.url());
