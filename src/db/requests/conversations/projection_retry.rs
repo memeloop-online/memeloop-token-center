@@ -81,9 +81,10 @@ impl Database {
         &self,
         request_id: Uuid,
         lease_owner: Uuid,
+        cause: &ConversationContentError,
     ) {
         if let Err(error) = self
-            .schedule_rolled_back_conversation_retry(request_id, lease_owner)
+            .schedule_rolled_back_conversation_retry_for_cause(request_id, lease_owner, Some(cause))
             .await
         {
             tracing::warn!(
@@ -94,18 +95,32 @@ impl Database {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn schedule_rolled_back_conversation_retry(
         &self,
         request_id: Uuid,
         lease_owner: Uuid,
     ) -> Result<bool, AppError> {
+        self.schedule_rolled_back_conversation_retry_for_cause(request_id, lease_owner, None)
+            .await
+    }
+
+    pub(super) async fn schedule_rolled_back_conversation_retry_for_cause(
+        &self,
+        request_id: Uuid,
+        lease_owner: Uuid,
+        cause: Option<&ConversationContentError>,
+    ) -> Result<bool, AppError> {
         let now = unix_millis();
         let updated = sqlx::query(
-            "UPDATE conversation_projection_outbox SET terminal_lease_expires_at = $1 + CASE attempts WHEN 1 THEN 1000 WHEN 2 THEN 2000 WHEN 3 THEN 4000 WHEN 4 THEN 8000 WHEN 5 THEN 16000 WHEN 6 THEN 32000 ELSE 60000 END WHERE request_id = $2 AND projected_at IS NULL AND terminal_lease_owner = $3 AND terminal_lease_expires_at > $1 AND lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)",
+            "UPDATE conversation_projection_outbox SET terminal_lease_expires_at = $1 + CASE CASE WHEN $4 THEN 1 ELSE attempts END WHEN 1 THEN 1000 WHEN 2 THEN 2000 WHEN 3 THEN 4000 WHEN 4 THEN 8000 WHEN 5 THEN 16000 WHEN 6 THEN 32000 ELSE 60000 END WHERE request_id = $2 AND projected_at IS NULL AND terminal_lease_owner = $3 AND terminal_lease_expires_at > $1 AND lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)",
         )
         .bind(now)
         .bind(request_id.to_string())
         .bind(lease_owner.to_string())
+        // Claim attempts include waiting for raw captures. Candidate churn only
+        // invalidates the prepared graph, so reuse the existing first retry tier.
+        .bind(matches!(cause, Some(ConversationContentError::CandidatesChanged)))
         .execute(&self.pool)
         .await?;
         Ok(updated.rows_affected() == 1)

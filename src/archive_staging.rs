@@ -8,6 +8,9 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 
+// The marker for backend-qualified staging locators already stored on disk.
+pub(crate) const LEGACY_STAGING_PREFIX: &str = "stores/staging/";
+
 pub const ARCHIVE_STAGING_WRITE_LEASE_MILLIS: i64 = 90_000;
 pub const ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS: i64 = 20_000;
 pub const ARCHIVE_STAGING_CLEANUP_LEASE_MILLIS: i64 = 5 * 60 * 1_000;
@@ -134,7 +137,7 @@ impl ArchiveStagingKey {
             self.attempt_id
         );
         match self.backend_identity_text() {
-            Some(identity) => format!("stores/staging/{identity}/{key}"),
+            Some(identity) => format!("{LEGACY_STAGING_PREFIX}{identity}/{key}"),
             None => key,
         }
     }

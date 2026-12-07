@@ -424,6 +424,7 @@ async fn enqueue_conversation_task(
 pub(crate) struct StartedProxyRequest {
     pub(crate) reservation: UsageReservation,
     pub(crate) archive_admission: RequestArchiveAdmission,
+    pub(crate) initial_owner: Option<(ProxyRequestOwner, tokio::time::Instant)>,
 }
 
 impl std::ops::Deref for StartedProxyRequest {
@@ -554,7 +555,7 @@ impl Database {
         input: StartProxyRequest<'_>,
     ) -> Result<UsageReservation, AppError> {
         let output_token_limit = Some(input.output_token_ceiling);
-        self.start_proxy_request_inner(input, None, true, None, output_token_limit)
+        self.start_proxy_request_inner(input, None, true, None, output_token_limit, false)
             .await
             .map(|started| started.reservation)
     }
@@ -574,21 +575,34 @@ impl Database {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn start_proxy_forwarding_request_with_output_limit(
         &self,
         input: StartProxyRequest<'_>,
         upstream_model: Option<&str>,
         output_token_limit: Option<i64>,
     ) -> Result<UsageReservation, AppError> {
+        self.start_proxy_forwarding_admission(input, upstream_model, output_token_limit, false)
+            .await
+            .map(|started| started.reservation)
+    }
+
+    pub(in crate::db) async fn start_proxy_forwarding_admission(
+        &self,
+        input: StartProxyRequest<'_>,
+        upstream_model: Option<&str>,
+        output_token_limit: Option<i64>,
+        initialize_owner: bool,
+    ) -> Result<StartedProxyRequest, AppError> {
         self.start_proxy_request_inner(
             input,
             None,
             self.legacy163_mode()?,
             upstream_model,
             output_token_limit,
+            initialize_owner,
         )
         .await
-        .map(|started| started.reservation)
         .map_err(|error| match error {
             error @ (AppError::Storage { .. } | AppError::Internal { .. }) => error
                 .retarget_capacity(
@@ -720,6 +734,7 @@ impl Database {
                 true,
                 None,
                 output_token_limit,
+                false,
             )
             .await
             .map_err(|error| match error {
@@ -748,6 +763,7 @@ impl Database {
         publish_started: bool,
         upstream_model: Option<&str>,
         output_token_limit: Option<i64>,
+        initialize_owner: bool,
     ) -> Result<StartedProxyRequest, AppError> {
         let price_snapshot_json = output_validity_price_snapshot(input.price, output_token_limit)?;
         // A stable reservation UUID supplies the authenticated encryption owner
@@ -939,13 +955,29 @@ impl Database {
                     admission_failure(input.request_id, "started_event_history", error)
                 })?;
         }
-        if !publish_started {
+        if !publish_started && !initialize_owner {
             mark_started_event_pending(&mut transaction, &started_request)
                 .await
                 .map_err(|error| {
                     admission_failure(input.request_id, "started_obligation", error)
                 })?;
         }
+        let initial_owner = if initialize_owner {
+            let owner = ProxyRequestOwner {
+                request_id: input.request_id,
+                tenant_id: input.key.tenant_id,
+                key_id: input.key.key_id,
+                reservation_id,
+                token: Uuid::now_v7(),
+            };
+            let lease_started = tokio::time::Instant::now();
+            self.initialize_proxy_request_owner(&mut transaction, &owner, now, !publish_started)
+                .await
+                .map_err(|error| admission_failure(input.request_id, "initial_owner", error))?;
+            Some((owner, lease_started))
+        } else {
+            None
+        };
         // No cancellation deadline: only a positively observed COMMIT permits
         // dispatch. Unknown COMMIT returns unavailable, leaving orphan recovery
         // to settle any admission which actually committed without dispatch.
@@ -973,6 +1005,7 @@ impl Database {
         Ok(StartedProxyRequest {
             reservation,
             archive_admission,
+            initial_owner,
         })
     }
 

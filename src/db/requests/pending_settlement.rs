@@ -112,7 +112,8 @@ impl Database {
         let mut tx = self.begin_write_transaction().await?;
         // Same first row as finalization and the orphan CAS: a stale orphan
         // selection must recheck our responsibility after acquiring this row.
-        let owned = sqlx::query("UPDATE request_records SET proxy_owner_token = proxy_owner_token WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL RETURNING proxy_owner_expires_at")
+        // Record the dispatch stage with the claim; rejected claims roll it back.
+        let owned = sqlx::query("UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL RETURNING proxy_owner_expires_at")
             .bind(owner.request_id.to_string()).bind(owner.tenant_id.to_string())
             .bind(owner.key_id.to_string()).bind(owner.reservation_id.to_string())
             .bind(owner.token.to_string()).fetch_optional(&mut *tx).await?

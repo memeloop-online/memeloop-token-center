@@ -139,9 +139,11 @@ async fn refresh_oauth_batch(
         candidates = accounts.len(),
         "OAuth renewal phase"
     );
-    // A selection page is not an exchange budget. Reuse the existing auxiliary
-    // pool capacity with at most two owned account operations per worker.
-    let concurrency = state.config.database_aux_pool_max_connections.clamp(1, 2) as usize;
+    // Reuse the auxiliary pool budget, bounded by this selection page.
+    let concurrency = (state.config.database_aux_pool_max_connections as usize).min(accounts.len());
+    if concurrency == 0 {
+        return Ok(());
+    }
     let mut candidates = stream::iter(accounts)
         .map(|(account_id, generation)| async move {
             if *shutdown.borrow() {
@@ -1684,7 +1686,8 @@ async fn archive_session_body_with_result(
     tracing::debug!(%request_id, %lease_owner, stage = "source_stream_start", "conversation projection stage");
     let prepared = state
         .archive
-        .prepare_session_body_streamed(
+        .prepare_session_body_streamed_with_database(
+            Some(state.db.clone()),
             tenant_id,
             request_id,
             hints,

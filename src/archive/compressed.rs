@@ -59,7 +59,7 @@ struct Metadata {
 
 impl ArchiveStore {
     async fn compressed_metadata(&self, location: &str) -> Result<Metadata, AppError> {
-        let (store, key) = self.resolve(location)?;
+        let (store, key) = self.resolve_read(location)?;
         let result = store
             .get_opts(
                 &key,
@@ -101,7 +101,7 @@ impl ArchiveStore {
         let metadata = self.compressed_metadata(location).await?;
         let requested = range.unwrap_or(0..metadata.logical);
         super::download::validate_download_range(metadata.logical, Some(&requested), &requested)?;
-        let (store, key) = self.resolve(location)?;
+        let (store, key) = self.resolve_read(location)?;
         let result = store
             .get_opts(
                 &key,

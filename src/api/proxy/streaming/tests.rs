@@ -569,3 +569,99 @@ async fn thirty_two_live_streams_deliver_small_fragmented_events_and_cancel_clea
     }
     assert_eq!(budget.snapshot().0, 0);
 }
+
+#[test]
+fn large_responses_frame_handoff_reuses_finished_parser_credit() {
+    const MIB: usize = 1024 * 1024;
+    let large_part = format!(
+        "event: response.content_part.done\ndata: {}\n\n",
+        json!({
+            "type": "response.content_part.done",
+            "item_id": "msg-pressure",
+            "output_index": 0,
+            "content_index": 0,
+            "part": {"type": "output_text", "text": "x".repeat(5 * MIB), "annotations": []},
+        })
+    );
+    for release_scratch in [false, true] {
+        let budget = crate::gateway_body::memory::ProxyMemoryBudget::new(256 * MIB as u64);
+        let request = budget.reservation();
+        let allocation =
+            std::sync::Arc::new(crate::gateway_body::memory::SseAllocationBudget::new(
+                request.try_reserve_sse_streaming(0).unwrap(),
+            ));
+        let mut sanitizer = crate::api::sse::ResponsesStreamingSanitizer::default();
+        sanitizer.set_allocation_budget(allocation.clone());
+        let mut capture = ResponsesSseCapture::for_responses();
+        capture.set_allocation_budget(allocation.clone());
+        let terminal_frames = delivery::TerminalFrames::default();
+        let created = sanitizer
+            .push(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-pressure\"}}\n\n")
+            .unwrap();
+        capture.push_delivery_frames(&created).unwrap();
+        drop(created);
+        assert!(allocation.reconcile_retained(live_sse_parser_bytes(
+            Some(&sanitizer),
+            Some(&capture),
+            &terminal_frames,
+        )));
+
+        let sanitized = sanitizer.push(large_part.as_bytes()).unwrap();
+        assert_eq!(sanitized.as_ref(), large_part.as_bytes());
+        let blocker = budget.reservation();
+        let (used, capacity, _, _) = budget.snapshot();
+        assert!(blocker.try_grow(capacity - used - 8 * MIB, 1));
+        if release_scratch {
+            assert!(allocation.reconcile_retained(live_sse_parser_bytes(
+                Some(&sanitizer),
+                Some(&capture),
+                &terminal_frames,
+            )));
+        }
+        let captured = capture.push_delivery_frames(&sanitized);
+        if !release_scratch {
+            assert!(matches!(
+                captured,
+                Err(crate::api::sse::SseFramerRejection::MemoryCapacity)
+            ));
+            continue;
+        }
+        let frames = captured.unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].bytes.as_ref(), large_part.as_bytes());
+        drop(frames);
+        drop(sanitized);
+        drop(blocker);
+        assert!(allocation.reconcile_retained(live_sse_parser_bytes(
+            Some(&sanitizer),
+            Some(&capture),
+            &terminal_frames,
+        )));
+        assert!(
+            sanitizer
+                .push(b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-pressure\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n")
+                .unwrap()
+                .is_empty()
+        );
+        let mut delivery = ResponsesTerminalDelivery::default();
+        assert_eq!(
+            delivery.finish_at_eof(Some(&mut sanitizer)),
+            TerminalEof::Flush
+        );
+        let terminal = delivery.take_pending().unwrap();
+        let frames = capture.push_delivery_frames(&terminal).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].terminal);
+        let summary = capture.finish_summary();
+        assert!(matches!(
+            summary.outcome,
+            ResponsesSseOutcome::Completed { .. }
+        ));
+        assert_eq!(summary.usage.unwrap().total_tokens(), 3);
+        drop(frames);
+        drop(terminal);
+        drop(sanitizer);
+        drop(allocation);
+        assert_eq!(budget.snapshot().0, 0);
+    }
+}

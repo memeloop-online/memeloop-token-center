@@ -2,7 +2,7 @@ use super::*;
 
 async fn reference_contract(url: &str) {
     use super::super::prefix_storage::tests::key;
-    let archive = crate::archive::ArchiveStore::training_memory_for_test();
+    let archive = crate::archive::ArchiveStore::bound_object_memory_for_test();
     let database = Database::connect(url)
         .await
         .unwrap()
@@ -112,7 +112,7 @@ async fn reference_contract(url: &str) {
     );
     let unavailable = database
         .clone()
-        .with_archive(crate::archive::ArchiveStore::training_memory_for_test());
+        .with_archive(crate::archive::ArchiveStore::bound_object_memory_for_test());
     assert!(
         load(
             &unavailable,

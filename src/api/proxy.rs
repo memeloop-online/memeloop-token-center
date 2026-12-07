@@ -1372,16 +1372,19 @@ async fn proxy_with_cancellation_guard(
             return Err(error);
         }
     };
+    let Some(initial_owner) = started_request.initial_owner else {
+        admission.finish("owner_unavailable", None, Some(request_body_length));
+        return Err(AppError::internal("initial_proxy_owner_missing"));
+    };
     super::early_request::mark_admitted();
     cancellation.arm(
         state.db.clone(),
         state.pending_terminals.clone(),
         diagnostic_context,
-        key.tenant_id,
         started_request.reservation.clone(),
         proxy_lifecycle_permit,
+        initial_owner,
     );
-    cancellation.acquire_owner().await?;
     match started_request.archive_admission {
         crate::db::RequestArchiveAdmission::Captured
         | crate::db::RequestArchiveAdmission::Queued => {}
@@ -2080,226 +2083,160 @@ async fn dispatch_admitted_proxy_request(
             }
         }
     };
-    let strict_openai_chat_usage = requires_strict_openai_chat_usage(
-        protocol,
-        &active_route.route.driver,
-        &active_route.route.config,
-        &request_json,
-    );
-    let codex_chat_include_usage = active_route.is_codex()
-        && matches!(protocol, Protocol::OpenAiChat)
-        && request_json
-            .pointer("/stream_options/include_usage")
-            .and_then(Value::as_bool)
-            == Some(true);
-    let responses_anthropic_route = active_route.is_responses_via_anthropic();
-    let status = upstream.status();
-    if status == StatusCode::FORBIDDEN {
-        let headers = upstream.headers();
-        tracing::warn!(
-            stage = "upstream_response_headers",
-            source = "upstream_http_response",
-            %request_id,
-            status = status.as_u16(),
-            content_class = upstream_error::rejection_content_class(headers),
-            content_type_count = headers.get_all(header::CONTENT_TYPE).iter().count(),
-            content_encoding_present = headers.contains_key(header::CONTENT_ENCODING),
-            www_authenticate_present = headers.contains_key(header::WWW_AUTHENTICATE),
-            server_present = headers.contains_key(header::SERVER),
-            cf_ray_present = headers.contains_key("cf-ray"),
-            "Upstream rejection header structure"
+    // Keep response processing out of the candidate-dispatch poll frame. At
+    // this boundary the upstream headers are available and the dispatch loop
+    // has ended; move its existing owners without copying request/response bytes.
+    Box::pin(async move {
+        let strict_openai_chat_usage = requires_strict_openai_chat_usage(
+            protocol,
+            &active_route.route.driver,
+            &active_route.route.config,
+            &request_json,
         );
-    }
-    // Capture before any delivery/validation branch can discard a supplier
-    // response, including successful envelopes rejected by local boundaries.
-    let upstream = buffered_request.capture_original_response(upstream).await;
-    drop(request_json);
-    active_route.release_request_buffers();
-    if let Some(conversation) = buffered_request.conversation.as_ref() {
-        conversation.release_working_copies(&buffered_request.memory);
-    } else {
-        buffered_request.memory.release_unretained_json();
-    }
-    let is_codex_route = active_route.is_codex();
-    let buffer_codex_response = active_route.buffers_codex_response();
-    let upstream_account_id = Some(active_route.route.account_id);
-    let route_driver = Some(active_route.route.driver.as_str());
-    if !status.is_success() {
-        crate::api::trigger_copilot_remint_on_auth_failure(
-            state,
-            route_driver,
-            upstream_account_id,
-            request_id,
-            status,
-        );
-        let result = finish_upstream_http_error(&buffered_request, upstream).await;
-        upstream_attempt
-            .complete(if status.is_client_error() {
-                // Typed auth, rate-limit and transient statuses were handled
-                // by routing; ordinary caller-dependent rejections are neutral.
-                UpstreamAttemptTerminal::Inconclusive
-            } else {
-                UpstreamAttemptTerminal::invalid_response()
-            })
-            .await;
-        codex_retry.complete(CodexRetryTerminal::Failed);
-        return result.map(|response| {
-            super::auth::hold_response_body_permit(response, (upstream_activity, dispatch_permit))
-        });
-    }
-    let response_headers = if protocol.is_anthropic() || responses_anthropic_route {
-        crate::api::anthropic::downstream_response_headers(upstream.headers())
-    } else {
-        HeaderMap::new()
-    };
-    let validated_compact = upstream.validated_compact().is_some();
-    let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
-    let is_sse = content_type
-        .as_ref()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
-    let will_buffer_response =
-        !validated_compact && (buffer_codex_response || (!is_sse && !strict_openai_chat_usage));
-    if requested_native_stream
-        && will_buffer_response
-        && let Some(conversation) = buffered_request.conversation.as_ref()
-        && !buffered_request
-            .memory
-            .reserve_unexpected_buffered_request(
-                conversation.request_body.len(),
-                conversation.request_body.projection_weight(),
-            )
-            .await
-    {
-        conversation.reject_projection();
-        drop(buffered_request.conversation.take());
-        buffered_request.memory.release_rejected_request();
-        drop(upstream);
-        let result =
-            finish_proxy_failure(&buffered_request, "upstream_response_memory_capacity").await;
-        upstream_attempt
-            .complete(UpstreamAttemptTerminal::Inconclusive)
-            .await;
-        codex_retry.complete(CodexRetryTerminal::Failed);
-        return result;
-    }
-    if buffer_codex_response && !validated_compact {
-        let buffer_phase = proxy_diagnostics::Phase::account(
-            diagnostic_context,
-            "codex_buffered_response",
-            Some(active_route.route.account_id),
-            Some(active_route.route.credential_generation),
-        );
-        let mut error_details = None;
-        let buffered = match codex_transport::buffer_response_with_details(
-            upstream,
-            &buffered_request.memory,
-            buffered_request.memory_admission_wait,
-            buffered_request.conversation.as_ref(),
-            sse_framing_limits,
-            &mut error_details,
-        )
-        .await
-        {
-            Ok(buffered) => buffered,
-            Err(error_code) => {
-                buffer_phase.finish(error_code, None, None);
-                tracing::warn!(%request_id, stage = error_code, "Codex upstream response failed");
-                if let Some(body) = error_details {
-                    let result =
-                        finish_buffered_request_with_upstream_attribution_and_response_object(
-                            &buffered_request,
-                            StatusCode::BAD_GATEWAY,
-                            body,
-                            "application/json",
-                            (
-                                TokenUsage::default(),
-                                crate::model::RequestUsageBasis::NotObserved,
-                            ),
-                            Some(error_code.to_owned()),
-                            BufferedFinishPolicy {
-                                upstream_attribution: ProxyRequestUpstreamAttribution::KeepSelected,
-                                terminal_cause: None,
-                            },
-                        )
-                        .await;
-                    upstream_attempt
-                        .complete(UpstreamAttemptTerminal::Inconclusive)
-                        .await;
-                    codex_retry.complete(CodexRetryTerminal::Failed);
-                    return result;
-                }
-                let result = finish_proxy_failure_with_cause(
-                    &buffered_request,
-                    error_code,
-                    upstream_response::terminal_cause_from_stream_error(error_code),
-                )
-                .await;
-                upstream_attempt
-                    .complete(upstream_error_health_terminal(error_code))
-                    .await;
-                codex_retry.complete(CodexRetryTerminal::Failed);
-                return result;
-            }
-        };
-        if matches!(protocol, Protocol::OpenAiResponses) && buffered.terminal.is_incomplete() {
-            let buffered_body_length = buffered.body.len();
-            let valid_output = buffered_responses_incomplete_output_is_valid(&buffered.body);
-            let terminal_error = if valid_output {
-                "upstream_incomplete_response"
-            } else {
-                "upstream_invalid_response"
-            };
-            let (response_status, response_body) = if status == StatusCode::OK && valid_output {
-                (StatusCode::OK, buffered.body)
-            } else if !valid_output {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Bytes::from(crate::error::explained_failure_body(
-                        "上游请求失败",
-                        "upstream request failed",
-                        "upstream_invalid_response",
-                        crate::error::ErrorFacts::new(),
-                    )),
-                )
-            } else {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Bytes::from_static(
-                        b"{\"error\":{\"message\":\"upstream response was incomplete\",\"type\":\"upstream_error\"}}",
-                    ),
-                )
-            };
-            buffer_phase.finish(terminal_error, Some(200), Some(buffered_body_length));
-            let result = finish_buffered_request(
-                &buffered_request,
-                response_status,
-                response_body,
-                "application/json",
-                (
-                    buffered.usage,
-                    crate::model::RequestUsageBasis::ProviderReported,
-                ),
-                Some(terminal_error.to_owned()),
-            )
-            .await;
+        let codex_chat_include_usage = active_route.is_codex()
+            && matches!(protocol, Protocol::OpenAiChat)
+            && request_json
+                .pointer("/stream_options/include_usage")
+                .and_then(Value::as_bool)
+                == Some(true);
+        let responses_anthropic_route = active_route.is_responses_via_anthropic();
+        let status = upstream.status();
+        if status == StatusCode::FORBIDDEN {
+            let headers = upstream.headers();
+            tracing::warn!(
+                stage = "upstream_response_headers",
+                source = "upstream_http_response",
+                %request_id,
+                status = status.as_u16(),
+                content_class = upstream_error::rejection_content_class(headers),
+                content_type_count = headers.get_all(header::CONTENT_TYPE).iter().count(),
+                content_encoding_present = headers.contains_key(header::CONTENT_ENCODING),
+                www_authenticate_present = headers.contains_key(header::WWW_AUTHENTICATE),
+                server_present = headers.contains_key(header::SERVER),
+                cf_ray_present = headers.contains_key("cf-ray"),
+                "Upstream rejection header structure"
+            );
+        }
+        // Capture before any delivery/validation branch can discard a supplier
+        // response, including successful envelopes rejected by local boundaries.
+        let upstream = buffered_request.capture_original_response(upstream).await;
+        drop(request_json);
+        active_route.release_request_buffers();
+        if let Some(conversation) = buffered_request.conversation.as_ref() {
+            conversation.release_working_copies(&buffered_request.memory);
+        } else {
+            buffered_request.memory.release_unretained_json();
+        }
+        let is_codex_route = active_route.is_codex();
+        let buffer_codex_response = active_route.buffers_codex_response();
+        let upstream_account_id = Some(active_route.route.account_id);
+        let route_driver = Some(active_route.route.driver.as_str());
+        if !status.is_success() {
+            crate::api::trigger_copilot_remint_on_auth_failure(
+                state,
+                route_driver,
+                upstream_account_id,
+                request_id,
+                status,
+            );
+            let result = finish_upstream_http_error(&buffered_request, upstream).await;
             upstream_attempt
-                .complete(if valid_output {
+                .complete(if status.is_client_error() {
+                    // Typed auth, rate-limit and transient statuses were handled
+                    // by routing; ordinary caller-dependent rejections are neutral.
                     UpstreamAttemptTerminal::Inconclusive
                 } else {
                     UpstreamAttemptTerminal::invalid_response()
                 })
                 .await;
             codex_retry.complete(CodexRetryTerminal::Failed);
+            return result.map(|response| {
+                super::auth::hold_response_body_permit(response, (upstream_activity, dispatch_permit))
+            });
+        }
+        let response_headers = if protocol.is_anthropic() || responses_anthropic_route {
+            crate::api::anthropic::downstream_response_headers(upstream.headers())
+        } else {
+            HeaderMap::new()
+        };
+        let validated_compact = upstream.validated_compact().is_some();
+        let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+        let is_sse = content_type
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
+        let will_buffer_response =
+            !validated_compact && (buffer_codex_response || (!is_sse && !strict_openai_chat_usage));
+        if requested_native_stream
+            && will_buffer_response
+            && let Some(conversation) = buffered_request.conversation.as_ref()
+            && !buffered_request
+                .memory
+                .reserve_unexpected_buffered_request(
+                    conversation.request_body.len(),
+                    conversation.request_body.projection_weight(),
+                )
+                .await
+        {
+            conversation.reject_projection();
+            drop(buffered_request.conversation.take());
+            buffered_request.memory.release_rejected_request();
+            drop(upstream);
+            let result =
+                finish_proxy_failure(&buffered_request, "upstream_response_memory_capacity").await;
+            upstream_attempt
+                .complete(UpstreamAttemptTerminal::Inconclusive)
+                .await;
+            codex_retry.complete(CodexRetryTerminal::Failed);
             return result;
         }
-        let buffered = if matches!(protocol, Protocol::OpenAiChat) {
-            match codex_transport::translate_buffered_chat_response(buffered, request_id, model) {
+        if buffer_codex_response && !validated_compact {
+            let buffer_phase = proxy_diagnostics::Phase::account(
+                diagnostic_context,
+                "codex_buffered_response",
+                Some(active_route.route.account_id),
+                Some(active_route.route.credential_generation),
+            );
+            let mut error_details = None;
+            let buffered = match codex_transport::buffer_response_with_details(
+                upstream,
+                &buffered_request.memory,
+                buffered_request.memory_admission_wait,
+                buffered_request.conversation.as_ref(),
+                sse_framing_limits,
+                &mut error_details,
+            )
+            .await
+            {
                 Ok(buffered) => buffered,
                 Err(error_code) => {
                     buffer_phase.finish(error_code, None, None);
-                    tracing::warn!(%request_id, stage = error_code, "Codex Chat response translation failed");
+                    tracing::warn!(%request_id, stage = error_code, "Codex upstream response failed");
+                    if let Some(body) = error_details {
+                        let result =
+                            finish_buffered_request_with_upstream_attribution_and_response_object(
+                                &buffered_request,
+                                StatusCode::BAD_GATEWAY,
+                                body,
+                                "application/json",
+                                (
+                                    TokenUsage::default(),
+                                    crate::model::RequestUsageBasis::NotObserved,
+                                ),
+                                Some(error_code.to_owned()),
+                                BufferedFinishPolicy {
+                                    upstream_attribution: ProxyRequestUpstreamAttribution::KeepSelected,
+                                    terminal_cause: None,
+                                },
+                            )
+                            .await;
+                        upstream_attempt
+                            .complete(UpstreamAttemptTerminal::Inconclusive)
+                            .await;
+                        codex_retry.complete(CodexRetryTerminal::Failed);
+                        return result;
+                    }
                     let result = finish_proxy_failure_with_cause(
                         &buffered_request,
                         error_code,
@@ -2312,96 +2249,168 @@ async fn dispatch_admitted_proxy_request(
                     codex_retry.complete(CodexRetryTerminal::Failed);
                     return result;
                 }
+            };
+            if matches!(protocol, Protocol::OpenAiResponses) && buffered.terminal.is_incomplete() {
+                let buffered_body_length = buffered.body.len();
+                let valid_output = buffered_responses_incomplete_output_is_valid(&buffered.body);
+                let terminal_error = if valid_output {
+                    "upstream_incomplete_response"
+                } else {
+                    "upstream_invalid_response"
+                };
+                let (response_status, response_body) = if status == StatusCode::OK && valid_output {
+                    (StatusCode::OK, buffered.body)
+                } else if !valid_output {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Bytes::from(crate::error::explained_failure_body(
+                            "上游请求失败",
+                            "upstream request failed",
+                            "upstream_invalid_response",
+                            crate::error::ErrorFacts::new(),
+                        )),
+                    )
+                } else {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Bytes::from_static(
+                            b"{\"error\":{\"message\":\"upstream response was incomplete\",\"type\":\"upstream_error\"}}",
+                        ),
+                    )
+                };
+                buffer_phase.finish(terminal_error, Some(200), Some(buffered_body_length));
+                let result = finish_buffered_request(
+                    &buffered_request,
+                    response_status,
+                    response_body,
+                    "application/json",
+                    (
+                        buffered.usage,
+                        crate::model::RequestUsageBasis::ProviderReported,
+                    ),
+                    Some(terminal_error.to_owned()),
+                )
+                .await;
+                upstream_attempt
+                    .complete(if valid_output {
+                        UpstreamAttemptTerminal::Inconclusive
+                    } else {
+                        UpstreamAttemptTerminal::invalid_response()
+                    })
+                    .await;
+                codex_retry.complete(CodexRetryTerminal::Failed);
+                return result;
             }
-        } else {
-            buffered
-        };
-        buffer_phase.finish("completed", Some(200), Some(buffered.body.len()));
-        let result = finish_buffered_request(
-            &buffered_request,
-            StatusCode::OK,
-            buffered.body,
-            "application/json",
-            (
-                buffered.usage,
-                crate::model::RequestUsageBasis::ProviderReported,
-            ),
-            None,
-        )
-        .await;
-        let succeeded = result
-            .as_ref()
-            .is_ok_and(|response| response.status().is_success());
-        let attempt_terminal = match result.as_ref() {
-            Ok(response) if response.status().is_success() => UpstreamAttemptTerminal::Succeeded,
-            Ok(_) => UpstreamAttemptTerminal::invalid_response(),
-            Err(_) => UpstreamAttemptTerminal::Inconclusive,
-        };
-        upstream_attempt.complete(attempt_terminal).await;
-        codex_retry.complete(if succeeded {
-            CodexRetryTerminal::Succeeded
-        } else {
-            CodexRetryTerminal::Failed
-        });
-        return result;
-    }
-    // An opted-in Chat usage stream has a terminal SSE usage contract. A
-    // successful JSON envelope cannot prove that contract and must never be
-    // forwarded or settled as a compatible buffered response.
-    if strict_openai_chat_usage && !is_sse {
-        drop(upstream);
-        let result = finish_proxy_failure(&buffered_request, "upstream_invalid_response").await;
-        upstream_attempt
-            .complete(UpstreamAttemptTerminal::invalid_response())
+            let buffered = if matches!(protocol, Protocol::OpenAiChat) {
+                match codex_transport::translate_buffered_chat_response(buffered, request_id, model) {
+                    Ok(buffered) => buffered,
+                    Err(error_code) => {
+                        buffer_phase.finish(error_code, None, None);
+                        tracing::warn!(%request_id, stage = error_code, "Codex Chat response translation failed");
+                        let result = finish_proxy_failure_with_cause(
+                            &buffered_request,
+                            error_code,
+                            upstream_response::terminal_cause_from_stream_error(error_code),
+                        )
+                        .await;
+                        upstream_attempt
+                            .complete(upstream_error_health_terminal(error_code))
+                            .await;
+                        codex_retry.complete(CodexRetryTerminal::Failed);
+                        return result;
+                    }
+                }
+            } else {
+                buffered
+            };
+            buffer_phase.finish("completed", Some(200), Some(buffered.body.len()));
+            let result = finish_buffered_request(
+                &buffered_request,
+                StatusCode::OK,
+                buffered.body,
+                "application/json",
+                (
+                    buffered.usage,
+                    crate::model::RequestUsageBasis::ProviderReported,
+                ),
+                None,
+            )
             .await;
-        return result;
-    }
-    let capture_json_usage =
-        !validated_compact && should_capture_buffered_usage(is_sse, content_type.as_ref());
-    if !is_sse && !validated_compact {
-        return finish_non_sse_proxy_response(NonSseProxyResponseInput {
-            buffered_request: &buffered_request,
-            selected_driver: active_route.route.driver.as_str(),
+            let succeeded = result
+                .as_ref()
+                .is_ok_and(|response| response.status().is_success());
+            let attempt_terminal = match result.as_ref() {
+                Ok(response) if response.status().is_success() => UpstreamAttemptTerminal::Succeeded,
+                Ok(_) => UpstreamAttemptTerminal::invalid_response(),
+                Err(_) => UpstreamAttemptTerminal::Inconclusive,
+            };
+            upstream_attempt.complete(attempt_terminal).await;
+            codex_retry.complete(if succeeded {
+                CodexRetryTerminal::Succeeded
+            } else {
+                CodexRetryTerminal::Failed
+            });
+            return result;
+        }
+        // An opted-in Chat usage stream has a terminal SSE usage contract. A
+        // successful JSON envelope cannot prove that contract and must never be
+        // forwarded or settled as a compatible buffered response.
+        if strict_openai_chat_usage && !is_sse {
+            drop(upstream);
+            let result = finish_proxy_failure(&buffered_request, "upstream_invalid_response").await;
+            upstream_attempt
+                .complete(UpstreamAttemptTerminal::invalid_response())
+                .await;
+            return result;
+        }
+        let capture_json_usage =
+            !validated_compact && should_capture_buffered_usage(is_sse, content_type.as_ref());
+        if !is_sse && !validated_compact {
+            return finish_non_sse_proxy_response(NonSseProxyResponseInput {
+                buffered_request: &buffered_request,
+                selected_driver: active_route.route.driver.as_str(),
+                upstream,
+                status,
+                content_type,
+                protocol,
+                capture_json_usage,
+                response_headers,
+                upstream_attempt: &mut upstream_attempt,
+            })
+            .await;
+        }
+        buffered_request
+            .memory
+            .release_retained_request_for_stream();
+        streaming::stream_response(streaming::StreamingResponse {
+            state,
             upstream,
             status,
             content_type,
-            protocol,
+            is_sse,
             capture_json_usage,
+            protocol,
+            is_codex_route,
+            codex_retry,
+            strict_openai_chat_usage,
+            codex_chat_model: (is_codex_route && matches!(protocol, Protocol::OpenAiChat))
+                .then(|| model.to_owned()),
+            codex_chat_include_usage,
+            is_kimi_route: active_route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER,
+            upstream_attempt,
+            upstream_activity,
+            request_id,
+            public_model: model.to_owned(),
+            upstream_model: active_route.route.upstream_model.clone(),
+            upstream_account_id: active_route.route.account_id,
+            credential_generation: active_route.route.credential_generation,
+            sse_framing_limits,
             response_headers,
-            upstream_attempt: &mut upstream_attempt,
+            buffered_request,
+            proxy_lifecycle_permit: cancellation.handoff()?,
+            dispatch_permit,
         })
-        .await;
-    }
-    buffered_request
-        .memory
-        .release_retained_request_for_stream();
-    streaming::stream_response(streaming::StreamingResponse {
-        state,
-        upstream,
-        status,
-        content_type,
-        is_sse,
-        capture_json_usage,
-        protocol,
-        is_codex_route,
-        codex_retry,
-        strict_openai_chat_usage,
-        codex_chat_model: (is_codex_route && matches!(protocol, Protocol::OpenAiChat))
-            .then(|| model.to_owned()),
-        codex_chat_include_usage,
-        is_kimi_route: active_route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER,
-        upstream_attempt,
-        upstream_activity,
-        request_id,
-        public_model: model.to_owned(),
-        upstream_model: active_route.route.upstream_model.clone(),
-        upstream_account_id: active_route.route.account_id,
-        credential_generation: active_route.route.credential_generation,
-        sse_framing_limits,
-        response_headers,
-        buffered_request,
-        proxy_lifecycle_permit: cancellation.handoff()?,
-        dispatch_permit,
+        .await
     })
     .await
 }

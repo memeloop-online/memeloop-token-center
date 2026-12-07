@@ -43,6 +43,7 @@ pub(crate) struct CarrierCapture {
     parent: Option<Arc<BodyCarrier>>,
     background_spill: Option<Arc<crate::api::proxy::persistence::Persistence>>,
     capture_json: Option<Box<super::capture_json::CaptureJson>>,
+    response_spill_groups: bool,
 }
 
 impl CarrierCapture {
@@ -59,6 +60,7 @@ impl CarrierCapture {
             parent: None,
             background_spill: None,
             capture_json: None,
+            response_spill_groups: false,
         }
     }
 
@@ -74,6 +76,11 @@ impl CarrierCapture {
             .as_ref()
             .filter(|_| self.memory.snapshot().3 != 0)
             .map(|_| persistence);
+        self
+    }
+
+    pub(crate) fn with_response_spill_groups(mut self) -> Self {
+        self.response_spill_groups = true;
         self
     }
 
@@ -104,6 +111,7 @@ impl CarrierCapture {
             parent: Some(source.clone()),
             background_spill: None,
             capture_json: None,
+            response_spill_groups: false,
         }
     }
 }
@@ -128,19 +136,21 @@ enum Segment {
     Object(StagedArchiveObject),
 }
 
+type OwnedCarrierObjects = Vec<(CarrierObjectOwner, bool)>;
+
 pub(crate) struct BodyCarrier {
     memory: Arc<ProxyMemoryBudget>,
     workspace: Option<Arc<crate::api::proxy::persistence::Persistence>>,
     archive: Option<ArchiveStore>,
     staging: ArchiveStagingKey,
-    segments: Vec<Mutex<Segment>>,
+    segments: Vec<Arc<Mutex<Segment>>>,
     offload: Arc<tokio::sync::Mutex<()>>,
     sealed_reference: Option<StagedArchiveObject>,
     parent: Option<Arc<BodyCarrier>>,
     allocations: Mutex<Vec<Weak<Allocation>>>,
     length: u64,
     digest: String,
-    owned_objects: Mutex<Vec<(CarrierObjectOwner, bool)>>,
+    owned_objects: Arc<Mutex<OwnedCarrierObjects>>,
     _external_owner: Option<Arc<dyn Send + Sync>>,
     published: Mutex<Option<Arc<BodyCarrier>>>,
     readers: std::sync::atomic::AtomicUsize,
@@ -182,7 +192,7 @@ impl Drop for CarrierReadOwner {
 
 #[path = "carrier_spill.rs"]
 mod spill;
-use spill::{CaptureSpill, CompletedSpill, PreparedSpill};
+use spill::{CaptureSpill, PreparedSpill};
 #[path = "carrier_spill_observation.rs"]
 mod spill_observation;
 use spill_observation::SpillObservation;
@@ -234,14 +244,14 @@ impl BodyCarrier {
             workspace: self.workspace.clone(),
             archive: Some(archive),
             staging: self.staging,
-            segments: vec![Mutex::new(Segment::Object(staged.clone()))],
+            segments: vec![Arc::new(Mutex::new(Segment::Object(staged.clone())))],
             offload: Arc::new(tokio::sync::Mutex::new(())),
             sealed_reference: Some(staged),
             parent: None,
             allocations: Mutex::new(Vec::new()),
             length: self.length,
             digest: self.digest.clone(),
-            owned_objects: Mutex::new(Vec::new()),
+            owned_objects: Arc::default(),
             _external_owner: None,
             published: Mutex::new(None),
             readers: std::sync::atomic::AtomicUsize::new(0),
@@ -314,14 +324,16 @@ impl BodyCarrier {
             allocations: Mutex::new(Vec::new()),
             length,
             digest,
-            owned_objects: Mutex::new(Vec::new()),
+            owned_objects: Arc::default(),
             _external_owner: None,
             published: Mutex::new(None),
             readers: std::sync::atomic::AtomicUsize::new(0),
         };
         let owned = source.leased_bytes(Bytes::from(encoded), lease, None);
         let mut source = source;
-        source.segments.push(Mutex::new(Segment::Ram(owned)));
+        source
+            .segments
+            .push(Arc::new(Mutex::new(Segment::Ram(owned))));
         Ok(Arc::new(source))
     }
 
@@ -330,6 +342,7 @@ impl BodyCarrier {
     /// gone; unknown multipart results must never be passed to this constructor.
     pub(crate) fn from_owned_staged(
         reference: StagedArchiveObject,
+        staging: ArchiveStagingKey,
         capture: CarrierCapture,
         owner: Arc<dyn Send + Sync>,
     ) -> Result<Arc<Self>, AppError> {
@@ -337,7 +350,7 @@ impl BodyCarrier {
             .archive
             .as_ref()
             .ok_or_else(|| AppError::internal("carrier_staged_archive_missing"))?;
-        let staging = archive.select_staging_key(capture.staging)?;
+        let staging = archive.validate_staging_key(staging)?;
         let prefix = format!("{}/", staging.canonical_prefix());
         if !reference.object_locator.starts_with(&prefix)
             || reference.blake3_digest.len() != 64
@@ -355,12 +368,12 @@ impl BodyCarrier {
             staging,
             length: reference.size_bytes,
             digest: reference.blake3_digest.clone(),
-            segments: vec![Mutex::new(Segment::Object(reference.clone()))],
+            segments: vec![Arc::new(Mutex::new(Segment::Object(reference.clone())))],
             offload: Arc::new(tokio::sync::Mutex::new(())),
             sealed_reference: Some(reference),
             parent: capture.parent,
             allocations: Mutex::new(Vec::new()),
-            owned_objects: Mutex::new(Vec::new()),
+            owned_objects: Arc::default(),
             _external_owner: Some(owner),
             published: Mutex::new(None),
             readers: std::sync::atomic::AtomicUsize::new(0),
@@ -390,6 +403,7 @@ impl BodyCarrier {
         S: Stream<Item = Result<(Bytes, Option<OwnedSemaphorePermit>), E>> + Send,
         E: Display,
     {
+        let response_spill_groups = capture.response_spill_groups;
         let background_spill = capture.background_spill;
         let mut capture_json = capture.capture_json;
         let parent = capture.parent;
@@ -409,7 +423,7 @@ impl BodyCarrier {
             allocations: Mutex::new(Vec::new()),
             length: 0,
             digest: String::new(),
-            owned_objects: Mutex::new(Vec::new()),
+            owned_objects: Arc::default(),
             _external_owner: None,
             published: Mutex::new(None),
             readers: std::sync::atomic::AtomicUsize::new(0),
@@ -422,16 +436,29 @@ impl BodyCarrier {
         let mut hash = blake3::Hasher::new();
         let mut pending_spill: Option<CaptureSpill> = None;
         let mut spill_error = None;
+        let mut pressure = false;
         futures_util::pin_mut!(input);
         loop {
             let next = if let Some(spill) = pending_spill.as_mut() {
                 tokio::select! {
                     result = spill.completed() => {
                         match result {
-                            Ok(completed) => { source.apply_spill(completed)?; }
+                            Ok(_) => source.release_published_ram(),
                             Err(error) => { spill::observe_failure(&error); spill_error = Some(error); }
                         }
                         pending_spill.take();
+                        // ACK has actually released paid backing. Continue the
+                        // existing owner over paid backlog without waiting for
+                        // another foreground frame to wake capture.
+                        if response_spill_groups && pressure && spill_error.is_none()
+                            && let Some(persistence) = &background_spill
+                        {
+                            match source.prepare_spill(None, true, response_spill_groups) {
+                                Ok(Some(attempt)) => pending_spill = Some(CaptureSpill::start(attempt, persistence)),
+                                Ok(None) => pressure = false,
+                                Err(error) => { spill::observe_failure(&error); spill_error = Some(error); }
+                            }
+                        }
                         continue;
                     }
                     chunk = input.next() => chunk,
@@ -475,9 +502,12 @@ impl BodyCarrier {
                     }
                 }
                 let needs_spill = retained.is_none();
+                pressure |= needs_spill;
                 let length = chunk.len();
                 let bytes = source.leased_bytes(chunk, credit, retained);
-                source.segments.push(Mutex::new(Segment::Ram(bytes)));
+                source
+                    .segments
+                    .push(Arc::new(Mutex::new(Segment::Ram(bytes))));
                 spill_observation.accepted(length);
                 if needs_spill
                     && pending_spill.is_none()
@@ -487,7 +517,7 @@ impl BodyCarrier {
                     // The accepted allocation already owns its ingress credit.
                     // Submit one existing spill without waiting for its PUT ACK;
                     // later input and EOF keep the same source responsibility.
-                    match source.prepare_offload_for_pressure(None, true).await {
+                    match source.prepare_spill(None, true, response_spill_groups) {
                         Ok(Some(attempt)) => {
                             pending_spill = Some(CaptureSpill::start(attempt, persistence));
                         }
@@ -510,7 +540,9 @@ impl BodyCarrier {
                     if let Some(observer) = capture_json.as_mut() {
                         observer.observe(LeasedCaptureSegment(part.clone())).await;
                     }
-                    source.segments.push(Mutex::new(Segment::Ram(part)));
+                    source
+                        .segments
+                        .push(Arc::new(Mutex::new(Segment::Ram(part))));
                     continue;
                 }
                 let mut retry = std::time::Duration::from_millis(100);
@@ -548,7 +580,7 @@ impl BodyCarrier {
                         tokio::select! {
                             result = spill.completed() => {
                                 match result {
-                                    Ok(completed) => { source.apply_spill(completed)?; }
+                                    Ok(_) => source.release_published_ram(),
                                     Err(error) => { spill::observe_failure(&error); spill_error = Some(error); }
                                 }
                                 pending_spill.take();
@@ -580,9 +612,21 @@ impl BodyCarrier {
                 if let Some(observer) = capture_json.as_mut() {
                     observer.observe(LeasedCaptureSegment(bytes.clone())).await;
                 }
-                source.segments.push(Mutex::new(Segment::Ram(bytes)));
+                source
+                    .segments
+                    .push(Arc::new(Mutex::new(Segment::Ram(bytes))));
             }
         }
+        // No reader can see a partially attached group. Under the same ledger
+        // lock as ACK attachment, freeze any still-running group to cleanup-only.
+        // Its real PUT continues; EOF keeps the original RAM without joining I/O.
+        if let Some(spill) = &pending_spill {
+            let _ledger = source.owned_objects.lock().unwrap();
+            spill.freeze_group_attachment();
+        }
+        source.segments.retain(
+            |slot| !matches!(&*slot.lock().unwrap(), Segment::Ram(bytes) if bytes.is_empty()),
+        );
         spill_observation.completed = true;
         source.digest = hash.finalize().to_hex().to_string();
         if let Some(observer) = capture_json {
@@ -664,22 +708,22 @@ impl BodyCarrier {
             return Ok(None);
         };
         let completed = attempt.execute().await?;
-        let bytes = completed.bytes.len();
-        self.apply_spill(completed)?;
-        Ok(Some(bytes))
+        self.release_published_ram();
+        Ok(Some(completed.bytes))
     }
 
     async fn prepare_offload(
         &self,
         prepaid: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
     ) -> Result<Option<PreparedSpill>, AppError> {
-        self.prepare_offload_for_pressure(prepaid, false).await
+        self.prepare_spill(prepaid, false, false)
     }
 
-    async fn prepare_offload_for_pressure(
+    fn prepare_spill(
         &self,
         mut prepaid: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
         prefer_largest: bool,
+        capture_only: bool,
     ) -> Result<Option<PreparedSpill>, AppError> {
         let _owner = match self.offload.clone().try_lock_owned() {
             Ok(owner) => owner,
@@ -704,7 +748,11 @@ impl BodyCarrier {
                 }
                 _ => None,
             });
-        let selected = if prefer_largest {
+        let selected = if capture_only {
+            // Start at the earliest paid single-PUT slot so a tail of small
+            // adjacent frames can share one ACK, rather than issuing tiny PUTs.
+            candidates.max_by_key(|(index, _, single_put)| (*single_put, std::cmp::Reverse(*index)))
+        } else if prefer_largest {
             // Replacing one larger paid allocation frees useful ingress credit
             // without copying or reordering the original segment sequence.
             candidates.max_by_key(|(_, length, single_put)| (*single_put, *length))
@@ -717,6 +765,25 @@ impl BodyCarrier {
         let Segment::Ram(bytes) = self.segments[index].lock().unwrap().clone() else {
             unreachable!()
         };
+        let mut following = Vec::new();
+        let mut length = bytes.len();
+        let mut digest = blake3::Hasher::new();
+        digest.update(&bytes);
+        if capture_only && !spill::needs_multipart(&bytes) {
+            for slot in &self.segments[index + 1..] {
+                let Segment::Ram(next) = slot.lock().unwrap().clone() else {
+                    break;
+                };
+                if next.is_empty()
+                    || next.len() > crate::archive::ARCHIVE_MULTIPART_PART_BYTES - length
+                {
+                    break;
+                }
+                length += next.len();
+                digest.update(&next);
+                following.push((slot.clone(), next));
+            }
+        }
         // Reclassify the current generation under the spill lock. A waiter
         // may have acquired a multipart envelope for a previous segment.
         let transport = if spill::needs_multipart(&bytes) {
@@ -746,51 +813,32 @@ impl BodyCarrier {
         );
         // Register exact ownership before any remote operation: a finish whose
         // acknowledgement is lost must not orphan an object outside cleanup.
-        let owner = CarrierObjectOwner::new(self.staging, locator.clone(), &bytes)?;
+        let owner = if following.is_empty() {
+            CarrierObjectOwner::new(self.staging, locator.clone(), &bytes)?
+        } else {
+            CarrierObjectOwner::from_identity(
+                self.staging,
+                locator.clone(),
+                length as u64,
+                digest.finalize().to_hex().to_string(),
+            )?
+        };
         self.owned_objects
             .lock()
             .unwrap()
             .push((owner.clone(), false));
         Ok(Some(PreparedSpill {
             archive: archive.clone(),
-            index,
+            slot: self.segments[index].clone(),
+            owned_objects: Arc::downgrade(&self.owned_objects),
             bytes,
+            following,
+            attach_allowed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             owner,
             locator,
             transport,
             guard: _owner,
         }))
-    }
-
-    fn apply_spill(&self, completed: CompletedSpill) -> Result<bool, AppError> {
-        let CompletedSpill {
-            index,
-            bytes,
-            owner,
-            staged,
-            _guard,
-        } = completed;
-        let mut slot = self.segments[index].lock().unwrap();
-        if !matches!(&*slot, Segment::Ram(current) if current.as_ptr() == bytes.as_ptr() && current.len() == bytes.len())
-        {
-            return Err(AppError::storage("carrier_spill_generation_changed"));
-        }
-        // Only the same segment generation plus confirmed complete bytes may
-        // replace RAM. Unknown outcomes retain the original active receipt.
-        if let Some((_, settled)) = self
-            .owned_objects
-            .lock()
-            .unwrap()
-            .iter_mut()
-            .find(|(candidate, _)| candidate == &owner)
-        {
-            *settled = true;
-        }
-        *slot = Segment::Object(staged);
-        drop(slot);
-        drop(_guard);
-        self.release_published_ram();
-        Ok(true)
     }
 
     // Never join the semaphore queue while this source can release its own
@@ -1333,7 +1381,7 @@ impl Drop for BodyCarrier {
         let Some(archive) = self.archive.clone() else {
             return;
         };
-        let objects = std::mem::take(self.owned_objects.get_mut().unwrap());
+        let objects = std::mem::take(&mut *self.owned_objects.lock().unwrap());
         if objects.is_empty() {
             return;
         }
@@ -1367,6 +1415,67 @@ mod tests {
             uuid::Uuid::now_v7(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn verified_spill_returns_source_credit_before_observer_joins() {
+        const CHUNK: usize = 64 * 1024;
+        for keep_reader in [false, true] {
+            let memory = Arc::new(ProxyMemoryBudget::new((4 * CHUNK) as u64));
+            let archive = ArchiveStore::single_put_memory_transport_for_test();
+            let persistence = Arc::new(crate::api::proxy::persistence::Persistence::default());
+            let credit = memory.try_reserve_ingress_bytes(CHUNK + 256).unwrap();
+            let pressure = memory.try_reserve_ingress_bytes(2 * CHUNK).unwrap();
+            let expected = vec![b's'; CHUNK];
+            let source = BodyCarrier::capture_owned(
+                stream::iter([Ok::<_, std::io::Error>((
+                    Bytes::copy_from_slice(&expected),
+                    Some(credit),
+                ))]),
+                CarrierCapture::new(memory.clone(), Some(archive), key()),
+            )
+            .await
+            .unwrap();
+            let old_reader = keep_reader.then(|| match &*source.segments[0].lock().unwrap() {
+                Segment::Ram(bytes) => bytes.clone(),
+                Segment::Object(_) => panic!("spill has not started"),
+            });
+            assert!(memory.try_reserve_ingress_bytes(CHUNK + 256).is_none());
+            let attempt = source.prepare_offload(None).await.unwrap().unwrap();
+            let mut spill = CaptureSpill::start(attempt, &persistence);
+            // Do not consume the receipt until after more input would fit.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !spill.writer_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                &*source.segments[0].lock().unwrap(),
+                Segment::Object(_)
+            ));
+            if let Some(reader) = old_reader {
+                assert_eq!(reader.as_ref(), expected.as_slice());
+                assert!(memory.try_reserve_ingress_bytes(CHUNK + 256).is_none());
+                drop(reader);
+            }
+            let next = memory.try_reserve_ingress_bytes(CHUNK + 256).unwrap();
+            assert_eq!(spill.completed().await.unwrap().bytes, CHUNK);
+            drop(spill);
+            drop(next);
+            drop(pressure);
+
+            let mut stream = source.open_stream();
+            let received = stream.next().await.unwrap().unwrap();
+            assert_eq!(received.as_ref(), expected.as_slice());
+            assert!(stream.next().await.is_none());
+            drop(received);
+            drop(stream);
+            drop(source);
+            assert_eq!(memory.snapshot().0, 0);
+            assert_eq!(persistence.pending_archives_for_test(), 0);
+        }
     }
 
     #[tokio::test]

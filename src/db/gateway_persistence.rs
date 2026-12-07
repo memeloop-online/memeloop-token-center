@@ -203,12 +203,8 @@ impl Database {
         {
             return Err(AppError::internal("gateway_request_source_identity"));
         }
-        let reservation = self
-            .start_proxy_forwarding_request_with_output_limit(
-                input,
-                upstream_model,
-                output_token_limit,
-            )
+        let started = self
+            .start_proxy_forwarding_admission(input, upstream_model, output_token_limit, true)
             .await?;
         self.gateway_persistence
             .accepted
@@ -216,7 +212,7 @@ impl Database {
         let identity = ArchiveSpoolIdentity {
             request_id,
             tenant_id,
-            reservation_id: reservation.id,
+            reservation_id: started.reservation.id,
         };
         source.retain_for_archive(self.clone(), identity);
         #[cfg(test)]
@@ -235,8 +231,8 @@ impl Database {
             .await;
         }
         Ok(StartedProxyRequest {
-            reservation,
             archive_admission: RequestArchiveAdmission::Queued,
+            ..started
         })
     }
 
@@ -1176,6 +1172,7 @@ impl Database {
         Ok(StartedProxyRequest {
             reservation,
             archive_admission,
+            initial_owner: None,
         })
     }
 
