@@ -94,18 +94,14 @@ async fn postgres173_online_upgrade_reuses_index_and_rejects_wrong_definition() 
 #[tokio::test]
 async fn sqlite173_normal_upgrade_and_replay_verify_owned_index() {
     let dir = tempfile::tempdir().unwrap();
-    let database = Database::connect(&format!(
+    let url = format!(
         "sqlite://{}?mode=rwc",
         dir.path().join("upgrade173.db").display()
-    ))
-    .await
-    .unwrap();
+    );
+    let database = Database::connect(&url).await.unwrap();
     database.migrate().await.unwrap();
+    remove_post172_fixture_schema(&database).await;
     let mut connection = database.pool.acquire().await.unwrap();
-    sqlx::query("DROP INDEX request_record_locators_created_tenant_id_idx")
-        .execute(&mut *connection)
-        .await
-        .unwrap();
     sqlx::query("DELETE FROM schema_migrations WHERE version IN (173,174)")
         .execute(&mut *connection)
         .await
@@ -139,12 +135,16 @@ async fn sqlite173_normal_upgrade_and_replay_verify_owned_index() {
     .unwrap();
     assert_eq!(first, repeated);
     drop(connection);
+    database.close().await;
+    // The old runtime was pinned to174; validate173 through a new runtime.
+    let database = Database::connect(&url).await.unwrap();
     assert!(database.verify_sqlite_runtime().await.unwrap());
     sqlx::query("DROP INDEX request_record_locators_created_tenant_id_idx")
         .execute(&database.pool)
         .await
         .unwrap();
     assert!(database.verify_sqlite_runtime().await.is_err());
+    database.close().await;
 }
 
 #[tokio::test]
@@ -156,8 +156,11 @@ async fn postgres173_full_172_ledger_upgrade_preserves_business_and_reentry() {
         .await
         .unwrap();
     db.migrate().await.unwrap();
-    sqlx::raw_sql("DROP INDEX request_record_locators_created_tenant_id_idx; DELETE FROM schema_migrations WHERE version IN (173,174)")
-        .execute(&db.pool).await.unwrap();
+    remove_post172_fixture_schema(&db).await;
+    sqlx::raw_sql("DELETE FROM schema_migrations WHERE version IN (173,174)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
     db.close().await;
     let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
     let report = db

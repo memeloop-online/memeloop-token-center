@@ -2441,7 +2441,34 @@ fn is_default_partition_overlap(error: &sqlx::Error) -> bool {
 }
 
 #[cfg(test)]
+async fn remove_post172_fixture_schema(database: &Database) {
+    // Restore the real pre173 catalog before replaying its ledger in isolated fixtures.
+    let guard = if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        "DROP TRIGGER request_locator_finished_event_delete_guard ON request_record_locators; DROP FUNCTION guard_request_locator_finished_event();"
+    } else {
+        "DROP TRIGGER request_locator_finished_event_delete_guard;"
+    };
+    sqlx::raw_sql(guard).execute(&database.pool).await.unwrap();
+    for statement in [
+        "DROP INDEX proxy_operational_terminals_finished_pending_idx",
+        "DROP INDEX request_record_locators_finished_pending_idx",
+        "DROP INDEX generation_jobs_request_event_pending_idx",
+        "ALTER TABLE proxy_operational_terminals DROP COLUMN finished_event_envelope_json",
+        "ALTER TABLE proxy_operational_terminals DROP COLUMN finished_event_pending",
+        "ALTER TABLE request_record_locators DROP COLUMN finished_event_envelope_json",
+        "ALTER TABLE generation_jobs DROP COLUMN request_event_envelope_json",
+        "DROP INDEX request_record_locators_created_tenant_id_idx",
+    ] {
+        sqlx::query(statement)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
 async fn remove_post153_fixture_schema(database: &Database) {
+    remove_post172_fixture_schema(database).await;
     // These isolated fixtures replay migrations after deleting their ledger.
     // Remove later schema in dependency order, preserving real migration DDL.
     for table in [
