@@ -998,11 +998,7 @@ async fn paid_capture_group_uses_one_owner_and_keeps_all_frames_on_unknown_ack()
         .unwrap();
         // Exercise the capture-only grouped representation before creating a
         // reader. No aggregate body allocation or synthetic object identity.
-        let attempt = source
-            .prepare_spill(None, true, true)
-            .await
-            .unwrap()
-            .unwrap();
+        let attempt = source.prepare_spill(None, true, true).unwrap().unwrap();
         assert_eq!(attempt.following.len(), 15);
         let put = proxy.gate_body_put();
         proxy.lose_body_put_ack(lose_ack);
