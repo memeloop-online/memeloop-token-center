@@ -1542,12 +1542,44 @@ async fn concurrent_byte_charged_taps_preserve_every_original() {
 #[tokio::test]
 async fn exhausted_archival_credit_records_failure_without_a_prefix_root() {
     let (_dir, state, _pool, identity) = fixture().await;
+    let capacity_count = |expected| {
+        assert!(state.persistence.render().lines().any(|line| line == format!(
+            "memeloop_token_center_deferred_persistence_total{{outcome=\"capacity\"}} {expected}"
+        )));
+    };
+    let mut cancelled_identity = identity;
+    cancelled_identity.request_id = Uuid::now_v7();
+    let cancelled = ResponseArchiveProducer::begin_original(&state, cancelled_identity)
+        .await
+        .unwrap();
+    let _ = cancelled.cancel_and_wait_for_test().await;
+    capacity_count(0);
     let capacity = state.persistence.stream_memory.snapshot().1;
     let occupied = state.persistence.stream_memory.temporary(capacity).unwrap();
+    let mut discarded_identity = identity;
+    discarded_identity.request_id = Uuid::now_v7();
+    let mut discarded = ResponseArchiveProducer::admit_target(
+        &state,
+        discarded_identity,
+        super::producer::CaptureTarget::DiscardedAttempt(crate::archive::RawResponseAttempt {
+            outbound_attempt: 1,
+            upstream_account_id: Uuid::now_v7(),
+            model_route_id: Uuid::now_v7(),
+            status_code: 503,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!discarded.try_offer(Bytes::from_static(b"discarded response attempt")));
+    let _ = discarded.cancel_and_wait_for_test().await;
+    capacity_count(0);
     let mut producer = ResponseArchiveProducer::begin_original(&state, identity)
         .await
         .unwrap();
     assert!(!producer.try_offer(Bytes::from_static(b"not a complete original")));
+    capacity_count(1);
+    assert!(!producer.try_offer(Bytes::from_static(b"repeated rejected offer")));
+    capacity_count(1);
     drop(producer);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while !state

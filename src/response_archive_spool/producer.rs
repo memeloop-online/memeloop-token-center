@@ -414,6 +414,7 @@ pub(crate) struct ResponseArchiveProducer {
     identity: ArchiveSpoolIdentity,
     #[cfg(test)]
     state: AppState,
+    capacity_accounting: Option<Arc<crate::api::proxy::persistence::Persistence>>,
     capture: CarrierCaptureInput,
     writer: super::OwnedTask<()>,
     active: Arc<AtomicBool>,
@@ -870,6 +871,8 @@ impl ResponseArchiveProducer {
             identity,
             #[cfg(test)]
             state: state.clone(),
+            capacity_accounting: matches!(target, CaptureTarget::Response)
+                .then(|| state.persistence.clone()),
             capture: CarrierCaptureInput {
                 budget: state
                     .persistence
@@ -920,16 +923,19 @@ impl ResponseArchiveProducer {
     /// Nonblocking archival offer. Failure fences this incomplete capture;
     /// accepted chunks remain ordered in the existing single carrier queue.
     pub(crate) fn try_offer(&mut self, bytes: Bytes) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
         if bytes.is_empty() {
             return self.active.load(Ordering::Acquire);
         }
         // Account channel/receipt/allocation metadata as well as wire bytes.
         let Some(charged) = bytes.len().checked_add(256) else {
-            self.abandon("capture_byte_budget_unavailable");
+            self.reject_capture_budget();
             return false;
         };
         let Some(credit) = self.capture.budget.try_reserve_ingress_bytes(charged) else {
-            self.abandon("capture_byte_budget_unavailable");
+            self.reject_capture_budget();
             return false;
         };
         let (acknowledged, _completion) = tokio::sync::oneshot::channel();
@@ -955,6 +961,21 @@ impl ResponseArchiveProducer {
             .progress
             .send_replace((self.capture.length, false));
         true
+    }
+
+    fn reject_capture_budget(&mut self) {
+        // Claim only an active capture; a writer cancellation or repeated offer
+        // must not become a second capacity rejection.
+        if self
+            .active
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if let Some(persistence) = &self.capacity_accounting {
+                persistence.record_capacity_gap();
+            }
+            self.abandon("capture_byte_budget_unavailable");
+        }
     }
 
     fn abandon(&mut self, reason: &'static str) {
