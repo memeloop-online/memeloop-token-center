@@ -305,7 +305,11 @@ async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
     let (_, physical) = super::routing::split_staging(&committed).unwrap().unwrap();
     let attempt = Uuid::parse_str(physical.split('/').nth(4).unwrap()).unwrap();
     drop(database);
-    let database = crate::db::Database::connect(&database_url).await.unwrap();
+    let restarted = ArchiveStore::from_config(&config).await.unwrap();
+    let database = crate::db::Database::connect(&database_url)
+        .await
+        .unwrap()
+        .with_archive(restarted.clone());
     let persisted = database
         .archive_staging_attempt(attempt)
         .await
@@ -343,7 +347,7 @@ async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
     .unwrap();
     let reaper = crate::archive_reaper::ArchiveReaper::new(
         database,
-        ArchiveStore::from_config(&config).await.unwrap(),
+        restarted,
         crate::archive_staging::ArchiveStagingLeaseOwner::new("rustfs-test").unwrap(),
     );
     assert_eq!(reaper.reap_once().await.unwrap().claimed, 1);

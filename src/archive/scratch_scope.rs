@@ -49,7 +49,7 @@ impl ScratchScope {
         })
     }
 
-    async fn ensure_owner(&self, retry: bool) -> Result<(), AppError> {
+    async fn ensure_owner(&self) -> Result<(), AppError> {
         let Some(database) = &self.database else {
             return Ok(());
         };
@@ -70,10 +70,6 @@ impl ScratchScope {
                 ) => {
                     *guard = Some(lease);
                     break;
-                }
-                Err(error) if !retry => return Err(error),
-                Ok(BeginArchiveStagingResult::Existing(_)) if !retry => {
-                    return Err(AppError::storage("projection_scratch_lease_unavailable"));
                 }
                 _ => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             }
@@ -140,18 +136,7 @@ impl ScratchScope {
     pub(crate) async fn begin_body_write(
         &self,
     ) -> Result<(ArchiveStore, ArchiveStagingKey), AppError> {
-        self.ensure_owner(true).await?;
-        self.mark_body_write()
-    }
-
-    // The projection outbox already retries. Return the acquisition error
-    // directly so its existing retry can release the claimed task.
-    pub(super) async fn begin_projection_body_write(&self) -> Result<ArchiveStagingKey, AppError> {
-        self.ensure_owner(false).await?;
-        self.mark_body_write().map(|(_, key)| key)
-    }
-
-    fn mark_body_write(&self) -> Result<(ArchiveStore, ArchiveStagingKey), AppError> {
+        self.ensure_owner().await?;
         self.check()?;
         self.uncertain
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -193,7 +178,7 @@ impl ScratchScope {
         self.check()
     }
     pub(crate) async fn write_page(&self, page: u64, bytes: &[u8]) -> Result<(), AppError> {
-        self.ensure_owner(true).await?;
+        self.ensure_owner().await?;
         self.check()?;
         if self.uncertain.load(Ordering::Acquire) {
             return Err(AppError::storage("compact_scratch_unknown_write"));

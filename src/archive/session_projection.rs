@@ -646,7 +646,19 @@ impl Context {
         };
         let key = *self
             .scratch_key
-            .get_or_try_init(|| scratch.begin_projection_body_write())
+            .get_or_try_init(|| async {
+                // A failed DB acquisition returns to the existing projection
+                // retry rather than holding the Worker indefinitely.
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(
+                        crate::archive_staging::ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS as u64,
+                    ),
+                    scratch.begin_body_write(),
+                )
+                .await
+                .map_err(|_| AppError::storage("projection_scratch_lease_unavailable"))?
+                .map(|(_, key)| key)
+            })
             .await?;
         scratch.check()?;
         Ok(Some((
