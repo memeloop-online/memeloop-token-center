@@ -1611,6 +1611,18 @@ impl Database {
             Err(error) => {
                 let retryable_sqlstate = error.retryable_sqlstate();
                 let rollback_confirmed = transaction.rollback().await.is_ok();
+                let failure_kind = match &error {
+                    ConversationContentError::CandidatesChanged => "candidates_changed",
+                    ConversationContentError::ProjectionBusy => "projection_busy",
+                    ConversationContentError::Database(_) => "database",
+                    ConversationContentError::Application(_) => "application",
+                };
+                tracing::debug!(
+                    %request_id, %lease_owner, stage = "semantic_projection_rollback",
+                    failure_kind, rollback_confirmed,
+                    sqlstate = retryable_sqlstate.unwrap_or("unclassified"),
+                    "conversation projection stage"
+                );
                 tracing::warn!(
                     %request_id,
                     rollback_confirmed,

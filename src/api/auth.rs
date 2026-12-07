@@ -669,6 +669,9 @@ pub(super) async fn authenticated_service(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<AuthenticatedService, AppError> {
+    if !headers.contains_key(header::AUTHORIZATION) && state.operator_browser_auth {
+        return super::operator_identity::authenticate(headers, state).await;
+    }
     let provided = bearer(headers).ok_or(AppError::Unauthorized)?;
     let bootstrap_enabled = state
         .service_auth_role

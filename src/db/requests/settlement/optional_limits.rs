@@ -480,6 +480,20 @@ async fn rate_window_upgrade_preserves_historic_holds(database: &Database) {
         .execute(&database.pool)
         .await
         .unwrap();
+    if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        // Only134 was undone; later DDL is intact. Restore that real migration
+        // before exercising strict complete-ledger startup and replay.
+        let mut transaction = database.pool.begin().await.unwrap();
+        crate::db::migrations::apply_migration_range(
+            &mut transaction,
+            crate::db::migrations::POSTGRES_MIGRATIONS,
+            134,
+            134,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+    }
     database.migrate().await.unwrap();
     database.migrate().await.unwrap();
     let migrated: (i64, i64, i64) = sqlx::query_as("SELECT tpm_window_applied, reserved_tokens, reserved_micros FROM usage_reservations WHERE id = $1")

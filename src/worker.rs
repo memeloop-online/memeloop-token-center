@@ -1459,6 +1459,7 @@ async fn run_conversation_projection_with_limits(
                 for task in tasks {
                     let state = state.clone();
                     running.spawn(async move {
+                    tracing::debug!(request_id = %task.request_id, lease_owner = %owner, stage = "archive_claimed", "conversation projection stage");
                     let result = archive_session_body(&state, owner, task.request_id).await;
                     match result {
                         Ok(true) => state.metrics.observe_background_projection(BackgroundProjectionKind::Conversation, true),
@@ -1511,6 +1512,7 @@ async fn archive_session_body_with_lease(
         .renew_session_body_archive(lease_owner, request_id)
         .await?
     {
+        tracing::debug!(%request_id, %lease_owner, stage = "archive_initial_renew_false", "conversation projection stage");
         return Ok(false);
     }
     let archive = Box::pin(archive_session_body_with_result(
@@ -1553,7 +1555,10 @@ where
                     result = &mut archive => return result,
                     renewed = renew() => {
                         tracing::debug!(%request_id, %lease_owner, succeeded = renewed.is_ok(), stage = "archive_heartbeat_renew_done", "conversation projection stage");
-                        if !renewed? { return Ok(false); }
+                        if !renewed? {
+                            tracing::debug!(%request_id, %lease_owner, stage = "archive_heartbeat_renew_false", "conversation projection stage");
+                            return Ok(false);
+                        }
                     }
                 }
             }
@@ -1592,6 +1597,7 @@ async fn archive_session_body_with_result(
             .renew_session_body_archive(lease_owner, request_id)
             .await?
         {
+            tracing::debug!(%request_id, %lease_owner, stage = "raw_response_renew_false", "conversation projection stage");
             return Ok(false);
         }
         if !state
@@ -1605,6 +1611,7 @@ async fn archive_session_body_with_result(
             )
             .await?
         {
+            tracing::debug!(%request_id, %lease_owner, stage = "raw_response_bind_false", "conversation projection stage");
             return Ok(false);
         }
         locators.response = Some(response.object_locator);
@@ -1628,6 +1635,7 @@ async fn archive_session_body_with_result(
             .renew_session_body_archive(lease_owner, request_id)
             .await?
         {
+            tracing::debug!(%request_id, %lease_owner, stage = "raw_request_renew_false", "conversation projection stage");
             return Ok(false);
         }
         if !state
@@ -1641,6 +1649,7 @@ async fn archive_session_body_with_result(
             )
             .await?
         {
+            tracing::debug!(%request_id, %lease_owner, stage = "raw_request_bind_false", "conversation projection stage");
             return Ok(false);
         }
         locators.request = request.object_locator;
@@ -1802,7 +1811,7 @@ async fn archive_session_body_with_result(
         .db
         .project_claimed_conversation_projection_task(lease_owner, request_id)
         .await;
-    tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), stage = "semantic_projection_done", "conversation projection stage");
+    tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), stage = "semantic_projection_done", projected = result.as_ref().ok().copied(), "conversation projection stage");
     let projected = result?;
     #[cfg(test)]
     if projected && coverage_complete {

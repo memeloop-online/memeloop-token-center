@@ -27,8 +27,7 @@ impl Database {
         // It is not a registered migration: require both its ledger identity and DDL.
         let mut canonical_rows = Vec::with_capacity(rows.len());
         for row in rows {
-            if row.try_get::<i64, _>("version")? == forward_114::VERSION
-                && row.try_get::<String, _>("name")? == forward_114::NAME
+            if forward_114::is_receipt(row.try_get("version")?, &row.try_get::<String, _>("name")?)
             {
                 verify_forward_114(&mut tx).await?;
                 continue;
@@ -197,7 +196,7 @@ impl Database {
         if last.is_some_and(|v| v >= 168) {
             super::exact_import::verify_sqlite(&mut tx).await?;
         }
-        if last == Some(169) {
+        if last.is_some_and(|v| v >= 169) {
             let sql: Option<String> = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='table' AND name='existing_session_archive_anchors'").fetch_optional(&mut *tx).await?;
             let expected =
                 include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql")
@@ -209,11 +208,49 @@ impl Database {
                 ));
             }
         }
+        for (version, table, source) in [
+            (
+                170,
+                "operator_identity_links",
+                include_str!("../../../migrations/common/0170_operator_identity_links.sql"),
+            ),
+            (
+                171,
+                "operator_browser_sessions",
+                include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
+            ),
+            (
+                172,
+                "operator_human_grants",
+                include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
+            ),
+        ] {
+            if last.is_some_and(|v| v >= version) {
+                let actual: Option<String> = sqlx::query_scalar(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=$1",
+                )
+                .bind(table)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let expected = source.split(';').next().unwrap();
+                if actual.as_deref().map(normalize) != Some(normalize(expected)) {
+                    return Err(sqlx::Error::Protocol(
+                        "SQLite operator schema differs".into(),
+                    ));
+                }
+            }
+        }
         tx.commit().await?;
         self.install_schema_track(if last == Some(166) {
             super::SchemaTrack::Linear166
         } else {
-            if last == Some(169) {
+            if last == Some(172) {
+                super::SchemaTrack::Linear172
+            } else if last == Some(171) {
+                super::SchemaTrack::Linear171
+            } else if last == Some(170) {
+                super::SchemaTrack::Linear170
+            } else if last == Some(169) {
                 super::SchemaTrack::Linear169
             } else if last == Some(168) {
                 super::SchemaTrack::Linear168
