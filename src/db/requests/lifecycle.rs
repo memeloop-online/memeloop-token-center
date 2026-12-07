@@ -954,7 +954,7 @@ impl Database {
                     admission_failure(input.request_id, "started_event_history", error)
                 })?;
         }
-        if !publish_started {
+        if !publish_started && !initialize_owner {
             mark_started_event_pending(&mut transaction, &started_request)
                 .await
                 .map_err(|error| {
@@ -970,7 +970,7 @@ impl Database {
                 token: Uuid::now_v7(),
             };
             let lease_started = tokio::time::Instant::now();
-            self.initialize_proxy_request_owner(&mut transaction, &owner, now)
+            self.initialize_proxy_request_owner(&mut transaction, &owner, now, !publish_started)
                 .await
                 .map_err(|error| admission_failure(input.request_id, "initial_owner", error))?;
             Some((owner, lease_started))

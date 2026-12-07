@@ -550,6 +550,12 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         upstream_account_id: None,
         model_route_id: None,
     };
+    let mut observer = fixture.contender.pool.acquire().await.unwrap();
+    let before = fixture
+        .contender
+        .request_owner_now(&mut observer)
+        .await
+        .unwrap();
     let started = fixture
         .database
         .start_proxy_forwarding_admission(input(), None, None, true)
@@ -558,11 +564,20 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     let (owner, _) = started.initial_owner.unwrap();
     assert_eq!(owner.request_id, request_id);
     assert_eq!(owner.reservation_id, started.reservation.id);
-    let committed: (String, String, i64) = sqlx::query_as(
-        "SELECT reservation_id,proxy_owner_token,proxy_owner_expires_at FROM request_records WHERE id=$1",
+    let committed: (String, String, i64, i64) = sqlx::query_as(
+        "SELECT reservation_id,proxy_owner_token,proxy_owner_expires_at,started_event_pending FROM request_records WHERE id=$1",
     ).bind(request_id.to_string()).fetch_one(&fixture.contender.pool).await.unwrap();
     assert_eq!(committed.0, owner.reservation_id.to_string());
     assert_eq!(committed.1, owner.token.to_string());
+    let after = fixture
+        .contender
+        .request_owner_now(&mut observer)
+        .await
+        .unwrap();
+    drop(observer);
+    let lease = super::super::owner::REQUEST_OWNER_LEASE_MILLIS;
+    assert!((before + lease..=after + lease).contains(&committed.2));
+    assert_eq!(committed.3, 1);
 
     // A second admission for the same request cannot replace the committed
     // owner or reserve more credit on another connection.
