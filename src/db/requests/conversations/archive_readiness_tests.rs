@@ -786,6 +786,7 @@ impl Fixture {
             protocol,
             admission,
             ArchiveBeforeTerminal::Pending,
+            true,
         )
         .await
     }
@@ -796,6 +797,7 @@ impl Fixture {
         protocol: Option<&str>,
         admission: Option<crate::gateway_body::request_spool::RequestSpoolAdmission>,
         archive_before_terminal: ArchiveBeforeTerminal,
+        project_terminal: bool,
     ) -> Self {
         let mut state = AppState::initialize(Config::for_test(database_url))
             .await
@@ -964,22 +966,24 @@ impl Fixture {
             })
             .await
             .unwrap();
-        let terminal_owner = Uuid::now_v7();
-        assert!(
-            state
-                .db
-                .claim_terminal_projection_tasks(terminal_owner, 32)
-                .await
-                .unwrap()
-                .contains(&request_id)
-        );
-        assert!(
-            state
-                .db
-                .project_claimed_terminal_projection_task(terminal_owner, request_id)
-                .await
-                .unwrap()
-        );
+        if project_terminal {
+            let terminal_owner = Uuid::now_v7();
+            assert!(
+                state
+                    .db
+                    .claim_terminal_projection_tasks(terminal_owner, 32)
+                    .await
+                    .unwrap()
+                    .contains(&request_id)
+            );
+            assert!(
+                state
+                    .db
+                    .project_claimed_terminal_projection_task(terminal_owner, request_id)
+                    .await
+                    .unwrap()
+            );
+        }
         Self {
             state,
             key,
@@ -2033,6 +2037,7 @@ async fn terminal_archive_order_contract(database_url: String) {
             None,
             None,
             archive_before_terminal,
+            true,
         )
         .await;
         if archive_before_terminal != ArchiveBeforeTerminal::Bound {
@@ -2652,7 +2657,15 @@ async fn raw_read_does_not_block_next_claim_contract(database_url: String) {
     tokio::time::timeout(std::time::Duration::from_secs(10), gate.0.notified())
         .await
         .unwrap();
-    let mut fresh = Fixture::new(database_url, true).await;
+    let mut fresh = Fixture::new_with_source_order(
+        database_url,
+        true,
+        None,
+        None,
+        ArchiveBeforeTerminal::Pending,
+        false,
+    )
+    .await;
     fresh.state.archive = historical.state.archive.clone();
     fresh.state.db = fresh
         .state
@@ -2671,7 +2684,19 @@ async fn raw_read_does_not_block_next_claim_contract(database_url: String) {
             .fetch_one(&fresh.state.db.pool)
             .await
             .unwrap();
-            if done.is_some() {
+            let terminal: Option<String> = sqlx::query_scalar(
+                "SELECT statistics_outcome FROM terminal_projection_outbox WHERE request_id=$1 AND projected_at IS NOT NULL"
+            ).bind(fresh.request_id.to_string()).fetch_optional(&fresh.state.db.pool).await.unwrap();
+            let ledger: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ledger_entries WHERE kind='usage' AND source=$1")
+                .bind(fresh.identity.reservation_id.to_string()).fetch_one(&fresh.state.db.pool).await.unwrap();
+            if done.is_some() && terminal.as_deref() == Some("applied") && ledger == 1 {
+                let leaf: String = sqlx::query_scalar("SELECT leaf_node_hash FROM conversation_observations WHERE request_id=$1")
+                    .bind(fresh.request_id.to_string()).fetch_one(&fresh.state.db.pool).await.unwrap();
+                let turns = fresh.state.db.export_training_dialogue(fresh.identity.tenant_id, &leaf).await.unwrap();
+                let encoded = turns.iter().flat_map(|turn| &turn.parts)
+                    .map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n");
+                assert!(encoded.contains("archive question"));
+                assert!(encoded.contains("archive assistant answer"));
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2679,6 +2704,18 @@ async fn raw_read_does_not_block_next_claim_contract(database_url: String) {
     })
     .await
     .expect("blocked raw GET must not stop the next claim");
+    let historical_projected: Option<i64> = sqlx::query_scalar(
+        "SELECT projected_at FROM conversation_projection_outbox WHERE request_id=$1",
+    )
+    .bind(historical.request_id.to_string())
+    .fetch_one(&fresh.state.db.pool)
+    .await
+    .unwrap();
+    assert!(
+        historical_projected.is_none(),
+        "the fresh request must complete while historical raw GET remains gated"
+    );
+
     sqlx::query("UPDATE conversation_projection_outbox SET lease_owner='replacement',terminal_lease_owner='replacement' WHERE request_id=$1").bind(historical.request_id.to_string()).execute(&fresh.state.db.pool).await.unwrap();
     gate.1.notify_one();
     stop.send(true).unwrap();
