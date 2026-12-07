@@ -5,6 +5,73 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 #[tokio::test]
+async fn existing_raw_capture_can_replay_after_qualified_backend_rotation() {
+    let mut archive = super::ArchiveStore::bound_object_memory_for_test();
+    let tenant = Uuid::now_v7();
+    let request = Uuid::now_v7();
+    let body = Bytes::from_static(b"captured request");
+    let original = archive
+        .put_tenant_content(tenant, body.clone())
+        .await
+        .unwrap();
+    archive
+        .publish_raw_capture(tenant, request, "request", &original)
+        .await
+        .unwrap();
+
+    archive.historical_objects = archive.bound_objects.replace(BoundObjectBackend {
+        store: Arc::new(InMemory::new()),
+        identity: "b".repeat(64),
+    });
+    archive.set_write_defaults_for_test(Some(true), None);
+    // The same bytes are also present in the active store after rotation.
+    archive.put_tenant_content(tenant, body).await.unwrap();
+    assert_eq!(
+        archive
+            .verified_published_raw_capture(tenant, request, "request", &original)
+            .await
+            .unwrap(),
+        Some(original.clone())
+    );
+    archive
+        .publish_raw_capture(tenant, request, "request", &original)
+        .await
+        .unwrap();
+    let new_request = Uuid::now_v7();
+    assert!(
+        archive
+            .publish_raw_capture(tenant, new_request, "request", &original)
+            .await
+            .is_err()
+    );
+    assert!(
+        archive
+            .raw_capture_reference(tenant, new_request, "request")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let (_, key) = super::routing::split(&original.object_locator)
+        .unwrap()
+        .unwrap();
+    archive
+        .historical_objects
+        .as_ref()
+        .unwrap()
+        .store
+        .delete(&Path::from(key))
+        .await
+        .unwrap();
+    assert!(
+        archive
+            .verified_published_raw_capture(tenant, request, "request", &original)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn historical_qualified_cas_is_exact_and_read_only() {
     use futures_util::TryStreamExt;
 

@@ -505,6 +505,9 @@ impl ArchiveStore {
                 .ensure_raw_not_retired(tenant, request, side, object)
                 .await;
         }
+        // Existing roots can be replayed after a backend rotation. New roots
+        // still require a locator on the primary or active write backend.
+        self.resolve(&object.object_locator)?;
         self.verify_tenant_content(tenant, object).await?;
         let key = root(tenant, request, side)?;
         let encoded = serde_json::to_vec(object)
@@ -553,7 +556,7 @@ impl ArchiveStore {
         proposed: &CasArchiveObject,
     ) -> Result<Option<CasArchiveObject>, AppError> {
         proposed.validate_tenant(tenant)?;
-        self.resolve(&proposed.object_locator)?;
+        self.resolve_read(&proposed.object_locator)?;
         let Some(existing) = self.raw_capture_reference(tenant, request, side).await? else {
             return Ok(None);
         };
