@@ -117,7 +117,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       assert.equal(scopes('workflow_dispatch', paths.map(path => ['M', path] as Change)).browser_contracts, 'true');
       assert.equal(scopes('push', paths.map(path => ['M', path] as Change)).browser_contracts, 'true');
     }
-    for (const [from, to] of [[leaf, 'web/moved.rs'], ['web/moved.rs', leaf]]) {
+    for (const [from, to] of [[leaf, 'web/moved.rs'], ['web/moved.rs', leaf]] as const) {
       git('read-tree', actualBase);
       mkdirSync(join(temporary, from.slice(0, from.lastIndexOf('/'))), { recursive: true });
       writeFileSync(join(temporary, from), 'identical rename payload\n'); git('add', from);
