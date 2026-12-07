@@ -1,3 +1,4 @@
+import { activateOperatorFixtureSession } from './support/operator-session-fixture.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ApiError } from '../src/api.js';
@@ -52,6 +53,7 @@ test('proxy group copy explains choices and uncertain saves without permission-s
 
 test('stopping client wait rejects even when fetch ignores abort; late response does not turn the result into success', async () => {
   const original = globalThis.fetch;
+  const clearSession = activateOperatorFixtureSession('fixture-only');
   let release!: (response: Response) => void;
   let requestSignal: AbortSignal | null | undefined;
   globalThis.fetch = async (_input, init) => {
@@ -60,13 +62,13 @@ test('stopping client wait rejects even when fetch ignores abort; late response 
   };
   try {
     const controller = new AbortController();
-    const pending = transportProxyRequest('/fixture', 'fixture-only', { method: 'PUT', body: '{}', signal: controller.signal });
+    const pending = transportProxyRequest('/internal/v1/fixture/proxy', 'fixture-only', { method: 'PUT', body: '{}', signal: controller.signal });
     controller.abort();
     await assert.rejects(pending, /result unknown/);
     assert.equal(requestSignal?.aborted, true);
     release(new Response('{}'));
     await assert.rejects(pending, /result unknown/);
-  } finally { globalThis.fetch = original; }
+  } finally { clearSession(); globalThis.fetch = original; }
 });
 
 test('network exit presentation uses exact CSIL addressing and only live unfinished request concurrency', () => {

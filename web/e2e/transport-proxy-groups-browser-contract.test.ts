@@ -70,7 +70,7 @@ async function installFixture(page: Page, allowed = true, locale = 'zh-CN', tab:
         || url.pathname.endsWith('/transport-proxy-selection');
       if (method === 'GET' && ['/internal/v1/transport-proxies', '/internal/v1/transport-proxy-groups', '/internal/v1/transport-proxy-strategies'].includes(url.pathname)) state.policyReads.push(url.pathname);
       if (entityApi) {
-        state.policies.push(init?.cache === 'no-store' && init?.credentials === 'omit' && init?.referrerPolicy === 'no-referrer');
+        state.policies.push(init?.cache === 'no-store' && init?.credentials === 'same-origin' && !new Headers(init?.headers).has('Authorization') && init?.referrerPolicy === 'no-referrer');
         if (!state.allowed) return new Response(JSON.stringify({ error: { code: 'forbidden', message: secret } }), { status: 403 });
         if (method === 'GET') {
           if (url.searchParams.get('tenant_external_id') !== 'fixture') throw new Error('missing entity read tenant');
@@ -143,7 +143,7 @@ async function installFixture(page: Page, allowed = true, locale = 'zh-CN', tab:
       }
       if (url.pathname.endsWith('/transport-proxy') && method === 'GET') {
         state.policyReads.push(url.pathname);
-        state.policies.push(init?.cache === 'no-store' && init?.credentials === 'omit' && init?.referrerPolicy === 'no-referrer');
+        state.policies.push(init?.cache === 'no-store' && init?.credentials === 'same-origin' && !new Headers(init?.headers).has('Authorization') && init?.referrerPolicy === 'no-referrer');
         if (!state.allowed || (state.denyPolicyAfterSave && state.writes.some(write => write.method === 'PUT' && write.path.endsWith('/transport-proxy-selection')))) {
           return new Response(JSON.stringify({ error: { code: 'forbidden', message: secret } }), { status: 403 });
         }
@@ -165,7 +165,7 @@ async function installFixture(page: Page, allowed = true, locale = 'zh-CN', tab:
         return response;
       }
       if (!url.pathname.includes('transport-proxy-group')) return previousFetch(input, init);
-      state.policies.push(init?.cache === 'no-store' && init?.credentials === 'omit' && init?.referrerPolicy === 'no-referrer');
+      state.policies.push(init?.cache === 'no-store' && init?.credentials === 'same-origin' && !new Headers(init?.headers).has('Authorization') && init?.referrerPolicy === 'no-referrer');
       if (url.pathname === '/internal/v1/transport-proxy-groups/access') {
         if (method !== 'GET' || url.search) throw new Error('capability must read the credential scope, not the selected tenant');
         state.accessReads += 1;
@@ -247,7 +247,7 @@ async function installFixture(page: Page, allowed = true, locale = 'zh-CN', tab:
     strategies: networkProxyStrategies, concurrency: concurrencySnapshot, observations: proxyObservations(csilProxy) });
   const probe = await page.evaluate(async () => {
     const response = await window.fetch('/internal/v1/transport-proxy-groups/access', {
-      cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer',
+      cache: 'no-store', credentials: 'same-origin', referrerPolicy: 'no-referrer',
     });
     const body = await response.json();
     return { status: response.status, canManage: body.can_manage };
@@ -451,7 +451,7 @@ test('transport proxy groups: CRUD, policies, validation, CAS, secrets, permissi
       await page.goBack();
       await page.locator('.app-confirm-dialog').waitFor();
       await page.keyboard.press('Escape');
-      await page.waitForFunction(() => new URL(location.href).searchParams.get('view') === 'proxy-groups');
+      await page.waitForURL(url => url.pathname === '/proxy-groups' && url.search === '');
       assert.equal(await workspace.getByRole('textbox', { name: /^代理组名称\s*\*?$/ }).inputValue(), '研发出口组');
       await page.getByRole('button', { name: '关闭', exact: true }).click();
       await page.locator('.app-confirm-dialog').waitFor();
