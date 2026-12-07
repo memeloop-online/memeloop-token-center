@@ -325,7 +325,7 @@ async fn native_kimi_safe_rejection_keeps_other_response_paths_untouched() {
         .await;
         if !status.is_success()
             && !protocol.is_anthropic()
-            && protocol != Protocol::OpenAiResponsesCompact
+            && !matches!(protocol, Protocol::OpenAiResponsesCompact)
             && !anthropic_bridge
         {
             assert!(upstream.is_none());
