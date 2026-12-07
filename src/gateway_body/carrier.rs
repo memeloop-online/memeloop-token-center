@@ -453,7 +453,7 @@ impl BodyCarrier {
             hash.update(&chunk);
             if let Some(credit) = credit {
                 let mut retained = source.memory.try_reserve_carrier_retained(chunk.len());
-                if retained.is_none() {
+                if retained.is_none() && background_spill.is_none() {
                     // Replace only pre-existing RAM, with a fixed finite budget.
                     // ACKed payload is not necessarily freed global credit: a
                     // reader or SDK clone may still own the original allocation.
@@ -474,10 +474,30 @@ impl BodyCarrier {
                         }
                     }
                 }
+                let needs_spill = retained.is_none();
                 let length = chunk.len();
                 let bytes = source.leased_bytes(chunk, credit, retained);
                 source.segments.push(Mutex::new(Segment::Ram(bytes)));
                 spill_observation.accepted(length);
+                if needs_spill
+                    && pending_spill.is_none()
+                    && spill_error.is_none()
+                    && let Some(persistence) = &background_spill
+                {
+                    // The accepted allocation already owns its ingress credit.
+                    // Submit one existing spill without waiting for its PUT ACK;
+                    // later input and EOF keep the same source responsibility.
+                    match source.prepare_offload_for_pressure(None, true).await {
+                        Ok(Some(attempt)) => {
+                            pending_spill = Some(CaptureSpill::start(attempt, persistence));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            spill::observe_failure(&error);
+                            spill_error = Some(error);
+                        }
+                    }
+                }
                 continue;
             }
             spill_observation.unobserved_segment_transition();
@@ -651,7 +671,15 @@ impl BodyCarrier {
 
     async fn prepare_offload(
         &self,
+        prepaid: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
+    ) -> Result<Option<PreparedSpill>, AppError> {
+        self.prepare_offload_for_pressure(prepaid, false).await
+    }
+
+    async fn prepare_offload_for_pressure(
+        &self,
         mut prepaid: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
+        prefer_largest: bool,
     ) -> Result<Option<PreparedSpill>, AppError> {
         let _owner = match self.offload.clone().try_lock_owned() {
             Ok(owner) => owner,
@@ -666,9 +694,24 @@ impl BodyCarrier {
         let Some(archive) = &self.archive else {
             return Ok(None);
         };
-        let Some(index) = self.segments.iter().position(
-            |segment| matches!(&*segment.lock().unwrap(), Segment::Ram(bytes) if !bytes.is_empty()),
-        ) else {
+        let candidates = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(index, segment)| match &*segment.lock().unwrap() {
+                Segment::Ram(bytes) if !bytes.is_empty() => {
+                    Some((index, bytes.len(), !spill::needs_multipart(bytes)))
+                }
+                _ => None,
+            });
+        let selected = if prefer_largest {
+            // Replacing one larger paid allocation frees useful ingress credit
+            // without copying or reordering the original segment sequence.
+            candidates.max_by_key(|(_, length, single_put)| (*single_put, *length))
+        } else {
+            candidates.into_iter().next()
+        };
+        let Some((index, _, _)) = selected else {
             return Ok(None);
         };
         let Segment::Ram(bytes) = self.segments[index].lock().unwrap().clone() else {
