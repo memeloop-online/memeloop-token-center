@@ -3,6 +3,7 @@ use crate::{
     config::{ArchiveBackend, TrainingS3Config},
     gateway_body::memory::ProxyMemoryBudget,
 };
+use axum::response::IntoResponse;
 use std::{sync::Arc, time::Duration};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
@@ -45,6 +46,7 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                             }
                             if request.uri().path() == failure_path {
                                 if request.method() == axum::http::Method::PUT {
+                                    assert_eq!(request.headers().get(axum::http::header::IF_NONE_MATCH).unwrap(), "*");
                                     let bytes = axum::body::to_bytes(request.into_body(), 4096)
                                         .await
                                         .unwrap();
@@ -53,19 +55,26 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                                         br#"{"format_version":1,"reason":"capture_failed"}"#
                                     );
                                     failure_acked.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    return axum::http::StatusCode::OK;
+                                    return axum::http::Response::builder()
+                                        .status(200)
+                                        .header(axum::http::header::ETAG, "\"fixture-capture-failure\"")
+                                        .body(axum::body::Body::empty()).unwrap();
                                 }
                                 if request.method() == axum::http::Method::HEAD {
                                     return if failure_acked
                                         .load(std::sync::atomic::Ordering::SeqCst)
                                     {
-                                        axum::http::StatusCode::OK
+                                        axum::http::Response::builder().status(200)
+                                            .header(axum::http::header::ETAG, "\"fixture-capture-failure\"")
+                                            .header(axum::http::header::LAST_MODIFIED, "Wed, 21 Oct 2015 07:28:00 GMT")
+                                            .header(axum::http::header::CONTENT_LENGTH, br#"{"format_version":1,"reason":"capture_failed"}"#.len())
+                                            .body(axum::body::Body::empty()).unwrap()
                                     } else {
-                                        axum::http::StatusCode::NOT_FOUND
+                                        axum::http::StatusCode::NOT_FOUND.into_response()
                                     };
                                 }
                             }
-                            axum::http::StatusCode::SERVICE_UNAVAILABLE
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
                         }
                     }
                 });
