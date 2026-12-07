@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser } from 'playwright';
 import { seedOidcIdentity } from './oidc-https-fixture.mjs';
-import { ApiError, streamSse } from '../../src/api.js';
+import { ApiError, consumeSseResponse } from '../../src/api.js';
 import type { RequestEvent } from '../../src/types.js';
 
 const bootstrapToken = process.env.MTC_E2E_SERVICE_TOKEN
@@ -117,9 +117,12 @@ export function observeSessionReadyRequests({
         url.searchParams.set('after_event_id', eventId);
       }
       try {
-        await streamSse<RequestEvent>(
-          url.toString(),
-          credential,
+        const response = await fetch(url, {
+          headers: { Authorization: `Bearer ${credential}` },
+          signal, redirect: 'error', cache: 'no-store',
+        });
+        await consumeSseResponse<RequestEvent>(
+          response,
           signal,
           ({ id, event: eventName, data: event }) => {
             assert.equal(id, event.event_id, 'request-event SSE id must match its durable event id');
