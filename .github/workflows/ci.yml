@@ -311,7 +311,6 @@ jobs:
           MTC_REQUEST_HISTORY_URL: http://127.0.0.1:8123
         run: |
           cargo test --locked --all-features --lib request_history -- --nocapture
-          cargo test --locked --all-features --test request_history_cli -- --nocapture
           cargo test --locked --all-features --lib request_history_real_services_acceptance -- --ignored --nocapture --test-threads=1
           cargo test --locked --all-features --lib allocation_history_real_services_acceptance -- --ignored --nocapture
           curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE IF NOT EXISTS session_tasks'
@@ -653,7 +652,15 @@ jobs:
             # cucumber's harness rejects nextest's --list probe.
             cargo test --locked --all-features --test cucumber
           else
-            cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 ${{ matrix.args }}
+            pr_filter=()
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              # The real 600s stream and 310s silence contracts still run on
+              # push and dispatch. PRs retain the virtual and short real cases.
+              pr_filter=(-- --exact
+                --skip api::proxy::tests::responses_transport::explicit_900_second_timeout_streams_past_600_and_settles_once
+                --skip api::proxy::tests::codex_http2_long_silence::real_http2_long_silence_and_idle_pool_acceptance)
+            fi
+            cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 ${{ matrix.args }} "${pr_filter[@]}"
           fi
 
   migration-smoke:

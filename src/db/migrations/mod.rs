@@ -1871,6 +1871,15 @@ impl Database {
     }
 
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
+        self.migrate_with_started_column_wait(false).await
+    }
+
+    /// Explicit maintenance opt-in: queue the 164 parent lock once, bounded to 2s.
+    /// Default startup/setup callers continue to use `migrate()` and NOWAIT.
+    pub async fn migrate_with_started_column_wait(
+        &self,
+        wait_for_parent: bool,
+    ) -> Result<(), sqlx::Error> {
         let mut connection = self.pool.acquire().await?;
         let initial_identity_ledger = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             connection.close_on_drop();
@@ -1910,7 +1919,11 @@ impl Database {
             }
             inspection.rollback().await?;
             online147::prepare(&mut connection).await?;
-            online164::prepare(&mut connection).await?;
+            if wait_for_parent {
+                online164::prepare_with_column_wait(&mut connection, true).await?;
+            } else {
+                online164::prepare(&mut connection).await?;
+            }
             identity
         } else {
             None

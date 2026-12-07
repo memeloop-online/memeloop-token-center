@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { revealWindowedTableRow } from './support/windowed-table.js';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
 import { requestEgressCopy } from '../src/operator/requestEgressCopy.js';
@@ -141,6 +142,7 @@ test('request list exit lines render only real recorded exits with exact text an
       await page.goto(`${origin}/e2e/fixtures/request-lifecycle.html?egress-lines&quiet-background-help`);
       const row = (model: string) => page.locator('tbody tr').filter({ has: page.getByText(model, { exact: true }) });
       const tooltipForExit = async (model: string) => {
+        await revealWindowedTableRow(page.locator('.request-table'), row(model));
         const anchor = row(model).locator('.request-outcome');
         const trigger = row(model).locator('.request-egress-line');
         await page.mouse.move(-1, -1);
@@ -157,14 +159,17 @@ test('request list exit lines render only real recorded exits with exact text an
         await tooltip.waitFor({ state: 'visible' });
         return tooltip;
       };
+      await revealWindowedTableRow(page.locator('.request-table'), row('model-c'));
       const proxyLine = row('model-c').locator('.request-egress-line');
       await proxyLine.waitFor();
       assert.equal(await proxyLine.innerText(), 'edge-01');
       assert.equal(await proxyLine.getAttribute('data-egress'), 'proxy');
+      await revealWindowedTableRow(page.locator('.request-table'), row('model-d'));
       const directLine = row('model-d').locator('.request-egress-line');
       assert.equal(await directLine.innerText(), zh ? '直连' : 'Direct');
       assert.equal(await directLine.getAttribute('data-egress'), 'direct');
       for (const model of ['model-a', 'model-b', 'model-e', 'model-f', 'model-g']) {
+        await revealWindowedTableRow(page.locator('.request-table'), row(model));
         assert.equal(await row(model).locator('.request-egress-line').count(), 0, `${model} has no recorded exit line`);
       }
       await page.screenshot({ path: `${artifactRoot}/egress-list-lines-${locale}-390.png`, fullPage: true });

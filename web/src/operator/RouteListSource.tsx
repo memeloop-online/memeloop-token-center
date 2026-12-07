@@ -1,31 +1,23 @@
+import { useMemo } from 'react';
+import { routeSourceIndex, type RouteSourceIndex } from './routeSourceIndex';
 import { Button, DetailTooltip } from '../design-system';
 import { CopyButton } from '../CopyButton';
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
 import type { GroupView, ModelRouteView, ProviderType, UpstreamAccount } from '../types';
-import { canonicalProviderDriver, providerDisplayName } from './providerDisplayName';
 import './routeList.css';
 
 /** Display declared sources and the server-resolved candidate range separately. */
-export function RouteListSource({ route, groups, accounts, providers = [] }: {
-  route: ModelRouteView; groups: GroupView[]; accounts: UpstreamAccount[]; providers?: ProviderType[];
+export function RouteListSource({ route, groups, accounts, providers = [], sourceIndex }: {
+  route: ModelRouteView; groups: GroupView[]; accounts: UpstreamAccount[]; providers?: ProviderType[]; sourceIndex?: RouteSourceIndex;
 }) {
   const { t, locale } = useI18n();
   const zh = locale.startsWith('zh');
   const copy = zh ? { accountId: '账号 ID', groupId: '组 ID', routeId: '路由 ID', copyId: '复制 ID' }
     : { accountId: 'Account ID', groupId: 'Group ID', routeId: 'Route ID', copyId: 'Copy ID' };
-  const groupName = (id: string) => groups.find(group => group.id === id)?.name ?? t('routes.listUnknownGroup');
-  const accountName = (id: string) => {
-    const account = accounts.find(account => account.id === id);
-    if (!account) return t('routes.listUnknownAccount');
-    const provider = providers.find(provider => provider.id === canonicalProviderDriver(account.driver));
-    const name = provider ? providerDisplayName(account.driver, providers, locale) : undefined;
-    let endpoint: string | undefined;
-    if (accounts.some(other => other.id !== id && other.name === account.name) && typeof account.config.base_url === 'string') {
-      try { endpoint = new URL(account.config.base_url).host; } catch { /* An invalid endpoint is not a readable account label. */ }
-    }
-    return [account.name, name, endpoint].filter(Boolean).join(' · ');
-  };
+  const directory = useMemo(() => sourceIndex ?? routeSourceIndex(accounts, groups, providers, locale), [sourceIndex, accounts, groups, providers, locale]);
+  const groupName = (id: string) => directory.groupNames.get(id) ?? t('routes.listUnknownGroup');
+  const accountName = (id: string) => directory.accountNames.get(id) ?? t('routes.listUnknownAccount');
   const direct = [...new Set(route.upstream_account_ids ?? (route.upstream_account_id && route.upstream_account_id !== '00000000-0000-0000-0000-000000000000' ? [route.upstream_account_id] : []))];
   const included = route.included_provider_group_ids ?? [];
   const excluded = route.excluded_provider_group_ids ?? [];
