@@ -1063,20 +1063,26 @@ async fn cancelled_producer_fences_a_begin_that_committed_late() {
     let (entering, release) = pause_next_begin_ack_for_test(&state);
     let memory = state.proxy_memory_budget.reservation();
     let producer = ResponseArchiveProducer::begin(&state, identity, memory).unwrap();
+    let source_owner = producer.local_source_owner_for_test();
     tokio::time::timeout(std::time::Duration::from_secs(1), entering)
         .await
         .expect("writer begin must commit before the deterministic pause")
         .unwrap();
-    assert_eq!(state.persistence.pending_archives_for_test(), 1);
-    assert_archive_activity_metric(&state, 1);
+    // The capture task and the paused publisher each own a registered activity.
+    assert_eq!(state.persistence.pending_archives_for_test(), 2);
+    assert_archive_activity_metric(&state, 2);
     let mut draining = Box::pin(state.persistence.drain());
     assert!(futures_util::poll!(&mut draining).is_pending());
     drop(producer);
     release.send(()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), fence_entered)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        fence_entered.await.unwrap();
+        while source_owner.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(fence_probe.calls(), 1);
     assert_eq!(state.persistence.pending_archives_for_test(), 1);
     assert_archive_activity_metric(&state, 1);
@@ -1218,8 +1224,9 @@ async fn terminal_tail_survives_observer_cancellation_without_waiting_for_databa
         .seal()
         .expect("terminal handoff must not wait for SQL");
     drop(settlement);
-    assert_eq!(state.persistence.pending_archives_for_test(), 1);
-    assert_archive_activity_metric(&state, 1);
+    // The capture task and the paused publisher each own a registered activity.
+    assert_eq!(state.persistence.pending_archives_for_test(), 2);
+    assert_archive_activity_metric(&state, 2);
     let mut draining = Box::pin(state.persistence.drain());
     assert!(
         futures_util::poll!(&mut draining).is_pending(),
