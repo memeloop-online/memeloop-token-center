@@ -308,6 +308,7 @@ async fn actual_put_is_not_cancelled_when_ram_wakes_and_lost_ack_keeps_source() 
         assert_eq!(memory.snapshot().0, 0);
         assert_eq!(workspace.upload_workspace.snapshot().0, 0);
     }
+    paid_capture_group_uses_one_owner_and_keeps_all_frames_on_unknown_ack().await;
 }
 
 #[tokio::test]
@@ -965,8 +966,8 @@ async fn prepaid_response_spill_failure_does_not_retry_on_later_ingress() {
     assert_eq!(persistence.upload_workspace.snapshot().0, 0);
 }
 
-#[tokio::test]
-#[ignore = "requires isolated RustFS fixture"]
+// Reuse the existing paid-carrier RustFS entry so its successful result also
+// proves all three grouped ACK/EOF arms completed, without a second dispatch.
 async fn paid_capture_group_uses_one_owner_and_keeps_all_frames_on_unknown_ack() {
     for (lose_ack, expose_before_ack) in [(false, false), (true, false), (false, true)] {
         let proxy = crate::recovery_object_proxy::RecoveryObjectProxy::start(
