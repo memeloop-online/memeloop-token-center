@@ -3696,6 +3696,76 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
                 1,
             );
             let owner = fixture.claim().await;
+            let carrier_key = ArchiveStagingKey::new(
+                ArchiveStagingOwner::ProxyRequest(request),
+                ArchiveStagingPurpose::Request,
+                Uuid::now_v7(),
+            )
+            .unwrap();
+            let BeginArchiveStagingResult::Created(carrier) = db
+                .begin_archive_staging_attempt(BeginArchiveStagingInput {
+                    key: carrier_key,
+                    intent_digest: ArchiveStagingIntentDigest::new("bc".repeat(32)).unwrap(),
+                    lease_token: Uuid::now_v7(),
+                    lease_owner: ArchiveStagingLeaseOwner::new("carrier-retirement-fixture")
+                        .unwrap(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("fixture carrier must be new")
+            };
+            let carrier_locator = format!(
+                "{}/carrier-{}",
+                carrier.key.canonical_prefix(),
+                Uuid::now_v7()
+            );
+            let carrier_owner = crate::archive::CarrierObjectOwner::new(
+                carrier.key,
+                carrier_locator.clone(),
+                &bytes,
+            )
+            .unwrap();
+            archive.begin_carrier_object(&carrier_owner).await.unwrap();
+            archive.put(&carrier_locator, bytes.clone()).await.unwrap();
+            assert!(
+                db.bind_archive_staging_attempt(&carrier, &carrier_locator)
+                    .await
+                    .unwrap()
+            );
+            let change_fixture_source = |locator: String| async move {
+                sqlx::query(
+                    "UPDATE request_records SET request_object=$1 WHERE id=$2 AND tenant_id=$3",
+                )
+                .bind(locator)
+                .bind(request.to_string())
+                .bind(tenant.to_string())
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            };
+            change_fixture_source(carrier_locator.clone()).await;
+            assert!(
+                !db.bind_raw_capture_for_projection(tenant, request, "request", &initial, owner)
+                    .await
+                    .unwrap()
+            );
+            let unchanged: String =
+                sqlx::query_scalar("SELECT request_object FROM request_records WHERE id=$1")
+                    .bind(request.to_string())
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                unchanged, carrier_locator,
+                "never attach an independently releasable carrier as a historical retirement source"
+            );
+            assert!(
+                !db.historical_staging_retirement_held(carrier.key)
+                    .await
+                    .unwrap()
+            );
+            change_fixture_source(old.clone()).await;
             assert!(
                 db.bind_raw_capture_for_projection(tenant, request, "request", &initial, owner)
                     .await
@@ -3789,6 +3859,7 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
                     .unwrap()
             );
             assert_eq!(archive.get(&initial.object_locator).await.unwrap(), bytes);
+            assert_eq!(archive.get(&carrier_locator).await.unwrap(), bytes);
             fixture.state.db.close().await;
         },
     )
