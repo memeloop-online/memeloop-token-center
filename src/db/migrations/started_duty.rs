@@ -14,6 +14,7 @@ const DUTY_DDL: &str = "CREATE TABLE request_started_event_duties (
     model TEXT NOT NULL,
     request_object TEXT NOT NULL,
     legacy_marker BOOLEAN NOT NULL,
+    event_envelope_json TEXT NOT NULL,
     PRIMARY KEY (created_at, request_id),
     UNIQUE (request_id)
 )";
@@ -21,7 +22,9 @@ const RECEIPT_DDL: &str = "CREATE TABLE request_started_duty_receipt (
     singleton BIGINT PRIMARY KEY CHECK (singleton=1),
     contract TEXT NOT NULL,
     source_digest TEXT NOT NULL,
-    legacy_column BOOLEAN NOT NULL
+    legacy_column BOOLEAN NOT NULL,
+    legacy_writers_active BOOLEAN NOT NULL,
+    legacy_sweep_complete BOOLEAN NOT NULL
 )";
 const SCAN_DDL: &str = "CREATE TABLE request_started_duty_scan (
     singleton BIGINT PRIMARY KEY CHECK(singleton=1),
@@ -69,8 +72,8 @@ pub(in crate::db) async fn install(c: &mut AnyConnection) -> Result<(), sqlx::Er
     sqlx::query("INSERT INTO request_started_duty_scan VALUES(1,0,'',0)")
         .execute(&mut *c)
         .await?;
-    sqlx::query("INSERT INTO request_started_duty_receipt(singleton,contract,source_digest,legacy_column) VALUES(1,$1,$2,$3)")
-        .bind(CONTRACT).bind(blake3::hash(DUTY_DDL.as_bytes()).to_hex().to_string())
+    sqlx::query("INSERT INTO request_started_duty_receipt(singleton,contract,source_digest,legacy_column,legacy_writers_active,legacy_sweep_complete) VALUES(1,$1,$2,$3,$3,NOT $3)")
+        .bind(CONTRACT).bind(source_digest())
         .bind(legacy_column).execute(&mut *c).await?;
     if !verified(c).await? {
         return Err(rejected());
@@ -112,6 +115,7 @@ pub(in crate::db) async fn verified(c: &mut AnyConnection) -> Result<bool, sqlx:
                 ("model", "text"),
                 ("request_object", "text"),
                 ("legacy_marker", "boolean"),
+                ("event_envelope_json", "text"),
             ][..],
         ),
         (
@@ -121,6 +125,8 @@ pub(in crate::db) async fn verified(c: &mut AnyConnection) -> Result<bool, sqlx:
                 ("contract", "text"),
                 ("source_digest", "text"),
                 ("legacy_column", "boolean"),
+                ("legacy_writers_active", "boolean"),
+                ("legacy_sweep_complete", "boolean"),
             ][..],
         ),
     ] {
@@ -168,16 +174,53 @@ pub(in crate::db) async fn verified(c: &mut AnyConnection) -> Result<bool, sqlx:
         return Err(rejected());
     }
     let rows =
-        sqlx::query("SELECT singleton,contract,source_digest FROM request_started_duty_receipt")
+        sqlx::query("SELECT singleton,contract,source_digest,legacy_column,legacy_writers_active,legacy_sweep_complete FROM request_started_duty_receipt")
             .fetch_all(c)
             .await?;
     if rows.len() != 1
         || rows[0].try_get::<i64, _>("singleton")? != 1
         || rows[0].try_get::<String, _>("contract")? != CONTRACT
-        || rows[0].try_get::<String, _>("source_digest")?
-            != blake3::hash(DUTY_DDL.as_bytes()).to_hex().as_str()
+        || rows[0].try_get::<String, _>("source_digest")? != source_digest()
+        || (rows[0].try_get::<bool, _>("legacy_writers_active")?
+            && (!rows[0].try_get::<bool, _>("legacy_column")?
+                || rows[0].try_get::<bool, _>("legacy_sweep_complete")?))
+        || (!rows[0].try_get::<bool, _>("legacy_column")?
+            && !rows[0].try_get::<bool, _>("legacy_sweep_complete")?)
     {
         return Err(rejected());
     }
     Ok(true)
+}
+
+pub(in crate::db) fn source_digest() -> String {
+    let mut digest = blake3::Hasher::new();
+    for ddl in [DUTY_DDL, RECEIPT_DDL, SCAN_DDL] {
+        digest.update(ddl.as_bytes());
+    }
+    digest.finalize().to_hex().to_string()
+}
+
+impl crate::db::Database {
+    /// Explicit rolling-upgrade handoff. The operator must already have stopped
+    /// every old producer AND publisher. New producers hold this receipt FOR
+    /// SHARE until commit, so all pre-handoff markers precede the final sweep.
+    /// Retrying never restarts an in-progress/completed sweep.
+    pub async fn retire_legacy_started_publishers(&self) -> Result<(), sqlx::Error> {
+        if self.backend != crate::db::DatabaseBackend::PostgreSql {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(734627102948311)")
+            .execute(&mut *tx)
+            .await?;
+        if !verified(&mut tx).await? {
+            return Err(rejected());
+        }
+        let changed=sqlx::query("UPDATE request_started_duty_receipt SET legacy_writers_active=false,legacy_sweep_complete=false WHERE singleton=1 AND legacy_writers_active")
+            .execute(&mut *tx).await?;
+        if changed.rows_affected() == 1 {
+            sqlx::query("UPDATE request_started_duty_scan SET leaf_oid=0,after_id='',after_at=0 WHERE singleton=1").execute(&mut *tx).await?;
+        }
+        tx.commit().await
+    }
 }

@@ -2803,13 +2803,7 @@ pub(super) async fn prepare_pending_started_in_transaction(
         return Ok(None);
     }
     if transaction.as_mut().backend_name() == "PostgreSQL" {
-        let Some((request, created_at)) =
-            super::started_duty::take(transaction, request_id).await?
-        else {
-            return Ok(None);
-        };
-        return prepare_request_started_event_in_transaction(transaction, &request, created_at)
-            .await;
+        return super::started_duty::take(transaction, request_id).await;
     }
     // The row lock serializes recovery with terminal publishers. Clearing the
     // obligation and publishing the event share a commit, including retries.

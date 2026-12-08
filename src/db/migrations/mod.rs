@@ -1910,7 +1910,7 @@ impl Database {
             )
             .await?;
             snapshot.commit().await?;
-            if report.is_some_and(|r| r.track == super::capability::SchemaTrack::Legacy163) {
+            if report.is_some_and(|r| r.track.linear_generation() == 163) {
                 return Ok(DatabaseSchemaStatus {
                     required_version: 163,
                     latest_applied_version: Some(163),

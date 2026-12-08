@@ -119,23 +119,11 @@ pub(in crate::db) async fn inspect(
         });
     }
     if started_duty {
-        let operations: &[&str] = match role {
-            CapabilityRole::HistoryReader | CapabilityRole::Control => &["SELECT"],
-            _ => &["SELECT", "INSERT", "UPDATE", "DELETE"],
-        };
-        for table in [
-            "request_started_event_duties",
-            "request_started_duty_receipt",
-            "request_started_duty_scan",
-        ] {
-            for operation in operations {
-                // The immutable receipt is read-only at runtime.
-                if table == "request_started_duty_receipt" && *operation != "SELECT" {
-                    continue;
-                }
+        for requirement in permissions::started_duty_requirements(role) {
+            for operation in requirement.operations {
                 let allowed: bool =
                     sqlx::query_scalar("SELECT has_table_privilege(to_regclass($1),$2)")
-                        .bind(table)
+                        .bind(requirement.table)
                         .bind(*operation)
                         .fetch_one(&mut *c)
                         .await?;
@@ -145,7 +133,11 @@ pub(in crate::db) async fn inspect(
             }
         }
     }
-    let manifest = manifest();
+    let manifest = if started_duty {
+        started_duty_manifest()
+    } else {
+        manifest()
+    };
     for node in manifest.nodes.iter().skip(1) {
         for column in &node.columns {
             if node.id == "proxy.started_pending.v1" && started_duty {
@@ -212,9 +204,6 @@ pub(in crate::db) async fn inspect(
         super::exact_import::verify_postgres(c).await?;
     }
     if last >= 164 {
-        if !started_duty {
-            return Err(drift("PostgreSQL started duty forward migration required"));
-        }
         crate::db::migrations::validate_started_capability(c).await?;
     }
     if last >= 167 {
@@ -259,7 +248,9 @@ pub(in crate::db) async fn inspect(
         object_signatures: signatures,
         available_capabilities: {
             let mut ids = vec!["schema.legacy163.v1".to_owned()];
-            if last >= 164 {
+            if started_duty {
+                ids.push("proxy.started_duty.v1".to_owned());
+            } else if last >= 164 {
                 ids.push("proxy.started_pending.v1".to_owned());
             }
             if last >= 165 {
@@ -359,7 +350,7 @@ impl Database {
             .verify_capabilities(role)
             .await?
             .ok_or_else(|| drift("legacy startup requires an existing verified database"))?;
-        if report.track != SchemaTrack::Legacy163 {
+        if report.track.linear_generation() != 163 {
             return Err(drift("legacy startup requires exact163"));
         }
         Ok(report)
@@ -374,6 +365,15 @@ impl Database {
             return Err(drift(
                 "PostgreSQL startup requires a proven supported schema",
             ));
+        }
+        if self.backend == DatabaseBackend::PostgreSql
+            && matches!(role, CapabilityRole::Gateway | CapabilityRole::Worker)
+            && report.as_ref().is_some_and(|r| {
+                r.track.linear_generation() >= 164
+                    && !matches!(r.track, SchemaTrack::StartedDuty { .. })
+            })
+        {
+            return Err(drift("PostgreSQL started duty forward migration required"));
         }
         if role == CapabilityRole::Control
             && self

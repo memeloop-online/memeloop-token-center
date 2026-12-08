@@ -350,7 +350,7 @@ async fn postgres_optional_forward114_requires_entities_before_migration_and_cap
             .unwrap()
             .unwrap()
             .track,
-        SchemaTrack::Linear176
+        SchemaTrack::StartedDuty { generation: 176 }
     );
     let before = ledger(database.clone()).await;
     let valid_bindings = bindings(&database).await;

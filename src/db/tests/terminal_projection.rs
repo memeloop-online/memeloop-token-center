@@ -2253,8 +2253,12 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
     .unwrap();
     assert!(events_before_cursor.is_empty());
     let started_pending: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS BIGINT) FROM request_records WHERE id=$1 AND started_event_pending=1",
-    ).bind(&rid).fetch_one(&db.pool).await.unwrap();
+        "SELECT CAST(COUNT(*) AS BIGINT) FROM request_started_event_duties WHERE request_id=$1",
+    )
+    .bind(&rid)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
     assert_eq!(started_pending, 1);
     assert!(
         db.begin_response_archive_spool(crate::db::archive_spool::ArchiveSpoolIdentity {

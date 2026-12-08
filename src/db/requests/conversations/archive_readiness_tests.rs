@@ -2920,18 +2920,21 @@ async fn queued_archive_event_contract(url: String) {
     .expect("admission and durable started obligation are independent of queued archive permits")
     .unwrap();
     assert_eq!(started.archive_admission, RequestArchiveAdmission::Queued);
-    let committed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM request_records r JOIN usage_reservations reservation ON reservation.id = r.reservation_id AND reservation.key_id = r.key_id WHERE r.id = $1 AND r.tenant_id = $2 AND r.key_id = $3 AND r.reservation_id = $4 AND reservation.account_id = $5 AND r.started_event_pending = 1 AND r.request_object = $6",
-    )
-    .bind(request_id.to_string())
-    .bind(fixture.key.tenant_id.to_string())
-    .bind(fixture.key.key_id.to_string())
-    .bind(started.reservation.id.to_string())
-    .bind(started.reservation.account_id.to_string())
-    .bind(&request_locator)
-    .fetch_one(&state.db.pool)
-    .await
-    .unwrap();
+    let committed_sql = if state.db.backend == DatabaseBackend::PostgreSql {
+        "SELECT COUNT(*) FROM request_records r JOIN usage_reservations reservation ON reservation.id = r.reservation_id AND reservation.key_id = r.key_id WHERE r.id = $1 AND r.tenant_id = $2 AND r.key_id = $3 AND r.reservation_id = $4 AND reservation.account_id = $5 AND EXISTS(SELECT 1 FROM request_started_event_duties d WHERE d.request_id=r.id AND d.created_at=r.created_at AND d.tenant_id=r.tenant_id AND d.key_id=r.key_id) AND r.request_object = $6"
+    } else {
+        "SELECT COUNT(*) FROM request_records r JOIN usage_reservations reservation ON reservation.id = r.reservation_id AND reservation.key_id = r.key_id WHERE r.id = $1 AND r.tenant_id = $2 AND r.key_id = $3 AND r.reservation_id = $4 AND reservation.account_id = $5 AND r.started_event_pending = 1 AND r.request_object = $6"
+    };
+    let committed: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(committed_sql))
+        .bind(request_id.to_string())
+        .bind(fixture.key.tenant_id.to_string())
+        .bind(fixture.key.key_id.to_string())
+        .bind(started.reservation.id.to_string())
+        .bind(started.reservation.account_id.to_string())
+        .bind(&request_locator)
+        .fetch_one(&state.db.pool)
+        .await
+        .unwrap();
     assert_eq!(
         committed, 1,
         "queued admission commits its exact reservation and durable started obligation"
@@ -2968,16 +2971,19 @@ async fn queued_archive_event_contract(url: String) {
         } else {
             published_event_id = Some(events[0].0.clone());
         }
-        let pending_and_locator: (i64, String) = sqlx::query_as(
-            "SELECT started_event_pending, request_object FROM request_records WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4",
-        )
-        .bind(request_id.to_string())
-        .bind(fixture.key.tenant_id.to_string())
-        .bind(fixture.key.key_id.to_string())
-        .bind(started.reservation.id.to_string())
-        .fetch_one(&state.db.pool)
-        .await
-        .unwrap();
+        let pending_sql = if state.db.backend == DatabaseBackend::PostgreSql {
+            "SELECT (SELECT COUNT(*) FROM request_started_event_duties d WHERE d.request_id=r.id AND d.created_at=r.created_at),request_object FROM request_records r WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4"
+        } else {
+            "SELECT started_event_pending, request_object FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4"
+        };
+        let pending_and_locator: (i64, String) = sqlx::query_as(sqlx::AssertSqlSafe(pending_sql))
+            .bind(request_id.to_string())
+            .bind(fixture.key.tenant_id.to_string())
+            .bind(fixture.key.key_id.to_string())
+            .bind(started.reservation.id.to_string())
+            .fetch_one(&state.db.pool)
+            .await
+            .unwrap();
         assert_eq!(
             pending_and_locator,
             (0, request_locator.clone()),
