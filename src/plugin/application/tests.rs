@@ -1332,7 +1332,11 @@ async fn signed_refresh_recipe_is_loaded_only_after_grants_and_pinned_to_package
         "digest": package_digest, "signature_policy": "cosign-public-key"
     });
     std::fs::write(&provenance_path, serde_json::to_vec(&provenance).unwrap()).unwrap();
-    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let database_url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("signed-refresh-recipe.db").display()
+    );
+    let db = Database::connect(&database_url).await.unwrap();
     db.migrate().await.unwrap();
     let runtime = PluginRuntime::load(root.to_str(), db.clone()).unwrap();
     assert!(runtime.provider_types().is_empty());

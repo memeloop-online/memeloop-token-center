@@ -1993,7 +1993,12 @@ mod tests {
             codex_device::{OAUTH_DRIVER, PROVIDER_DRIVER, TOKEN_ENDPOINT},
             refresh_recipe,
         };
-        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let database_url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("codex-refresh-binding.db").display()
+        );
+        let db = Database::connect(&database_url).await.unwrap();
         db.migrate().await.unwrap();
         let key = b"synthetic codex binding fixture";
         let credential = |provider_account: &str, token: &str| UpstreamCredential::OAuth {
