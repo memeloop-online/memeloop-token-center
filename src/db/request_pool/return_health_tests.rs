@@ -20,70 +20,76 @@ async fn run_return_health_case(url: &str, cancel_begin: bool, block_close: bool
     let port = endpoint.port().unwrap_or(5432);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_port = listener.local_addr().unwrap().port();
-    let (gate, mut paused) = tokio::sync::watch::channel(false);
+    let (gate, paused) = tokio::sync::watch::channel(false);
     let blocked = Arc::new(tokio::sync::Notify::new());
     let relay_blocked = blocked.clone();
     let relay = RelayGuard(tokio::spawn(async move {
         let mut first = true;
+        let mut connections = tokio::task::JoinSet::new();
         loop {
+            let (client, _) = listener.accept().await.unwrap();
             let gate_this_connection = first;
             first = false;
-            let (client, _) = listener.accept().await.unwrap();
-            let server = tokio::net::TcpStream::connect((host.as_str(), port))
-                .await
-                .unwrap();
-            let (mut client_read, mut client_write) = client.into_split();
-            let (mut server_read, mut server_write) = server.into_split();
-            let mut upstream_paused = paused.clone();
-            let upstream = async {
-                let mut bytes = vec![0; 65536];
-                loop {
-                    let n = match client_read.read(&mut bytes).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => n,
-                    };
+            let host = host.clone();
+            let mut paused = paused.clone();
+            let relay_blocked = relay_blocked.clone();
+            connections.spawn(async move {
+                let server = tokio::net::TcpStream::connect((host.as_str(), port))
+                    .await
+                    .unwrap();
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let mut upstream_paused = paused.clone();
+                let upstream = async {
+                    let mut bytes = vec![0; 65536];
                     loop {
-                        let waiting = block_close
-                            && gate_this_connection
-                            && *upstream_paused.borrow_and_update();
-                        if !waiting {
-                            break;
+                        let n = match client_read.read(&mut bytes).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        loop {
+                            let waiting = block_close
+                                && gate_this_connection
+                                && *upstream_paused.borrow_and_update();
+                            if !waiting {
+                                break;
+                            }
+                            relay_blocked.notify_one();
+                            if upstream_paused.changed().await.is_err() {
+                                return;
+                            }
                         }
-                        relay_blocked.notify_one();
-                        if upstream_paused.changed().await.is_err() {
+                        if server_write.write_all(&bytes[..n]).await.is_err() {
                             return;
                         }
                     }
-                    if server_write.write_all(&bytes[..n]).await.is_err() {
-                        return;
-                    }
-                }
-            };
-            let downstream = async {
-                let mut buffer = vec![0; 65536];
-                loop {
-                    let count = match server_read.read(&mut buffer).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(count) => count,
-                    };
+                };
+                let downstream = async {
+                    let mut buffer = vec![0; 65536];
                     loop {
-                        let is_paused =
-                            !block_close && gate_this_connection && *paused.borrow_and_update();
-                        if !is_paused {
-                            break;
+                        let count = match server_read.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(count) => count,
+                        };
+                        loop {
+                            let is_paused =
+                                !block_close && gate_this_connection && *paused.borrow_and_update();
+                            if !is_paused {
+                                break;
+                            }
+                            relay_blocked.notify_one();
+                            if paused.changed().await.is_err() {
+                                return;
+                            }
                         }
-                        relay_blocked.notify_one();
-                        if paused.changed().await.is_err() {
+                        if client_write.write_all(&buffer[..count]).await.is_err() {
                             return;
                         }
                     }
-                    if client_write.write_all(&buffer[..count]).await.is_err() {
-                        return;
-                    }
-                }
-            };
-            tokio::pin!(upstream, downstream);
-            tokio::select! { _ = &mut upstream => {}, _ = &mut downstream => {} }
+                };
+                tokio::pin!(upstream, downstream);
+                tokio::select! { _ = &mut upstream => {}, _ = &mut downstream => {} }
+            });
         }
     }));
     endpoint.set_host(Some("127.0.0.1")).unwrap();
@@ -147,19 +153,23 @@ async fn run_return_health_case(url: &str, cancel_begin: bool, block_close: bool
         assert_eq!(pool.diagnostics.return_requested.load(Ordering::Relaxed), 1);
         assert_eq!(pool.size(), 1);
         assert_eq!(pool.num_idle(), 0);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while pool.size() != 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("return health budget releases the stalled slot");
     }
+    eprintln!("return-health phase=await-old-slot-release cancel_begin={cancel_begin}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool.size() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("return health budget releases the stalled slot before replacement checkout");
+    assert_eq!(pool.active_transactions(), 0);
     gate.send(false).unwrap();
+    eprintln!("return-health phase=replacement-checkout cancel_begin={cancel_begin}");
     let mut reused = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
         .await
-        .unwrap()
-        .unwrap();
+        .expect("replacement checkout stays within the outer health budget")
+        .expect("replacement checkout succeeds with the original 150ms acquisition budget");
+    eprintln!("return-health phase=replacement-acquired cancel_begin={cancel_begin}");
     let reused_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *reused)
         .await
