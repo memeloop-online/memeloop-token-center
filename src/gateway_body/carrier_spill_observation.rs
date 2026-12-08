@@ -6,6 +6,8 @@ use std::time::Instant;
 pub(super) enum CapturePosition {
     NextInput,
     ChunkCredit,
+    WaitSeed,
+    WaitCreditOrSpill,
     Observer,
 }
 
@@ -14,6 +16,8 @@ impl CapturePosition {
         match self {
             Self::NextInput => "next_input",
             Self::ChunkCredit => "chunk_credit",
+            Self::WaitSeed => "wait_seed",
+            Self::WaitCreditOrSpill => "wait_credit_or_spill",
             Self::Observer => "observer",
         }
     }
@@ -135,6 +139,7 @@ impl SpillObservation {
             observation = phase,
             request_id = request_id.as_deref(),
             owner_kind = self.staging.owner.kind(),
+            purpose = ?self.staging.purpose,
             owner_id = %self.staging.owner.id(),
             source_ram_payload_bytes = self.ram_bytes,
             source_ram_payload_bytes_known = self.ram_bytes.is_some(),
