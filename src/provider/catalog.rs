@@ -417,15 +417,13 @@ pub struct ProviderType {
 pub struct ProviderCatalog {
     pub(super) types: Arc<Vec<ProviderType>>,
     pub(super) builtin_managed_oauth: Arc<Vec<BuiltinManagedOAuthRegistration>>,
-    signed_refresh: Arc<
-        std::collections::BTreeMap<
-            (String, String),
-            (
-                String,
-                crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe,
-            ),
-        >,
-    >,
+    signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
+}
+
+#[derive(Clone)]
+struct SignedRefreshRecipe {
+    package_digest: String,
+    recipe: crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe,
 }
 
 #[derive(Clone)]
@@ -1213,7 +1211,13 @@ impl ProviderCatalog {
                 }
                 let key = (manifest.id.clone(), recipe.id.clone());
                 if Arc::make_mut(&mut self.signed_refresh)
-                    .insert(key, (provenance.digest.clone(), recipe))
+                    .insert(
+                        key,
+                        SignedRefreshRecipe {
+                            package_digest: provenance.digest.clone(),
+                            recipe,
+                        },
+                    )
                     .is_some()
                 {
                     return Err(AppError::BadRequest(
@@ -1234,9 +1238,9 @@ impl ProviderCatalog {
         let entry = self
             .signed_refresh
             .get(&(binding.package_id.clone(), binding.recipe_id.clone()));
-        let Some((_, recipe)) = entry.filter(|(digest, recipe)| {
-            *digest == binding.package_digest
-                && recipe.provider_id == provider_driver
+        let Some(entry) = entry.filter(|entry| {
+            entry.package_digest == binding.package_digest
+                && entry.recipe.provider_id == provider_driver
                 && binding.account_id == account_id
         }) else {
             return Err(AppError::Conflict(
@@ -1244,7 +1248,7 @@ impl ProviderCatalog {
             ));
         };
         Ok(ResolvedManagedOAuthAdapter {
-            backend: ManagedOAuthAdapterBackend::SignedForm(recipe.clone()),
+            backend: ManagedOAuthAdapterBackend::SignedForm(entry.recipe.clone()),
         })
     }
 
