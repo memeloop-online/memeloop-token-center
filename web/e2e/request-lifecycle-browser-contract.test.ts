@@ -344,11 +344,11 @@ test('request detail follows terminal events and fences late responses after sel
     assert.equal(await drawerClose.evaluate(element => element === document.activeElement), true, 'terminal re-render and updated close callback do not reset drawer focus');
     await page.locator('.drawer .request-compaction').waitFor();
     assert.equal(await first.locator('.request-compaction').count(), 1, 'SSE and detail use the same explicit compaction evidence');
-    await page.locator('.drawer .request-compaction').tap();
-    await page.getByRole('tooltip').filter({ hasText: 'The client explicitly marked this request as context compaction.' }).waitFor();
     const liveHelp = page.locator('[role="tooltip"]').filter({ hasText: 'Live-added background help' });
     await page.waitForFunction(() => [...document.querySelectorAll('[role="tooltip"]')].some(element => element.textContent === 'Live-added background help' && !!element.closest('[inert][aria-hidden="true"]')));
     assert.equal(await page.getByRole('tooltip').filter({ hasText: 'Live-added background help' }).count(), 0, 'a newly mounted background portal is excluded while the drawer is open');
+    await page.locator('.drawer .request-compaction').tap();
+    await page.getByRole('tooltip').filter({ hasText: 'The client explicitly marked this request as context compaction.' }).waitFor();
     await technical.focus();
     await page.keyboard.press('Enter');
     assert.equal(await technical.getAttribute('aria-expanded'), 'true');
@@ -358,11 +358,9 @@ test('request detail follows terminal events and fences late responses after sel
     await page.evaluate(() => { window.requestLifecycleFixture.hold(); window.requestLifecycleFixture.finish(); });
     await page.waitForFunction(() => window.requestLifecycleFixture.held);
     await page.getByRole('button', { name: 'Close', exact: true }).click();
+    await page.locator('#background-help').focus();
     await page.getByRole('tooltip').filter({ hasText: 'Background scope help' }).waitFor();
-    // The live-added tooltip positioned itself while the modal held the scroll
-    // lock, so it only reappears after the next position recompute; revealing
-    // its trigger is the user action that triggers one.
-    await page.getByRole('button', { name: 'Live-added helper', exact: true }).scrollIntoViewIfNeeded();
+    await page.getByRole('button', { name: 'Live-added helper', exact: true }).focus();
     await page.getByRole('tooltip').filter({ hasText: 'Live-added background help' }).waitFor();
     assert.equal(await liveHelp.evaluate(element => !!element.closest('[inert], [aria-hidden="true"]')), false, 'new background portal regains its original accessibility on close');
     assert.deepEqual(await page.locator('#already-inert-background').evaluate(element => ({ inert: element instanceof HTMLElement && element.inert, hidden: element.getAttribute('aria-hidden') })), { inert: true, hidden: 'false' }, 'cleanup restores original attributes, not generic accessibility defaults');

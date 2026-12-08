@@ -94,6 +94,8 @@ window.fetch = async (input) => {
 function Fixture() {
   const [tenant, setTenant] = useState('tenant-a');
   const [revision, setRevision] = useState(0);
+  const [backgroundVisible, setBackgroundVisible] = useState(backgroundHelpVisible);
+  const [liveBackgroundVisible, setLiveBackgroundVisible] = useState(backgroundHelpVisible);
   const [events, setEvents] = useState<ReadonlyMap<string, RequestEvent>>(new Map());
   const [drilldown, setDrilldown] = useState<{ ast: TypedFilterAst; revision: number }>();
   window.requestLifecycleFixture = {
@@ -157,7 +159,7 @@ function Fixture() {
   useLayoutEffect(() => {
     window.requestLifecycleFixture.scopeCommits.push({ scope: tenant, drawers: document.querySelectorAll('.drawer').length });
   }, [tenant]);
-  return <div data-request-fixture-scope={tenant} data-request-fixture-revision={revision} data-request-fixture-event-kind={events.get(base.request_id)?.event_kind} data-request-fixture-completed-at={events.get(base.request_id)?.completed_at}><RequestsPage token="fixture-token" tenant={tenant} liveEvents={events} streamRevision={revision} streamState="live" streamError="" onOpenSessions={() => {}} onOpenSession={() => {}} requestDrilldown={drilldown} requestRefresh={operationalMode ? { intervalMs: 5000, paused: false, onIntervalChange: () => {} } : undefined} /><Tooltip content="Background scope help" visible={backgroundHelpVisible} relationship="description"><button id="background-help">Background helper</button></Tooltip>{revision > 0 && <Tooltip content="Live-added background help" visible={backgroundHelpVisible} relationship="description"><button>Live-added helper</button></Tooltip>}</div>;
+  return <div data-request-fixture-scope={tenant} data-request-fixture-revision={revision} data-request-fixture-event-kind={events.get(base.request_id)?.event_kind} data-request-fixture-completed-at={events.get(base.request_id)?.completed_at}><RequestsPage token="fixture-token" tenant={tenant} liveEvents={events} streamRevision={revision} streamState="live" streamError="" onOpenSessions={() => {}} onOpenSession={() => {}} requestDrilldown={drilldown} requestRefresh={operationalMode ? { intervalMs: 5000, paused: false, onIntervalChange: () => {} } : undefined} /><Tooltip content="Background scope help" visible={backgroundVisible} onVisibleChange={(_, data) => setBackgroundVisible(data.visible)} relationship="description"><button id="background-help">Background helper</button></Tooltip>{revision > 0 && <Tooltip content="Live-added background help" visible={liveBackgroundVisible} onVisibleChange={(_, data) => setLiveBackgroundVisible(data.visible)} relationship="description"><button>Live-added helper</button></Tooltip>}</div>;
 }
 activateOperatorFixtureSession('fixture-token');
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><Fixture /></MtcFluentProvider></I18nProvider>);
