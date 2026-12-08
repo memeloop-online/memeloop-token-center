@@ -49,6 +49,11 @@ pub(in crate::api) async fn create_upstream(
             "this upstream must be connected with its authorization flow".into(),
         ));
     }
+    if state.plugins.image_wire(&driver).is_some() && body.config.get("request_headers").is_some() {
+        return Err(AppError::BadRequest(
+            "configure image request headers through managed authorization".into(),
+        ));
+    }
     validate_upstream_destination(&driver, &body.config, &service, &state).await?;
     credential.validate(unix_millis())?;
     validate_upstream_proxy(&driver, &body.config, &credential, &service, &state, true).await?;
@@ -145,6 +150,9 @@ pub(super) fn validate_provider_config_schema(
     let mut public_config = config.clone();
     if let Some(config) = public_config.as_object_mut() {
         config.remove(crate::db::transport_proxy_management::CONFIG_KEY);
+    }
+    if state.plugins.image_wire(driver).is_some() {
+        crate::provider::configured_request_headers(&public_config)?;
     }
     crate::schema::validate_instance(&provider.config_schema, &public_config)?;
     // Shared by direct creation, OAuth start/ready/reauthorization and account
@@ -652,6 +660,15 @@ pub(in crate::api) async fn update_upstream(
         .get(&driver)
         .ok_or_else(|| AppError::BadRequest("unknown provider driver".into()))?;
     let mut previous_config = current.config.clone();
+    if state.plugins.image_wire(&driver).is_some() && config.get("request_headers").is_some() {
+        require_global_service(&service)?;
+        if oauth_driver.as_deref() != Some(crate::oauth::authorization_code::FLOW) {
+            return Err(AppError::BadRequest(
+                "configure image request headers through managed authorization".into(),
+            ));
+        }
+        crate::provider::configured_request_headers(&config)?;
+    }
     if driver == crate::provider::antigravity::DRIVER {
         crate::provider::antigravity::authorize_config_update(
             &current.config,
