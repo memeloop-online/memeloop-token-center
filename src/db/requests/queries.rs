@@ -258,6 +258,7 @@ impl Database {
         Ok(Some(event))
     }
 
+    #[cfg(test)]
     pub(crate) async fn history_original_event_in_transaction(
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
@@ -574,17 +575,6 @@ impl Database {
         request_id: Uuid,
     ) -> Result<RequestArchiveRefs, AppError> {
         self.source_request_archive_refs_inner(key_id, request_id, true)
-            .await
-    }
-
-    /// Authorized native SQL metadata only. The caller resolves its frozen
-    /// semantic leaf after leaving the source transaction.
-    pub(crate) async fn source_request_archive_refs_unresolved(
-        &self,
-        key_id: Uuid,
-        request_id: Uuid,
-    ) -> Result<RequestArchiveRefs, AppError> {
-        self.source_request_archive_refs_inner(key_id, request_id, false)
             .await
     }
 

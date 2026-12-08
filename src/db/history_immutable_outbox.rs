@@ -385,6 +385,7 @@ pub(super) async fn source_archive_envelope_in_transaction(
     Ok((history_identity, envelope))
 }
 
+#[cfg(test)]
 pub(super) async fn capture_event_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     event_id: &str,
@@ -634,21 +635,6 @@ impl Database {
 
     /// Materialize stable archive metadata after SQL snapshot capture. This
     /// shared path keeps baseline and ordinary delivery byte/hash compatible.
-    pub(crate) async fn history_materialize_envelope(
-        &self,
-        envelope: &Value,
-        identity: crate::request_history::HistoryIdentity,
-        revision: i64,
-    ) -> Result<crate::request_history::HistorySnapshot, crate::request_history::HistoryError> {
-        self.history_materialize_envelope_with_batch(
-            envelope,
-            identity,
-            revision,
-            &mut SummaryBatch::default(),
-        )
-        .await
-    }
-
     pub(crate) async fn history_materialize_envelope_with_batch(
         &self,
         envelope: &Value,

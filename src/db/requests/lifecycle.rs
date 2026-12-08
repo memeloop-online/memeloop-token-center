@@ -511,6 +511,7 @@ impl Database {
             })
     }
 
+    #[cfg(test)]
     pub(crate) async fn publish_proxy_started_event(
         &self,
         identity: ArchiveSpoolIdentity,
@@ -2483,15 +2484,6 @@ pub(crate) async fn claim_request_event_locator(
             "request event id is already owned by a different event locator".into(),
         ))
     }
-}
-
-pub(crate) async fn record_request_started_in_transaction(
-    transaction: &mut Transaction<'_, Any>,
-    request: &NewRequest,
-    now: i64,
-) -> Result<(), AppError> {
-    insert_request_started_record_in_transaction(transaction, request, now).await?;
-    publish_request_started_in_transaction(transaction, request, now).await
 }
 
 pub(crate) async fn publish_request_started_in_transaction(

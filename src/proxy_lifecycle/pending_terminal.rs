@@ -493,6 +493,7 @@ impl Journal {
         Self::create(directory, database, None, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_archive(
         directory: PathBuf,
         database: Database,
