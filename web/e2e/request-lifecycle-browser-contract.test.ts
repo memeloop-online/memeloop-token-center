@@ -576,14 +576,25 @@ test('supplier cause stays shared through list, keyboard tooltip, detail and ter
       assert.equal(await row.locator('.request-outcome').getAttribute('aria-label'), `${label} 402`, 'enriched event preserves the list cause after detail refresh');
       assert.equal((await row.innerText()).split(reason).length - 1, 0);
       assert.equal((await drawer.innerText()).split(reason).length - 1, 1);
+      // Drive the locked Fluent 250ms timers without a wall-clock sleep.
+      await page.clock.install();
       await drawer.locator('.close').focus();
       await drawer.locator('.request-outcome').scrollIntoViewIfNeeded();
       await drawer.locator('.request-outcome').press('Shift+Tab');
       await page.keyboard.press('Tab');
       assert.equal(await drawer.locator('.request-outcome').evaluate(element => element === document.activeElement), true);
+      await page.clock.runFor(250);
+      await tooltip.waitFor();
+      await drawer.locator('.request-outcome').hover();
+      await drawer.locator('.close').hover();
+      await page.clock.runFor(250);
+      assert.equal(await drawer.locator('.request-outcome').evaluate(element => element === document.activeElement), true, 'moving the pointer preserves keyboard focus');
       await tooltip.waitFor();
       for (const part of [`${prefix}: ${reason}`, action]) assert.ok((await tooltip.innerText()).includes(part));
       assert.equal(await page.evaluate(() => window.requestLifecycleFixture.detailCalls), 2, 'status interaction adds no fetch beyond existing terminal refresh');
+      await page.keyboard.press('Escape');
+      await tooltip.waitFor({ state: 'hidden' });
+      assert.equal(await drawer.isVisible(), true, 'Escape dismisses the focused description before the drawer');
       await drawer.getByRole('button', { name: close, exact: true }).click();
       await page.close();
     }

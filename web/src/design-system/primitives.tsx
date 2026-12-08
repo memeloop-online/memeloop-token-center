@@ -14,7 +14,14 @@ export function DetailTooltip({ children, content }: {
   return <Tooltip content={{ children: content, style: { maxWidth: 'min(240px, calc(100vw - 16px))', overflowWrap: 'anywhere' } }}
     positioning={{ overflowBoundary: 'window', flipBoundary: 'window', overflowBoundaryPadding: 8, autoSize: 'width' }}
     relationship="description" withArrow
-    visible={visible} onVisibleChange={(_, data) => setVisible(data.visible)}>
+    visible={visible} onVisibleChange={(event, data) => {
+      // Hover ending must not dismiss a description whose trigger still owns focus.
+      // Blur, Escape and document visibility changes retain Fluent's dismissal.
+      const target = event?.target;
+      const focusedPointerLeave = event?.type === 'pointerleave' && target instanceof HTMLElement
+        && target.contains(target.ownerDocument.activeElement);
+      setVisible(data.visible || focusedPointerLeave);
+    }}>
     {cloneElement(children, {
       onClick: (event) => {
         children.props.onClick?.(event);
