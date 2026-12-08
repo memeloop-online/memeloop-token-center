@@ -148,6 +148,9 @@ pub struct PluginContributions {
     pub group_routing: Option<routing::GroupRoutingContribution>,
     #[serde(default)]
     pub traffic_policy: bool,
+    /// An explicit opt-in to post-auth context without request JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_auth_input: Option<PostAuthInput>,
     /// Runs the same post-auth component hook but explicitly declares that the
     /// package contributes request/model/route rewriting. Keeping this
     /// separate in the manifest lets operators audit installed capabilities;
@@ -172,6 +175,12 @@ pub struct PluginContributions {
     pub background_actions: Option<background_actions::BackgroundActionContribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_shim: Option<WireShimContribution>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostAuthInput {
+    ContextOnly,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1292,11 +1301,25 @@ impl PluginRuntime {
         }) {
             let body = decision.request_json.as_ref().unwrap_or(request_json);
             let mut plugin_context = decision.project_context(&context, body, inherited_model);
-            let request = serde_json::to_string(&TrafficRequest {
-                body,
-                model: &plugin_context.model,
-            })
-            .map_err(|_| AppError::internal("plugin_apply_traffic_with_config_and_memory_1"))?;
+            let context_only = matches!(
+                plugin.manifest.contributions.post_auth_input,
+                Some(PostAuthInput::ContextOnly)
+            );
+            // WIT still takes a string. Context-only policies receive a fixed
+            // valid object without serializing any of the request into it.
+            let request = if context_only {
+                Cow::Borrowed("{}")
+            } else {
+                Cow::Owned(
+                    serde_json::to_string(&TrafficRequest {
+                        body,
+                        model: &plugin_context.model,
+                    })
+                    .map_err(|_| {
+                        AppError::internal("plugin_apply_traffic_with_config_and_memory_1")
+                    })?,
+                )
+            };
             plugin_context.config_json =
                 serde_json::to_string(traffic_configuration(plugin, configurations)).map_err(
                     |_| AppError::internal("plugin_apply_traffic_with_config_and_memory_2"),
@@ -1339,7 +1362,7 @@ impl PluginRuntime {
                 .map_err(|error| plugin_failure(&plugin.manifest.id, error))?;
             let result = bindings
                 .memeloop_token_center_traffic_policy()
-                .call_post_auth(&mut store, &plugin_context, &request)
+                .call_post_auth(&mut store, &plugin_context, request.as_ref())
                 .map_err(|error| plugin_failure(&plugin.manifest.id, error))?
                 .map_err(|error| {
                     plugin_reported_error(&plugin.manifest.id, "traffic-policy", &error)
@@ -1360,11 +1383,22 @@ impl PluginRuntime {
                         validate_plugin_text(account_id, MAX_TRAFFIC_ACCOUNT_ID_BYTES, false)
                             .is_ok()
                     });
-            let validated_request = result
-                .request_json
-                .as_deref()
-                .map(validate_traffic_request_json)
-                .transpose();
+            let validated_request =
+                match (context_only, result.request_json.as_deref()) {
+                    (_, None) => Ok(None),
+                    (true, Some(_)) => Err(invalid_plugin_result(
+                        &plugin.manifest.id,
+                        "context-only traffic policy request JSON",
+                    )),
+                    (false, Some(request)) => validate_traffic_request_json(request)
+                        .map(Some)
+                        .map_err(|_| {
+                            invalid_plugin_result(
+                                &plugin.manifest.id,
+                                "traffic policy request JSON",
+                            )
+                        }),
+                };
             if !result.allow {
                 return Ok(TrafficDecision {
                     allow: false,
@@ -1401,9 +1435,7 @@ impl PluginRuntime {
                     "traffic policy upstream account id",
                 ));
             }
-            if let Some(request) = validated_request.map_err(|_| {
-                invalid_plugin_result(&plugin.manifest.id, "traffic policy request JSON")
-            })? {
+            if let Some(request) = validated_request? {
                 decision.request_json = Some(request);
             }
             if let Some(model) = result.model {
@@ -2324,6 +2356,14 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
     {
         return Err(AppError::BadRequest(format!(
             "plugin {} has an unsupported version or WIT version",
+            manifest.id
+        )));
+    }
+    if manifest.contributions.post_auth_input.is_some()
+        && (!manifest.contributions.traffic_policy || manifest.contributions.request_rewrite)
+    {
+        return Err(AppError::BadRequest(format!(
+            "plugin {} must declare only a traffic policy to use context-only post-auth input",
             manifest.id
         )));
     }

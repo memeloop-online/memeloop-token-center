@@ -310,6 +310,173 @@ async fn traffic_chain_keeps_effective_models_rewrites_and_explicit_denials() {
     }
 }
 
+fn write_context_policy(root: &Path, id: &str, body: &str) {
+    write_policy(root, id, body);
+    let path = root.join(id).join("plugin.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["contributions"]["post_auth_input"] = json!("context_only");
+    fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+fn assert_full_request_wire(expected: &str) -> String {
+    if expected.len() < 128 {
+        return assert_argument(12, expected);
+    }
+    // Exercise a large canonical ABI input without generating megabytes of
+    // WAT. Also inspect the marker and model fields at opposite ends.
+    let mut body = format!(
+        "local.get 13 i32.const {} i32.ne if unreachable end\n",
+        expected.len()
+    );
+    for offset in (0..48).chain(expected.len() - 48..expected.len()) {
+        let byte = expected.as_bytes()[offset];
+        body.push_str(&format!(
+            "local.get 12 i32.load8_u offset={offset} i32.const {byte} i32.ne if unreachable end\n"
+        ));
+    }
+    body
+}
+
+#[tokio::test]
+async fn context_only_passes_two_guest_bytes_and_preserves_the_legacy_chain() {
+    for marker_len in [1, 96 * 1024] {
+        let directory = tempfile::tempdir().unwrap();
+        let plugins = directory.path().join("plugins");
+        fs::create_dir(&plugins).unwrap();
+        let original = json!({"a-private":"marker".repeat(marker_len), "model":"requested-model"});
+        let mut old_wire = original.clone();
+        old_wire["model"] = json!("model-pinned");
+        let rewritten = json!({"input":"legacy-rewrite", "model":"from-old-body"});
+        let mut observed = rewritten.clone();
+        observed["model"] = json!("final-model");
+        let config = json!({"blocked_models":["other-model"]});
+        let config_wire = serde_json::to_string(&config).unwrap();
+        write_context_policy(
+            &plugins,
+            "a-context-only",
+            &(assert_argument(8, "requested-model")
+                + &assert_argument(10, &config_wire)
+                + &assert_argument(12, "{}")
+                + &decision_body(true, Some("model-pinned"), None)),
+        );
+        write_policy_with_memory(
+            &plugins,
+            "b-legacy-rewrite",
+            &(assert_argument(8, "model-pinned")
+                + &assert_full_request_wire(&serde_json::to_string(&old_wire).unwrap())
+                + &decision_body(true, None, Some(&rewritten))),
+            true,
+        );
+        write_context_policy(
+            &plugins,
+            "c-context-only",
+            &(assert_argument(8, "model-pinned")
+                + &assert_argument(12, "{}")
+                + &decision_body(true, Some("final-model"), None)),
+        );
+        write_policy(
+            &plugins,
+            "z-legacy-observer",
+            &(assert_argument(8, "final-model")
+                + &assert_argument(12, &serde_json::to_string(&observed).unwrap())
+                + &decision_body(true, Some("observed-by-legacy"), None)),
+        );
+        let database = Database::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("plugin.db").display()
+        ))
+        .await
+        .unwrap();
+        let runtime = PluginRuntime::load(plugins.to_str(), database).unwrap();
+        let configurations = BTreeMap::from([("a-context-only".into(), config)]);
+        let verify = |decision: TrafficDecision| {
+            assert_decision(&decision, true, Some("observed-by-legacy"), "mixed chain");
+            assert_eq!(decision.request_json.as_ref(), Some(&rewritten));
+        };
+        verify(
+            runtime
+                .apply_traffic_with_config(context(), &original, &configurations)
+                .unwrap(),
+        );
+        #[cfg(feature = "experimental-plugin-revisions")]
+        verify(
+            lifecycle_snapshot(runtime)
+                .apply_traffic_with_config(context(), &original, &configurations)
+                .unwrap(),
+        );
+        assert_eq!(original["model"], "requested-model");
+    }
+}
+
+#[tokio::test]
+async fn context_only_cannot_supply_a_replacement_request_or_undo_denial() {
+    for allow in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let plugins = directory.path().join("plugins");
+        fs::create_dir(&plugins).unwrap();
+        write_context_policy(
+            &plugins,
+            "guard-fixture",
+            &(assert_argument(12, "{}")
+                + &decision_body(allow, None, Some(&json!({"model":"bad-replacement"})))),
+        );
+        let package = plugins.join("guard-fixture");
+        let path = package.join("plugin.json");
+        let manifest = fs::read(&path).unwrap();
+        for (field, value) in [("traffic_policy", false), ("request_rewrite", true)] {
+            let mut invalid: Value = serde_json::from_slice(&manifest).unwrap();
+            invalid["contributions"][field] = json!(value);
+            fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            assert!(memeloop_token_center::plugin::validate_plugin_package(&package).is_err());
+        }
+        fs::write(&path, manifest).unwrap();
+        let database = Database::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("plugin.db").display()
+        ))
+        .await
+        .unwrap();
+        let runtime = PluginRuntime::load(plugins.to_str(), database).unwrap();
+        let original = json!({"model":"requested-model", "input":"kept"});
+        let result = runtime.apply_traffic(context(), &original);
+        if allow {
+            assert!(result.is_err());
+        } else {
+            let denial = result.unwrap();
+            assert!(!denial.allow);
+            assert!(denial.request_json.is_none());
+            assert!(format!("{denial:?}").contains("policy_denied_invalid_metadata"));
+        }
+        #[cfg(feature = "experimental-plugin-revisions")]
+        {
+            use memeloop_token_center::plugin::lifecycle::{
+                PluginGrant, RuntimeRevisions, manifest_digest,
+            };
+            let mut legacy_manifest = runtime.manifests().pop().unwrap();
+            legacy_manifest.contributions.post_auth_input = None;
+            let grant = PluginGrant {
+                version: legacy_manifest.version.clone(),
+                capabilities: legacy_manifest.capabilities.clone(),
+                manifest_digest: manifest_digest(&legacy_manifest).unwrap(),
+                identity: runtime.package_identities()["guard-fixture"].clone(),
+            };
+            assert!(
+                RuntimeRevisions::new(
+                    runtime.clone(),
+                    BTreeMap::from([("guard-fixture".into(), vec![grant])])
+                )
+                .is_err(),
+                "the legacy manifest grant must not approve a changed input mode"
+            );
+            let decision = lifecycle_snapshot(runtime)
+                .apply_traffic_with_config(context(), &original, &BTreeMap::new())
+                .unwrap();
+            assert_eq!(decision.allow, allow);
+            assert!(decision.request_json.is_none());
+        }
+    }
+}
+
 #[tokio::test]
 async fn traffic_request_and_configuration_cross_old_16_and_256_mib_limits() {
     for threshold in [16 * 1024 * 1024, 256 * 1024 * 1024] {

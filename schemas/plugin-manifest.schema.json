@@ -89,8 +89,20 @@
     "contributions": {
       "type": "object",
       "additionalProperties": false,
+      "if": { "required": ["post_auth_input"] },
+      "then": {
+        "required": ["traffic_policy"],
+        "properties": {
+          "traffic_policy": { "const": true },
+          "request_rewrite": { "const": false }
+        }
+      },
       "properties": {
         "traffic_policy": { "type": "boolean", "default": false },
+        "post_auth_input": {
+          "const": "context_only",
+          "description": "Receives the usual post-auth context and a fixed empty JSON object in place of the request. Cannot return replacement request JSON. Omit to retain the complete JSON input."
+        },
         "background_actions": {
           "type": "object", "additionalProperties": false,
           "required": ["interval_seconds"],
