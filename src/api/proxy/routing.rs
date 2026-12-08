@@ -556,9 +556,6 @@ pub(super) async fn send_proxy_route(
     let replayable_codex = route.codex.as_ref().is_some_and(|plan| plan.store_disabled);
     loop {
         let mut result = if let Some(plan) = &route.codex {
-            let inspect_preexecution = route.upstream_stream
-                && replayable_codex
-                && recovery.can_claim(within_attempt_budget);
             codex::send_proxy_route(
                 state,
                 headers,
@@ -569,7 +566,6 @@ pub(super) async fn send_proxy_route(
                 attempt,
                 recovery,
                 within_attempt_budget,
-                inspect_preexecution,
             )
             .await?
         } else {

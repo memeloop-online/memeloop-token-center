@@ -108,16 +108,19 @@ async fn codex_sse_quota_after_output_keeps_unknown_consumption_without_replay()
 }
 
 #[tokio::test]
-async fn codex_one_candidate_retries_an_explicit_preexecution_rejection_once() {
+async fn codex_retries_explicit_http_and_inspected_stream_rejections_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     for streamed_rejection in [false, true] {
         let fixture = codex_route_fixture(if streamed_rejection {
-            "one-candidate-stream-temporary"
+            "inspected-stream-temporary"
         } else {
             "one-candidate-http-temporary"
         })
         .await;
+        if streamed_rejection {
+            add_codex_standby_route(&fixture, "codex-sse-retry-standby", "account-456").await;
+        }
         let upstream = MockServer::start().await;
         let calls = AtomicUsize::new(0);
         Mock::given(method("POST"))
