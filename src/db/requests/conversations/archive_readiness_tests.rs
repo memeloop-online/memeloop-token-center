@@ -3900,6 +3900,9 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
             crate::request_history::migration::drain(db, &clickhouse, 16)
                 .await
                 .unwrap();
+            db.recover_semantic_raw_retirement().await.unwrap();
+            assert!(db.historical_staging_retirement_held(lease.key).await.unwrap());
+            assert_eq!(archive.get(&old).await.unwrap(), bytes);
             let source = db
                 .clone()
                 .with_auxiliary_pool_max_connections(1)
@@ -3910,37 +3913,68 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
                 .await
                 .unwrap();
             let epoch = baseline.receipt["epoch"].as_i64().unwrap();
-            while baseline
-                .verify_next_page(db, &clickhouse, &clickhouse, 16)
-                .await
-                .unwrap()
-                != 0
-            {}
-            baseline
-                .verify_surface_parity(db, &clickhouse)
-                .await
+            assert!(baseline.verify_next_page(db, &clickhouse, &clickhouse, 16)
+                .await.unwrap() > 0);
+            let authority_stage: (String, i64) = sqlx::query_as(
+                "SELECT r.status, CAST(CASE WHEN a.baseline_owner IS NULL AND a.baseline_epoch IS NULL THEN 1 ELSE 0 END AS BIGINT) FROM request_history_baseline_runs r JOIN request_history_activation a ON a.id=1 WHERE r.owner=$1 AND r.epoch=$2",
+            )
+            .bind(owner.to_string())
+            .bind(epoch)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(authority_stage, ("active".into(), 1));
+            let correct_target = serde_json::to_value(clickhouse.target_identity().await.unwrap())
                 .unwrap();
-            baseline.finish(db).await.unwrap();
-            db.history_resume_delivery(owner, epoch).await.unwrap();
-            source.close().await;
+            let mut wrong_target = correct_target.clone();
+            wrong_target["authority"] = serde_json::json!(Uuid::now_v7());
+            let set_target = "UPDATE request_history_baseline_runs SET target_identity=$1 WHERE owner=$2 AND epoch=$3";
+            assert_eq!(sqlx::query(set_target).bind(wrong_target.to_string())
+                .bind(owner.to_string()).bind(epoch).execute(&db.pool).await.unwrap().rows_affected(), 1);
+            db.recover_semantic_raw_retirement().await.unwrap();
+            assert!(db.historical_staging_retirement_held(lease.key).await.unwrap());
+            assert_eq!(archive.get(&old).await.unwrap(), bytes);
+            assert_eq!(sqlx::query(set_target).bind(correct_target.to_string())
+                .bind(owner.to_string()).bind(epoch).execute(&db.pool).await.unwrap().rows_affected(), 1);
             assert_eq!(
-                crate::request_history::migration::verify(db, &clickhouse)
-                    .await
-                    .unwrap()["cutover_ready"],
-                true
+                sqlx::query_scalar::<_, String>("SELECT mode FROM request_history_state WHERE id=1")
+                    .fetch_one(&db.pool).await.unwrap(),
+                "shadow"
             );
-            db.history_switch_watermark(&clickhouse).await.unwrap();
             let history_head: (i64, Option<i64>, Option<String>) = sqlx::query_as(
                 "SELECT head_revision, acknowledged_revision, acknowledged_hash FROM request_history_identities WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3",
             ).bind(request.to_string()).bind(tenant.to_string()).bind(fixture.key.key_id.to_string())
                 .fetch_one(&db.pool).await.expect("real delivery must create the exact native history head");
             assert_eq!(history_head.1, Some(history_head.0), "real delivery must acknowledge the current native revision");
             assert!(history_head.2.is_some(), "current native acknowledgement must carry its immutable digest");
+            let set_ack = "UPDATE request_history_identities SET acknowledged_revision=$1,acknowledged_hash=$2 WHERE source='native' AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND head_revision=$6";
+            for (revision, hash) in [(None, None), (history_head.1, history_head.2.as_deref())] {
+                assert_eq!(sqlx::query(set_ack).bind(revision).bind(hash)
+                    .bind(request.to_string()).bind(tenant.to_string()).bind(fixture.key.key_id.to_string())
+                    .bind(history_head.0).execute(&db.pool).await.unwrap().rows_affected(), 1);
+                if revision.is_none() {
+                    db.recover_semantic_raw_retirement().await.unwrap();
+                    assert!(db.historical_staging_retirement_held(lease.key).await.unwrap());
+                    assert_eq!(archive.get(&old).await.unwrap(), bytes);
+                }
+            }
             db.recover_semantic_raw_retirement().await.unwrap();
             assert!(
                 !db.historical_staging_retirement_held(lease.key)
                     .await
                     .unwrap()
+            );
+            let receipt: String = sqlx::query_scalar(
+                "SELECT semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id=$1",
+            )
+            .bind(request.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+            assert_eq!(
+                receipt["historical_retirement_ack_v1"]["shadow_target"]["identity"],
+                correct_target
             );
             let reaper = crate::archive_reaper::ArchiveReaper::new(
                 db.clone(),
@@ -3984,6 +4018,19 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
             );
             assert_eq!(archive.get(&initial.object_locator).await.unwrap(), bytes);
             assert_eq!(archive.get(&carrier_locator).await.unwrap(), bytes);
+            while baseline
+                .verify_next_page(db, &clickhouse, &clickhouse, 16)
+                .await
+                .unwrap()
+                != 0
+            {}
+            baseline
+                .verify_surface_parity(db, &clickhouse)
+                .await
+                .unwrap();
+            baseline.finish(db).await.unwrap();
+            db.history_resume_delivery(owner, epoch).await.unwrap();
+            source.close().await;
             fixture.state.db.close().await;
         },
     )
