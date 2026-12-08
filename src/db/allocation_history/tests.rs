@@ -609,14 +609,24 @@ async fn allocation_history_real_services_acceptance() {
     assert_eq!(correction_pending, 0);
     client.append(&[values[0].clone()]).await.unwrap();
     db.history_acknowledge(&[values[0].clone()]).await.unwrap();
+    // The interrupted owner keeps its real lease until expiry. Advance the
+    // fixture clock to that persisted boundary so restart takes over normally.
+    let resume_at: i64 = sqlx::query_scalar(
+        "SELECT lease_until FROM group_allocation_history_state WHERE tenant_id=$1",
+    )
+    .bind(tenant.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(resume_at > now);
     db.close().await;
     let db = Database::connect(isolated.as_str()).await.unwrap();
     for _ in 0..4 {
-        db.refresh_allocation_clickhouse(&client, tenant, now)
+        db.refresh_allocation_clickhouse(&client, tenant, resume_at)
             .await
             .unwrap();
     }
-    let result = counts(&db, tenant, &[a.to_string(), b.to_string()], now).await;
+    let result = counts(&db, tenant, &[a.to_string(), b.to_string()], resume_at).await;
     assert_eq!(
         result.get(&a.to_string()),
         Some(&(
