@@ -28,7 +28,10 @@ pub(in crate::db) async fn inspect(
         return Ok(None);
     }
     let last = *versions.last().unwrap();
-    if !(163..=169).contains(&last) && last != 176 {
+    if !POSTGRES_MIGRATIONS
+        .iter()
+        .any(|migration| migration.version == last)
+    {
         return Err(drift("unsupported migration sequence"));
     }
     let expected: Vec<_> = POSTGRES_MIGRATIONS
@@ -116,7 +119,7 @@ pub(in crate::db) async fn inspect(
             }
         }
     }
-    if last == 176 {
+    if last >= 176 {
         let retirement_column = sqlx::query(
             "SELECT format_type(a.atttypid,a.atttypmod) AS typ,a.attnotnull FROM pg_attribute a WHERE a.attrelid=to_regclass('archive_staging_attempts') AND a.attname='historical_retirement' AND NOT a.attisdropped",
         )
