@@ -364,7 +364,13 @@ impl Database {
                         &attempt_id,
                     )?
                     .with_backend_identity(backend.as_deref())?;
-                    if crate::archive_staging::validate_bound_locator(key, &old).is_err() {
+                    if crate::archive_staging::validate_bound_locator(key, &old).is_err()
+                        || crate::archive::CarrierObjectOwner::is_exact_carrier_locator(key, &old)
+                    {
+                        // Carrier callbacks can own this exact object outside
+                        // PG. Keep it on the original owner path rather than
+                        // giving the historical staging transaction authority
+                        // over a key independently releasable by that owner.
                         return Ok(false);
                     }
                     if archive.verified_legacy_source(&old, &effective).await? {

@@ -79,17 +79,21 @@ impl CarrierObjectOwner {
             &self.attempt_id,
         )?
         .with_backend_identity(self.backend_identity.as_deref())?;
-        let prefix = format!("{}/carrier-", key.canonical_prefix());
-        let suffix = self
-            .object_locator
-            .strip_prefix(&prefix)
-            .ok_or_else(invalid)?;
-        let id = uuid::Uuid::parse_str(suffix).map_err(|_| invalid())?;
-        if id.to_string() != suffix {
+        if !Self::is_exact_carrier_locator(key, &self.object_locator) {
             return Err(invalid());
         }
         crate::archive_staging::validate_bound_locator(key, &self.object_locator)?;
         Ok(key)
+    }
+
+    /// Both the carrier release capability and historical binding use this
+    /// same physical discriminator. A carrier-owned object is never an
+    /// authoritative old staging candidate for historical replacement.
+    pub(crate) fn is_exact_carrier_locator(key: ArchiveStagingKey, locator: &str) -> bool {
+        let prefix = format!("{}/carrier-", key.canonical_prefix());
+        locator.strip_prefix(&prefix).is_some_and(|suffix| {
+            uuid::Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix)
+        })
     }
 
     fn path(&self, prefix: &str) -> Result<Path, AppError> {
