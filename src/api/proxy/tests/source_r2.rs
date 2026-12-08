@@ -16,6 +16,12 @@ async fn postgres_source_archive_pool_locked_still_dispatches_and_reaches_eof() 
         .append_pair("options", &format!("-csearch_path={schema}"));
     let directory = tempfile::tempdir().unwrap();
     let mut config = Config::for_test(isolated.to_string());
+    config.database_max_connections = 4;
+    config.database_aux_pool_max_connections = 2;
+    assert_ne!(
+        config.database_max_connections,
+        config.database_aux_pool_max_connections
+    );
     config.responses_request_spool_path = directory.path().join("spool").display().to_string();
     for (protocol, endpoint, response_body) in [
         (
@@ -116,7 +122,11 @@ async fn postgres_source_archive_pool_locked_still_dispatches_and_reaches_eof() 
             .upsert_model_price("source-r2", "USD", Decimal::ONE, Decimal::ONE)
             .await
             .unwrap();
-        let held = state.db.hold_gateway_archive_connection_for_test().await;
+        let held = state.db.hold_gateway_archive_pool_for_test().await;
+        assert_eq!(
+            held.len(),
+            config.database_aux_pool_max_connections as usize
+        );
         let body = if endpoint == "/v1/responses" {
             json!({"model":"source-r2","input":"source R2","max_output_tokens":16,"stream":false})
         } else {

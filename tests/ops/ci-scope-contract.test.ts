@@ -181,7 +181,7 @@ test('the focused plugin UI workflow is manual because mandatory web CI already 
 
   assert.match(pluginWorkflow, /^  workflow_dispatch:/m);
   assert.doesNotMatch(pluginWorkflow, /^  pull_request:/m);
-  assert.match(ciWorkflow, /MTC_REQUIRE_BROWSER=1 npm run test:localization/);
+  assert.match(ciWorkflow, /MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-shard=/);
   const mandatoryContracts = webPackage.scripts?.['test:localization'] ?? '';
   assert.match(mandatoryContracts, /e2e\/\*-contract\.test\.ts/);
   for (const contract of [
@@ -257,6 +257,7 @@ test('publisher admits only successful required jobs and scope-authorized skips'
   for (const condition of [
     "needs.changes.result == 'success'", "needs.memory-binary.result == 'success'",
     "needs.web.result == 'success' || (needs.changes.outputs.web == 'false' && needs.web.result == 'skipped')",
+    "needs.signed-host-contracts.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.signed-host-contracts.result == 'skipped')",
     "needs.rust.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.rust.result == 'skipped')",
     "needs.migration-smoke.result == 'success' || (needs.changes.outputs.migration == 'false' && needs.migration-smoke.result == 'skipped')",
     "needs.memory-acceptance.result == 'success' || (needs.changes.outputs.memory_acceptance == 'false' && needs.memory-acceptance.result == 'skipped')",
@@ -267,10 +268,14 @@ test('publisher admits only successful required jobs and scope-authorized skips'
 test('browser scope controls only presentation contracts and their reports', () => {
   const workflow = readFileSync(join(repository, '.github/workflows/ci.yml'), 'utf8');
   assert.match(workflow, /browser_contracts: \$\{\{ steps\.scope\.outputs\.browser_contracts \}\}/);
-  const web = workflow.slice(workflow.indexOf('\n  web:'), workflow.indexOf('\n  migration-smoke:'));
+  const web = workflow.slice(workflow.indexOf('\n  web-e2e:'), workflow.indexOf('\n  rust:'));
   assert.match(web, /if: needs\.changes\.outputs\.web == 'true'/);
-  assert.match(web, /Run browser-backed web contracts\n        if: needs\.changes\.outputs\.browser_contracts == 'true'/);
-  assert.equal((web.match(/if: always\(\) && needs\.changes\.outputs\.browser_contracts == 'true'/g) ?? []).length, 3);
+  assert.match(web, /shard: \[1, 2, 3\]/);
+  assert.match(web, /--test-concurrency=1 --test-shard=/);
+  assert.match(web, /needs: \[changes, web-e2e, web-browser\]/);
+  assert.match(web, /if: always\(\) && needs\.changes\.outputs\.web == 'true'/);
+  assert.match(web, /test "\$E2E" = success/);
+  assert.match(web, /test "\$BROWSER" = success/);
   assert.match(web, /run: npm run typecheck/);
   assert.match(web, /run: npm run build/);
   assert.match(web, /run: npm run test:e2e/);
