@@ -2,7 +2,25 @@
 use super::*;
 use std::time::Instant;
 
+#[derive(Clone, Copy)]
+pub(super) enum CapturePosition {
+    NextInput,
+    ChunkCredit,
+    Observer,
+}
+
+impl CapturePosition {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NextInput => "next_input",
+            Self::ChunkCredit => "chunk_credit",
+            Self::Observer => "observer",
+        }
+    }
+}
+
 pub(super) struct SpillObservation {
+    pub(super) position: CapturePosition,
     memory: Arc<ProxyMemoryBudget>,
     workspace: Option<Arc<crate::api::proxy::persistence::Persistence>>,
     staging: ArchiveStagingKey,
@@ -33,6 +51,7 @@ impl SpillObservation {
         staging: ArchiveStagingKey,
     ) -> Self {
         Self {
+            position: CapturePosition::NextInput,
             memory,
             workspace,
             staging,
@@ -136,6 +155,7 @@ impl SpillObservation {
             spill_max_await_ms = self.max_await_ms.max(current_await_ms.unwrap_or(0)),
             current_spill_await_ms = current_await_ms,
             last_confirmed_ack_elapsed_ms = self.last_ack_ms,
+            capture_position = self.position.label(),
             capture_elapsed_ms = millis(self.started),
             capture_eof = self.completed,
             "credited capture spill observation"
@@ -145,7 +165,12 @@ impl SpillObservation {
 
 impl Drop for SpillObservation {
     fn drop(&mut self) {
-        if self.began {
+        if self.began
+            || matches!(
+                self.staging.owner,
+                crate::archive_staging::ArchiveStagingOwner::ProxyRequest(_)
+            )
+        {
             self.emit("final");
         }
     }

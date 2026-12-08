@@ -439,6 +439,8 @@ impl BodyCarrier {
         let mut pressure = false;
         futures_util::pin_mut!(input);
         loop {
+            spill_observation.position =
+                super::carrier_spill_observation::CapturePosition::NextInput;
             let next = if let Some(spill) = pending_spill.as_mut() {
                 tokio::select! {
                     result = spill.completed() => {
@@ -469,6 +471,8 @@ impl BodyCarrier {
             let Some(chunk) = next else {
                 break;
             };
+            spill_observation.position =
+                super::carrier_spill_observation::CapturePosition::ChunkCredit;
             let (chunk, credit) = chunk.map_err(|_| AppError::storage("carrier_input_failed"))?;
             if chunk.is_empty() {
                 continue;
@@ -538,7 +542,11 @@ impl BodyCarrier {
                 let part = remaining.split_to(remaining.len().min(64 * 1024));
                 if parent.as_ref().is_some_and(|parent| parent.owns_ram(&part)) {
                     if let Some(observer) = capture_json.as_mut() {
+                        spill_observation.position =
+                            super::carrier_spill_observation::CapturePosition::Observer;
                         observer.observe(LeasedCaptureSegment(part.clone())).await;
+                        spill_observation.position =
+                            super::carrier_spill_observation::CapturePosition::ChunkCredit;
                     }
                     source
                         .segments
@@ -610,7 +618,11 @@ impl BodyCarrier {
                 };
                 let bytes = source.leased_bytes(Bytes::copy_from_slice(&part), lease, retained);
                 if let Some(observer) = capture_json.as_mut() {
+                    spill_observation.position =
+                        super::carrier_spill_observation::CapturePosition::Observer;
                     observer.observe(LeasedCaptureSegment(bytes.clone())).await;
+                    spill_observation.position =
+                        super::carrier_spill_observation::CapturePosition::ChunkCredit;
                 }
                 source
                     .segments
@@ -630,6 +642,8 @@ impl BodyCarrier {
         spill_observation.completed = true;
         source.digest = hash.finalize().to_hex().to_string();
         if let Some(observer) = capture_json {
+            spill_observation.position =
+                super::carrier_spill_observation::CapturePosition::Observer;
             observer.finish(source.length, &source.digest).await;
         }
         source.sealed_reference = match source.segments.as_slice() {
