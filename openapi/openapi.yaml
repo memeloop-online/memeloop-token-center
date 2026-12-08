@@ -1934,11 +1934,11 @@ paths:
     put:
       tags: [Upstream providers]
       operationId: replaceUpstreamProviderConfiguration
-      summary: Edit the display name or replace the configuration of one unified upstream
+      summary: Edit one unified upstream account
       description: |
         Keeps the stable upstream identity, provider driver, authentication method,
         routes, and history. `expected_updated_at` provides optimistic concurrency.
-        Omit `config` to edit only the display name. This requires the current
+        Omit both `config` and `oauth_refresh_binding` to edit only the display name. This requires the current
         `expected_updated_at`, updates only name and revision, and works for expired
         or disconnected accounts without decrypting credentials, validating outbound
         destinations, or triggering OAuth or model synchronization. Explicit null
@@ -1948,6 +1948,13 @@ paths:
         With `config` present, repeating an already-applied identical representation
         is safe; a stale, non-identical representation returns 409. Provider JSON
         Schema and outbound destination policy are revalidated before the write.
+        An unscoped provider operator can set or replace a signed refresh recipe
+        on an existing managed Codex account with `oauth_refresh_binding`. Omit
+        `config` and keep the current name. Both account revision and credential
+        generation must match, even when confirming an existing binding.
+        An already dispatched refresh or a refresh with a pending local result
+        cannot be replaced. The reply contains public account metadata and the
+        selected package reference. No credentials are returned.
       security: [{ serviceBearer: [] }]
       x-required-scope: providers:write
       parameters: [{ $ref: '#/components/parameters/AccountId' }]
@@ -1965,11 +1972,13 @@ paths:
                 oneOf:
                   - $ref: '#/components/schemas/UpstreamProviderNameUpdate'
                   - $ref: '#/components/schemas/UpstreamProvider'
+                  - $ref: '#/components/schemas/OAuthRefreshBindingReceipt'
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '422': { description: JSON does not match the closed request shape. }
     patch:
       tags: [Upstream providers]
       operationId: setUpstreamProviderStatus
@@ -10418,14 +10427,40 @@ components:
       type: object
       additionalProperties: false
       required: [tenant_external_id, name, expected_updated_at]
+      not: { required: [config, oauth_refresh_binding] }
       properties:
         tenant_external_id: { type: string, minLength: 1, maxLength: 200 }
         name: { type: string, minLength: 1, maxLength: 200 }
         config:
           type: object
           additionalProperties: true
-          description: Optional complete provider configuration, validated against the existing driver's JSON Schema when present. Omit for a display-name-only edit; null is invalid. Authentication material is not accepted here.
+          description: Optional complete provider configuration, validated against the existing driver's JSON Schema when present. Null is invalid. Authentication material is not accepted here.
         expected_updated_at: { type: integer, format: int64 }
+        oauth_refresh_binding: { $ref: '#/components/schemas/OAuthRefreshBindingUpdate' }
+    OAuthRefreshBindingUpdate:
+      type: object
+      additionalProperties: false
+      required: [package_id, package_digest, recipe_id, expected_credential_generation]
+      properties:
+        package_id: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
+        package_digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        recipe_id: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
+        expected_credential_generation: { type: integer, format: int64, minimum: 1 }
+    OAuthRefreshBindingReceipt:
+      type: object
+      additionalProperties: false
+      required: [account, oauth_refresh_binding]
+      properties:
+        account: { $ref: '#/components/schemas/UpstreamProvider' }
+        oauth_refresh_binding:
+          type: object
+          additionalProperties: false
+          required: [account_id, package_id, package_digest, recipe_id]
+          properties:
+            account_id: { type: string, format: uuid }
+            package_id: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
+            package_digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+            recipe_id: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
     SetUpstreamProviderStatusRequest:
       type: object
       additionalProperties: false

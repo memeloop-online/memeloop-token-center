@@ -432,7 +432,6 @@ fn validate_provider_config(driver: &str, config: &Value) -> Result<(), AppError
 
 #[derive(serde::Serialize)]
 struct UpstreamAccountReadView {
-    #[serde(flatten)]
     account: crate::provider::UpstreamAccountView,
     #[serde(skip_serializing_if = "Option::is_none")]
     oauth_refresh: Option<crate::oauth::OAuthRefreshStatus>,
@@ -848,7 +847,10 @@ async fn configure_refresh_binding(
         .upstream_account_credential_snapshot(account_id, key)
         .await?;
     let current = snapshot.account;
-    if current.driver != codex_device::PROVIDER_DRIVER || !snapshot.credential_active {
+    if current.driver != codex_device::PROVIDER_DRIVER
+        || !current.can_refresh
+        || !snapshot.credential_active
+    {
         return Err(AppError::Conflict(
             "OAuth refresh binding requires a current native OpenAI Codex credential".into(),
         ));
@@ -1299,23 +1301,33 @@ mod tests {
             proxy_network_scope: Some(crate::network::OutboundScope::Private),
         };
         let database = &state.db;
-        let create = |name: &str, endpoint: &str| {
+        let create = |name: &str, endpoint: &str, managed: bool| {
             let input = CreateUpstreamAccountInput {
                 tenant_external_id: tenant.into(),
                 name: name.into(),
                 driver: codex_device::PROVIDER_DRIVER.into(),
                 config: json!({"base_url": codex_device::BASE_URL}),
                 credential: existing_credential.clone(),
-                oauth_session_id: Some(Uuid::now_v7()),
+                oauth_session_id: managed.then(Uuid::now_v7),
                 oauth_driver: Some(codex_device::OAUTH_DRIVER.into()),
                 oauth_refresh_url: Some(endpoint.into()),
             };
             async move { database.create_upstream_account(input, key).await.unwrap() }
         };
-        let original = create("codex attach fixture", codex_device::TOKEN_ENDPOINT).await;
-        let wrong_audience =
-            create("codex wrong audience", "https://example.invalid/refresh").await;
-        let busy = create("codex already sent", codex_device::TOKEN_ENDPOINT).await;
+        let original = create("codex attach fixture", codex_device::TOKEN_ENDPOINT, true).await;
+        let wrong_audience = create(
+            "codex wrong audience",
+            "https://example.invalid/refresh",
+            true,
+        )
+        .await;
+        let busy = create("codex already sent", codex_device::TOKEN_ENDPOINT, true).await;
+        let no_session = create(
+            "codex without managed session",
+            codex_device::TOKEN_ENDPOINT,
+            false,
+        )
+        .await;
         let scoped = state
             .db
             .create_service_token(
@@ -1367,6 +1379,10 @@ mod tests {
                 wrong_audience.id,
                 body(&wrong_audience, package_id, &package_digest),
             ),
+            (
+                no_session.id,
+                body(&no_session, package_id, &package_digest),
+            ),
         ] {
             assert_eq!(
                 put(control.clone(), bootstrap, id, invalid).await.status(),
@@ -1414,7 +1430,7 @@ mod tests {
             .status(),
             StatusCode::CONFLICT,
         );
-        for account in [&original, &busy, &wrong_audience] {
+        for account in [&original, &busy, &wrong_audience, &no_session] {
             let (view, credential) = state
                 .db
                 .upstream_account_with_credential(account.id, key)
