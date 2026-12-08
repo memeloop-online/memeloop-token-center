@@ -3,7 +3,6 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { decodeTypedFilterAst } from '../src/operator/typedFilterContract.js';
 import { rememberRequestFilterReload } from '../src/operator/requestFilterReload.js';
-import { operatorLoginCycleStorageKey } from '../src/credentialStorage.js';
 
 const builder = await readFile(new URL('../src/operator/TypedFilterBuilder.tsx', import.meta.url), 'utf8');
 const contract = await readFile(new URL('../src/operator/typedFilterContract.ts', import.meta.url), 'utf8');
@@ -16,7 +15,6 @@ test('a failed snapshot write removes the previous applied filter', () => {
   const values = new Map<string, string>();
   let blocked = false;
   Object.defineProperty(globalThis, 'window', { configurable: true, value: {
-    localStorage: { getItem: (key: string) => key === operatorLoginCycleStorageKey ? 'synthetic-cycle' : null },
     sessionStorage: {
       setItem: (key: string, value: string) => { if (blocked) throw new Error('synthetic quota exceeded'); values.set(key, value); },
       removeItem: (key: string) => { values.delete(key); },

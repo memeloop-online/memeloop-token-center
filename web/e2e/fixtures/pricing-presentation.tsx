@@ -1,3 +1,4 @@
+import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import React, { useState } from 'react';
 import { MtcFluentProvider } from '../../src/design-system';
 import { PricingPage } from '../../src/operator/pages/ManagementPages';
@@ -52,6 +53,7 @@ if (workspace) {
     return respond({ error: { code: 'fixture_unexpected_request', message: path } }, 400);
   };
 }
+activateOperatorFixtureSession('fixture-operator');
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider>{tableStates ? <TableStates /> : workspace ? <main style={{ padding: 16 }}>
   <button onClick={() => releaseUsage?.(respond({ models: [{ model: 'active-model', calls: 7, input_tokens: 100, output_tokens: 20 }, { model: 'missing-model', calls: 2, input_tokens: 20, output_tokens: 5 }] }))}>Complete usage</button>
   <button onClick={() => releaseUsage?.(respond({ error: { code: 'unavailable', message: 'Fixture usage unavailable' } }, 503))}>Fail usage</button>

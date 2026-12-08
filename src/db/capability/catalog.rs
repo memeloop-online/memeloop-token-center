@@ -20,6 +20,20 @@ pub(in crate::db) async fn inspect(
         .fetch_all(&mut *c)
         .await?;
     let rows = super::sql_schema_rows(rows)?;
+    let mut canonical_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let version: i64 = row.try_get("version")?;
+        let name: String = row.try_get("name")?;
+        if version == crate::db::migrations::forward_114::VERSION {
+            if !crate::db::migrations::forward_114::is_receipt(version, &name) {
+                return Err(drift("optional migration 114 identity differs"));
+            }
+            crate::db::migrations::forward_114::verify_postgres(c).await?;
+            continue;
+        }
+        canonical_rows.push(row);
+    }
+    let rows = canonical_rows;
     let versions: Vec<i64> = rows
         .iter()
         .map(|r| r.try_get("version"))
@@ -28,7 +42,7 @@ pub(in crate::db) async fn inspect(
         return Ok(None);
     }
     let last = *versions.last().unwrap();
-    if !(163..=169).contains(&last) {
+    if !(163..=172).contains(&last) {
         return Err(drift("unsupported migration sequence"));
     }
     let expected: Vec<_> = POSTGRES_MIGRATIONS
@@ -52,7 +66,10 @@ pub(in crate::db) async fn inspect(
         166 => SchemaTrack::Linear166,
         167 => SchemaTrack::Linear167,
         168 => SchemaTrack::Linear168,
-        _ => SchemaTrack::Linear169,
+        169 => SchemaTrack::Linear169,
+        170 => SchemaTrack::Linear170,
+        171 => SchemaTrack::Linear171,
+        _ => SchemaTrack::Linear172,
     };
     let mut signatures = Vec::new();
     for requirement in permissions::requirements_at(role, last) {
@@ -98,6 +115,9 @@ pub(in crate::db) async fn inspect(
                     "routing.key_pair_signal.v1" => 167,
                     "archive.exact_import_receipt.v1" => 168,
                     "archive.existing_session_anchor.v1" => 169,
+                    "operator.identity_links.v1" => 170,
+                    "operator.browser_sessions.v1" => 171,
+                    "operator.human_grants.v1" => 172,
                     _ => return Err(drift("unknown capability node")),
                 };
             if required {
@@ -182,6 +202,15 @@ pub(in crate::db) async fn inspect(
             if last >= 167 {
                 ids.push("routing.key_pair_signal.v1".to_owned());
             }
+            if last >= 170 {
+                ids.push("operator.identity_links.v1".to_owned());
+            }
+            if last >= 171 {
+                ids.push("operator.browser_sessions.v1".to_owned());
+            }
+            if last >= 172 {
+                ids.push("operator.human_grants.v1".to_owned());
+            }
             ids
         },
         verified_at: crate::db::unix_millis(),
@@ -231,6 +260,13 @@ impl Database {
         if matches!(self.backend, DatabaseBackend::PostgreSql) && report.is_none() {
             return Err(drift(
                 "PostgreSQL startup requires a proven supported schema",
+            ));
+        }
+        if role == CapabilityRole::Control
+            && self.schema_track.get() != Some(&SchemaTrack::Linear172)
+        {
+            return Err(drift(
+                "Control requires verified operator human grants schema 172",
             ));
         }
         Ok(report)
