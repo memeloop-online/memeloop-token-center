@@ -436,6 +436,18 @@ mod tests {
         }
     }
 
+    async fn advance_buffered_retry(id: Uuid, failed_attempts: u32) {
+        // Keep SQLite operations on real time. Only the already scheduled
+        // archive backoff is driven by the test clock.
+        let mut previous_failures = failed_attempts.saturating_sub(1);
+        tokio::time::pause();
+        tokio::time::advance(
+            source_retry_delay(id, &mut previous_failures) + Duration::from_millis(1),
+        )
+        .await;
+        tokio::time::resume();
+    }
+
     async fn buffered_capture_backend_contract(training: bool) {
         let directory = tempfile::tempdir().unwrap();
         let database_url = format!(
@@ -528,6 +540,8 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        let binding_failures = state.persistence.failed.load(Ordering::Relaxed) as u32;
+        advance_buffered_retry(identity.request_id, binding_failures).await;
         let staging_key = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(key) = cleanup.attempts.lock().unwrap().first().copied() {
@@ -555,6 +569,8 @@ mod tests {
         );
         assert!(futures_util::poll!(&mut shutdown).is_pending());
         cleanup.fail.store(false, Ordering::Release);
+        let cleanup_failures = cleanup.attempts.lock().unwrap().len() as u32;
+        advance_buffered_retry(identity.request_id, cleanup_failures).await;
         tokio::time::timeout(Duration::from_secs(5), shutdown)
             .await
             .expect("shutdown waits for the original staging key to be cleaned");
