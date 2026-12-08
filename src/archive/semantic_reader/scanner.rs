@@ -333,7 +333,6 @@ impl<R: BufRead> Scanner<R> {
         let selected = match selection {
             Selection::Parts { start } => ordinal >= *start && ordinal - *start < PAGE,
             Selection::Media { part } | Selection::Content { part, .. } => ordinal == *part,
-            _ => false,
         };
         let mut part = Part {
             part_index: ordinal,

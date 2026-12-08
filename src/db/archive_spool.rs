@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use sqlx::{Any, Row, Transaction, any::AnyRow};
 use uuid::Uuid;
 
-use super::{AppError, Database, DatabaseBackend, allocate_request_event_cursor};
+use super::{AppError, Database, DatabaseBackend};
 #[cfg(test)]
 use crate::archive_staging::ArchiveStagingPurpose;
 use crate::archive_staging::{ArchiveStagingOwner, ArchiveStagingWriteLease};
