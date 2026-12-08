@@ -50,19 +50,24 @@ pub(super) async fn wait_for_financial_events(state: &AppState, key_id: Uuid, ex
     loop {
         let rows = state.db.list_requests(key_id, 10).await.unwrap();
         if rows.len() == expected && rows.iter().all(|row| row.completed_at.is_some()) {
+            state
+                .db
+                .publish_pending_proxy_started_events()
+                .await
+                .expect("publish accepted request events");
             for request_id in state
                 .db
                 .claim_terminal_projection_tasks(owner, 10)
                 .await
                 .expect("claim terminal projections")
             {
-                assert!(
-                    state
-                        .db
-                        .project_claimed_terminal_projection_task(owner, request_id)
-                        .await
-                        .unwrap()
-                );
+                // Deferred events or a busy cursor release the lease for the
+                // next real claim; completion is checked below.
+                state
+                    .db
+                    .project_claimed_terminal_projection_task(owner, request_id)
+                    .await
+                    .unwrap();
             }
             let finished: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM request_events WHERE key_id = $1 AND event_kind = 'finished'",
@@ -71,7 +76,14 @@ pub(super) async fn wait_for_financial_events(state: &AppState, key_id: Uuid, ex
             .fetch_one(&pool)
             .await
             .unwrap();
-            if finished == expected as i64 {
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM terminal_projection_outbox WHERE key_id = $1 AND projected_at IS NULL",
+            )
+            .bind(key_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if finished == expected as i64 && pending == 0 {
                 break;
             }
         }
