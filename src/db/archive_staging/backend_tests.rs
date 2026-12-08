@@ -92,7 +92,7 @@ async fn contract(database_url: &str) {
     assert_eq!(stored.key, lease.key);
     assert_eq!(stored.bound_locator.as_deref(), Some(locator.as_str()));
     sqlx::query("UPDATE archive_staging_attempts SET historical_retirement=$1 WHERE attempt_id=$2")
-        .bind(HISTORICAL_RETIREMENT_PENDING)
+        .bind("unknown-marker-fails-closed")
         .bind(lease.key.attempt_id.to_string())
         .execute(&database.pool)
         .await

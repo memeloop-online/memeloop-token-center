@@ -92,6 +92,8 @@ impl Database {
         request: Uuid,
         publication: &crate::archive::SemanticPublication,
     ) -> Result<bool, AppError> {
+        new_snapshot["historical_retirement_ack_v1"]["old_attempts"] = serde_json::to_value(&holds)
+            .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
         let mut tx = self.begin_write_transaction().await?;
         let row = sqlx::query("SELECT semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id=$1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner,lease_owner)=$2")
             .bind(request.to_string()).bind(owner.to_string()).fetch_optional(&mut *tx).await?;
@@ -270,6 +272,45 @@ impl Database {
         {
             return Ok(false);
         }
+        let markers: Vec<String> = sqlx::query_scalar("SELECT historical_retirement FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND historical_retirement IS NOT NULL ORDER BY attempt_id LIMIT 3")
+            .bind(request)
+            .fetch_all(&self.pool)
+            .await?;
+        if markers.is_empty() || markers.len() > 2 {
+            return Ok(false);
+        }
+        let holds = markers
+            .iter()
+            .map(|marker| {
+                serde_json::from_str::<super::archive_staging::HistoricalStagingHold>(marker)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| AppError::storage("historical_retirement_hold_invalid"))?;
+        let mut purposes = std::collections::BTreeSet::new();
+        for hold in &holds {
+            if !purposes.insert(hold.purpose.as_str())
+                || !matches!(hold.purpose.as_str(), "request" | "response")
+            {
+                return Ok(false);
+            }
+            let key = crate::archive_staging::ArchiveStagingKey::from_database(
+                "proxy_request",
+                request,
+                &hold.purpose,
+                &hold.attempt_id,
+            )?
+            .with_backend_identity(hold.backend_identity.as_deref())?;
+            crate::archive_staging::validate_bound_locator(key, &hold.old_locator)?;
+            if hold.bare
+                && (hold.purpose != "request"
+                    || hold.attempt_id != request
+                    || hold.backend_identity.is_some()
+                    || hold.old_locator
+                        != format!("staging/proxy/{request}/request/{request}/body.json"))
+            {
+                return Ok(false);
+            }
+        }
         new_snapshot["historical_retirement_ack_v1"] = serde_json::to_value(readback)
             .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
         let mut tx = self.begin_write_transaction().await?;
@@ -308,22 +349,29 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         }
-        let released = sqlx::query(
-            "UPDATE archive_staging_attempts SET historical_retirement=NULL, state='cleanup_pending', bound_locator=NULL, next_cleanup_at=$1, updated_at=$1 WHERE owner_id=$2 AND owner_kind='proxy_request' AND purpose IN ('request','response') AND ((state='cleanup_pending' AND attempt_id=$2 AND purpose='request' AND backend_identity IS NULL) OR (state='bound' AND bound_locator IS NOT NULL AND bound_locator NOT IN ($7,$8))) AND historical_retirement=$3 AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL AND EXISTS (SELECT 1 FROM request_records WHERE id=$2 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND request_object=$7 AND response_object=$8)",
-        )
-        .bind(unix_millis())
-        .bind(request)
-        .bind(super::archive_staging::HISTORICAL_RETIREMENT_PENDING)
-        .bind(readback.history.tenant_id.to_string())
-        .bind(readback.history.key_id.to_string())
-        .bind(readback.history.created_at)
-        .bind(&readback.request.object_locator)
-        .bind(&readback.response.object_locator)
-        .execute(&mut *tx)
-        .await?;
-        if !(1..=2).contains(&released.rows_affected()) {
-            tx.rollback().await?;
-            return Ok(false);
+        for (hold, marker) in holds.iter().zip(&markers) {
+            let released = sqlx::query(
+                "UPDATE archive_staging_attempts SET historical_retirement=NULL, state='cleanup_pending', bound_locator=NULL, next_cleanup_at=$1, updated_at=$1 WHERE owner_id=$2 AND owner_kind='proxy_request' AND attempt_id=$9 AND purpose=$10 AND backend_identity IS NOT DISTINCT FROM $11 AND historical_retirement=$3 AND ((state='cleanup_pending' AND $13=1 AND bound_locator IS NULL) OR (state='bound' AND $13=0 AND bound_locator=$12)) AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL AND EXISTS (SELECT 1 FROM request_records WHERE id=$2 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND request_object=$7 AND response_object=$8)",
+            )
+            .bind(unix_millis())
+            .bind(request)
+            .bind(marker)
+            .bind(readback.history.tenant_id.to_string())
+            .bind(readback.history.key_id.to_string())
+            .bind(readback.history.created_at)
+            .bind(&readback.request.object_locator)
+            .bind(&readback.response.object_locator)
+            .bind(&hold.attempt_id)
+            .bind(&hold.purpose)
+            .bind(&hold.backend_identity)
+            .bind(&hold.old_locator)
+            .bind(i64::from(hold.bare))
+            .execute(&mut *tx)
+            .await?;
+            if released.rows_affected() != 1 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
         }
         tx.commit().await?;
         Ok(true)
