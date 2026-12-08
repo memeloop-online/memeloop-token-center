@@ -195,6 +195,20 @@ pub(in crate::api::proxy) async fn classify_stream_quota(
     UpstreamResponse,
     Option<(UpstreamFailureKind, SupplierQuotaEvidence)>,
 ) {
+    let (response, rejection, _) =
+        classify_stream_quota_with_replay(response, limits, memory).await;
+    (response, rejection)
+}
+
+pub(in crate::api::proxy) async fn classify_stream_quota_with_replay(
+    response: UpstreamResponse,
+    limits: crate::provider::SseFramingLimits,
+    memory: &crate::gateway_body::memory::ProxyMemoryBudget,
+) -> (
+    UpstreamResponse,
+    Option<(UpstreamFailureKind, SupplierQuotaEvidence)>,
+    bool,
+) {
     let is_sse = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -209,16 +223,17 @@ pub(in crate::api::proxy) async fn classify_stream_quota(
             .iter()
             .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
     {
-        return (response, None);
+        return (response, None, false);
     }
     let Ok(reservation) = memory.temporary(MAX_BODY * 8) else {
-        return (response, None);
+        return (response, None, false);
     };
     let mut parts = response.into_parts();
     let mut framer = crate::api::sse::BoundedSseFramer::with_limits(limits);
     let mut identity = crate::api::sse::ResponseIdentityGate::default();
     let mut prefix = Vec::new();
     let mut inspected = 0_usize;
+    let mut preexecution_replay = false;
     let rejection = 'read: loop {
         if prefix.len() >= MAX_CHUNKS {
             break None;
@@ -243,6 +258,7 @@ pub(in crate::api::proxy) async fn classify_stream_quota(
         if batch.rejection.is_some() {
             break None;
         }
+        let one_complete_event = batch.events.len() == 1 && framer.is_complete();
         if let Some(event) = batch.events.into_iter().next() {
             let Ok((name, data)) = crate::api::sse::parse_sse_event(&event) else {
                 break 'read None;
@@ -277,9 +293,15 @@ pub(in crate::api::proxy) async fn classify_stream_quota(
                             .get("error")
                             .or_else(|| (event_name == Some("error")).then_some(&value))
                     };
-                    break 'read error
+                    let evidence = error
                         .filter(|error| error.is_object())
                         .and_then(|error| stream_quota_evidence(&parts.headers, error));
+                    preexecution_replay = one_complete_event
+                        && evidence
+                            .as_ref()
+                            .is_some_and(|(_, evidence)| !evidence.exhausted)
+                        && strict_preexecution_stream_error(event_name, &value, error);
+                    break 'read evidence;
                 }
                 _ => break 'read None,
             }
@@ -299,7 +321,39 @@ pub(in crate::api::proxy) async fn classify_stream_quota(
                 .chain(parts.stream),
         ),
     };
-    (response, rejection)
+    (response, rejection, preexecution_replay)
+}
+
+fn strict_preexecution_stream_error(
+    event: Option<&str>,
+    value: &Value,
+    error: Option<&Value>,
+) -> bool {
+    let (Some(root), Some(error)) = (value.as_object(), error.and_then(Value::as_object)) else {
+        return false;
+    };
+    let safe_envelope = match event {
+        Some("error") => root
+            .keys()
+            .all(|key| matches!(key.as_str(), "type" | "error")),
+        Some("response.failed" | "response.error") => {
+            root.keys()
+                .all(|key| matches!(key.as_str(), "type" | "response"))
+                && root
+                    .get("response")
+                    .and_then(Value::as_object)
+                    .is_some_and(|response| {
+                        response
+                            .keys()
+                            .all(|key| matches!(key.as_str(), "error" | "status"))
+                            && response
+                                .get("status")
+                                .is_none_or(|status| status.as_str() == Some("failed"))
+                    })
+        }
+        _ => false,
+    };
+    safe_envelope && machine_temporary_error(error)
 }
 
 fn has_execution_evidence(value: &Value) -> bool {
@@ -394,22 +448,22 @@ pub(in crate::api::proxy) async fn inspect_supplier_quota(
     SupplierQuotaEvidence,
     bool,
 ) {
-    inspect_supplier_rejection(response, false).await
+    inspect_supplier_rejection(response, None).await
 }
 
-pub(in crate::api::proxy) async fn inspect_deepseek_admission(
+pub(in crate::api::proxy) async fn inspect_direct_admission(
     response: UpstreamResponse,
+    require_machine_reason: bool,
 ) -> (
     UpstreamResponse,
     UpstreamFailureKind,
     SupplierQuotaEvidence,
     bool,
 ) {
-    inspect_supplier_rejection(response, true).await
+    inspect_supplier_rejection(response, Some(require_machine_reason)).await
 }
 
-fn direct_deepseek_temporary_rejection(body: &[u8]) -> bool {
-    use crate::supplier_error::SafeReason;
+fn direct_temporary_rejection(body: &[u8], require_machine_reason: bool) -> bool {
     let Ok(value) = crate::api::sse::parse_unique_json(body) else {
         return false;
     };
@@ -423,6 +477,27 @@ fn direct_deepseek_temporary_rejection(body: &[u8]) -> bool {
     else {
         return false;
     };
+    if require_machine_reason {
+        machine_temporary_error(error)
+    } else {
+        structured_temporary_error(error)
+    }
+}
+
+fn machine_temporary_error(error: &serde_json::Map<String, Value>) -> bool {
+    error
+        .get("code")
+        .and_then(Value::as_str)
+        .is_some_and(|value| {
+            value == "rate_limit_error"
+                || crate::supplier_error::SafeReason::from_supplier(Some(value), None)
+                    == Some(crate::supplier_error::SafeReason::RateLimited)
+        })
+        && structured_temporary_error(error)
+}
+
+fn structured_temporary_error(error: &serde_json::Map<String, Value>) -> bool {
+    use crate::supplier_error::SafeReason;
     if error
         .keys()
         .any(|key| !matches!(key.as_str(), "code" | "type" | "message" | "param"))
@@ -481,7 +556,7 @@ fn direct_deepseek_temporary_rejection(body: &[u8]) -> bool {
 
 async fn inspect_supplier_rejection(
     response: UpstreamResponse,
-    direct_deepseek: bool,
+    direct: Option<bool>,
 ) -> (
     UpstreamResponse,
     UpstreamFailureKind,
@@ -497,7 +572,7 @@ async fn inspect_supplier_rejection(
     }
     let mut parts = response.into_parts();
     let forbidden = parts.status == StatusCode::FORBIDDEN;
-    let deepseek429 = direct_deepseek && parts.status == StatusCode::TOO_MANY_REQUESTS;
+    let direct_429 = direct.is_some() && parts.status == StatusCode::TOO_MANY_REQUESTS;
     if forbidden
         && (upstream_error::rejection_content_class(&parts.headers) != "json"
             || parts
@@ -564,7 +639,7 @@ async fn inspect_supplier_rejection(
             .content_length
             .is_none_or(|length| length == body.len() as u64)
         && concurrency_rejected_before_execution(&body);
-    let deepseek_rejected = deepseek429
+    let direct_rejected = direct_429
         && complete
         && !evidence.exhausted
         && upstream_error::rejection_content_class(&parts.headers) == "json"
@@ -576,7 +651,7 @@ async fn inspect_supplier_rejection(
         && parts
             .content_length
             .is_none_or(|length| length == body.len() as u64)
-        && direct_deepseek_temporary_rejection(&body);
+        && direct_temporary_rejection(&body, direct.unwrap_or(false));
     let kind = if forbidden && !evidence.exhausted && !concurrency_rejected {
         UpstreamFailureKind::Authentication
     } else {
@@ -593,7 +668,7 @@ async fn inspect_supplier_rejection(
         response,
         kind,
         evidence,
-        concurrency_rejected || deepseek_rejected,
+        concurrency_rejected || direct_rejected,
     )
 }
 
@@ -679,6 +754,66 @@ mod tests {
         let (response, kind, _) = classify_supplier_quota(response).await;
         assert_eq!(kind, UpstreamFailureKind::Authentication);
         assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
+    }
+
+    #[tokio::test]
+    async fn stream_replay_proof_leaves_broader_quota_classification_intact() {
+        for (body, replay) in [
+            (
+                "data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\"}}\n\n",
+                true,
+            ),
+            (
+                "data: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_exceeded\"}}\n\n",
+                false,
+            ),
+            (
+                "data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\"},\"accepted\":true}\n\n",
+                false,
+            ),
+            (
+                "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"in_progress\",\"error\":{\"code\":\"rate_limit_exceeded\"}}}\n\n",
+                false,
+            ),
+            (
+                "data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\"}}\n\ndata: {\"type\":\"response.created\"}\n\n",
+                false,
+            ),
+            (
+                "data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\"}}\n\ndata:",
+                false,
+            ),
+            (
+                "data: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"retry after plan window\"}}\n\n",
+                false,
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            let exact = Bytes::from_static(body.as_bytes());
+            let response = UpstreamResponse::Prefetched {
+                status: StatusCode::OK,
+                headers,
+                version: http::Version::HTTP_2,
+                content_length: Some(exact.len() as u64),
+                stream: Box::pin(stream::iter([Ok(exact.clone())])),
+            };
+            let (reconstructed, quota, can_replay) = classify_stream_quota_with_replay(
+                response,
+                crate::provider::SseFramingLimits::default(),
+                &crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024),
+            )
+            .await;
+            assert!(quota.is_some(), "{body}");
+            assert_eq!(can_replay, replay, "{body}");
+            assert_eq!(
+                reconstructed.bytes_stream().collect::<Vec<_>>().await,
+                [Ok(exact)]
+            );
+        }
     }
 
     #[tokio::test]
@@ -1259,8 +1394,9 @@ mod direct_deepseek_proof_tests {
             serde_json::json!({"message":"Rate limit exceeded"}),
             serde_json::json!({"message":"Too many requests","type":"rate_limit_error","param":null,"code":null}),
         ] {
-            assert!(direct_deepseek_temporary_rejection(
-                &serde_json::to_vec(&serde_json::json!({"error":error})).unwrap()
+            assert!(direct_temporary_rejection(
+                &serde_json::to_vec(&serde_json::json!({"error":error})).unwrap(),
+                false
             ));
         }
         for value in [
@@ -1272,20 +1408,23 @@ mod direct_deepseek_proof_tests {
             serde_json::json!({"error":{"code":"rate_limit_exceeded"},"id":"accepted"}),
             serde_json::json!({"error":{"code":"rate_limit_exceeded"},"output":["partial"]}),
         ] {
-            assert!(!direct_deepseek_temporary_rejection(
-                &serde_json::to_vec(&value).unwrap()
+            assert!(!direct_temporary_rejection(
+                &serde_json::to_vec(&value).unwrap(),
+                false
             ));
         }
-        assert!(!direct_deepseek_temporary_rejection(
-            br#"{"error":{"code":"rate_limit_exceeded"},"error":{"code":"rate_limit_exceeded"}}"#
+        assert!(!direct_temporary_rejection(
+            br#"{"error":{"code":"rate_limit_exceeded"},"error":{"code":"rate_limit_exceeded"}}"#,
+            false
         ));
         for error in [
             serde_json::json!({"type":"ModelAccountTpmRateLimitExceeded"}),
             serde_json::json!({"type":"rate_limit_error","message":"Insufficient Balance"}),
             serde_json::json!({"type":"rate_limit_error","message":"request already accepted"}),
         ] {
-            assert!(!direct_deepseek_temporary_rejection(
-                &serde_json::to_vec(&serde_json::json!({"error":error})).unwrap()
+            assert!(!direct_temporary_rejection(
+                &serde_json::to_vec(&serde_json::json!({"error":error})).unwrap(),
+                false
             ));
         }
     }

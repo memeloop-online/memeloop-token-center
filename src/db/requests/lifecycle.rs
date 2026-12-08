@@ -6,7 +6,7 @@ use super::conversations::{
 };
 use super::settlement::{
     reserve_metered_usage_with_id_in_transaction, resize_usage_reservation_in_transaction,
-    settle_metered_usage_in_transaction,
+    settle_metered_usage_with_stats_gate_held, settle_token_usage_with_stats_gate_held,
 };
 use crate::archive_staging::{
     ArchiveStagingOwner, ArchiveStagingPurpose, ArchiveStagingWriteLease,
@@ -349,7 +349,15 @@ struct MeteredRequestUsage<'a> {
 }
 
 #[derive(Default)]
+enum TerminalStatsGate {
+    #[default]
+    Acquire,
+    AlreadyHeld,
+}
+
+#[derive(Default)]
 struct TerminalMetadata {
+    stats_gate: TerminalStatsGate,
     started_marker: bool,
     cause: Option<crate::model::RequestTerminalCause>,
     cache_coverage: Option<crate::model::CacheUsageCoverage>,
@@ -2248,7 +2256,7 @@ impl Database {
                     )
                     .await?
                 } else if let Some(trusted_metered) = trusted_metered.as_ref() {
-                    settle_metered_usage_in_transaction(
+                    settle_metered_usage_with_stats_gate_held(
                         &mut transaction,
                         trusted_metered,
                         metered.map(|input| input.billed_units).unwrap_or_default(),
@@ -2256,7 +2264,7 @@ impl Database {
                     )
                     .await?
                 } else {
-                    settle_token_usage_in_transaction(
+                    settle_token_usage_with_stats_gate_held(
                         &mut transaction,
                         &trusted_reservation,
                         &usage,
@@ -2313,6 +2321,13 @@ impl Database {
                     billing_unit: &reservation.billing_unit,
                 }),
             TerminalMetadata {
+                // The non-deferred transaction joined the writer cohort before
+                // taking its private request and financial locks above.
+                stats_gate: if defer_projection {
+                    TerminalStatsGate::Acquire
+                } else {
+                    TerminalStatsGate::AlreadyHeld
+                },
                 started_marker: !self.legacy163_mode()?,
                 cause: input.terminal_cause,
                 cache_coverage: usage.cache_coverage.filter(|coverage| {
@@ -2930,6 +2945,7 @@ pub(super) async fn record_early_terminal_in_transaction(
         Some(crate::model::RequestUsageBasis::NotObserved),
         None,
         TerminalMetadata {
+            stats_gate: TerminalStatsGate::Acquire,
             started_marker: false,
             cause: Some(crate::model::RequestTerminalCause::GatewayPreAdmission),
             cache_coverage: None,
@@ -2948,11 +2964,12 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
     metadata: TerminalMetadata,
 ) -> Result<bool, AppError> {
     let TerminalMetadata {
+        stats_gate,
         started_marker,
         cause: terminal_cause,
         cache_coverage,
     } = metadata;
-    if project_aggregates.is_some() {
+    if project_aggregates.is_some() && matches!(stats_gate, TerminalStatsGate::Acquire) {
         lock_request_stats_projection_writer_in_transaction(tx).await?;
     }
     let request_id = request.request_id.to_string();
@@ -3048,7 +3065,12 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
         .bind(&request_id)
         .execute(&mut **tx)
         .await?;
-        add_request_fact_to_session_projection_in_transaction(tx, &request_id, 1).await?;
+        super::super::session_projection::add_request_fact_to_session_projection_with_stats_gate_held(
+            tx,
+            &request_id,
+            1,
+        )
+        .await?;
         for statement in [
             request_analysis_sql!("usage_analysis_hourly", "hour_bucket", "3600000"),
             request_analysis_sql!("usage_analysis_daily", "day_bucket", "86400000"),
