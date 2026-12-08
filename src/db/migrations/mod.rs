@@ -902,12 +902,19 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../../../migrations/sqlite/0168_exact_import_receipt.sql"),
     },
     EXISTING_SESSION_ANCHOR,
+    HISTORICAL_STAGING_RETIREMENT,
 ];
 
 const EXISTING_SESSION_ANCHOR: Migration = Migration {
     version: 169,
     name: "existing_session_archive_anchor",
     sql: include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql"),
+};
+
+const HISTORICAL_STAGING_RETIREMENT: Migration = Migration {
+    version: 176,
+    name: "historical_staging_retirement",
+    sql: include_str!("../../../migrations/common/0176_historical_staging_retirement.sql"),
 };
 
 pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
@@ -1772,6 +1779,7 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../../../migrations/postgres/0168_exact_import_receipt.sql"),
     },
     EXISTING_SESSION_ANCHOR,
+    HISTORICAL_STAGING_RETIREMENT,
 ];
 
 pub(super) async fn validate_started_capability(

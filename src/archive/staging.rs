@@ -15,7 +15,10 @@ use crate::{archive_staging::ArchiveStagingKey, error::AppError};
 pub trait ArchiveStagingObjectStore: Send + Sync {
     /// Resume only durably released carrier objects. Active receipts are not
     /// permission to delete a body or a shared CAS object.
-    async fn reap_released_carrier_objects(&self) -> Result<u64, AppError> {
+    async fn reap_released_carrier_objects(
+        &self,
+        _database: &crate::db::Database,
+    ) -> Result<u64, AppError> {
         Ok(0)
     }
 
@@ -139,8 +142,11 @@ impl ArchiveStore {
 
 #[async_trait::async_trait]
 impl ArchiveStagingObjectStore for ArchiveStore {
-    async fn reap_released_carrier_objects(&self) -> Result<u64, AppError> {
-        ArchiveStore::reap_released_carrier_objects(self).await
+    async fn reap_released_carrier_objects(
+        &self,
+        database: &crate::db::Database,
+    ) -> Result<u64, AppError> {
+        ArchiveStore::reap_released_carrier_objects(self, Some(database)).await
     }
 
     async fn delete_archive_staging_segment(&self, key: ArchiveStagingKey) -> Result<(), AppError> {

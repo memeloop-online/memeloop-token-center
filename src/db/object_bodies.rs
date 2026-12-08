@@ -410,24 +410,47 @@ impl Database {
                 return Ok(false);
             }
         }
+        if owner.is_some() && side == "request" {
+            // The old bare staging layout predates qualified bucket locators.
+            // Keep the exact pending attempt out of the reaper before changing
+            // the authoritative pointer; an active cleanup lease wins this race.
+            let bare = format!("staging/proxy/{request_id}/request/{request_id}/body.json");
+            let current: Option<String> = sqlx::query_scalar(
+                "SELECT r.request_object FROM request_record_locators l JOIN request_records r ON r.id=l.id AND r.created_at=l.created_at AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id WHERE l.id=$1 AND l.tenant_id=$2",
+            )
+            .bind(request_id.to_string())
+            .bind(tenant_id.to_string())
+            .fetch_optional(&mut *transaction)
+            .await?
+            .flatten();
+            if current.as_deref() == Some(bare.as_str()) {
+                let held = sqlx::query(
+                    "UPDATE archive_staging_attempts SET historical_retirement=$1, empty_observed_at=NULL WHERE attempt_id=$2 AND owner_id=$2 AND owner_kind='proxy_request' AND purpose='request' AND backend_identity IS NULL AND state='cleanup_pending' AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL",
+                )
+                .bind(super::archive_staging::HISTORICAL_RETIREMENT_PENDING)
+                .bind(request_id.to_string())
+                .execute(&mut *transaction)
+                .await?;
+                if held.rows_affected() != 1 {
+                    transaction.rollback().await?;
+                    return Ok(false);
+                }
+            }
+        }
         if let Some(proof) = legacy.as_ref() {
-            let sql = match self.backend {
-                DatabaseBackend::PostgreSql => {
-                    "SELECT attempt_id FROM archive_staging_attempts WHERE attempt_id=$1 AND owner_kind='proxy_request' AND owner_id=$2 AND purpose=$3 AND bound_locator=$4 AND state='bound' AND updated_at=$5 AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL FOR UPDATE"
-                }
-                DatabaseBackend::Sqlite => {
-                    "SELECT attempt_id FROM archive_staging_attempts WHERE attempt_id=$1 AND owner_kind='proxy_request' AND owner_id=$2 AND purpose=$3 AND bound_locator=$4 AND state='bound' AND updated_at=$5 AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL"
-                }
-            };
-            if sqlx::query(sql)
+            // Hold the exact typed attempt under the same transaction and
+            // lease fence as the pointer swap. The generic release operation
+            // cannot move a held bound attempt into cleanup.
+            if sqlx::query("UPDATE archive_staging_attempts SET historical_retirement=$1 WHERE attempt_id=$2 AND owner_kind='proxy_request' AND owner_id=$3 AND purpose=$4 AND bound_locator=$5 AND state='bound' AND updated_at=$6 AND historical_retirement IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL")
+                .bind(super::archive_staging::HISTORICAL_RETIREMENT_PENDING)
                 .bind(&proof.attempt_id)
                 .bind(request_id.to_string())
                 .bind(side)
                 .bind(&proof.old_locator)
                 .bind(proof.updated_at)
-                .fetch_optional(&mut *transaction)
+                .execute(&mut *transaction)
                 .await?
-                .is_none()
+                .rows_affected() != 1
             {
                 transaction.rollback().await?;
                 return Ok(false);

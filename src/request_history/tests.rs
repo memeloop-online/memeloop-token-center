@@ -184,6 +184,40 @@ async fn baseline_page_reads_use_two_http_calls_and_validate_identity_hash() {
     assert!(client.baseline_snapshots(&ids).await.is_err());
     *reply.lock().unwrap() = one;
     assert!(client.baseline_snapshots(&ids[1..]).await.is_err());
+    assert!(
+        client
+            .read_retirement_statistics(&ids[0], 7, &canonical_hash(&rows[0]).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut native = rows[0].clone();
+    native.identity.source = "native".into();
+    native.statistics = Some(HistoryStatistics {
+        status: "success".into(),
+        input_tokens: 3,
+        output_tokens: 2,
+        cache_known_read_tokens: None,
+        cache_known_input_tokens: None,
+        cost_micros: Some(5),
+        currency: Some("USD".into()),
+    });
+    *reply.lock().unwrap() = stored(&native, &native).to_string();
+    let hash = canonical_hash(&native).unwrap();
+    assert!(
+        client
+            .read_retirement_statistics(&native.identity, 6, &hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        client
+            .read_retirement_statistics(&native.identity, 7, &hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let mut bad = stored(&rows[0], &rows[0]);
     bad["snapshot_hash"] = json!("bad");
     *reply.lock().unwrap() = bad.to_string();
