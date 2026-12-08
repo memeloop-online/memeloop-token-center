@@ -99,9 +99,11 @@ mod tests {
     #[tokio::test]
     async fn postgres_early_terminal_is_once_unbilled_and_projected_without_reservation() {
         let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+            assert!(std::env::var_os("CI").is_none(), "CI PostgreSQL required");
             return;
         };
-        let database = Database::connect_with_max(&url, 4).await.unwrap();
+        let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+        let database = Database::connect_with_max(isolated.url(), 4).await.unwrap();
         database.migrate().await.unwrap();
         let tenant = format!("early-terminal-{}", Uuid::now_v7());
         let pepper = b"early terminal synthetic test pepper";
@@ -211,9 +213,13 @@ mod tests {
         .unwrap();
         assert_eq!(before, (0, 1, 1, 0));
         cursor.rollback().await.unwrap();
+        let publisher = database
+            .clone()
+            .with_deferred_request_events(crate::config::DeferredRequestEvents::Off)
+            .unwrap();
         // Consumer readiness is independent of the producer switch: rollback
         // to Off must still drain the accepted durable envelope exactly once.
-        database
+        publisher
             .publish_pending_proxy_started_events()
             .await
             .unwrap();
@@ -221,7 +227,7 @@ mod tests {
             .record_early_request_terminal(&terminal)
             .await
             .unwrap();
-        database
+        publisher
             .publish_pending_proxy_started_events()
             .await
             .unwrap();
@@ -239,5 +245,6 @@ mod tests {
         .unwrap();
         assert_eq!(after, (1, 0, 0, 1, 0));
         database.close().await;
+        isolated.cleanup().await;
     }
 }
