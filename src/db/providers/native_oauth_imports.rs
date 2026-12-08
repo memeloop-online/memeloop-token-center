@@ -281,7 +281,6 @@ impl Database {
                     &mut tx,
                     &tenant_id,
                     &input,
-                    config_json,
                     credential_ciphertext,
                     now,
                     key_material,
@@ -500,8 +499,13 @@ fn validate_existing_kimi_account(
     key_material: &[u8],
 ) -> Result<(), AppError> {
     let account_id: String = row.try_get("id")?;
-    let config: Value = serde_json::from_str(&row.try_get::<String, _>("config_json")?)
+    let mut config: Value = serde_json::from_str(&row.try_get::<String, _>("config_json")?)
         .map_err(|_| AppError::internal("native_oauth_imports_validate_existing_kimi_account_1"))?;
+    // The source approval covers the import configuration, not a separately
+    // managed forwarding package. Leave that pin in the locked account row.
+    if let Some(config) = config.as_object_mut() {
+        config.remove(crate::plugin::provider_forward::CONFIG_KEY);
+    }
     if row.try_get::<i64, _>("ordinal")? != input.ordinal
         || row.try_get::<String, _>("driver")? != crate::oauth::managed::kimi::PROVIDER_DRIVER
         || row.try_get::<String, _>("auth_kind")? != "oauth"
@@ -561,7 +565,6 @@ async fn rotate_native_kimi_credential(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     tenant_id: &str,
     input: &NativeOAuthImportAccountInput,
-    config_json: String,
     credential_ciphertext: String,
     now: i64,
     key_material: &[u8],
@@ -636,9 +639,8 @@ async fn rotate_native_kimi_credential(
     .execute(&mut **tx)
     .await?;
     let account = sqlx::query(
-        "UPDATE upstream_accounts SET config_json = $1, credential_generation = $2, updated_at = $3 WHERE id = $4 AND tenant_id = $5 AND driver = $6 AND auth_kind = 'oauth' AND status = 'active' AND credential_generation = $7 AND updated_at = $8",
+        "UPDATE upstream_accounts SET credential_generation = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4 AND driver = $5 AND auth_kind = 'oauth' AND status = 'active' AND credential_generation = $6 AND updated_at = $7",
     )
-    .bind(config_json)
     .bind(generation)
     .bind(updated_at)
     .bind(&account_id)
@@ -752,8 +754,39 @@ mod tests {
             .unwrap();
         assert_eq!((create_retry.created, create_retry.rotated), (0, 0));
 
+        let pins = [
+            json!({"package_id":"kimi-first", "package_digest":format!("sha256:{}", "a".repeat(64))}),
+            json!({"package_id":"kimi-second", "package_digest":format!("sha256:{}", "b".repeat(64))}),
+        ];
+        let key_name = crate::plugin::provider_forward::CONFIG_KEY;
+        for (account, pin) in created.accounts.iter().zip(&pins) {
+            let mut config = account.config.clone();
+            config[key_name] = pin.clone();
+            db.update_upstream_account(
+                account.id,
+                tenant,
+                crate::db::UpdateUpstreamAccountInput {
+                    name: account.name.clone(),
+                    config,
+                    expected_updated_at: account.updated_at,
+                    expected_credential_generation: None,
+                    credential: None,
+                },
+                key,
+            )
+            .await
+            .unwrap();
+        }
+
         let mut current_inputs = created_inputs;
         bind_current(&mut current_inputs, &created.accounts);
+        let mut forged = current_inputs.clone();
+        forged[0].config[key_name] = pins[1].clone();
+        assert!(matches!(
+            db.import_native_kimi_oauth_cohort(forged, approval(), key)
+                .await,
+            Err(AppError::BadRequest(_))
+        ));
         let replayed = db
             .import_native_kimi_oauth_cohort(current_inputs.clone(), approval(), key)
             .await
@@ -767,11 +800,21 @@ mod tests {
             input.payload_digest = (if index == 0 { 'e' } else { 'f' }).to_string().repeat(64);
             input.credential = credential(&format!("device-{}", index + 1), "rotated");
         }
+        let mut different_device = current_inputs.clone();
+        different_device[1].credential = credential("foreign-device", "rotated");
+        assert!(matches!(
+            db.import_native_kimi_oauth_cohort(different_device, approval(), key)
+                .await,
+            Err(AppError::Conflict(_))
+        ));
         let rotated = db
             .import_native_kimi_oauth_cohort(current_inputs.clone(), approval(), key)
             .await
             .unwrap();
         assert_eq!((rotated.created, rotated.rotated), (0, 2));
+        for (account, pin) in rotated.accounts.iter().zip(&pins) {
+            assert_eq!(&account.config[key_name], pin);
+        }
         assert!(
             rotated
                 .accounts
@@ -783,6 +826,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((rotation_retry.created, rotation_retry.rotated), (0, 0));
+        for (account, pin) in rotation_retry.accounts.iter().zip(&pins) {
+            assert_eq!(&account.config[key_name], pin);
+        }
         assert!(
             rotation_retry
                 .accounts
