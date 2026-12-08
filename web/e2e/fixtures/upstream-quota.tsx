@@ -1,4 +1,3 @@
-import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 import { I18nProvider } from '../../src/i18n';
 import { UpstreamQuota } from '../../src/operator/UpstreamQuotaPanel';
@@ -111,7 +110,6 @@ const states: [string, AccountStatusInput][] = [
   ['revoked', { ...stateAccount, oauth_refresh: { ...renewal, refresh_state: 'reauthorization_required', reauthorization_required: true, access_state: 'revoked' } }],
   ['missing', { ...stateAccount, credential_expires_at: null }],
 ];
-activateOperatorFixtureSession('fixture-only');
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><main className="main"><article className="panel provider-list">
   {recoveryMode && <section aria-label="Kimi">{states.map(([name, account]) => <p key={name} data-account-state={name}>{name} · <ProviderAccountStatus account={account} /></p>)}</section>}
   <div className="account provider-account"><div className="account-main"><b>Quota account</b><UpstreamQuota accountId="quota-account" credentialGeneration={1} tenant="default" token="fixture-only" canRecover={recoveryMode && mode !== 'recover-tenant'} /></div></div>

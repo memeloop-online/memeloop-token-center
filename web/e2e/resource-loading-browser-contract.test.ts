@@ -15,17 +15,19 @@ test('plugin configuration is lazy and isolated while resource reads cancel on t
   const address = server.httpServer?.address();
   assert.ok(address && typeof address !== 'string');
   const browser = await chromium.launch({ headless: true });
-  let releaseAlpha: (() => void) | undefined;
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     const reads: string[] = [];
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
+    let releaseAlpha!: () => void;
     const alphaPending = new Promise<void>((resolve) => { releaseAlpha = resolve; });
-    await page.route('**/internal/v1/fixture/resource?*', async (route) => {
+    let alphaStarted!: () => void;
+    const alphaRequested = new Promise<void>((resolve) => { alphaStarted = resolve; });
+    await page.route('**/fixture/resource?*', async (route) => {
       const tenant = new URL(route.request().url()).searchParams.get('tenant');
-      if (tenant === 'alpha') await alphaPending;
+      if (tenant === 'alpha') { alphaStarted(); await alphaPending; }
       await route.fulfill({ json: { tenant } }).catch(() => { /* The alpha read was explicitly aborted by the tenant change. */ });
     });
     await page.route('**/internal/v1/plugins/*/configuration?*', async (route) => {
@@ -33,11 +35,8 @@ test('plugin configuration is lazy and isolated while resource reads cancel on t
       reads.push(`${url.pathname}:${url.searchParams.get('tenant_external_id')}`);
       await route.fulfill({ json: { source: 'tenant', scope_version: 1, value: { mode: `${url.searchParams.get('tenant_external_id')}-configuration` } } });
     });
-    await Promise.all([
-      page.waitForRequest((request) => new URL(request.url()).pathname === '/internal/v1/fixture/resource'
-        && new URL(request.url()).searchParams.get('tenant') === 'alpha'),
-      page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/resource-loading.html`),
-    ]);
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/resource-loading.html`);
+    await alphaRequested;
     await page.getByText('first', { exact: true }).waitFor();
     assert.equal(reads.length, 0, 'catalog rendering must not fan out configuration requests');
     const first = page.locator('.managed-resource').filter({ has: page.getByText('first', { exact: true }) });
@@ -49,7 +48,7 @@ test('plugin configuration is lazy and isolated while resource reads cancel on t
     await configurationButton.click();
     await configurationButton.click();
     assert.equal(reads.length, 1, 'reopening a loaded editor must reuse its scoped configuration');
-    const alphaAborted = page.waitForEvent('requestfailed', (request) => request.url().includes('/internal/v1/fixture/resource?tenant=alpha'));
+    const alphaAborted = page.waitForEvent('requestfailed', (request) => request.url().includes('/fixture/resource?tenant=alpha'));
     await page.getByRole('button', { name: 'Switch tenant' }).click();
     await alphaAborted;
     await page.locator('output').filter({ hasText: 'beta' }).waitFor();
@@ -57,11 +56,10 @@ test('plugin configuration is lazy and isolated while resource reads cancel on t
     await first.getByRole('button', { name: 'View and edit configuration' }).click();
     await first.getByLabel('Mode').waitFor();
     assert.equal(await first.getByLabel('Mode').inputValue(), 'beta-configuration');
-    releaseAlpha?.();
+    releaseAlpha();
     assert.deepEqual(reads, ['/internal/v1/plugins/first/configuration:alpha', '/internal/v1/plugins/first/configuration:beta']);
     assert.deepEqual(errors, []);
   } finally {
-    releaseAlpha?.();
     await browser.close();
     await server.close();
   }

@@ -1,3 +1,4 @@
+import { isOperatorLoginCycleCurrent } from '../credentialStorage.js';
 import type { TypedFilterAst } from '../types.js';
 import { decodeTypedFilterAst } from './typedFilterContract.js';
 
@@ -32,7 +33,7 @@ export function readRequestFilterReload(): RequestFilterReload | undefined {
 }
 
 export function rememberRequestFilterReload(snapshot: RequestFilterReload) {
-  if (!snapshot.cycle) { clearRequestFilterReload(); return; }
+  if (!isOperatorLoginCycleCurrent(snapshot.cycle)) return;
   if (snapshot.ast.conditions.length === 0) { clearRequestFilterReload(); return; }
   try { window.sessionStorage.setItem(storageKey, JSON.stringify({ v: 1, ...snapshot })); }
   catch { clearRequestFilterReload(); }

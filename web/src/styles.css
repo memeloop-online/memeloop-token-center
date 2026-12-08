@@ -1136,7 +1136,6 @@ button.bucket-heading:not([class*="fui-"]):hover b {
   padding: 12px 14px;
 }
 .console-context div { min-width: 0; }
-.operator-session-display { overflow-wrap: anywhere; }
 .console-context b, .console-context span { display: block; }
 .console-context b { color: #c9eee8; font-size: 13px; }
 .console-context span, .console-context small { color: #72878e; font-size: var(--fontSizeBase200, 12px); line-height: 1.5; }

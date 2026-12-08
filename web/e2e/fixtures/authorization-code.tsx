@@ -1,6 +1,5 @@
-import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
-import { useLayoutEffect, useState } from 'react';
+import { useState } from 'react';
 import { I18nProvider } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system';
 import { AppShell } from '../../src/app/AppShell';
@@ -42,12 +41,10 @@ function Fixture() {
 function ScopedProvidersFixture() {
   const [tenant, setTenant] = useState('fixture-a');
   const [token, setToken] = useState('fixture-token');
-  useLayoutEffect(() => activateOperatorFixtureSession(token), [token]);
   const [writeTenant, setWriteTenant] = useState<string>();
   const content = <><button onClick={() => setTenant(current => current === 'fixture-a' ? 'fixture-b' : 'fixture-a')}>Switch tenant</button><button onClick={() => setToken('next-fixture-token')}>Switch credential</button><button onClick={() => setWriteTenant(current => current ? undefined : 'fixture-b')}>Switch write tenant</button><ProvidersPage token={token} tenant={tenant} writeTenant={writeTenant} /></>;
   return new URLSearchParams(location.search).has('app-shell') ? <AppShell surface="operator" route="providers" onNavigate={() => {}}>{content}</AppShell> : content;
 }
 const params = new URLSearchParams(location.search);
-if (!params.has('scope-controls')) activateOperatorFixtureSession('fixture-token');
 const providersPage = <ProvidersPage token="fixture-token" tenant="fixture-a" />;
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider>{params.has('scope-controls') ? <ScopedProvidersFixture /> : params.has('full-page') ? params.has('app-shell') ? <AppShell surface="operator" route="providers" onNavigate={() => {}}>{providersPage}</AppShell> : providersPage : <Fixture />}</MtcFluentProvider></I18nProvider>);

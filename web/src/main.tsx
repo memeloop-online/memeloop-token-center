@@ -2,7 +2,6 @@ import { lazy, StrictMode, Suspense, useCallback, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AppShell } from './app/AppShell';
 import { useAppLocation } from './app/useAppLocation';
-import { AppBootstrap } from './app/AppBootstrap';
 import { SelfPortal, type SelfPortalRoute } from './self/SelfPortal';
 import type { OperatorRouteKey } from './operator/scope/operatorRoutes';
 import { I18nProvider, useI18n } from './i18n';
@@ -37,7 +36,7 @@ function Application() {
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <I18nProvider>
-      <MtcFluentProvider><AppBootstrap><Application /></AppBootstrap></MtcFluentProvider>
+      <MtcFluentProvider><Application /></MtcFluentProvider>
     </I18nProvider>
   </StrictMode>,
 );

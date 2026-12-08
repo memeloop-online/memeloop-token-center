@@ -334,16 +334,6 @@ impl Database {
                 "PostgreSQL startup requires a proven supported schema",
             ));
         }
-        if role == CapabilityRole::Control
-            && self
-                .schema_track
-                .get()
-                .is_none_or(|track| track.linear_generation() < 172)
-        {
-            return Err(drift(
-                "Control requires verified operator human grants schema 172",
-            ));
-        }
         self.verify_generation_receipt_capture().await?;
         Ok(report)
     }

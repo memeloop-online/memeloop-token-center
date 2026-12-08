@@ -15,6 +15,8 @@ for (const refresh of ['poll', 'manual'] as const) {
     let historyReads = 0;
     let releaseHistory: () => void = () => undefined;
     const historyGate = new Promise<void>(resolve => { releaseHistory = resolve; });
+    let signalSlowRead: () => void = () => undefined;
+    const slowRead = new Promise<void>(resolve => { signalSlowRead = resolve; });
     // Serve real HTTP responses so the browser fetch and independent status/history
     // completion paths are exercised, without replacing application timers.
     const server = await createServer({
@@ -24,7 +26,7 @@ for (const refresh of ['poll', 'manual'] as const) {
         server.middlewares.use((request, response, next) => {
           const path = request.url?.split('?')[0];
           if (!path?.startsWith('/internal/v1/')) { next(); return; }
-          assert.equal(request.headers.authorization, undefined, 'human control reads use the same-origin session without a bearer');
+          assert.equal(request.headers.authorization, 'Bearer operator-test');
           const send = (value: unknown) => {
             response.setHeader('Content-Type', 'application/json');
             response.end(JSON.stringify(value));
@@ -42,6 +44,7 @@ for (const refresh of ['poll', 'manual'] as const) {
             });
             if (read === 1) send(history('installing'));
             else {
+              signalSlowRead();
               void historyGate.then(() => send(history('review')));
             }
           } else if (path === '/internal/v1/plugin-runtime/installer-network') {
@@ -66,7 +69,6 @@ for (const refresh of ['poll', 'manual'] as const) {
       await page.getByRole('button', { name: 'Tasks and version records' }).click();
       await page.getByText('slow-install', { exact: true }).waitFor();
       assert.equal(await page.getByRole('button', { name: 'Approve permissions', exact: true }).count(), 0);
-      const slowRead = page.waitForRequest(request => new URL(request.url()).pathname === '/internal/v1/plugin-runtime/history');
       if (refresh === 'manual') await page.getByRole('button', { name: 'Refresh runtime', exact: true }).click();
       await slowRead;
       // Keep the response pending across two actual 3-second poll intervals.
@@ -104,7 +106,7 @@ test('Operator plugin page installs, explicitly reviews, publishes and rolls bac
   await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
   try {
     await page.route('**/internal/v1/plugins/runtime-access', async route => {
-      assert.equal(route.request().headers().authorization, undefined, 'human control reads use the same-origin session without a bearer');
+      assert.equal(route.request().headers().authorization, 'Bearer operator-test');
       await route.fulfill({ json: { can_view_runtime: true, can_manage_runtime: true } });
     });
     let current = { revision: 1, inventory_id: 'baseline', reason: 'initial' };
@@ -117,7 +119,7 @@ test('Operator plugin page installs, explicitly reviews, publishes and rolls bac
     const writes: { path: string; body: any; key?: string }[] = [];
     await page.route('**/internal/v1/plugin-runtime**', async route => {
       const request = route.request();
-      assert.equal(request.headers().authorization, undefined, 'human control requests use the same-origin session without a bearer');
+      assert.equal(request.headers().authorization, 'Bearer operator-test');
       const path = new URL(request.url()).pathname;
       if (request.method() === 'GET') {
         if (path.endsWith('/history')) {
@@ -294,6 +296,8 @@ for (const scenario of ['saved', 'edited-member', 'tenant-switch', 'missing-memb
     const writes: { path: string; body: any }[] = [];
     let releaseSave: () => void = () => undefined;
     const saveGate = new Promise<void>(resolve => { releaseSave = resolve; });
+    let saved: () => void = () => undefined;
+    const saveStarted = new Promise<void>(resolve => { saved = resolve; });
     try {
       await page.route('**/internal/v1/**', async route => {
         const request = route.request();
@@ -310,6 +314,7 @@ for (const scenario of ['saved', 'edited-member', 'tenant-switch', 'missing-memb
         const body = request.postDataJSON();
         writes.push({ path, body });
         if (path.endsWith('/installer-network')) {
+          saved();
           if (scenario === 'tenant-switch') await saveGate;
           await route.fulfill({ json: body });
         } else if (path.endsWith('/release-resolutions')) {
@@ -329,9 +334,9 @@ for (const scenario of ['saved', 'edited-member', 'tenant-switch', 'missing-memb
       }
       if (scenario === 'edited-member') await page.getByLabel(/^Proxy server/).selectOption('member-b');
       assert.equal(await read.isEnabled(), true);
-      const saveRequest = page.waitForRequest(request => request.method() === 'PUT' && new URL(request.url()).pathname === '/internal/v1/plugin-runtime/installer-network');
       const resolutionResponse = scenario === 'tenant-switch' ? undefined : page.waitForResponse(response => response.url().endsWith('/release-resolutions'));
-      await Promise.all([saveRequest, read.click(), ...(resolutionResponse ? [resolutionResponse] : [])]);
+      await read.click();
+      await saveStarted;
       if (scenario === 'tenant-switch') {
         await page.getByLabel('Fixture tenant').fill('other-tenant');
         releaseSave();
@@ -343,6 +348,7 @@ for (const scenario of ['saved', 'edited-member', 'tenant-switch', 'missing-memb
         assert.equal(await read.isDisabled(), true);
         assert.equal(writes.length, 1);
       } else {
+        await resolutionResponse;
         assert.deepEqual(writes.map(write => write.path), ['/internal/v1/plugin-runtime/installer-network', '/internal/v1/plugin-runtime/release-resolutions']);
       }
       assert.deepEqual(writes[0].body, { mode: 'group', tenant_external_id: 'tenant', group_id: 'group', group_version: 3, member_id: scenario === 'edited-member' ? 'member-b' : 'member-a' });

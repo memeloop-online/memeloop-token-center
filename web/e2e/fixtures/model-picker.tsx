@@ -1,4 +1,3 @@
-import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 import { useState } from 'react';
 import { I18nProvider, useI18n } from '../../src/i18n';
@@ -104,5 +103,4 @@ function Fixture() {
     <SystemSettingsPage token="fixture" tenant={tenant} />
   </main>;
 }
-activateOperatorFixtureSession('fixture');
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><Fixture /></MtcFluentProvider></I18nProvider>);

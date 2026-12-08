@@ -38,7 +38,7 @@ test('release contains only runtime images and no retired migration delivery sur
 
   const workflow = read('.github/workflows/ci.yml');
   const manualRelease = parse(read('.github/workflows/manual-release.yml')) as Workflow;
-  const browserSteps = (parse(workflow) as Workflow).jobs?.web?.steps ?? [];
+  const browserSteps = (parse(workflow) as Workflow).jobs?.['web-e2e']?.steps ?? [];
   const cucumber = browserSteps.find((step) => step.run === 'npm run test:e2e');
   assert.equal(cucumber?.env?.MTC_E2E_BINARY, '${{ github.workspace }}/target/debug/memeloop-token-center');
   contains('web/e2e/server.mjs', "'--features', 'experimental-plugin-revisions'");
@@ -106,7 +106,7 @@ test('release contains only runtime images and no retired migration delivery sur
   const memoryAcceptance = parsed.jobs?.['memory-acceptance'];
   const releaseInputAssembly = parsed.jobs?.['release-input-assembly'];
   const rust = parsed.jobs?.rust;
-  const web = parsed.jobs?.web;
+  const web = parsed.jobs?.['web-e2e'];
   const migration = parsed.jobs?.['migration-smoke'];
   const verifier = parsed.jobs?.['verify-ghcr-release'];
   const hasRuntimeFeature = (command: string): boolean => {

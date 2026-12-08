@@ -98,8 +98,6 @@ const PROXY_ARCHIVE_STREAM_CONCURRENCY: usize = 4;
 pub struct AppState {
     pub config: Arc<Config>,
     pub(crate) service_auth_role: Option<config::RuntimeRole>,
-    // Enabled only on explicitly assembled human-facing control routes.
-    pub(crate) operator_browser_auth: bool,
     pub db: Database,
     pub(crate) persistence_db: Database,
     pub(crate) persistence: Arc<api::proxy::persistence::Persistence>,
@@ -440,7 +438,6 @@ impl AppState {
         Ok(Self {
             config: Arc::new(config),
             service_auth_role: None,
-            operator_browser_auth: false,
             db,
             persistence_db,
             persistence,

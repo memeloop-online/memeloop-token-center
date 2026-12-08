@@ -1,4 +1,4 @@
-import { api, apiRequestInit } from './api.js';
+import { api } from './api.js';
 import type { SemanticCoverage } from './SemanticConversationViewer.js';
 import type { SemanticInstanceIdentity } from './semanticConversationIdentity.js';
 
@@ -90,7 +90,7 @@ export function createSemanticViewLoader(credential: string, path: (request: str
       return value;
     },
     async *content(request, cursor, signal) {
-      const response = await fetch(url(request, 'content_cursor', cursor), apiRequestInit(url(request, 'content_cursor', cursor), credential, { signal, cache: 'no-store' }));
+      const response = await fetch(url(request, 'content_cursor', cursor), { signal, cache: 'no-store', headers: { Authorization: `Bearer ${credential}` } });
       if (!response.ok) throw new Error(`Semantic content HTTP ${response.status}`);
       if (!response.headers.get('content-type')?.includes('application/x-ndjson')) throw new Error('Invalid semantic content stream');
       const reader = response.body?.getReader();
@@ -122,12 +122,12 @@ export function createSemanticViewLoader(credential: string, path: (request: str
       } finally { await reader.cancel(); reader.releaseLock(); }
     },
     async media(request, cursor, signal) {
-      const response = await fetch(url(request, 'media_cursor', cursor), apiRequestInit(url(request, 'media_cursor', cursor), credential, { signal, cache: 'no-store' }));
+      const response = await fetch(url(request, 'media_cursor', cursor), { signal, cache: 'no-store', headers: { Authorization: `Bearer ${credential}` } });
       if (!response.ok) throw new Error(`Semantic attachment HTTP ${response.status}`);
       return response;
     },
     async atom(request, cursor, signal) {
-      const response = await fetch(url(request, 'atom_cursor', cursor), apiRequestInit(url(request, 'atom_cursor', cursor), credential, { signal, cache: 'no-store' }));
+      const response = await fetch(url(request, 'atom_cursor', cursor), { signal, cache: 'no-store', headers: { Authorization: `Bearer ${credential}` } });
       if (!response.ok) throw new Error(`Semantic content HTTP ${response.status}`);
       if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Invalid semantic content');
       return response;
