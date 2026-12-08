@@ -112,19 +112,20 @@ async fn codex_retries_explicit_http_and_inspected_stream_rejections_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     for streamed_rejection in [false, true] {
-        let fixture = codex_route_fixture(if streamed_rejection {
+        let label = if streamed_rejection {
             "inspected-stream-temporary"
         } else {
             "one-candidate-http-temporary"
-        })
-        .await;
+        };
+        let fixture = codex_route_fixture(label).await;
         if streamed_rejection {
-            add_codex_standby_route(&fixture, "codex-sse-retry-standby", "account-456").await;
+            add_codex_standby_route(&fixture, &format!("codex-route-{label}"), "account-456").await;
         }
         let upstream = MockServer::start().await;
         let calls = AtomicUsize::new(0);
         Mock::given(method("POST"))
             .and(path(codex_transport::RESPONSES_PATH))
+            .and(header_matcher("chatgpt-account-id", "account-123"))
             .respond_with(move |_: &wiremock::Request| {
                 if calls.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
                     if streamed_rejection {
