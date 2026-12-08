@@ -602,7 +602,7 @@ impl Database {
         let tenant = exact.tenant_id.to_string();
         let key = exact.key_id.to_string();
         let owner = owner.to_string();
-        let lock = if self.backend == DatabaseBackend::PostgreSql {
+        let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             " FOR UPDATE"
         } else {
             ""
