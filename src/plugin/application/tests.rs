@@ -1337,8 +1337,23 @@ async fn signed_refresh_recipe_is_loaded_only_after_grants_and_pinned_to_package
     let runtime = PluginRuntime::load(root.to_str(), db.clone()).unwrap();
     assert!(runtime.provider_types().is_empty());
     let trusted = inventory(&db, &[("signed", root.clone())]);
-    let authority = ApplicationPlugins::new(db.clone(), trusted.clone(), &runtime).unwrap();
-    let snapshot = authority.load("signed", 1, "initial").await.unwrap();
+    let authority =
+        Arc::new(ApplicationPlugins::new(db.clone(), trusted.clone(), &runtime).unwrap());
+    authority
+        .publish(
+            PublishApplicationPlugin {
+                inventory_id: "signed".into(),
+                expected_revision: 0,
+            },
+            "refresh-recipe-fixture-publish",
+        )
+        .await
+        .unwrap();
+    let snapshot = authority
+        .request_snapshot()
+        .await
+        .unwrap()
+        .expect("cold pin must load a published refresh-only package");
     let native_catalog = ProviderCatalog::builtins();
     assert_eq!(
         snapshot.providers.get(PROVIDER_DRIVER).unwrap().source,
