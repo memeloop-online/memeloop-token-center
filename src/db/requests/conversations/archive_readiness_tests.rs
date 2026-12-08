@@ -3646,20 +3646,18 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
                 true,
             )
             .await;
-            fixture.capture().await;
-            for _ in 0..2 {
-                assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
-            }
             let db = &fixture.state.db;
             let archive = &fixture.state.archive;
             let request = fixture.request_id;
             let tenant = fixture.key.tenant_id;
-            let initial = archive
-                .raw_capture_reference(tenant, request, "request")
-                .await
-                .unwrap()
-                .unwrap();
-            let bytes = archive.get(&initial.object_locator).await.unwrap();
+            // The legacy fixture is supplied as two original documents; a
+            // generic spool tick does not guarantee either request root.
+            let bytes = Bytes::from_static(
+                br#"{"messages":[{"role":"user","content":"archive question"}]}"#,
+            );
+            let returned = Bytes::from_static(
+                br#"{"choices":[{"message":{"role":"assistant","content":"archive assistant answer"},"finish_reason":"stop"}]}"#,
+            );
             let key = ArchiveStagingKey::new(
                 ArchiveStagingOwner::ProxyRequest(request),
                 ArchiveStagingPurpose::Request,
@@ -3706,6 +3704,14 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
                 .rows_affected(),
                 1,
             );
+            let initial = archive.put_tenant_content(tenant, bytes.clone()).await.unwrap();
+            let response = archive.put_tenant_content(tenant, returned).await.unwrap();
+            for (side, object) in [("request", &initial), ("response", &response)] {
+                assert!(matches!(
+                    archive.settle_raw_capture(tenant, request, side, object).await.unwrap(),
+                    crate::archive::RawPublicationSettlement::Published
+                ));
+            }
             let owner = fixture.claim().await;
             let carrier_key = ArchiveStagingKey::new(
                 ArchiveStagingOwner::ProxyRequest(request),
