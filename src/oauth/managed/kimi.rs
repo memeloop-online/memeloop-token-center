@@ -152,9 +152,9 @@ pub(crate) fn validate_credential(credential: &UpstreamCredential) -> Result<(),
     super::bearer_token(access_token, "Kimi")?;
     super::required_secret(refresh_token, "Kimi")?;
     let object = state.as_object().ok_or_else(invalid)?;
-    let has_refresh_binding = super::super::refresh_recipe::binding(Some(state))
-        .map_err(|_| invalid())?
-        .is_some();
+    // Inference needs only the existing credential shape; attaching,
+    // refreshing, or replacing a binding verifies the complete pin.
+    let has_refresh_binding = object.contains_key(super::super::refresh_recipe::BINDING_KEY);
     if header != "authorization"
         || prefix != "Bearer "
         || object.len() != 4 + usize::from(has_refresh_binding)

@@ -1253,6 +1253,27 @@ mod tests {
                 "id": id, "version": "1.0.0", "wit_version": "0.2.0", "wasm": null,
                 "contributions": contributions
             });
+            if id == kimi_package {
+                let mut missing_headers = manifest.clone();
+                missing_headers["contributions"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("provider_forward");
+                let mut foreign_headers = manifest.clone();
+                foreign_headers["contributions"]["provider_forward"]["provider_id"] =
+                    json!("openai-codex");
+                for invalid in [missing_headers, foreign_headers] {
+                    std::fs::write(
+                        root.join("plugin.json"),
+                        serde_json::to_vec(&invalid).unwrap(),
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        crate::plugin::validate_plugin_package(&root),
+                        Err(AppError::BadRequest(_))
+                    ));
+                }
+            }
             let provenance = json!({
                 "format_version": 1, "source": format!("ghcr.io/example/{id}"),
                 "digest": digest, "signature_policy": "cosign-public-key"

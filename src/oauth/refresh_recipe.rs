@@ -4,6 +4,8 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 
+pub(crate) const BINDING_KEY: &str = "refresh_binding";
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedOAuthRefreshRecipe {
@@ -12,10 +14,20 @@ pub struct ManagedOAuthRefreshRecipe {
     pub api_version: String,
     pub token_endpoint: String,
     pub client_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_scope",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub scope: Option<String>,
     pub token_encoding: RefreshTokenEncoding,
     pub adapter_state_schema: String,
+}
+
+fn deserialize_scope<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -51,6 +63,22 @@ impl ManagedOAuthRefreshRecipe {
 
     pub(crate) fn profile(&self) -> Option<NativeRefreshProfile> {
         NativeRefreshProfile::provider(&self.provider_id)
+    }
+
+    pub(crate) fn validate_for_package(
+        &self,
+        forward_provider: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.validate()?;
+        if self.profile() == Some(NativeRefreshProfile::Kimi)
+            && forward_provider != Some(self.provider_id.as_str())
+        {
+            return Err(AppError::BadRequest(
+                "managed Kimi refresh requires a Kimi forwarding header profile in the same package"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn validate(&self) -> Result<(), AppError> {
@@ -161,7 +189,7 @@ pub(crate) fn binding(
     state: Option<&serde_json::Value>,
 ) -> Result<Option<RefreshRecipeBinding>, AppError> {
     state
-        .and_then(|value| value.get("refresh_binding"))
+        .and_then(|value| value.get(BINDING_KEY))
         .map(|value| {
             RefreshRecipeBinding::deserialize(value)
                 .map_err(|_| AppError::Conflict("invalid OAuth refresh package binding".into()))
@@ -204,7 +232,7 @@ pub(crate) fn with_verified_binding(
         ));
     };
     state.insert(
-        "refresh_binding".into(),
+        BINDING_KEY.into(),
         serde_json::to_value(selected)
             .map_err(|_| AppError::internal("encode_oauth_refresh_recipe_binding"))?,
     );
@@ -225,7 +253,7 @@ pub(crate) fn reject_supplied_binding(
 ) -> Result<(), AppError> {
     if credential
         .adapter_state()
-        .is_some_and(|state| state.get("refresh_binding").is_some())
+        .is_some_and(|state| state.get(BINDING_KEY).is_some())
     {
         return Err(AppError::BadRequest(
             "OAuth refresh binding is managed by the host".into(),
@@ -268,9 +296,9 @@ pub(crate) fn preserve_codex_reauthorization_binding(
         ));
     };
     let value = current_state
-        .and_then(|state| state.get("refresh_binding"))
+        .and_then(|state| state.get(BINDING_KEY))
         .ok_or_else(|| AppError::internal("missing_codex_reauthorization_binding"))?;
-    state.insert("refresh_binding".into(), value.clone());
+    state.insert(BINDING_KEY.into(), value.clone());
     Ok(replacement)
 }
 
@@ -308,7 +336,7 @@ pub(crate) fn preserve_kimi_refresh_binding(
         ));
     };
     state.insert(
-        "refresh_binding".into(),
+        BINDING_KEY.into(),
         serde_json::to_value(pin).map_err(|_| AppError::internal("encode_kimi_refresh_binding"))?,
     );
     Ok(replacement)

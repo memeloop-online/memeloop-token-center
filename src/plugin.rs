@@ -2397,7 +2397,13 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
         ));
     }
     for recipe in &manifest.contributions.managed_oauth_refresh {
-        recipe.validate()?;
+        recipe.validate_for_package(
+            manifest
+                .contributions
+                .provider_forward
+                .as_ref()
+                .map(|forward| forward.provider_id.as_str()),
+        )?;
     }
     if let Some(forward) = &manifest.contributions.provider_forward {
         forward.compile()?;

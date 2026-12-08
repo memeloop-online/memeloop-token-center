@@ -89,6 +89,21 @@
     "contributions": {
       "type": "object",
       "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "managed_oauth_refresh": {
+              "items": { "not": { "properties": { "provider_id": { "const": "kimi-oauth" } } } }
+            }
+          }
+        },
+        {
+          "required": ["provider_forward"],
+          "properties": {
+            "provider_forward": { "properties": { "provider_id": { "const": "kimi-oauth" } } }
+          }
+        }
+      ],
       "properties": {
         "traffic_policy": { "type": "boolean", "default": false },
         "background_actions": {

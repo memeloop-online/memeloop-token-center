@@ -1247,17 +1247,17 @@ impl ProviderCatalog {
                 })
                 .transpose()?;
             for recipe in manifest.contributions.managed_oauth_refresh {
-                recipe.validate()?;
+                recipe.validate_for_package(
+                    forward.as_ref().map(|entry| entry.provider_id.as_str()),
+                )?;
                 let static_headers = if recipe.profile()
                     == Some(crate::oauth::refresh_recipe::NativeRefreshProfile::Kimi)
                 {
                     // Reuse only the non-secret wire profile approved in this
                     // same package. The caller binds refresh independently.
-                    let header_profile = forward.as_ref()
-                        .filter(|entry| entry.provider_id == recipe.provider_id)
-                        .ok_or_else(|| AppError::BadRequest(
-                            "managed Kimi refresh requires an approved forwarding header profile in the same package".into()
-                        ))?;
+                    let header_profile = forward.as_ref().ok_or_else(|| {
+                        AppError::internal("missing_approved_oauth_refresh_headers")
+                    })?;
                     Some(Arc::new(
                         header_profile.plan.approved_static_headers().clone(),
                     ))
