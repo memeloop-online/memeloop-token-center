@@ -321,7 +321,7 @@ impl Database {
         // A projection may discover a CAS root produced from a historical
         // original. Verify that original outside SQL locks; only the exact
         // observed pointer and complete request identity may then be replaced.
-        let legacy = if owner.is_some() {
+        let legacy = if let Some(owner) = owner {
             let query = match side {
                 "request" => {
                     "SELECT r.request_object AS old_locator, r.key_id, r.created_at FROM request_record_locators l JOIN request_records r ON r.id=l.id AND r.created_at=l.created_at AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id WHERE l.id=$1 AND l.tenant_id=$2"
@@ -353,7 +353,41 @@ impl Database {
                         .bind(request_id.to_string()).bind(side).bind(&old).bind(i64::from(bare))
                         .fetch_optional(&self.pool).await?;
                     let Some(receipt) = receipt else {
-                        return Ok(false);
+                        // A historical request spool can be reconstructed after
+                        // both SQL bindings disappeared. With no staging receipt
+                        // there is nothing to retire: use the verified raw capture
+                        // for this projection, but keep the old request pointer.
+                        let recoverable_request = side == "request"
+                            && crate::gateway_body::request_spool::source_request_id(&old)
+                                == Some(request_id);
+                        if !recoverable_request
+                            || !archive.verified_legacy_source(&old, &effective).await?
+                        {
+                            return Ok(false);
+                        }
+                        let mut tx = self.begin_write_transaction().await?;
+                        let still_owned = sqlx::query(
+                            "UPDATE conversation_projection_outbox SET attempts=attempts
+                             WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3
+                              AND projected_at IS NULL
+                              AND COALESCE(terminal_lease_owner,lease_owner)=$4
+                              AND COALESCE(terminal_lease_expires_at,lease_expires_at)>$5
+                              AND EXISTS (SELECT 1 FROM request_records
+                                WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$6 AND request_object=$7)
+                              AND NOT EXISTS (SELECT 1 FROM archive_staging_attempts WHERE attempt_id=$1)",
+                        )
+                        .bind(request_id.to_string())
+                        .bind(tenant_id.to_string())
+                        .bind(row.try_get::<String, _>("key_id")?)
+                        .bind(owner.to_string())
+                        .bind(unix_millis())
+                        .bind(row.try_get::<i64, _>("created_at")?)
+                        .bind(&old)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected() == 1;
+                        tx.commit().await?;
+                        return Ok(still_owned);
                     };
                     let attempt_id: String = receipt.try_get("attempt_id")?;
                     let backend: Option<String> = receipt.try_get("backend_identity")?;

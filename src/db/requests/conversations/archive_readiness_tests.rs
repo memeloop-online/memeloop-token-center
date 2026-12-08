@@ -1493,6 +1493,16 @@ async fn source_contract(database_url: String) {
             .await
             .unwrap();
         fixture.assert_completed(true).await;
+        let retained: String =
+            sqlx::query_scalar("SELECT request_object FROM request_records WHERE id=$1")
+                .bind(fixture.request_id.to_string())
+                .fetch_one(&fixture.state.db.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            retained, locator,
+            "no attempt receipt means no source retirement"
+        );
         let root = fixture
             .state
             .archive
