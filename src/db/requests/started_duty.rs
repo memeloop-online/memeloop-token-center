@@ -93,8 +93,16 @@ pub(super) async fn take(
     // Native duties never consult the old source, even if it no longer exists.
     // Legacy candidates alone preserve source -> duty lock order.
     let source_present = if candidate.try_get::<bool, _>("legacy_marker")? {
-        sqlx::query("SELECT id FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE")
-            .bind(request_id).bind(at).bind(&tenant).bind(&key).fetch_optional(&mut **tx).await?.is_some()
+        let locked = sqlx::query("SELECT id FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE SKIP LOCKED")
+            .bind(request_id).bind(at).bind(&tenant).bind(&key).fetch_optional(&mut **tx).await?.is_some();
+        if !locked {
+            let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4)")
+                .bind(request_id).bind(at).bind(&tenant).bind(&key).fetch_one(&mut **tx).await?;
+            if live {
+                return Ok(None);
+            }
+        }
+        locked
     } else {
         false
     };
