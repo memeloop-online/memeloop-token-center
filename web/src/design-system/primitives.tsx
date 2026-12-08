@@ -24,9 +24,7 @@ export function DetailTooltip({ children, content }: {
       const focusedPointerLeave = event?.type === 'pointerleave' && trigger !== null
         && trigger.contains(trigger.ownerDocument.activeElement);
       if (data.documentKeyboardEvent?.key === 'Escape') explicitlyDismissed.current = true;
-      // Pointer leave may replace Fluent's pending focus-show timer before the
-      // description becomes visible. Preserve that focus intent, but never an
-      // explicitly dismissed description until focus enters the trigger again.
+      // Keep an already visible focused description open after Fluent's hide timer.
       setVisible(data.visible || (focusedPointerLeave && !explicitlyDismissed.current));
     }}>
     {cloneElement(children, {
@@ -34,6 +32,15 @@ export function DetailTooltip({ children, content }: {
       onFocus: (event) => {
         explicitlyDismissed.current = false;
         children.props.onFocus?.(event);
+      },
+      onPointerLeave: (event) => {
+        children.props.onPointerLeave?.(event);
+        const trigger = triggerRef.current;
+        // Fluent suppresses false-to-false visibility callbacks when leaving
+        // replaces a pending show timer. Preserve focus intent at the trigger.
+        if (trigger?.contains(trigger.ownerDocument.activeElement) && !explicitlyDismissed.current) {
+          setVisible(true);
+        }
       },
       onKeyDown: (event) => {
         children.props.onKeyDown?.(event);
