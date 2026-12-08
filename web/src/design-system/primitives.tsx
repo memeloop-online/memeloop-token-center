@@ -1,5 +1,5 @@
-import { cloneElement, useId, useState, type HTMLAttributes, type ReactElement, type ReactNode } from 'react';
-import { Accordion, AccordionHeader, AccordionItem, AccordionPanel, Button, Tooltip, type ButtonProps } from '@fluentui/react-components';
+import { cloneElement, useId, useRef, useState, type HTMLAttributes, type ReactElement, type ReactNode, type RefAttributes } from 'react';
+import { Accordion, AccordionHeader, AccordionItem, AccordionPanel, Button, Tooltip, useMergedRefs, type ButtonProps } from '@fluentui/react-components';
 
 /** Layout only: interactive controls remain upstream Fluent components. */
 export function DataSurface({ children, className = '', ...props }: HTMLAttributes<HTMLElement>) {
@@ -8,21 +8,24 @@ export function DataSurface({ children, className = '', ...props }: HTMLAttribut
 
 /** Supplemental noninteractive content only. Focus and tap expose the same detail as hover. */
 export function DetailTooltip({ children, content }: {
-  children: ReactElement<HTMLAttributes<HTMLElement>>; content: ReactNode;
+  children: ReactElement<HTMLAttributes<HTMLElement> & RefAttributes<HTMLElement>>; content: ReactNode;
 }) {
   const [visible, setVisible] = useState(false);
+  const triggerRef = useRef<HTMLElement>(null);
+  const mergedTriggerRef = useMergedRefs(triggerRef, children.props.ref);
   return <Tooltip content={{ children: content, style: { maxWidth: 'min(240px, calc(100vw - 16px))', overflowWrap: 'anywhere' } }}
     positioning={{ overflowBoundary: 'window', flipBoundary: 'window', overflowBoundaryPadding: 8, autoSize: 'width' }}
     relationship="description" withArrow
     visible={visible} onVisibleChange={(event, data) => {
       // Hover ending must not dismiss a description whose trigger still owns focus.
       // Blur, Escape and document visibility changes retain Fluent's dismissal.
-      const target = event?.target;
-      const focusedPointerLeave = event?.type === 'pointerleave' && target instanceof HTMLElement
-        && target.contains(target.ownerDocument.activeElement);
+      const trigger = triggerRef.current;
+      const focusedPointerLeave = event?.type === 'pointerleave' && trigger !== null
+        && trigger.contains(trigger.ownerDocument.activeElement);
       setVisible(data.visible || focusedPointerLeave);
     }}>
     {cloneElement(children, {
+      ref: mergedTriggerRef,
       onClick: (event) => {
         children.props.onClick?.(event);
         if (!event.defaultPrevented) setVisible(true);

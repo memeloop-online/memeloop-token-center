@@ -585,16 +585,27 @@ test('supplier cause stays shared through list, keyboard tooltip, detail and ter
       assert.equal(await drawer.locator('.request-outcome').evaluate(element => element === document.activeElement), true);
       await page.clock.runFor(250);
       await tooltip.waitFor();
-      await drawer.locator('.request-outcome').hover();
+      await drawer.locator('.request-outcome small').hover();
       await drawer.locator('.close').hover();
       await page.clock.runFor(250);
       assert.equal(await drawer.locator('.request-outcome').evaluate(element => element === document.activeElement), true, 'moving the pointer preserves keyboard focus');
+      await tooltip.waitFor();
+      await tooltip.hover();
+      await drawer.locator('.close').hover();
+      await page.clock.runFor(250);
       await tooltip.waitFor();
       for (const part of [`${prefix}: ${reason}`, action]) assert.ok((await tooltip.innerText()).includes(part));
       assert.equal(await page.evaluate(() => window.requestLifecycleFixture.detailCalls), 2, 'status interaction adds no fetch beyond existing terminal refresh');
       await page.keyboard.press('Escape');
       await tooltip.waitFor({ state: 'hidden' });
       assert.equal(await drawer.isVisible(), true, 'Escape dismisses the focused description before the drawer');
+      await page.keyboard.press('Shift+Tab');
+      await page.keyboard.press('Tab');
+      await page.clock.runFor(250);
+      await tooltip.waitFor();
+      await drawer.locator('.close').focus();
+      await page.clock.runFor(0);
+      await tooltip.waitFor({ state: 'hidden' });
       await drawer.getByRole('button', { name: close, exact: true }).click();
       await page.close();
     }
