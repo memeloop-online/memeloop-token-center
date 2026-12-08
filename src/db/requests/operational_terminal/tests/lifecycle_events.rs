@@ -286,11 +286,44 @@ async fn pending_fast_terminal_contract(fixture: Fixture) {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    sqlx::query("CREATE TABLE started_pending_mutations (request_id TEXT NOT NULL)")
+        .execute(&fixture.database.pool)
+        .await
+        .unwrap();
+    let audit_trigger = match fixture.database.backend {
+        DatabaseBackend::PostgreSql => {
+            "CREATE FUNCTION audit_started_pending_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO started_pending_mutations VALUES (NEW.id); RETURN NEW; END $$; CREATE TRIGGER audit_started_pending_mutation AFTER UPDATE OF started_event_pending ON request_records FOR EACH ROW EXECUTE FUNCTION audit_started_pending_mutation()"
+        }
+        DatabaseBackend::Sqlite => {
+            "CREATE TRIGGER audit_started_pending_mutation AFTER UPDATE OF started_event_pending ON request_records BEGIN INSERT INTO started_pending_mutations VALUES (NEW.id); END"
+        }
+    };
+    sqlx::raw_sql(audit_trigger)
+        .execute(&fixture.database.pool)
+        .await
+        .unwrap();
     let mut interrupted = fixture.database.begin_write_transaction().await.unwrap();
     crate::db::requests::lifecycle::publish_pending_started_in_transaction(&mut interrupted, &id)
         .await
         .unwrap();
+    let mutations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM started_pending_mutations WHERE request_id = $1")
+            .bind(&id)
+            .fetch_one(&mut *interrupted)
+            .await
+            .unwrap();
+    assert_eq!(
+        mutations, 1,
+        "preparing started clears pending in one mutation"
+    );
     interrupted.rollback().await.unwrap();
+    let mutations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM started_pending_mutations WHERE request_id = $1")
+            .bind(&id)
+            .fetch_one(&fixture.database.pool)
+            .await
+            .unwrap();
+    assert_eq!(mutations, 0, "rollback also discards the pending mutation");
     let pending: i64 =
         sqlx::query_scalar("SELECT started_event_pending FROM request_records WHERE id = $1")
             .bind(&id)
@@ -322,6 +355,16 @@ async fn pending_fast_terminal_contract(fixture: Fixture) {
         .map(|row| row.try_get("event_kind").unwrap())
         .collect();
     assert_eq!(kinds, ["started", "finished"]);
+    let mutations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM started_pending_mutations WHERE request_id = $1")
+            .bind(&id)
+            .fetch_one(&fixture.database.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        mutations, 1,
+        "only one pending mutation survives commit and replay"
+    );
     fixture.assert_unsettled().await;
     fixture.close().await;
 }

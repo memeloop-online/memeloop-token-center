@@ -2799,32 +2799,21 @@ pub(super) async fn prepare_pending_started_in_transaction(
     }
     // The row lock serializes recovery with terminal publishers. Clearing the
     // obligation and publishing the event share a commit, including retries.
-    let row = sqlx::query("UPDATE request_records SET started_event_pending = started_event_pending WHERE id = $1 AND started_event_pending = 1 RETURNING *")
-        .bind(request_id).fetch_optional(&mut **transaction).await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let request = NewRequest {
-        request_id: parse_uuid(row.try_get("id")?)?,
-        tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
-        key_id: parse_uuid(row.try_get("key_id")?)?,
-        reservation_id: parse_uuid(row.try_get("reservation_id")?)?,
-        protocol: row.try_get("protocol")?,
-        model: row.try_get("model")?,
-        request_object: row.try_get("request_object")?,
-        upstream_account_id: None,
-        model_route_id: None,
-    };
-    let prepared = prepare_request_started_event_in_transaction(
-        transaction,
-        &request,
-        row.try_get("created_at")?,
+    let row = sqlx::query(
+        r#"UPDATE request_records SET started_event_pending = 0 WHERE id = $1 AND started_event_pending = 1 RETURNING CAST($2 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST(created_at AS BIGINT) AS event_at, CAST('started' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(NULL AS BIGINT) AS status_code, CAST(NULL AS BIGINT) AS duration_ms, CAST(0 AS BIGINT) AS input_tokens, CAST(0 AS BIGINT) AS output_tokens, CAST(0 AS BIGINT) AS cost_micros, CAST(NULL AS TEXT) AS error_code"#,
     )
+    .bind(request_id)
+    .bind(Uuid::nil().to_string())
+    .fetch_optional(&mut **transaction)
     .await?;
-    sqlx::query("UPDATE request_records SET started_event_pending = 0 WHERE id = $1")
-        .bind(request_id)
-        .execute(&mut **transaction)
-        .await?;
+    let prepared = match row.as_ref() {
+        Some(row) => Some(
+            crate::db::history_immutable_outbox::EventDraft::from_row(row)?
+                .prepare(transaction)
+                .await?,
+        ),
+        None => None,
+    };
     Ok(prepared)
 }
 
