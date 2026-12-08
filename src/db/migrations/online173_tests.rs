@@ -102,7 +102,7 @@ async fn sqlite173_normal_upgrade_and_replay_verify_owned_index() {
     database.migrate().await.unwrap();
     remove_post172_fixture_schema(&database).await;
     let mut connection = database.pool.acquire().await.unwrap();
-    sqlx::query("DELETE FROM schema_migrations WHERE version IN (173,174,175)")
+    sqlx::query("DELETE FROM schema_migrations WHERE version IN (173,174,175,176)")
         .execute(&mut *connection)
         .await
         .unwrap();
@@ -136,7 +136,7 @@ async fn sqlite173_normal_upgrade_and_replay_verify_owned_index() {
     assert_eq!(first, repeated);
     drop(connection);
     database.close().await;
-    // The old runtime was pinned to174; validate173 through a new runtime.
+    // The old runtime was pinned to 176; validate173 through a new runtime.
     let database = Database::connect(&url).await.unwrap();
     assert!(database.verify_sqlite_runtime().await.unwrap());
     sqlx::query("DROP INDEX request_record_locators_created_tenant_id_idx")
@@ -157,7 +157,7 @@ async fn postgres173_full_172_ledger_upgrade_preserves_business_and_reentry() {
         .unwrap();
     db.migrate().await.unwrap();
     remove_post172_fixture_schema(&db).await;
-    sqlx::raw_sql("DELETE FROM schema_migrations WHERE version IN (173,174,175)")
+    sqlx::raw_sql("DELETE FROM schema_migrations WHERE version IN (173,174,175,176)")
         .execute(&db.pool)
         .await
         .unwrap();

@@ -872,6 +872,7 @@ jobs:
                 DROP TABLE request_identity_claims;'
             fi
             sql "BEGIN; $deferred174_guard_undo
+              ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement;
               DROP INDEX request_record_locators_archive_event_pending_idx;
               ALTER TABLE request_record_locators DROP COLUMN archive_event_envelope_json;
               DROP INDEX proxy_operational_terminals_finished_pending_idx;

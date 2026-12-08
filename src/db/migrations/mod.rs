@@ -2164,7 +2164,7 @@ impl Database {
             online173::verify(&mut connection).await?;
             online174::verify(&mut connection).await?;
             online175::verify(&mut connection).await?;
-            self.install_schema_track(super::capability::SchemaTrack::Linear175)?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear176)?;
         }
         Ok(())
     }
@@ -2477,6 +2477,10 @@ fn is_default_partition_overlap(error: &sqlx::Error) -> bool {
 #[cfg(test)]
 async fn remove_post172_fixture_schema(database: &Database) {
     // Restore the real pre173 catalog before replaying its ledger in isolated fixtures.
+    sqlx::query("ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement")
+        .execute(&database.pool)
+        .await
+        .unwrap();
     let archive_guard = if matches!(database.backend, DatabaseBackend::PostgreSql) {
         "DROP TRIGGER request_locator_archive_event_delete_guard ON request_record_locators; DROP FUNCTION guard_request_locator_archive_event();"
     } else {

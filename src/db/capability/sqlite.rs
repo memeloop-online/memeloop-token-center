@@ -254,14 +254,39 @@ impl Database {
         if last.is_some_and(|version| version >= 174) {
             crate::db::migrations::validate_sqlite_deferred_event_capability(&mut tx).await?;
         }
-        if last == Some(175) {
+        if last.is_some_and(|version| version >= 175) {
             crate::db::migrations::validate_sqlite_archive_event_capability(&mut tx).await?;
+        }
+        if last == Some(176) {
+            let column = sqlx::query(
+                r#"SELECT type, "notnull", dflt_value, pk FROM pragma_table_info('archive_staging_attempts') WHERE name='historical_retirement'"#,
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(column) = column else {
+                return Err(sqlx::Error::Protocol(
+                    "SQLite historical retirement column missing".into(),
+                ));
+            };
+            if !column
+                .try_get::<String, _>("type")?
+                .eq_ignore_ascii_case("TEXT")
+                || column.try_get::<i64, _>("notnull")? != 0
+                || column.try_get::<Option<String>, _>("dflt_value")?.is_some()
+                || column.try_get::<i64, _>("pk")? != 0
+            {
+                return Err(sqlx::Error::Protocol(
+                    "SQLite historical retirement column signature differs".into(),
+                ));
+            }
         }
         tx.commit().await?;
         self.install_schema_track(if last == Some(166) {
             super::SchemaTrack::Linear166
         } else {
-            if last == Some(175) {
+            if last == Some(176) {
+                super::SchemaTrack::Linear176
+            } else if last == Some(175) {
                 super::SchemaTrack::Linear175
             } else if last == Some(174) {
                 super::SchemaTrack::Linear174
@@ -319,6 +344,27 @@ async fn verify_forward_114(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result
 #[cfg(test)]
 mod tests {
     use crate::db::Database;
+    #[tokio::test]
+    async fn sqlite_176_verifies_retirement_and_keeps_archive_events_enabled() {
+        let db = Database::connect_with_max("sqlite::memory:", 1)
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+        assert_eq!(
+            db.schema_track.get(),
+            Some(&crate::db::capability::SchemaTrack::Linear176)
+        );
+        let db = db
+            .with_deferred_request_events(crate::config::DeferredRequestEvents::TerminalAndArchive)
+            .unwrap();
+        assert!(db.can_drain_archive_events());
+        sqlx::query("ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.verify_sqlite_runtime().await.is_err());
+    }
+
     #[tokio::test]
     async fn sqlite_runtime_accepts_only_exact_optional_historical_114() {
         use crate::db::migrations::forward_114;
