@@ -113,7 +113,13 @@ async fn postgres164_explicit_parent_wait_is_bounded_and_keeps_leaf_nowait() {
         let mut leaf = db.pool.begin().await.unwrap();
         sqlx::query("LOCK TABLE ONLY request_records_default IN ACCESS SHARE MODE")
             .execute(&mut *leaf).await.unwrap();
-        let failure = bounded164_attempt(&db).await.unwrap_err();
+        let started = std::time::Instant::now();
+        let mut connection = db.pool.acquire().await.unwrap();
+        connection.close_on_drop();
+        sqlx::query("SELECT pg_advisory_lock(734627102948311)").execute(&mut *connection).await.unwrap();
+        let failure = online164::prepare_with_column_wait(&mut connection, Some(std::time::Duration::from_millis(5000))).await.unwrap_err();
+        drop(connection);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert_eq!(failure.as_database_error().and_then(|error| error.code()).as_deref(), Some("55P03"));
         assert164_column_and_receipt_absent(&db).await;
         sqlx::query("SELECT id FROM ONLY request_records").fetch_all(&db.pool).await.unwrap();
@@ -136,7 +142,13 @@ async fn postgres164_explicit_parent_wait_is_bounded_and_keeps_leaf_nowait() {
         sqlx::query("LOCK TABLE ONLY request_records IN ACCESS SHARE MODE")
             .execute(&mut *holder).await.unwrap();
         let writer_db = db.clone();
-        let writer = tokio::spawn(async move { bounded164_attempt(&writer_db).await });
+        let writer = tokio::spawn(async move {
+            let mut connection = writer_db.pool.acquire().await?;
+            connection.close_on_drop();
+            sqlx::query("SELECT pg_advisory_lock(734627102948311)")
+                .execute(&mut *connection).await?;
+            online164::prepare_with_column_wait(&mut connection, Some(std::time::Duration::from_millis(5000))).await
+        });
         loop {
             let queued: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='request_records'::regclass AND mode='AccessExclusiveLock' AND NOT granted)")
                 .fetch_one(&db.pool).await.unwrap();
@@ -149,6 +161,10 @@ async fn postgres164_explicit_parent_wait_is_bounded_and_keeps_leaf_nowait() {
                 .fetch_one(&reader_db.pool).await.unwrap()
         });
         assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut reader).await.is_err());
+        // The explicit 5000ms budget must survive an old reader lasting beyond
+        // the historical 2000ms default, without refreshing the transaction budget.
+        tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+        assert!(!writer.is_finished());
         holder.rollback().await.unwrap();
         writer.await.unwrap().unwrap();
         assert_eq!(reader.await.unwrap(), 2);
@@ -174,7 +190,8 @@ async fn bounded164_attempt(db: &Database) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_lock(734627102948311)")
         .execute(&mut *connection)
         .await?;
-    online164::prepare_with_column_wait(&mut connection, true).await
+    online164::prepare_with_column_wait(&mut connection, Some(std::time::Duration::from_secs(2)))
+        .await
 }
 
 async fn assert164_column_and_receipt_absent(db: &Database) {

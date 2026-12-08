@@ -28,14 +28,15 @@ async fn leaves(c: &mut AnyConnection) -> Result<Vec<(String, String)>, sqlx::Er
         .collect()
 }
 pub(super) async fn prepare(c: &mut AnyConnection) -> Result<(), sqlx::Error> {
-    prepare_with_column_wait(c, false).await
+    prepare_with_column_wait(c, None).await
 }
 
 async fn remaining_column_budget(
     tx: &mut Transaction<'_, sqlx::Any>,
     started: std::time::Instant,
+    budget: std::time::Duration,
 ) -> Result<(), sqlx::Error> {
-    let remaining = std::time::Duration::from_secs(2)
+    let remaining = budget
         .checked_sub(started.elapsed())
         .filter(|remaining| remaining.as_millis() > 0)
         .ok_or_else(|| sqlx::Error::Protocol("migration164 column lock budget exhausted".into()))?;
@@ -50,8 +51,15 @@ async fn remaining_column_budget(
 // The caller holds the existing migration session advisory lock.
 pub(super) async fn prepare_with_column_wait(
     c: &mut AnyConnection,
-    wait_for_parent: bool,
+    column_wait: Option<std::time::Duration>,
 ) -> Result<(), sqlx::Error> {
+    if column_wait
+        .is_some_and(|budget| budget.as_millis() == 0 || budget.as_millis() > i32::MAX as u128)
+    {
+        return Err(sqlx::Error::Protocol(
+            "migration164 column wait must be 1..=2147483647 milliseconds".into(),
+        ));
+    }
     let ledger: bool = sqlx::query_scalar("SELECT to_regclass('schema_migrations') IS NOT NULL")
         .fetch_one(&mut *c)
         .await?;
@@ -65,38 +73,38 @@ pub(super) async fn prepare_with_column_wait(
     if !column_ok(c).await? {
         let column_started = std::time::Instant::now();
         let mut tx = c.begin().await?;
-        if wait_for_parent {
-            remaining_column_budget(&mut tx, column_started).await?;
+        if let Some(budget) = column_wait {
+            remaining_column_budget(&mut tx, column_started, budget).await?;
             // Queue only the parent, then immediately test all descendant locks.
             // A reader holding only an independent leaf must never be waited on.
             sqlx::query("LOCK TABLE ONLY request_records IN ACCESS EXCLUSIVE MODE")
                 .execute(&mut *tx)
                 .await?;
-            remaining_column_budget(&mut tx, column_started).await?;
+            remaining_column_budget(&mut tx, column_started, budget).await?;
         }
         // Recursive lock acquisition is nonblocking, including DEFAULT and every
         // leaf. Any occupied independent leaf rolls back the parent lock too.
         sqlx::query("LOCK TABLE request_records IN ACCESS EXCLUSIVE MODE NOWAIT")
             .execute(&mut *tx)
             .await?;
-        if wait_for_parent {
-            remaining_column_budget(&mut tx, column_started).await?;
+        if let Some(budget) = column_wait {
+            remaining_column_budget(&mut tx, column_started, budget).await?;
         }
         let exists: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='request_records'::regclass AND attname='started_event_pending' AND NOT attisdropped)").fetch_one(&mut *tx).await?;
         if !exists {
-            if wait_for_parent {
-                remaining_column_budget(&mut tx, column_started).await?;
+            if let Some(budget) = column_wait {
+                remaining_column_budget(&mut tx, column_started, budget).await?;
             }
             sqlx::query("ALTER TABLE request_records ADD COLUMN started_event_pending BIGINT NOT NULL DEFAULT 0").execute(&mut *tx).await?;
         }
-        if wait_for_parent {
-            remaining_column_budget(&mut tx, column_started).await?;
+        if let Some(budget) = column_wait {
+            remaining_column_budget(&mut tx, column_started, budget).await?;
         }
         if !column_ok(&mut tx).await? {
             return Err(conflict());
         }
-        if wait_for_parent {
-            remaining_column_budget(&mut tx, column_started).await?;
+        if let Some(budget) = column_wait {
+            remaining_column_budget(&mut tx, column_started, budget).await?;
         }
         tx.commit().await?;
     }

@@ -70,6 +70,9 @@ enum Command {
         /// Wait once, at most 2s total, for migration164's parent column lock.
         #[arg(long, default_value_t = false)]
         wait_for_started_column: bool,
+        /// Override the total migration164 parent-lock and column transaction budget.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=i32::MAX as u64))]
+        started_column_wait_ms: Option<u64>,
     },
     /// Bind one pre-verified archive to an existing observation in this database.
     ActivateExistingSessionArchive {
@@ -426,6 +429,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
         }
         Command::Migrate {
             wait_for_started_column,
+            started_column_wait_ms,
         } => {
             let database = Database::connect_for_migration(
                 &config.database_url,
@@ -434,7 +438,11 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             .await
             .map_err(|_| "database_connect_failed")?;
             database
-                .migrate_with_started_column_wait(wait_for_started_column)
+                .migrate_with_started_column_wait(
+                    started_column_wait_ms
+                        .or(wait_for_started_column.then_some(2000))
+                        .map(std::time::Duration::from_millis),
+                )
                 .await
                 .map_err(|_| "database_migration_failed")?;
             if let Err(error) = database
@@ -680,6 +688,39 @@ mod shutdown_durability_tests;
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+
+    #[test]
+    fn started_column_wait_cli_preserves_opt_in_and_rejects_invalid_milliseconds() {
+        for (args, expected_bool, expected_ms) in [
+            (vec!["mtc", "migrate"], false, None),
+            (
+                vec!["mtc", "migrate", "--wait-for-started-column"],
+                true,
+                None,
+            ),
+            (
+                vec!["mtc", "migrate", "--started-column-wait-ms", "5000"],
+                false,
+                Some(5000),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Command::Migrate {
+                wait_for_started_column,
+                started_column_wait_ms,
+            } = cli.command
+            else {
+                panic!("expected migrate");
+            };
+            assert_eq!(wait_for_started_column, expected_bool);
+            assert_eq!(started_column_wait_ms, expected_ms);
+        }
+        for value in ["0", "2147483648", "-1"] {
+            assert!(
+                Cli::try_parse_from(["mtc", "migrate", "--started-column-wait-ms", value]).is_err()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn all_mode_starts_oauth_drain_before_long_http_drain_and_joins_both() {
