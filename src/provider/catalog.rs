@@ -1252,14 +1252,11 @@ impl ProviderCatalog {
         &self,
         driver: &str,
     ) -> Result<ResolvedManagedOAuthAdapter, AppError> {
-        if matches!(
-            driver,
-            crate::oauth::codex_device::PROVIDER_DRIVER | crate::oauth::codex_device::OAUTH_DRIVER
-        ) {
-            return Ok(ResolvedManagedOAuthAdapter {
-                backend: ManagedOAuthAdapterBackend::Codex,
-            });
-        }
+        let driver = if driver == crate::oauth::codex_device::OAUTH_DRIVER {
+            crate::oauth::codex_device::PROVIDER_DRIVER
+        } else {
+            driver
+        };
         if let Some(registration) = self
             .builtin_managed_oauth
             .iter()

@@ -74,6 +74,11 @@ pub(crate) fn resolve_refresh_for_credential(
         _ => None,
     };
     if let Some(binding) = super::refresh_recipe::binding(state)? {
+        if driver != provider_driver && driver != super::codex_device::OAUTH_DRIVER {
+            return Err(AppError::Conflict(
+                "OAuth refresh package lifecycle does not match".into(),
+            ));
+        }
         let adapter = catalog.bound_refresh_adapter(&binding, account_id, provider_driver)?;
         if adapter.refresh_url() != stored_refresh_url {
             return Err(AppError::Conflict(

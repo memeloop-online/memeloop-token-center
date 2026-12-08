@@ -1306,3 +1306,83 @@ async fn runtime_management_rejects_scoped_credentials_and_forged_candidate_fiel
         StatusCode::FORBIDDEN
     );
 }
+
+#[tokio::test]
+async fn signed_refresh_recipe_is_loaded_only_after_grants_and_pinned_to_package_and_account() {
+    use crate::oauth::refresh_recipe::{ManagedOAuthRefreshRecipe, RefreshRecipeBinding};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("inventory");
+    write_inventory(&root, false);
+    let path = root.join("example-policy-rewrite/plugin.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut recipe = ManagedOAuthRefreshRecipe::legacy_codex();
+    recipe.provider_id = PROVIDER.into();
+    manifest["contributions"]["managed_oauth_refresh"] = json!([recipe]);
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let runtime = PluginRuntime::load(root.to_str(), db.clone()).unwrap();
+    let trusted = inventory(&db, &[("signed", root.clone())]);
+    let authority = ApplicationPlugins::new(db.clone(), trusted.clone(), &runtime).unwrap();
+    let snapshot = authority.load("signed", 1, "initial").await.unwrap();
+    let account_id = uuid::Uuid::new_v4();
+    let mut binding = RefreshRecipeBinding {
+        package_id: "example-policy-rewrite".into(),
+        package_digest: format!("sha256:{}", "a".repeat(64)),
+        recipe_id: "codex-refresh-v1".into(),
+        account_id,
+    };
+    let adapter = snapshot
+        .providers
+        .bound_refresh_adapter(&binding, account_id, PROVIDER)
+        .unwrap();
+    assert!(matches!(
+        adapter.backend(),
+        crate::provider::ManagedOAuthAdapterBackend::SignedForm(_)
+    ));
+    assert!(
+        ProviderCatalog::builtins()
+            .bound_refresh_adapter(&binding, account_id, PROVIDER)
+            .is_err(),
+        "directory-only bootstrap must not activate recipes"
+    );
+    assert!(
+        snapshot
+            .providers
+            .bound_refresh_adapter(&binding, uuid::Uuid::new_v4(), PROVIDER)
+            .is_err()
+    );
+    assert!(
+        snapshot
+            .providers
+            .bound_refresh_adapter(&binding, account_id, "openai-codex")
+            .is_err()
+    );
+    binding.package_digest = format!("sha256:{}", "b".repeat(64));
+    assert!(
+        snapshot
+            .providers
+            .bound_refresh_adapter(&binding, account_id, PROVIDER)
+            .is_err()
+    );
+    let mut changed = manifest.clone();
+    changed["contributions"]["managed_oauth_refresh"][0]["client_id"] = json!("changed-client");
+    std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    let unchanged_approval = ApplicationPlugins::new(db.clone(), trusted, &runtime).unwrap();
+    assert!(
+        matches!(
+            unchanged_approval.load("signed", 2, "reload").await,
+            Err(AppError::Forbidden)
+        ),
+        "same version with changed recipe requires a new approved manifest digest"
+    );
+    let mut duplicate = ProviderCatalog::builtins();
+    assert!(
+        duplicate
+            .extend([duplicate.get("openai-codex").unwrap().clone()])
+            .is_err(),
+        "native provider duplicate guard remains intact"
+    );
+    db.close().await;
+}

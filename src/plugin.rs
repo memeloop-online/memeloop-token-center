@@ -2386,7 +2386,9 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
         validate_provider_contribution(&manifest.id, provider)?;
     }
     if manifest.contributions.managed_oauth_refresh.len() > 16 {
-        return Err(AppError::BadRequest("too many managed OAuth refresh recipes".into()));
+        return Err(AppError::BadRequest(
+            "too many managed OAuth refresh recipes".into(),
+        ));
     }
     for recipe in &manifest.contributions.managed_oauth_refresh {
         recipe.validate()?;

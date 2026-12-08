@@ -26,9 +26,7 @@ pub(crate) mod managed;
 
 #[cfg(test)]
 use adapter::resolve_managed_oauth_refresh_adapter;
-pub(crate) use adapter::{
-    refresh_managed_oauth_credential, resolve_refresh_for_credential,
-};
+pub(crate) use adapter::{refresh_managed_oauth_credential, resolve_refresh_for_credential};
 pub use cursor::{
     CursorOAuthEndpoints, CursorPollAuthority, CursorPollResult, DEFAULT_CURSOR_LOGIN_URL,
     DEFAULT_CURSOR_POLL_URL, DEFAULT_CURSOR_REFRESH_URL, OAuthLoginStart,

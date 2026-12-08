@@ -105,3 +105,103 @@ fn refresh_failure(kind: OAuthRefreshFailureKind, status: Option<u16>) -> AppErr
 fn refresh_failed() -> AppError {
     refresh_failure(OAuthRefreshFailureKind::ResponseValidation, Some(200))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    struct OnceGuard(AtomicBool);
+    #[async_trait::async_trait]
+    impl OAuthRefreshRequestGuard for OnceGuard {
+        async fn mark_request_started(&self) -> Result<(), AppError> {
+            if self.0.swap(true, Ordering::SeqCst) {
+                Err(AppError::Conflict(
+                    "synthetic exchange already started".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_form_preserves_binding_rotates_or_retains_refresh_and_never_replays_send() {
+        for rotated in [false, true] {
+            let server = MockServer::start().await;
+            let mut response = json!({"access_token":"synthetic-new-access", "expires_in":60});
+            if rotated {
+                response["refresh_token"] = json!("synthetic-new-refresh");
+            }
+            Mock::given(method("POST"))
+                .and(path("/oauth/token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let account_id = uuid::Uuid::new_v4();
+            let state = json!({"schema":"openai-codex-oauth-v1", "account_id":"synthetic-provider-account",
+                "refresh_binding":{"package_id":"synthetic-codex", "package_digest":format!("sha256:{}", "a".repeat(64)), "recipe_id":"codex-refresh-v1", "account_id":account_id}});
+            let credential = UpstreamCredential::OAuth {
+                access_token: "synthetic-old-access".into(),
+                refresh_token: Some("synthetic-old-refresh".into()),
+                expires_at: Some(1),
+                header: "authorization".into(),
+                prefix: "Bearer ".into(),
+                adapter_state: Some(state.clone()),
+                proxy_url: None,
+                proxy_network_scope: None,
+            };
+            let mut recipe = ManagedOAuthRefreshRecipe::legacy_codex();
+            recipe.provider_id = "synthetic-codex".into();
+            recipe.client_id = "synthetic-client".into();
+            let client = crate::build_http_client().unwrap();
+            let guard = OnceGuard(AtomicBool::new(false));
+            let endpoint = format!("{}/oauth/token", server.uri());
+            let refreshed = refresh(&client, &credential, &recipe, true, &endpoint, &guard)
+                .await
+                .unwrap();
+            let encoded = serde_json::to_value(&refreshed).unwrap();
+            assert_eq!(encoded["access_token"], "synthetic-new-access");
+            assert_eq!(
+                encoded["refresh_token"],
+                if rotated {
+                    "synthetic-new-refresh"
+                } else {
+                    "synthetic-old-refresh"
+                }
+            );
+            assert_eq!(encoded["adapter_state"], state);
+            assert!(
+                refresh(&client, &credential, &recipe, true, &endpoint, &guard)
+                    .await
+                    .is_err()
+            );
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let request = &requests[0];
+            let form = url::form_urlencoded::parse(&request.body)
+                .into_owned()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(
+                form,
+                std::collections::BTreeMap::from([
+                    ("grant_type".into(), "refresh_token".into()),
+                    ("client_id".into(), "synthetic-client".into()),
+                    ("refresh_token".into(), "synthetic-old-refresh".into()),
+                    ("scope".into(), "openid profile email".into())
+                ])
+            );
+            assert!(request.headers.get("authorization").is_none());
+            assert_eq!(
+                request.headers.get("content-type").unwrap(),
+                "application/x-www-form-urlencoded"
+            );
+        }
+    }
+}

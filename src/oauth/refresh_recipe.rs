@@ -90,3 +90,84 @@ pub(crate) fn binding(
         })
         .transpose()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{ProviderCatalog, UpstreamCredential};
+    use serde_json::json;
+
+    #[test]
+    fn closed_form_recipe_rejects_templates_headers_and_other_protocols() {
+        let valid = ManagedOAuthRefreshRecipe::legacy_codex();
+        valid.validate().unwrap();
+        for key in ["headers", "body_template", "client_secret", "pkce"] {
+            let mut value = serde_json::to_value(&valid).unwrap();
+            value[key] = json!("not a host contract");
+            assert!(serde_json::from_value::<ManagedOAuthRefreshRecipe>(value).is_err());
+        }
+        for (key, value) in [
+            ("token_endpoint", "https://other.invalid/oauth/token"),
+            ("scope", "${refresh_token}"),
+            ("adapter_state_schema", "unknown"),
+        ] {
+            let mut encoded = serde_json::to_value(&valid).unwrap();
+            encoded[key] = json!(value);
+            assert!(
+                serde_json::from_value::<ManagedOAuthRefreshRecipe>(encoded)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn bound_refresh_never_falls_back_when_package_is_missing_or_binding_is_malformed() {
+        let account_id = Uuid::new_v4();
+        let mut credential = UpstreamCredential::OAuth {
+            access_token: "synthetic-access".into(),
+            refresh_token: Some("synthetic-refresh".into()),
+            expires_at: Some(1),
+            header: "authorization".into(),
+            prefix: "Bearer ".into(),
+            adapter_state: Some(
+                json!({"schema":"openai-codex-oauth-v1", "account_id":"synthetic-provider-account",
+                "refresh_binding": {"package_id":"synthetic-codex", "package_digest":format!("sha256:{}", "a".repeat(64)), "recipe_id":"codex-refresh-v1", "account_id":account_id}}),
+            ),
+            proxy_url: None,
+            proxy_network_scope: None,
+        };
+        let catalog = ProviderCatalog::builtins();
+        let resolve = |credential: &UpstreamCredential| {
+            super::super::adapter::resolve_refresh_for_credential(
+                &catalog,
+                "openai-codex",
+                super::super::managed::codex::TOKEN_ENDPOINT,
+                credential,
+                account_id,
+                "openai-codex",
+            )
+        };
+        assert!(
+            resolve(&credential).is_err(),
+            "native driver must not rescue a missing signed binding"
+        );
+        if let UpstreamCredential::OAuth {
+            adapter_state: Some(state),
+            ..
+        } = &mut credential
+        {
+            state["refresh_binding"] = json!({"package_id":"malformed"});
+        }
+        assert!(resolve(&credential).is_err());
+        if let UpstreamCredential::OAuth {
+            adapter_state: Some(state),
+            ..
+        } = &mut credential
+        {
+            state.as_object_mut().unwrap().remove("refresh_binding");
+        }
+        resolve(&credential).unwrap();
+    }
+}
