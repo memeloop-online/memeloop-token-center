@@ -28,7 +28,7 @@ pub(in crate::db) async fn inspect(
         return Ok(None);
     }
     let last = *versions.last().unwrap();
-    if !(163..=169).contains(&last) {
+    if !(163..=169).contains(&last) && last != 176 {
         return Err(drift("unsupported migration sequence"));
     }
     let expected: Vec<_> = POSTGRES_MIGRATIONS
@@ -115,6 +115,23 @@ pub(in crate::db) async fn inspect(
                 return Err(drift("unregistered capability column; provenance required"));
             }
         }
+    }
+    if last == 176 {
+        let retirement_column = sqlx::query(
+            "SELECT format_type(a.atttypid,a.atttypmod) AS typ,a.attnotnull FROM pg_attribute a WHERE a.attrelid=to_regclass('archive_staging_attempts') AND a.attname='historical_retirement' AND NOT a.attisdropped",
+        )
+        .fetch_optional(&mut *c)
+        .await?
+        .ok_or_else(|| drift("historical retirement column missing"))?;
+        if retirement_column.try_get::<String, _>("typ")? != "text"
+            || retirement_column.try_get::<bool, _>("attnotnull")?
+        {
+            return Err(drift("historical retirement column signature differs"));
+        }
+        signatures.push(CatalogSignature {
+            object: "archive_staging_attempts.historical_retirement".into(),
+            signature: "text:nullable=true".into(),
+        });
     }
     if last >= 168 {
         super::exact_import::verify_postgres(c).await?;
