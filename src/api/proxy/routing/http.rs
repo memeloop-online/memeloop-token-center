@@ -2063,6 +2063,20 @@ mod tests {
             admission,
             None,
         );
+        // Keep the two queue jobs independent of SQLite connection startup.
+        let sidecar = &state.routing_persistence_db;
+        let progress = crate::db::DatabaseReadinessProgress::new();
+        let mut first = sidecar
+            .acquire_readiness_connection(&progress, crate::db::DatabaseReadinessStage::Ping)
+            .await
+            .unwrap();
+        let mut second = sidecar
+            .acquire_readiness_connection(&progress, crate::db::DatabaseReadinessStage::Ping)
+            .await
+            .unwrap();
+        first.return_to_pool().await;
+        second.return_to_pool().await;
+        assert!(progress.snapshot(sidecar).pool_idle >= 2);
         let result = send_reqwest_proxy_route_with_preparation(
             &state,
             &HeaderMap::new(),
@@ -2081,6 +2095,7 @@ mod tests {
         );
         if drain_before_terminal {
             state.routing_persistence.drain_for_test().await;
+            let queue = state.routing_persistence.render_routing();
             assert_eq!(
                 state
                     .db
@@ -2088,7 +2103,8 @@ mod tests {
                     .await
                     .unwrap()
                     .len(),
-                1
+                1,
+                "{queue}"
             );
         }
         assert!(classify_attempt_failure(&result, None).is_none());
@@ -2099,7 +2115,8 @@ mod tests {
             .request_upstream_transport_diagnostics(request_id)
             .await
             .unwrap();
-        assert_eq!(diagnostics.len(), 1);
+        let queue = state.routing_persistence.render_routing();
+        assert_eq!(diagnostics.len(), 1, "{queue}");
         let diagnostic = &diagnostics[0];
         assert_eq!(diagnostic.route_id, route.route.route_id);
         assert_eq!(diagnostic.upstream_account_id, account_id);
@@ -2109,9 +2126,10 @@ mod tests {
         assert_eq!(diagnostic.failure_stage, "destination_rejected");
         // The queue accepts both the diagnostic and the terminal probe completion.
         assert!(
-            state.routing_persistence.render_routing().contains(
+            queue.contains(
                 "memeloop_token_center_routing_persistence_total{outcome=\"accepted\"} 2\n"
-            )
+            ),
+            "{queue}"
         );
         pool.close().await;
     }
