@@ -290,6 +290,17 @@ impl Database {
         } else {
             "SELECT id,created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM request_records WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32"
         };
+        let candidates = if self.backend == DatabaseBackend::PostgreSql {
+            candidates.replace(
+                "SELECT id, created_at, tenant_id, key_id FROM request_records\n                WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32",
+                "SELECT request_id AS id, created_at, tenant_id, key_id FROM request_started_event_duties ORDER BY created_at,request_id LIMIT 32",
+            ).replace(
+                "SELECT id,created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM request_records WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32",
+                "SELECT request_id AS id,created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM request_started_event_duties ORDER BY created_at,request_id LIMIT 32",
+            )
+        } else {
+            candidates.to_owned()
+        };
         let candidates = if archives {
             format!(
                 "{candidates} UNION

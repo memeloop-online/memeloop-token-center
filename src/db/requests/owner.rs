@@ -127,7 +127,8 @@ impl Database {
     ) -> Result<(), AppError> {
         // Only the transaction that created this exact request may initialize
         // its owner. No acquisition retry may take over an existing request.
-        let (lease_assignment, expiry_or_duration) = if defer_started {
+        let thin_started = defer_started && self.backend == DatabaseBackend::PostgreSql;
+        let (lease_assignment, expiry_or_duration) = if defer_started && !thin_started {
             (
                 format!(
                     "proxy_owner_expires_at={} + $7,started_event_pending=1",
@@ -157,6 +158,24 @@ impl Database {
             .await?;
         if updated.rows_affected() != 1 {
             return Err(AppError::Conflict("new request ownership changed".into()));
+        }
+        if thin_started {
+            let row = sqlx::query("SELECT protocol,model,request_object FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND reservation_id=$5")
+                .bind(owner.request_id.to_string()).bind(created_at)
+                .bind(owner.tenant_id.to_string()).bind(owner.key_id.to_string())
+                .bind(owner.reservation_id.to_string()).fetch_one(&mut **tx).await?;
+            let request = NewRequest {
+                request_id: owner.request_id,
+                tenant_id: owner.tenant_id,
+                key_id: owner.key_id,
+                reservation_id: owner.reservation_id,
+                protocol: row.try_get("protocol")?,
+                model: row.try_get("model")?,
+                request_object: row.try_get("request_object")?,
+                upstream_account_id: None,
+                model_route_id: None,
+            };
+            super::started_duty::enqueue(tx, &request, created_at).await?;
         }
         Ok(())
     }

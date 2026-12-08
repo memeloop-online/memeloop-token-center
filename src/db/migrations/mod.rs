@@ -15,6 +15,7 @@ mod online147_tests;
 mod online164;
 #[cfg(test)]
 mod online164_tests;
+mod online165;
 mod online173;
 #[cfg(test)]
 mod online173_tests;
@@ -25,6 +26,7 @@ mod operator_identity170;
 mod operator_identity170_tests;
 mod operator_identity_convergence;
 mod plaintext_sweep;
+pub(crate) mod started_duty;
 #[cfg(test)]
 mod transport_policy_tests;
 
@@ -1881,6 +1883,9 @@ pub(super) async fn validate_locator_window_capability(
 pub(super) async fn validate_started_capability(
     connection: &mut AnyConnection,
 ) -> Result<(), sqlx::Error> {
+    if started_duty::verified(connection).await? {
+        return Ok(());
+    }
     online164::verify(connection).await
 }
 
@@ -1930,8 +1935,11 @@ impl Database {
             sqlx::query_scalar::<_, i64>("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&mut *connection)
                 .await?;
+        let replacement = matches!(self.backend, DatabaseBackend::PostgreSql)
+            && started_duty::verified(connection).await?;
         let missing_migration_count = migrations
             .iter()
+            .filter(|migration| !(replacement && migration.version == 164))
             .filter(|migration| applied_versions.binary_search(&migration.version).is_err())
             .count();
         Ok(DatabaseSchemaStatus {
@@ -1945,11 +1953,12 @@ impl Database {
         self.migrate_with_started_column_wait(false).await
     }
 
-    /// Explicit maintenance opt-in: queue the 164 parent lock once, bounded to 2s.
-    /// Default startup/setup callers continue to use `migrate()` and NOWAIT.
+    /// Compatibility entry for the former bounded-column migration option.
+    /// PostgreSQL now installs the forward duty catalog without parent DDL;
+    /// the legacy flag never reintroduces the partition-index prerequisite.
     pub async fn migrate_with_started_column_wait(
         &self,
-        wait_for_parent: bool,
+        _wait_for_parent: bool,
     ) -> Result<(), sqlx::Error> {
         let mut connection = self.pool.acquire().await?;
         let initial_identity_ledger = if matches!(self.backend, DatabaseBackend::PostgreSql) {
@@ -1990,11 +1999,11 @@ impl Database {
             }
             inspection.rollback().await?;
             online147::prepare(&mut connection).await?;
-            if wait_for_parent {
-                online164::prepare_with_column_wait(&mut connection, true).await?;
-            } else {
-                online164::prepare(&mut connection).await?;
-            }
+            // The forward catalog has no partition-wide pending index. Install
+            // and authenticate its own receipt, under the same migration lock.
+            let mut replacement = connection.begin().await?;
+            started_duty::install(&mut replacement).await?;
+            replacement.commit().await?;
             online173::prepare(&mut connection).await?;
             online174::prepare(&mut connection).await?;
             online175::prepare(&mut connection).await?;
@@ -2164,7 +2173,9 @@ impl Database {
             online173::verify(&mut connection).await?;
             online174::verify(&mut connection).await?;
             online175::verify(&mut connection).await?;
-            self.install_schema_track(super::capability::SchemaTrack::Linear176)?;
+            self.install_schema_track(super::capability::SchemaTrack::StartedDuty {
+                generation: 176,
+            })?;
         }
         Ok(())
     }
@@ -2272,6 +2283,14 @@ pub(super) async fn apply_migration_range(
         if applied {
             continue;
         }
+        if migration.version == 164
+            && transaction.as_mut().backend_name() == "PostgreSQL"
+            && started_duty::verified(&mut *transaction).await?
+        {
+            // Explicitly bypass the generic ledger INSERT below. The original
+            // 164 SQL has not run, so its historical receipt must remain absent.
+            continue;
+        }
         if migration.version == 143 && transaction.as_mut().backend_name() == "PostgreSQL" {
             if last >= 146 && migrations.iter().any(|pending| pending.version == 146) {
                 sqlx::query(
@@ -2292,6 +2311,8 @@ pub(super) async fn apply_migration_range(
             online147::apply(&mut *transaction, migration.sql).await
         } else if migration.version == 164 && transaction.as_mut().backend_name() == "PostgreSQL" {
             online164::apply(&mut *transaction, migration.sql).await
+        } else if migration.version == 165 && transaction.as_mut().backend_name() == "PostgreSQL" {
+            online165::apply(transaction, migration.sql).await
         } else if migration.version == 170 && transaction.as_mut().backend_name() == "PostgreSQL" {
             if operator_identity170::adopt(transaction, migrations).await? {
                 Ok(())

@@ -708,7 +708,7 @@ impl Database {
         if self.legacy163_mode()? {
             insert_request_started_event_in_transaction(&mut transaction, &started, now).await?;
         } else {
-            mark_started_event_pending(&mut transaction, &started).await?;
+            mark_started_event_pending(&mut transaction, &started, now).await?;
         }
         transaction.commit().await?;
         Ok(reservation)
@@ -964,7 +964,7 @@ impl Database {
                 })?;
         }
         if !publish_started && !initialize_owner {
-            mark_started_event_pending(&mut transaction, &started_request)
+            mark_started_event_pending(&mut transaction, &started_request, now)
                 .await
                 .map_err(|error| {
                     admission_failure(input.request_id, "started_obligation", error)
@@ -2704,7 +2704,7 @@ pub(crate) async fn publish_request_started_with_obligation_in_transaction(
     )
     .await?;
     if deferred {
-        mark_started_event_pending(transaction, request).await
+        mark_started_event_pending(transaction, request, now).await
     } else {
         insert_request_started_event_in_transaction(transaction, request, now).await
     }
@@ -2802,6 +2802,15 @@ pub(super) async fn prepare_pending_started_in_transaction(
     if !started_marker {
         return Ok(None);
     }
+    if transaction.as_mut().backend_name() == "PostgreSQL" {
+        let Some((request, created_at)) =
+            super::started_duty::take(transaction, request_id).await?
+        else {
+            return Ok(None);
+        };
+        return prepare_request_started_event_in_transaction(transaction, &request, created_at)
+            .await;
+    }
     // The row lock serializes recovery with terminal publishers. Clearing the
     // obligation and publishing the event share a commit, including retries.
     let row = sqlx::query("UPDATE request_records SET started_event_pending = started_event_pending WHERE id = $1 AND started_event_pending = 1 RETURNING id,created_at,tenant_id,key_id,reservation_id,protocol,model,request_object")
@@ -2836,7 +2845,11 @@ pub(super) async fn prepare_pending_started_in_transaction(
 async fn mark_started_event_pending(
     transaction: &mut Transaction<'_, Any>,
     request: &NewRequest,
+    created_at: i64,
 ) -> Result<(), AppError> {
+    if transaction.as_mut().backend_name() == "PostgreSQL" {
+        return super::started_duty::enqueue(transaction, request, created_at).await;
+    }
     sqlx::query("UPDATE request_records SET started_event_pending = 1 WHERE id = $1 AND reservation_id = $2")
         .bind(request.request_id.to_string())
         .bind(request.reservation_id.to_string())

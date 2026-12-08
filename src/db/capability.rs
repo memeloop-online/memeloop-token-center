@@ -35,6 +35,7 @@ pub enum SchemaTrack {
     Linear174,
     Linear175,
     Linear176,
+    StartedDuty { generation: i64 },
 }
 impl SchemaTrack {
     pub(crate) fn linear_generation(&self) -> i64 {
@@ -53,6 +54,7 @@ impl SchemaTrack {
             Self::Linear174 => 174,
             Self::Linear175 => 175,
             Self::Linear176 => 176,
+            Self::StartedDuty { generation } => *generation,
         }
     }
 }

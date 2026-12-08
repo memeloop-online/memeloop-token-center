@@ -11,6 +11,7 @@ mod session_attribution;
 mod session_routing;
 mod settlement;
 mod stats;
+mod started_duty;
 mod terminal_projection;
 mod terminal_recovery;
 pub use terminal_recovery::{TerminalRecoveryIdentity, TerminalRecoveryReport};

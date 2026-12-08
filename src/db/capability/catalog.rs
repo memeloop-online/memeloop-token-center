@@ -48,9 +48,12 @@ pub(in crate::db) async fn inspect(
     {
         return Err(drift("unsupported migration sequence"));
     }
+    let started_duty = crate::db::migrations::started_duty::verified(c).await?;
     let expected: Vec<_> = POSTGRES_MIGRATIONS
         .iter()
-        .filter(|m| m.version <= last)
+        .filter(|m| {
+            m.version <= last && (m.version != 164 || versions.contains(&164) || !started_duty)
+        })
         .collect();
     if rows.len() != expected.len() {
         return Err(drift("migration ledger gap"));
@@ -78,6 +81,11 @@ pub(in crate::db) async fn inspect(
         175 => SchemaTrack::Linear175,
         176 => SchemaTrack::Linear176,
         _ => return Err(drift("unsupported runtime schema track")),
+    };
+    let track = if started_duty {
+        SchemaTrack::StartedDuty { generation: last }
+    } else {
+        track
     };
     let mut signatures = Vec::new();
     for requirement in permissions::requirements_at(role, last) {
@@ -110,9 +118,38 @@ pub(in crate::db) async fn inspect(
             ),
         });
     }
+    if started_duty {
+        let operations: &[&str] = match role {
+            CapabilityRole::HistoryReader | CapabilityRole::Control => &["SELECT"],
+            _ => &["SELECT", "INSERT", "UPDATE", "DELETE"],
+        };
+        for table in [
+            "request_started_event_duties",
+            "request_started_duty_receipt",
+        ] {
+            for operation in operations {
+                // The immutable receipt is read-only at runtime.
+                if table == "request_started_duty_receipt" && *operation != "SELECT" {
+                    continue;
+                }
+                let allowed: bool =
+                    sqlx::query_scalar("SELECT has_table_privilege(to_regclass($1),$2)")
+                        .bind(table)
+                        .bind(*operation)
+                        .fetch_one(&mut *c)
+                        .await?;
+                if !allowed {
+                    return Err(drift("started duty role privilege missing"));
+                }
+            }
+        }
+    }
     let manifest = manifest();
     for node in manifest.nodes.iter().skip(1) {
         for column in &node.columns {
+            if node.id == "proxy.started_pending.v1" && started_duty {
+                continue;
+            }
             let row=sqlx::query("SELECT format_type(a.atttypid,a.atttypmod) AS typ,a.attnotnull FROM pg_attribute a WHERE a.attrelid=to_regclass($1) AND a.attname=$2 AND NOT a.attisdropped")
                 .bind(column.table).bind(column.name).fetch_optional(&mut *c).await?;
             let required = last
@@ -174,6 +211,9 @@ pub(in crate::db) async fn inspect(
         super::exact_import::verify_postgres(c).await?;
     }
     if last >= 164 {
+        if !started_duty {
+            return Err(drift("PostgreSQL started duty forward migration required"));
+        }
         crate::db::migrations::validate_started_capability(c).await?;
     }
     if last >= 167 {
