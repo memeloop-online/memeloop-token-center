@@ -310,3 +310,28 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   assert.equal(admits(jobs['publish-ghcr']?.if), false, 'unvalidated version tags remain blocked');
   assert.equal(admits(jobs['publish-github-release']?.if), false);
 });
+
+
+test('release HTTP remains independent and only opportunistically reuses verified same-run input', () => {
+  const workflow = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const http = workflow.jobs?.['signed-release-http'];
+  assert.equal(http?.needs, 'changes', 'npm and input assembly must not block independent HTTP acceptance');
+  const steps = http?.steps ?? [];
+  const lookup = steps.find(step => step.name === 'Look once for an already sealed gateway from this run');
+  assert.equal(lookup?.if, "needs.changes.outputs.memory == 'true' && github.run_attempt == 1");
+  assert.equal(lookup?.with?.pattern, 'memory-binary-${{ github.sha }}');
+  assert.equal(lookup?.with?.['digest-mismatch'], 'error');
+  for (const field of ['run-id', 'repository', 'github-token']) assert.equal(lookup?.with?.[field], undefined);
+  const selection = steps.find(step => step.id === 'gateway')?.run ?? '';
+  assert.ok(selection.includes('verify-release-service-input.ts'));
+  assert.ok(selection.includes('install-memory-binary.ts'));
+  assert.ok(selection.includes('Linux x86_64'));
+  assert.ok(selection.includes('git rev-parse HEAD'));
+  assert.ok(!selection.includes('sleep'));
+  const build = steps.find(step => step.run?.includes('cargo build --locked --release'));
+  assert.equal(build?.if, "steps.gateway.outputs.reused != 'true'");
+  const requests = steps.find(step => step.name === 'Verify all eleven remaining-quota requests through release HTTP');
+  assert.equal(requests?.env?.MTC_RELEASE_GATEWAY_BINARY, '${{ steps.gateway.outputs.binary }}');
+  assert.ok(requests?.run?.includes('--ignored --exact api::proxy::tests::soonest_reset::remaining_quota_release_gateway_over_http --nocapture'));
+  assert.ok(requests?.run?.includes('1 passed; 0 failed; 0 ignored;'));
+});
