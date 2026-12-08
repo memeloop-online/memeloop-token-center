@@ -155,7 +155,7 @@ jobs:
   web:
     needs: changes
     if: needs.changes.outputs.web == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 60
     defaults:
       run:
@@ -184,7 +184,14 @@ jobs:
           retention-days: 3
       - name: Install the Chromium driver used by Cucumber.js steps
         timeout-minutes: 15
-        run: npx playwright install --with-deps chromium
+        env:
+          WEB_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          if [[ "$WEB_RUNNER_ENVIRONMENT" == self-hosted ]]; then
+            npx playwright install chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
       - name: Run browser-backed web contracts
         if: needs.changes.outputs.browser_contracts == 'true'
         run: MTC_REQUIRE_BROWSER=1 npm run test:localization
