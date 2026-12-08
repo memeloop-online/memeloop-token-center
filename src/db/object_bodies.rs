@@ -357,12 +357,7 @@ impl Database {
                         // both SQL bindings disappeared. With no staging receipt
                         // there is nothing to retire: use the verified raw capture
                         // for this projection, but keep the old request pointer.
-                        let recoverable_request = side == "request"
-                            && crate::gateway_body::request_spool::source_request_id(&old)
-                                == Some(request_id);
-                        if !recoverable_request
-                            || !archive.verified_legacy_source(&old, &effective).await?
-                        {
+                        if !bare || !archive.verified_legacy_source(&old, &effective).await? {
                             return Ok(false);
                         }
                         let mut tx = self.begin_write_transaction().await?;
