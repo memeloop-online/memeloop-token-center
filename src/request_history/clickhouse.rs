@@ -249,6 +249,32 @@ impl ClickHouse {
             .flatten())
     }
 
+    /// Independently read the exact native revision already acknowledged by
+    /// delivery. Acknowledgement alone is not proof that the fact is readable.
+    pub(crate) async fn read_retirement_statistics(
+        &self,
+        identity: &super::HistoryIdentity,
+        acknowledged_revision: i64,
+        acknowledged_hash: &str,
+    ) -> Result<Option<HistorySnapshot>, HistoryError> {
+        let snapshot = self
+            .baseline_snapshots(std::slice::from_ref(identity))
+            .await?
+            .pop()
+            .flatten();
+        let Some(snapshot) = snapshot else {
+            return Ok(None);
+        };
+        if &snapshot.identity != identity
+            || snapshot.revision != acknowledged_revision
+            || snapshot.statistics.is_none()
+            || super::canonical_hash(&snapshot)? != acknowledged_hash
+        {
+            return Ok(None);
+        }
+        Ok(Some(snapshot))
+    }
+
     /// One authorized physical-identity query for a complete maintenance page.
     pub(crate) async fn baseline_snapshots(
         &self,

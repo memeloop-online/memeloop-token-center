@@ -591,6 +591,7 @@ test('supplier cause stays shared through list, keyboard tooltip, detail and ter
       // Focus still requests the description even when it is not visible yet.
       await drawer.locator('.request-outcome small').hover();
       await drawer.locator('.close').hover();
+      assert.equal(await tooltip.isVisible(), true, 'leaving the nested trigger exposes the focused description before the hide timer');
       await page.clock.runFor(250);
       await tooltip.waitFor();
       await page.clock.runFor(250);

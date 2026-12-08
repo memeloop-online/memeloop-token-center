@@ -5,7 +5,10 @@ use sqlx::{Column, ValueRef};
 
 mod event_capture;
 mod summary_batch;
-pub(crate) use event_capture::{EventDraft, PreparedEventCapture};
+pub(crate) use event_capture::{
+    ArchiveEventAcceptance, ArchiveEventTransition, EventDraft, FrozenArchiveEvents,
+    FrozenGenerationEvents, FrozenOperationalEvents, PreparedEventCapture, TerminalEventAuthority,
+};
 pub(super) use summary_batch::SummaryBatch;
 
 /// Preserve the original scalar types rather than coercing unknown money to zero.
@@ -197,7 +200,13 @@ pub(super) async fn source_generation_envelope_in_transaction(
             .fetch_one(&mut **transaction)
             .await?;
     let mut originals = serde_json::Map::new();
-    originals.insert("request".into(), original_row(&request)?);
+    let mut request = original_row(&request)?;
+    // A publisher receipt is transient machinery, not part of the job's
+    // canonical history payload, even when a real business update races it.
+    if let Some(row) = request.as_object_mut() {
+        row.remove("request_event_envelope_json");
+    }
+    originals.insert("request".into(), request);
     for (name, sql) in [
         (
             "statistics",

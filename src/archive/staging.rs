@@ -15,8 +15,20 @@ use crate::{archive_staging::ArchiveStagingKey, error::AppError};
 pub trait ArchiveStagingObjectStore: Send + Sync {
     /// Resume only durably released carrier objects. Active receipts are not
     /// permission to delete a body or a shared CAS object.
-    async fn reap_released_carrier_objects(&self) -> Result<u64, AppError> {
+    async fn reap_released_carrier_objects(
+        &self,
+        _database: &crate::db::Database,
+    ) -> Result<u64, AppError> {
         Ok(0)
+    }
+
+    /// Historical evidence identifies only one owned physical object.
+    async fn delete_and_verify_archive_staging_object(
+        &self,
+        _key: ArchiveStagingKey,
+        _locator: &str,
+    ) -> Result<bool, AppError> {
+        Err(AppError::storage("exact_staging_cleanup_unavailable"))
     }
 
     async fn delete_archive_staging_segment(&self, key: ArchiveStagingKey) -> Result<(), AppError>;
@@ -139,8 +151,25 @@ impl ArchiveStore {
 
 #[async_trait::async_trait]
 impl ArchiveStagingObjectStore for ArchiveStore {
-    async fn reap_released_carrier_objects(&self) -> Result<u64, AppError> {
-        ArchiveStore::reap_released_carrier_objects(self).await
+    async fn reap_released_carrier_objects(
+        &self,
+        database: &crate::db::Database,
+    ) -> Result<u64, AppError> {
+        ArchiveStore::reap_released_carrier_objects(self, Some(database)).await
+    }
+
+    async fn delete_and_verify_archive_staging_object(
+        &self,
+        key: ArchiveStagingKey,
+        locator: &str,
+    ) -> Result<bool, AppError> {
+        let deletion = self.delete_archive_staging_object(key, locator).await;
+        let (store, path) = self.resolve(locator)?;
+        match store.head(&path).await {
+            Err(object_store::Error::NotFound { .. }) => Ok(true),
+            Ok(_) => deletion.map(|_| false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn delete_archive_staging_segment(&self, key: ArchiveStagingKey) -> Result<(), AppError> {

@@ -286,12 +286,9 @@ impl Database {
                 receipts(&mut tx, &values, now, true).await?;
                 tx.commit().await?;
             }
-            let more = tokio::time::timeout(
-                Duration::from_millis(100),
-                self.apply_allocation_history(tenant, &lease, now),
-            )
-            .await
-            .map_err(|_| AppError::internal("allocation_history_apply_timeout"))??;
+            // The background target owns the overall deadline. Preserve the
+            // transaction's short PostgreSQL lock and statement limits here.
+            let more = self.apply_allocation_history(tenant, &lease, now).await?;
             if !more {
                 break;
             }
@@ -307,7 +304,9 @@ impl Database {
         lease: &str,
         now: i64,
     ) -> Result<bool, AppError> {
+        let started = std::time::Instant::now();
         let mut tx = self.begin_write_transaction().await?;
+        let pool_wait = started.elapsed();
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 .execute(&mut *tx)
@@ -328,13 +327,15 @@ impl Database {
         // Match the PostgreSQL-source lock order: source mode, selection revision, worker state.
         sqlx::query("INSERT INTO group_allocation_revisions(tenant_id,revision,refreshed_at) VALUES($1,1,$2) ON CONFLICT(tenant_id) DO UPDATE SET revision=group_allocation_revisions.revision+1,refreshed_at=$2")
             .bind(tenant.to_string()).bind(now).execute(&mut *tx).await?;
+        let revision_acquired = std::time::Instant::now();
+        let setup_and_revision_wait = started.elapsed().saturating_sub(pool_wait);
         let state = sqlx::query("UPDATE group_allocation_history_state SET lease_until=$3 WHERE tenant_id=$1 AND lease=$2 AND lease_until>$4 RETURNING scanned,ready")
             .bind(tenant.to_string()).bind(lease).bind(now+LEASE_MS).bind(now).fetch_optional(&mut *tx).await?;
         let Some(state) = state else {
             return Ok(false);
         };
-        let rows = sqlx::query("SELECT source,request_id,revision,created_at,account_id,requests,tokens,covered FROM group_allocation_history_receipts WHERE tenant_id=$1 ORDER BY bootstrap DESC,source,request_id,revision LIMIT 256")
-            .bind(tenant.to_string()).fetch_all(&mut *tx).await?;
+        let rows = sqlx::query("SELECT source,request_id,revision,created_at,account_id,requests,tokens,covered FROM group_allocation_history_receipts WHERE tenant_id=$1 AND created_at>=$2 ORDER BY bootstrap DESC,source,request_id,revision LIMIT 256")
+            .bind(tenant.to_string()).bind((now/HOUR_MS-23)*HOUR_MS).fetch_all(&mut *tx).await?;
         let mut latest = BTreeMap::<(String, Uuid), AllocationContribution>::new();
         for row in &rows {
             let value = contribution(row, tenant)?;
@@ -444,10 +445,11 @@ impl Database {
         // Both probes observe the same transaction snapshot after the exact receipt
         // deletion. Keep each bounded to one row while sharing one round trip.
         let pending_state = sqlx::query(
-            "SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM group_allocation_history_receipts WHERE tenant_id=$1 LIMIT 1) q) AS pending,
-                    (SELECT COUNT(*) FROM (SELECT 1 FROM group_allocation_history_receipts WHERE tenant_id=$1 AND bootstrap=1 LIMIT 1) q) AS bootstrap_pending",
+            "SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM group_allocation_history_receipts WHERE tenant_id=$1 AND created_at>=$2 LIMIT 1) q) AS pending,
+                    (SELECT COUNT(*) FROM (SELECT 1 FROM group_allocation_history_receipts WHERE tenant_id=$1 AND created_at>=$2 AND bootstrap=1 LIMIT 1) q) AS bootstrap_pending",
         )
         .bind(tenant.to_string())
+        .bind((now / HOUR_MS - 23) * HOUR_MS)
         .fetch_one(&mut *tx)
         .await?;
         let pending: i64 = pending_state.try_get("pending")?;
@@ -471,36 +473,19 @@ impl Database {
             sqlx::query("INSERT INTO group_allocation_pending(tenant_id,account_id,hour_bucket,requests) SELECT tenant_id,account_id,created_at/3600000,COUNT(*) FROM group_allocation_reservations WHERE tenant_id=$1 AND created_at>=$2 GROUP BY tenant_id,account_id,created_at/3600000")
                 .bind(tenant.to_string()).bind((now/HOUR_MS-23)*HOUR_MS).execute(&mut *tx).await?;
         }
-        for table in [
-            "group_allocation_history_receipts",
-            "group_allocation_history_contributions",
-        ] {
-            // Table identifiers are a fixed internal allowlist; the time and tenant are bound.
-            let key = if table.ends_with("receipts") {
-                "source,request_id,revision"
-            } else {
-                "source,request_id"
-            };
-            let sql = format!(
-                "DELETE FROM {table} WHERE tenant_id=$1 AND ({key}) IN (SELECT {key} FROM {table} WHERE tenant_id=$1 AND created_at<$2 ORDER BY created_at LIMIT 512)"
-            );
-            sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(tenant.to_string())
-                .bind((now / HOUR_MS - 23) * HOUR_MS)
-                .execute(&mut *tx)
-                .await?;
-        }
-        sqlx::query(
-            "DELETE FROM group_allocation_history_hours WHERE tenant_id=$1 AND hour_bucket<$2",
-        )
-        .bind(tenant.to_string())
-        .bind(now / HOUR_MS - 23)
-        .execute(&mut *tx)
-        .await?;
+        // Expired rows are collected by the bounded background prune, outside
+        // this transaction's foreground allocation revision lock.
         let more = !scanned || pending != 0;
         sqlx::query("UPDATE group_allocation_history_state SET ready=$3,lease_until=$4 WHERE tenant_id=$1 AND lease=$2")
             .bind(tenant.to_string()).bind(lease).bind(i64::from(ready)).bind(if more {now+LEASE_MS} else {0}).execute(&mut *tx).await?;
         tx.commit().await?;
+        tracing::debug!(
+            operation = "allocation_history_apply",
+            pool_wait_micros = pool_wait.as_micros() as u64,
+            setup_and_revision_wait_micros = setup_and_revision_wait.as_micros() as u64,
+            revision_held_micros = revision_acquired.elapsed().as_micros() as u64,
+            "allocation history batch applied"
+        );
         Ok(more)
     }
 }

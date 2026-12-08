@@ -799,9 +799,26 @@ impl Fixture {
         archive_before_terminal: ArchiveBeforeTerminal,
         project_terminal: bool,
     ) -> Self {
-        let mut state = AppState::initialize(Config::for_test(database_url))
-            .await
-            .unwrap();
+        Self::new_with_config(
+            Config::for_test(database_url),
+            inline_request,
+            protocol,
+            admission,
+            archive_before_terminal,
+            project_terminal,
+        )
+        .await
+    }
+
+    async fn new_with_config(
+        config: Config,
+        inline_request: bool,
+        protocol: Option<&str>,
+        admission: Option<crate::gateway_body::request_spool::RequestSpoolAdmission>,
+        archive_before_terminal: ArchiveBeforeTerminal,
+        project_terminal: bool,
+    ) -> Self {
+        let mut state = AppState::initialize(config).await.unwrap();
         if let Some(admission) = admission {
             state.responses_request_spool = admission;
         }
@@ -1475,7 +1492,67 @@ async fn source_contract(database_url: String) {
             .verify_startup_capabilities(crate::db::capability::CapabilityRole::Worker)
             .await
             .unwrap();
-        fixture.assert_completed(true).await;
+        let owner = fixture.claim().await;
+        if protocol == "openai" {
+            let qualified = format!(
+                "{}{}/{}",
+                crate::archive_staging::LEGACY_STAGING_PREFIX,
+                "a".repeat(64),
+                locator
+            );
+            assert_eq!(
+                crate::gateway_body::request_spool::source_request_id(&qualified),
+                Some(fixture.request_id),
+                "the qualified key must be valid and match the same request",
+            );
+            let object = fixture
+                .state
+                .archive
+                .put_tenant_content(fixture.identity.tenant_id, original.clone())
+                .await
+                .unwrap();
+            let set_pointer = |locator: String| {
+                sqlx::query("UPDATE request_records SET request_object=$2 WHERE id=$1")
+                    .bind(fixture.request_id.to_string())
+                    .bind(locator)
+                    .execute(&fixture.state.db.pool)
+            };
+            set_pointer(qualified.clone()).await.unwrap();
+            assert!(
+                !fixture
+                    .state
+                    .db
+                    .bind_raw_capture_for_projection(
+                        fixture.identity.tenant_id,
+                        fixture.request_id,
+                        "request",
+                        &object,
+                        owner,
+                    )
+                    .await
+                    .unwrap(),
+                "a qualified source without an attempt is rejected before resolving its backend",
+            );
+            let retained: String =
+                sqlx::query_scalar("SELECT request_object FROM request_records WHERE id=$1")
+                    .bind(fixture.request_id.to_string())
+                    .fetch_one(&fixture.state.db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(retained, qualified);
+            set_pointer(locator.clone()).await.unwrap();
+        }
+        fixture.assert_completed_by(owner, true).await;
+        let retained: String =
+            sqlx::query_scalar("SELECT request_object FROM request_records WHERE id=$1")
+                .bind(fixture.request_id.to_string())
+                .fetch_one(&fixture.state.db.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            retained, locator,
+            "no attempt receipt means no source retirement"
+        );
         let root = fixture
             .state
             .archive
@@ -3600,3 +3677,315 @@ async fn postgres_identity_projection_busy_yields_and_preserves_page_cursor() {
 
 #[path = "active_primary_lease_tests.rs"]
 mod active_primary_lease_tests;
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL, ClickHouse and RustFS acceptance services"]
+async fn historical_retirement_waits_for_current_history_on_real_services() {
+    use crate::archive_staging::{
+        ArchiveStagingIntentDigest, ArchiveStagingKey, ArchiveStagingLeaseOwner,
+        ArchiveStagingOwner, ArchiveStagingPurpose, BeginArchiveStagingInput,
+        BeginArchiveStagingResult,
+    };
+    run_postgres(
+        Some("isolated historical retirement contract"),
+        |url| async move {
+            let mut config = Config::for_test(url);
+            config.archive_backend = crate::config::ArchiveBackend::S3;
+            config.s3_endpoint = Some(std::env::var("MTC_RUSTFS_TEST_ENDPOINT").unwrap());
+            config.s3_bucket = Some(std::env::var("MTC_RUSTFS_TEST_BUCKET").unwrap());
+            config.s3_access_key = Some(std::env::var("MTC_RUSTFS_TEST_ACCESS_KEY").unwrap());
+            config.s3_secret_key = Some(std::env::var("MTC_RUSTFS_TEST_SECRET_KEY").unwrap());
+            config.s3_region = "us-east-1".into();
+            config.s3_allow_http = true;
+            let fixture = Fixture::new_with_config(
+                config,
+                true,
+                None,
+                None,
+                ArchiveBeforeTerminal::Pending,
+                true,
+            )
+            .await;
+            let db = &fixture.state.db;
+            let archive = &fixture.state.archive;
+            let request = fixture.request_id;
+            let tenant = fixture.key.tenant_id;
+            // The legacy fixture is supplied as two original documents; a
+            // generic spool tick does not guarantee either request root.
+            let bytes = Bytes::from_static(
+                br#"{"messages":[{"role":"user","content":"archive question"}]}"#,
+            );
+            let returned = Bytes::from_static(
+                br#"{"choices":[{"message":{"role":"assistant","content":"archive assistant answer"},"finish_reason":"stop"}]}"#,
+            );
+            let key = ArchiveStagingKey::new(
+                ArchiveStagingOwner::ProxyRequest(request),
+                ArchiveStagingPurpose::Request,
+                Uuid::now_v7(),
+            )
+            .unwrap();
+            let BeginArchiveStagingResult::Created(lease) = db
+                .begin_archive_staging_attempt(BeginArchiveStagingInput {
+                    key,
+                    intent_digest: ArchiveStagingIntentDigest::new("ab".repeat(32)).unwrap(),
+                    lease_token: Uuid::now_v7(),
+                    lease_owner: ArchiveStagingLeaseOwner::new("history-retirement-fixture")
+                        .unwrap(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("fixture attempt must be new")
+            };
+            let old = format!("{}/body.json", lease.key.canonical_prefix());
+            archive.put(&old, bytes.clone()).await.unwrap();
+            let sibling = format!(
+                "{}/carrier-{}",
+                lease.key.canonical_prefix(),
+                Uuid::now_v7()
+            );
+            let sibling_bytes = Bytes::from_static(b"independently owned live carrier");
+            let sibling_owner =
+                crate::archive::CarrierObjectOwner::new(lease.key, sibling.clone(), &sibling_bytes)
+                    .unwrap();
+            archive.begin_carrier_object(&sibling_owner).await.unwrap();
+            archive.put(&sibling, sibling_bytes.clone()).await.unwrap();
+            assert!(db.bind_archive_staging_attempt(&lease, &old).await.unwrap());
+            assert_eq!(
+                sqlx::query(
+                    "UPDATE request_records SET request_object=$1 WHERE id=$2 AND tenant_id=$3"
+                )
+                .bind(&old)
+                .bind(request.to_string())
+                .bind(tenant.to_string())
+                .execute(&db.pool)
+                .await
+                .unwrap()
+                .rows_affected(),
+                1,
+            );
+            let initial = archive.put_tenant_content(tenant, bytes.clone()).await.unwrap();
+            let response = archive.put_tenant_content(tenant, returned).await.unwrap();
+            for (side, object) in [("request", &initial), ("response", &response)] {
+                assert!(matches!(
+                    archive.settle_raw_capture(tenant, request, side, object).await.unwrap(),
+                    crate::archive::RawPublicationSettlement::Published
+                ));
+            }
+            let owner = fixture.claim().await;
+            let carrier_key = ArchiveStagingKey::new(
+                ArchiveStagingOwner::ProxyRequest(request),
+                ArchiveStagingPurpose::Request,
+                Uuid::now_v7(),
+            )
+            .unwrap();
+            let BeginArchiveStagingResult::Created(carrier) = db
+                .begin_archive_staging_attempt(BeginArchiveStagingInput {
+                    key: carrier_key,
+                    intent_digest: ArchiveStagingIntentDigest::new("bc".repeat(32)).unwrap(),
+                    lease_token: Uuid::now_v7(),
+                    lease_owner: ArchiveStagingLeaseOwner::new("carrier-retirement-fixture")
+                        .unwrap(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("fixture carrier must be new")
+            };
+            let carrier_locator = format!(
+                "{}/carrier-{}",
+                carrier.key.canonical_prefix(),
+                Uuid::now_v7()
+            );
+            let carrier_owner = crate::archive::CarrierObjectOwner::new(
+                carrier.key,
+                carrier_locator.clone(),
+                &bytes,
+            )
+            .unwrap();
+            archive.begin_carrier_object(&carrier_owner).await.unwrap();
+            archive.put(&carrier_locator, bytes.clone()).await.unwrap();
+            assert!(
+                db.bind_archive_staging_attempt(&carrier, &carrier_locator)
+                    .await
+                    .unwrap()
+            );
+            let change_fixture_source = |locator: String| async move {
+                sqlx::query(
+                    "UPDATE request_records SET request_object=$1 WHERE id=$2 AND tenant_id=$3",
+                )
+                .bind(locator)
+                .bind(request.to_string())
+                .bind(tenant.to_string())
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            };
+            change_fixture_source(carrier_locator.clone()).await;
+            assert!(
+                !db.bind_raw_capture_for_projection(tenant, request, "request", &initial, owner)
+                    .await
+                    .unwrap()
+            );
+            let unchanged: String =
+                sqlx::query_scalar("SELECT request_object FROM request_records WHERE id=$1")
+                    .bind(request.to_string())
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                unchanged, carrier_locator,
+                "never attach an independently releasable carrier as a historical retirement source"
+            );
+            assert!(
+                !db.historical_staging_retirement_held(carrier.key)
+                    .await
+                    .unwrap()
+            );
+            change_fixture_source(old.clone()).await;
+            assert!(
+                db.bind_raw_capture_for_projection(tenant, request, "request", &initial, owner)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                crate::worker::archive_session_body(&fixture.state, owner, request)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                db.historical_staging_retirement_held(lease.key)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !db.release_bound_archive_staging_attempt(lease.key, &old)
+                    .await
+                    .unwrap()
+            );
+            // The projector installs object coverage. The separate real
+            // recovery lane acknowledges that coverage in PG and hands the
+            // request to semantic raw retirement.
+            db.recover_semantic_coverage().await.unwrap();
+            let pending: (Option<String>, String) = sqlx::query_as(
+                "SELECT lease_owner, semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id=$1",
+            )
+            .bind(request.to_string())
+            .fetch_one(&db.pool)
+            .await.unwrap();
+            assert_eq!(pending.0.as_deref(), Some("semantic-raw-retire-v1"), "coverage recovery must hand off the exact retirement obligation");
+            let pending: serde_json::Value = serde_json::from_str(&pending.1).unwrap();
+            assert!(!pending["semantic_coverage_ack"]["publication"].is_null(), "the negative case must have acknowledged coverage, not merely missing coverage");
+            db.recover_semantic_raw_retirement().await.unwrap();
+            assert_eq!(archive.get(&old).await.unwrap(), bytes);
+            assert!(
+                db.historical_staging_retirement_held(lease.key)
+                    .await
+                    .unwrap()
+            );
+
+            let clickhouse = crate::request_history::ClickHouse::new(
+                reqwest::Client::new(),
+                &std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap(),
+                std::env::var("MTC_REQUEST_HISTORY_DATABASE").unwrap(),
+                "default".into(),
+                String::new(),
+            )
+            .unwrap();
+            clickhouse.initialize().await.unwrap();
+            db.history_start().await.unwrap();
+            while !db.history_backfill_done().await.unwrap() {
+                db.history_backfill_page(16).await.unwrap();
+            }
+            crate::request_history::migration::drain(db, &clickhouse, 16)
+                .await
+                .unwrap();
+            let source = db
+                .clone()
+                .with_auxiliary_pool_max_connections(1)
+                .independent_persistence_pool();
+            let owner = Uuid::now_v7();
+            let mut baseline = db
+                .history_begin_source_snapshot(&source, owner)
+                .await
+                .unwrap();
+            let epoch = baseline.receipt["epoch"].as_i64().unwrap();
+            while baseline
+                .verify_next_page(db, &clickhouse, &clickhouse, 16)
+                .await
+                .unwrap()
+                != 0
+            {}
+            baseline
+                .verify_surface_parity(db, &clickhouse)
+                .await
+                .unwrap();
+            baseline.finish(db).await.unwrap();
+            db.history_resume_delivery(owner, epoch).await.unwrap();
+            source.close().await;
+            assert_eq!(
+                crate::request_history::migration::verify(db, &clickhouse)
+                    .await
+                    .unwrap()["cutover_ready"],
+                true
+            );
+            db.history_switch_watermark(&clickhouse).await.unwrap();
+            let history_head: (i64, Option<i64>, Option<String>) = sqlx::query_as(
+                "SELECT head_revision, acknowledged_revision, acknowledged_hash FROM request_history_identities WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3",
+            ).bind(request.to_string()).bind(tenant.to_string()).bind(fixture.key.key_id.to_string())
+                .fetch_one(&db.pool).await.expect("real delivery must create the exact native history head");
+            assert_eq!(history_head.1, Some(history_head.0), "real delivery must acknowledge the current native revision");
+            assert!(history_head.2.is_some(), "current native acknowledgement must carry its immutable digest");
+            db.recover_semantic_raw_retirement().await.unwrap();
+            assert!(
+                !db.historical_staging_retirement_held(lease.key)
+                    .await
+                    .unwrap()
+            );
+            let reaper = crate::archive_reaper::ArchiveReaper::new(
+                db.clone(),
+                archive.clone(),
+                ArchiveStagingLeaseOwner::new("history-retirement-reaper").unwrap(),
+            );
+            reaper.reap_once().await.unwrap();
+            let first = db
+                .archive_staging_attempt(lease.key.attempt_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                first.state,
+                crate::archive_staging::ArchiveStagingState::CleanupPending
+            );
+            assert!(
+                first.empty_observed_at.is_some(),
+                "first exact HEAD does not close cleanup"
+            );
+            let retry_at = first.next_cleanup_at.unwrap();
+            let wait = retry_at.saturating_sub(unix_millis()).saturating_add(100);
+            tokio::time::sleep(std::time::Duration::from_millis(wait.max(0) as u64)).await;
+            reaper.reap_once().await.unwrap();
+            let second = db
+                .archive_staging_attempt(lease.key.attempt_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                second.state,
+                crate::archive_staging::ArchiveStagingState::Cleaned
+            );
+            assert!(archive.get(&old).await.is_err());
+            assert_eq!(archive.get(&sibling).await.unwrap(), sibling_bytes);
+            assert!(
+                !archive
+                    .archive_staging_segment_is_empty(lease.key)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(archive.get(&initial.object_locator).await.unwrap(), bytes);
+            assert_eq!(archive.get(&carrier_locator).await.unwrap(), bytes);
+            fixture.state.db.close().await;
+        },
+    )
+    .await;
+}

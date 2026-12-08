@@ -7,7 +7,11 @@ pub(super) fn completed_receipt(snapshot: &str) -> String {
         "completed_snapshot_digest_v1": blake3::hash(snapshot.as_bytes()).to_hex().to_string()
     });
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(snapshot) {
-        for field in ["semantic_coverage_pending", "semantic_coverage_ack"] {
+        for field in [
+            "semantic_coverage_pending",
+            "semantic_coverage_ack",
+            "historical_retirement_ack_v1",
+        ] {
             if let Some(value) = value.get(field) {
                 receipt[field] = value.clone();
             }
