@@ -739,6 +739,7 @@ fn kimi_concurrency_rejection() -> Value {
 async fn bind_signed_kimi_refusal(
     fixture: &mut ResilientRouteFixture,
     pool: &sqlx::AnyPool,
+    error_type: &str,
     message: &str,
 ) {
     use crate::plugin::{
@@ -758,7 +759,7 @@ async fn bind_signed_kimi_refusal(
             "provider_id": "kimi-oauth", "api_version": "provider-forward-v1",
             "method": "post", "decision": "forward", "path": "host",
             "headers": {"x-fixture-signed-forward": "selected"},
-            "concurrency_refusal": {"type": "access_terminated_error", "message": message}
+            "concurrency_refusal": {"type": error_type, "message": message}
         }}
     });
     for (file, value) in [
@@ -823,12 +824,24 @@ async fn signed_kimi_refusal_controls_only_the_existing_bounded_retry() {
     // built-in wording. The second uses the built-in wording to catch a
     // fallback to the native matcher while an explicit pin is active.
     const SIGNED_MESSAGE: &str = "Fixture capacity is full; no request was started.";
-    for (matches, unbind) in [(true, false), (false, false), (true, true)] {
+    for (matches, unbind, exhausted) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let error_type = if exhausted {
+            "usage_limit_reached"
+        } else {
+            "access_terminated_error"
+        };
         let upstream = MockServer::start().await;
         let mut refusal = kimi_concurrency_rejection();
+        refusal["error"]["type"] = json!(error_type);
         if matches {
             refusal["error"]["message"] = json!(SIGNED_MESSAGE);
         }
+        let same_account_retry = matches && !unbind && !exhausted;
         let source = serde_json::to_vec(&refusal).unwrap();
         let response_body = source.clone();
         let calls = std::sync::atomic::AtomicUsize::new(0);
@@ -850,13 +863,13 @@ async fn signed_kimi_refusal_controls_only_the_existing_bounded_retry() {
                     successful_chat_response()
                 }
             })
-            .expect(if matches && !unbind { 2 } else { 1 })
+            .expect(if same_account_retry { 2 } else { 1 })
             .mount(&upstream)
             .await;
         let standby = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(successful_chat_response())
-            .expect(0)
+            .expect(u64::from(exhausted))
             .mount(&standby)
             .await;
         let mut fixture = resilient_route_fixture(
@@ -865,7 +878,7 @@ async fn signed_kimi_refusal_controls_only_the_existing_bounded_retry() {
         )
         .await;
         let pool = install_native_kimi_primary(&fixture).await;
-        bind_signed_kimi_refusal(&mut fixture, &pool, SIGNED_MESSAGE).await;
+        bind_signed_kimi_refusal(&mut fixture, &pool, error_type, SIGNED_MESSAGE).await;
         let request = routing::with_native_kimi_mock_target(
             upstream.uri(),
             send_resilient_chat(&fixture, None, false),
@@ -892,7 +905,7 @@ async fn signed_kimi_refusal_controls_only_the_existing_bounded_retry() {
         let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
             .unwrap();
-        if matches && !unbind {
+        if same_account_retry || exhausted {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(
                 serde_json::from_slice::<Value>(&bytes).unwrap()["choices"][0]["message"]["content"],
@@ -904,7 +917,7 @@ async fn signed_kimi_refusal_controls_only_the_existing_bounded_retry() {
         }
         assert_eq!(
             upstream.received_requests().await.unwrap().len(),
-            if matches && !unbind { 2 } else { 1 }
+            if same_account_retry { 2 } else { 1 }
         );
         upstream.verify().await;
         standby.verify().await;

@@ -668,7 +668,10 @@ async fn inspect_supplier_rejection(
         .then(|| crate::api::sse::parse_unique_json(&body).ok())
         .flatten();
     let evidence = quota_evidence_from_value(&parts.headers, value.as_ref(), now);
+    // A supplier package can identify concurrency refusal, but definitive
+    // exhaustion from the host must never enter the same-account retry.
     let concurrency_rejected = forbidden
+        && !evidence.exhausted
         && parts
             .content_length
             .is_none_or(|length| length == body.len() as u64)
