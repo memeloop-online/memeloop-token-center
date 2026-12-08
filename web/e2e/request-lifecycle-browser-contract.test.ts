@@ -446,6 +446,9 @@ test('supplier cause stays shared through list, keyboard tooltip, detail and ter
     ] as const) {
       const action = locale === 'zh-CN' ? '在提供商处开通套餐或更换上游账号' : 'Activate a plan with the provider or switch the upstream account';
       const page = await browser.newPage();
+      // Install before Fluent/Keyborg register timers so focus, show and hide
+      // callbacks share the same clock throughout this page's lifecycle.
+      await page.clock.install();
       await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
       await page.addInitScript(value => localStorage.setItem('mtc-locale', value), locale);
       await page.goto(`${origin}/e2e/fixtures/request-lifecycle.html?supplier-error`);
@@ -579,7 +582,6 @@ test('supplier cause stays shared through list, keyboard tooltip, detail and ter
       assert.equal((await row.innerText()).split(reason).length - 1, 0);
       assert.equal((await drawer.innerText()).split(reason).length - 1, 1);
       // Drive the locked Fluent 250ms timers without a wall-clock sleep.
-      await page.clock.install();
       await drawer.locator('.close').focus();
       await drawer.locator('.request-outcome').scrollIntoViewIfNeeded();
       await drawer.locator('.request-outcome').press('Shift+Tab');
