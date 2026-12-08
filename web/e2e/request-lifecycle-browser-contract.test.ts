@@ -587,10 +587,12 @@ test('supplier cause stays shared through list, keyboard tooltip, detail and ter
       await drawer.locator('.request-outcome').press('Shift+Tab');
       await page.keyboard.press('Tab');
       assert.equal(await drawer.locator('.request-outcome').evaluate(element => element === document.activeElement), true);
-      await page.clock.runFor(250);
-      await tooltip.waitFor();
+      // Leave the nested trigger before the pending focus-show timer fires.
+      // Focus still requests the description even when it is not visible yet.
       await drawer.locator('.request-outcome small').hover();
       await drawer.locator('.close').hover();
+      await page.clock.runFor(250);
+      await tooltip.waitFor();
       await page.clock.runFor(250);
       assert.equal(await drawer.locator('.request-outcome').evaluate(element => element === document.activeElement), true, 'moving the pointer preserves keyboard focus');
       await tooltip.waitFor();
