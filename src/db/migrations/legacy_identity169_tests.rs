@@ -34,7 +34,7 @@ fn assert_released_prefix() {
     );
 }
 
-async fn released_database(database: &Database) {
+pub(super) async fn released_database(database: &Database) {
     assert_released_prefix();
     let mut connection = database.pool.acquire().await.unwrap();
     connection.close_on_drop();
@@ -86,7 +86,7 @@ async fn released_database(database: &Database) {
     database.convert_sealed_state(&[0; 32]).await.unwrap();
 }
 
-async fn seed_preserved_business(database: &Database) {
+pub(super) async fn seed_preserved_business(database: &Database) {
     // All IDs, issuer and amounts below are intentionally synthetic. A settled
     // request has its actual reservation, one usage debit and settlement feed;
     // it is not a lone request row that merely claims to have been settled.
@@ -107,10 +107,11 @@ INSERT INTO conversation_observations(id,cluster_id,request_id,key_id,leaf_node_
 "#).execute(&database.pool).await.unwrap();
 }
 
-async fn business_snapshot(database: &Database) -> String {
+pub(super) async fn business_snapshot(database: &Database) -> String {
     // Compare complete old business rows, excluding only the real new 164
-    // column. No migration may rewrite an identity, amount, body ref or anchor.
-    sqlx::query_scalar("SELECT jsonb_build_object('identity',(SELECT jsonb_agg(to_jsonb(t)) FROM operator_identity_links t),'principal',(SELECT jsonb_agg(to_jsonb(t)) FROM service_principals t),'account',(SELECT jsonb_agg(to_jsonb(t)) FROM credit_accounts t),'key',(SELECT jsonb_agg(to_jsonb(t)) FROM key_records t),'reservation',(SELECT jsonb_agg(to_jsonb(t)) FROM usage_reservations t),'ledger',(SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM ledger_entries t),'request',(SELECT jsonb_agg(to_jsonb(t)-'started_event_pending') FROM request_records t),'feed',(SELECT jsonb_agg(to_jsonb(t)) FROM account_settlement_feed t),'conversation',(SELECT jsonb_agg(to_jsonb(t)) FROM conversation_observations t))::text")
+    // column and the separately verified 170 binding ID. No migration may
+    // rewrite an identity, amount, body ref or anchor.
+    sqlx::query_scalar("SELECT jsonb_build_object('identity',(SELECT jsonb_agg(to_jsonb(t)-'link_id') FROM operator_identity_links t),'principal',(SELECT jsonb_agg(to_jsonb(t)) FROM service_principals t),'account',(SELECT jsonb_agg(to_jsonb(t)) FROM credit_accounts t),'key',(SELECT jsonb_agg(to_jsonb(t)) FROM key_records t),'reservation',(SELECT jsonb_agg(to_jsonb(t)) FROM usage_reservations t),'ledger',(SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM ledger_entries t),'request',(SELECT jsonb_agg(to_jsonb(t)-'started_event_pending') FROM request_records t),'feed',(SELECT jsonb_agg(to_jsonb(t)) FROM account_settlement_feed t),'conversation',(SELECT jsonb_agg(to_jsonb(t)) FROM conversation_observations t))::text")
         .fetch_one(&database.pool).await.unwrap()
 }
 
@@ -295,7 +296,7 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
         .filter(|version| !after.iter().any(|row| row.0 == *version))
         .count();
     assert_eq!(missing_old, 0);
-    assert_eq!(after.last().unwrap().0, 169);
+    assert_eq!(after.last().unwrap().0, 172);
     let after_oid: i64 =
         sqlx::query_scalar("SELECT 'operator_identity_links'::regclass::oid::bigint")
             .fetch_one(&database.pool)
@@ -303,6 +304,14 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
             .unwrap();
     assert_eq!(identity_oid, after_oid);
     assert_released_three_column_writer(&database).await;
+    let binding_ids: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT issuer,subject,link_id FROM operator_identity_links ORDER BY issuer,subject",
+    )
+    .fetch_all(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(binding_ids.len(), 1);
+    assert!(Uuid::parse_str(&binding_ids[0].2).is_ok());
     database.close().await;
     let runtime = Database::connect(fixture.url()).await.unwrap();
     let capability = runtime
@@ -312,10 +321,17 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
         .expect("converged schema must pass normal strict Worker startup");
     assert_eq!(
         capability.track,
-        crate::db::capability::SchemaTrack::Linear169
+        crate::db::capability::SchemaTrack::Linear176
     );
     runtime.migrate().await.unwrap();
     assert_eq!(ledger(&runtime).await, after);
+    let replay_ids: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT issuer,subject,link_id FROM operator_identity_links ORDER BY issuer,subject",
+    )
+    .fetch_all(&runtime.pool)
+    .await
+    .unwrap();
+    assert_eq!(replay_ids, binding_ids);
     assert_eq!(business_snapshot(&runtime).await, before);
     assert_eq!(
         archive.get(REQUEST_LOCATOR).await.unwrap().as_ref(),

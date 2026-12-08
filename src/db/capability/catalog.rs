@@ -20,6 +20,20 @@ pub(in crate::db) async fn inspect(
         .fetch_all(&mut *c)
         .await?;
     let rows = super::sql_schema_rows(rows)?;
+    let mut canonical_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let version: i64 = row.try_get("version")?;
+        let name: String = row.try_get("name")?;
+        if version == crate::db::migrations::forward_114::VERSION {
+            if !crate::db::migrations::forward_114::is_receipt(version, &name) {
+                return Err(drift("optional migration 114 identity differs"));
+            }
+            crate::db::migrations::forward_114::verify_postgres(c).await?;
+            continue;
+        }
+        canonical_rows.push(row);
+    }
+    let rows = canonical_rows;
     let versions: Vec<i64> = rows
         .iter()
         .map(|r| r.try_get("version"))
@@ -55,7 +69,15 @@ pub(in crate::db) async fn inspect(
         166 => SchemaTrack::Linear166,
         167 => SchemaTrack::Linear167,
         168 => SchemaTrack::Linear168,
-        _ => SchemaTrack::Linear169,
+        169 => SchemaTrack::Linear169,
+        170 => SchemaTrack::Linear170,
+        171 => SchemaTrack::Linear171,
+        172 => SchemaTrack::Linear172,
+        173 => SchemaTrack::Linear173,
+        174 => SchemaTrack::Linear174,
+        175 => SchemaTrack::Linear175,
+        176 => SchemaTrack::Linear176,
+        _ => return Err(drift("unsupported runtime schema track")),
     };
     let mut signatures = Vec::new();
     for requirement in permissions::requirements_at(role, last) {
@@ -101,6 +123,9 @@ pub(in crate::db) async fn inspect(
                     "routing.key_pair_signal.v1" => 167,
                     "archive.exact_import_receipt.v1" => 168,
                     "archive.existing_session_anchor.v1" => 169,
+                    "operator.identity_links.v1" => 170,
+                    "operator.browser_sessions.v1" => 171,
+                    "operator.human_grants.v1" => 172,
                     _ => return Err(drift("unknown capability node")),
                 };
             if required {
@@ -118,6 +143,15 @@ pub(in crate::db) async fn inspect(
                 return Err(drift("unregistered capability column; provenance required"));
             }
         }
+    }
+    if last >= 173 {
+        crate::db::migrations::validate_locator_window_capability(c).await?;
+    }
+    if last >= 174 {
+        crate::db::migrations::validate_deferred_event_capability(c).await?;
+    }
+    if last >= 175 {
+        crate::db::migrations::validate_archive_event_capability(c).await?;
     }
     if last >= 176 {
         let retirement_column = sqlx::query(
@@ -202,6 +236,24 @@ pub(in crate::db) async fn inspect(
             if last >= 167 {
                 ids.push("routing.key_pair_signal.v1".to_owned());
             }
+            if last >= 170 {
+                ids.push("operator.identity_links.v1".to_owned());
+            }
+            if last >= 171 {
+                ids.push("operator.browser_sessions.v1".to_owned());
+            }
+            if last >= 172 {
+                ids.push("operator.human_grants.v1".to_owned());
+            }
+            if last >= 173 {
+                ids.push("model.native_request_window.v1".to_owned());
+            }
+            if last >= 174 {
+                ids.push("history.deferred_request_events.v1".to_owned());
+            }
+            if last >= 175 {
+                ids.push("history.deferred_archive_events.v1".to_owned());
+            }
             ids
         },
         verified_at: crate::db::unix_millis(),
@@ -218,6 +270,35 @@ impl Database {
         self.schema_track
             .set(track)
             .map_err(|_| drift("concurrent schema verification; retry initialization"))
+    }
+
+    /// Consumer readiness is established independently of producer activation.
+    /// It covers drain, ordering against projections and history transitions.
+    pub(crate) fn can_drain_deferred_terminal_events(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.deferred_operational_events_test.0
+        }
+        #[cfg(not(test))]
+        {
+            self.schema_track
+                .get()
+                .is_some_and(|track| track.linear_generation() >= 174)
+        }
+    }
+
+    /// Keep old synchronous producers until every publisher can drain and
+    /// fence deferred events. A local schema check alone cannot attest that.
+    pub(crate) fn should_defer_terminal_events(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.can_drain_deferred_terminal_events() && self.deferred_operational_events_test.1
+        }
+        #[cfg(not(test))]
+        {
+            self.can_drain_deferred_terminal_events()
+                && self.deferred_request_events != crate::config::DeferredRequestEvents::Off
+        }
     }
 
     pub(crate) fn legacy163_mode(&self) -> Result<bool, sqlx::Error> {
@@ -253,6 +334,7 @@ impl Database {
                 "PostgreSQL startup requires a proven supported schema",
             ));
         }
+        self.verify_generation_receipt_capture().await?;
         Ok(report)
     }
 

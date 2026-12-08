@@ -351,6 +351,7 @@ struct MeteredRequestUsage<'a> {
 #[derive(Default)]
 struct TerminalMetadata {
     started_marker: bool,
+    defer_finished_event: bool,
     cause: Option<crate::model::RequestTerminalCause>,
     cache_coverage: Option<crate::model::CacheUsageCoverage>,
 }
@@ -2282,6 +2283,9 @@ impl Database {
             input.usage_basis
         };
         BudgetHold::set_phase(&mut hold, "terminal_facts_and_event");
+        let defer_finished_event = self
+            .defer_terminal_events_for_request(&mut transaction, &input.request_id.to_string())
+            .await?;
         let finished = record_request_finished_with_basis_and_metering_in_transaction(
             &mut transaction,
             &FinishRequest {
@@ -2314,6 +2318,7 @@ impl Database {
                 }),
             TerminalMetadata {
                 started_marker: !self.legacy163_mode()?,
+                defer_finished_event,
                 cause: input.terminal_cause,
                 cache_coverage: usage.cache_coverage.filter(|coverage| {
                     usage_basis == Some(crate::model::RequestUsageBasis::ProviderReported)
@@ -2931,6 +2936,7 @@ pub(super) async fn record_early_terminal_in_transaction(
         None,
         TerminalMetadata {
             started_marker: false,
+            defer_finished_event: false,
             cause: Some(crate::model::RequestTerminalCause::GatewayPreAdmission),
             cache_coverage: None,
         },
@@ -2938,47 +2944,52 @@ pub(super) async fn record_early_terminal_in_transaction(
     .await
 }
 
-async fn record_request_finished_with_basis_and_metering_in_transaction(
-    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-    request: &FinishRequest,
+// Keep the full terminal state machine out of each caller's poll frame,
+// including deferred branches that are inactive for this request.
+#[inline(never)]
+fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connection: 'a>(
+    tx: &'a mut sqlx::Transaction<'connection, sqlx::Any>,
+    request: &'a FinishRequest,
     completed_at: i64,
     project_aggregates: Option<bool>,
     usage_basis: Option<crate::model::RequestUsageBasis>,
-    metered_usage: Option<MeteredRequestUsage<'_>>,
+    metered_usage: Option<MeteredRequestUsage<'a>>,
     metadata: TerminalMetadata,
-) -> Result<bool, AppError> {
-    let TerminalMetadata {
-        started_marker,
-        cause: terminal_cause,
-        cache_coverage,
-    } = metadata;
-    if project_aggregates.is_some() {
-        lock_request_stats_projection_writer_in_transaction(tx).await?;
-    }
-    let request_id = request.request_id.to_string();
-    let locator = sqlx::query(
-        "SELECT created_at, tenant_id, key_id FROM request_record_locators WHERE id = $1",
-    )
-    .bind(&request_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    let Some(locator) = locator else {
-        return Ok(false);
-    };
-    let created_at: i64 = locator.try_get("created_at")?;
-    let _tenant_id: String = locator.try_get("tenant_id")?;
-    let _key_id: String = locator.try_get("key_id")?;
-    let billed_units = metered_usage
-        .as_ref()
-        .map(|usage| usage.billed_units)
-        .unwrap_or_default();
-    let billing_unit = metered_usage
-        .as_ref()
-        .map(|usage| usage.billing_unit)
-        .unwrap_or("");
-    // Preserve the response locator bound by this request's archive owner
-    // when the terminal receipt still carries its pending/gap marker.
-    let updated = sqlx::query(
+) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<bool, AppError>> + Send + 'a>> {
+    Box::pin(async move {
+        let TerminalMetadata {
+            started_marker,
+            defer_finished_event,
+            cause: terminal_cause,
+            cache_coverage,
+        } = metadata;
+        if project_aggregates.is_some() {
+            lock_request_stats_projection_writer_in_transaction(tx).await?;
+        }
+        let request_id = request.request_id.to_string();
+        let locator = sqlx::query(
+            "SELECT created_at, tenant_id, key_id FROM request_record_locators WHERE id = $1",
+        )
+        .bind(&request_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(locator) = locator else {
+            return Ok(false);
+        };
+        let created_at: i64 = locator.try_get("created_at")?;
+        let tenant_id: String = locator.try_get("tenant_id")?;
+        let key_id: String = locator.try_get("key_id")?;
+        let billed_units = metered_usage
+            .as_ref()
+            .map(|usage| usage.billed_units)
+            .unwrap_or_default();
+        let billing_unit = metered_usage
+            .as_ref()
+            .map(|usage| usage.billing_unit)
+            .unwrap_or("");
+        // Preserve the response locator bound by this request's archive owner
+        // when the terminal receipt still carries its pending/gap marker.
+        let updated = sqlx::query(
         "UPDATE request_records SET status_code = $1, duration_ms = $2, input_tokens = $3, cached_input_tokens = $4, cache_write_tokens = $5, output_tokens = $6, service_tier = $7, cost_micros = $8, error_code = $9, response_object = CASE WHEN $10 LIKE 'gap://%' AND (response_object LIKE 'tenants/' || tenant_id || '/cas/v1/blake3/%' OR EXISTS (SELECT 1 FROM response_archive_spools archive_spool WHERE archive_spool.request_id = request_records.id AND archive_spool.tenant_id = request_records.tenant_id AND archive_spool.reservation_id = request_records.reservation_id AND archive_spool.state = 'bound' AND archive_spool.bound_locator = request_records.response_object)) THEN response_object ELSE $10 END, completed_at = $11, first_output_ms = $14, generation_duration_ms = $15, usage_basis = $16, billed_units = $17, billing_unit = $18, terminal_cause_code = $19, cache_known_read_tokens = $20, cache_known_input_tokens = $21 WHERE id = $12 AND created_at = $13 AND completed_at IS NULL",
     )
     .bind(request.status_code)
@@ -3004,35 +3015,38 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
     .bind(cache_coverage.and_then(|value| value.inclusive_input_tokens))
     .execute(&mut **tx)
     .await?;
-    if updated.rows_affected() == 0 {
-        return Ok(false);
-    }
-    super::super::billing::publish_text_settlement_in_transaction(tx, request.request_id).await?;
-    let bridged: i64 = if project_aggregates.is_some() {
-        sqlx::query_scalar("SELECT COUNT(*) FROM terminal_projection_outbox WHERE request_id = $1")
+        if updated.rows_affected() == 0 {
+            return Ok(false);
+        }
+        super::super::billing::publish_text_settlement_in_transaction(tx, request.request_id)
+            .await?;
+        let bridged: i64 = if project_aggregates.is_some() {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM terminal_projection_outbox WHERE request_id = $1",
+            )
             .bind(&request_id)
             .fetch_one(&mut **tx)
             .await?
-    } else {
-        0
-    };
-    let Some(project_aggregates) = project_aggregates.filter(|_| bridged == 0) else {
-        super::terminal_projection::enqueue_terminal_projection_in_transaction(tx, &request_id)
-            .await?;
-        super::super::history_immutable_outbox::capture_native_in_transaction(tx, &request_id)
-            .await?;
-        return Ok(true);
-    };
-    if project_aggregates {
-        sqlx::query(
+        } else {
+            0
+        };
+        let Some(project_aggregates) = project_aggregates.filter(|_| bridged == 0) else {
+            super::terminal_projection::enqueue_terminal_projection_in_transaction(tx, &request_id)
+                .await?;
+            super::super::history_immutable_outbox::capture_native_in_transaction(tx, &request_id)
+                .await?;
+            return Ok(true);
+        };
+        if project_aggregates {
+            sqlx::query(
             "INSERT INTO usage_daily_aggregates (key_id, day_bucket, model, status_class, error_code, requests, input_tokens, output_tokens, cost_micros) SELECT key_id, created_at / 86400000, model, CASE WHEN status_code >= 200 AND status_code < 400 AND COALESCE(error_code, '') = '' THEN 'success' ELSE 'failure' END, COALESCE(error_code, ''), 1, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE input_tokens END, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE output_tokens END, CASE WHEN ((status_code < 200 OR status_code >= 400) OR COALESCE(error_code, '') <> '') AND COALESCE(usage_basis, '') <> 'provider_reported' THEN 0 ELSE cost_micros END FROM request_records WHERE id = $1 AND created_at = $2 ON CONFLICT(key_id, day_bucket, model, status_class, error_code) DO UPDATE SET requests = usage_daily_aggregates.requests + 1, input_tokens = usage_daily_aggregates.input_tokens + excluded.input_tokens, output_tokens = usage_daily_aggregates.output_tokens + excluded.output_tokens, cost_micros = usage_daily_aggregates.cost_micros + excluded.cost_micros",
         )
         .bind(&request_id)
         .bind(created_at)
         .execute(&mut **tx)
         .await?;
-    }
-    let fact_inserted = sqlx::query(
+        }
+        let fact_inserted = sqlx::query(
         "INSERT INTO request_stats_facts (request_id, tenant_id, key_id, created_at, model, protocol, status_class, error_code, upstream_account_id, model_route_id, duration_ms, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, generation_units, billing_unit, service_tier, currency, cost_micros, session_id) SELECT id, tenant_id, key_id, created_at, model, protocol, CASE WHEN status_code BETWEEN 200 AND 399 AND COALESCE(error_code, '') = '' THEN 'success' ELSE 'failure' END, COALESCE(error_code, ''), COALESCE(upstream_account_id, ''), COALESCE(model_route_id, ''), COALESCE(duration_ms, 0), input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, billed_units, billing_unit, service_tier, currency, CASE WHEN ((status_code < 200 OR status_code >= 400) OR COALESCE(error_code, '') <> '') AND COALESCE(usage_basis, '') <> 'provider_reported' THEN 0 ELSE cost_micros END, COALESCE(conversation_cluster_id, 'unlinked:' || key_id) FROM request_records WHERE id = $1 AND created_at = $2 AND completed_at IS NOT NULL AND status_code IS NOT NULL ON CONFLICT(request_id) DO NOTHING",
     )
     .bind(&request_id)
@@ -3041,57 +3055,58 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
     .await?
     .rows_affected()
         == 1;
-    if fact_inserted && project_aggregates {
-        sqlx::query(
+        if fact_inserted && project_aggregates {
+            sqlx::query(
             "INSERT INTO request_daily_aggregates (tenant_id, key_id, day_bucket, model, protocol, status_class, error_code, upstream_account_id, model_route_id, service_tier, currency, requests, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, cache_eligible_requests, cache_unknown_requests, cache_reported_read_tokens, cache_reported_requests, duration_count, duration_sum_ms, cost_micros) SELECT tenant_id, key_id, created_at / 86400000, model, protocol, status_class, error_code, upstream_account_id, model_route_id, service_tier, currency, 1, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE input_tokens END, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE output_tokens END, cached_input_tokens, cache_write_tokens, CASE WHEN cache_known_read_tokens IS NOT NULL AND cache_known_input_tokens IS NOT NULL THEN cache_known_read_tokens ELSE 0 END, CASE WHEN cache_known_read_tokens IS NOT NULL AND cache_known_input_tokens IS NOT NULL THEN cache_known_input_tokens ELSE 0 END, CASE WHEN cache_known_read_tokens IS NOT NULL AND cache_known_input_tokens IS NOT NULL THEN 1 ELSE 0 END, CASE WHEN cache_known_read_tokens IS NOT NULL AND cache_known_input_tokens IS NOT NULL THEN 0 ELSE 1 END, COALESCE(cache_known_read_tokens, 0), CASE WHEN cache_known_read_tokens IS NOT NULL THEN 1 ELSE 0 END, 1, duration_ms, cost_micros FROM request_stats_facts WHERE request_id = $1 ON CONFLICT(tenant_id, key_id, day_bucket, model, protocol, status_class, error_code, upstream_account_id, model_route_id, service_tier, currency) DO UPDATE SET requests = request_daily_aggregates.requests + 1, input_tokens = request_daily_aggregates.input_tokens + excluded.input_tokens, output_tokens = request_daily_aggregates.output_tokens + excluded.output_tokens, cached_input_tokens = request_daily_aggregates.cached_input_tokens + excluded.cached_input_tokens, cache_write_tokens = request_daily_aggregates.cache_write_tokens + excluded.cache_write_tokens, cache_known_read_tokens = request_daily_aggregates.cache_known_read_tokens + excluded.cache_known_read_tokens, cache_known_input_tokens = request_daily_aggregates.cache_known_input_tokens + excluded.cache_known_input_tokens, cache_eligible_requests = request_daily_aggregates.cache_eligible_requests + excluded.cache_eligible_requests, cache_unknown_requests = COALESCE(request_daily_aggregates.cache_unknown_requests, request_daily_aggregates.requests) + excluded.cache_unknown_requests, cache_reported_read_tokens = request_daily_aggregates.cache_reported_read_tokens + excluded.cache_reported_read_tokens, cache_reported_requests = request_daily_aggregates.cache_reported_requests + excluded.cache_reported_requests, duration_count = request_daily_aggregates.duration_count + excluded.duration_count, duration_sum_ms = request_daily_aggregates.duration_sum_ms + excluded.duration_sum_ms, cost_micros = request_daily_aggregates.cost_micros + excluded.cost_micros",
         )
         .bind(&request_id)
         .execute(&mut **tx)
         .await?;
-        add_request_fact_to_session_projection_in_transaction(tx, &request_id, 1).await?;
-        for statement in [
-            request_analysis_sql!("usage_analysis_hourly", "hour_bucket", "3600000"),
-            request_analysis_sql!("usage_analysis_daily", "day_bucket", "86400000"),
-        ] {
-            sqlx::query(statement)
-                .bind(&request_id)
-                .execute(&mut **tx)
-                .await?;
+            add_request_fact_to_session_projection_in_transaction(tx, &request_id, 1).await?;
+            for statement in [
+                request_analysis_sql!("usage_analysis_hourly", "hour_bucket", "3600000"),
+                request_analysis_sql!("usage_analysis_daily", "day_bucket", "86400000"),
+            ] {
+                sqlx::query(statement)
+                    .bind(&request_id)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+            for statement in [
+                generation_dimensions_sql!(
+                    "generation_usage_dimensions_hourly",
+                    "hour_bucket",
+                    "3600000",
+                    "'audio'",
+                    "generation_units",
+                    "request_stats_facts",
+                    "request_id = $1 AND protocol = 'audio-transcription'"
+                ),
+                generation_dimensions_sql!(
+                    "generation_usage_dimensions_daily",
+                    "day_bucket",
+                    "86400000",
+                    "'audio'",
+                    "generation_units",
+                    "request_stats_facts",
+                    "request_id = $1 AND protocol = 'audio-transcription'"
+                ),
+            ] {
+                sqlx::query(statement)
+                    .bind(&request_id)
+                    .execute(&mut **tx)
+                    .await?;
+            }
         }
-        for statement in [
-            generation_dimensions_sql!(
-                "generation_usage_dimensions_hourly",
-                "hour_bucket",
-                "3600000",
-                "'audio'",
-                "generation_units",
-                "request_stats_facts",
-                "request_id = $1 AND protocol = 'audio-transcription'"
-            ),
-            generation_dimensions_sql!(
-                "generation_usage_dimensions_daily",
-                "day_bucket",
-                "86400000",
-                "'audio'",
-                "generation_units",
-                "request_stats_facts",
-                "request_id = $1 AND protocol = 'audio-transcription'"
-            ),
-        ] {
-            sqlx::query(statement)
-                .bind(&request_id)
-                .execute(&mut **tx)
-                .await?;
-        }
-    }
-    let pending_started =
-        prepare_pending_started_in_transaction(tx, &request_id, started_marker).await?;
-    super::super::history_immutable_outbox::capture_native_in_transaction(tx, &request_id).await?;
-    let draft_cursor = crate::db::RequestEventCursor {
-        event_id: Uuid::nil().to_string(),
-        event_at: completed_at,
-    };
-    let draft_row = sqlx::query(
+        let pending_started =
+            prepare_pending_started_in_transaction(tx, &request_id, started_marker).await?;
+        super::super::history_immutable_outbox::capture_native_in_transaction(tx, &request_id)
+            .await?;
+        let draft_cursor = crate::db::RequestEventCursor {
+            event_id: Uuid::nil().to_string(),
+            event_at: completed_at,
+        };
+        let draft_row = sqlx::query(
         r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('finished' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(status_code AS BIGINT) AS status_code, CAST(duration_ms AS BIGINT) AS duration_ms, CAST(input_tokens AS BIGINT) AS input_tokens, CAST(output_tokens AS BIGINT) AS output_tokens, CAST(cost_micros AS BIGINT) AS cost_micros, CAST(error_code AS TEXT) AS error_code FROM request_records WHERE id = $3 AND created_at = $4"#,
     )
     .bind(&draft_cursor.event_id)
@@ -3100,25 +3115,57 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
     .bind(created_at)
     .fetch_optional(&mut **tx)
     .await?;
-    let prepared = match draft_row.as_ref() {
-        Some(row) => Some(
-            crate::db::history_immutable_outbox::EventDraft::from_row(row)?
-                .prepare(tx)
-                .await?,
-        ),
-        None => None,
-    };
-    let (_, inserted) = crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
-        tx,
-        pending_started,
-        prepared,
-        completed_at,
-        completed_at,
-    )
-    .await?;
-    if inserted != 1 {
-        return Err(AppError::internal("lifecycle_site_8"));
-    }
+        let prepared = match draft_row.as_ref() {
+            Some(row) => Some(
+                crate::db::history_immutable_outbox::EventDraft::from_row(row)?
+                    .prepare(tx)
+                    .await?,
+            ),
+            None => None,
+        };
+        if defer_finished_event {
+            use crate::db::history_immutable_outbox::{
+                FrozenOperationalEvents, TerminalEventAuthority,
+            };
+            // The winning completed_at CAS above is the single enqueue authority.
+            // Even if the source partition is retired, the locator keeps the draft.
+            let finished =
+                prepared.ok_or_else(|| AppError::storage("history_settled_event_draft_missing"))?;
+            let follows_operational: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1",
+        )
+        .bind(&request_id)
+        .fetch_one(&mut **tx)
+        .await?;
+            let envelope = FrozenOperationalEvents::freeze_as(
+                tx,
+                pending_started,
+                finished,
+                TerminalEventAuthority::Settled,
+                follows_operational != 0,
+            )
+            .await?;
+            let queued = sqlx::query("UPDATE request_record_locators SET finished_event_envelope_json=$1 WHERE id=$2 AND created_at=$3 AND tenant_id=$4 AND key_id=$5 AND finished_event_envelope_json IS NULL")
+            .bind(envelope).bind(&request_id).bind(created_at).bind(&tenant_id).bind(&key_id)
+            .execute(&mut **tx).await?;
+            if queued.rows_affected() != 1 {
+                return Err(AppError::storage("history_settled_event_enqueue_conflict"));
+            }
+            return Ok(true);
+        }
+        let (_, inserted) =
+            crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
+                tx,
+                pending_started,
+                prepared,
+                completed_at,
+                completed_at,
+            )
+            .await?;
+        if inserted != 1 {
+            return Err(AppError::internal("lifecycle_site_8"));
+        }
 
-    Ok(true)
+        Ok(true)
+    })
 }
