@@ -612,7 +612,10 @@ mod tests {
             managed::codex::TOKEN_ENDPOINT,
         )
         .unwrap();
-        assert_eq!(adapter.backend(), &ManagedOAuthAdapterBackend::Codex);
+        assert!(matches!(
+            adapter.backend(),
+            ManagedOAuthAdapterBackend::Codex
+        ));
 
         let stored_secret_url = "https://stored-lifecycle-secret.invalid/token";
         let error =
