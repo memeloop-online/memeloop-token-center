@@ -195,6 +195,16 @@
             "method": { "const": "post" },
             "decision": { "const": "forward" },
             "path": { "const": "host" },
+            "concurrency_refusal": {
+              "description": "Match two literal strings from a complete native provider HTTP 403 error. The host owns response admission and any retry decision.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "message"],
+              "properties": {
+                "type": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "message": { "type": "string", "minLength": 1, "maxLength": 256 }
+              }
+            },
             "headers": {
               "type": "object",
               "maxProperties": 64,

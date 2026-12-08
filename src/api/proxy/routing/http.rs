@@ -503,6 +503,7 @@ where
                 response
             };
             Ok(ProxyRouteResponse {
+                rejection_quota: None,
                 admission_authority,
                 codex_transient_bad_request: false,
                 preoutput_quota,

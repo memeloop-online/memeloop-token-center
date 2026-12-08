@@ -273,6 +273,7 @@ pub(super) async fn send_proxy_route(
         };
         if !response.status().is_success() {
             return Ok(ProxyRouteResponse {
+                rejection_quota: None,
                 admission_authority: None,
                 preoutput_quota: None,
                 preoutput_replay_proven: false,
@@ -312,6 +313,7 @@ pub(super) async fn send_proxy_route(
                         (response, None, false)
                     };
                 return Ok(ProxyRouteResponse {
+                    rejection_quota: None,
                     admission_authority: None,
                     preoutput_quota,
                     preoutput_replay_proven: declared_event_stream && preoutput_replay_proven,
