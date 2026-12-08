@@ -500,10 +500,12 @@ impl TrafficDecision {
         &self,
         original: &types::RequestContext,
         request: &Value,
+        inherited_model: Option<&str>,
     ) -> types::RequestContext {
         let model = self
             .model
             .as_deref()
+            .or(inherited_model)
             .or_else(|| {
                 request
                     .get("model")
@@ -1258,6 +1260,16 @@ impl PluginRuntime {
         request_json: &Value,
         configurations: &BTreeMap<String, Value>,
     ) -> Result<TrafficDecision, AppError> {
+        self.apply_traffic_with_inherited_model(context, request_json, configurations, None)
+    }
+
+    fn apply_traffic_with_inherited_model(
+        &self,
+        context: types::RequestContext,
+        request_json: &Value,
+        configurations: &BTreeMap<String, Value>,
+        inherited_model: Option<&str>,
+    ) -> Result<TrafficDecision, AppError> {
         let Some(engine) = &self.engine else {
             return Ok(TrafficDecision {
                 allow: true,
@@ -1279,7 +1291,7 @@ impl PluginRuntime {
                 || plugin.manifest.contributions.request_rewrite
         }) {
             let body = decision.request_json.as_ref().unwrap_or(request_json);
-            let mut plugin_context = decision.project_context(&context, body);
+            let mut plugin_context = decision.project_context(&context, body, inherited_model);
             let request = serde_json::to_string(&TrafficRequest {
                 body,
                 model: &plugin_context.model,
