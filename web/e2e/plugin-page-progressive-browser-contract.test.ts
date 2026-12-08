@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
+import { operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
 
 test('plugin catalog is usable without unrelated route code or unopened configuration forms', { timeout: 45_000 }, async (context) => {
   if (!existsSync(chromium.executablePath())) {
@@ -23,7 +24,6 @@ test('plugin catalog is usable without unrelated route code or unopened configur
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await page.addInitScript(() => {
       localStorage.setItem('mtc-locale', 'en');
-      localStorage.setItem('mtc.operator.service-credential.v1', 'operator-test');
     });
     const unrelatedRequests: string[] = [];
     for (const modulePath of [
@@ -50,9 +50,9 @@ test('plugin catalog is usable without unrelated route code or unopened configur
     let configurationReads = 0;
     await page.route('**/internal/v1/**', async (route) => {
       const url = new URL(route.request().url());
-      assert.equal(route.request().headers().authorization, 'Bearer operator-test');
+      assert.equal(route.request().headers().authorization, undefined);
       assert.equal(route.request().method(), 'GET', 'this read-only contract must not mutate plugin state');
-      if (url.pathname === '/internal/v1/tenants') return route.fulfill({ json: [{ external_id: 'alpha' }] });
+      if (url.pathname === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [{ external_id: 'alpha' }] });
       if (url.pathname === '/internal/v1/plugins/runtime-access') return route.fulfill({ json: { can_view_runtime: true, can_manage_runtime: true } });
       if (url.pathname === '/internal/v1/plugin-runtime') {
         return route.fulfill({ json: {
@@ -81,7 +81,7 @@ test('plugin catalog is usable without unrelated route code or unopened configur
       }
       return route.fulfill({ status: 404, json: { error: { message: 'Unexpected fixture request' } } });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/operator?view=plugins`);
+    await page.goto(`http://127.0.0.1:${address.port}/?view=plugins`);
     const plugin = page.locator('.account-list > .managed-resource').filter({ has: page.getByText('first', { exact: true }) });
     await plugin.waitFor();
     await page.getByRole('region', { name: 'Active plugins', exact: true }).getByText('first', { exact: true }).waitFor();

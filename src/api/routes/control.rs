@@ -2,7 +2,11 @@ use super::super::*;
 
 pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
     state.metrics.start_upstream_concurrency(state.db.clone());
-    let authenticated = Router::new()
+    // Route identity is trusted server state, never a client-supplied header.
+    // Machine integrations stay on the default state and cannot opt into cookies.
+    let mut operator_state = state.clone();
+    operator_state.operator_browser_auth = true;
+    let human_management = Router::new()
         .route(
             "/internal/v1/system-settings/http",
             get(super::super::http_settings::get).put(super::super::http_settings::put),
@@ -259,18 +263,6 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
         .route(
             "/internal/v1/upstreams/{account_id}/quota-reset/{operation_id}/recover",
             post(recover_quota_reset),
-        )
-        .route(
-            "/internal/v1/native-oauth-imports/capabilities",
-            get(native_oauth_import_capabilities),
-        )
-        .route(
-            "/internal/v1/native-oauth-imports/kimi-cohort",
-            post(import_native_kimi_oauth_cohort),
-        )
-        .route(
-            "/internal/v1/native-oauth-imports/cursor",
-            post(import_native_cursor_oauth),
         )
         .route("/internal/v1/requests", get(internal_requests))
         .route(
@@ -579,17 +571,9 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
         .route(
             "/internal/v1/entitlements/replace",
             post(replace_entitlement),
-        )
-        .route(
-            "/internal/v1/integrations/memeloop-cloud/events",
-            get(list_memeloop_cloud_subscription_events),
-        )
-        .route(
-            "/internal/v1/integrations/memeloop-cloud/principals/ensure",
-            post(ensure_memeloop_cloud_principal),
         );
     #[cfg(feature = "experimental-plugin-revisions")]
-    let authenticated = authenticated
+    let human_management = human_management
         .route(
             "/internal/v1/plugin-runtime",
             get(super::super::plugins::application_plugin_status),
@@ -667,7 +651,35 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
             "/internal/v1/plugin-runtime/rollback",
             post(super::super::plugins::rollback_application_plugin),
         );
-    let authenticated = authenticated
+    let human_management = human_management
+        .route_layer(middleware::from_fn_with_state(
+            operator_state.clone(),
+            authenticate_control_before_body,
+        ))
+        .layer(ConcurrencyLimitLayer::new(CONTROL_IN_FLIGHT_REQUESTS))
+        .layer(middleware::from_fn(transport_group_headers))
+        .with_state::<AppState>(operator_state);
+    let machine_integrations = Router::new()
+        .route(
+            "/internal/v1/native-oauth-imports/capabilities",
+            get(native_oauth_import_capabilities),
+        )
+        .route(
+            "/internal/v1/native-oauth-imports/kimi-cohort",
+            post(import_native_kimi_oauth_cohort),
+        )
+        .route(
+            "/internal/v1/native-oauth-imports/cursor",
+            post(import_native_cursor_oauth),
+        )
+        .route(
+            "/internal/v1/integrations/memeloop-cloud/events",
+            get(list_memeloop_cloud_subscription_events),
+        )
+        .route(
+            "/internal/v1/integrations/memeloop-cloud/principals/ensure",
+            post(ensure_memeloop_cloud_principal),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             authenticate_control_before_body,
@@ -675,6 +687,7 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
         .layer(ConcurrencyLimitLayer::new(CONTROL_IN_FLIGHT_REQUESTS))
         .layer(middleware::from_fn(transport_group_headers));
     Router::new()
+        .route("/", get(super::super::web::control_index))
         .route("/operator", get(operator_index))
         .route(
             "/internal/v1/integrations/memeloop-cloud/subscription",
@@ -685,5 +698,6 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
                     admit_cloud_webhook_before_body,
                 )),
         )
-        .merge(authenticated)
+        .merge(human_management)
+        .merge(machine_integrations)
 }

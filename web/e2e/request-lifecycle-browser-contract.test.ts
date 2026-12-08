@@ -344,11 +344,11 @@ test('request detail follows terminal events and fences late responses after sel
     assert.equal(await drawerClose.evaluate(element => element === document.activeElement), true, 'terminal re-render and updated close callback do not reset drawer focus');
     await page.locator('.drawer .request-compaction').waitFor();
     assert.equal(await first.locator('.request-compaction').count(), 1, 'SSE and detail use the same explicit compaction evidence');
-    await page.locator('.drawer .request-compaction').tap();
-    await page.getByRole('tooltip').filter({ hasText: 'The client explicitly marked this request as context compaction.' }).waitFor();
     const liveHelp = page.locator('[role="tooltip"]').filter({ hasText: 'Live-added background help' });
     await page.waitForFunction(() => [...document.querySelectorAll('[role="tooltip"]')].some(element => element.textContent === 'Live-added background help' && !!element.closest('[inert][aria-hidden="true"]')));
     assert.equal(await page.getByRole('tooltip').filter({ hasText: 'Live-added background help' }).count(), 0, 'a newly mounted background portal is excluded while the drawer is open');
+    await page.locator('.drawer .request-compaction').tap();
+    await page.getByRole('tooltip').filter({ hasText: 'The client explicitly marked this request as context compaction.' }).waitFor();
     await technical.focus();
     await page.keyboard.press('Enter');
     assert.equal(await technical.getAttribute('aria-expanded'), 'true');
@@ -358,11 +358,13 @@ test('request detail follows terminal events and fences late responses after sel
     await page.evaluate(() => { window.requestLifecycleFixture.hold(); window.requestLifecycleFixture.finish(); });
     await page.waitForFunction(() => window.requestLifecycleFixture.held);
     await page.getByRole('button', { name: 'Close', exact: true }).click();
+    const backgroundHelp = page.locator('#background-help');
+    await backgroundHelp.press('Shift+Tab');
+    await page.keyboard.press('Tab');
+    assert.equal(await backgroundHelp.evaluate(element => element === document.activeElement), true, 'real keyboard navigation restores background help focus');
     await page.getByRole('tooltip').filter({ hasText: 'Background scope help' }).waitFor();
-    // The live-added tooltip positioned itself while the modal held the scroll
-    // lock, so it only reappears after the next position recompute; revealing
-    // its trigger is the user action that triggers one.
-    await page.getByRole('button', { name: 'Live-added helper', exact: true }).scrollIntoViewIfNeeded();
+    await page.keyboard.press('Tab');
+    assert.equal(await page.getByRole('button', { name: 'Live-added helper', exact: true }).evaluate(element => element === document.activeElement), true, 'Tab reaches the restored live-added helper');
     await page.getByRole('tooltip').filter({ hasText: 'Live-added background help' }).waitFor();
     assert.equal(await liveHelp.evaluate(element => !!element.closest('[inert], [aria-hidden="true"]')), false, 'new background portal regains its original accessibility on close');
     assert.deepEqual(await page.locator('#already-inert-background').evaluate(element => ({ inert: element instanceof HTMLElement && element.inert, hidden: element.getAttribute('aria-hidden') })), { inert: true, hidden: 'false' }, 'cleanup restores original attributes, not generic accessibility defaults');
@@ -444,6 +446,9 @@ test('supplier cause stays shared through list, keyboard tooltip, detail and ter
     ] as const) {
       const action = locale === 'zh-CN' ? '在提供商处开通套餐或更换上游账号' : 'Activate a plan with the provider or switch the upstream account';
       const page = await browser.newPage();
+      // Install before Fluent/Keyborg register timers so focus, show and hide
+      // callbacks share the same clock throughout this page's lifecycle.
+      await page.clock.install();
       await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
       await page.addInitScript(value => localStorage.setItem('mtc-locale', value), locale);
       await page.goto(`${origin}/e2e/fixtures/request-lifecycle.html?supplier-error`);
@@ -576,15 +581,42 @@ test('supplier cause stays shared through list, keyboard tooltip, detail and ter
       assert.equal(await row.locator('.request-outcome').getAttribute('aria-label'), `${label} 402`, 'enriched event preserves the list cause after detail refresh');
       assert.equal((await row.innerText()).split(reason).length - 1, 0);
       assert.equal((await drawer.innerText()).split(reason).length - 1, 1);
+      // Drive the locked Fluent 250ms timers without a wall-clock sleep.
       await drawer.locator('.close').focus();
       await drawer.locator('.request-outcome').scrollIntoViewIfNeeded();
       await drawer.locator('.request-outcome').press('Shift+Tab');
       await page.keyboard.press('Tab');
       assert.equal(await drawer.locator('.request-outcome').evaluate(element => element === document.activeElement), true);
+      // Leave the nested trigger before the pending focus-show timer fires.
+      // Focus still requests the description even when it is not visible yet.
+      await drawer.locator('.request-outcome small').hover();
+      await drawer.locator('.close').hover();
+      await page.clock.runFor(250);
+      await tooltip.waitFor();
+      await page.clock.runFor(250);
+      assert.equal(await drawer.locator('.request-outcome').evaluate(element => element === document.activeElement), true, 'moving the pointer preserves keyboard focus');
+      await tooltip.waitFor();
+      await tooltip.hover();
+      await drawer.locator('.close').hover();
+      await page.clock.runFor(250);
       await tooltip.waitFor();
       for (const part of [`${prefix}: ${reason}`, action]) assert.ok((await tooltip.innerText()).includes(part));
       assert.equal(await page.evaluate(() => window.requestLifecycleFixture.detailCalls), 2, 'status interaction adds no fetch beyond existing terminal refresh');
-      await drawer.getByRole('button', { name: close, exact: true }).click();
+      await drawer.getByRole('button', { name: close, exact: true }).focus();
+      await page.clock.runFor(0);
+      await tooltip.waitFor({ state: 'hidden' });
+      await drawer.locator('.request-outcome').press('Shift+Tab');
+      await page.keyboard.press('Tab');
+      await page.clock.runFor(250);
+      await tooltip.waitFor();
+      await page.keyboard.press('Escape');
+      await tooltip.waitFor({ state: 'hidden' });
+      await page.clock.runFor(250);
+      assert.equal(await tooltip.isVisible(), false, 'a delayed pointer leave cannot reopen the dismissed description');
+      assert.equal(await drawer.isVisible(), true, 'Escape dismisses the focused description before the drawer');
+      assert.equal(await drawer.locator('.request-outcome').evaluate(element => element === document.activeElement), true, 'dismissing a description retains its trigger focus');
+      await page.keyboard.press('Escape');
+      await drawer.waitFor({ state: 'hidden' });
       await page.close();
     }
   } finally { await browser.close(); await server.close(); }
