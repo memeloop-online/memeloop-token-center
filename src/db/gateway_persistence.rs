@@ -78,7 +78,7 @@ impl GatewayPersistence {
             .unwrap_or(acquire_timeout);
         let application_name = super::postgres_application_name("mtc-gateway-archive");
         // Keep archive sessions isolated from foreground connections, within
-        // the configured backend connection budget. SQLite has one writer.
+        // the configured auxiliary connection budget. SQLite has one writer.
         let max_connections = match backend {
             DatabaseBackend::Sqlite => 1,
             DatabaseBackend::PostgreSql => maximum_connections,
