@@ -747,7 +747,7 @@ async fn bind_signed_kimi_refusal(
         application::{ApplicationPlugins, PreinstalledInventory, PublishApplicationPlugin},
         lifecycle::{PluginGrant, manifest_digest},
     };
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, sync::Arc};
 
     const PACKAGE_ID: &str = "kimi-refusal-fixture";
     let digest = format!("sha256:{}", "a".repeat(64));
@@ -782,18 +782,20 @@ async fn bind_signed_kimi_refusal(
         manifest_digest: manifest_digest(&manifest).unwrap(),
         identity: runtime.package_identities().remove(PACKAGE_ID).unwrap(),
     };
-    let authority = ApplicationPlugins::new(
-        fixture.state.db.clone(),
-        BTreeMap::from([(
-            "signed-refusal".into(),
-            PreinstalledInventory {
-                root,
-                grants: BTreeMap::from([(PACKAGE_ID.into(), vec![grant])]),
-            },
-        )]),
-        &fixture.state.plugins,
-    )
-    .unwrap();
+    let authority = Arc::new(
+        ApplicationPlugins::new(
+            fixture.state.db.clone(),
+            BTreeMap::from([(
+                "signed-refusal".into(),
+                PreinstalledInventory {
+                    root,
+                    grants: BTreeMap::from([(PACKAGE_ID.into(), vec![grant])]),
+                },
+            )]),
+            &fixture.state.plugins,
+        )
+        .unwrap(),
+    );
     authority
         .publish(
             PublishApplicationPlugin {
