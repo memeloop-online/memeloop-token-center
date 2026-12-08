@@ -736,62 +736,120 @@ mod tests {
             (serde_json::to_vec(&json!({"error":{"type":"access_terminated_error","message":"Your access has been revoked."}})).unwrap(), false),
             (format!(r#"{{"error":{{"type":"access_terminated_error","type":"authentication_error","message":{}}}}}"#, serde_json::to_string(CONCURRENCY_MESSAGE).unwrap()).into_bytes(), false),
         ];
-        for (body, expected) in bodies {
-            for length_matches in [true, false] {
-                let mut headers = HeaderMap::new();
-                headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
-                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+        let plan: crate::plugin::provider_forward::ProviderForwardContribution =
+            serde_json::from_value(json!({
+                "api_version": "provider-forward-v1", "provider_id": "kimi-oauth",
+                "method": "post", "decision": "forward", "path": "host", "headers": {},
+                "concurrency_refusal": {
+                    "type": "access_terminated_error", "message": CONCURRENCY_MESSAGE
+                }
+            }))
+            .unwrap();
+        let plan = plan.compile().unwrap();
+        for policy in [
+            ConcurrencyPolicy::Legacy,
+            ConcurrencyPolicy::Signed(plan.concurrency_refusal()),
+        ] {
+            for (body, expected) in &bodies {
                 let chunks = vec![
                     Ok(Bytes::copy_from_slice(&body[..body.len() / 2])),
                     Ok(Bytes::copy_from_slice(&body[body.len() / 2..])),
                 ];
-                let response = UpstreamResponse::Prefetched {
-                    status: StatusCode::FORBIDDEN,
-                    headers,
-                    version: http::Version::HTTP_2,
-                    content_length: Some(body.len() as u64 + u64::from(!length_matches)),
-                    stream: Box::pin(stream::iter(chunks.clone())),
-                };
-                let (response, kind, evidence) = classify_supplier_quota(response).await;
-                assert!(!evidence.exhausted);
-                if expected && length_matches {
-                    assert!(matches!(
-                        kind,
-                        UpstreamFailureKind::RateLimitedUntil {
-                            exhausted: false,
-                            ..
-                        }
-                    ));
-                } else {
-                    assert_eq!(kind, UpstreamFailureKind::Authentication);
+                for content_length in [Some(body.len() as u64), None, Some(body.len() as u64 + 1)] {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+                    let response = UpstreamResponse::Prefetched {
+                        status: StatusCode::FORBIDDEN,
+                        headers,
+                        version: http::Version::HTTP_2,
+                        content_length,
+                        stream: Box::pin(stream::iter(chunks.clone())),
+                    };
+                    let (response, kind, evidence, can_replay) =
+                        inspect_supplier_quota(response, policy).await;
+                    let matched = *expected
+                        && content_length.is_none_or(|length| length == body.len() as u64);
+                    assert!(!evidence.exhausted);
+                    assert_eq!(can_replay, matched);
+                    if matched {
+                        assert!(matches!(
+                            kind,
+                            UpstreamFailureKind::RateLimitedUntil {
+                                exhausted: false,
+                                ..
+                            }
+                        ));
+                    } else {
+                        assert_eq!(kind, UpstreamFailureKind::Authentication);
+                    }
+                    assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
                 }
-                assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
             }
         }
-        // A syntactically complete prefix followed by transport failure is
-        // still incomplete response evidence and cannot authorize replay.
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        let chunks = vec![
-            Ok(Bytes::from(serde_json::to_vec(&rejection).unwrap())),
-            Err("body interrupted"),
-        ];
-        let response = UpstreamResponse::Prefetched {
-            status: StatusCode::FORBIDDEN,
-            headers,
-            version: http::Version::HTTP_2,
-            content_length: None,
-            stream: Box::pin(stream::iter(chunks.clone())),
-        };
-        let (response, kind, _) = classify_supplier_quota(response).await;
-        assert_eq!(kind, UpstreamFailureKind::Authentication);
-        assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
+
+        let valid = Bytes::from(serde_json::to_vec(&rejection).unwrap());
+        for (content_type, encoding, chunks, want_read) in [
+            // Syntactically complete prefixes are not evidence until EOF.
+            (
+                "application/json",
+                None,
+                vec![Ok(valid.clone()), Err("body interrupted")],
+                2,
+            ),
+            // On either limit the prefix and unread tail remain with the response.
+            (
+                "application/json",
+                None,
+                vec![
+                    Ok(valid.clone()),
+                    Ok(Bytes::from(vec![b' '; upstream_error::MAX_ERROR_BYTES])),
+                    Err("late reset"),
+                ],
+                2,
+            ),
+            (
+                "text/event-stream",
+                None,
+                vec![Ok(valid.clone()), Err("late reset")],
+                0,
+            ),
+            (
+                "application/json",
+                Some("gzip"),
+                vec![Ok(valid), Err("late reset")],
+                0,
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            if let Some(encoding) = encoding {
+                headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
+            }
+            let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = read.clone();
+            let response = UpstreamResponse::Prefetched {
+                status: StatusCode::FORBIDDEN,
+                headers,
+                version: http::Version::HTTP_2,
+                content_length: None,
+                stream: Box::pin(stream::iter(chunks.clone()).inspect(move |_| {
+                    observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+            };
+            let (response, kind, _, can_replay) = inspect_supplier_quota(
+                response,
+                ConcurrencyPolicy::Signed(plan.concurrency_refusal()),
+            )
+            .await;
+            assert!(!can_replay);
+            assert_eq!(kind, UpstreamFailureKind::Authentication);
+            assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), want_read);
+            assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
+        }
     }
 
     #[tokio::test]

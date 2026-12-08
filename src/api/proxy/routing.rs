@@ -553,6 +553,13 @@ fn concurrency_policy_for_account<'a>(
     }
 }
 
+async fn signed_forward_revision_is_current(state: &AppState, route: &ResolvedUpstream) -> bool {
+    matches!(
+        refresh_route_snapshot(state, &mut route.clone()).await,
+        Ok(PreparedRouteReadiness::Ready)
+    )
+}
+
 pub(super) async fn classify_account_supplier_quota(
     state: &AppState,
     route: &ResolvedUpstream,
@@ -567,8 +574,15 @@ pub(super) async fn classify_account_supplier_quota(
     } else {
         codex::quota::ConcurrencyPolicy::Legacy
     };
-    let (response, kind, evidence, _) =
+    let (response, mut kind, evidence, rejected_before_execution) =
         codex::quota::inspect_supplier_quota(response, policy).await;
+    if rejected_before_execution
+        && matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_))
+        && !signed_forward_revision_is_current(state, route).await
+    {
+        // A stale pin cannot authorize a different candidate either.
+        kind = UpstreamFailureKind::Authentication;
+    }
     (response, kind, evidence)
 }
 
@@ -668,16 +682,15 @@ pub(super) async fn send_proxy_route(
         // Keep archive ownership in the guard across the recheck. A signed
         // retry belongs to the exact revision that used the plan; rebinding
         // or rotation while waiting invalidates that admission evidence.
-        let current = !retry
-            || !signed_kimi_retry
-            || matches!(
-                refresh_route_snapshot(state, &mut route.route.clone()).await,
-                Ok(PreparedRouteReadiness::Ready)
-            );
-        let result = retained
+        let current =
+            !signed_kimi_retry || signed_forward_revision_is_current(state, &route.route).await;
+        let mut result = retained
             .result
             .take()
             .expect("rejection retained during wait");
+        if !current && let Some((kind, _)) = &mut result.rejection_quota {
+            *kind = UpstreamFailureKind::Authentication;
+        }
         if !retry || !current {
             return Ok(result);
         }
