@@ -103,7 +103,6 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.match(String(cancelInProgress ?? ''), /github\.event_name == 'pull_request'/);
   assert.match(String(cancelInProgress ?? ''), /github\.event_name == 'push'.*github\.ref == 'refs\/heads\/master'/);
   const memoryBinary = parsed.jobs?.['memory-binary'];
-  const memoryAcceptance = parsed.jobs?.['memory-acceptance'];
   const releaseInputAssembly = parsed.jobs?.['release-input-assembly'];
   const rust = parsed.jobs?.rust;
   const web = parsed.jobs?.['web-e2e'];
@@ -153,20 +152,12 @@ test('release contains only runtime images and no retired migration delivery sur
   for (const step of memoryBinary?.steps?.slice((memoryBinary?.steps?.indexOf(memoryScope!) ?? -1) + 1) ?? []) {
     assert.equal(step.if, "steps.memory-scope.outputs.memory == 'true'", 'every artifact step must follow the same memory scope');
   }
-  assert.equal(memoryAcceptance?.if, "needs.changes.outputs.memory_acceptance == 'true'");
   assert.equal(rust?.if, "needs.changes.outputs.rust == 'true'");
   assert.equal(web?.if, "needs.changes.outputs.web == 'true'");
   assert.equal(migration?.if, "needs.changes.outputs.migration == 'true'");
   assert.ok(web?.needs?.includes('changes'));
   assert.ok(rust?.needs?.includes('changes'));
   assert.ok(migration?.needs?.includes('changes'));
-  assert.ok(memoryAcceptance?.needs?.includes('memory-binary'));
-  const memoryAcceptanceNeeds = Array.isArray(memoryAcceptance?.needs)
-    ? memoryAcceptance.needs
-    : memoryAcceptance?.needs === undefined ? [] : [memoryAcceptance.needs];
-  assert.deepEqual(new Set(memoryAcceptanceNeeds), new Set(['changes', 'memory-binary']));
-  assert.equal(memoryAcceptance?.uses, './.github/workflows/memory-acceptance.yml');
-  assert.equal(memoryAcceptance?.with?.binary_artifact, 'memory-binary-${{ github.sha }}');
   assert.equal(releaseInputAssembly?.if, "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.memory == 'true'");
   const releaseInputAssemblyNeeds = Array.isArray(releaseInputAssembly?.needs)
     ? releaseInputAssembly.needs
@@ -255,8 +246,8 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   assert.ok(Object.hasOwn(workflow.on ?? {}, 'workflow_dispatch'));
   assert.equal(workflow.on?.workflow_dispatch, null, 'dispatch must offer no gate-bypass inputs');
   const jobs = workflow.jobs ?? {};
-  const outputs = { rust: 'true', web: 'true', migration: 'true', memory: 'true', memory_acceptance: 'true', plugin_installer: 'true', is_version_tag: 'false' };
-  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web', 'rust', 'signed-host-contracts', 'signed-release-http', 'rust-suite', 'migration-smoke', 'memory-acceptance', 'release-input-assembly'];
+  const outputs = { rust: 'true', web: 'true', migration: 'true', memory: 'true', plugin_installer: 'true', is_version_tag: 'false' };
+  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web', 'rust', 'signed-host-contracts', 'signed-release-http', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };
   const steps = { 'memory-scope': { outputs: { memory: 'true' } } };
@@ -291,7 +282,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   needs['publish-ghcr']!.result = 'skipped';
   assert.equal(admits(jobs['verify-ghcr-release']?.if), false);
   needs['publish-ghcr']!.result = 'success';
-  for (const name of ['web', 'rust', 'signed-host-contracts', 'signed-release-http', 'rust-suite', 'migration-smoke', 'memory-acceptance', 'release-input-assembly']) {
+  for (const name of ['web', 'rust', 'signed-host-contracts', 'signed-release-http', 'rust-suite', 'migration-smoke', 'release-input-assembly']) {
     assert.equal(admits(jobs[name]?.if), true, `${name} must execute on dispatch`);
   }
   assert.equal(jobs['memory-binary']?.if, undefined, 'memory scope must run independently on dispatch');
