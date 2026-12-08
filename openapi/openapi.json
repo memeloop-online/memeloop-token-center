@@ -4993,9 +4993,6 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
-          },
-          "422": {
-            "description": "JSON does not match the closed request shape."
           }
         }
       },
