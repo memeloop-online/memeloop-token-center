@@ -116,7 +116,7 @@ async fn postgres_source_archive_pool_locked_still_dispatches_and_reaches_eof() 
             .upsert_model_price("source-r2", "USD", Decimal::ONE, Decimal::ONE)
             .await
             .unwrap();
-        let held = state.db.hold_gateway_archive_connection_for_test().await;
+        let held = state.db.hold_gateway_archive_pool_for_test().await;
         let body = if endpoint == "/v1/responses" {
             json!({"model":"source-r2","input":"source R2","max_output_tokens":16,"stream":false})
         } else {

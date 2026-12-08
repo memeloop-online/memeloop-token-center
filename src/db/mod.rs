@@ -774,6 +774,7 @@ impl Database {
             gateway_persistence: std::sync::Arc::new(gateway_persistence::GatewayPersistence::new(
                 database_url.as_ref(),
                 backend,
+                maximum_connections,
             )?),
             pool,
             pool_role: match profile {
