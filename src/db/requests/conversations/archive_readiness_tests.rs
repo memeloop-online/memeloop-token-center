@@ -3600,3 +3600,83 @@ async fn postgres_identity_projection_busy_yields_and_preserves_page_cursor() {
 
 #[path = "active_primary_lease_tests.rs"]
 mod active_primary_lease_tests;
+
+#[tokio::test]
+async fn exact_secondary_session_body_claim_rejects_stale_or_concurrent_input() {
+    run_sqlite(exact_secondary_claim_contract).await;
+    run_postgres(None, exact_secondary_claim_contract).await;
+}
+
+async fn exact_secondary_claim_contract(url: String) {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new(url, true).await;
+    let db = &fixture.state.db;
+    let id = fixture.request_id.to_string();
+    let request = fixture
+        .state
+        .archive
+        .put_tenant_content(
+            fixture.key.tenant_id,
+            Bytes::from_static(br#"{"messages":[]}"#),
+        )
+        .await
+        .unwrap();
+    let response = fixture
+        .state
+        .archive
+        .put_tenant_content(
+            fixture.key.tenant_id,
+            Bytes::from_static(br#"{"choices":[]}"#),
+        )
+        .await
+        .unwrap();
+    let created_at: i64 =
+        sqlx::query_scalar("SELECT created_at FROM request_record_locators WHERE id=$1")
+            .bind(&id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE request_records SET request_object=$1,response_object=$2,completed_at=$3,status_code=200,error_code=NULL WHERE id=$4 AND created_at=$3")
+        .bind(&request.object_locator).bind(&response.object_locator).bind(created_at).bind(&id)
+        .execute(&db.pool).await.unwrap();
+    let snapshot = "{}";
+    sqlx::query("UPDATE conversation_projection_outbox SET projected_at=NULL,semantic_snapshot_json=$1,lease_owner='terminal-v118',lease_expires_at=9223372036854775807,terminal_lease_owner=NULL,terminal_lease_expires_at=NULL WHERE request_id=$2")
+        .bind(snapshot).bind(&id).execute(&db.pool).await.unwrap();
+    let mut exact = super::ExactSecondaryBodyClaim {
+        tenant_id: fixture.key.tenant_id,
+        key_id: fixture.key.key_id,
+        request_id: fixture.request_id,
+        created_at,
+        expected_terminal_lease_owner: None,
+        expected_terminal_lease_expires_at: None,
+        semantic_snapshot_sha256: String::new(),
+        request,
+        response,
+    };
+    assert!(
+        !db.claim_exact_secondary_session_body(&exact, Uuid::now_v7())
+            .await
+            .unwrap()
+    );
+    exact.semantic_snapshot_sha256 = format!("{:x}", Sha256::digest(snapshot.as_bytes()));
+    exact.created_at += 1;
+    assert!(
+        !db.claim_exact_secondary_session_body(&exact, Uuid::now_v7())
+            .await
+            .unwrap()
+    );
+    exact.created_at -= 1;
+    let owner = Uuid::now_v7();
+    let contender = Uuid::now_v7();
+    let (first, second) = tokio::join!(
+        db.claim_exact_secondary_session_body(&exact, owner),
+        db.claim_exact_secondary_session_body(&exact, contender),
+    );
+    assert_ne!(first.unwrap(), second.unwrap());
+    let actual: (String, Option<i64>, String, String) = sqlx::query_as("SELECT lease_owner,projected_at,semantic_snapshot_json,terminal_lease_owner FROM conversation_projection_outbox WHERE request_id=$1")
+        .bind(&id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(actual.0, "terminal-v118");
+    assert_eq!(actual.1, None);
+    assert_eq!(actual.2, snapshot);
+    assert!(actual.3 == owner.to_string() || actual.3 == contender.to_string());
+}

@@ -34,6 +34,24 @@ mod archive_readiness_tests;
 
 use projection_retry::ConversationContentError;
 
+/// The reviewed current row and source bytes for one pending session projection.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExactSecondaryBodyClaim {
+    pub tenant_id: Uuid,
+    pub key_id: Uuid,
+    pub request_id: Uuid,
+    pub created_at: i64,
+    pub expected_terminal_lease_owner: Option<String>,
+    pub expected_terminal_lease_expires_at: Option<i64>,
+    pub semantic_snapshot_sha256: String,
+    pub request: crate::archive::CasArchiveObject,
+    pub response: crate::archive::CasArchiveObject,
+}
+
+// The legacy terminal owner is intentionally left in place by both claim lanes.
+const LEGACY_TERMINAL_BODY: &str = "lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)";
+
 struct ExactRebuildClaim<'a> {
     tenant_id: Uuid,
     key_id: Uuid,
@@ -473,6 +491,78 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) async fn claim_exact_secondary_session_body(
+        &self,
+        exact: &ExactSecondaryBodyClaim,
+        owner: Uuid,
+    ) -> Result<bool, AppError> {
+        use sha2::{Digest, Sha256};
+        let now = unix_millis();
+        let request = exact.request_id.to_string();
+        let tenant = exact.tenant_id.to_string();
+        let key = exact.key_id.to_string();
+        let mut tx = self.begin_write_transaction().await?;
+        let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            sqlx::query("SET LOCAL lock_timeout = '1s'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET LOCAL statement_timeout = '3s'")
+                .execute(&mut *tx)
+                .await?;
+            " FOR UPDATE OF o SKIP LOCKED"
+        } else {
+            ""
+        };
+        let select = format!("SELECT o.semantic_snapshot_json
+            FROM conversation_projection_outbox o
+            WHERE o.request_id=$1 AND o.tenant_id=$2 AND o.key_id=$3
+              AND o.projected_at IS NULL AND ({LEGACY_TERMINAL_BODY})
+              AND terminal_lease_owner IS NOT DISTINCT FROM $4
+              AND terminal_lease_expires_at IS NOT DISTINCT FROM $5
+              AND (terminal_lease_expires_at IS NULL OR terminal_lease_expires_at <= $6)
+              AND EXISTS (SELECT 1 FROM request_record_locators l JOIN request_records r
+                ON r.id=l.id AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id AND r.created_at=l.created_at
+                WHERE l.id=$1 AND l.tenant_id=$2 AND l.key_id=$3 AND l.created_at=$7
+                  AND r.request_object=$8 AND r.response_object=$9
+                  AND r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 299 AND r.error_code IS NULL)
+            {lock}");
+        let snapshot: Option<String> =
+            sqlx::query_scalar::<_, Option<String>>(sqlx::AssertSqlSafe(select))
+                .bind(&request)
+                .bind(&tenant)
+                .bind(&key)
+                .bind(exact.expected_terminal_lease_owner.as_deref())
+                .bind(exact.expected_terminal_lease_expires_at)
+                .bind(now)
+                .bind(exact.created_at)
+                .bind(&exact.request.object_locator)
+                .bind(&exact.response.object_locator)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+        let Some(snapshot) = snapshot else {
+            return Ok(false);
+        };
+        if snapshot.is_empty()
+            || format!("{:x}", Sha256::digest(snapshot.as_bytes()))
+                != exact.semantic_snapshot_sha256
+        {
+            return Ok(false);
+        }
+        let result = sqlx::query(
+            "UPDATE conversation_projection_outbox
+            SET terminal_lease_owner=$1, terminal_lease_expires_at=$2, attempts=attempts+1
+            WHERE request_id=$3",
+        )
+        .bind(owner.to_string())
+        .bind(now.saturating_add(CONVERSATION_PROJECTION_LEASE_MILLIS))
+        .bind(request)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Claim one independently verified historical body without claiming any other work.
     /// Source locators and the previous acknowledgement are compared atomically.
     #[allow(clippy::too_many_arguments)]
@@ -802,7 +892,7 @@ impl Database {
                     WHERE projected_at IS NULL AND ({lane})
                       AND (lease_owner IS NULL OR lease_owner <> $1 OR lease_expires_at <= $3)
                       AND (terminal_lease_expires_at IS NULL OR terminal_lease_expires_at <= $3)
-                      AND ({primary} OR (lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)))
+                      AND ({primary} OR ({LEGACY_TERMINAL_BODY}))
                     ORDER BY CASE WHEN lease_owner = 'session-body-rebuild' THEN observed_at
                         WHEN {primary} THEN COALESCE(terminal_lease_expires_at, lease_expires_at, observed_at)
                         ELSE COALESCE(terminal_lease_expires_at, observed_at) END,

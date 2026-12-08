@@ -110,6 +110,7 @@ mod object_bodies;
 mod rows;
 mod session_analytics;
 mod session_archive_anchor;
+pub use requests::conversations::ExactSecondaryBodyClaim;
 pub use session_archive_anchor::ExistingSessionActivation;
 mod session_reading;
 mod session_reading_lifecycle;

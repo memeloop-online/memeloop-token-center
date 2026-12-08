@@ -174,11 +174,16 @@ impl Write for Sink<'_> {
     }
 }
 
+pub(crate) fn same_raw_bytes(expected: &CasArchiveObject, observed: &CasArchiveObject) -> bool {
+    expected.size_bytes == observed.size_bytes && expected.blake3_digest == observed.blake3_digest
+}
+
 struct Context {
     archive: ArchiveStore,
     runtime: tokio::runtime::Handle,
     tenant: Uuid,
     scratch: Option<ScratchScope>,
+    exact_sources: Option<[CasArchiveObject; 2]>,
     scratch_key: tokio::sync::OnceCell<ArchiveStagingKey>,
     temporary: std::sync::Mutex<Vec<(Option<ArchiveStagingKey>, String)>>,
 }
@@ -727,9 +732,16 @@ impl Context {
             request,
             side,
         ))?;
+        let expected = self
+            .exact_sources
+            .as_ref()
+            .map(|sources| &sources[usize::from(side == "response")]);
         if let Some(object) = &published
             && object.object_locator == locator
         {
+            if expected.is_some_and(|expected| !same_raw_bytes(expected, object)) {
+                return Err(AppError::storage("exact_session_body_source_changed"));
+            }
             return Ok(object.clone());
         }
         let mut reader = self.reader(locator)?;
@@ -745,6 +757,11 @@ impl Context {
             digest.update(&buffer[..count]);
         }
         let digest = digest.finalize().to_hex().to_string();
+        if expected
+            .is_some_and(|expected| expected.size_bytes != size || expected.blake3_digest != digest)
+        {
+            return Err(AppError::storage("exact_session_body_source_changed"));
+        }
         if let Some(object) = published {
             if object.size_bytes != size || object.blake3_digest != digest {
                 return Err(AppError::Conflict(
@@ -1088,6 +1105,7 @@ impl ArchiveStore {
         .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_session_body_streamed_with_database(
         &self,
@@ -1098,6 +1116,31 @@ impl ArchiveStore {
         request_locator: String,
         response_locator: Option<String>,
         response_complete: bool,
+    ) -> Result<Option<PreparedSessionBody>, AppError> {
+        self.prepare_session_body_with_exact_sources(
+            database,
+            tenant,
+            request,
+            hints,
+            request_locator,
+            response_locator,
+            response_complete,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_session_body_with_exact_sources(
+        &self,
+        database: Option<Database>,
+        tenant: Uuid,
+        request: Uuid,
+        hints: crate::conversation::ConversationHints,
+        request_locator: String,
+        response_locator: Option<String>,
+        response_complete: bool,
+        exact_sources: Option<[CasArchiveObject; 2]>,
     ) -> Result<Option<PreparedSessionBody>, AppError> {
         let scratch = self
             .cas_backend_identity()?
@@ -1122,6 +1165,7 @@ impl ArchiveStore {
             runtime: tokio::runtime::Handle::current(),
             tenant,
             scratch,
+            exact_sources,
             scratch_key: tokio::sync::OnceCell::new(),
             temporary: std::sync::Mutex::new(Vec::new()),
         };
@@ -1415,6 +1459,9 @@ impl Context {
             && !protocol_incomplete
             && response_valid
             && gaps.is_empty();
+        if self.exact_sources.is_some() && !coverage_complete {
+            return Err(AppError::storage("exact_session_body_coverage_incomplete"));
+        }
         // Metadata is published into the current CAS target. Historical atom
         // bodies retain their own qualified locators and may live elsewhere.
         let backend_identity = self.archive.cas_backend_identity()?.map(str::to_owned);

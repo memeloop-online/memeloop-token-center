@@ -71,6 +71,13 @@ enum Command {
         #[arg(long, default_value_t = false)]
         wait_for_started_column: bool,
     },
+    /// Recover one reviewed pending session body through the normal projector.
+    RecoverSessionBody {
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long)]
+        manifest_sha256: String,
+    },
     /// Bind one pre-verified archive to an existing observation in this database.
     ActivateExistingSessionArchive {
         #[arg(long)]
@@ -323,6 +330,30 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
     let config = Config::from_env().map_err(|_| "configuration_invalid")?;
 
     match cli.command {
+        Command::RecoverSessionBody {
+            manifest,
+            manifest_sha256,
+        } => {
+            use sha2::{Digest, Sha256};
+            let bytes = std::fs::read(manifest).map_err(|_| "session_body_manifest_unreadable")?;
+            if format!("{:x}", Sha256::digest(&bytes)) != manifest_sha256 {
+                return Err("session_body_manifest_digest_mismatch");
+            }
+            let exact =
+                serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?;
+            let mut config = config;
+            config.run_migrations_on_start = false;
+            let state = AppState::initialize_for_maintenance(config)
+                .await
+                .map_err(|_| "session_body_recovery_initialization_failed")?;
+            let (claimed, projected) = worker::recover_exact_secondary_session_body(&state, &exact)
+                .await
+                .map_err(|_| "session_body_recovery_failed")?;
+            println!(
+                "{}",
+                serde_json::json!({ "claimed": claimed, "projected": projected })
+            );
+        }
         Command::ActivateExistingSessionArchive {
             manifest,
             manifest_sha256,
