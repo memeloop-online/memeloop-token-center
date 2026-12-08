@@ -5503,7 +5503,7 @@ async fn downstream_disconnect_records_unknown_without_waiting_for_stalled_upstr
     // it lets the independent original-body reader complete without replay.
     terminal_tx.send(()).unwrap();
     upstream.await.unwrap();
-    drain_archive_capture(&fixture).await;
+    drain_completed_response_archive(&fixture).await;
     let reference = fixture
         .state
         .archive
