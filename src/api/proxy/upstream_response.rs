@@ -85,57 +85,54 @@ impl Stream for CapturedUpstream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        loop {
-            if let Some(pending) = this.pending.as_mut() {
-                let (writer, bytes) = match pending.as_mut().poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(value) => value,
-                };
-                this.pending.take();
-                this.capture = writer;
-                return Poll::Ready(bytes.map(Ok));
-            }
-            let Some(upstream) = this.upstream.as_mut() else {
-                return Poll::Ready(None);
-            };
-            match upstream.as_mut().poll_next(cx) {
-                Poll::Ready(Some(Ok(bytes))) => {
-                    if this.capture.is_none() {
-                        if let Some(mut admission) = this.admission.take() {
-                            if let Poll::Ready(writer) = admission.as_mut().poll(cx) {
-                                this.capture = writer;
-                            }
-                            // Pending admission cannot own client delivery.
-                            // Dropping it invokes the existing failure fence.
-                        }
-                    }
-                    if let Some(writer) = this.capture.as_mut() {
-                        if !writer.try_offer(bytes.clone()) {
-                            this.capture.take();
-                        }
-                    }
-                    return Poll::Ready(Some(Ok(bytes)));
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    this.upstream.take();
-                    this.capture.take();
-                    this.admission.take();
-                    return Poll::Ready(Some(Err(error)));
-                }
-                Poll::Ready(None) => {
-                    this.upstream.take();
-                    if let Some(writer) = this.capture.take() {
-                        drop(writer.seal());
-                    }
-                    if let Some(mut admission) = this.admission.take() {
-                        if let Poll::Ready(Some(writer)) = admission.as_mut().poll(cx) {
-                            drop(writer.seal());
-                        }
-                    }
-                    return Poll::Ready(None);
-                }
+        if let Some(pending) = this.pending.as_mut() {
+            let (writer, bytes) = match pending.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(value) => value,
+            };
+            this.pending.take();
+            this.capture = writer;
+            return Poll::Ready(bytes.map(Ok));
+        }
+        let Some(upstream) = this.upstream.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match upstream.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                // Pending admission cannot own client delivery.
+                // Dropping it invokes the existing failure fence.
+                if this.capture.is_none()
+                    && let Some(mut admission) = this.admission.take()
+                    && let Poll::Ready(writer) = admission.as_mut().poll(cx)
+                {
+                    this.capture = writer;
+                }
+                if let Some(writer) = this.capture.as_mut()
+                    && !writer.try_offer(bytes.clone())
+                {
+                    this.capture.take();
+                }
+                Poll::Ready(Some(Ok(bytes)))
             }
+            Poll::Ready(Some(Err(error))) => {
+                this.upstream.take();
+                this.capture.take();
+                this.admission.take();
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                this.upstream.take();
+                if let Some(writer) = this.capture.take() {
+                    drop(writer.seal());
+                }
+                if let Some(mut admission) = this.admission.take()
+                    && let Poll::Ready(Some(writer)) = admission.as_mut().poll(cx)
+                {
+                    drop(writer.seal());
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }

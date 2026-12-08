@@ -430,7 +430,7 @@ async fn capture_event_envelope_in_transaction(
         (None, None, Value::Null)
     };
     let envelope = serde_json::json!({"originals":{"event":original_event},"version":1,"source":"event","revision":revision,"request_id":identity.request_id,"tenant_id":identity.tenant_id,"key_id":identity.key_id,"created_at":identity.created_at,"payload":payload,"read_model":null,"statistics":null,"filter_cost_micros":null,"archive_identity":archive_identity});
-    insert_envelope_in_transaction(transaction, &identity, revision, &envelope).await?;
+    insert_envelope_in_transaction(transaction, identity, revision, &envelope).await?;
     Ok(())
 }
 
