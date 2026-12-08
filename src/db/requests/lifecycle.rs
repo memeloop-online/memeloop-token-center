@@ -2926,6 +2926,7 @@ pub(super) async fn record_early_terminal_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request: &FinishRequest,
     completed_at: i64,
+    defer_finished_event: bool,
 ) -> Result<bool, AppError> {
     record_request_finished_with_basis_and_metering_in_transaction(
         transaction,
@@ -2936,7 +2937,7 @@ pub(super) async fn record_early_terminal_in_transaction(
         None,
         TerminalMetadata {
             started_marker: false,
-            defer_finished_event: false,
+            defer_finished_event,
             cause: Some(crate::model::RequestTerminalCause::GatewayPreAdmission),
             cache_coverage: None,
         },

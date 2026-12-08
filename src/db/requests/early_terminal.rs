@@ -58,6 +58,9 @@ impl Database {
         .bind(format!("gap://{request_id}/request"))
         .execute(&mut *transaction)
         .await?;
+        let defer_finished_event = self
+            .defer_terminal_events_for_request(&mut transaction, &request_id)
+            .await?;
         let finished = super::lifecycle::record_early_terminal_in_transaction(
             &mut transaction,
             &FinishRequest {
@@ -76,6 +79,7 @@ impl Database {
                 response_object: format!("gap://{request_id}/response"),
             },
             input.completed_at,
+            defer_finished_event,
         )
         .await?;
         if !finished {
@@ -177,6 +181,63 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, expected, "{statement}");
         }
+        let deferred = database
+            .clone()
+            .with_deferred_request_events(crate::config::DeferredRequestEvents::TerminalAndArchive)
+            .unwrap();
+        let mut terminal = terminal;
+        terminal.request_id = Uuid::now_v7();
+        let mut cursor = database.pool.begin().await.unwrap();
+        super::super::lifecycle::lock_request_event_cursor(&mut cursor)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            deferred.record_early_request_terminal(&terminal),
+        )
+        .await
+        .expect("early terminal must commit without the held event cursor")
+        .unwrap();
+        let before: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM request_events WHERE request_id=$1),
+                    (SELECT COUNT(*) FROM request_record_locators WHERE id=$1 AND finished_event_envelope_json IS NOT NULL),
+                    (SELECT COUNT(*) FROM request_stats_facts WHERE request_id=$1),
+                    (SELECT COUNT(*) FROM usage_reservations WHERE key_id=$2)",
+        )
+        .bind(terminal.request_id.to_string())
+        .bind(key.key_id.to_string())
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(before, (0, 1, 1, 0));
+        cursor.rollback().await.unwrap();
+        // Consumer readiness is independent of the producer switch: rollback
+        // to Off must still drain the accepted durable envelope exactly once.
+        database
+            .publish_pending_proxy_started_events()
+            .await
+            .unwrap();
+        deferred
+            .record_early_request_terminal(&terminal)
+            .await
+            .unwrap();
+        database
+            .publish_pending_proxy_started_events()
+            .await
+            .unwrap();
+        let after: (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='finished'),
+                    (SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='started'),
+                    (SELECT COUNT(*) FROM request_record_locators WHERE id=$1 AND finished_event_envelope_json IS NOT NULL),
+                    (SELECT COUNT(*) FROM request_stats_facts WHERE request_id=$1),
+                    (SELECT COUNT(*) FROM usage_reservations WHERE key_id=$2)",
+        )
+        .bind(terminal.request_id.to_string())
+        .bind(key.key_id.to_string())
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(after, (1, 0, 0, 1, 0));
         database.close().await;
     }
 }
