@@ -498,15 +498,10 @@ pub(super) async fn execute_synchronous_image_request(
             SynchronousImageUpstreamResponse::Reqwest(response)
             | SynchronousImageUpstreamResponse::Codex(response) => response,
         };
-        let response = crate::api::proxy::upstream_response::UpstreamResponse::from(response)
-            .with_original_archive_capture(
-                context.state,
-                crate::db::ArchiveSpoolIdentity {
-                    request_id: context.request_id,
-                    tenant_id: context.tenant_id,
-                    reservation_id: context.reservation.id,
-                },
-            );
+        // Rejected image responses retain only sanitized diagnostics. Reading
+        // the supplier error must not publish its sensitive body as an original;
+        // fail_image_request records the response gap for this terminal result.
+        let response = crate::api::proxy::upstream_response::UpstreamResponse::from(response);
         let rejection = crate::api::proxy::upstream_error::read_rejection(response).await;
         let error_code = rejection.reason().map_or_else(
             || format!("upstream_http_{}", upstream_status.as_u16()),
