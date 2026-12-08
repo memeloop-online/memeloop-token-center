@@ -18,6 +18,7 @@ fn isolated_gateway_persistence(
         crate::db::gateway_persistence::GatewayPersistence::new(
             url.as_str(),
             DatabaseBackend::PostgreSql,
+            2,
         )
         .unwrap(),
     )

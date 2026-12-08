@@ -678,17 +678,32 @@ impl Database {
         database_url: &str,
         maximum_connections: u32,
     ) -> Result<Self, sqlx::Error> {
-        Self::connect_with_profile(database_url, maximum_connections, ConnectionProfile::Serve)
-            .await
+        Self::connect_with_max_and_auxiliary(database_url, maximum_connections, 2).await
+    }
+
+    pub(crate) async fn connect_with_max_and_auxiliary(
+        database_url: &str,
+        maximum_connections: u32,
+        auxiliary_maximum_connections: u32,
+    ) -> Result<Self, sqlx::Error> {
+        Self::connect_with_profile(
+            database_url,
+            maximum_connections,
+            auxiliary_maximum_connections,
+            ConnectionProfile::Serve,
+        )
+        .await
     }
 
     pub(crate) async fn connect_for_conversation_projector(
         database_url: &str,
         maximum_connections: u32,
+        auxiliary_maximum_connections: u32,
     ) -> Result<Self, sqlx::Error> {
         Self::connect_with_profile(
             database_url,
             maximum_connections,
+            auxiliary_maximum_connections,
             ConnectionProfile::ConversationProjector,
         )
         .await
@@ -701,6 +716,7 @@ impl Database {
         Self::connect_with_profile(
             database_url,
             maximum_connections,
+            2,
             ConnectionProfile::Migration,
         )
         .await
@@ -716,6 +732,7 @@ impl Database {
     async fn connect_with_profile(
         database_url: &str,
         maximum_connections: u32,
+        auxiliary_maximum_connections: u32,
         profile: ConnectionProfile,
     ) -> Result<Self, sqlx::Error> {
         // `$n` placeholders are accepted by both PostgreSQL and SQLite. `sqlx::Any` deliberately
@@ -809,6 +826,7 @@ impl Database {
             gateway_persistence: std::sync::Arc::new(gateway_persistence::GatewayPersistence::new(
                 database_url.as_ref(),
                 backend,
+                auxiliary_maximum_connections,
             )?),
             pool,
             pool_role: match profile {
@@ -820,7 +838,7 @@ impl Database {
             terminal_projection_enabled: false,
             deferred_request_events: crate::config::DeferredRequestEvents::Off,
             schema_track: std::sync::Arc::new(std::sync::OnceLock::new()),
-            auxiliary_pool_max_connections: 2,
+            auxiliary_pool_max_connections: auxiliary_maximum_connections,
             connection_profile: profile,
             #[cfg(test)]
             deferred_operational_events_test: (false, false),

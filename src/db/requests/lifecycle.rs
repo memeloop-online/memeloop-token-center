@@ -16,6 +16,14 @@ use tracing::Instrument;
 
 use super::super::usage_rollup_sql::generation_dimensions_sql;
 
+#[cfg(test)]
+type InFlightStageTestGates =
+    std::collections::HashMap<Uuid, std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>>;
+
+#[cfg(test)]
+static IN_FLIGHT_STAGE_TEST_GATES: std::sync::LazyLock<std::sync::Mutex<InFlightStageTestGates>> =
+    std::sync::LazyLock::new(Default::default);
+
 macro_rules! request_analysis_sql {
     ($table:literal, $bucket:literal, $divisor:literal) => {
         concat!(
@@ -1349,6 +1357,21 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn gate_in_flight_stage_for_test(
+        request_id: Uuid,
+    ) -> std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)> {
+        let gate = std::sync::Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        assert!(
+            IN_FLIGHT_STAGE_TEST_GATES
+                .lock()
+                .unwrap()
+                .insert(request_id, gate.clone())
+                .is_none()
+        );
+        gate
+    }
+
     /// Stores the stage a still-open proxy request has actually reached.
     /// This is operator evidence for the request list. It is not delivery
     /// preparation, not a settlement claim, and not a terminal cause.
@@ -1366,8 +1389,21 @@ impl Database {
                 "lifecycle_record_proxy_in_flight_stage_1",
             ));
         }
+        #[cfg(test)]
+        if stage == "upstream_response_body" {
+            let gate = {
+                IN_FLIGHT_STAGE_TEST_GATES
+                    .lock()
+                    .unwrap()
+                    .remove(&request_id)
+            };
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+        }
         sqlx::query(
-            "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR in_flight_stage <> $1)",
+            "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR in_flight_stage <> $1) AND ($1 <> 'upstream_response_body' OR COALESCE(in_flight_stage, '') <> 'response_delivery')",
         )
         .bind(stage)
         .bind(request_id.to_string())
