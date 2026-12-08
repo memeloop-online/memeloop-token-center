@@ -175,6 +175,50 @@ impl Fixture {
     }
 }
 
+// Exercise the non-deferred caller separately: pending receipts deliberately
+// force deferred projection and therefore must not acquire this gate at all.
+async fn assert_synchronous_terminal_has_one_stats_gate(mode: EnforcementMode) {
+    let f = Fixture::postgres(mode)
+        .await
+        .expect("PostgreSQL fixture required");
+    crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST
+        .scope(std::cell::Cell::new(0), async {
+            f.database.finish_proxy_request(f.terminal()).await.unwrap();
+            crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
+                assert_eq!(
+                    count.get(),
+                    1,
+                    "synchronous terminal reuses its first stats gate"
+                );
+            });
+        })
+        .await;
+    let before: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM ledger_entries WHERE source=$1 AND kind='usage'),
+                (SELECT COUNT(*) FROM request_stats_facts WHERE request_id=$2),
+                (SELECT actual_micros FROM usage_reservations WHERE id=$1 AND status='settled')",
+    )
+    .bind(f.reservation.id.to_string())
+    .bind(f.owner.request_id.to_string())
+    .fetch_one(&f.database.pool)
+    .await
+    .unwrap();
+    assert_eq!(before, (1, 1, 12));
+    f.database.finish_proxy_request(f.terminal()).await.unwrap();
+    let after: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM ledger_entries WHERE source=$1 AND kind='usage'),
+                (SELECT COUNT(*) FROM request_stats_facts WHERE request_id=$2),
+                (SELECT actual_micros FROM usage_reservations WHERE id=$1 AND status='settled')",
+    )
+    .bind(f.reservation.id.to_string())
+    .bind(f.owner.request_id.to_string())
+    .fetch_one(&f.database.pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before);
+    f.close().await;
+}
+
 #[tokio::test]
 async fn pending_claim_survives_owner_expiry_and_rejects_zero_orphan_and_split_writers() {
     let Some(f) = Fixture::postgres(EnforcementMode::Prepaid).await else {
@@ -237,7 +281,7 @@ async fn pending_claim_survives_owner_expiry_and_rejects_zero_orphan_and_split_w
         .scope(std::cell::Cell::new(0), async {
             let ack = f.finish(&claim, receipt).await.unwrap();
             crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
-                assert_eq!(count.get(), 1);
+                assert_eq!(count.get(), 0, "pending receipts defer stats projection");
             });
             ack
         })
@@ -264,6 +308,7 @@ async fn pending_claim_survives_owner_expiry_and_rejects_zero_orphan_and_split_w
     ));
     f.assert_applied_once(12).await;
     f.close().await;
+    assert_synchronous_terminal_has_one_stats_gate(EnforcementMode::Prepaid).await;
 }
 
 #[tokio::test]
@@ -382,11 +427,7 @@ async fn receipt_authority_rejects_foreign_contract_and_invalid_or_unobserved_us
         .scope(std::cell::Cell::new(0), async {
             let ack = f.finish(&claim, Uuid::now_v7()).await.unwrap();
             crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
-                assert_eq!(
-                    count.get(),
-                    1,
-                    "terminal must reuse its existing stats gate"
-                );
+                assert_eq!(count.get(), 0, "pending receipts defer stats projection");
             });
             ack
         })
@@ -394,6 +435,7 @@ async fn receipt_authority_rejects_foreign_contract_and_invalid_or_unobserved_us
     assert_eq!(ack.cost_micros, 12);
     f.assert_applied_once(12).await;
     f.close().await;
+    assert_synchronous_terminal_has_one_stats_gate(EnforcementMode::MeteredUnlimited).await;
 }
 
 #[tokio::test]
