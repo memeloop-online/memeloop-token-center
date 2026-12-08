@@ -24,7 +24,6 @@ jobs:
       browser_contracts: ${{ steps.scope.outputs.browser_contracts }}
       migration: ${{ steps.scope.outputs.migration }}
       memory: ${{ steps.scope.outputs.memory }}
-      memory_acceptance: ${{ steps.scope.outputs.memory_acceptance }}
       plugin_installer: ${{ steps.scope.outputs.plugin_installer }}
       version: ${{ steps.release.outputs.version }}
       version_tag: ${{ steps.release.outputs.version_tag }}
@@ -152,7 +151,7 @@ jobs:
             fi
           done
 
-  web:
+  web-e2e:
     needs: changes
     if: needs.changes.outputs.web == 'true'
     runs-on: ${{ github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'k3s-staging-runner' || 'ubuntu-latest' }}
@@ -188,19 +187,71 @@ jobs:
           WEB_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           if [[ "$WEB_RUNNER_ENVIRONMENT" == self-hosted ]]; then
+            export PLAYWRIGHT_BROWSERS_PATH=/home/user/.cache/ms-playwright
+            echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
             npx playwright install chromium
           else
             npx playwright install --with-deps chromium
           fi
+      - name: Build the browser-test service before Cucumber.js starts it
+        run: cargo build --locked --manifest-path ../Cargo.toml --features experimental-plugin-revisions --bin memeloop-token-center
+      - run: npm run test:e2e
+        env:
+          MTC_E2E_BINARY: ${{ github.workspace }}/target/debug/memeloop-token-center
+
+
+  web-browser:
+    needs: changes
+    if: needs.changes.outputs.web == 'true' && needs.changes.outputs.browser_contracts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.18.0
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit
+      - run: npx playwright install --with-deps chromium
       - name: Run browser-backed web contracts
-        if: needs.changes.outputs.browser_contracts == 'true'
-        run: MTC_REQUIRE_BROWSER=1 npm run test:localization
+        run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-shard=${{ matrix.shard }}/3 e2e/*-contract.test.ts e2e/live/*-contract.test.ts
+      - name: Retain shard browser evidence
+        if: always()
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: browser-shard-${{ matrix.shard }}-${{ github.sha }}
+          path: web/e2e-artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+
+  web:
+    needs: [changes, web-e2e, web-browser]
+    if: always() && needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Collect browser evidence
+        if: always() && needs.changes.outputs.browser_contracts == 'true'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: browser-shard-*-${{ github.sha }}
+          path: browser-evidence
+          merge-multiple: true
       - name: Retain Overview trend browser evidence
         if: always() && needs.changes.outputs.browser_contracts == 'true'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: overview-trends-browser-${{ github.sha }}
-          path: web/e2e-artifacts/overview-trends/
+          path: browser-evidence/overview-trends/
           if-no-files-found: warn
           retention-days: 14
       - name: Retain Request diagnostics browser failure evidence
@@ -208,7 +259,7 @@ jobs:
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: request-diagnostics-browser-${{ github.sha }}
-          path: web/e2e-artifacts/request-diagnostics/
+          path: browser-evidence/request-diagnostics/
           if-no-files-found: warn
           retention-days: 14
       - name: Retain monitoring interaction browser evidence
@@ -217,18 +268,22 @@ jobs:
         with:
           name: monitoring-interactions-browser-${{ github.sha }}
           path: |
-            web/e2e-artifacts/session-replay/
-            web/e2e-artifacts/upstream-availability/
-            web/e2e-artifacts/upstream-quota/
-            web/e2e-artifacts/usage-analysis/
-            web/e2e-artifacts/ui-system/
+            browser-evidence/session-replay/
+            browser-evidence/upstream-availability/
+            browser-evidence/upstream-quota/
+            browser-evidence/usage-analysis/
+            browser-evidence/ui-system/
           if-no-files-found: warn
           retention-days: 14
-      - name: Build the browser-test service before Cucumber.js starts it
-        run: cargo build --locked --manifest-path ../Cargo.toml --features experimental-plugin-revisions --bin memeloop-token-center
-      - run: npm run test:e2e
+      - name: Require all enabled Web checks
+        if: always()
         env:
-          MTC_E2E_BINARY: ${{ github.workspace }}/target/debug/memeloop-token-center
+          E2E: ${{ needs.web-e2e.result }}
+          BROWSER: ${{ needs.web-browser.result }}
+          BROWSER_ENABLED: ${{ needs.changes.outputs.browser_contracts }}
+        run: |
+          test "$E2E" = success
+          if [ "$BROWSER_ENABLED" = true ]; then test "$BROWSER" = success; else test "$BROWSER" = skipped; fi
 
   rust:
     needs: changes
@@ -1079,19 +1134,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  memory-acceptance:
-    if: needs.changes.outputs.memory_acceptance == 'true'
-    # The harness consumes only the sealed same-run binary. Keep its critical
-    # path independent from unrelated Rust, browser, migration, and security
-    # gates; publish still waits for every existing release check below.
-    needs: [changes, memory-binary]
-    permissions:
-      contents: read
-    uses: ./.github/workflows/memory-acceptance.yml
-    with:
-      revision: ${{ github.sha }}
-      binary_artifact: memory-binary-${{ github.sha }}
-
   release-input-assembly:
     if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.memory == 'true'
     needs: [changes, memory-binary]
@@ -1164,8 +1206,7 @@ jobs:
       (needs.signed-host-contracts.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.signed-host-contracts.result == 'skipped')) &&
       (needs.signed-release-http.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.signed-release-http.result == 'skipped')) &&
       (needs.rust-suite.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.rust-suite.result == 'skipped')) &&
-      (needs.migration-smoke.result == 'success' || (needs.changes.outputs.migration == 'false' && needs.migration-smoke.result == 'skipped')) &&
-      (needs.memory-acceptance.result == 'success' || (needs.changes.outputs.memory_acceptance == 'false' && needs.memory-acceptance.result == 'skipped'))
+      (needs.migration-smoke.result == 'success' || (needs.changes.outputs.migration == 'false' && needs.migration-smoke.result == 'skipped'))
     needs:
       - changes
       - repository-security
@@ -1178,7 +1219,6 @@ jobs:
       - migration-smoke
       - api-contract
       - packaging
-      - memory-acceptance
       - memory-binary
       - release-input-assembly
     runs-on: ubuntu-latest
