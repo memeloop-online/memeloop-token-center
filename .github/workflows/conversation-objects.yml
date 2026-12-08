@@ -77,6 +77,9 @@ jobs:
             if curl --fail --silent --aws-sigv4 'aws:amz:us-east-1:s3' \
               --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" \
               --request PUT http://127.0.0.1:19000/conversation-contract-test; then
+              curl --fail --silent --aws-sigv4 'aws:amz:us-east-1:s3' \
+                --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" \
+                --request PUT http://127.0.0.1:19000/conversation-canonical-test
               exit 0
             fi
             sleep 2
@@ -110,7 +113,6 @@ jobs:
           grep -F '2 passed; 0 failed' /tmp/semantic-coverage-recovery.log
       - run: cargo test --locked --lib conversation::return_stream_tests
       - run: cargo test --locked --lib db::archive_staging::backend_tests
-      - run: cargo test --locked --lib gateway_body::carrier::tests
       - run: cargo test --locked --lib archive::carrier_ownership::tests
       - run: cargo test --locked --lib archive::semantic_manifest::tests
       - run: cargo test --locked --lib archive::routing_tests
@@ -134,6 +136,7 @@ jobs:
           MTC_RUSTFS_TEST_SECRET_KEY: synthetic-test-only-secret-707
         run: |
           cargo test --locked --lib training_cas_real_s3_configuration_and_reader -- --ignored
+          MTC_RUSTFS_TEST_CANONICAL_BUCKET=conversation-canonical-test cargo test --locked --lib rustfs_projection_writes_canonical_cas_and_preserves_old_sources -- --ignored
           cargo test --locked --lib rustfs_multipart_cas_promotion_and_restart_reconstruction -- --ignored
           docker restart rustfs-contract
           ready=false

@@ -33,10 +33,26 @@ test('Fluent foundation keeps theme, focus details and responsive surfaces acces
     }
     assert.notEqual(colors[0], colors[1]);
     const trigger = page.getByRole('button', { name: 'Route details' });
-    await trigger.focus();
+    await trigger.press('Shift+Tab');
+    await page.keyboard.press('Tab');
     await page.getByRole('tooltip').waitFor();
     assert.equal(await page.getByRole('tooltip').innerText(), 'Route ID: 0123456789');
     assert.ok(await trigger.getAttribute('aria-describedby'));
+    // Keep a real keyboard description open while the viewport changes.
+    for (const width of [320, 390, 1440, 320]) {
+      await page.setViewportSize({ width, height: 720 });
+      await page.waitForFunction(() => {
+        const tooltip = document.querySelector<HTMLElement>('[role="tooltip"]');
+        if (!tooltip || !tooltip.getClientRects().length) return false;
+        const bounds = tooltip.getBoundingClientRect();
+        return bounds.left >= 8 && bounds.right <= innerWidth - 8;
+      });
+      assert.equal(await trigger.evaluate(element => element === document.activeElement), true);
+      const bounds = await page.getByRole('tooltip').boundingBox();
+      assert.ok(bounds && bounds.x >= 8 && bounds.x + bounds.width <= width - 8);
+      assert.equal(await page.getByRole('tooltip').innerText(), 'Route ID: 0123456789');
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    }
     await page.keyboard.press('Escape');
     await page.getByRole('tooltip').waitFor({ state: 'hidden' });
     await trigger.click();
