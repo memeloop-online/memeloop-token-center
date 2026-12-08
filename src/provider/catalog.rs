@@ -138,6 +138,7 @@ pub(crate) struct ResolvedManagedOAuthAdapter {
 pub(crate) enum ManagedOAuthAdapterBackend {
     Kimi,
     Codex,
+    SignedForm(crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe),
 }
 
 impl ResolvedManagedOAuthAdapter {
@@ -149,6 +150,7 @@ impl ResolvedManagedOAuthAdapter {
         match &self.backend {
             ManagedOAuthAdapterBackend::Kimi => crate::oauth::managed::kimi::TOKEN_ENDPOINT,
             ManagedOAuthAdapterBackend::Codex => crate::oauth::managed::codex::TOKEN_ENDPOINT,
+            ManagedOAuthAdapterBackend::SignedForm(recipe) => &recipe.token_endpoint,
         }
     }
 }
@@ -415,6 +417,15 @@ pub struct ProviderType {
 pub struct ProviderCatalog {
     pub(super) types: Arc<Vec<ProviderType>>,
     pub(super) builtin_managed_oauth: Arc<Vec<BuiltinManagedOAuthRegistration>>,
+    signed_refresh: Arc<
+        std::collections::BTreeMap<
+            (String, String),
+            (
+                String,
+                crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe,
+            ),
+        >,
+    >,
 }
 
 #[derive(Clone)]
@@ -1016,6 +1027,7 @@ impl ProviderCatalog {
         }
         Self {
             types: Arc::new(types),
+            signed_refresh: Arc::default(),
             builtin_managed_oauth: Arc::new(vec![
                 BuiltinManagedOAuthRegistration {
                     provider_driver: crate::oauth::managed::kimi::PROVIDER_DRIVER,
@@ -1170,11 +1182,80 @@ impl ProviderCatalog {
             .and_then(|provider| provider.codex_model_capabilities.clone())
     }
 
+    /// Only ApplicationPluginSnapshot's verified loader may populate this map.
+    /// Directory-only runtimes and default AppState never adopt refresh recipes.
+    #[cfg(feature = "experimental-plugin-revisions")]
+    pub(crate) fn extend_verified_refresh_recipes(
+        &mut self,
+        runtime: &crate::plugin::PluginRuntime,
+    ) -> Result<(), AppError> {
+        let identities = runtime.package_identities();
+        for manifest in runtime.manifests() {
+            if manifest.contributions.managed_oauth_refresh.is_empty() {
+                continue;
+            }
+            let provenance = identities
+                .get(&manifest.id)
+                .and_then(|i| i.provenance.as_ref())
+                .ok_or(AppError::Forbidden)?;
+            for recipe in manifest.contributions.managed_oauth_refresh {
+                recipe.validate()?;
+                // Do not overlay a native driver or weaken extend's duplicate-ID guard.
+                if !manifest
+                    .contributions
+                    .providers
+                    .iter()
+                    .any(|p| p.id == recipe.provider_id)
+                {
+                    return Err(AppError::BadRequest(
+                        "refresh recipe must belong to a contributed provider".into(),
+                    ));
+                }
+                let key = (manifest.id.clone(), recipe.id.clone());
+                if Arc::make_mut(&mut self.signed_refresh)
+                    .insert(key, (provenance.digest.clone(), recipe))
+                    .is_some()
+                {
+                    return Err(AppError::BadRequest(
+                        "duplicate managed OAuth refresh recipe".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bound_refresh_adapter(
+        &self,
+        binding: &crate::oauth::refresh_recipe::RefreshRecipeBinding,
+        account_id: uuid::Uuid,
+        provider_driver: &str,
+    ) -> Result<ResolvedManagedOAuthAdapter, AppError> {
+        let entry = self
+            .signed_refresh
+            .get(&(binding.package_id.clone(), binding.recipe_id.clone()));
+        let Some((_, recipe)) = entry.filter(|(digest, recipe)| {
+            *digest == binding.package_digest
+                && recipe.provider_id == provider_driver
+                && binding.account_id == account_id
+        }) else {
+            return Err(AppError::Conflict(
+                "OAuth refresh package binding is unavailable".into(),
+            ));
+        };
+        Ok(ResolvedManagedOAuthAdapter {
+            backend: ManagedOAuthAdapterBackend::SignedForm(recipe.clone()),
+        })
+    }
+
     pub(crate) fn managed_oauth_adapter_for_driver(
         &self,
         driver: &str,
     ) -> Result<ResolvedManagedOAuthAdapter, AppError> {
-        if driver == crate::oauth::codex_device::PROVIDER_DRIVER {
+        if matches!(
+            driver,
+            crate::oauth::codex_device::PROVIDER_DRIVER | crate::oauth::codex_device::OAUTH_DRIVER
+        ) {
             return Ok(ResolvedManagedOAuthAdapter {
                 backend: ManagedOAuthAdapterBackend::Codex,
             });

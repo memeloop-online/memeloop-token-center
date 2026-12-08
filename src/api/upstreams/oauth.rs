@@ -1099,15 +1099,6 @@ async fn refresh_managed_upstream_oauth_impl(
                 )
                 .await?
             }
-            crate::oauth::codex_device::OAUTH_DRIVER => {
-                crate::oauth::managed::codex::refresh(
-                    &state.http,
-                    transport_credential,
-                    state.config.codex_test_loopback,
-                    &request_guard,
-                )
-                .await?
-            }
             "cursor" | "provider_adapter" => {
                 let refresh_scope = if driver == "provider_adapter" {
                     crate::oauth::oauth_adapter_endpoint_scope(
@@ -1148,13 +1139,27 @@ async fn refresh_managed_upstream_oauth_impl(
                 .await?
             }
             _ => {
-                let adapter =
-                    resolve_managed_oauth_refresh_adapter(&state.providers, &driver, &refresh_url)?;
+                let adapter = crate::oauth::resolve_refresh_for_credential(
+                    &state.providers,
+                    &driver,
+                    &refresh_url,
+                    transport_credential,
+                    account_id,
+                    &account.driver,
+                )?;
                 refresh_managed_oauth_credential(
                     &state.http,
                     &adapter,
                     transport_credential,
-                    state.config.allow_oauth_loopback,
+                    if matches!(
+                        adapter.backend(),
+                        crate::provider::ManagedOAuthAdapterBackend::Codex
+                            | crate::provider::ManagedOAuthAdapterBackend::SignedForm(_)
+                    ) {
+                        state.config.codex_test_loopback
+                    } else {
+                        state.config.allow_oauth_loopback
+                    },
                     &request_guard,
                 )
                 .await?

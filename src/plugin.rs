@@ -159,6 +159,9 @@ pub struct PluginContributions {
     pub configuration: Option<PluginConfigurationContribution>,
     #[serde(default)]
     pub providers: Vec<ProviderType>,
+    /// Signed declarative host refresh recipes; credentials never enter guest code.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_oauth_refresh: Vec<crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe>,
     /// Operator tabs and cards. `typed_data_v1` uses a core projection;
     /// `component_v1` loads a digest-addressed module captured from the active
     /// installed plugin package through the versioned UI SDK.
@@ -2381,6 +2384,12 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
     }
     for provider in &manifest.contributions.providers {
         validate_provider_contribution(&manifest.id, provider)?;
+    }
+    if manifest.contributions.managed_oauth_refresh.len() > 16 {
+        return Err(AppError::BadRequest("too many managed OAuth refresh recipes".into()));
+    }
+    for recipe in &manifest.contributions.managed_oauth_refresh {
+        recipe.validate()?;
     }
     validate_operator_ui_contributions(manifest)?;
     validate_service_data_contributions(manifest)?;

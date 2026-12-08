@@ -23,6 +23,17 @@ pub async fn refresh_managed_oauth_credential(
         ));
     }
     match adapter.backend() {
+        ManagedOAuthAdapterBackend::SignedForm(recipe) => {
+            super::form_refresh::refresh(
+                http,
+                credential,
+                recipe,
+                allow_test_loopback,
+                &recipe.token_endpoint,
+                request_guard,
+            )
+            .await
+        }
         ManagedOAuthAdapterBackend::Kimi => {
             managed::kimi::refresh(http, credential, allow_test_loopback, request_guard).await
         }
@@ -46,4 +57,31 @@ pub fn resolve_managed_oauth_refresh_adapter(
         ));
     }
     Ok(adapter)
+}
+
+/// Binding resolution precedes network construction and the durable send fence.
+/// A bound recipe that is absent or mismatched never falls back to a builtin.
+pub(crate) fn resolve_refresh_for_credential(
+    catalog: &ProviderCatalog,
+    driver: &str,
+    stored_refresh_url: &str,
+    credential: &UpstreamCredential,
+    account_id: uuid::Uuid,
+    provider_driver: &str,
+) -> Result<ResolvedManagedOAuthAdapter, AppError> {
+    let state = match credential {
+        UpstreamCredential::OAuth { adapter_state, .. } => adapter_state.as_ref(),
+        _ => None,
+    };
+    if let Some(binding) = super::refresh_recipe::binding(state)? {
+        let adapter = catalog.bound_refresh_adapter(&binding, account_id, provider_driver)?;
+        if adapter.refresh_url() != stored_refresh_url {
+            return Err(AppError::Conflict(
+                "managed OAuth adapter lifecycle metadata no longer matches the active catalog"
+                    .into(),
+            ));
+        }
+        return Ok(adapter);
+    }
+    resolve_managed_oauth_refresh_adapter(catalog, driver, stored_refresh_url)
 }

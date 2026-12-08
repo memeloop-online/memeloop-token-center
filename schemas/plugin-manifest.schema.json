@@ -169,6 +169,56 @@
             }
           }
         },
+        "managed_oauth_refresh": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "provider_id",
+              "api_version",
+              "token_endpoint",
+              "client_id",
+              "scope",
+              "token_encoding",
+              "adapter_state_schema"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9-]{1,64}$"
+              },
+              "provider_id": {
+                "type": "string",
+                "pattern": "^[a-z0-9-]{1,64}$"
+              },
+              "api_version": {
+                "const": "managed-oauth-refresh-v1"
+              },
+              "token_endpoint": {
+                "const": "https://auth.openai.com/oauth/token"
+              },
+              "client_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "scope": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "token_encoding": {
+                "const": "form"
+              },
+              "adapter_state_schema": {
+                "const": "openai-codex-oauth-v1"
+              }
+            }
+          }
+        },
         "providers": {
           "type": "array",
           "items": {
