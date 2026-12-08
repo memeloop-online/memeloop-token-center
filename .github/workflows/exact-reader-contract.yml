@@ -412,6 +412,7 @@ jobs:
       - name: Verify historical retirement with real PostgreSQL, ClickHouse and RustFS
         if: inputs.contract == 'historical-retirement'
         env:
+          SOURCE_REVISION: ${{ inputs.source_revision }}
           MTC_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
           MTC_REQUEST_HISTORY_URL: http://127.0.0.1:8123
           MTC_REQUEST_HISTORY_DATABASE: historical_retirement_acceptance
@@ -420,7 +421,7 @@ jobs:
           MTC_RUSTFS_TEST_ACCESS_KEY: rustfs-test-fixture
           MTC_RUSTFS_TEST_SECRET_KEY: synthetic-test-only-secret-707
         run: |
-          test -n '${{ inputs.source_revision }}'
+          test -n "$SOURCE_REVISION"
           curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE historical_retirement_acceptance'
           timeout 240s cargo test --locked --lib historical_retirement_waits_for_current_history_on_real_services -- --ignored --nocapture
   next-release-contract:
