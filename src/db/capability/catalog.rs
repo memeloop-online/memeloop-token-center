@@ -126,6 +126,7 @@ pub(in crate::db) async fn inspect(
         for table in [
             "request_started_event_duties",
             "request_started_duty_receipt",
+            "request_started_duty_scan",
         ] {
             for operation in operations {
                 // The immutable receipt is read-only at runtime.
@@ -344,7 +345,7 @@ impl Database {
     pub(crate) fn legacy163_mode(&self) -> Result<bool, sqlx::Error> {
         self.schema_track
             .get()
-            .map(|track| *track == SchemaTrack::Legacy163)
+            .map(|track| track.linear_generation() == 163)
             .ok_or_else(|| drift("runtime schema capability has not been verified"))
     }
 

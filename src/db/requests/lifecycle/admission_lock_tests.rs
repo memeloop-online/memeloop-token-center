@@ -644,3 +644,107 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     assert_eq!(fixture.amounts().await, (999_970, 30, 0, 30));
     fixture.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes_once() {
+    let fixture = Fixture::postgres()
+        .await
+        .expect("PostgreSQL fixture required");
+    let request_id = Uuid::now_v7();
+    let mut cursor = fixture.contender.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+        .bind(REQUEST_EVENT_CURSOR_LOCK_NAMESPACE)
+        .bind(REQUEST_EVENT_CURSOR_LOCK_KEY)
+        .execute(&mut *cursor)
+        .await
+        .unwrap();
+    let admission = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.database.start_proxy_forwarding_admission(
+            StartProxyRequest {
+                request_id,
+                key: &fixture.key,
+                price: &fixture.price,
+                input_token_ceiling: 10,
+                output_token_ceiling: 20,
+                protocol: "openai",
+                model: "admission-model",
+                request_object: "gap://synthetic-thin/request",
+                upstream_account_id: None,
+                model_route_id: None,
+            },
+            None,
+            None,
+            true,
+        ),
+    )
+    .await
+    .expect("admission must not acquire the event cursor")
+    .unwrap();
+    assert!(admission.initial_owner.is_some());
+    assert_eq!(fixture.amounts().await, (999_970, 30, 0, 30));
+    let absent:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('request_records') AND attname='started_event_pending' AND NOT attisdropped)").fetch_one(&fixture.contender.pool).await.unwrap();
+    assert!(
+        absent,
+        "fresh PostgreSQL requires neither legacy column nor partition index"
+    );
+    let pending = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM request_started_event_duties WHERE request_id=$1",
+        )
+        .bind(request_id.to_string())
+        .fetch_one(&fixture.contender.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(pending().await, 1);
+    fixture
+        .database
+        .publish_pending_proxy_started_events()
+        .await
+        .unwrap();
+    assert_eq!(
+        pending().await,
+        1,
+        "cursor contention must roll back the claim"
+    );
+    cursor.rollback().await.unwrap();
+    fixture
+        .database
+        .publish_pending_proxy_started_events()
+        .await
+        .unwrap();
+    fixture
+        .database
+        .publish_pending_proxy_started_events()
+        .await
+        .unwrap();
+    assert_eq!(pending().await, 0);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='started'",
+    )
+    .bind(request_id.to_string())
+    .fetch_one(&fixture.contender.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(
+        fixture
+            .database
+            .settle_usage(&admission.reservation, 3, 5)
+            .await
+            .unwrap(),
+        8
+    );
+    assert_eq!(
+        fixture
+            .database
+            .settle_usage(&admission.reservation, 3, 5)
+            .await
+            .unwrap(),
+        8
+    );
+    assert_eq!(fixture.amounts().await, (999_992, 0, 8, 0));
+    fixture.close().await;
+}
