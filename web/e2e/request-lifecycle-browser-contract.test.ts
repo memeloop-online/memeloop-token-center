@@ -610,8 +610,6 @@ test('supplier cause stays shared through list, keyboard tooltip, detail and ter
       assert.equal(await drawer.isVisible(), true, 'Escape dismisses the focused description before the drawer');
       assert.equal(await drawer.locator('.request-outcome').evaluate(element => element === document.activeElement), true, 'dismissing a description retains its trigger focus');
       await page.keyboard.press('Escape');
-      // The drawer's native document listener commits under the installed clock.
-      await page.clock.runFor(0);
       await drawer.waitFor({ state: 'hidden' });
       await page.close();
     }
