@@ -9,7 +9,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
 use uuid::Uuid;
 use wasmtime::component::{Component, HasSelf, Linker};
@@ -496,11 +496,11 @@ impl TrafficDecision {
     /// explicit model decision remains authoritative across later body rewrites.
     /// Keep the JSON presented to the next guest consistent with its context,
     /// without changing the original authentication identity or returned metadata.
-    fn project_context<'request>(
+    fn project_context(
         &self,
         original: &types::RequestContext,
-        request: &'request Value,
-    ) -> (types::RequestContext, Cow<'request, Value>) {
+        request: &Value,
+    ) -> types::RequestContext {
         let model = self
             .model
             .as_deref()
@@ -514,17 +514,9 @@ impl TrafficDecision {
             })
             .unwrap_or(&original.model)
             .to_owned();
-        // Preserve non-object rewrites so the proxy still rejects them instead
-        // of accidentally turning malformed guest output into a valid request.
-        let mut request = Cow::Borrowed(request);
-        if request.is_object()
-            && request.get("model").and_then(Value::as_str) != Some(model.as_str())
-        {
-            request.to_mut()["model"] = Value::String(model.clone());
-        }
         let mut context = original.clone();
         context.model = model;
-        (context, request)
+        context
     }
 
     pub(crate) fn log_denial(&self) {
@@ -534,6 +526,46 @@ impl TrafficDecision {
             decision_code = self.decision_code.unwrap_or("policy_denied"),
             "traffic policy plugin denied request"
         );
+    }
+}
+
+/// Apply the effective model to the JSON passed to a guest without cloning its
+/// request tree. The original Value still determines the proxy's own rewrite.
+struct TrafficRequest<'a> {
+    body: &'a Value,
+    model: &'a str,
+}
+
+impl Serialize for TrafficRequest<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Leave non-objects intact so a malformed guest rewrite still reaches
+        // the proxy's existing validation.
+        let Some(fields) = self.body.as_object() else {
+            return self.body.serialize(serializer);
+        };
+        let existing = fields.get("model");
+        if existing.and_then(Value::as_str) == Some(self.model) {
+            return self.body.serialize(serializer);
+        }
+        let mut insert = existing.is_none();
+        let mut map = serializer.serialize_map(Some(fields.len() + usize::from(insert)))?;
+        // serde_json uses sorted object keys here. Match the serialized order
+        // of inserting into its map, including when a rewrite omitted model.
+        for (key, value) in fields {
+            if insert && key.as_str() > "model" {
+                map.serialize_entry("model", self.model)?;
+                insert = false;
+            }
+            if key == "model" {
+                map.serialize_entry(key, self.model)?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        if insert {
+            map.serialize_entry("model", self.model)?;
+        }
+        map.end()
     }
 }
 
@@ -1246,13 +1278,13 @@ impl PluginRuntime {
             plugin.manifest.contributions.traffic_policy
                 || plugin.manifest.contributions.request_rewrite
         }) {
-            let (mut plugin_context, current) = decision.project_context(
-                &context,
-                decision.request_json.as_ref().unwrap_or(request_json),
-            );
-            let request = serde_json::to_string(current.as_ref())
-                .map_err(|_| AppError::internal("plugin_apply_traffic_with_config_and_memory_1"))?;
-            drop(current);
+            let body = decision.request_json.as_ref().unwrap_or(request_json);
+            let mut plugin_context = decision.project_context(&context, body);
+            let request = serde_json::to_string(&TrafficRequest {
+                body,
+                model: &plugin_context.model,
+            })
+            .map_err(|_| AppError::internal("plugin_apply_traffic_with_config_and_memory_1"))?;
             plugin_context.config_json =
                 serde_json::to_string(traffic_configuration(plugin, configurations)).map_err(
                     |_| AppError::internal("plugin_apply_traffic_with_config_and_memory_2"),

@@ -172,7 +172,12 @@ async fn check_chain(
     let directory = tempfile::tempdir().unwrap();
     let plugins = directory.path().join("plugins");
     fs::create_dir(&plugins).unwrap();
-    let original = json!({"model": "requested-model", "marker": "keep-input"});
+    let original = json!({
+        "before": [{"input": ["中文\"\\\n".repeat(128), {"keep": [true, null, 9]}]}],
+        "model": "requested-model",
+        "z-after": "keep-input"
+    });
+    let original_wire = serde_json::to_string(&original).unwrap();
     let mut body = original.clone();
     let mut explicit = None;
     for (index, (model, request)) in rewrites.iter().enumerate() {
@@ -228,6 +233,11 @@ async fn check_chain(
             assert_eq!(decision.request_json.as_ref(), last_rewrite, "{label}");
         }
     }
+    assert_eq!(
+        serde_json::to_string(&original).unwrap(),
+        original_wire,
+        "{label}"
+    );
 }
 
 #[cfg(feature = "experimental-plugin-revisions")]
@@ -259,6 +269,26 @@ fn lifecycle_snapshot(
 
 #[tokio::test]
 async fn traffic_chain_keeps_effective_models_rewrites_and_explicit_denials() {
+    check_chain(
+        "explicit model reaches the next policy with the original nested input",
+        &[(Some("alias\"中文"), None)],
+        "alias\"中文",
+        true,
+    )
+    .await;
+    check_chain(
+        "missing model is inserted without reordering neighboring keys",
+        &[
+            (Some("explicit-model"), None),
+            (
+                None,
+                Some(json!({"before": [true, false], "z-after": "kept"})),
+            ),
+        ],
+        "explicit-model",
+        true,
+    )
+    .await;
     check_chain(
         "explicit model survives body rewrite",
         &[
