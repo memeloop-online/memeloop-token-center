@@ -20,7 +20,8 @@ test('operator exposes controlled built-in and plugin routing without coupling c
   assert.match(operator, /onRouteChange\?: \(route: OperatorApplicationRoute, context\?: ProxyGroupNavigationContext\)/);
   assert.match(operator, /embedded\?: boolean/);
   assert.match(operator, /showNavigation\?: boolean/);
-  assert.doesNotMatch(operator, /URLSearchParams|location\.|history\./);
+  // Reloading failed login configuration carries no credential or route state.
+  assert.doesNotMatch(operator.replaceAll('window.location.reload()', ''), /URLSearchParams|location\.|history\./);
 });
 
 test('sessions are a first-class operator route and all page keys are explicit', () => {
@@ -29,8 +30,8 @@ test('sessions are a first-class operator route and all page keys are explicit',
     'pricing', 'tenants', 'credentials', 'service-credentials', 'plugins', 'system-settings',
   ]);
   assert.match(operator, /case 'sessions': page = <SessionsPage/);
-  assert.match(operator, /case 'tenants': page = <IdentityPage tab="tenants"/);
-  assert.match(operator, /case 'service-credentials': page = <IdentityPage tab="service-credentials"/);
+  assert.match(operator, /case 'tenants': page = <IdentityPage session=\{sessionDisplay\} tab="tenants"/);
+  assert.match(operator, /case 'service-credentials': page = <IdentityPage session=\{sessionDisplay\} tab="service-credentials"/);
   assert.match(operator, /case 'proxy-groups': page = <ProxyGroupsPage/);
   // Requests and generations share one RequestWorkspace; its mode switch only
   // navigates between those two routes, so sessions keep an independent page.
@@ -56,8 +57,8 @@ test('mutation scopes remain explicit and shared local filters retain their pref
   // Credential status is now server-paginated. Its initial active query and
   // user-driven transitions are covered by the actual workspace browser test.
   assert.match(resourceListStatusFilter, /return window\.localStorage\.getItem\(key\) === 'all' \? 'all' : 'normal';/);
-  assert.match(resourceListStatusFilter, /useState<ResourceListStatusSelection>\(\(\) => readSelection\(storageKey\)\)/);
-  assert.match(scope, /const writeTenant = state\.tenant;/);
+  assert.match(resourceListStatusFilter, /const \[selection, setStoredSelection\] = useState<ResourceListStatusSelection>\(\(\) => readSelection\(storageKey\)\)/);
+  assert.match(scope, /writeTenant: state\.tenant,/);
   assert.doesNotMatch(operator, /<option value="">/);
 });
 
@@ -86,4 +87,12 @@ test('route create and edit use the canonical OpenAI Audio protocol', () => {
   assert.doesNotMatch(managementPages, /protocol === 'audio'/);
   assert.match(upstreamModelCombobox, /protocol === 'openai-audio'/);
   assert.doesNotMatch(upstreamModelCombobox, /protocol === 'audio'/);
+});
+
+test('operator deep links and the Control shell share the front-end slug manifest', () => {
+  const web = readFileSync(new URL('../../src/api/web.rs', import.meta.url), 'utf8');
+  const manifest = readFileSync(new URL('../src/app/operatorRouteKeys.ts', import.meta.url), 'utf8');
+  assert.match(web, /include_str!\("\.\.\/\.\.\/web\/src\/app\/operatorRouteKeys\.ts"\)/);
+  assert.match(manifest, /^export const operatorRouteKeys = \[\n(?:  '[a-z-]+',\n)+\] as const;\n$/);
+  assert.deepEqual([...manifest.matchAll(/  '([a-z-]+)',/g)].map((match) => match[1]), [...operatorRouteKeys]);
 });

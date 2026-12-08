@@ -649,7 +649,7 @@ impl Database {
         envelope: &Value,
         identity: crate::request_history::HistoryIdentity,
         revision: i64,
-        summaries: &mut SummaryBatch,
+        summaries: &SummaryBatch,
     ) -> Result<crate::request_history::HistorySnapshot, crate::request_history::HistoryError> {
         use crate::request_history::{HistoryError, HistorySnapshot};
         let mut payload: Option<Value> = serde_json::from_value(envelope["payload"].clone())?;
@@ -893,54 +893,68 @@ impl Database {
     ) -> Result<Vec<crate::request_history::HistorySnapshot>, crate::request_history::HistoryError>
     {
         use crate::request_history::{HistoryError, HistoryIdentity, HistorySnapshot};
-        let rows = sqlx::query("SELECT revision,source,request_id,tenant_id,key_id,created_at,snapshot,delivery_snapshot FROM request_history_immutable_outbox WHERE revision <= COALESCE($2,9223372036854775807) AND ($3 IS NULL OR (revision=$3 AND source='event' AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7)) ORDER BY revision LIMIT $1")
+        use futures_util::{StreamExt, stream};
+
+        // Materialize only the indexed page before probing the legacy journal.
+        // The join preserves the original legacy lookup identity and avoids one
+        // connection checkout / SQL round trip per unfrozen delivery.
+        let rows = sqlx::query("WITH page AS MATERIALIZED (SELECT revision,source,request_id,tenant_id,key_id,created_at,snapshot,delivery_snapshot FROM request_history_immutable_outbox WHERE revision <= COALESCE($2,9223372036854775807) AND ($3 IS NULL OR (revision=$3 AND source='event' AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7)) ORDER BY revision LIMIT $1) SELECT p.*,e.snapshot AS legacy_snapshot FROM page p LEFT JOIN request_history_export e ON p.delivery_snapshot IS NULL AND e.revision=p.revision AND e.source=p.source AND e.request_id=p.request_id ORDER BY p.revision")
             .bind(page_size).bind(ceiling).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).fetch_all(&self.pool).await?;
         let mut snapshots = Vec::with_capacity(rows.len());
-        let mut summaries = SummaryBatch::default();
-        for row in rows {
-            let revision: i64 = row.try_get("revision")?;
-            let stored_identity = HistoryIdentity {
-                source: row.try_get("source")?,
-                request_id: parse_uuid(row.try_get("request_id")?)?,
-                tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
-                key_id: parse_uuid(row.try_get("key_id")?)?,
-                created_at: row.try_get("created_at")?,
-            };
-            if let Some(frozen) = row.try_get::<Option<String>, _>("delivery_snapshot")? {
-                let snapshot: HistorySnapshot = serde_json::from_str(&frozen)?;
-                if snapshot.identity != stored_identity || snapshot.revision != revision {
-                    return Err(HistoryError::Invalid("immutable delivery identity"));
+        let summaries = SummaryBatch::default();
+        let prepared = stream::iter(rows).map(|row| {
+            let summaries = &summaries;
+            async move {
+                let revision: i64 = row.try_get("revision")?;
+                let identity = HistoryIdentity {
+                    source: row.try_get("source")?,
+                    request_id: parse_uuid(row.try_get("request_id")?)?,
+                    tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
+                    key_id: parse_uuid(row.try_get("key_id")?)?,
+                    created_at: row.try_get("created_at")?,
+                };
+                if let Some(frozen) = row.try_get::<Option<String>, _>("delivery_snapshot")? {
+                    return Ok::<_, HistoryError>((identity, revision, None, frozen));
                 }
-                snapshots.push(snapshot);
-                continue;
-            }
-            let original: String = row.try_get("snapshot")?;
-            let envelope = decode_captured_envelope(&original, &stored_identity, revision)?;
-            let identity = stored_identity.clone();
-            // A previously frozen legacy delivery remains authoritative for
-            // this exact revision during the incremental producer rollout.
-            let existing: Option<String> = sqlx::query_scalar("SELECT snapshot FROM request_history_export WHERE revision=$1 AND source=$2 AND request_id=$3")
-                .bind(revision).bind(&identity.source).bind(identity.request_id.to_string())
-                .fetch_optional(&self.pool).await?.flatten();
-            let frozen = if let Some(existing) = existing {
-                serde_json::to_string(&serde_json::from_str::<HistorySnapshot>(&existing)?)?
-            } else {
-                serde_json::to_string(
-                    &self
-                        .history_materialize_envelope_with_batch(
+                let original: String = row.try_get("snapshot")?;
+                let envelope = decode_captured_envelope(&original, &identity, revision)?;
+                let delivery =
+                    if let Some(legacy) = row.try_get::<Option<String>, _>("legacy_snapshot")? {
+                        serde_json::from_str::<HistorySnapshot>(&legacy)?
+                    } else {
+                        self.history_materialize_envelope_with_batch(
                             &envelope,
-                            identity,
+                            identity.clone(),
                             revision,
-                            &mut summaries,
+                            summaries,
                         )
-                        .await?,
-                )?
+                        .await?
+                    };
+                if delivery.identity != identity || delivery.revision != revision {
+                    return Err(HistoryError::Invalid(
+                        "immutable prepared delivery identity",
+                    ));
+                }
+                let frozen = serde_json::to_string(&delivery)?;
+                Ok((identity, revision, Some(original), frozen))
+            }
+        });
+        // Only preparation runs concurrently, with bounded ArchiveStore I/O.
+        // Filling the speculative window cannot change revision delivery order:
+        // persist each result in order, then append and ACK through the caller.
+        let prepared = prepared.buffered(4);
+        futures_util::pin_mut!(prepared);
+        while let Some(result) = prepared.next().await {
+            let (identity, revision, original, frozen) = result?;
+            let stored = if let Some(original) = original {
+                sqlx::query_scalar::<_, String>("UPDATE request_history_immutable_outbox SET delivery_snapshot=COALESCE(delivery_snapshot,$1) WHERE revision=$2 AND snapshot=$3 AND source=$4 AND request_id=$5 AND tenant_id=$6 AND key_id=$7 AND created_at=$8 RETURNING delivery_snapshot")
+                    .bind(frozen).bind(revision).bind(original).bind(&identity.source).bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(identity.key_id.to_string()).bind(identity.created_at).fetch_optional(&self.pool).await?
+            } else {
+                Some(frozen)
             };
-            let stored: Option<String> = sqlx::query_scalar("UPDATE request_history_immutable_outbox SET delivery_snapshot=COALESCE(delivery_snapshot,$1) WHERE revision=$2 AND snapshot=$3 AND source=$4 AND request_id=$5 AND tenant_id=$6 AND key_id=$7 AND created_at=$8 RETURNING delivery_snapshot")
-                .bind(&frozen).bind(revision).bind(&original).bind(&stored_identity.source).bind(stored_identity.request_id.to_string()).bind(stored_identity.tenant_id.to_string()).bind(stored_identity.key_id.to_string()).bind(stored_identity.created_at).fetch_optional(&self.pool).await?;
             if let Some(stored) = stored {
                 let snapshot: HistorySnapshot = serde_json::from_str(&stored)?;
-                if snapshot.identity != stored_identity || snapshot.revision != revision {
+                if snapshot.identity != identity || snapshot.revision != revision {
                     return Err(HistoryError::Invalid("immutable frozen delivery identity"));
                 }
                 snapshots.push(snapshot);
@@ -993,11 +1007,48 @@ mod tests {
             .unwrap();
             assert_eq!(stored, frozen);
         }
+        let mut legacy = HistorySnapshot {
+            identity: identity.clone(),
+            revision: 7,
+            filter_cost_micros: Some(31),
+            payload: None,
+            statistics: None,
+            read_model: Value::Null,
+        };
+        legacy.identity.tenant_id = Uuid::now_v7();
+        sqlx::query("UPDATE request_history_export SET snapshot=$1 WHERE revision=7")
+            .bind(serde_json::to_string(&legacy).unwrap())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.history_immutable_pending(64, None).await.is_err());
+        let delivery: Option<String> = sqlx::query_scalar(
+            "SELECT delivery_snapshot FROM request_history_immutable_outbox WHERE revision=7",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(delivery.is_none());
+
+        legacy.identity = identity.clone();
+        sqlx::query("UPDATE request_history_export SET snapshot=$1 WHERE revision=7")
+            .bind(serde_json::to_string(&legacy).unwrap())
+            .execute(&db.pool)
+            .await
+            .unwrap();
         let snapshots = db.history_immutable_pending(64, None).await.unwrap();
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].identity, identity);
         assert_eq!(snapshots[0].revision, 7);
         let hash = crate::request_history::canonical_hash(&snapshots[0]).unwrap();
+        assert_eq!(
+            hash,
+            crate::request_history::canonical_hash(&legacy).unwrap()
+        );
+        sqlx::query("UPDATE request_history_export SET snapshot=NULL WHERE revision=7")
+            .execute(&db.pool)
+            .await
+            .unwrap();
         assert_eq!(
             crate::request_history::canonical_hash(
                 &db.history_immutable_pending(64, None).await.unwrap()[0]

@@ -19,7 +19,7 @@ const manifests: PluginManifest[] = ['first', 'second', 'third'].map((id) => ({
 function Fixture() {
   const [tenant, setTenant] = useState('alpha');
   const [show, setShow] = useState(true);
-  const resource = useOperatorResource(true, tenant, (signal) => api<{ tenant: string }>(`/fixture/resource?tenant=${tenant}`, 'fixture-service', { signal }), 'Failed');
+  const resource = useOperatorResource(true, tenant, (signal) => api<{ tenant: string }>(`/internal/v1/fixture/resource?tenant=${tenant}`, 'fixture-service', { signal }), 'Failed');
   return <main>
     <button onClick={() => setTenant('beta')}>Switch tenant</button>
     <button onClick={() => setShow((value) => !value)}>Toggle plugins</button>
@@ -50,7 +50,7 @@ function UnifiedFixture() {
   const [refresh, setRefresh] = useState({ revision: 0, outcome: 'ready' });
   const scopeKey = `${tenant}\0${credential}`;
   const secondaryLevel = new URLSearchParams(location.search).get('secondary-page') === '1' ? 'page' : 'section';
-  const read = (resource: string, signal: AbortSignal) => api<FixtureResource>(`/fixture/loading?${new URLSearchParams({ tenant, credential, resource, revision: String(refresh.revision), outcome: resource === 'primary' ? refresh.outcome : 'ready' })}`, 'fixture-service', { signal });
+  const read = (resource: string, signal: AbortSignal) => api<FixtureResource>(`/internal/v1/fixture/loading?${new URLSearchParams({ tenant, credential, resource, revision: String(refresh.revision), outcome: resource === 'primary' ? refresh.outcome : 'ready' })}`, 'fixture-service', { signal });
   const primary = useOperatorResource(enabled, scopeKey, (signal) => read('primary', signal), t('common.requestFailed'));
   const secondary = useOperatorResource(enabled, scopeKey, (signal) => read('secondary', signal), t('common.requestFailed'));
   const tertiary = useOperatorResource(enabled, scopeKey, (signal) => read('tertiary', signal), t('common.requestFailed'));
