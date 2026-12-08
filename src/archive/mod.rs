@@ -1,5 +1,7 @@
 #[cfg(test)]
 pub(crate) mod multipart_test_gate;
+#[cfg(test)]
+pub(crate) mod retry_test_gate;
 use std::{sync::Arc, time::Duration};
 
 use object_store::ObjectStore;
@@ -20,6 +22,8 @@ use futures_util::{Stream, TryStreamExt, stream};
 use object_store::{ObjectStoreExt, PutPayload, memory::InMemory, path::Path};
 
 mod backend;
+#[cfg(test)]
+pub(crate) use backend::set_backend_defaults_for_test;
 pub mod cache_command;
 mod carrier_ownership;
 mod cas;
@@ -36,6 +40,7 @@ mod quota_reset_receipts;
 mod raw_cache;
 mod raw_capture;
 mod raw_reader_authority;
+pub(crate) mod request_source_recovery;
 #[cfg(test)]
 mod single_put_test_transport;
 mod write_observation;
@@ -45,6 +50,16 @@ pub use raw_reader_authority::{CanonicalRawProof, RawReaderAuthority};
 mod raw_capture_tests;
 mod readiness;
 mod routing;
+
+/// A reserved locator namespace, including malformed members. Never fall
+/// through to a legacy object read based on a parse failure.
+pub(crate) fn has_backend_qualified_locator_prefix(locator: &str) -> bool {
+    has_qualified_cas_prefix(locator) || locator.starts_with(routing::LEGACY_STAGING_PREFIX)
+}
+
+pub(crate) fn has_qualified_cas_prefix(locator: &str) -> bool {
+    locator.starts_with(routing::LEGACY_QUALIFIED_CAS_PREFIX)
+}
 pub(crate) use routing::TrustedArchiveWriteScope;
 #[cfg(test)]
 mod routing_tests;
@@ -57,6 +72,7 @@ pub(crate) mod semantic_reader;
 mod semantic_view;
 pub(crate) use semantic_publication::SemanticBindingProof;
 pub use semantic_publication::{SemanticArchiveAuthority, SemanticPublication};
+pub(crate) use semantic_view::SemanticViewPage;
 mod session_projection;
 mod staging;
 mod supplier_summary;
@@ -90,10 +106,9 @@ pub use staging::ArchiveStagingObjectStore;
 #[derive(Clone)]
 pub struct ArchiveStore {
     inner: Arc<dyn ObjectStore>,
-    training: Option<routing::TrainingStore>,
-    training_cas_writes: bool,
-    training_staging_writes: bool,
-    write_rules: routing::ArchiveWriteRules,
+    bound_objects: Option<routing::BoundObjectBackend>,
+    historical_objects: Option<routing::BoundObjectBackend>,
+    write_rules: Arc<routing::ArchiveWriteRules>,
     readiness: Arc<tokio::sync::Mutex<ReadinessCache>>,
     readiness_path: object_store::path::Path,
     readiness_deadline: Duration,

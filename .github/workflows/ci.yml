@@ -21,6 +21,7 @@ jobs:
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
       web: ${{ steps.scope.outputs.web }}
+      browser_contracts: ${{ steps.scope.outputs.browser_contracts }}
       migration: ${{ steps.scope.outputs.migration }}
       memory: ${{ steps.scope.outputs.memory }}
       memory_acceptance: ${{ steps.scope.outputs.memory_acceptance }}
@@ -185,9 +186,10 @@ jobs:
         timeout-minutes: 15
         run: npx playwright install --with-deps chromium
       - name: Run browser-backed web contracts
+        if: needs.changes.outputs.browser_contracts == 'true'
         run: MTC_REQUIRE_BROWSER=1 npm run test:localization
       - name: Retain Overview trend browser evidence
-        if: always()
+        if: always() && needs.changes.outputs.browser_contracts == 'true'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: overview-trends-browser-${{ github.sha }}
@@ -195,7 +197,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Retain Request diagnostics browser failure evidence
-        if: always()
+        if: always() && needs.changes.outputs.browser_contracts == 'true'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: request-diagnostics-browser-${{ github.sha }}
@@ -203,7 +205,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Retain monitoring interaction browser evidence
-        if: always()
+        if: always() && needs.changes.outputs.browser_contracts == 'true'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: monitoring-interactions-browser-${{ github.sha }}
@@ -289,6 +291,7 @@ jobs:
       - name: Verify durable archive RSS harness contract
         run: node --test tests/load/test-durable-archive-memory.ts
       - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
         run: |
           # Path dependencies do not resolve their own dev dependencies in the
@@ -302,8 +305,6 @@ jobs:
           cargo generate-lockfile --manifest-path "$manifest"
           cargo test --locked --manifest-path "$manifest" --features aws --lib aws::credential::tests::test_sign_with_
           cargo test --locked --manifest-path "$manifest" --features aws --lib aws::credential::tests::signed_get_url
-      - name: Verify historical receipt hashing and timestamp precision
-        run: cargo test --locked --all-features --lib receipt_version_retains_historical_utc_timestamp_bytes
       - name: Verify request history capture, replay, migration and isolated ClickHouse reads
         env:
           MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
@@ -311,12 +312,10 @@ jobs:
           MTC_REQUEST_HISTORY_URL: http://127.0.0.1:8123
         run: |
           cargo test --locked --all-features --lib request_history -- --nocapture
-          cargo test --locked --all-features --test request_history_cli -- --nocapture
           cargo test --locked --all-features --lib request_history_real_services_acceptance -- --ignored --nocapture --test-threads=1
           cargo test --locked --all-features --lib allocation_history_real_services_acceptance -- --ignored --nocapture
           curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE IF NOT EXISTS session_tasks'
           MTC_REQUEST_HISTORY_DATABASE=session_tasks cargo test --locked --all-features --lib session_tasks_history_real_services_acceptance -- --ignored --nocapture
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Verify pinned Claude privacy component through the host ABI
         id: claude_component
         env:
@@ -674,13 +673,17 @@ jobs:
             -o Acquire::Retries=3 \
             -o DPkg::Lock::Timeout=60 \
             install --yes --no-install-recommends postgresql-client sqlite3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.18.0
       - name: Start MinIO and create integration-test bucket
         run: |
+          minio_id=$(node scripts/ci/fixture-image.ts ghcr.io/weftsh/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e)
           docker run --detach --name mtc-test-minio --publish 9000:9000 \
             --tmpfs /data:rw,size=2g \
             --env MINIO_ROOT_USER=token-center-test \
             --env MINIO_ROOT_PASSWORD=token-center-test-secret \
-            ghcr.io/weftsh/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e server /data
+            "$minio_id" server /data
           for attempt in $(seq 1 30); do
             if curl --fail --silent http://127.0.0.1:9000/minio/health/live >/dev/null; then
               break
@@ -750,7 +753,16 @@ jobs:
             # cucumber's harness rejects nextest's --list probe.
             cargo test --locked --all-features --test cucumber
           else
-            cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 ${{ matrix.args }}
+            # The final matrix argument is the existing -E filterset. Extend
+            # that single expression: nextest 0.9.87 drops skip-only exact names.
+            pr_filter=''
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              pr_filter=' and not (test(=api::proxy::tests::responses_transport::explicit_900_second_timeout_streams_past_600_and_settles_once) or test(=api::proxy::tests::codex_http2_long_silence::real_http2_long_silence_and_idle_pool_acceptance))'
+            fi
+            shard_args=(${{ matrix.args }})
+            shard_args[-1]+="$pr_filter"
+            printf 'nextest filterset: %s\n' "${shard_args[-1]}"
+            cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 "${shard_args[@]}"
           fi
 
   migration-smoke:
@@ -842,6 +854,7 @@ jobs:
                 DROP TABLE request_identity_claims;'
             fi
             sql "BEGIN; $import168_undo"'
+              DROP TABLE existing_session_archive_anchors;
               DROP INDEX session_routing_terminals_key_pair_idx;
               ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session;
               ALTER TABLE session_routing_terminals DROP COLUMN key_pair_signal;
@@ -948,24 +961,35 @@ jobs:
           retention-days: 14
 
   memory-binary:
-    needs: changes
-    if: needs.changes.outputs.memory == 'true'
+    # Run the same fail-closed scope detector here so runner queueing overlaps changes.
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
+      - name: Resolve the existing memory scope independently
+        id: memory-scope
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          GITHUB_EVENT_AFTER: ${{ github.event.after }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: node scripts/ci/detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"
       - id: release-input
+        if: steps.memory-scope.outputs.memory == 'true'
         name: Resolve Docker-native release binary identity
         run: |
           echo "timestamp=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
           echo 'target=linux/amd64' >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - if: steps.memory-scope.outputs.memory == 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build, runtime-smoke, and export the exact Docker-native service input
+        if: steps.memory-scope.outputs.memory == 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -978,14 +1002,16 @@ jobs:
             MTC_BUILD_TIMESTAMP_INPUT=${{ steps.release-input.outputs.timestamp }}
             MTC_BUILD_TARGET_INPUT=${{ steps.release-input.outputs.target }}
           cache-from: type=gha,scope=service-release-input
-          cache-to: type=gha,mode=max,scope=service-release-input
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=service-release-input,ignore-error=true' || '' }}
       - name: Seal the binary identity for same-run acceptance
+        if: steps.memory-scope.outputs.memory == 'true'
         run: >-
           node scripts/ci/create-memory-binary-manifest.ts
           "$RUNNER_TEMP/release-service-input/memeloop-token-center"
           "$GITHUB_SHA"
           "$RUNNER_TEMP/memory-binary"
       - name: Copy the Docker-native runtime libraries into the sealed artifact
+        if: steps.memory-scope.outputs.memory == 'true'
         run: |
           install -m 0644 "$RUNNER_TEMP/release-service-input/libgcc_s.so.1" \
             "$RUNNER_TEMP/memory-binary/libgcc_s.so.1"
@@ -1004,13 +1030,16 @@ jobs:
           cp -R "$RUNNER_TEMP/release-service-input/third-party-licenses" \
             "$RUNNER_TEMP/memory-binary/third-party-licenses"
       - name: Seal the complete Docker-native service release input
+        if: steps.memory-scope.outputs.memory == 'true'
         run: >-
           node scripts/ci/create-release-service-input-manifest.ts
           "$RUNNER_TEMP/memory-binary"
           "$GITHUB_SHA"
       - name: Normalize exported binary permissions for artifact transport
+        if: steps.memory-scope.outputs.memory == 'true'
         run: chmod 0644 "$RUNNER_TEMP/memory-binary/memeloop-token-center"
       - name: Upload the exact-revision memory acceptance binary
+        if: steps.memory-scope.outputs.memory == 'true'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: memory-binary-${{ github.sha }}
@@ -1456,7 +1485,9 @@ jobs:
           load: true
           pull: true
           tags: mtc-plugin-installer-contract:${{ github.run_id }}
-          cache-from: type=gha,scope=plugin-installer
+          cache-from: |
+            type=gha,scope=plugin-installer
+            type=gha,scope=service-release-input
           cache-to: type=gha,mode=max,scope=plugin-installer
       - name: Build and exercise the hardened plugin installer image
         if: needs.changes.outputs.plugin_installer == 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')

@@ -1,6 +1,84 @@
 //! Request-local transport attempt policy.
 use super::*;
 
+#[cfg(test)]
+pub(in crate::api::proxy) fn test_preexecution_wait(
+    account: Uuid,
+) -> std::sync::Arc<tokio::sync::Notify> {
+    static WAITS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<Uuid, std::sync::Weak<tokio::sync::Notify>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut waits = WAITS.lock().unwrap();
+    waits.retain(|_, signal| signal.strong_count() > 0);
+    if let Some(signal) = waits.get(&account).and_then(std::sync::Weak::upgrade) {
+        return signal;
+    }
+    let signal = std::sync::Arc::new(tokio::sync::Notify::new());
+    waits.insert(account, std::sync::Arc::downgrade(&signal));
+    signal
+}
+
+// One extra same-account POST at most across all candidates and both native
+// 400 and supplier pre-execution recovery paths. This is request-local state.
+pub(in crate::api::proxy) struct PreExecutionRecovery {
+    used: bool,
+    additional_attempts: usize,
+    deadline: tokio::time::Instant,
+}
+
+impl PreExecutionRecovery {
+    pub(in crate::api::proxy) fn new(deadline: tokio::time::Instant) -> Self {
+        Self {
+            used: false,
+            additional_attempts: 0,
+            deadline,
+        }
+    }
+
+    pub(in crate::api::proxy) fn additional_attempts(&self) -> usize {
+        self.additional_attempts
+    }
+
+    pub(super) fn can_claim(&self, within_attempt_budget: bool) -> bool {
+        !self.used && within_attempt_budget
+    }
+
+    pub(super) fn claim(&mut self, within_attempt_budget: bool) -> bool {
+        if !self.can_claim(within_attempt_budget) {
+            return false;
+        }
+        self.used = true;
+        self.additional_attempts += 1;
+        true
+    }
+
+    pub(super) async fn wait_and_claim(
+        &mut self,
+        within_attempt_budget: bool,
+        retry_at: Option<i64>,
+    ) -> bool {
+        if self.used || !within_attempt_budget {
+            return false;
+        }
+        let delay = retry_at.map_or(super::recovery_wait::RECHECK, |at| {
+            std::time::Duration::from_millis(at.saturating_sub(unix_millis()).max(0) as u64)
+        });
+        let Some(ready_at) = tokio::time::Instant::now().checked_add(delay) else {
+            return false;
+        };
+        if ready_at >= self.deadline {
+            return false;
+        }
+        // Cancellation drops this future and its retained rejection; no POST
+        // starts before the complete Retry-After interval has elapsed.
+        tokio::time::sleep_until(ready_at).await;
+        if tokio::time::Instant::now() >= self.deadline {
+            return false;
+        }
+        self.claim(within_attempt_budget)
+    }
+}
+
 pub(crate) struct RequestAttemptBudget {
     max_attempts: usize,
     rejected_attempts: usize,
@@ -88,15 +166,11 @@ impl RequestAttemptBudget {
         }
     }
 
-    pub(in crate::api::proxy) async fn send<F>(
-        &self,
-        send: F,
-        _wait_for_compaction: bool,
-    ) -> Result<ProxyRouteResponse, ProxySendError>
+    pub(in crate::api::proxy) fn send<F>(&self, send: F, _wait_for_compaction: bool) -> F
     where
         F: std::future::Future<Output = Result<ProxyRouteResponse, ProxySendError>>,
     {
-        send.await
+        send
     }
 }
 
@@ -366,5 +440,32 @@ mod tests {
         .unwrap();
         tokio::time::advance(std::time::Duration::from_secs(1_300)).await;
         assert_eq!(budget.terminal_reason(0), None);
+    }
+}
+
+#[cfg(test)]
+mod preexecution_tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_budget_and_cancel_never_issue_a_second_claim() {
+        let mut recovery = PreExecutionRecovery::new(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+        );
+        assert!(
+            !recovery
+                .wait_and_claim(true, Some(unix_millis() + 4000))
+                .await
+        );
+        assert!(!recovery.wait_and_claim(false, None).await);
+        {
+            let waiting = recovery.wait_and_claim(true, Some(unix_millis() + 1000));
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+        }
+        assert_eq!(recovery.additional_attempts(), 0);
+        assert!(recovery.wait_and_claim(true, None).await);
+        assert!(!recovery.claim(true));
+        assert!(!recovery.wait_and_claim(true, None).await);
+        assert_eq!(recovery.additional_attempts(), 1);
     }
 }

@@ -25,9 +25,9 @@ function scopes(event: 'pull_request' | 'push' | 'workflow_dispatch', changes: r
   }
 }
 
-const webOnly = { rust: 'false', web: 'true', migration: 'false', memory: 'false', memory_acceptance: 'false', plugin_installer: 'false' };
-const staticContractsOnly = { rust: 'false', web: 'false', migration: 'false', memory: 'false', memory_acceptance: 'false', plugin_installer: 'false' };
-const full = { rust: 'true', web: 'true', migration: 'true', memory: 'true', memory_acceptance: 'true', plugin_installer: 'false' };
+const webOnly = { rust: 'false', web: 'true', browser_contracts: 'true', migration: 'false', memory: 'false', memory_acceptance: 'false', plugin_installer: 'false' };
+const staticContractsOnly = { rust: 'false', web: 'false', browser_contracts: 'false', migration: 'false', memory: 'false', memory_acceptance: 'false', plugin_installer: 'false' };
+const full = { rust: 'true', web: 'true', browser_contracts: 'true', migration: 'true', memory: 'true', memory_acceptance: 'true', plugin_installer: 'false' };
 const fullPlugin = { ...full, plugin_installer: 'true' };
 
 test('verified merge scope ignores a stale event base and fails closed for an unverified checkout', () => {
@@ -87,6 +87,49 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       assert.deepEqual(fallback.scopes, fullPlugin);
       assert.equal(fallback.evidence.force_full, true);
     }
+    for (const path of ['src/runtime.rs', 'tests/load/memory.ts']) {
+      git('read-tree', actualBase);
+      mkdirSync(join(temporary, 'tests/load'), { recursive: true });
+      writeFileSync(join(temporary, path), 'candidate change\n');
+      git('add', path);
+      const candidate = commit('candidate', actualBase);
+      const verifiedMerge = commit('merge candidate', actualBase, candidate);
+      git('update-ref', 'HEAD', verifiedMerge);
+      assert.deepEqual(resolve(verifiedMerge, candidate).scopes,
+        { ...(path.startsWith('src/') ? fullPlugin : full), memory_acceptance: 'false' }, path);
+    }
+    const leaf = 'src/api/proxy/lifecycle/cancellation.rs';
+    const leaves = [leaf, 'src/db/requests/lifecycle/admission_lock_tests.rs', 'src/db/requests/pending_settlement.rs'];
+    for (const paths of [...leaves.map(path => [path]), leaves, [leaf, 'web/App.tsx'], [leaf, 'src/api/routes/control.rs'], [leaf, 'openapi/openapi.yaml'], [leaf, 'unknown.txt']]) {
+      git('read-tree', actualBase);
+      for (const path of paths) {
+        mkdirSync(join(temporary, path.slice(0, path.lastIndexOf('/') + 1)), { recursive: true });
+        writeFileSync(join(temporary, path), `changed ${path}\n`);
+        git('add', path);
+      }
+      const candidate = commit('review browser boundary', actualBase);
+      const checkout = commit('verified browser boundary', actualBase, candidate);
+      git('update-ref', 'HEAD', checkout);
+      const result = resolve(checkout, candidate).scopes;
+      assert.equal(result.web, 'true', 'real-service Web E2E remains enabled');
+      assert.equal(result.browser_contracts, String(!paths.every(path => leaves.includes(path))), paths.join(', '));
+      assert.equal(scopes('pull_request', paths.map(path => ['M', path] as Change)).browser_contracts, 'true', 'unverified file lists cannot authorize skips');
+      assert.equal(scopes('workflow_dispatch', paths.map(path => ['M', path] as Change)).browser_contracts, 'true');
+      assert.equal(scopes('push', paths.map(path => ['M', path] as Change)).browser_contracts, 'true');
+    }
+    for (const [from, to] of [[leaf, 'web/moved.rs'], ['web/moved.rs', leaf]] as const) {
+      git('read-tree', actualBase);
+      mkdirSync(join(temporary, from.slice(0, from.lastIndexOf('/'))), { recursive: true });
+      writeFileSync(join(temporary, from), 'identical rename payload\n'); git('add', from);
+      const base = commit('rename baseline', actualBase);
+      git('update-index', '--force-remove', from);
+      mkdirSync(join(temporary, to.slice(0, to.lastIndexOf('/'))), { recursive: true });
+      writeFileSync(join(temporary, to), 'identical rename payload\n'); git('add', to);
+      const candidate = commit('cross-boundary rename', base);
+      const checkout = commit('verified rename', base, candidate); git('update-ref', 'HEAD', checkout);
+      assert.match(git('diff', '--name-status', '--find-renames=100%', base, checkout), /^R100\t/m);
+      assert.equal(resolve(checkout, candidate).scopes.browser_contracts, 'true', `${from} -> ${to}`);
+    }
     git('update-ref', 'HEAD', prHead);
     assert.deepEqual(resolve(prHead, prHead).scopes, fullPlugin, 'one-parent checkout must not grant skips');
     const octopus = commit('unexpected three-parent merge', actualBase, prHead, eventBase);
@@ -127,7 +170,7 @@ test('scope matrix skips expensive service gates only for presentation or static
 test('known documentation and ordinary test paths preserve existing memory policy but not Rust or migration coverage', () => {
   assert.deepEqual(
     scopes('pull_request', [['M', 'docs/performance.md'], ['M', 'tests/route_management.rs']]),
-    { rust: 'true', web: 'true', migration: 'true', memory: 'false', memory_acceptance: 'false', plugin_installer: 'false' },
+    { rust: 'true', web: 'true', browser_contracts: 'true', migration: 'true', memory: 'false', memory_acceptance: 'false', plugin_installer: 'false' },
   );
 });
 
@@ -220,4 +263,16 @@ test('publisher admits only successful required jobs and scope-authorized skips'
     "needs.memory-acceptance.result == 'success' || (needs.changes.outputs.memory_acceptance == 'false' && needs.memory-acceptance.result == 'skipped')",
   ]) assert.match(publish, new RegExp(condition.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.doesNotMatch(publish, /\.result != 'failure'/);
+});
+
+test('browser scope controls only presentation contracts and their reports', () => {
+  const workflow = readFileSync(join(repository, '.github/workflows/ci.yml'), 'utf8');
+  assert.match(workflow, /browser_contracts: \$\{\{ steps\.scope\.outputs\.browser_contracts \}\}/);
+  const web = workflow.slice(workflow.indexOf('\n  web:'), workflow.indexOf('\n  migration-smoke:'));
+  assert.match(web, /if: needs\.changes\.outputs\.web == 'true'/);
+  assert.match(web, /Run browser-backed web contracts\n        if: needs\.changes\.outputs\.browser_contracts == 'true'/);
+  assert.equal((web.match(/if: always\(\) && needs\.changes\.outputs\.browser_contracts == 'true'/g) ?? []).length, 3);
+  assert.match(web, /run: npm run typecheck/);
+  assert.match(web, /run: npm run build/);
+  assert.match(web, /run: npm run test:e2e/);
 });

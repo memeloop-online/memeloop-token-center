@@ -1,3 +1,20 @@
+// Explicit ancestry stays stable as asynchronous projection fills atoms.
+fn compaction_or_branch_relation(
+    explicit_compaction: bool,
+    explicit_branch: bool,
+    inferred_compaction: bool,
+) -> Option<RelationKind> {
+    if explicit_compaction {
+        Some(RelationKind::Compacts)
+    } else if explicit_branch {
+        Some(RelationKind::Branch)
+    } else if inferred_compaction {
+        Some(RelationKind::Compacts)
+    } else {
+        None
+    }
+}
+
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -16,6 +33,19 @@ mod semantic_order_tests;
 mod archive_readiness_tests;
 
 use projection_retry::ConversationContentError;
+
+struct ExactRebuildClaim<'a> {
+    tenant_id: Uuid,
+    key_id: Uuid,
+    request_id: Uuid,
+    expected_projected_at: Option<i64>,
+    request_locator: &'a str,
+    response_locator: &'a str,
+    lease_owner: Uuid,
+    prepared_snapshot: Option<&'a str>,
+    previous_lease_owner: Option<Uuid>,
+    reviewed_identity_and_expiry: Option<(i64, i64)>,
+}
 
 // Candidate selection reads at most 50 observations. Persisting the complete
 // atom list for a near-limit request would otherwise let one ordinary request
@@ -463,7 +493,7 @@ impl Database {
         if prepared_snapshot.is_some() || previous_lease_owner.is_some() {
             return Ok(false);
         }
-        self.claim_exact_session_body_rebuild_inner(
+        self.claim_exact_session_body_rebuild_inner(ExactRebuildClaim {
             tenant_id,
             key_id,
             request_id,
@@ -473,13 +503,17 @@ impl Database {
             lease_owner,
             prepared_snapshot,
             previous_lease_owner,
-            None,
-        )
+            reviewed_identity_and_expiry: None,
+        })
         .await
     }
 
     /// Resume only the non-empty prepared snapshot and expired owner reviewed
     /// by maintenance inspection. The original request/response remain intact.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The external maintenance client uses this public entry point; internal claim handling uses ExactRebuildClaim."
+    )]
     pub async fn claim_reviewed_session_body_rebuild(
         &self,
         tenant_id: Uuid,
@@ -493,33 +527,35 @@ impl Database {
         expected_created_at: i64,
         expected_lease_expires_at: i64,
     ) -> Result<bool, AppError> {
-        self.claim_exact_session_body_rebuild_inner(
+        self.claim_exact_session_body_rebuild_inner(ExactRebuildClaim {
             tenant_id,
             key_id,
             request_id,
-            None,
+            expected_projected_at: None,
             request_locator,
             response_locator,
             lease_owner,
-            Some(prepared_snapshot),
-            Some(previous_lease_owner),
-            Some((expected_created_at, expected_lease_expires_at)),
-        )
+            prepared_snapshot: Some(prepared_snapshot),
+            previous_lease_owner: Some(previous_lease_owner),
+            reviewed_identity_and_expiry: Some((expected_created_at, expected_lease_expires_at)),
+        })
         .await
     }
 
     async fn claim_exact_session_body_rebuild_inner(
         &self,
-        tenant_id: Uuid,
-        key_id: Uuid,
-        request_id: Uuid,
-        expected_projected_at: Option<i64>,
-        request_locator: &str,
-        response_locator: &str,
-        lease_owner: Uuid,
-        prepared_snapshot: Option<&str>,
-        previous_lease_owner: Option<Uuid>,
-        reviewed_identity_and_expiry: Option<(i64, i64)>,
+        ExactRebuildClaim {
+            tenant_id,
+            key_id,
+            request_id,
+            expected_projected_at,
+            request_locator,
+            response_locator,
+            lease_owner,
+            prepared_snapshot,
+            previous_lease_owner,
+            reviewed_identity_and_expiry,
+        }: ExactRebuildClaim<'_>,
     ) -> Result<bool, AppError> {
         let now = unix_millis();
         let mut transaction = self.begin_write_transaction().await?;
@@ -1585,8 +1621,12 @@ impl Database {
                     self.defer_session_body_archive(lease_owner, request_id)
                         .await?;
                 } else if rollback_confirmed && error.retry_after_confirmed_rollback() {
-                    self.try_schedule_rolled_back_conversation_retry(request_id, lease_owner)
-                        .await;
+                    self.try_schedule_rolled_back_conversation_retry(
+                        request_id,
+                        lease_owner,
+                        &error,
+                    )
+                    .await;
                 }
                 Err(error.into())
             }
@@ -1652,6 +1692,7 @@ impl Database {
         .map_err(Into::into)
     }
 
+    #[cfg(test)]
     async fn record_conversation_observation_with_snapshot_in_transaction(
         &self,
         transaction: &mut Transaction<'_, Any>,
@@ -1949,12 +1990,12 @@ impl Database {
                     RelationKind::Subagent
                 } else if same_turn {
                     RelationKind::Retry
-                } else if hints.compaction
-                    || (explicit_match && atom_hashes.len() * 2 < previous_hashes.len())
-                {
-                    RelationKind::Compacts
-                } else if direct_parent && branch_changed {
-                    RelationKind::Branch
+                } else if let Some(relation) = compaction_or_branch_relation(
+                    hints.compaction,
+                    direct_parent && branch_changed,
+                    explicit_match && atom_hashes.len() * 2 < previous_hashes.len(),
+                ) {
+                    relation
                 } else if direct_parent {
                     RelationKind::Continues
                 } else {
@@ -2610,15 +2651,11 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         ),
         None => None,
     };
-    crate::db::history_immutable_outbox::PreparedEventCapture::publish(
+    let (_, inserted) = crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
         transaction,
         pending_started,
-        unix_millis(),
-    )
-    .await?;
-    let inserted = crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-        transaction,
         prepared,
+        unix_millis(),
         unix_millis(),
     )
     .await?;
@@ -3385,7 +3422,7 @@ impl Database {
                 "conversation content transaction failed"
             );
             if rollback_confirmed && retryable_sqlstate.is_some() {
-                self.try_schedule_rolled_back_conversation_retry(request_id, lease_owner)
+                self.try_schedule_rolled_back_conversation_retry(request_id, lease_owner, &error)
                     .await;
             }
             return Err(error.into());
@@ -3861,6 +3898,27 @@ mod tests {
             .unwrap();
         assert_eq!(owned_nodes, expected_nodes);
         db.pool.close().await;
+    }
+
+    #[test]
+    fn explicit_branch_is_stable_across_empty_and_materialized_atoms() {
+        let previous_atoms = ["one", "two", "three", "four"];
+        for current_atoms in [vec![], vec!["summary"], previous_atoms.to_vec()] {
+            let inferred = current_atoms.len() * 2 < previous_atoms.len();
+            assert!(matches!(
+                compaction_or_branch_relation(false, true, inferred),
+                Some(RelationKind::Branch)
+            ));
+            assert!(matches!(
+                compaction_or_branch_relation(true, true, inferred),
+                Some(RelationKind::Compacts)
+            ));
+        }
+        assert!(matches!(
+            compaction_or_branch_relation(false, false, true),
+            Some(RelationKind::Compacts)
+        ));
+        assert!(compaction_or_branch_relation(false, false, false).is_none());
     }
 
     #[test]

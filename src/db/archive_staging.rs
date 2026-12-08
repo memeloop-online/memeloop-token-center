@@ -941,19 +941,53 @@ fn request_response_archive_pending(key: ArchiveStagingKey) -> bool {
         )
 }
 
-/// 既有 `conversation_projection_outbox.projected_at` 只作为会话正文归档的提交标记。
-/// 计量用量 projection 和终态 projection 的表与名称保持不动。
-async fn conversation_archive_committed(
+/// Only the existing durable coverage acknowledgement can release raw staging.
+/// A projected skip or an outstanding coverage publication is not that ACK.
+pub(super) async fn conversation_archive_committed(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
 ) -> Result<bool, AppError> {
-    let committed_at: Option<Option<i64>> = sqlx::query_scalar(
-        "SELECT projected_at FROM conversation_projection_outbox WHERE request_id = $1 LIMIT 1",
+    let row = sqlx::query(
+        "SELECT p.tenant_id, SUBSTR(p.semantic_snapshot_json,1,8192) AS semantic_snapshot_json, o.leaf_node_hash, p.projected_at FROM conversation_projection_outbox p
+         JOIN conversation_observations o ON o.request_id = p.request_id AND o.key_id = p.key_id
+         JOIN conversation_clusters c ON c.id = o.cluster_id AND c.tenant_id = p.tenant_id
+         WHERE p.request_id = $1 AND p.projected_at IS NOT NULL
+           AND p.statistics_outcome = 'session_body' AND LENGTH(p.semantic_snapshot_json) <= 8192
+           AND (p.lease_owner IS NULL OR p.lease_owner = 'semantic-raw-retire-v1')
+           AND o.leaf_node_hash IS NOT NULL AND LENGTH(o.leaf_node_hash) > 0 LIMIT 1",
     )
     .bind(request_id)
     .fetch_optional(&mut **transaction)
     .await?;
-    Ok(committed_at.flatten().is_some())
+    let Some(row) = row else { return Ok(false) };
+    let tenant: String = row.try_get("tenant_id")?;
+    let snapshot: Option<String> = row.try_get("semantic_snapshot_json")?;
+    let leaf: String = row.try_get("leaf_node_hash")?;
+    let projected_at: i64 = row.try_get("projected_at")?;
+    let Some(snapshot) =
+        snapshot.and_then(|snapshot| serde_json::from_str::<serde_json::Value>(&snapshot).ok())
+    else {
+        return Ok(false);
+    };
+    let publication = snapshot
+        .get("semantic_coverage_pending")
+        .cloned()
+        .and_then(|publication| {
+            serde_json::from_value::<crate::archive::SemanticPublication>(publication).ok()
+        });
+    // Only receipt-confirmation CAS writes this proof, bound to the immutable
+    // publication and the current authorized SQL observation. No object I/O.
+    Ok(publication.is_some_and(|publication| {
+        publication.format_version == 2
+            && publication.revision > 0
+            && publication.projection_version > 0
+            && Some(publication.tenant_id) == Uuid::parse_str(&tenant).ok()
+            && Some(publication.request_id) == Uuid::parse_str(request_id).ok()
+            && snapshot["semantic_coverage_ack"]["publication"]
+                == snapshot["semantic_coverage_pending"]
+            && snapshot["semantic_coverage_ack"]["leaf_node_hash"].as_str() == Some(leaf.as_str())
+            && snapshot["semantic_coverage_ack"]["projected_at"].as_i64() == Some(projected_at)
+    }))
 }
 
 /// 媒体对象在任一 CNPG part 仍保存其 locator 或 blake3 时继续保留。

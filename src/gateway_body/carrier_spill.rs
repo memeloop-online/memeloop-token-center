@@ -7,6 +7,8 @@ pub(super) struct CaptureSpill {
     archive: ArchiveStore,
     activity: Option<crate::api::proxy::persistence::ArchiveActivity>,
     runtime: tokio::runtime::Handle,
+    grouped_slots: bool,
+    attach_allowed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CaptureSpill {
@@ -14,6 +16,8 @@ impl CaptureSpill {
         attempt: PreparedSpill,
         persistence: &Arc<crate::api::proxy::persistence::Persistence>,
     ) -> Self {
+        let grouped_slots = !attempt.following.is_empty();
+        let attach_allowed = attempt.attach_allowed.clone();
         let activity = persistence.register_archive();
         let archive = attempt.archive.clone();
         Self {
@@ -21,6 +25,8 @@ impl CaptureSpill {
             archive,
             activity: Some(activity),
             runtime: tokio::runtime::Handle::current(),
+            grouped_slots,
+            attach_allowed,
         }
     }
 
@@ -30,16 +36,28 @@ impl CaptureSpill {
         result.map_err(|_| AppError::storage("carrier_spill_task_failed"))?
     }
 
+    pub(super) fn freeze_group_attachment(&self) {
+        if self.grouped_slots {
+            self.attach_allowed
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn writer_finished(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| task.is_finished())
+    }
+
     pub(super) fn handoff(mut self, source: Arc<BodyCarrier>) {
         let task = self.task.take().expect("one active spill");
         let activity = self.activity.take();
+        let archive = self.archive.clone();
         self.runtime.spawn(async move {
             let _activity = activity;
             match task.await {
                 Ok(Ok(completed)) => {
-                    if let Err(error) = source.apply_spill(completed) {
-                        observe_failure(&error);
-                    }
+                    source.release_published_ram();
+                    completed.finish_abandoned(&archive).await;
                 }
                 Ok(Err(error)) => observe_failure(&error),
                 Err(_) => observe_failure(&AppError::storage("carrier_spill_task_failed")),
@@ -61,11 +79,7 @@ impl Drop for CaptureSpill {
         self.runtime.spawn(async move {
             let _activity = activity;
             match task.await {
-                Ok(Ok(completed)) => {
-                    if let Err(error) = archive.release_carrier_object(&completed.owner).await {
-                        observe_failure(&error);
-                    }
-                }
+                Ok(Ok(completed)) => completed.finish_abandoned(&archive).await,
                 Ok(Err(error)) => observe_failure(&error),
                 Err(_) => observe_failure(&AppError::storage("carrier_spill_task_failed")),
             }
@@ -85,71 +99,140 @@ pub(super) fn observe_failure(error: &AppError) {
 // capture loop. The original bytes/credit and mutex generation survive I/O.
 pub(super) struct PreparedSpill {
     pub(super) archive: ArchiveStore,
-    pub(super) index: usize,
+    pub(super) slot: Arc<Mutex<Segment>>,
+    pub(super) owned_objects: Weak<Mutex<OwnedCarrierObjects>>,
     pub(super) bytes: Bytes,
+    pub(super) following: Vec<(Arc<Mutex<Segment>>, Bytes)>,
+    pub(super) attach_allowed: Arc<std::sync::atomic::AtomicBool>,
     pub(super) owner: CarrierObjectOwner,
     pub(super) locator: String,
-    pub(super) workspace: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
+    pub(super) transport: SpillTransport,
     pub(super) guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
+pub(super) enum SpillTransport {
+    SinglePut,
+    Multipart(Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>),
+}
+
+pub(super) fn needs_multipart(bytes: &Bytes) -> bool {
+    bytes.len() > crate::archive::ARCHIVE_MULTIPART_PART_BYTES
+}
+
 pub(super) struct CompletedSpill {
-    pub(super) index: usize,
-    pub(super) bytes: Bytes,
-    pub(super) owner: CarrierObjectOwner,
-    pub(super) staged: StagedArchiveObject,
-    pub(super) _guard: tokio::sync::OwnedMutexGuard<()>,
+    pub(super) bytes: usize,
+    abandoned_owner: Option<CarrierObjectOwner>,
+}
+
+impl CompletedSpill {
+    async fn finish_abandoned(self, archive: &ArchiveStore) {
+        if let Some(owner) = self.abandoned_owner
+            && let Err(error) = archive.release_carrier_object(&owner).await
+        {
+            observe_failure(&error);
+        }
+    }
 }
 
 impl PreparedSpill {
     pub(super) async fn execute(self) -> Result<CompletedSpill, AppError> {
         let Self {
             archive,
-            index,
+            slot,
+            owned_objects,
             bytes,
+            following,
+            attach_allowed,
             owner,
             locator,
-            workspace,
+            transport,
             guard,
         } = self;
         archive.begin_carrier_object(&owner).await?;
-        let staged = if bytes.len() <= crate::archive::ARCHIVE_MULTIPART_PART_BYTES {
-            // One owned segment already fits the existing multipart envelope.
-            // A single PUT retains these exact Bytes until its ACK; uncertain
-            // completion leaves RAM and the active receipt with this carrier.
-            let payload = Bytes::from_owner(WorkspaceWrite {
-                bytes: bytes.clone(),
-                _workspace: workspace.map(|guard| guard as Arc<dyn Send + Sync>),
-            });
-            archive.put(&locator, payload).await?;
-            StagedArchiveObject {
-                object_locator: locator,
-                size_bytes: bytes.len() as u64,
-                blake3_digest: blake3::hash(&bytes).to_hex().to_string(),
+        let length = bytes.len()
+            + following
+                .iter()
+                .map(|(_, bytes)| bytes.len())
+                .sum::<usize>();
+        let mut digest = blake3::Hasher::new();
+        digest.update(&bytes);
+        for (_, next) in &following {
+            digest.update(next);
+        }
+        let expected_digest = digest.finalize().to_hex().to_string();
+        let staged = match transport {
+            SpillTransport::SinglePut => {
+                // The transport clone keeps the original allocation and its
+                // source credit alive, even if the caller is cancelled.
+                let payload = std::iter::once(bytes.clone())
+                    .chain(following.iter().map(|(_, bytes)| bytes.clone()))
+                    .collect();
+                archive.put_payload(&locator, payload).await?;
+                StagedArchiveObject {
+                    object_locator: locator,
+                    size_bytes: length as u64,
+                    blake3_digest: expected_digest.clone(),
+                }
             }
-        } else {
-            let mut writer = archive.start_writer(&locator).await?;
-            if let Some(workspace) = workspace {
-                writer.retain_workspace(workspace);
+            SpillTransport::Multipart(workspace) => {
+                let mut writer = archive.start_writer(&locator).await?;
+                if let Some(workspace) = workspace {
+                    writer.retain_workspace(workspace);
+                }
+                if let Err(error) = writer.write(bytes.clone()).await {
+                    let _ = writer.abort().await;
+                    return Err(error);
+                }
+                writer.finish_staged().await?
             }
-            if let Err(error) = writer.write(bytes.clone()).await {
-                let _ = writer.abort().await;
-                return Err(error);
-            }
-            let staged = writer.finish_staged().await?;
-            staged
         };
-        if staged.size_bytes != bytes.len() as u64
-            || staged.blake3_digest != blake3::hash(&bytes).to_hex().as_str()
-        {
+        if staged.size_bytes != length as u64 || staged.blake3_digest != expected_digest {
             return Err(AppError::storage("carrier_stage_identity_mismatch"));
         }
+        let attached = if let Some(owned_objects) = owned_objects.upgrade() {
+            // BodyCarrier::drop takes this same ledger. Exactly one side
+            // keeps responsibility for releasing the confirmed object.
+            let mut owned_objects = owned_objects.lock().unwrap();
+            if !attach_allowed.load(std::sync::atomic::Ordering::Acquire) {
+                false
+            } else if let Some((_, settled)) = owned_objects
+                .iter_mut()
+                .find(|(candidate, _)| candidate == &owner)
+            {
+                let mut current = slot.lock().unwrap();
+                if !matches!(&*current, Segment::Ram(existing) if existing.as_ptr() == bytes.as_ptr() && existing.len() == bytes.len())
+                {
+                    return Err(AppError::storage("carrier_spill_generation_changed"));
+                }
+                // Only unexposed capture sources may group slots. The spill
+                // lock excludes all competing replacement owners throughout.
+                for (slot, expected) in &following {
+                    if !matches!(&*slot.lock().unwrap(), Segment::Ram(existing) if existing.as_ptr() == expected.as_ptr() && existing.len() == expected.len())
+                    {
+                        return Err(AppError::storage("carrier_spill_generation_changed"));
+                    }
+                }
+                *current = Segment::Object(staged);
+                for (slot, _) in &following {
+                    *slot.lock().unwrap() = Segment::Ram(Bytes::new());
+                }
+                *settled = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        // The writer, not its observer, returns the confirmed RAM credit.
+        // Old readers retain their own clone and naturally keep their lease.
+        drop(bytes);
+        drop(following);
+        drop(slot);
+        drop(guard);
         Ok(CompletedSpill {
-            index,
-            bytes,
-            owner,
-            staged,
-            _guard: guard,
+            bytes: length,
+            abandoned_owner: (!attached).then_some(owner),
         })
     }
 }

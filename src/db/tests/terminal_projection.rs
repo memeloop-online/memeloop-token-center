@@ -20,17 +20,7 @@ async fn fixture_originals(
     let archive = database.body_archive().unwrap();
     for (side, document) in [("request", Some(request)), ("response", response)] {
         if let Some(document) = document {
-            let object = archive
-                .put_tenant_content(
-                    tenant,
-                    bytes::Bytes::from(serde_json::to_vec(document).unwrap()),
-                )
-                .await
-                .unwrap();
-            archive
-                .publish_raw_capture(tenant, request_id, side, &object)
-                .await
-                .unwrap();
+            fixture_document(database, tenant, request_id, side, document).await;
         } else {
             archive
                 .publish_raw_capture_failure(tenant, request_id, side)
@@ -38,6 +28,28 @@ async fn fixture_originals(
                 .unwrap();
         }
     }
+}
+
+async fn fixture_document(
+    database: &Database,
+    tenant: Uuid,
+    request_id: Uuid,
+    side: &str,
+    document: &serde_json::Value,
+) -> crate::archive::CasArchiveObject {
+    let archive = database.body_archive().unwrap();
+    let object = archive
+        .put_tenant_content(
+            tenant,
+            bytes::Bytes::from(serde_json::to_vec(document).unwrap()),
+        )
+        .await
+        .unwrap();
+    archive
+        .publish_raw_capture(tenant, request_id, side, &object)
+        .await
+        .unwrap();
+    object
 }
 
 async fn prepare_fixture_request(database: &Database, tenant: Uuid, request_id: Uuid, owner: Uuid) {
@@ -72,9 +84,14 @@ async fn sqlite_deferred_session_body_retries_after_terminal_completion() {
     .await
     .unwrap();
     let database = &state.db;
-    let (key, reservation, request_id) = admitted(database, false).await;
     let request = serde_json::json!({"messages": [{"role": "user", "content": "retry this turn"}]});
-    fixture_originals(database, key.tenant_id, request_id, &request, None).await;
+    let (key, reservation, request_id) =
+        admitted_with_request(database, false, Some(&request), "").await;
+    state
+        .archive
+        .publish_raw_capture_failure(key.tenant_id, request_id, "response")
+        .await
+        .unwrap();
     let hints = ConversationHints::default();
     let mut input = finish(&key, &reservation, request_id);
     input.conversation = Some(ProxyConversationInput {
@@ -209,12 +226,21 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
     .await
     .unwrap();
     let database = &state.db;
-    let (key, parent_reservation, parent) = admitted(database, false).await;
+    let parent_body = serde_json::json!({"messages": [{"role": "user", "content": "one"}]});
+    let child_body = serde_json::json!({"messages": [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "hello"},
+        {"role": "user", "content": "three"}
+    ]});
+    let (key, parent_reservation, parent) =
+        admitted_with_request(database, false, Some(&parent_body), "").await;
     let price = database
         .upsert_model_price("deferred-order", "USD", Decimal::ONE, Decimal::ONE)
         .await
         .unwrap();
     let child = Uuid::now_v7();
+    let child_request =
+        fixture_document(database, key.tenant_id, child, "request", &child_body).await;
     let child_reservation = database
         .start_proxy_request(StartProxyRequest {
             request_id: child,
@@ -224,7 +250,7 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
             output_token_ceiling: 10,
             protocol: "openai",
             model: "deferred-order",
-            request_object: "gap://deferred-order/request",
+            request_object: &child_request.object_locator,
             upstream_account_id: None,
             model_route_id: None,
         })
@@ -234,22 +260,16 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
         session_id: Some("deferred-order".into()),
         ..Default::default()
     };
-    let parent_body = serde_json::json!({"messages": [{"role": "user", "content": "one"}]});
-    let child_body = serde_json::json!({"messages": [
-        {"role": "user", "content": "one"},
-        {"role": "assistant", "content": "hello"},
-        {"role": "user", "content": "three"}
-    ]});
     for (request_id, reservation, body) in [
         (child, &child_reservation, &child_body),
         (parent, &parent_reservation, &parent_body),
     ] {
         let response =
             serde_json::json!({"choices":[{"message":{"role":"assistant","content":"hello"}}]});
-        fixture_originals(database, key.tenant_id, request_id, body, Some(&response)).await;
+        let response_object =
+            fixture_document(database, key.tenant_id, request_id, "response", &response).await;
         let mut input = finish(&key, reservation, request_id);
-        input.response_object =
-            r#"inline-json:{"choices":[{"message":{"role":"assistant","content":"hello"}}]}"#;
+        input.response_object = &response_object.object_locator;
         input.conversation = Some(ProxyConversationInput {
             key: &key,
             request_json: body,
@@ -284,6 +304,38 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
                 .unwrap()
         );
     }
+    // A completed projection cannot be claimed/replayed into duplicate edges.
+    assert!(
+        database
+            .claim_conversation_projection_tasks(Uuid::now_v7(), 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for (request_id, body) in [(parent, &parent_body), (child, &child_body)] {
+        let archive = database.body_archive().unwrap();
+        for (side, expected) in [
+            ("request", body.clone()),
+            (
+                "response",
+                serde_json::json!({"choices":[{"message":{"role":"assistant","content":"hello"}}]}),
+            ),
+        ] {
+            let object = archive
+                .raw_capture_reference(key.tenant_id, request_id, side)
+                .await
+                .unwrap()
+                .unwrap();
+            let bytes = archive
+                .get_tenant_content(key.tenant_id, &object, object.size_bytes as usize)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                expected
+            );
+        }
+    }
     let edges: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT source.request_id, target.request_id, edge.relation_kind FROM conversation_edges edge JOIN conversation_observations source ON source.id = edge.from_observation_id JOIN conversation_observations target ON target.id = edge.to_observation_id",
     )
@@ -293,6 +345,56 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
     assert_eq!(
         edges,
         vec![(parent.to_string(), child.to_string(), "continues".into())]
+    );
+}
+
+#[tokio::test]
+async fn sqlite_mismatched_synthetic_locator_preserves_published_original() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = crate::AppState::initialize(crate::config::Config::for_test(format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("mismatched.db").display()
+    )))
+    .await
+    .unwrap();
+    let db = &state.db;
+    let (key, reservation, request_id) = admitted(db, false).await;
+    let request = serde_json::json!({"messages":[{"role":"user","content":"retained original"}]});
+    let response =
+        serde_json::json!({"choices":[{"message":{"role":"assistant","content":"hello"}}]});
+    fixture_originals(db, key.tenant_id, request_id, &request, Some(&response)).await;
+    let published = state
+        .archive
+        .raw_capture_reference(key.tenant_id, request_id, "response")
+        .await
+        .unwrap()
+        .unwrap();
+    let old_response =
+        r#"inline-json:{"choices":[{"message":{"role":"assistant","content":"hello"}}]}"#;
+    let mut input = finish(&key, &reservation, request_id);
+    input.response_object = old_response;
+    db.finish_proxy_request_deferred(input).await.unwrap();
+    // A published root is not permission to overwrite an unrelated legacy locator.
+    assert!(
+        !db.bind_raw_capture(key.tenant_id, request_id, "response", &published)
+            .await
+            .unwrap()
+    );
+    let locator: String =
+        sqlx::query_scalar("SELECT response_object FROM request_records WHERE id=$1")
+            .bind(request_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(locator, old_response);
+    let bytes = state
+        .archive
+        .get_tenant_content(key.tenant_id, &published, published.size_bytes as usize)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        response
     );
 }
 
@@ -359,11 +461,30 @@ async fn sqlite_session_body_rebuild_rewrites_only_two_locator_rows() {
             .record_conversation_observation(&key, request_id, &request, &hints, None)
             .await
             .unwrap();
+        // A complete rebuild source is published by its real request/side owner.
+        // Keep the missing/empty locator cases unchanged and ineligible.
+        let rebuildable =
+            !request_object.is_empty() && response_object.is_some_and(|value| !value.is_empty());
+        let (request_object, response_object) = if rebuildable {
+            let request_source =
+                fixture_document(database, key.tenant_id, request_id, "request", &request).await;
+            let response_source =
+                fixture_document(database, key.tenant_id, request_id, "response", &response).await;
+            (
+                request_source.object_locator,
+                Some(response_source.object_locator),
+            )
+        } else {
+            (
+                request_object.to_owned(),
+                response_object.map(str::to_owned),
+            )
+        };
         sqlx::query(
             "UPDATE request_records SET request_object = $1, response_object = $2 WHERE id = $3",
         )
-        .bind(request_object)
-        .bind(response_object)
+        .bind(&request_object)
+        .bind(&response_object)
         .bind(request_id.to_string())
         .execute(&database.pool)
         .await
@@ -371,7 +492,7 @@ async fn sqlite_session_body_rebuild_rewrites_only_two_locator_rows() {
         // Both old snapshot columns must be cleared before exposing a rebuild.
         sqlx::query("UPDATE conversation_projection_outbox SET projected_at = 1, statistics_outcome = 'applied', semantic_snapshot_json = '{}', semantic_payload_snapshot_json = '{}', lease_owner = NULL, lease_expires_at = NULL WHERE request_id = $1")
             .bind(request_id.to_string()).execute(&database.pool).await.unwrap();
-        if !request_object.is_empty() && response_object.is_some_and(|value| !value.is_empty()) {
+        if rebuildable {
             selected = Some((request_id, key.tenant_id, cluster));
         } else {
             excluded.push(request_id);
@@ -458,7 +579,32 @@ async fn sqlite_session_body_rebuild_rewrites_only_two_locator_rows() {
             .collect::<Vec<_>>(),
         ["system", "user", "assistant"]
     );
-    assert_eq!(dialogue[2].origin, "return");
+    // Shared atom bodies omit provenance; it belongs to the published instances.
+    let revision = state
+        .archive
+        .published_semantic_revision(tenant_id, request_id, &nodes.last().unwrap().node_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    let page = state
+        .archive
+        .read_semantic_view_page(tenant_id, request_id, revision, None)
+        .await
+        .unwrap();
+    assert!(page.previous.is_none());
+    assert_eq!(page.instances.len(), nodes.len());
+    assert_eq!(
+        page.instances
+            .iter()
+            .map(|instance| instance.origin.as_str())
+            .collect::<Vec<_>>(),
+        ["request", "request", "return"]
+    );
+    for (ordinal, (instance, node)) in page.instances.iter().zip(&nodes).enumerate() {
+        assert_eq!(instance.request_id, request_id);
+        assert_eq!(instance.ordinal, ordinal as u64);
+        assert_eq!(instance.node_hash, node.node_hash);
+    }
     assert_eq!(dialogue[2].parts[0]["text"], "answer");
     assert_eq!(database.reopen_session_body_rebuilds(32).await.unwrap(), 0);
     for excluded_id in excluded {
@@ -474,6 +620,15 @@ async fn sqlite_session_body_rebuild_rewrites_only_two_locator_rows() {
 async fn admitted(
     database: &Database,
     metered: bool,
+) -> (AuthenticatedKey, UsageReservation, Uuid) {
+    admitted_with_request(database, metered, None, "gap://terminal-projection/request").await
+}
+
+async fn admitted_with_request(
+    database: &Database,
+    metered: bool,
+    request: Option<&serde_json::Value>,
+    fallback_locator: &str,
 ) -> (AuthenticatedKey, UsageReservation, Uuid) {
     let unique = Uuid::now_v7().to_string();
     let pepper = b"terminal projection acceptance test pepper";
@@ -508,6 +663,11 @@ async fn admitted(
         .await
         .unwrap();
     let request_id = Uuid::now_v7();
+    let request_object = if let Some(request) = request {
+        Some(fixture_document(database, key.tenant_id, request_id, "request", request).await)
+    } else {
+        None
+    };
     let reservation = database
         .start_proxy_request(StartProxyRequest {
             request_id,
@@ -517,7 +677,9 @@ async fn admitted(
             output_token_ceiling: 10,
             protocol: "openai",
             model: &unique,
-            request_object: "gap://terminal-projection/request",
+            request_object: request_object
+                .as_ref()
+                .map_or(fallback_locator, |object| object.object_locator.as_str()),
             upstream_account_id: None,
             model_route_id: None,
         })
@@ -558,11 +720,49 @@ fn finish<'a>(
 }
 
 async fn assert_counts(database: &Database, request_id: Uuid, reservation_id: Uuid, facts: i64) {
-    let row = sqlx::query("SELECT (SELECT COUNT(*) FROM ledger_entries WHERE source = $1 AND kind = 'usage') AS ledger, (SELECT COUNT(*) FROM request_stats_facts WHERE request_id = $2) AS facts, (SELECT COUNT(*) FROM request_events WHERE request_id = $2 AND event_kind = 'projected') AS events")
-        .bind(reservation_id.to_string()).bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
+    assert_counts_for_event(database, request_id, reservation_id, facts, "projected").await;
+}
+
+async fn assert_counts_for_event(
+    database: &Database,
+    request_id: Uuid,
+    reservation_id: Uuid,
+    facts: i64,
+    event_kind: &str,
+) {
+    let row = sqlx::query("SELECT (SELECT COUNT(*) FROM ledger_entries WHERE source = $1 AND kind = 'usage') AS ledger, (SELECT COUNT(*) FROM request_stats_facts WHERE request_id = $2) AS facts, (SELECT COUNT(*) FROM request_events WHERE request_id = $2 AND event_kind = $3) AS events")
+        .bind(reservation_id.to_string()).bind(request_id.to_string()).bind(event_kind).fetch_one(&database.pool).await.unwrap();
     assert_eq!(row.get::<i64, _>("ledger"), 1);
     assert_eq!(row.get::<i64, _>("facts"), facts);
     assert_eq!(row.get::<i64, _>("events"), 1);
+}
+
+async fn projected_event_ids(database: &Database, request_id: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT event_id FROM request_events WHERE request_id = $1 AND event_kind = 'projected' ORDER BY event_id")
+        .bind(request_id.to_string()).fetch_all(&database.pool).await.unwrap()
+}
+
+async fn assert_semantic_event_increment(
+    database: &Database,
+    request_id: Uuid,
+    before: &[String],
+) -> Vec<String> {
+    let after = projected_event_ids(database, request_id).await;
+    assert!(before.iter().all(|id| after.contains(id)));
+    assert_eq!(after.iter().filter(|id| !before.contains(id)).count(), 1);
+    after
+}
+
+async fn assert_financial_counts(
+    database: &Database,
+    request_id: Uuid,
+    reservation_id: Uuid,
+    facts: i64,
+) {
+    let row = sqlx::query("SELECT (SELECT COUNT(*) FROM ledger_entries WHERE source = $1 AND kind = 'usage') AS ledger, (SELECT COUNT(*) FROM request_stats_facts WHERE request_id = $2) AS facts")
+        .bind(reservation_id.to_string()).bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
+    assert_eq!(row.get::<i64, _>("ledger"), 1);
+    assert_eq!(row.get::<i64, _>("facts"), facts);
 }
 
 async fn replay_after_source_deletion(database: &Database, metered: bool, account_first: bool) {
@@ -710,12 +910,16 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
             .await
             .unwrap()
     );
+    assert_counts(database, request_id, reservation.id, 1).await;
+    let terminal_events = projected_event_ids(database, request_id).await;
     assert!(
         database
             .project_claimed_conversation_projection_task(conversation_owner, request_id)
             .await
             .unwrap()
     );
+    let semantic_events =
+        assert_semantic_event_increment(database, request_id, &terminal_events).await;
     assert!(
         !database
             .project_claimed_conversation_projection_task(conversation_owner, request_id)
@@ -735,7 +939,11 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
             );
         }
     }
-    assert_counts(database, request_id, reservation.id, 1).await;
+    assert_financial_counts(database, request_id, reservation.id, 1).await;
+    assert_eq!(
+        projected_event_ids(database, request_id).await,
+        semantic_events
+    );
     let aggregate: i64 = sqlx::query_scalar(
         "SELECT CAST(SUM(requests) AS BIGINT) FROM request_daily_aggregates WHERE key_id = $1",
     )
@@ -1098,6 +1306,12 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
     let terminal = Database::connect_with_max(isolated.as_str(), 1)
         .await
         .unwrap();
+    for worker in [&legacy, &terminal] {
+        worker
+            .verify_startup_capabilities(crate::db::capability::CapabilityRole::Worker)
+            .await
+            .unwrap();
+    }
     let legacy_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&legacy.pool)
         .await
@@ -1215,7 +1429,44 @@ async fn terminal_projection_configuration_reaches_real_finalization_and_persist
                     .unwrap()
             );
         }
-        assert_counts(&database, request_id, reservation.id, 1).await;
+        let event_kind = if enabled { "projected" } else { "finished" };
+        // Initial completion and the independently owned account projection are
+        // separate checkpoints; both retain exactly-once assertions.
+        assert_counts_for_event(&database, request_id, reservation.id, 1, event_kind).await;
+        let owner = Uuid::now_v7();
+        let tasks = database
+            .claim_metered_usage_projection_tasks(owner, 32)
+            .await
+            .unwrap();
+        if enabled {
+            assert!(
+                tasks.is_empty(),
+                "terminal consumer already owns the account ACK"
+            );
+        } else {
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].reservation_id, reservation.id);
+            assert!(
+                database
+                    .project_claimed_metered_usage_projection_task(owner, reservation.id)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            !database
+                .project_claimed_metered_usage_projection_task(owner, reservation.id)
+                .await
+                .unwrap()
+        );
+        let receipt = sqlx::query("SELECT r.status, r.actual_micros, m.projected_at, a.settled_lifetime_micros FROM usage_reservations r JOIN metered_usage_projection_outbox m ON m.reservation_id = r.id JOIN account_usage_state a ON a.account_id = r.account_id WHERE r.id = $1")
+            .bind(reservation.id.to_string()).fetch_one(&database.pool).await.unwrap();
+        assert_eq!(receipt.get::<String, _>("status"), "settled");
+        let actual: i64 = receipt.get("actual_micros");
+        assert!(actual > 0);
+        assert!(receipt.get::<Option<i64>, _>("projected_at").is_some());
+        assert_eq!(receipt.get::<i64, _>("settled_lifetime_micros"), actual);
+        assert_counts_for_event(&database, request_id, reservation.id, 1, event_kind).await;
     }
 }
 
@@ -1271,19 +1522,9 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
-    let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let schema = format!("terminal_retention_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut isolated = url::Url::parse(&database_url).unwrap();
-    isolated
-        .query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
-    let database = Database::connect_with_max(isolated.as_str(), 8)
-        .await
-        .unwrap();
+    // The projection advisory lock is database-wide, regardless of search_path.
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
+    let database = Database::connect_with_max(isolated.url(), 8).await.unwrap();
     database.migrate().await.unwrap();
     let (key, reservation, request_id) = historical(&database).await;
     assert!(maintenance(&database, prune_sql()).await.is_err());
@@ -1346,14 +1587,22 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
         1
     );
     prepare_fixture_request(&database, key.tenant_id, request_id, conversation_owner).await;
+    let terminal_events = projected_event_ids(&database, request_id).await;
+    assert_eq!(terminal_events.len(), 1);
     assert!(
         database
             .project_claimed_conversation_projection_task(conversation_owner, request_id)
             .await
             .unwrap()
     );
+    let semantic_events =
+        assert_semantic_event_increment(&database, request_id, &terminal_events).await;
     maintenance(&database, prune_sql()).await.unwrap();
-    assert_counts(&database, request_id, reservation.id, 0).await;
+    assert_financial_counts(&database, request_id, reservation.id, 0).await;
+    assert_eq!(
+        projected_event_ids(&database, request_id).await,
+        semantic_events
+    );
     assert!(
         !database
             .project_claimed_terminal_projection_task(owner, request_id)
@@ -1434,11 +1683,8 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
         .unwrap();
         assert_eq!(lifetime, 10);
     }
-    database.pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    database.close().await;
+    isolated.cleanup().await;
 }
 
 #[tokio::test]

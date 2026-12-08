@@ -32,6 +32,6 @@ export function CopyButton({ value, label, fluent = false }: { value: string; la
     </Button> : <button type="button" className="secondary" aria-describedby={feedback ? feedbackId : undefined} onClick={() => void copy()}>
       {state === 'copied' ? t('common.copied') : label ?? t('common.copy')}
     </button>}
-    <span id={feedbackId} className="visually-hidden" role="status" aria-live="polite">{feedback}</span>
+    <span id={feedbackId} className={state === 'failed' ? 'field-hint error' : 'visually-hidden'} role="status" aria-live="polite">{feedback}</span>
   </span>;
 }

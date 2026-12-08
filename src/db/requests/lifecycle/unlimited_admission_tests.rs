@@ -265,9 +265,22 @@ async fn postgres_unlimited_admission_and_terminal_ignore_shared_financial_and_s
         );
     }
     let totals: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM ledger_entries WHERE kind = 'usage'), (SELECT CAST(SUM(cost_micros) AS BIGINT) FROM request_stats_facts), (SELECT COUNT(*) FROM request_events WHERE event_kind = 'finished'), (SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id = $1)"
-    ).bind(fixture.key.account_id.to_string()).fetch_one(&fixture.database.pool).await.unwrap();
+        "SELECT (SELECT COUNT(*) FROM ledger_entries WHERE kind = 'usage'), (SELECT CAST(SUM(cost_micros) AS BIGINT) FROM request_stats_facts), (SELECT COUNT(*) FROM request_events WHERE event_kind = 'projected' AND request_id IN ($2,$3)), (SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id = $1)"
+    ).bind(fixture.key.account_id.to_string()).bind(first_id.to_string()).bind(second_id.to_string()).fetch_one(&fixture.database.pool).await.unwrap();
     assert_eq!(totals, (2, 8, 2, 8));
+    for id in [first_id, second_id] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='projected'",
+        )
+        .bind(id.to_string())
+        .fetch_one(&fixture.database.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            count, 1,
+            "each terminal winner publishes one financial event"
+        );
+    }
     fixture.cleanup().await;
 }
 

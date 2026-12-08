@@ -7,21 +7,12 @@ pub(super) struct RequestOwnerLease {
 }
 
 impl RequestOwnerLease {
-    pub(super) async fn acquire(
+    pub(super) fn from_admission(
         database: Database,
         identity: ProxyRequestOwner,
+        started: tokio::time::Instant,
         lost: watch::Sender<bool>,
-    ) -> Result<Self, AppError> {
-        let started = tokio::time::Instant::now();
-        let acquired = tokio::time::timeout(
-            Duration::from_millis(REQUEST_OWNER_HEARTBEAT_MILLIS as u64),
-            database.acquire_proxy_request_owner(&identity),
-        )
-        .await;
-        if !matches!(acquired, Ok(Ok(true))) {
-            lost.send_replace(true);
-            return Err(AppError::internal("owner_acquire_1"));
-        }
+    ) -> Self {
         let task = tokio::spawn(async move {
             renew_owner_until_lost(started, lost, || async {
                 if database.renew_proxy_request_owner(&identity).await? {
@@ -34,7 +25,7 @@ impl RequestOwnerLease {
             })
             .await;
         });
-        Ok(Self { task })
+        Self { task }
     }
 }
 

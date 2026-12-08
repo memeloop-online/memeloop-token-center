@@ -112,7 +112,7 @@ async fn real_s3_small_spill_lost_ack_retains_source_and_routes_both_backends() 
         };
         let mut c = config(&legacy_proxy).await;
         if training {
-            c.training_s3 = Some(crate::config::TrainingS3Config {
+            c.archive_object_s3 = Some(crate::config::ArchiveObjectS3Config {
                 endpoint: proxy.endpoint().into(),
                 bucket: c.s3_bucket.clone().unwrap(),
                 region: "us-east-1".into(),
@@ -120,8 +120,7 @@ async fn real_s3_small_spill_lost_ack_retains_source_and_routes_both_backends() 
                 secret_key: c.s3_secret_key.clone().unwrap(),
                 allow_http: true,
             });
-            c.training_staging_writes = true;
-            c.training_cas_writes = true;
+            crate::archive::set_backend_defaults_for_test(&mut c, true, true);
         }
         let archive = ArchiveStore::from_config(&c).await.unwrap();
         let upload = Arc::new(crate::api::proxy::persistence::Persistence::default());
@@ -310,32 +309,40 @@ async fn real_s3_small_spill_compares_previous_multipart_at_same_distribution_an
 }
 
 #[tokio::test]
-async fn single_put_payload_keeps_workspace_until_last_sdk_clone_is_dropped() {
+async fn single_put_payload_keeps_source_credit_until_last_transport_clone_is_dropped() {
+    let archive = ArchiveStore::memory_for_test();
     let upload = Arc::new(crate::api::proxy::persistence::Persistence::default());
+    let (carrier, memory) = source(&archive, 4096, upload.clone(), key()).await;
     let workspace = upload
         .multipart_workspace(crate::api::proxy::persistence::WorkspaceRole::CarrierSpill)
         .await
         .unwrap();
-    let original = Bytes::from(vec![b'x'; 4096]);
-    let pointer = original.as_ptr();
-    let payload = Bytes::from_owner(WorkspaceWrite {
-        bytes: original.clone(),
-        _workspace: Some(workspace),
-    });
+    let attempt = carrier
+        .prepare_offload(Some(workspace))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        &attempt.transport,
+        spill::SpillTransport::SinglePut
+    ));
+    assert_eq!(upload.upload_workspace.snapshot().0, 0);
+    let pointer = attempt.bytes.as_ptr();
+    let transport_clone = attempt.bytes.clone();
     assert_eq!(
-        payload.as_ptr(),
+        transport_clone.as_ptr(),
         pointer,
         "payload must retain original allocation"
     );
-    let sdk_clone = payload.clone();
-    drop(payload);
+    drop(attempt);
+    drop(carrier);
     assert!(
-        upload.upload_workspace.snapshot().0 > 0,
-        "cancelled caller cannot release an SDK-owned envelope"
+        memory.snapshot().0 >= 4096,
+        "cancelled caller cannot release transport-owned source credit"
     );
-    drop(sdk_clone);
-    assert_eq!(upload.upload_workspace.snapshot().0, 0);
-    assert_eq!(original, Bytes::from(vec![b'x'; 4096]));
+    assert_eq!(transport_clone, Bytes::from(vec![b'x'; 4096]));
+    drop(transport_clone);
+    assert_eq!(memory.snapshot().0, 0);
 }
 
 /// Isolate HTTP range round-trip cost before changing the production reader.

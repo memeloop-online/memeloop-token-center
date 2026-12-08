@@ -29,6 +29,25 @@
     "serviceMonitor"
   ],
   "properties": {
+    "history": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "url", "database", "reader", "writer"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "url": { "type": "string" },
+        "database": { "type": "string" },
+        "reader": { "$ref": "#/definitions/historyCredential" },
+        "writer": { "$ref": "#/definitions/historyCredential" }
+      },
+      "allOf": [{
+        "if": { "properties": { "enabled": { "const": true } } },
+        "then": { "properties": {
+          "url": { "type": "string", "minLength": 1, "pattern": "^https?://(\\[[0-9A-Fa-f:.]+\\]|[^/@?#:\\s\\\\\\[\\]]+)(:[0-9]+)?(/[^?#\\s\\\\]*)?$" },
+          "database": { "type": "string", "minLength": 1 }
+        } }
+      }]
+    },
     "rustfs": {
       "type": "object",
       "additionalProperties": false,
@@ -195,7 +214,7 @@
         "maxHttp2ConcurrentStreams": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "proxyMemoryBudgetBytes": { "type": "integer", "minimum": 268435456 },
         "gatewayBodyReadConcurrency": { "type": "integer", "minimum": 1, "maximum": 8192 },
-        "responsesBodyMaxBytes": { "type": "integer", "minimum": 4194304, "maximum": 67108864 },
+        "responsesBodyMaxBytes": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
         "audioBodyMaxBytes": { "type": "integer", "minimum": 0 },
         "responsesBodyReadConcurrency": { "type": "integer", "minimum": 1, "maximum": 8 },
         "upstreamHealth": {
@@ -777,6 +796,16 @@
     }
   },
   "definitions": {
+    "historyCredential": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["existingSecret", "userKey", "passwordKey"],
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "userKey": { "type": "string" },
+        "passwordKey": { "type": "string" }
+      }
+    },
     "stringMap": {
       "type": "object",
       "additionalProperties": { "type": "string" }

@@ -327,3 +327,60 @@ test('shared page action contexts retain Fluent geometry, labels, keyboard focus
     await writeFile(`${artifacts}/measurements.json`, JSON.stringify(measurements, null, 2));
   } finally { await browser.close(); await server.close(); }
 });
+
+
+test('shared copy errors remain visibly readable and recover on retry for native and Fluent buttons', async context => {
+  if (!existsSync(chromium.executablePath())) {
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required for shared copy errors');
+    context.skip('Chromium required'); return;
+  }
+  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, plugins: [fixtureAssets()], logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  const browser = await chromium.launch({ headless: true });
+  type CopyFixtureWindow = Window & { copyFeedback?: { reject: boolean; writes: number } };
+  try {
+    for (const fluent of [false, true]) {
+      const page = await browser.newPage();
+      const errors: string[] = [];
+      page.on('pageerror', error => errors.push(error.message));
+      // Execute the accessor/async mock as browser-native JavaScript, without
+      // Node-side tsx function-name helpers in the serialized init script.
+      await page.addInitScript(`(() => {
+        localStorage.setItem('mtc-locale', 'en');
+        const state = { reject: true, writes: 0 };
+        window.copyFeedback = state;
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => {
+          state.writes++;
+          if (state.reject) throw new Error('Synthetic clipboard rejection');
+        } } });
+      })()`);
+      await page.route('**/*', async route => {
+        assert.equal(new URL(route.request().url()).origin, origin, 'copy error fixture remains local');
+        await route.continue();
+      });
+      await page.goto(`${origin}/e2e/fixtures/shared-controls.html?copy-feedback${fluent ? '&fluent' : ''}`);
+      await page.getByRole('button', { name: 'Copy identifier', exact: true }).click();
+      await page.waitForFunction(() => document.querySelector('[role="status"]')?.textContent === 'Request failed');
+      const failure = page.getByRole('status');
+      const readable = await failure.evaluate(element => {
+        const range = document.createRange(); range.selectNodeContents(element);
+        const text = range.getBoundingClientRect(); const bounds = element.getBoundingClientRect();
+        return bounds.width >= text.width && bounds.height >= text.height && getComputedStyle(element).clipPath === 'none';
+      });
+      assert.equal(readable, true, 'clipboard failure text is not clipped into the visually-hidden slot');
+      await page.evaluate(() => {
+        const state = (window as CopyFixtureWindow).copyFeedback;
+        if (!state) throw new Error('Synthetic clipboard state is missing');
+        state.reject = false;
+      });
+      await page.getByRole('button', { name: 'Copy identifier', exact: true }).click();
+      await page.getByRole('button', { name: 'Copied', exact: true }).waitFor();
+      assert.equal(await failure.textContent(), 'Copied');
+      assert.equal(await page.evaluate(() => (window as CopyFixtureWindow).copyFeedback?.writes), 2);
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
+  } finally { await browser.close(); await server.close(); }
+});

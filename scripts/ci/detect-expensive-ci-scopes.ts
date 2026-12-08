@@ -82,8 +82,8 @@ if (eventName === 'pull_request' && !forceFull && changes.length === 0) {
 
 // Fail closed: only presentation/documentation/deployment-only paths and
 // non-load test sources are known not to affect the optimized service binary
-// exercised by the memory gate. Memory/load harness inputs remain outside this
-// allowlist, so every unknown or newly introduced path runs acceptance.
+// used by release-input assembly. Memory/load harness inputs remain outside
+// this allowlist, so an unknown path still builds the same-run binary.
 const memorySafe = /^(?:docs\/|web\/|charts\/|openapi\/|tests\/(?!load(?:\/|$))|README\.md$|LICENSE$|\.gitignore$|compose\.yaml$)/;
 const fullCoverage = forceFull || (eventName === 'push' && !verifiedMergeMode);
 const memory = eventName === 'push' || fullCoverage || paths.some((path) => !memorySafe.test(path));
@@ -97,16 +97,29 @@ const memory = eventName === 'push' || fullCoverage || paths.some((path) => !mem
 // and CI-script changes remain full coverage.
 const presentationOnly = changes.length > 0
   && changes.every(({ paths }) => paths.every((path) => /^(?:docs|web)\//.test(path)));
-const memoryAcceptance = fullCoverage || (eventName === 'push' ? !presentationOnly : memory);
+// Ordinary PRs keep release-input assembly and short Rust checks. The long
+// harness remains mandatory for manual candidates and unverifiable checkouts.
+const memoryAcceptance = fullCoverage || (eventName === 'push' ? !presentationOnly : !merge && memory);
 const staticContractsOnly = changes.length > 0 && changes.every(({ paths }) => paths.every((path) => path.startsWith('tests/ops/')));
 const rust = fullCoverage || !(presentationOnly || staticContractsOnly);
 const web = fullCoverage || !staticContractsOnly;
+// These reviewed implementation leaves do not supply browser fixtures or API
+// shapes. Keep the Web job and real-service Cucumber coverage; only unchanged
+// presentation contracts may be omitted for a verified PR merge.
+const browserIndependentLeaves = new Set([
+  'src/api/proxy/lifecycle/cancellation.rs',
+  'src/db/requests/lifecycle/admission_lock_tests.rs',
+  'src/db/requests/pending_settlement.rs',
+]);
+const browserIndependentPr = eventName === 'pull_request' && merge !== undefined && changes.length > 0
+  && changes.every(({ paths }) => paths.every((path) => browserIndependentLeaves.has(path)));
+const browserContracts = web && !browserIndependentPr;
 const migration = fullCoverage || !(presentationOnly || staticContractsOnly);
 const pluginInstaller = fullCoverage || paths.some((path) => /^(?:\.cargo\/|\.dockerignore$|\.github\/workflows\/ci\.yml$|Cargo\.(?:toml|lock)$|Dockerfile\.plugin-installer(?:\.release)?$|packaging\/cosign\/|src\/|migrations\/|schemas\/|wit\/|vendor\/|tests\/ops\/plugin-installer-image-contract\.test\.ts$)/.test(path));
 
 appendFileSync(
   outputValue,
-  `rust=${String(rust)}\nweb=${String(web)}\nmigration=${String(migration)}\nmemory=${String(memory)}\nmemory_acceptance=${String(memoryAcceptance)}\nplugin_installer=${String(pluginInstaller)}\n`,
+  `rust=${String(rust)}\nweb=${String(web)}\nbrowser_contracts=${String(browserContracts)}\nmigration=${String(migration)}\nmemory=${String(memory)}\nmemory_acceptance=${String(memoryAcceptance)}\nplugin_installer=${String(pluginInstaller)}\n`,
   'utf8',
 );
-console.log(JSON.stringify({ event: eventName, comparison_base: merge?.base, force_full: forceFull, change_count: changes.length, presentation_only: presentationOnly, static_contracts_only: staticContractsOnly, rust, web, migration, memory, memory_acceptance: memoryAcceptance, plugin_installer: pluginInstaller }));
+console.log(JSON.stringify({ event: eventName, comparison_base: merge?.base, force_full: forceFull, change_count: changes.length, presentation_only: presentationOnly, static_contracts_only: staticContractsOnly, rust, web, browser_contracts: browserContracts, migration, memory, memory_acceptance: memoryAcceptance, plugin_installer: pluginInstaller }));

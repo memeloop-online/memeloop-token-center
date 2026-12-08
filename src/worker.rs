@@ -139,9 +139,11 @@ async fn refresh_oauth_batch(
         candidates = accounts.len(),
         "OAuth renewal phase"
     );
-    // A selection page is not an exchange budget. Reuse the existing auxiliary
-    // pool capacity with at most two owned account operations per worker.
-    let concurrency = state.config.database_aux_pool_max_connections.clamp(1, 2) as usize;
+    // Reuse the auxiliary pool budget, bounded by this selection page.
+    let concurrency = (state.config.database_aux_pool_max_connections as usize).min(accounts.len());
+    if concurrency == 0 {
+        return Ok(());
+    }
     let mut candidates = stream::iter(accounts)
         .map(|(account_id, generation)| async move {
             if *shutdown.borrow() {
@@ -245,6 +247,10 @@ pub async fn run_for_role_until_shutdown(
     shutdown: watch::Receiver<bool>,
     oauth_shutdown: watch::Receiver<bool>,
 ) {
+    if role == crate::config::RuntimeRole::ConversationProjector {
+        run_conversation_projector(state, shutdown).await;
+        return;
+    }
     let delivery = async {
         run_periodic(Duration::from_secs(1), shutdown.clone(), || {
             state.upstream_quota.oauth_rejections.flush(&state)
@@ -618,29 +624,12 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         "conversation_identity",
         PROJECTION_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
-            let (live_after, history_before) = identity_projection_cursor.lock().unwrap().clone();
-            tracing::debug!(target: "mtc_identity_projection", stage = "tick_start",
-                ?live_after, ?history_before, "conversation identity progress");
-            match state
-                .db
-                .project_declared_conversation_identity_pages(
-                    live_after.as_deref(),
-                    history_before.as_deref(),
-                    PROJECTION_BATCH_LIMIT,
-                )
-                .await
-            {
-                Ok(next) => {
-                    *identity_projection_cursor.lock().unwrap() = next;
-                    tracing::debug!(target: "mtc_identity_projection", stage = "cursor_committed",
-                        "conversation identity progress");
-                }
-                Err(error) => {
-                    tracing::debug!(target: "mtc_identity_projection", stage = "tick_failed",
-                        "conversation identity progress");
-                    tracing::error!(%error, "worker failed to publish declared conversation identities")
-                }
-            }
+            project_conversation_identity_page(
+                state,
+                &identity_projection_cursor,
+                PROJECTION_BATCH_LIMIT,
+            )
+            .await;
         }
     );
     // Recovery obligations have independent serial lanes: historical object IO
@@ -1226,14 +1215,104 @@ async fn supervise_roles_with_early_oauth_shutdown(
     assert!(!failed, "background worker role failed");
 }
 
+// Dedicated limits are deliberately fixed and separate from Worker defaults.
+const CONVERSATION_PROJECTOR_BATCH: i64 = 4;
+const CONVERSATION_PROJECTOR_PARALLELISM: i64 = 2;
+
+async fn project_conversation_identity_page(
+    state: &AppState,
+    cursor: &Mutex<(Option<String>, Option<String>)>,
+    limit: i64,
+) {
+    let (live_after, history_before) = cursor.lock().unwrap().clone();
+    tracing::debug!(target: "mtc_identity_projection", stage = "tick_start",
+                ?live_after, ?history_before, "conversation identity progress");
+    match state
+        .db
+        .project_declared_conversation_identity_pages(
+            live_after.as_deref(),
+            history_before.as_deref(),
+            limit,
+        )
+        .await
+    {
+        Ok(next) => {
+            *cursor.lock().unwrap() = next;
+            tracing::debug!(target: "mtc_identity_projection", stage = "cursor_committed",
+                        "conversation identity progress");
+        }
+        Err(error) => {
+            tracing::debug!(target: "mtc_identity_projection", stage = "tick_failed",
+                        "conversation identity progress");
+            tracing::error!(%error, "worker failed to publish declared conversation identities")
+        }
+    }
+}
+
+async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<bool>) {
+    let (role_stop, role_shutdown) = watch::channel(false);
+    let (oauth_stop, oauth_shutdown) = watch::channel(false);
+    let mut roles = JoinSet::new();
+    let projection_state = state.clone();
+    let projection_shutdown = role_shutdown.clone();
+    roles.spawn(async move {
+        let cursor = Mutex::new((None, None));
+        run_periodic(PROJECTION_INTERVAL, projection_shutdown, || async {
+            // Each SQL statement uses the dedicated connection deadline. Archive
+            // operations retain their existing individual I/O deadlines and lease
+            // heartbeats; elapsed wall time alone never cancels progressing work.
+            {
+                process_terminal_projection_batch_with_limit(&projection_state, Uuid::now_v7(), CONVERSATION_PROJECTOR_BATCH).await;
+                project_conversation_identity_page(&projection_state, &cursor, CONVERSATION_PROJECTOR_BATCH).await;
+                if let Err(error) = crate::session_response_worker::process_one(&projection_state).await {
+                    tracing::warn!(%error, "conversation projector response reading remains pending");
+                }
+            }
+        }).await;
+        "conversation_projector_identity"
+    });
+    roles.spawn(async move {
+        run_conversation_projection_with_limits(
+            &state,
+            role_shutdown,
+            CONVERSATION_PROJECTOR_PARALLELISM,
+            true,
+        )
+        .await;
+        "conversation_projection"
+    });
+    supervise_roles_with_early_oauth_shutdown(
+        roles,
+        OAuthRefreshRoles {
+            roles: JoinSet::new(),
+            stop: oauth_stop,
+            shutdown: oauth_shutdown,
+            grace: SHUTDOWN_GRACE,
+        },
+        role_stop,
+        shutdown,
+        SHUTDOWN_GRACE,
+        BlockingTasks::new(),
+    )
+    .await;
+}
+
 async fn process_terminal_projection_batch(state: &AppState, lease_owner: Uuid) {
+    process_terminal_projection_batch_with_limit(state, lease_owner, PROJECTION_BATCH_LIMIT).await;
+}
+
+async fn process_terminal_projection_batch_with_limit(
+    state: &AppState,
+    lease_owner: Uuid,
+    limit: i64,
+) {
     let batch_started = std::time::Instant::now();
     let mut batch = crate::db::TerminalProjectionBatchTimings::default();
     let started = std::time::Instant::now();
     tracing::debug!(%lease_owner, stage = "claim_start", "terminal projection stage");
     let tasks = match state
         .db
-        .claim_terminal_projection_tasks(lease_owner, PROJECTION_BATCH_LIMIT)
+        .claim_terminal_projection_tasks(lease_owner, limit)
         .await
     {
         Ok(tasks) => tasks,
@@ -1337,7 +1416,16 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
     );
 }
 
-async fn run_conversation_projection(state: &AppState, mut shutdown: watch::Receiver<bool>) {
+async fn run_conversation_projection(state: &AppState, shutdown: watch::Receiver<bool>) {
+    run_conversation_projection_with_limits(state, shutdown, PROJECTION_BATCH_LIMIT, false).await;
+}
+
+async fn run_conversation_projection_with_limits(
+    state: &AppState,
+    mut shutdown: watch::Receiver<bool>,
+    parallelism: i64,
+    refill_on_tick_only: bool,
+) {
     let mut running = JoinSet::new();
     let mut claim_turn = 0usize;
     let mut ticks = tokio::time::interval(PROJECTION_INTERVAL);
@@ -1352,10 +1440,13 @@ async fn run_conversation_projection(state: &AppState, mut shutdown: watch::Rece
             }
             Some(result) = running.join_next(), if !running.is_empty() => {
                 if let Err(error) = result { tracing::error!(%error, "conversation archive task stopped"); }
+                // Dedicated consumers refill only on a clock tick. Broad Worker
+                // keeps its existing completion-driven throughput.
+                if refill_on_tick_only { continue; }
             }
             _ = ticks.tick() => {}
         }
-        let available = PROJECTION_BATCH_LIMIT - running.len() as i64;
+        let available = parallelism - running.len() as i64;
         if available == 0 {
             continue;
         }
@@ -1370,7 +1461,8 @@ async fn run_conversation_projection(state: &AppState, mut shutdown: watch::Rece
                 for task in tasks {
                     let state = state.clone();
                     running.spawn(async move {
-                    match archive_session_body(&state, owner, task.request_id).await {
+                    let result = archive_session_body(&state, owner, task.request_id).await;
+                    match result {
                         Ok(true) => state.metrics.observe_background_projection(BackgroundProjectionKind::Conversation, true),
                         Ok(false) => {},
                         Err(error) => {
@@ -1423,8 +1515,29 @@ async fn archive_session_body_with_lease(
     {
         return Ok(false);
     }
-    let archive =
-        archive_session_body_with_result(state, lease_owner, request_id, report_deferred_error);
+    let archive = Box::pin(archive_session_body_with_result(
+        state,
+        lease_owner,
+        request_id,
+        report_deferred_error,
+    ));
+    drive_archive_with_heartbeat(lease_owner, request_id, archive, || {
+        state.db.renew_session_body_archive(lease_owner, request_id)
+    })
+    .await
+}
+
+async fn drive_archive_with_heartbeat<A, R, F>(
+    lease_owner: Uuid,
+    request_id: Uuid,
+    archive: A,
+    mut renew: F,
+) -> Result<bool, AppError>
+where
+    A: std::future::Future<Output = Result<bool, AppError>>,
+    R: std::future::Future<Output = Result<bool, AppError>>,
+    F: FnMut() -> R,
+{
     tokio::pin!(archive);
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.tick().await;
@@ -1433,7 +1546,18 @@ async fn archive_session_body_with_lease(
             biased;
             result = &mut archive => return result,
             _ = heartbeat.tick() => {
-                if !state.db.renew_session_body_archive(lease_owner, request_id).await? { return Ok(false); }
+                // The archive may hold the write lock needed by its renewal.
+                // Keep polling it while renewal waits, so it can commit and
+                // release that lock rather than waiting on itself until busy.
+                tracing::debug!(%request_id, %lease_owner, stage = "archive_heartbeat_renew_start", "conversation projection stage");
+                tokio::select! {
+                    biased;
+                    result = &mut archive => return result,
+                    renewed = renew() => {
+                        tracing::debug!(%request_id, %lease_owner, succeeded = renewed.is_ok(), stage = "archive_heartbeat_renew_done", "conversation projection stage");
+                        if !renewed? { return Ok(false); }
+                    }
+                }
             }
         }
     }
@@ -1553,7 +1677,8 @@ async fn archive_session_body_with_result(
     tracing::debug!(%request_id, %lease_owner, stage = "source_stream_start", "conversation projection stage");
     let prepared = state
         .archive
-        .prepare_session_body_streamed(
+        .prepare_session_body_streamed_with_database(
+            Some(state.db.clone()),
             tenant_id,
             request_id,
             hints,
@@ -1644,14 +1769,12 @@ async fn archive_session_body_with_result(
             .archive
             .raw_capture_reference(tenant_id, request_id, side)
             .await?
-        {
-            if !state
+            && !state
                 .db
                 .bind_raw_capture_for_projection(tenant_id, request_id, side, &object, lease_owner)
                 .await?
-            {
-                return Ok(false);
-            }
+        {
+            return Ok(false);
         }
     }
     let crate::archive::PreparedSessionBody {
@@ -1755,6 +1878,101 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn sqlite_archive_commits_while_heartbeat_renewal_is_pending() {
+        use std::{future::Future, sync::Arc};
+
+        let directory = tempfile::tempdir().unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect(&format!(
+                "sqlite://{}?mode=rwc",
+                directory.path().join("heartbeat.db").display()
+            ))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE lease (owner TEXT PRIMARY KEY, archived INTEGER NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let owner = Uuid::now_v7();
+        sqlx::query("INSERT INTO lease VALUES (?, 0)")
+            .bind(owner.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Check out the renewal connection before taking the archive write lock.
+        // Its UPDATE must not report pool acquisition as SQL Pending.
+        let renewal_connection = pool.acquire().await.unwrap();
+        let mut transaction = pool.begin().await.unwrap();
+        assert_eq!(pool.size(), 2);
+        assert_eq!(pool.num_idle(), 0);
+        // Hold the same real SQLite write lock needed by the heartbeat UPDATE.
+        sqlx::query("UPDATE lease SET archived = 1 WHERE owner = ?")
+            .bind(owner.to_string())
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        let pending = Arc::new(tokio::sync::Notify::new());
+        let archive_pending = pending.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let archive = async move {
+            started.send(()).unwrap();
+            archive_pending.notified().await;
+            transaction.commit().await?;
+            eprintln!("archive heartbeat contract: renewal_pending -> archive_committed");
+            Ok(true)
+        };
+        let mut renewal_connection = Some(renewal_connection);
+        let renew_pending = pending.clone();
+        tokio::time::pause();
+        let task = tokio::spawn(drive_archive_with_heartbeat(
+            owner,
+            Uuid::now_v7(),
+            archive,
+            move || {
+                let mut connection = renewal_connection
+                    .take()
+                    .expect("archive completes during its first pending heartbeat");
+                let pending = renew_pending.clone();
+                async move {
+                    let renewal =
+                        sqlx::query("UPDATE lease SET archived = archived WHERE owner = ?")
+                            .bind(owner.to_string())
+                            .execute(&mut *connection);
+                    tokio::pin!(renewal);
+                    std::future::poll_fn(|cx| {
+                        let result = renewal.as_mut().poll(cx);
+                        if result.is_pending() {
+                            // This notification is emitted only after polling the actual SQL.
+                            pending.notify_one();
+                        }
+                        result
+                    })
+                    .await?;
+                    Ok(true)
+                }
+            },
+        ));
+        ready.await.unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("archive must progress while its heartbeat waits")
+                .unwrap()
+                .unwrap()
+        );
+        let archived: i64 = sqlx::query_scalar("SELECT archived FROM lease WHERE owner = ?")
+            .bind(owner.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(archived, 1);
+        pool.close().await;
+    }
 
     #[tokio::test]
     async fn oauth_worker_keeps_durable_refresh_and_continues_after_stalled_price_followup() {

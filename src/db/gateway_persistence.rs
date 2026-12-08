@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -7,6 +8,7 @@ use std::{
 };
 
 use super::request_pool::RequestPool as AnyPool;
+use crate::gateway_body::request_spool::source_retry_delay;
 #[cfg(test)]
 use bytes::Bytes;
 use sqlx::{Row, any::AnyPoolOptions};
@@ -26,6 +28,8 @@ const BYTE_LIMIT: usize = 32 * 1024 * 1024;
 const JOB_TIMEOUT: Duration = Duration::from_secs(2);
 
 tokio::task_local! {
+    // Set only by a failed SQLite BEGIN, never by statements or COMMIT.
+    static SOURCE_BEGIN_BUSY: Cell<bool>;
     static ARCHIVE_DEADLINE: (Arc<GatewayPersistence>, tokio::time::Instant);
 }
 
@@ -43,6 +47,7 @@ tokio::task_local! {
 pub(super) struct GatewayPersistence {
     pub(super) pool: AnyPool,
     slots: Arc<Semaphore>,
+    source_shutdown: tokio::sync::watch::Sender<bool>,
     bytes: Arc<Semaphore>,
     #[cfg(test)]
     writer: Arc<Semaphore>,
@@ -50,6 +55,7 @@ pub(super) struct GatewayPersistence {
     capacity: AtomicU64,
     failed: AtomicU64,
     retention_limit: AtomicU64,
+    source_begin_retries: AtomicU64,
     #[cfg(test)]
     busy_retries: AtomicU64,
     #[cfg(test)]
@@ -110,6 +116,7 @@ impl GatewayPersistence {
         Ok(Self {
             pool,
             slots: Arc::new(Semaphore::new(TASK_LIMIT)),
+            source_shutdown: tokio::sync::watch::channel(false).0,
             bytes: Arc::new(Semaphore::new(BYTE_LIMIT)),
             #[cfg(test)]
             writer: Arc::new(Semaphore::new(1)),
@@ -117,6 +124,7 @@ impl GatewayPersistence {
             capacity: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             retention_limit: AtomicU64::new(0),
+            source_begin_retries: AtomicU64::new(0),
             #[cfg(test)]
             busy_retries: AtomicU64::new(0),
             #[cfg(test)]
@@ -195,12 +203,8 @@ impl Database {
         {
             return Err(AppError::internal("gateway_request_source_identity"));
         }
-        let reservation = self
-            .start_proxy_forwarding_request_with_output_limit(
-                input,
-                upstream_model,
-                output_token_limit,
-            )
+        let started = self
+            .start_proxy_forwarding_admission(input, upstream_model, output_token_limit, true)
             .await?;
         self.gateway_persistence
             .accepted
@@ -208,7 +212,7 @@ impl Database {
         let identity = ArchiveSpoolIdentity {
             request_id,
             tenant_id,
-            reservation_id: reservation.id,
+            reservation_id: started.reservation.id,
         };
         source.retain_for_archive(self.clone(), identity);
         #[cfg(test)]
@@ -227,11 +231,12 @@ impl Database {
             .await;
         }
         Ok(StartedProxyRequest {
-            reservation,
             archive_admission: RequestArchiveAdmission::Queued,
+            ..started
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn complete_request_source(
         &self,
         identity: ArchiveSpoolIdentity,
@@ -244,33 +249,56 @@ impl Database {
             let (_, settlement) = self
                 .publish_request_source(identity, locator, length, digest)
                 .await;
-            self.complete_uploaded_request_source(identity, locator, length, digest, settlement)
-                .await;
+            let Some(settlement) = settlement else { return };
+            self.finish_request_source_metadata(
+                identity,
+                locator,
+                length,
+                digest,
+                Some(settlement),
+                self.request_source_completion().await,
+            )
+            .await;
             return;
         }
-        self.complete_request_source_state(identity, locator, length, digest, success, false)
-            .await;
+        self.finish_request_source_metadata(
+            identity,
+            locator,
+            length,
+            digest,
+            None,
+            self.request_source_completion().await,
+        )
+        .await;
     }
 
     /// A successful object-store Put is independent of the staging write lease.
     /// Recover its metadata without granting a fenced writer a new write lease.
-    pub(crate) async fn complete_uploaded_request_source(
+    pub(crate) async fn finish_request_source_metadata(
         &self,
         identity: ArchiveSpoolIdentity,
         locator: &str,
         length: usize,
         digest: [u8; 32],
-        settlement: crate::archive::RawPublicationSettlement,
+        settlement: Option<crate::archive::RawPublicationSettlement>,
+        permit: OwnedSemaphorePermit,
     ) {
         if matches!(
             settlement,
-            crate::archive::RawPublicationSettlement::Retired { .. }
+            Some(crate::archive::RawPublicationSettlement::Retired { .. })
         ) {
-            self.complete_retired_request_source(identity, locator, length, digest)
+            self.complete_retired_request_source(identity, locator, length, digest, permit)
                 .await;
         } else {
-            self.complete_request_source_state(identity, locator, length, digest, true, true)
-                .await;
+            self.complete_request_source_state(
+                identity,
+                locator,
+                length,
+                digest,
+                settlement.is_some(),
+                permit,
+            )
+            .await;
         }
     }
 
@@ -282,10 +310,12 @@ impl Database {
         locator: &str,
         length: usize,
         digest: [u8; 32],
+        mut permit: OwnedSemaphorePermit,
     ) {
         let mut database = self.clone();
         database.pool = self.gateway_persistence.pool.clone();
         database.pool_role = "gateway_archive";
+        let mut failures = 0;
         loop {
             match database
                 .retire_request_source_metadata(identity, locator, length, digest)
@@ -293,8 +323,11 @@ impl Database {
             {
                 Ok(_) => return,
                 Err(error) => {
+                    drop(permit);
                     tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "retired source metadata retained for retry");
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures))
+                        .await;
+                    permit = self.request_source_completion().await;
                 }
             }
         }
@@ -365,17 +398,20 @@ impl Database {
         length: usize,
         digest: [u8; 32],
         success: bool,
-        recovery: bool,
+        mut permit: OwnedSemaphorePermit,
     ) {
+        let mut failures = 0;
         loop {
             if self
-                .persist_request_source(identity, locator, length, digest, Some(success), recovery)
+                .persist_request_source(identity, locator, length, digest, Some(success), success)
                 .await
                 .is_some()
             {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(permit);
+            tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
+            permit = self.request_source_completion().await;
         }
     }
 
@@ -399,9 +435,11 @@ impl Database {
         digest: [u8; 32],
     ) -> (
         crate::archive::CasArchiveObject,
-        crate::archive::RawPublicationSettlement,
+        Option<crate::archive::RawPublicationSettlement>,
     ) {
+        let mut failures = 0;
         loop {
+            let mut verified = None;
             let persisted: Result<_, AppError> = async {
                 let archive = self.body_archive()?;
                 let expected_digest = blake3::Hash::from_bytes(digest).to_hex().to_string();
@@ -422,6 +460,7 @@ impl Database {
                     archive
                         .verify_tenant_content(identity.tenant_id, &existing)
                         .await?;
+                    verified = Some(existing.clone());
                     // Verification may race retirement. Resolve the typed
                     // outcome again instead of fabricating a Published ACK.
                     let settlement = archive.settle_raw_capture(identity.tenant_id, identity.request_id, "request", &existing).await?;
@@ -435,6 +474,7 @@ impl Database {
                 let object = archive
                     .promote_staged_text_to_cas(identity.tenant_id, &staged)
                     .await?;
+                verified = Some(object.clone());
                 let settlement = archive
                     .settle_raw_capture(
                         identity.tenant_id,
@@ -450,10 +490,17 @@ impl Database {
             }
             .await;
             if let Ok(publication) = persisted {
-                return publication;
+                return (publication.0, Some(publication.1));
             }
-            tracing::warn!(request_id = %identity.request_id, "request object publication retained for retry");
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Ok(object) = self
+                .try_hand_off_source(identity, locator, length, digest, verified.as_ref())
+                .await
+            {
+                return (object, None);
+            }
+            let delay = source_retry_delay(identity.request_id, &mut failures);
+            tracing::warn!(request_id = %identity.request_id, failures, retry_ms = delay.as_millis() as u64, "request object publication retained for retry");
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -465,6 +512,7 @@ impl Database {
         digest: [u8; 32],
         mut outcome: tokio::sync::watch::Receiver<Option<bool>>,
     ) -> Option<bool> {
+        let mut failures = 0;
         loop {
             if let Some(success) = *outcome.borrow_and_update() {
                 return Some(success);
@@ -483,10 +531,13 @@ impl Database {
             };
             let delay = match persisted {
                 Some(false) => return None,
-                Some(true) => Duration::from_millis(
-                    crate::archive_staging::ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS as u64,
-                ),
-                None => Duration::from_millis(250),
+                Some(true) => {
+                    failures = 0;
+                    Duration::from_millis(
+                        crate::archive_staging::ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS as u64,
+                    )
+                }
+                None => source_retry_delay(identity.request_id, &mut failures),
             };
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
@@ -524,16 +575,30 @@ impl Database {
         // seconds (including time queued for a connection): that
         // discards useful progress and races rollback/COMMIT acknowledgements.
         // The task-local deadline only bounds SQLite's busy-BEGIN retry.
-        let result = ARCHIVE_DEADLINE
-            .scope(
-                (self.gateway_persistence.clone(), deadline),
-                database.record_request_source_state(
-                    identity, locator, length, digest, success, recovery,
-                ),
-            )
+        let (result, begin_busy) = SOURCE_BEGIN_BUSY
+            .scope(Cell::new(false), async {
+                let result = ARCHIVE_DEADLINE
+                    .scope(
+                        (self.gateway_persistence.clone(), deadline),
+                        database.record_request_source_state(
+                            identity, locator, length, digest, success, recovery,
+                        ),
+                    )
+                    .await;
+                (result, SOURCE_BEGIN_BUSY.with(Cell::get))
+            })
             .await;
         match result {
             Ok(owned) => Some(owned),
+            Err(_) if begin_busy => {
+                // No transaction was obtained: the existing outer loop owns
+                // backoff, with no connection or admission slot held here.
+                self.gateway_persistence
+                    .source_begin_retries
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(request_id = %identity.request_id, "request source metadata BEGIN busy; retained for retry");
+                None
+            }
             Err(error) => {
                 self.gateway_persistence
                     .failed
@@ -561,6 +626,84 @@ impl Database {
             .expect("gateway persistence admission remains open during shutdown");
     }
 
+    pub(crate) fn begin_source_shutdown(&self) {
+        self.gateway_persistence.source_shutdown.send_replace(true);
+    }
+
+    pub(crate) fn is_source_shutdown_requested(&self) -> bool {
+        *self.gateway_persistence.source_shutdown.borrow()
+    }
+
+    pub(crate) async fn source_shutdown_requested(&self) {
+        let mut signal = self.gateway_persistence.source_shutdown.subscribe();
+        let _ = signal.wait_for(|stopping| *stopping).await;
+    }
+
+    pub(crate) async fn hand_off_source_on_shutdown(
+        &self,
+        identity: ArchiveSpoolIdentity,
+        locator: &str,
+        length: usize,
+        digest: [u8; 32],
+        verified: Option<&crate::archive::CasArchiveObject>,
+    ) -> crate::archive::CasArchiveObject {
+        let mut failures = 0;
+        loop {
+            let attempt = self
+                .try_hand_off_source(identity, locator, length, digest, verified)
+                .await;
+            match attempt {
+                Ok(object) => return object,
+                Err(error) => {
+                    tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "shutdown retains request original pending durable recovery ACK")
+                }
+            }
+            tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
+        }
+    }
+
+    async fn try_hand_off_source(
+        &self,
+        identity: ArchiveSpoolIdentity,
+        locator: &str,
+        length: usize,
+        digest: [u8; 32],
+        verified: Option<&crate::archive::CasArchiveObject>,
+    ) -> Result<crate::archive::CasArchiveObject, AppError> {
+        let archive = self.body_archive()?;
+        let staged = crate::archive::StagedArchiveObject {
+            object_locator: locator.to_owned(),
+            size_bytes: length as u64,
+            blake3_digest: blake3::Hash::from_bytes(digest).to_hex().to_string(),
+        };
+        let object = match verified {
+            Some(object)
+                if object.size_bytes == staged.size_bytes
+                    && object.blake3_digest == staged.blake3_digest =>
+            {
+                object.clone()
+            }
+            _ => {
+                archive
+                    .promote_staged_text_to_cas(identity.tenant_id, &staged)
+                    .await?
+            }
+        };
+        archive
+            .acknowledge_source_receipt(&crate::archive::request_source_recovery::SourceReceipt {
+                version: 1,
+                tenant_id: identity.tenant_id,
+                request_id: identity.request_id,
+                reservation_id: identity.reservation_id,
+                staged_locator: locator.to_owned(),
+                object: object.clone(),
+                cleanup_attempt: None,
+                response: None,
+            })
+            .await?;
+        Ok::<_, AppError>(object)
+    }
+
     pub(crate) async fn request_source_completion(&self) -> OwnedSemaphorePermit {
         self.gateway_persistence
             .slots
@@ -568,57 +711,6 @@ impl Database {
             .acquire_owned()
             .await
             .expect("gateway source completion semaphore stays open")
-    }
-
-    pub(crate) fn schedule_request_source_completion(
-        &self,
-        identity: ArchiveSpoolIdentity,
-        locator: String,
-        length: usize,
-        digest: [u8; 32],
-        success: bool,
-    ) {
-        let database = self.clone();
-        tokio::spawn(async move {
-            let settlement = if success {
-                Some(
-                    database
-                        .publish_request_source(identity, &locator, length, digest)
-                        .await
-                        .1,
-                )
-            } else {
-                None
-            };
-            let permit = if matches!(
-                settlement.as_ref(),
-                Some(crate::archive::RawPublicationSettlement::Retired { .. })
-            ) {
-                Some(database.request_source_completion().await)
-            } else {
-                database.try_request_source_completion()
-            };
-            let Some(_permit) = permit else {
-                // Published raw roots are independently discoverable. A retired
-                // source instead keeps this background completion responsibility.
-                return;
-            };
-            if success {
-                database
-                    .complete_uploaded_request_source(
-                        identity,
-                        &locator,
-                        length,
-                        digest,
-                        settlement.expect("successful source has a publication outcome"),
-                    )
-                    .await;
-            } else {
-                database
-                    .complete_request_source(identity, &locator, length, digest, false)
-                    .await;
-            }
-        });
     }
 
     pub(crate) async fn record_request_source(
@@ -631,6 +723,82 @@ impl Database {
     ) -> Result<(), AppError> {
         self.record_request_source_state(identity, locator, length, digest, Some(success), true)
             .await?;
+        Ok(())
+    }
+
+    /// One cancellable recovery attempt, never a sleeping retry loop. A
+    /// conflicting canonical root leaves both exact originals untouched.
+    pub(crate) async fn replay_source_receipt(&self, key: &str) -> Result<(), AppError> {
+        let archive = self.body_archive()?;
+        let receipt = archive.read_source_recovery(key).await?;
+        // Verified immutable bytes let the replay worker retire only its private scratch.
+        if let Some(owner) = receipt.cleanup_owner()? {
+            archive.release_carrier_object(&owner).await?;
+        }
+        if let Some(target) = receipt.response {
+            let id = ArchiveSpoolIdentity {
+                request_id: receipt.request_id,
+                tenant_id: receipt.tenant_id,
+                reservation_id: receipt.reservation_id,
+            };
+            target.publish(archive, id, &receipt.object).await?;
+            // The canonical root feeds the existing relational projection;
+            // discarded attempts own their exact attempt root and no SQL row.
+            return archive.clear_source_recovery(&receipt).await;
+        }
+        // Source CAS integrity is already verified. Retire only the private
+        // scratch copy, even when canonical settlement below stays in conflict.
+        let identity = ArchiveSpoolIdentity {
+            request_id: receipt.request_id,
+            tenant_id: receipt.tenant_id,
+            reservation_id: receipt.reservation_id,
+        };
+        let length = usize::try_from(receipt.object.size_bytes)
+            .map_err(|_| AppError::storage("request_source_recovery_length"))?;
+        let digest = *blake3::Hash::from_hex(&receipt.object.blake3_digest)
+            .map_err(|_| AppError::storage("request_source_recovery_digest"))?
+            .as_bytes();
+        let settlement = archive
+            .settle_raw_capture(
+                identity.tenant_id,
+                identity.request_id,
+                "request",
+                &receipt.object,
+            )
+            .await?;
+        let Some(_permit) = self.try_request_source_completion() else {
+            return Ok(());
+        };
+        let mut database = self.clone();
+        database.pool = self.gateway_persistence.pool.clone();
+        database.pool_role = "gateway_archive";
+        let completed = match settlement {
+            crate::archive::RawPublicationSettlement::Published => {
+                database
+                    .record_request_source_state(
+                        identity,
+                        &receipt.staged_locator,
+                        length,
+                        digest,
+                        Some(true),
+                        true,
+                    )
+                    .await?
+            }
+            crate::archive::RawPublicationSettlement::Retired { .. } => {
+                database
+                    .retire_request_source_metadata(
+                        identity,
+                        &receipt.staged_locator,
+                        length,
+                        digest,
+                    )
+                    .await?
+            }
+        };
+        if completed {
+            archive.clear_source_recovery(&receipt).await?;
+        }
         Ok(())
     }
 
@@ -656,24 +824,48 @@ impl Database {
             .filter(|key| key.owner.id() == identity.request_id)
             .ok_or_else(|| AppError::internal("gateway_request_source_identity"))?;
         let backend_identity = source_key.backend_identity_text();
-        let mut transaction = self.begin_write_transaction().await?;
-        let record_locator = sqlx::query(
+        let mut transaction = self.begin_write_transaction().await.inspect_err(|error| {
+            if matches!(self.backend, DatabaseBackend::Sqlite)
+                && self.pool_role == "gateway_archive"
+                && matches!(error, sqlx::Error::Database(error) if error.code().as_deref() == Some("5"))
+            {
+                let _ = SOURCE_BEGIN_BUSY.try_with(|busy| busy.set(true));
+            }
+        })?;
+        let (created_at, owned) = match self.backend {
+            DatabaseBackend::Sqlite => {
+                // BEGIN IMMEDIATE already serializes writers. Check the exact
+                // locator-owned row without issuing a no-op record update.
+                let owned = sqlx::query("SELECT r.created_at, r.key_id FROM request_record_locators l JOIN request_records r ON r.id = l.id AND r.tenant_id = l.tenant_id AND r.created_at = l.created_at AND r.key_id = l.key_id WHERE l.id = $1 AND l.tenant_id = $2 AND r.reservation_id = $3 AND r.request_object = $4")
+                    .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string())
+                    .bind(identity.reservation_id.to_string()).bind(locator)
+                    .fetch_optional(&mut *transaction).await?;
+                let Some(owned) = owned else {
+                    return Ok(false);
+                };
+                (owned.try_get::<i64, _>("created_at")?, owned)
+            }
+            DatabaseBackend::PostgreSql => {
+                let record_locator = sqlx::query(
             "SELECT created_at, key_id FROM request_record_locators WHERE id = $1 AND tenant_id = $2",
         )
         .bind(identity.request_id.to_string())
         .bind(identity.tenant_id.to_string())
         .fetch_optional(&mut *transaction)
         .await?;
-        let Some(record_locator) = record_locator else {
-            return Ok(false);
-        };
-        let created_at: i64 = record_locator.try_get("created_at")?;
-        let key_id: String = record_locator.try_get("key_id")?;
-        let owned = sqlx::query("UPDATE request_records SET request_object = request_object WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3 AND request_object = $4 AND created_at = $5 AND key_id = $6 RETURNING key_id")
+                let Some(record_locator) = record_locator else {
+                    return Ok(false);
+                };
+                let created_at: i64 = record_locator.try_get("created_at")?;
+                let key_id: String = record_locator.try_get("key_id")?;
+                let owned = sqlx::query("UPDATE request_records SET request_object = request_object WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3 AND request_object = $4 AND created_at = $5 AND key_id = $6 RETURNING key_id")
             .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(identity.reservation_id.to_string()).bind(locator).bind(created_at).bind(&key_id)
             .fetch_optional(&mut *transaction).await?;
-        let Some(owned) = owned else {
-            return Ok(false);
+                let Some(owned) = owned else {
+                    return Ok(false);
+                };
+                (created_at, owned)
+            }
         };
         let clock = match self.backend {
             DatabaseBackend::PostgreSql => {
@@ -722,7 +914,7 @@ impl Database {
                 return Ok(true);
             }
         } else {
-            if !writing
+            if !live
                 || stage
                     .try_get::<Option<String>, _>("lease_owner")?
                     .as_deref()
@@ -731,12 +923,9 @@ impl Database {
                     .try_get::<Option<String>, _>("lease_token")?
                     .is_none_or(|token| token != identity.request_id.to_string())
             {
-                // Request ownership was checked above, including tenant,
-                // reservation and exact locator. A reaper fencing staging is
-                // not permission to cancel the only remaining original body.
-                // Do not renew or mutate the fenced stage. Once the Put is
-                // durable, its explicit recovery path can bind the metadata.
-                return Ok(!writing && success.is_none());
+                // Stop the expired writer. The upload task retains the body
+                // and moves it to an independently owned recovery location.
+                return Ok(false);
             }
         }
         if success.is_some() {
@@ -835,13 +1024,14 @@ impl Database {
     pub(crate) fn gateway_persistence_metrics(&self) -> String {
         let persistence = &self.gateway_persistence;
         format!(
-            "# TYPE memeloop_token_center_request_persistence_jobs gauge\nmemeloop_token_center_request_persistence_jobs {}\n# TYPE memeloop_token_center_request_persistence_bytes gauge\nmemeloop_token_center_request_persistence_bytes {}\n# TYPE memeloop_token_center_request_persistence_total counter\nmemeloop_token_center_request_persistence_total{{outcome=\"accepted\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"capacity\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"failed\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"retention_limit\"}} {}\n",
+            "# TYPE memeloop_token_center_request_persistence_jobs gauge\nmemeloop_token_center_request_persistence_jobs {}\n# TYPE memeloop_token_center_request_persistence_bytes gauge\nmemeloop_token_center_request_persistence_bytes {}\n# TYPE memeloop_token_center_request_persistence_total counter\nmemeloop_token_center_request_persistence_total{{outcome=\"accepted\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"capacity\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"failed\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"retention_limit\"}} {}\nmemeloop_token_center_request_persistence_total{{outcome=\"source_begin_retry\"}} {}\n",
             TASK_LIMIT - persistence.slots.available_permits(),
             BYTE_LIMIT - persistence.bytes.available_permits(),
             persistence.accepted.load(Ordering::Relaxed),
             persistence.capacity.load(Ordering::Relaxed),
             persistence.failed.load(Ordering::Relaxed),
             persistence.retention_limit.load(Ordering::Relaxed),
+            persistence.source_begin_retries.load(Ordering::Relaxed),
         )
     }
 
@@ -982,6 +1172,7 @@ impl Database {
         Ok(StartedProxyRequest {
             reservation,
             archive_admission,
+            initial_owner: None,
         })
     }
 

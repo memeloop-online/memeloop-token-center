@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Memeloop Token Center API
-  version: 0.1.3
+  version: 0.1.6
   summary: Multi-protocol AI gateway, credential, quota, and archive API
   description: |
     Contract for the API surface implemented under `src/api/`.
@@ -7386,11 +7386,12 @@ paths:
       tags: [Self service]
       operationId: listOwnLogicalConversations
       summary: List inferred logical conversation clusters
+      description: Continue a page by passing the last cluster's updated_at and cluster_id as before_updated_at and before_cluster_id.
       security: [{ clientBearer: [] }]
       parameters:
         - name: limit
           in: query
-          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+          schema: { type: integer, minimum: 1, default: 50 }
         - name: before_updated_at
           in: query
           description: Exclusive descending keyset cursor; must be paired with `before_cluster_id`.
@@ -7446,12 +7447,12 @@ paths:
       tags: [Self service]
       operationId: listOwnLogicalSessions
       summary: List recent and active sessions for the authenticated stable key
-      description: Credential rotation retains the same stable key identity and history.
+      description: Credential rotation retains the same stable key identity and history. Continue a page with the response's next_cursor fields.
       security: [{ clientBearer: [] }]
       parameters:
         - name: limit
           in: query
-          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+          schema: { type: integer, minimum: 1, default: 50 }
         - name: before_last_activity_at
           in: query
           description: Exclusive descending cursor; must be paired with `before_session_id`. New cursors also include `before_key_id`.

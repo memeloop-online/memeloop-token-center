@@ -17,6 +17,16 @@ use lifecycle::{
 };
 use terminal_delivery::{ResponsesTerminalDelivery, TerminalEof};
 
+fn live_sse_parser_bytes(
+    sanitizer: Option<&crate::api::sse::ResponsesStreamingSanitizer>,
+    capture: Option<&ResponsesSseCapture>,
+    terminal_frames: &delivery::TerminalFrames,
+) -> usize {
+    sanitizer.map_or(0, |state| state.retained_capacity())
+        + capture.map_or(0, |state| state.retained_framing_capacity())
+        + terminal_frames.metadata_capacity()
+}
+
 enum DownstreamAwarePoll<T> {
     Upstream { value: T, downstream_closed: bool },
     DownstreamClosed,
@@ -262,6 +272,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             let codex_responses_progress_heartbeat =
                 is_sse && is_codex_route && matches!(protocol, Protocol::OpenAiResponses);
             let mut transport_error: Option<&'static str> = None;
+            let mut output_capacity_rejection = None;
             let mut codex_chat_translation_error = None;
             let mut response_bytes = 0_usize;
             let mut billable_queued = false;
@@ -283,15 +294,13 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             let mut progress_heartbeat_deadline = None;
             loop {
                 if let Some(budget) = _sse_streaming_memory.as_ref() {
-                    let retained = responses_streaming_sanitizer
-                        .as_ref()
-                        .map_or(0, |state| state.retained_capacity())
-                        + sse_capture
-                            .as_ref()
-                            .map_or(0, |state| state.retained_framing_capacity())
-                        + terminal_frames.metadata_capacity()
-                        + terminal_delivery.retained_bytes();
+                    let retained = live_sse_parser_bytes(
+                        responses_streaming_sanitizer.as_ref(),
+                        sse_capture.as_ref(),
+                        &terminal_frames,
+                    );
                     if !budget.reconcile_retained(retained) {
+                        output_capacity_rejection = Some("stream_reconcile");
                         transport_error = Some("upstream_response_memory_capacity");
                         break;
                     }
@@ -335,6 +344,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                             };
                             let heartbeat = if let Some(budget) = _sse_streaming_memory.as_ref() {
                                 let Some(bytes) = budget.retain_output(heartbeat) else {
+                                    output_capacity_rejection = Some("heartbeat_output");
                                     transport_error = Some("upstream_response_memory_capacity");
                                     break;
                                 };
@@ -488,7 +498,25 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                             // channel backpressure own the live working set.
                             if let Some(sanitizer) = responses_streaming_sanitizer.as_mut() {
                                 match sanitizer.push(&raw_chunk) {
-                                    Ok(chunk) => chunk,
+                                    Ok(chunk) => {
+                                        // The sanitized backing carries its own credit.
+                                        // All other first-pass scratch has been dropped. Do not keep that
+                                        // parse's scratch charged during the second parse.
+                                        if let Some(budget) = _sse_streaming_memory.as_ref()
+                                            && !budget.reconcile_retained(
+                                                live_sse_parser_bytes(
+                                                    Some(&*sanitizer),
+                                                    sse_capture.as_ref(),
+                                                    &terminal_frames,
+                                                ),
+                                            )
+                                        {
+                                            output_capacity_rejection = Some("sanitizer_handoff");
+                                            transport_error = Some("upstream_response_memory_capacity");
+                                            break;
+                                        }
+                                        chunk
+                                    }
                                     Err(error_code) => {
                                         // `error_code` is a fixed parser
                                         // classification, never an upstream
@@ -575,6 +603,12 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                         ) {
                             Ok(delivery) => delivery,
                             Err(rejection) => {
+                                tracing::warn!(
+                                    %request_id,
+                                    %upstream_account_id,
+                                    stage = rejection.error_code(),
+                                    "Responses upstream stream rejected by delivery capture"
+                                );
                                 transport_error = Some(transport_error_with_downstream_precedence(
                                     downstream_closed_observed || body_sender.is_closed(),
                                     rejection.error_code(),
@@ -608,6 +642,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                                 match translator.translate_frame(&frame.bytes) {
                                     Ok(Some(bytes)) => {
                                         frame.bytes = bytes;
+                                        frame.output_charged = false;
                                         translated.push(frame);
                                     }
                                     Ok(None) => {}
@@ -657,8 +692,11 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                             continue;
                         }
                         for mut frame in delivery_frames {
-                            if let Some(budget) = _sse_streaming_memory.as_ref() {
+                            if !frame.output_charged
+                                && let Some(budget) = _sse_streaming_memory.as_ref()
+                            {
                                 let Some(bytes) = budget.retain_output(frame.bytes) else {
+                                    output_capacity_rejection = Some("delivery_output");
                                     transport_error = Some("upstream_response_memory_capacity");
                                     break;
                                 };
@@ -771,6 +809,38 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                 }
             }
             drop(upstream_stream);
+            if let Some(stage) = output_capacity_rejection {
+                tracing::warn!(
+                    %request_id,
+                    %upstream_account_id,
+                    stage,
+                    "upstream response output memory unavailable"
+                );
+                let closed = downstream_closed_observed || body_sender.is_closed();
+                transport_error = Some(transport_error_with_downstream_precedence(
+                    closed,
+                    "upstream_response_memory_capacity",
+                ));
+                if !closed
+                    && is_sse
+                    && matches!(
+                        protocol,
+                        Protocol::OpenAiResponses | Protocol::OpenAiResponsesCompact
+                    )
+                    && !responses_streaming_sanitizer.as_ref().is_some_and(
+                        crate::api::sse::ResponsesStreamingSanitizer::has_failed_terminal,
+                    )
+                {
+                    let _ = tokio::time::timeout(
+                        MAX_DOWNSTREAM_SEND_WAIT,
+                        body_sender.send(Ok(crate::api::sse::safe_failure_event(
+                            "upstream_response_memory_capacity",
+                            "upstream_response_memory_capacity",
+                        ))),
+                    )
+                    .await;
+                }
+            }
             stream_phase.finish(
                 transport_error.unwrap_or("completed"),
                 Some(status.as_u16()),

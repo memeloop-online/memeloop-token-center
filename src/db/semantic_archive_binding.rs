@@ -8,14 +8,12 @@ tokio::task_local! {
 }
 
 #[cfg(test)]
-static COVERAGE_READ_GATES: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<
-            String,
-            std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>,
-        >,
-    >,
-> = std::sync::LazyLock::new(Default::default);
+type CoverageReadGates =
+    std::collections::HashMap<String, std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>>;
+
+#[cfg(test)]
+static COVERAGE_READ_GATES: std::sync::LazyLock<std::sync::Mutex<CoverageReadGates>> =
+    std::sync::LazyLock::new(Default::default);
 
 impl Database {
     #[cfg(test)]
@@ -116,7 +114,7 @@ impl Database {
             let request: String = row.try_get("request_id")?;
             let tenant: String = row.try_get("tenant_id")?;
             let old: String = row.try_get("semantic_snapshot_json")?;
-            let value: serde_json::Value = serde_json::from_str(&old)
+            let mut value: serde_json::Value = serde_json::from_str(&old)
                 .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
             let publication: crate::archive::SemanticPublication =
                 serde_json::from_value(value["semantic_coverage_pending"].clone())
@@ -156,8 +154,13 @@ impl Database {
             } else {
                 None
             };
-            sqlx::query("UPDATE conversation_projection_outbox SET lease_owner=$1 WHERE request_id=$2 AND projected_at IS NOT NULL AND lease_owner='semantic-coverage-v2' AND semantic_snapshot_json=$3")
-                .bind(next).bind(request).bind(old).execute(&self.pool).await?;
+            value["semantic_coverage_ack"] = serde_json::json!({
+                "publication": publication,
+                "leaf_node_hash": head.node_hash,
+                "projected_at": proof.projected_at,
+            });
+            sqlx::query("UPDATE conversation_projection_outbox SET lease_owner=$1, semantic_snapshot_json=$4 WHERE request_id=$2 AND projected_at IS NOT NULL AND tenant_id=$6 AND projected_at=$7 AND statistics_outcome='session_body' AND lease_owner='semantic-coverage-v2' AND semantic_snapshot_json=$3 AND EXISTS (SELECT 1 FROM conversation_observations o JOIN conversation_clusters c ON c.id=o.cluster_id WHERE o.request_id=$2 AND o.key_id=conversation_projection_outbox.key_id AND c.tenant_id=conversation_projection_outbox.tenant_id AND o.leaf_node_hash=$5)")
+                .bind(next).bind(request).bind(old).bind(value.to_string()).bind(&head.node_hash).bind(proof.tenant_id.to_string()).bind(proof.projected_at).execute(&self.pool).await?;
         }
         Ok(())
     }

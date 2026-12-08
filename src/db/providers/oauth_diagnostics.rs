@@ -109,8 +109,6 @@ impl Database {
             .map(|row| {
                 let account_id = parse_uuid(row.try_get("id")?)?;
                 let metadata = OAuthRefreshMetadata {
-                    kimi: row.try_get::<Option<String>, _>("oauth_driver")?.as_deref()
-                        == Some(crate::oauth::managed::kimi::PROVIDER_DRIVER),
                     generation: row.try_get("credential_generation")?,
                     expires_at: row.try_get("expires_at")?,
                     revoked_at: row.try_get("revoked_at")?,
@@ -656,7 +654,7 @@ mod tests {
             .bind(oversized).bind(account.id.to_string()).execute(&database.pool).await.is_err());
     }
     #[tokio::test]
-    async fn only_explicit_kimi_retry_can_claim_a_completed_expired_transient_operation() {
+    async fn kimi_unknown_exchange_cannot_be_reclaimed_after_lease_expiry() {
         let (database, _directory, account) = setup().await;
         sqlx::query("UPDATE upstream_accounts SET oauth_driver = 'kimi-oauth' WHERE id = $1")
             .bind(account.id.to_string())
@@ -716,7 +714,7 @@ mod tests {
             .upstream_oauth_refresh_statuses(std::slice::from_ref(&account))
             .await
             .unwrap();
-        assert!(status[&account.id].allowed_actions.contains(&"refresh"));
+        assert_eq!(status[&account.id].allowed_actions, ["reauthorize"]);
         assert!(
             database
                 .recover_upstream_oauth_refresh(account.id, PEPPER)
@@ -724,34 +722,28 @@ mod tests {
                 .is_err(),
             "local recovery must not dispatch"
         );
-        assert!(matches!(
-            database
-                .claim_upstream_oauth_refresh(account.id, "explicit-retry", PEPPER)
+        for key in ["old-kimi-operation", "explicit-retry", "concurrent-retry"] {
+            let error = database
+                .claim_upstream_oauth_refresh(account.id, key, PEPPER)
                 .await
-                .unwrap(),
-            ClaimUpstreamOAuthRefreshResult::Claimed(_)
-        ));
+                .unwrap_err();
+            assert!(error.to_string().contains("outcome is unknown"));
+        }
+        let owner: String = sqlx::query_scalar(
+            "SELECT idempotency_key FROM upstream_oauth_refresh_leases WHERE account_id = $1 AND credential_generation = 1 AND request_started_at IS NOT NULL AND pending_credential_ciphertext IS NULL",
+        )
+        .bind(account.id.to_string())
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(owner, "old-kimi-operation");
         assert!(
             database
-                .claim_upstream_oauth_refresh(account.id, "concurrent-retry", PEPPER)
+                .list_managed_oauth_refresh_candidates(unix_millis(), 20)
                 .await
-                .is_err()
+                .unwrap()
+                .iter()
+                .all(|(id, _)| *id != account.id)
         );
-        database
-            .mark_upstream_oauth_refresh_request_started(account.id, "explicit-retry")
-            .await
-            .unwrap();
-        let saved = database
-            .finish_upstream_oauth_refresh(account.id, credential(100), "explicit-retry", PEPPER)
-            .await
-            .unwrap();
-        assert_eq!(saved.credential_generation, 2);
-        assert!(matches!(
-            database
-                .claim_upstream_oauth_refresh(account.id, "explicit-retry", PEPPER)
-                .await
-                .unwrap(),
-            ClaimUpstreamOAuthRefreshResult::Replay(_)
-        ));
     }
 }

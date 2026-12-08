@@ -57,11 +57,11 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Verify all three duration compatibility cases
-        shell: bash
         run: |
-          set -euo pipefail
+          set -eu
           log="$RUNNER_TEMP/duration-compat.log"
-          cargo test --manifest-path vendor/duration-compat/Cargo.toml --offline --test compatibility | tee "$log"
+          cargo test --manifest-path vendor/duration-compat/Cargo.toml --offline --test compatibility > "$log" || { rc=$?; cat "$log"; exit "$rc"; }
+          cat "$log"
           grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' "$log"
           git diff --exit-code -- Cargo.lock
   arc-helm168:

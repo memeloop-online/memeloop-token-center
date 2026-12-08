@@ -118,6 +118,16 @@ async fn responses_capture_complete_uploads_and_preserve_transport_error_classif
             Some(1),
             GatewayBodyRejectionReason::BodyLimitExceeded,
         ),
+        (
+            Body::from(vec![b'x'; MAXIMUM + 1]),
+            None,
+            GatewayBodyRejectionReason::BodyLimitExceeded,
+        ),
+        (
+            Body::from(vec![b'x'; MAXIMUM + 1]),
+            Some(MAXIMUM + 1),
+            GatewayBodyRejectionReason::DeclaredContentLengthExceedsLimit,
+        ),
     ] {
         let mut request = Request::post("/v1/responses");
         if let Some(length) = declared {
@@ -138,14 +148,14 @@ async fn responses_capture_complete_uploads_and_preserve_transport_error_classif
             if rejection.route_class == GatewayBodyRouteClass::Responses
                 && rejection.reason == reason
                 && rejection.declared_content_length == declared.map(|length| length as u64)
-                && rejection.limit_bytes == usize::MAX)
+                && rejection.limit_bytes == MAXIMUM)
         );
         assert_eq!(budget.snapshot().0, 0);
         assert_eq!(spool.snapshot().used_bytes, 0);
         assert_eq!(spool.snapshot().active_files, 0);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
-    let expected = vec![b'x'; MAXIMUM + 1];
+    let expected = vec![b'x'; MAXIMUM];
     for declared in [None, Some(expected.len())] {
         let mut request = Request::post("/v1/responses");
         if let Some(length) = declared {

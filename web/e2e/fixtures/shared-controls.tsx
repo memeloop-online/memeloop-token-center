@@ -1,5 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { useState } from 'react';
+import { CopyButton } from '../../src/CopyButton';
+import { I18nProvider } from '../../src/i18n';
 import { Button, Checkbox, Combobox, Dropdown, Input, MtcFluentProvider, Option, Select, Switch, Textarea } from '../../src/design-system';
 import sharedStyles from '../../src/styles.css?inline';
 import themeStyles from '../../src/theme.css?inline';
@@ -107,4 +109,11 @@ function Preview() {
   </main>;
 }
 
-createRoot(document.getElementById('root')!).render(<MtcFluentProvider><Preview /></MtcFluentProvider>);
+function CopyFeedbackPreview() {
+  return <main style={{ padding: 16 }}>
+    <CopyButton value="synthetic-route-id" label="Copy identifier" fluent={parameters.has('fluent')} />
+  </main>;
+}
+
+createRoot(document.getElementById('root')!).render(<MtcFluentProvider>{parameters.has('copy-feedback')
+  ? <I18nProvider><CopyFeedbackPreview /></I18nProvider> : <Preview />}</MtcFluentProvider>);

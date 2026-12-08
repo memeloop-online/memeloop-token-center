@@ -9,8 +9,6 @@ pub const DEFAULT_PRICING_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/m
 pub const DEFAULT_GATEWAY_BODY_READ_CONCURRENCY: u32 = 1_024;
 pub const MAX_GATEWAY_BODY_READ_CONCURRENCY: u32 = 8_192;
 pub const DEFAULT_RESPONSES_BODY_MAX_BYTES: u32 = 64 * 1024 * 1024;
-pub const MIN_RESPONSES_BODY_MAX_BYTES: u32 = 4 * 1024 * 1024;
-pub const MAX_RESPONSES_BODY_MAX_BYTES: u32 = 256 * 1024 * 1024;
 pub const DEFAULT_RESPONSES_BODY_READ_CONCURRENCY: u32 = DEFAULT_GATEWAY_BODY_READ_CONCURRENCY;
 pub const DEFAULT_RESPONSES_REQUEST_SPOOL_PATH: &str =
     "/var/lib/memeloop-token-center/request-spool";
@@ -132,6 +130,8 @@ pub enum RuntimeRole {
     Gateway,
     Control,
     Worker,
+    /// Bounded durable conversation projection without other worker lanes.
+    ConversationProjector,
     #[default]
     All,
 }
@@ -151,7 +151,7 @@ impl RuntimeRole {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct TrainingS3Config {
+pub struct ArchiveObjectS3Config {
     pub endpoint: String,
     pub bucket: String,
     pub region: String,
@@ -217,13 +217,12 @@ pub struct Config {
     pub s3_allow_http: bool,
     #[serde(default)]
     pub s3_timeouts: S3Timeouts,
-    /// Independent immutable training CAS. Legacy S3 settings retain their meaning.
+    /// Optional object backend. Primary S3 settings retain their meaning.
     #[serde(default)]
-    pub training_s3: Option<TrainingS3Config>,
+    pub archive_object_s3: Option<ArchiveObjectS3Config>,
+    /// Optional read-only binding for existing qualified archive objects.
     #[serde(default)]
-    pub training_cas_writes: bool,
-    #[serde(default)]
-    pub training_staging_writes: bool,
+    pub archive_historical_object_s3: Option<ArchiveObjectS3Config>,
     #[serde(default)]
     pub archive_response_write_rules: Option<String>,
     pub upstream_openai_url: Option<String>,
@@ -467,10 +466,10 @@ impl Config {
                 "MTC_GATEWAY_BODY_READ_CONCURRENCY",
                 DEFAULT_GATEWAY_BODY_READ_CONCURRENCY,
             )?),
-            responses_body_max_bytes: responses_body_max_bytes(env_u32(
+            responses_body_max_bytes: env_u32(
                 "MTC_RESPONSES_BODY_MAX_BYTES",
                 DEFAULT_RESPONSES_BODY_MAX_BYTES,
-            )?),
+            )?,
             responses_request_spool_path: env_string(
                 "MTC_RESPONSES_REQUEST_SPOOL_PATH",
                 DEFAULT_RESPONSES_REQUEST_SPOOL_PATH,
@@ -514,19 +513,32 @@ impl Config {
             s3_secret_key: env::var("MTC_S3_SECRET_KEY").ok(),
             s3_allow_http: env_bool("MTC_S3_ALLOW_HTTP", false),
             s3_timeouts: S3Timeouts::from_env()?,
-            training_s3: match env::var("MTC_TRAINING_S3_ENDPOINT").ok() {
-                Some(endpoint) => Some(TrainingS3Config {
+            archive_object_s3: match env::var("MTC_ARCHIVE_OBJECT_S3_ENDPOINT").ok() {
+                Some(endpoint) => Some(ArchiveObjectS3Config {
                     endpoint,
-                    bucket: required("MTC_TRAINING_S3_BUCKET")?,
-                    region: env_string("MTC_TRAINING_S3_REGION", "us-east-1"),
-                    access_key: required("MTC_TRAINING_S3_ACCESS_KEY")?,
-                    secret_key: required("MTC_TRAINING_S3_SECRET_KEY")?,
-                    allow_http: env_bool("MTC_TRAINING_S3_ALLOW_HTTP", false),
+                    bucket: required("MTC_ARCHIVE_OBJECT_S3_BUCKET")?,
+                    region: env_string("MTC_ARCHIVE_OBJECT_S3_REGION", "us-east-1"),
+                    access_key: required("MTC_ARCHIVE_OBJECT_S3_ACCESS_KEY")?,
+                    secret_key: required("MTC_ARCHIVE_OBJECT_S3_SECRET_KEY")?,
+                    allow_http: env_bool("MTC_ARCHIVE_OBJECT_S3_ALLOW_HTTP", false),
                 }),
                 None => None,
             },
-            training_cas_writes: env_bool("MTC_TRAINING_CAS_WRITES", false),
-            training_staging_writes: env_bool("MTC_TRAINING_STAGING_WRITES", false),
+            archive_historical_object_s3: match env::var(
+                "MTC_ARCHIVE_HISTORICAL_OBJECT_S3_ENDPOINT",
+            )
+            .ok()
+            {
+                Some(endpoint) => Some(ArchiveObjectS3Config {
+                    endpoint,
+                    bucket: required("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_BUCKET")?,
+                    region: env_string("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_REGION", "us-east-1"),
+                    access_key: required("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_ACCESS_KEY")?,
+                    secret_key: required("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_SECRET_KEY")?,
+                    allow_http: env_bool("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_ALLOW_HTTP", false),
+                }),
+                None => None,
+            },
             archive_response_write_rules: env::var("MTC_ARCHIVE_RESPONSE_WRITE_RULES").ok(),
             upstream_openai_url: env::var("MTC_UPSTREAM_OPENAI_URL").ok(),
             upstream_openai_key: env::var("MTC_UPSTREAM_OPENAI_KEY").ok(),
@@ -613,9 +625,8 @@ impl Config {
             s3_secret_key: None,
             s3_allow_http: true,
             s3_timeouts: S3Timeouts::default(),
-            training_s3: None,
-            training_cas_writes: false,
-            training_staging_writes: false,
+            archive_object_s3: None,
+            archive_historical_object_s3: None,
             archive_response_write_rules: None,
             upstream_openai_url: None,
             upstream_openai_key: None,
@@ -762,10 +773,6 @@ fn gateway_body_read_concurrency(value: u32) -> u32 {
     value
 }
 
-fn responses_body_max_bytes(value: u32) -> u32 {
-    value
-}
-
 fn default_responses_request_spool_path() -> String {
     DEFAULT_RESPONSES_REQUEST_SPOOL_PATH.to_owned()
 }
@@ -863,7 +870,7 @@ mod tests {
         config.proxy_memory_budget_bytes = 192 * 1024 * 1024;
         assert!(config.validate_proxy_memory_budget().is_err());
         config.proxy_memory_budget_bytes = DEFAULT_PROXY_MEMORY_BUDGET_BYTES;
-        config.responses_body_max_bytes = MAX_RESPONSES_BODY_MAX_BYTES;
+        config.responses_body_max_bytes = u32::MAX;
         assert!(config.validate_proxy_memory_budget().is_ok());
         config.proxy_memory_budget_bytes = 2 * 1024 * 1024 * 1024 + 1;
         assert!(config.validate_proxy_memory_budget().is_ok());
@@ -1049,13 +1056,13 @@ mod tests {
     }
 
     #[test]
-    fn gateway_body_read_concurrency_defaults_to_a_thousand_and_clamps() {
+    fn gateway_body_read_concurrency_defaults_and_preserves_explicit_values() {
         assert_eq!(DEFAULT_GATEWAY_BODY_READ_CONCURRENCY, 1_024);
-        assert_eq!(gateway_body_read_concurrency(0), 1);
+        assert_eq!(gateway_body_read_concurrency(0), 0);
         assert_eq!(gateway_body_read_concurrency(1_024), 1_024);
         assert_eq!(
             gateway_body_read_concurrency(MAX_GATEWAY_BODY_READ_CONCURRENCY + 1),
-            MAX_GATEWAY_BODY_READ_CONCURRENCY
+            MAX_GATEWAY_BODY_READ_CONCURRENCY + 1
         );
         assert_eq!(
             Config::for_test("sqlite::memory:".to_owned()).gateway_body_read_concurrency,
@@ -1069,16 +1076,8 @@ mod tests {
         assert_eq!(responses_body_read_concurrency(1_024), 1_024);
         assert_eq!(DEFAULT_RESPONSES_BODY_MAX_BYTES, 64 * 1024 * 1024);
         assert_eq!(
-            responses_body_max_bytes(MIN_RESPONSES_BODY_MAX_BYTES - 1),
-            MIN_RESPONSES_BODY_MAX_BYTES
-        );
-        assert_eq!(
-            responses_body_max_bytes(MAX_RESPONSES_BODY_MAX_BYTES + 1),
-            MAX_RESPONSES_BODY_MAX_BYTES
-        );
-        assert_eq!(
             responses_body_read_concurrency(MAX_RESPONSES_BODY_READ_CONCURRENCY + 1),
-            MAX_RESPONSES_BODY_READ_CONCURRENCY
+            MAX_RESPONSES_BODY_READ_CONCURRENCY + 1
         );
         assert_eq!(DEFAULT_AUDIO_BODY_MAX_BYTES, 25 * 1024 * 1024);
         let mut config = Config::for_test("sqlite::memory:".to_owned());

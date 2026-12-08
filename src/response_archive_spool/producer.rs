@@ -418,6 +418,7 @@ pub(crate) struct ResponseArchiveProducer {
     capture: CarrierCaptureInput,
     writer: super::OwnedTask<()>,
     active: Arc<AtomicBool>,
+    drain_accepted: Arc<AtomicBool>,
     _queue_memory: Arc<CaptureQueueMemory>,
 }
 
@@ -603,6 +604,16 @@ impl CarrierCaptureInput {
         Ok(())
     }
 
+    fn stop_ingress(&mut self, drain_accepted: bool) {
+        if drain_accepted {
+            // Pending coalesced bytes are already paid, just like queued bytes.
+            let _ = self.flush_offer();
+        } else {
+            self.pending.take();
+        }
+        self.source.take();
+    }
+
     fn offer(&mut self, bytes: Bytes) -> Result<(), CaptureOfferError> {
         if let Some(OfferedCaptureChunk {
             bytes: OfferedCaptureBytes::Coalesced(pending),
@@ -663,6 +674,7 @@ impl CarrierCaptureInput {
         }
     }
 
+    #[cfg(test)]
     async fn append(&mut self, bytes: Bytes) -> std::io::Result<()> {
         self.flush_offer()
             .map_err(|_| std::io::Error::other("capture closed"))?;
@@ -730,7 +742,7 @@ struct CaptureQueueMemory {
     _local_metrics: Option<crate::metrics::MemoryUsageGuard>,
     _archive_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     reservation: Option<Arc<crate::gateway_body::memory::ProxyMemoryReservation>>,
-    workspace: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
+    _workspace: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
 }
 
 impl Drop for CaptureQueueMemory {
@@ -772,13 +784,50 @@ struct OriginalAdmission {
     target: CaptureTarget,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CaptureTarget {
     Response,
     DiscardedAttempt(crate::archive::RawResponseAttempt),
 }
 
 impl CaptureTarget {
+    /// Reconcile a lost publication acknowledgement. A carrier owner record or
+    /// a staging PUT alone cannot transfer the original to a restarted worker.
+    async fn confirmed_original(
+        self,
+        archive: &crate::archive::ArchiveStore,
+        identity: ArchiveSpoolIdentity,
+        length: u64,
+        digest: &str,
+    ) -> Result<Option<crate::archive::CasArchiveObject>, AppError> {
+        let existing = match self {
+            Self::Response => {
+                archive
+                    .raw_capture_reference(identity.tenant_id, identity.request_id, "response")
+                    .await?
+            }
+            Self::DiscardedAttempt(attempt) => archive
+                .response_subattempt(
+                    identity.tenant_id,
+                    identity.request_id,
+                    attempt.outbound_attempt,
+                    attempt.subattempt,
+                )
+                .await?
+                .filter(|receipt| receipt.attempt == attempt)
+                .map(|receipt| receipt.response),
+        };
+        let Some(object) =
+            existing.filter(|object| object.size_bytes == length && object.blake3_digest == digest)
+        else {
+            return Ok(None);
+        };
+        archive
+            .verify_tenant_content(identity.tenant_id, &object)
+            .await?;
+        Ok(Some(object))
+    }
+
     pub(crate) async fn publish_failure(
         self,
         archive: &crate::archive::ArchiveStore,
@@ -805,7 +854,7 @@ impl CaptureTarget {
             }
         }
     }
-    async fn publish(
+    pub(crate) async fn publish(
         self,
         archive: &crate::archive::ArchiveStore,
         identity: ArchiveSpoolIdentity,
@@ -860,6 +909,7 @@ impl ResponseArchiveProducer {
         Self::admit_target(state, identity, CaptureTarget::Response)
     }
 
+    #[cfg(test)]
     pub(crate) fn admit_target(
         state: &AppState,
         identity: ArchiveSpoolIdentity,
@@ -888,6 +938,47 @@ impl ResponseArchiveProducer {
             admission.disarm();
             Some(producer)
         }
+    }
+
+    // Buffered delivery has already captured this exact raw source. Keep the
+    // existing publisher and recovery path, without enqueueing its bytes again.
+    pub(crate) fn publish_captured_original(
+        state: &AppState,
+        identity: ArchiveSpoolIdentity,
+        source: Arc<crate::gateway_body::carrier::BodyCarrier>,
+        staging: crate::archive_staging::ArchiveStagingKey,
+    ) {
+        let activity = state.persistence.register_archive();
+        let mut state = state.clone();
+        state.db = state.persistence_db.clone();
+        state.db.refresh_closed_persistence_pool();
+        drop(super::OwnedTask::spawn(
+            async move {
+                let _activity = activity;
+                #[cfg(test)]
+                pause_begin_ack_for_test(&state).await;
+                let memory = Arc::new(CaptureQueueMemory {
+                    _local_metrics: None,
+                    _archive_permit: None,
+                    reservation: None,
+                    _workspace: None,
+                });
+                let result = publish_captured_response(
+                    state.clone(),
+                    identity,
+                    CapturedResponse { source, staging },
+                    memory,
+                    CaptureTarget::Response,
+                )
+                .await;
+                if result.is_err() {
+                    let _ = fence_failed_capture(&state, identity, CaptureTarget::Response).await;
+                }
+                result.map(|_| ())
+            },
+            "response_spool_writer",
+            None,
+        ));
     }
 
     #[cfg(test)]
@@ -938,12 +1029,14 @@ impl ResponseArchiveProducer {
         let queue_memory = Arc::new(CaptureQueueMemory {
             _local_metrics: None,
             reservation: memory,
-            workspace: None,
+            _workspace: None,
             _archive_permit: archive_permit,
         });
         let (source, source_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (progress, progress_receiver) = tokio::sync::watch::channel((0_u64, false));
         let active = Arc::new(AtomicBool::new(true));
+        let drain_accepted = Arc::new(AtomicBool::new(false));
+        let capture_drain_accepted = drain_accepted.clone();
         let writer_active = active.clone();
         let failure_active = active.clone();
         let capture_owner = Arc::new(());
@@ -951,8 +1044,10 @@ impl ResponseArchiveProducer {
         let capture_state = state.clone();
         let capture_progress = progress_receiver.clone();
         let capture_active = active.clone();
+        let source_activity = state.persistence.register_archive();
         let captured = super::OwnedTask::spawn(
             async move {
+                let _source_activity = source_activity;
                 let _source_owner = source_owner;
                 let key = capture_state
                     .archive
@@ -966,11 +1061,30 @@ impl ResponseArchiveProducer {
                     Some(capture_state.archive.clone()),
                     key,
                 )
-                .with_upload_workspace(capture_state.persistence.clone());
-                tokio::select! {
+                .with_upload_workspace(capture_state.persistence.clone())
+                .with_background_spill(capture_state.persistence.clone())
+                .with_response_spill_groups();
+                let result = tokio::select! {
                     result = crate::gateway_body::carrier::BodyCarrier::capture_owned(carrier_capture_stream(source_receiver), capture) => result.map(|source| CapturedResponse { source, staging: key }),
-                    () = capture_abandoned(capture_progress, capture_active) => Err(AppError::internal("response_capture_cancelled")),
+                    () = async {
+                        capture_abandoned(capture_progress, capture_active.clone()).await;
+                        if capture_drain_accepted.load(Ordering::Acquire) {
+                            // Ingress is fenced, but the accepted FIFO still
+                            // belongs to this existing capture owner.
+                            std::future::pending::<()>().await;
+                        }
+                    } => Err(AppError::internal("response_capture_cancelled")),
+                };
+                if capture_drain_accepted.load(Ordering::Acquire)
+                    && !capture_active.load(Ordering::Acquire)
+                {
+                    // A fenced prefix is never a publishable source. Destroy
+                    // its Arc and paid RAM here, while source activity is live,
+                    // rather than returning it inside a detached JoinHandle.
+                    drop(result);
+                    return Err(AppError::internal("response_capture_cancelled"));
                 }
+                result
             },
             "response_carrier_capture",
             None,
@@ -997,7 +1111,7 @@ impl ResponseArchiveProducer {
                 )
                 .await
                 {
-                    Ok(WriterOutcome::Sealed) => Ok(()),
+                    Ok(WriterOutcome::Sealed | WriterOutcome::Transferred) => Ok(()),
                     // The writer owns cancellation even when begin commits
                     // after its producer disappears. A successful gap fence
                     // is not a failed database operation.
@@ -1037,6 +1151,7 @@ impl ResponseArchiveProducer {
             },
             writer,
             active,
+            drain_accepted,
             _queue_memory: queue_memory,
         }
     }
@@ -1051,12 +1166,8 @@ impl ResponseArchiveProducer {
 
     /// Hand each chunk to the shared carrier without an archive-admission gate.
     /// Storage is needed only when real RAM credit cannot retain the source.
+    #[cfg(test)]
     pub(crate) async fn append_with_backpressure(&mut self, chunk: Bytes) -> bool {
-        #[cfg(test)]
-        if take_append_failure_for_test(&self.state) {
-            self.abandon("injected_append_failure");
-            return false;
-        }
         if !self.active.load(Ordering::Acquire) {
             return false;
         }
@@ -1077,6 +1188,11 @@ impl ResponseArchiveProducer {
         if !self.active.load(Ordering::Acquire) {
             return false;
         }
+        #[cfg(test)]
+        if take_append_failure_for_test(&self.state) {
+            self.abandon("injected_append_failure");
+            return false;
+        }
         let length = bytes.len() as u64;
         if let Err(error) = self.capture.offer(bytes) {
             match error {
@@ -1094,6 +1210,7 @@ impl ResponseArchiveProducer {
                         source_used_bytes, source_limit_bytes, retained_bytes, retained_limit_bytes,
                         pending_bytes = self.capture.pending.as_ref().map_or(0, OfferedCaptureChunk::len),
                         "response archive ingress credit unavailable");
+                    self.drain_accepted.store(true, Ordering::Release);
                     if self.active.swap(false, Ordering::AcqRel) {
                         self.persistence.record_capacity_gap();
                     }
@@ -1113,8 +1230,8 @@ impl ResponseArchiveProducer {
     fn abandon(&mut self, reason: &'static str) {
         tracing::warn!(request_id = %self.identity.request_id, phase = "response_spool_producer", outcome = reason, "response capture abandoned");
         self.active.store(false, Ordering::Release);
-        self.capture.pending.take();
-        self.capture.source.take();
+        self.capture
+            .stop_ingress(self.drain_accepted.load(Ordering::Acquire));
         self.capture
             .progress
             .send_replace((self.capture.length, true));
@@ -1345,6 +1462,7 @@ impl ResponseArchiveWriter {
 #[derive(Debug, PartialEq, Eq)]
 enum WriterOutcome {
     Sealed,
+    Transferred,
     Abandoned,
 }
 
@@ -1403,7 +1521,7 @@ async fn stage_captured_response(
     let locator = format!(
         "{}/carrier-{}",
         staging.canonical_prefix(),
-        uuid::Uuid::now_v7()
+        staging.attempt_id
     );
     let owner = crate::archive::CarrierObjectOwner::from_identity(
         staging,
@@ -1467,7 +1585,7 @@ async fn response_upload_workspace(state: &AppState) -> Result<Arc<CaptureQueueM
                     _local_metrics: None,
                     _archive_permit: Some(permit),
                     reservation: None,
-                    workspace: Some(workspace),
+                    _workspace: Some(workspace),
                 }));
             }
             Err(tokio::sync::TryAcquireError::Closed) => {
@@ -1488,7 +1606,7 @@ async fn response_upload_workspace(state: &AppState) -> Result<Arc<CaptureQueueM
 }
 
 async fn run_response_archive_writer(
-    mut state: AppState,
+    state: AppState,
     identity: ArchiveSpoolIdentity,
     mut source_task: super::OwnedTask<CapturedResponse>,
     progress: tokio::sync::watch::Receiver<(u64, bool)>,
@@ -1508,9 +1626,86 @@ async fn run_response_archive_writer(
     else {
         return Ok(WriterOutcome::Abandoned);
     };
+    publish_captured_response(state, identity, captured, memory, target).await
+}
+
+async fn publish_captured_response(
+    mut state: AppState,
+    identity: ArchiveSpoolIdentity,
+    captured: CapturedResponse,
+    memory: Arc<CaptureQueueMemory>,
+    target: CaptureTarget,
+) -> Result<WriterOutcome, AppError> {
     let source = captured.source;
     let publication_started = std::time::Instant::now();
     let mut publication_attempt = 0_u64;
+    let reconcile_or_back_off =
+        |attempt: u64, candidate: Option<crate::archive::CasArchiveObject>| {
+            let archive = &state.archive;
+            let database = &state.db;
+            let source = &source;
+            async move {
+                let delay = crate::archive_staging::cleanup_backoff_with_jitter(
+                    identity.request_id,
+                    attempt.min(u32::MAX as u64) as u32,
+                )
+                .min(30_000);
+                let delay = std::time::Duration::from_millis(delay as u64);
+                // Reconcile on the first failed operation, not only on drain.
+                // Both handles are borrowed; no SQL connection or workspace
+                // permit is checked out by this fallback.
+                let published = target
+                    .confirmed_original(archive, identity, source.len(), source.digest())
+                    .await
+                    .ok()
+                    .flatten();
+                let is_published = published.is_some();
+                if let Some(object) = published.or(candidate)
+                    && object.size_bytes == source.len()
+                    && object.blake3_digest == source.digest()
+                {
+                    let scratch = source
+                        .sealed_staged_reference()
+                        .is_none()
+                        .then_some(captured.staging);
+                    let receipt = crate::archive::request_source_recovery::SourceReceipt {
+                        version: 1,
+                        tenant_id: identity.tenant_id,
+                        request_id: identity.request_id,
+                        reservation_id: identity.reservation_id,
+                        response: Some(target),
+                        object: object.clone(),
+                        staged_locator: scratch
+                            .map(|key| {
+                                format!("{}/carrier-{}", key.canonical_prefix(), key.attempt_id)
+                            })
+                            .unwrap_or_default(),
+                        cleanup_attempt: scratch.map(|key| key.attempt_id),
+                    };
+                    if ((is_published && scratch.is_none())
+                        || archive.acknowledge_source_receipt(&receipt).await.is_ok())
+                        && source
+                            .handoff_verified_publication(archive.clone(), object.clone())
+                            .is_ok()
+                    {
+                        return Some(object);
+                    }
+                }
+                #[cfg(test)]
+                if crate::archive::retry_test_gate::failed(archive, true).await {
+                    return None;
+                }
+                if database.is_source_shutdown_requested() {
+                    tokio::time::sleep(delay).await;
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {},
+                        _ = database.source_shutdown_requested() => {}
+                    }
+                }
+                None
+            }
+        };
     let (staged, staging_owner) = loop {
         let staged_attempt = async {
             let _upload_memory = if memory._archive_permit.is_none() {
@@ -1541,12 +1736,21 @@ async fn run_response_archive_writer(
                     attempt = publication_attempt,
                     elapsed_ms = publication_started.elapsed().as_millis() as u64,
                     "complete carrier source awaits object storage publication");
-                let delay = crate::archive_staging::cleanup_backoff_with_jitter(
-                    identity.request_id,
-                    publication_attempt.min(u32::MAX as u64) as u32,
-                )
-                .min(30_000);
-                tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+                let expected = crate::archive::StagedArchiveObject {
+                    object_locator: format!("{}/body.json", captured.staging.canonical_prefix()),
+                    size_bytes: source.len(),
+                    blake3_digest: source.digest().to_owned(),
+                };
+                let candidate = state
+                    .archive
+                    .staged_cas_reference(identity.tenant_id, &expected)
+                    .ok();
+                if reconcile_or_back_off(publication_attempt, candidate)
+                    .await
+                    .is_some()
+                {
+                    return Ok(WriterOutcome::Transferred);
+                }
             }
             Err(error) => return Err(error),
         }
@@ -1568,12 +1772,16 @@ async fn run_response_archive_writer(
                     stage = "cas_promote", error_kind = kind, attempt = publication_attempt,
                     elapsed_ms = publication_started.elapsed().as_millis() as u64,
                     "sealed original awaits immutable CAS promotion");
-                let delay = crate::archive_staging::cleanup_backoff_with_jitter(
-                    identity.request_id,
-                    publication_attempt.min(u32::MAX as u64) as u32,
-                )
-                .min(30_000);
-                tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+                let candidate = state
+                    .archive
+                    .staged_cas_reference(identity.tenant_id, &staged)
+                    .ok();
+                if reconcile_or_back_off(publication_attempt, candidate)
+                    .await
+                    .is_some()
+                {
+                    return Ok(WriterOutcome::Transferred);
+                }
             }
             Err(error) => return Err(error),
         }
@@ -1591,12 +1799,14 @@ async fn run_response_archive_writer(
                     stage = "root_publish", error_kind = kind, attempt = publication_attempt,
                     elapsed_ms = publication_started.elapsed().as_millis() as u64,
                     "immutable original awaits durable root publication");
-                let delay = crate::archive_staging::cleanup_backoff_with_jitter(
-                    identity.request_id,
-                    publication_attempt.min(u32::MAX as u64) as u32,
-                )
-                .min(30_000);
-                tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+                if reconcile_or_back_off(publication_attempt, Some(object.clone()))
+                    .await
+                    .is_some()
+                {
+                    // Either the target itself or its replay receipt is durable.
+                    // Do not fabricate a publication or SQL binding ACK.
+                    return Ok(WriterOutcome::Transferred);
+                }
             }
             Err(error) => return Err(error),
         }
@@ -1717,6 +1927,71 @@ pub(super) async fn mark_gap_for_test(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn retry_exit_requires_exact_durable_target_and_bytes() {
+        let archive = crate::archive::ArchiveStore::memory_for_test();
+        let id = ArchiveSpoolIdentity {
+            tenant_id: uuid::Uuid::now_v7(),
+            request_id: uuid::Uuid::now_v7(),
+            reservation_id: uuid::Uuid::now_v7(),
+        };
+        let object = archive
+            .put_tenant_content(id.tenant_id, Bytes::from_static(b"abc"))
+            .await
+            .unwrap();
+        let canonical = CaptureTarget::Response;
+        assert!(
+            canonical
+                .confirmed_original(&archive, id, 3, &object.blake3_digest)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        archive
+            .publish_raw_capture(id.tenant_id, id.request_id, "response", &object)
+            .await
+            .unwrap();
+        assert_eq!(
+            canonical
+                .confirmed_original(&archive, id, 3, &object.blake3_digest)
+                .await
+                .unwrap(),
+            Some(object.clone())
+        );
+        assert!(
+            canonical
+                .confirmed_original(&archive, id, 3, "mismatched")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let attempt = crate::archive::RawResponseAttempt {
+            outbound_attempt: 1,
+            subattempt: 0,
+            upstream_account_id: uuid::Uuid::now_v7(),
+            model_route_id: uuid::Uuid::now_v7(),
+            status_code: 502,
+        };
+        let target = CaptureTarget::DiscardedAttempt(attempt);
+        assert!(
+            target
+                .confirmed_original(&archive, id, 3, &object.blake3_digest)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        archive
+            .publish_response_attempt(id.tenant_id, id.request_id, attempt, &object)
+            .await
+            .unwrap();
+        assert_eq!(
+            target
+                .confirmed_original(&archive, id, 3, &object.blake3_digest)
+                .await
+                .unwrap(),
+            Some(object)
+        );
+    }
     use super::*;
 
     fn offered_input(

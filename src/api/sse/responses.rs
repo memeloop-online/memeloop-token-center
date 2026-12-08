@@ -179,10 +179,10 @@ impl ResponseTerminalHold {
         Ok(())
     }
 
-    fn release(&mut self) -> Bytes {
+    fn release(&mut self) -> Vec<u8> {
         match std::mem::replace(&mut self.state, ResponseTerminalHoldState::Idle) {
-            ResponseTerminalHoldState::Idle => Bytes::new(),
-            ResponseTerminalHoldState::Holding(held) => Bytes::from(held),
+            ResponseTerminalHoldState::Idle => Vec::new(),
+            ResponseTerminalHoldState::Holding(held) => held,
         }
     }
 }
@@ -272,6 +272,11 @@ impl ResponsesStreamingSanitizer {
                 return Err(rejection.code);
             }
         }
+        if let Some(budget) = self.framer.allocation_budget() {
+            return budget
+                .transfer_output(output)
+                .ok_or("upstream_response_memory_capacity");
+        }
         Ok(Bytes::from(output))
     }
 
@@ -303,10 +308,10 @@ impl ResponsesStreamingSanitizer {
         self.progress_heartbeat = None;
         if let Some(budget) = self.framer.allocation_budget() {
             return budget
-                .retain_output(terminal)
+                .transfer_output(terminal)
                 .ok_or("upstream_response_memory_capacity");
         }
-        Ok(terminal)
+        Ok(Bytes::from(terminal))
     }
 
     pub(in crate::api) fn saw_protocol_event(&self) -> bool {
@@ -542,14 +547,13 @@ impl ResponsesStreamingSanitizer {
 
     fn append_output(&mut self, output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {
         if self.terminal_hold.is_active() {
-            if let ResponseTerminalHoldState::Holding(held) = &mut self.terminal_hold.state {
-                if self
+            if let ResponseTerminalHoldState::Holding(held) = &mut self.terminal_hold.state
+                && self
                     .framer
                     .allocation_budget()
                     .is_some_and(|budget| !budget.reserve_vec(held, bytes.len()))
-                {
-                    return Err("upstream_response_memory_capacity");
-                }
+            {
+                return Err("upstream_response_memory_capacity");
             }
             self.terminal_hold.append(bytes)?;
         } else {

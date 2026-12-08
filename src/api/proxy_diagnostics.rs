@@ -61,6 +61,44 @@ impl Context {
     }
 }
 
+/// Observes execute boundaries, not wire delivery or the first model token.
+pub(super) struct UpstreamSend {
+    context: Context,
+    outbound_attempt: usize,
+    connect_attempt: usize,
+    started: Instant,
+}
+
+impl UpstreamSend {
+    pub(super) fn start(context: Context, outbound_attempt: usize, connect_attempt: usize) -> Self {
+        let observation = Self {
+            context,
+            outbound_attempt,
+            connect_attempt,
+            started: Instant::now(),
+        };
+        observation.emit("send_started", None);
+        observation
+    }
+
+    pub(super) fn headers_available(&self, status: u16) {
+        self.emit("headers_available", Some(status));
+    }
+
+    fn emit(&self, phase: &'static str, status: Option<u16>) {
+        tracing::info!(
+            request_id = %self.context.request_id,
+            outbound_attempt = self.outbound_attempt,
+            connect_attempt = self.connect_attempt,
+            phase,
+            elapsed_ms = self.started.elapsed().as_millis() as u64,
+            request_elapsed_ms = self.context.started.elapsed().as_millis() as u64,
+            status,
+            "proxy upstream execute observation"
+        );
+    }
+}
+
 /// Only exact supported paths become labels. Query strings and arbitrary
 /// path segments never enter logs.
 pub(super) fn route_class(path: &str) -> Option<&'static str> {
@@ -208,6 +246,42 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn upstream_execute_boundaries_preserve_attempt_and_only_observed_headers() {
+        let writer = Writer::default();
+        let sink = writer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(move || sink.clone())
+            .finish();
+        let context = Context::new();
+        tracing::subscriber::with_default(subscriber, || {
+            let success = UpstreamSend::start(context, 2, 1);
+            success.headers_available(503);
+            let _failed = UpstreamSend::start(context, 3, 1);
+        });
+        let bytes = writer.0.lock().unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let events: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["fields"]["phase"], "send_started");
+        assert_eq!(events[1]["fields"]["phase"], "headers_available");
+        assert_eq!(events[1]["fields"]["status"], 503);
+        assert_eq!(events[2]["fields"]["phase"], "send_started");
+        for event in &events {
+            assert_eq!(
+                event["fields"]["request_id"],
+                context.request_id.to_string()
+            );
+        }
+        assert_eq!(events[0]["fields"]["outbound_attempt"], 2);
+        assert_eq!(events[2]["fields"]["outbound_attempt"], 3);
     }
 
     #[test]

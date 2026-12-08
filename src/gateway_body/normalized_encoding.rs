@@ -107,7 +107,7 @@ pub(crate) async fn encode(
     .map_err(|_| AppError::internal("normalized_encoding_join"))??;
     drop(cancel_on_drop);
     scope.confirm_body_write()?;
-    let source = BodyCarrier::from_owned_staged(staged, capture, scope)?;
+    let source = BodyCarrier::from_owned_staged(staged, selected, capture, scope)?;
     previous.release_unretained_json();
     Ok(source)
 }
