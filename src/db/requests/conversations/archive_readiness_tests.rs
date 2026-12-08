@@ -4018,18 +4018,11 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
             );
             assert_eq!(archive.get(&initial.object_locator).await.unwrap(), bytes);
             assert_eq!(archive.get(&carrier_locator).await.unwrap(), bytes);
-            while baseline
-                .verify_next_page(db, &clickhouse, &clickhouse, 16)
-                .await
-                .unwrap()
-                != 0
-            {}
-            baseline
-                .verify_surface_parity(db, &clickhouse)
-                .await
-                .unwrap();
-            baseline.finish(db).await.unwrap();
-            db.history_resume_delivery(owner, epoch).await.unwrap();
+            // The real 60-second reaper grace can outlive an idle source
+            // transaction. Close this intentionally unfinished fixture run
+            // through its exact fence; never resume a timed-out snapshot.
+            drop(baseline);
+            db.history_abort_source_snapshot(owner, epoch).await.unwrap();
             source.close().await;
             fixture.state.db.close().await;
         },
