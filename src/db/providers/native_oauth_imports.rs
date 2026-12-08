@@ -691,6 +691,7 @@ fn kimi_device_identity(credential: &UpstreamCredential) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use sha2::Digest;
 
     fn credential(device: &str, token: &str) -> UpstreamCredential {
