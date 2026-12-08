@@ -1516,8 +1516,14 @@ pub async fn recover_exact_secondary_session_body(
         return Ok((false, false));
     }
     let projected =
-        archive_session_body_with_lease(state, owner, exact.request_id, true, Some(exact)).await?;
-    Ok((true, projected))
+        archive_session_body_with_lease(state, owner, exact.request_id, true, Some(exact)).await;
+    if !matches!(projected, Ok(true)) {
+        state
+            .db
+            .release_exact_secondary_session_body(exact, owner)
+            .await?;
+    }
+    Ok((true, projected?))
 }
 
 async fn archive_session_body_with_lease(
@@ -1632,16 +1638,17 @@ async fn archive_session_body_with_result(
         {
             return Ok(false);
         }
-        if !state
-            .db
-            .bind_raw_capture_for_projection(
-                tenant_id,
-                request_id,
-                "response",
-                &response,
-                lease_owner,
-            )
-            .await?
+        if exact.is_none()
+            && !state
+                .db
+                .bind_raw_capture_for_projection(
+                    tenant_id,
+                    request_id,
+                    "response",
+                    &response,
+                    lease_owner,
+                )
+                .await?
         {
             return Ok(false);
         }
@@ -1674,16 +1681,17 @@ async fn archive_session_body_with_result(
         {
             return Ok(false);
         }
-        if !state
-            .db
-            .bind_raw_capture_for_projection(
-                tenant_id,
-                request_id,
-                "request",
-                &request,
-                lease_owner,
-            )
-            .await?
+        if exact.is_none()
+            && !state
+                .db
+                .bind_raw_capture_for_projection(
+                    tenant_id,
+                    request_id,
+                    "request",
+                    &request,
+                    lease_owner,
+                )
+                .await?
         {
             return Ok(false);
         }
@@ -1761,10 +1769,6 @@ async fn archive_session_body_with_result(
         }
         Err(error) => {
             if exact.is_some() {
-                state
-                    .db
-                    .defer_session_body_archive(lease_owner, request_id)
-                    .await?;
                 return Err(error);
             }
             let retry = if let Some(identity) = locators.source_identity {
@@ -1817,7 +1821,8 @@ async fn archive_session_body_with_result(
     if exact.is_some() && !prepared.coverage_complete {
         return Err(AppError::storage("exact_session_body_coverage_incomplete"));
     }
-    if let Some(identity) = locators.source_identity
+    if exact.is_none()
+        && let Some(identity) = locators.source_identity
         && !locators.source_recorded
     {
         state
@@ -1831,26 +1836,22 @@ async fn archive_session_body_with_result(
             )
             .await?;
     }
-    for side in ["request", "response"] {
-        if let Some(object) = state
-            .archive
-            .raw_capture_reference(tenant_id, request_id, side)
-            .await?
-        {
-            if exact.is_some_and(|exact| {
-                let source = if side == "request" {
-                    &exact.request
-                } else {
-                    &exact.response
-                };
-                !crate::archive::same_raw_bytes(source, &object)
-            }) {
-                return Err(AppError::storage("exact_session_body_source_changed"));
-            }
-            if !state
-                .db
-                .bind_raw_capture_for_projection(tenant_id, request_id, side, &object, lease_owner)
+    if exact.is_none() {
+        for side in ["request", "response"] {
+            if let Some(object) = state
+                .archive
+                .raw_capture_reference(tenant_id, request_id, side)
                 .await?
+                && !state
+                    .db
+                    .bind_raw_capture_for_projection(
+                        tenant_id,
+                        request_id,
+                        side,
+                        &object,
+                        lease_owner,
+                    )
+                    .await?
             {
                 return Ok(false);
             }
@@ -1862,28 +1863,46 @@ async fn archive_session_body_with_result(
         media,
         publication,
         coverage_complete,
+        exact_raw_objects,
         ..
     } = prepared;
-    if !state
-        .db
-        .prepare_archived_session_body_archive(lease_owner, request_id, atoms, &nodes, &media)
-        .await?
-    {
-        return Ok(false);
-    }
-    if coverage_complete
-        && !state
-            .db
-            .retain_semantic_coverage_obligation(lease_owner, request_id, &publication)
-            .await?
-    {
-        return Ok(false);
-    }
     tracing::debug!(%request_id, %lease_owner, stage = "semantic_projection_start", "conversation projection stage");
-    let result = state
-        .db
-        .project_claimed_conversation_projection_task(lease_owner, request_id)
-        .await;
+    let result = if let Some(exact) = exact {
+        let objects = exact_raw_objects
+            .ok_or_else(|| AppError::storage("exact_session_body_coverage_incomplete"))?;
+        state
+            .db
+            .project_exact_secondary_session_body(
+                lease_owner,
+                exact,
+                atoms,
+                &nodes,
+                &media,
+                &publication,
+                &objects,
+            )
+            .await
+    } else {
+        if !state
+            .db
+            .prepare_archived_session_body_archive(lease_owner, request_id, atoms, &nodes, &media)
+            .await?
+        {
+            return Ok(false);
+        }
+        if coverage_complete
+            && !state
+                .db
+                .retain_semantic_coverage_obligation(lease_owner, request_id, &publication)
+                .await?
+        {
+            return Ok(false);
+        }
+        state
+            .db
+            .project_claimed_conversation_projection_task(lease_owner, request_id)
+            .await
+    };
     tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), stage = "semantic_projection_done", "conversation projection stage");
     let projected = result?;
     #[cfg(test)]

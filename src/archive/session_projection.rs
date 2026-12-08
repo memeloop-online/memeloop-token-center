@@ -642,6 +642,7 @@ pub(crate) struct PreparedSessionBody {
     pub request_digest: [u8; 32],
     pub publication: super::SemanticPublication,
     pub coverage_complete: bool,
+    pub exact_raw_objects: Option<[CasArchiveObject; 2]>,
 }
 
 impl Context {
@@ -1566,6 +1567,15 @@ impl Context {
                 .map_err(|_| invalid())?,
         )
         .max(1);
+        let exact_raw_objects = if self.exact_sources.is_some() {
+            let raw = manifest.raw_sources.as_ref().ok_or_else(invalid)?;
+            Some([
+                raw.request.clone(),
+                raw.response.clone().ok_or_else(invalid)?,
+            ])
+        } else {
+            None
+        };
         let publication = self
             .runtime
             .block_on(self.archive.publish_semantic_manifest(&manifest))?;
@@ -1577,6 +1587,7 @@ impl Context {
             request_digest,
             publication,
             coverage_complete,
+            exact_raw_objects,
         }))
     }
 }

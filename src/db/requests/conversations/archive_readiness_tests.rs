@@ -3612,24 +3612,33 @@ async fn exact_secondary_claim_contract(url: String) {
     let fixture = Fixture::new(url, true).await;
     let db = &fixture.state.db;
     let id = fixture.request_id.to_string();
-    let request = fixture
-        .state
-        .archive
-        .put_tenant_content(
-            fixture.key.tenant_id,
-            Bytes::from_static(br#"{"messages":[]}"#),
-        )
-        .await
-        .unwrap();
-    let response = fixture
-        .state
-        .archive
-        .put_tenant_content(
-            fixture.key.tenant_id,
-            Bytes::from_static(br#"{"choices":[]}"#),
-        )
-        .await
-        .unwrap();
+    let archive = &fixture.state.archive;
+    let request_bytes = Bytes::from_static(
+        br#"{"messages":[{"role":"user","content":"reviewed original question"}]}"#,
+    );
+    let response_bytes = Bytes::from_static(
+        br#"{"choices":[{"message":{"role":"assistant","content":"reviewed original answer"},"finish_reason":"stop"}]}"#,
+    );
+    let mut raw_objects = Vec::new();
+    let mut old_objects = Vec::new();
+    for (side, bytes) in [("request", &request_bytes), ("response", &response_bytes)] {
+        let mut old = archive
+            .put_tenant_content(fixture.key.tenant_id, bytes.clone())
+            .await
+            .unwrap();
+        archive
+            .publish_raw_capture(fixture.key.tenant_id, fixture.request_id, side, &old)
+            .await
+            .unwrap();
+        raw_objects.push(old.clone());
+        old.object_locator = format!("legacy-fixture/{id}/{side}");
+        archive
+            .put(&old.object_locator, bytes.clone())
+            .await
+            .unwrap();
+        old_objects.push(old);
+    }
+    let [request, response]: [_; 2] = old_objects.try_into().unwrap();
     let created_at: i64 =
         sqlx::query_scalar("SELECT created_at FROM request_record_locators WHERE id=$1")
             .bind(&id)
@@ -3679,4 +3688,82 @@ async fn exact_secondary_claim_contract(url: String) {
     assert_eq!(actual.1, None);
     assert_eq!(actual.2, snapshot);
     assert!(actual.3 == owner.to_string() || actual.3 == contender.to_string());
+
+    let winner = Uuid::parse_str(&actual.3).unwrap();
+    db.release_exact_secondary_session_body(&exact, winner)
+        .await
+        .unwrap();
+    archive.remove_raw_body_for_test(&raw_objects[1]).await;
+    assert!(
+        archive
+            .raw_capture_reference(exact.tenant_id, exact.request_id, "response")
+            .await
+            .unwrap()
+            .is_some(),
+        "the typed root still declares the reviewed response"
+    );
+    assert!(
+        crate::worker::recover_exact_secondary_session_body(&fixture.state, &exact)
+            .await
+            .is_err(),
+        "missing typed content must reject the reviewed operation"
+    );
+    let untouched = db
+        .session_body_locators(exact.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(untouched.request, exact.request.object_locator);
+    assert_eq!(
+        untouched.response.as_deref(),
+        Some(exact.response.object_locator.as_str())
+    );
+    let still_reviewed: (Option<i64>, String, Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT projected_at,semantic_snapshot_json,terminal_lease_owner,terminal_lease_expires_at FROM conversation_projection_outbox WHERE request_id=$1",
+    )
+    .bind(&id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(still_reviewed, (None, snapshot.to_string(), None, None));
+
+    archive
+        .put_tenant_content(exact.tenant_id, response_bytes.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::worker::recover_exact_secondary_session_body(&fixture.state, &exact)
+            .await
+            .unwrap(),
+        (true, true),
+        "the original reviewed input can retry after the actual content returns"
+    );
+    let bound = db
+        .session_body_locators(exact.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.request, raw_objects[0].object_locator);
+    assert_eq!(
+        bound.response.as_deref(),
+        Some(raw_objects[1].object_locator.as_str())
+    );
+    for (object, bytes) in raw_objects.iter().zip([request_bytes, response_bytes]) {
+        let actual = archive
+            .get_tenant_content(exact.tenant_id, object, bytes.len())
+            .await
+            .unwrap();
+        assert_eq!(actual, bytes);
+    }
+    let leaf: String = sqlx::query_scalar(
+        "SELECT leaf_node_hash FROM conversation_observations WHERE request_id=$1",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        archive
+            .semantic_archive_authority(exact.tenant_id, exact.request_id, &leaf)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
