@@ -406,7 +406,10 @@ jobs:
           cargo test --locked --lib db::archive_staging::backend_tests 2>&1 | tee /tmp/staging-db.log
           grep -F '2 passed; 0 failed' /tmp/staging-db.log
           cargo test --locked --lib archive::routing_tests 2>&1 | tee /tmp/staging-routing.log
-          grep -F '6 passed; 0 failed' /tmp/staging-routing.log
+          case "${{ inputs.contract }}" in
+            historical-retirement) grep -F '9 passed; 0 failed; 1 ignored' /tmp/staging-routing.log ;;
+            staging-155) grep -F '6 passed; 0 failed' /tmp/staging-routing.log ;;
+          esac
           cargo test --locked --lib training_cas_real_s3_configuration_and_reader -- --ignored 2>&1 | tee /tmp/staging-rustfs.log
           grep -F '1 passed; 0 failed' /tmp/staging-rustfs.log
       - name: Verify historical retirement with real PostgreSQL, ClickHouse and RustFS
