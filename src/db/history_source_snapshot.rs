@@ -839,10 +839,17 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(receipts, 0, "pending epoch cannot obtain a source receipt");
-        // Await the rejected RR socket's queued rollback before inspecting its
-        // virtual transaction; the coordinator must not mistake it for a user.
-        drop(source.pool.acquire().await.unwrap());
-        assert!(database.history_capture_horizon_ready().await.unwrap());
+        // Finish a round trip after the rejected RR rollback, then keep the
+        // socket idle and checked out while observing the horizon. Dropping a
+        // checkout starts an asynchronous return-to-pool ping of its own.
+        {
+            let mut source_connection = source.pool.acquire().await.unwrap();
+            sqlx::query("SELECT 1")
+                .execute(&mut *source_connection)
+                .await
+                .unwrap();
+            assert!(database.history_capture_horizon_ready().await.unwrap());
+        }
         // The next preflight naturally drains that cohort. A second activation
         // in the backfill gap must also fail before reading a source or cursor.
         let rejected = database
