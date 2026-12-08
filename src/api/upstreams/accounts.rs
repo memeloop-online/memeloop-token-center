@@ -1574,12 +1574,13 @@ mod tests {
         ] {
             let mut rejected = valid.clone();
             rejected["oauth_refresh_binding"] = invalid;
-            assert_eq!(
-                put(control.clone(), bootstrap, original.id, rejected)
-                    .await
-                    .status(),
-                StatusCode::UNPROCESSABLE_ENTITY,
-            );
+            let response = put(control.clone(), bootstrap, original.id, rejected).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), 32 * 1024)
+                .await
+                .unwrap();
+            let problem: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(problem["error"]["code"], "invalid_request");
         }
         assert!(
             state
