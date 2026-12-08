@@ -1282,31 +1282,12 @@ pub(crate) async fn settle_terminal_usage_in_transaction(
     settle_token_usage_with_explicit_charge(tx, reservation, usage, now, actual_micros, false).await
 }
 
-pub(crate) async fn settle_metered_usage_in_transaction(
-    tx: &mut Transaction<'_, Any>,
-    reservation: &MeteredUsageReservation,
-    billed_units: i64,
-    now: i64,
-) -> Result<i64, AppError> {
-    settle_metered_usage_with_projection_lock(tx, reservation, billed_units, now, true).await
-}
-
 // The caller must already hold the stats gate before request/financial locks.
 pub(super) async fn settle_metered_usage_with_stats_gate_held(
     tx: &mut Transaction<'_, Any>,
     reservation: &MeteredUsageReservation,
     billed_units: i64,
     now: i64,
-) -> Result<i64, AppError> {
-    settle_metered_usage_with_projection_lock(tx, reservation, billed_units, now, false).await
-}
-
-async fn settle_metered_usage_with_projection_lock(
-    tx: &mut Transaction<'_, Any>,
-    reservation: &MeteredUsageReservation,
-    billed_units: i64,
-    now: i64,
-    lock_projection: bool,
 ) -> Result<i64, AppError> {
     if billed_units < 0 || billed_units > reservation.unit_ceiling {
         return Err(AppError::BadRequest(
@@ -1324,7 +1305,7 @@ async fn settle_metered_usage_with_projection_lock(
         &TokenUsage::default(),
         now,
         Some(actual_micros),
-        lock_projection,
+        false,
     )
     .await
 }
