@@ -331,7 +331,7 @@ impl HistorySourceSnapshot {
             .map(|row| row.0.clone())
             .collect::<Vec<_>>();
         let existing = reader.baseline_snapshots(&identities).await?;
-        let mut summaries = history_immutable_outbox::SummaryBatch::default();
+        let summaries = history_immutable_outbox::SummaryBatch::default();
         let mut expected = Vec::with_capacity(page.rows.len());
         let mut missing = Vec::new();
         for ((identity, revision, authority), existing) in page.rows.iter().zip(existing) {
@@ -342,7 +342,7 @@ impl HistorySourceSnapshot {
                             envelope,
                             identity.clone(),
                             *revision,
-                            &mut summaries,
+                            &summaries,
                         )
                         .await?
                 }
