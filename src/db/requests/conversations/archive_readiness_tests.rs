@@ -799,9 +799,26 @@ impl Fixture {
         archive_before_terminal: ArchiveBeforeTerminal,
         project_terminal: bool,
     ) -> Self {
-        let mut state = AppState::initialize(Config::for_test(database_url))
-            .await
-            .unwrap();
+        Self::new_with_config(
+            Config::for_test(database_url),
+            inline_request,
+            protocol,
+            admission,
+            archive_before_terminal,
+            project_terminal,
+        )
+        .await
+    }
+
+    async fn new_with_config(
+        config: Config,
+        inline_request: bool,
+        protocol: Option<&str>,
+        admission: Option<crate::gateway_body::request_spool::RequestSpoolAdmission>,
+        archive_before_terminal: ArchiveBeforeTerminal,
+        project_terminal: bool,
+    ) -> Self {
+        let mut state = AppState::initialize(config).await.unwrap();
         if let Some(admission) = admission {
             state.responses_request_spool = admission;
         }
@@ -3600,3 +3617,180 @@ async fn postgres_identity_projection_busy_yields_and_preserves_page_cursor() {
 
 #[path = "active_primary_lease_tests.rs"]
 mod active_primary_lease_tests;
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL, ClickHouse and RustFS acceptance services"]
+async fn historical_retirement_waits_for_current_history_on_real_services() {
+    use crate::archive_staging::{
+        ArchiveStagingIntentDigest, ArchiveStagingKey, ArchiveStagingLeaseOwner,
+        ArchiveStagingOwner, ArchiveStagingPurpose, BeginArchiveStagingInput,
+        BeginArchiveStagingResult,
+    };
+    run_postgres(
+        Some("isolated historical retirement contract"),
+        |url| async move {
+            let mut config = Config::for_test(url);
+            config.archive_backend = crate::config::ArchiveBackend::S3;
+            config.s3_endpoint = Some(std::env::var("MTC_RUSTFS_TEST_ENDPOINT").unwrap());
+            config.s3_bucket = Some(std::env::var("MTC_RUSTFS_TEST_BUCKET").unwrap());
+            config.s3_access_key = Some(std::env::var("MTC_RUSTFS_TEST_ACCESS_KEY").unwrap());
+            config.s3_secret_key = Some(std::env::var("MTC_RUSTFS_TEST_SECRET_KEY").unwrap());
+            config.s3_region = "us-east-1".into();
+            config.s3_allow_http = true;
+            let fixture = Fixture::new_with_config(
+                config,
+                true,
+                None,
+                None,
+                ArchiveBeforeTerminal::Pending,
+                true,
+            )
+            .await;
+            fixture.capture().await;
+            for _ in 0..2 {
+                assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+            }
+            let db = &fixture.state.db;
+            let archive = &fixture.state.archive;
+            let request = fixture.request_id;
+            let tenant = fixture.key.tenant_id;
+            let initial = archive
+                .raw_capture_reference(tenant, request, "request")
+                .await
+                .unwrap()
+                .unwrap();
+            let bytes = archive.get(&initial.object_locator).await.unwrap();
+            let key = ArchiveStagingKey::new(
+                ArchiveStagingOwner::ProxyRequest(request),
+                ArchiveStagingPurpose::Request,
+                Uuid::now_v7(),
+            )
+            .unwrap();
+            let BeginArchiveStagingResult::Created(lease) = db
+                .begin_archive_staging_attempt(BeginArchiveStagingInput {
+                    key,
+                    intent_digest: ArchiveStagingIntentDigest::new("ab".repeat(32)).unwrap(),
+                    lease_token: Uuid::now_v7(),
+                    lease_owner: ArchiveStagingLeaseOwner::new("history-retirement-fixture")
+                        .unwrap(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("fixture attempt must be new")
+            };
+            let old = format!("{}/body.json", lease.key.canonical_prefix());
+            archive.put(&old, bytes.clone()).await.unwrap();
+            assert!(db.bind_archive_staging_attempt(&lease, &old).await.unwrap());
+            assert_eq!(
+                sqlx::query(
+                    "UPDATE request_records SET request_object=$1 WHERE id=$2 AND tenant_id=$3"
+                )
+                .bind(&old)
+                .bind(request.to_string())
+                .bind(tenant.to_string())
+                .execute(&db.pool)
+                .await
+                .unwrap()
+                .rows_affected(),
+                1,
+            );
+            let owner = fixture.claim().await;
+            assert!(
+                db.bind_raw_capture_for_projection(tenant, request, "request", &initial, owner)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                crate::worker::archive_session_body(&fixture.state, owner, request)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                db.historical_staging_retirement_held(lease.key)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !db.release_bound_archive_staging_attempt(lease.key, &old)
+                    .await
+                    .unwrap()
+            );
+            db.recover_semantic_raw_retirement().await.unwrap();
+            assert_eq!(archive.get(&old).await.unwrap(), bytes);
+            assert!(
+                db.historical_staging_retirement_held(lease.key)
+                    .await
+                    .unwrap()
+            );
+
+            let clickhouse = crate::request_history::ClickHouse::new(
+                reqwest::Client::new(),
+                &std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap(),
+                std::env::var("MTC_REQUEST_HISTORY_DATABASE").unwrap(),
+                "default".into(),
+                String::new(),
+            )
+            .unwrap();
+            clickhouse.initialize().await.unwrap();
+            db.history_start().await.unwrap();
+            while !db.history_backfill_done().await.unwrap() {
+                db.history_backfill_page(16).await.unwrap();
+            }
+            crate::request_history::migration::drain(db, &clickhouse, 16)
+                .await
+                .unwrap();
+            let source = db
+                .clone()
+                .with_auxiliary_pool_max_connections(1)
+                .independent_persistence_pool();
+            let owner = Uuid::now_v7();
+            let mut baseline = db
+                .history_begin_source_snapshot(&source, owner)
+                .await
+                .unwrap();
+            let epoch = baseline.receipt["epoch"].as_i64().unwrap();
+            while baseline
+                .verify_next_page(db, &clickhouse, &clickhouse, 16)
+                .await
+                .unwrap()
+                != 0
+            {}
+            baseline
+                .verify_surface_parity(db, &clickhouse)
+                .await
+                .unwrap();
+            baseline.finish(db).await.unwrap();
+            db.history_resume_delivery(owner, epoch).await.unwrap();
+            source.close().await;
+            assert_eq!(
+                crate::request_history::migration::verify(db, &clickhouse)
+                    .await
+                    .unwrap()["cutover_ready"],
+                true
+            );
+            db.history_switch_watermark(&clickhouse).await.unwrap();
+            db.recover_semantic_raw_retirement().await.unwrap();
+            assert!(
+                !db.historical_staging_retirement_held(lease.key)
+                    .await
+                    .unwrap()
+            );
+            let reaper = crate::archive_reaper::ArchiveReaper::new(
+                db.clone(),
+                archive.clone(),
+                ArchiveStagingLeaseOwner::new("history-retirement-reaper").unwrap(),
+            );
+            reaper.reap_once().await.unwrap();
+            assert!(
+                archive
+                    .archive_staging_segment_is_empty(lease.key)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(archive.get(&initial.object_locator).await.unwrap(), bytes);
+            fixture.state.db.close().await;
+        },
+    )
+    .await;
+}
