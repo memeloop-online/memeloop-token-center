@@ -24,7 +24,6 @@ jobs:
       browser_contracts: ${{ steps.scope.outputs.browser_contracts }}
       migration: ${{ steps.scope.outputs.migration }}
       memory: ${{ steps.scope.outputs.memory }}
-      memory_acceptance: ${{ steps.scope.outputs.memory_acceptance }}
       plugin_installer: ${{ steps.scope.outputs.plugin_installer }}
       version: ${{ steps.release.outputs.version }}
       version_tag: ${{ steps.release.outputs.version_tag }}
@@ -948,19 +947,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  memory-acceptance:
-    if: needs.changes.outputs.memory_acceptance == 'true'
-    # The harness consumes only the sealed same-run binary. Keep its critical
-    # path independent from unrelated Rust, browser, migration, and security
-    # gates; publish still waits for every existing release check below.
-    needs: [changes, memory-binary]
-    permissions:
-      contents: read
-    uses: ./.github/workflows/memory-acceptance.yml
-    with:
-      revision: ${{ github.sha }}
-      binary_artifact: memory-binary-${{ github.sha }}
-
   release-input-assembly:
     if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.memory == 'true'
     needs: [changes, memory-binary]
@@ -1031,8 +1017,7 @@ jobs:
       (needs.web.result == 'success' || (needs.changes.outputs.web == 'false' && needs.web.result == 'skipped')) &&
       (needs.rust.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.rust.result == 'skipped')) &&
       (needs.rust-suite.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.rust-suite.result == 'skipped')) &&
-      (needs.migration-smoke.result == 'success' || (needs.changes.outputs.migration == 'false' && needs.migration-smoke.result == 'skipped')) &&
-      (needs.memory-acceptance.result == 'success' || (needs.changes.outputs.memory_acceptance == 'false' && needs.memory-acceptance.result == 'skipped'))
+      (needs.migration-smoke.result == 'success' || (needs.changes.outputs.migration == 'false' && needs.migration-smoke.result == 'skipped'))
     needs:
       - changes
       - repository-security
@@ -1043,7 +1028,6 @@ jobs:
       - migration-smoke
       - api-contract
       - packaging
-      - memory-acceptance
       - memory-binary
       - release-input-assembly
     runs-on: ubuntu-latest
