@@ -265,7 +265,7 @@ async fn broken_group_configuration_continues_to_the_upstream() {
 }
 
 #[tokio::test]
-#[ignore = "requires MTC_PREFERRED_ACCOUNT_PACKAGE built in CI"]
+#[ignore = "requires MTC_PREFERRED_ACCOUNT_PACKAGE supplied to CI"]
 async fn preferred_account_real_gateway_uses_order_without_overriding_native_health() {
     let native = MockServer::start().await;
     let preferred = MockServer::start().await;
