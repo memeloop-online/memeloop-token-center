@@ -1089,6 +1089,8 @@ mod tests {
 
         const REQUEST: &[u8] = br#"{"stream":true, "model":"kimi-fixture", "messages":[{"role":"user","content":"fixture"}]}"#;
         const SSE: &[u8] = b"data: {\"choices\":[]}\n\ndata: [DONE]\n\n";
+        const MESSAGES_REQUEST: &[u8] = br#"{"stream":true, "model":"kimi-fixture", "max_tokens":16, "messages":[{"role":"user","content":"fixture"}]}"#;
+        const MESSAGES_SSE: &[u8] = b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         let (state, directory) = crate::api::tests::test_state().await;
         let root = directory.path().join("signed-forward");
         std::fs::create_dir(&root).unwrap();

@@ -1174,13 +1174,13 @@ mod tests {
             json!({"connect_attempts": 2}),
         );
         assert_eq!(
-            codex_model_sync_config(&base),
-            codex_model_sync_config(&policy)
+            config_without_field(&base, "transport_policy"),
+            config_without_field(&policy, "transport_policy")
         );
         policy["reservation_token_bounds"]["gpt-codex"] = json!(200);
         assert_ne!(
-            codex_model_sync_config(&base),
-            codex_model_sync_config(&policy)
+            config_without_field(&base, "transport_policy"),
+            config_without_field(&policy, "transport_policy")
         );
     }
 
