@@ -1646,9 +1646,22 @@ async fn source_credit_survives_four_upload_contenders_without_cross_pool_starva
             .is_none()
     );
     drop(contenders);
-    tokio::time::timeout(std::time::Duration::from_secs(15), sealed.wait())
-        .await
-        .unwrap();
+    let settlement = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        sealed.wait_result_for_test(),
+    )
+    .await;
+    assert!(
+        settlement.is_ok(),
+        "multipart settlement timed out after releasing contenders: stream={:?}, upload={:?}, proxy={:?}",
+        state.persistence.stream_memory.snapshot(),
+        state.persistence.upload_workspace.snapshot(),
+        state.proxy_memory_budget.snapshot(),
+    );
+    settlement
+        .unwrap()
+        .expect("multipart writer must return its result")
+        .expect("multipart writer must acknowledge complete publication");
     let reference = state
         .archive
         .raw_capture_reference(identity.tenant_id, identity.request_id, "response")

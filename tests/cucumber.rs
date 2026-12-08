@@ -8155,6 +8155,10 @@ async fn wait_for_projected_conversation_requests(world: &TokenCenterWorld, expe
         loop {
             let rows = sqlx::query(
                 "SELECT o.request_id, o.projected_at, o.statistics_outcome, o.attempts,
+                    o.lease_owner, o.terminal_lease_owner,
+                    o.lease_expires_at, o.terminal_lease_expires_at,
+                    CAST(CASE WHEN o.semantic_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS snapshot_present,
+                    CAST(CASE WHEN o.semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_present,
                     request_spool.state AS request_archive_state,
                     response_spool.state AS response_archive_state,
                     CAST(CASE WHEN EXISTS (
@@ -8180,6 +8184,13 @@ async fn wait_for_projected_conversation_requests(world: &TokenCenterWorld, expe
                 "projected_at": row.get::<Option<i64>, _>("projected_at"),
                 "outcome": row.get::<Option<String>, _>("statistics_outcome"),
                 "attempts": row.get::<i64, _>("attempts"),
+                "sampled_at": memeloop_token_center::db::unix_millis(),
+                "primary_owner": row.get::<Option<String>, _>("lease_owner"),
+                "terminal_owner": row.get::<Option<String>, _>("terminal_lease_owner"),
+                "primary_expires_at": row.get::<Option<i64>, _>("lease_expires_at"),
+                "terminal_expires_at": row.get::<Option<i64>, _>("terminal_lease_expires_at"),
+                "snapshot_present": row.get::<i64, _>("snapshot_present"),
+                "payload_present": row.get::<i64, _>("payload_present"),
                 "request_archive_state": row.get::<Option<String>, _>("request_archive_state"),
                 "response_archive_state": row.get::<Option<String>, _>("response_archive_state"),
                 "observed": row.get::<i64, _>("observed"),
