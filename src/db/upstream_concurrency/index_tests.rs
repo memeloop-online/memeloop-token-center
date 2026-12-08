@@ -74,6 +74,20 @@ async fn replay_index_upgrade(database: &Database) {
         .execute(&database.pool)
         .await
         .unwrap();
+    if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        // Only146 was undone; all later schema remains. Execute that real
+        // migration before checking complete-catalog startup and re-entry.
+        let mut transaction = database.pool.begin().await.unwrap();
+        crate::db::migrations::apply_migration_range(
+            &mut transaction,
+            crate::db::migrations::POSTGRES_MIGRATIONS,
+            146,
+            146,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+    }
     database.migrate().await.unwrap();
     database.migrate().await.unwrap();
 }

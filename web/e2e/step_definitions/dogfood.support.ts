@@ -61,25 +61,13 @@ export async function assertOperatorTenantScope(
       assert.ok(options.includes(expectedTenant), `tenant picker options ${JSON.stringify(options)} do not include ${expectedTenant}`);
       return;
     }
-    assert.equal(await page.locator('.console-context').count(), 0, `single tenant ${expectedTenant} must not render a scope card`);
+    assert.equal(await page.locator('.tenant-scope-switcher').count(), 0, `single tenant ${expectedTenant} must not render a scope picker`);
   });
   return pickerExpectation === 'visible' ? tenantPicker : undefined;
 }
 
-export function serviceCredentialInput(scope: Page | Locator): Locator {
-  return scope.getByRole('textbox', { name: /^(服务凭据|Service credential)$/, exact: true });
-}
-
 export function clientCredentialInput(scope: Page | Locator): Locator {
   return scope.getByLabel(/^(客户端凭据|Client credential)$/, { exact: true });
-}
-
-/** A restored credential owns the form until its tenant discovery commits.
- * An explicit connection must begin after that transition, otherwise the
- * successful restoration can correctly clear the matching draft we just filled.
- */
-export function operatorCredentialEntryForm(page: Page): Locator {
-  return page.locator('form.operator-credential[aria-busy="false"]');
 }
 
 export async function connectOperator(
@@ -91,24 +79,44 @@ export async function connectOperator(
   const page = world.requirePage();
   const seed = runtime.requireSeed();
   const expectedCredential = credential ?? seed.serviceCredential;
-  await world.open('/operator?view=system-settings', { theme, locale: 'zh-CN' });
-  // A page reload can restore a remembered credential, so the shell first
-  // performs tenant discovery and only then remounts this form as a
-  // replacement-credential form. Target the form instead of its translated
-  // submit label so both entry points exercise the same user flow.
-  const accessForm = operatorCredentialEntryForm(page);
-  const credentialInput = serviceCredentialInput(accessForm);
-  await credentialInput.waitFor({ state: 'visible' });
-  await credentialInput.fill(expectedCredential);
-  await assertValue(credentialInput, expectedCredential);
-  const tenantDiscovery = page.waitForResponse((response) => {
-    const url = new URL(response.url());
-    return response.request().method() === 'GET'
-      && url.pathname === '/internal/v1/tenants'
-      && response.request().headers().authorization === `Bearer ${expectedCredential}`;
+  assert.ok(runtime.oidc, 'operator journeys require the existing real HTTPS OIDC fixture');
+  assert.ok(world.context);
+  assert.ok(expectedCredential === seed.serviceCredential || expectedCredential === seed.globalServiceCredential,
+    'only the two explicitly granted synthetic management identities can enter operator journeys');
+  await world.context.addCookies([{
+    name: 'synthetic_identity',
+    value: expectedCredential === seed.globalServiceCredential ? 'global-admin' : 'tenant-admin',
+    url: runtime.oidc.issuer,
+    secure: true, httpOnly: true, sameSite: 'Lax',
+  }]);
+  await world.open('/system-settings', { theme, locale: 'zh-CN' });
+  const signIn = page.getByRole('link', { name: /^(登录|Sign in)$/, exact: true });
+  // A context may already hold this identity after an ordinary page reload.
+  await page.getByRole('link', { name: /^(登录|Sign in)$/, exact: true }).or(
+    page.getByRole('button', { name: /^(退出登录|Sign out)$/, exact: true }),
+  ).waitFor();
+  const signOut = page.getByRole('button', { name: /^(退出登录|Sign out)$/, exact: true });
+  if (await signOut.isVisible()) {
+    const logout = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === '/operator/auth/logout');
+    world.expectSessionReadCancellation();
+    await signOut.click();
+    assert.equal((await logout).status(), 204);
+    await signIn.waitFor();
+  }
+  if (await signIn.isVisible()) {
+    const callback = page.waitForResponse(response => new URL(response.url()).pathname === '/operator/auth/callback');
+    await signIn.click();
+    assert.equal((await callback).status(), 303);
+  }
+  await page.getByRole('button', { name: /^(退出登录|Sign out)$/, exact: true }).waitFor();
+  const session = await page.evaluate(async () => {
+    const response = await fetch('/operator/auth/session', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
+    return { status: response.status, value: await response.json() as { session_epoch: string } };
   });
-  await accessForm.locator('button[type="submit"]').click();
-  assert.equal((await tenantDiscovery).status(), 200);
+  assert.equal(session.status, 200);
+  assert.ok(session.value.session_epoch);
+  world.expectSessionReadCancellation();
+  await page.goto('/system-settings');
   const tenantPicker = await assertOperatorTenantScope(page, tenant, pickerExpectation);
   if (tenantPicker && await tenantPicker.inputValue() !== tenant) {
     const scopedReload = page.waitForResponse((response) => {

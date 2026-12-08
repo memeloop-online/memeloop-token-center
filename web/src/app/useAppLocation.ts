@@ -13,6 +13,13 @@ function currentLocation(): AppLocation {
   return readAppLocation(new URL(window.location.href));
 }
 
+function canonicalize(location: AppLocation, index: number) {
+  const href = appHref(location.surface, location.route, location.context);
+  if (historyIndex(window.history.state) !== index || href !== window.location.pathname + window.location.search + window.location.hash) {
+    window.history.replaceState(historyState(index), '', href);
+  }
+}
+
 function historyIndex(state: unknown): number | undefined {
   if (typeof state !== 'object' || state === null || !('mtcNavigationIndex' in state)) return;
   return typeof state.mtcNavigationIndex === 'number' && Number.isSafeInteger(state.mtcNavigationIndex) ? state.mtcNavigationIndex : undefined;
@@ -33,8 +40,7 @@ export function useAppLocation() {
   const revision = useRef(0);
 
   useEffect(() => {
-    const canonicalHref = appHref(current.current.surface, current.current.route, current.current.context);
-    window.history.replaceState(historyState(index.current), '', canonicalHref);
+    canonicalize(current.current, index.current);
   }, []);
 
   useEffect(() => {
@@ -53,12 +59,17 @@ export function useAppLocation() {
         return;
       }
       if (handling.current) { revision.current += 1; restore(targetIndex); return; }
-      if (isSameAppLocation(current.current, next)) { if (targetIndex !== undefined) index.current = targetIndex; return; }
+      if (isSameAppLocation(current.current, next)) {
+        if (targetIndex !== undefined) index.current = targetIndex;
+        if (next.surface === 'operator') canonicalize(next, index.current);
+        return;
+      }
       const request = ++revision.current;
       handling.current = true;
       void guard.current.navigate(() => {
         if (request !== revision.current) return;
         index.current = targetIndex ?? index.current;
+        if (next.surface === 'operator') canonicalize(next, index.current);
         current.current = next;
         setLocation(next);
       }).then(accepted => {

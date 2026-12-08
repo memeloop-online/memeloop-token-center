@@ -54,7 +54,7 @@ test('HTTP decimal u64 revision survives the actual loader without number roundi
   const old = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify(page), { headers: { 'content-type': 'application/json' } });
   try {
-    const result = await createSemanticViewLoader('fixture', () => '/semantic').page('request-a', undefined, new AbortController().signal);
+    const result = await createSemanticViewLoader('fixture', () => '/internal/v1/semantic').page('request-a', undefined, new AbortController().signal);
     assert.equal(result.manifest_revision, '18446744073709551615');
   } finally { globalThis.fetch = old; }
 });
@@ -88,14 +88,16 @@ test('typed readers preserve owner scope and signed content and attachment curso
   const seen: URL[] = [];
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input), 'https://fixture.invalid'); seen.push(url);
-    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture');
+    assert.equal(new Headers(init?.headers).has('authorization'), false);
+    assert.equal(init?.credentials, 'same-origin');
+    assert.equal(init?.redirect, 'error');
     assert.equal(init?.cache, 'no-store');
     if (url.searchParams.has('parts_cursor')) return new Response(JSON.stringify({ manifest_revision: '1', instance_id: 'a', role: 'assistant', parts: [], next_cursor: null }));
     if (url.searchParams.has('content_cursor')) return new Response(JSON.stringify({ manifest_revision: '1', instance_id: 'a', part_index: 0, field: 'text', format: 'text', byte_offset: 0, text: '😀内容', complete: true, next_cursor: null }) + '\n', { headers: { 'content-type': 'application/x-ndjson' } });
     return new Response('attachment bytes');
   };
   try {
-    const loader = createSemanticViewLoader('fixture', () => '/semantic?tenant_external_id=owner');
+    const loader = createSemanticViewLoader('fixture', () => '/internal/v1/semantic?tenant_external_id=owner');
     const signal = new AbortController().signal;
     await loader.parts!('request-a', 'signed/parts', signal);
     for await (const chunk of loader.content!('request-a', 'signed/content', signal)) assert.equal(chunk.text, '😀内容');
@@ -127,7 +129,7 @@ test('content frames share one UTF8 stream and an unverified EOF remains incompl
     } }), { headers: { 'content-type': 'application/x-ndjson' } });
   };
   try {
-    const loader = createSemanticViewLoader('fixture', () => '/semantic');
+    const loader = createSemanticViewLoader('fixture', () => '/internal/v1/semantic');
     const received = [];
     for await (const frame of loader.content!('request-a', 'signed', new AbortController().signal)) received.push(frame);
     assert.equal(requests, 1);

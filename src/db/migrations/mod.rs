@@ -15,6 +15,9 @@ mod online147_tests;
 mod online164;
 #[cfg(test)]
 mod online164_tests;
+mod operator_identity170;
+#[cfg(test)]
+mod operator_identity170_tests;
 mod operator_identity_convergence;
 mod plaintext_sweep;
 #[cfg(test)]
@@ -902,6 +905,21 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../../../migrations/sqlite/0168_exact_import_receipt.sql"),
     },
     EXISTING_SESSION_ANCHOR,
+    Migration {
+        version: 170,
+        name: "operator_identity_links",
+        sql: include_str!("../../../migrations/common/0170_operator_identity_links.sql"),
+    },
+    Migration {
+        version: 171,
+        name: "operator_browser_sessions",
+        sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
+    },
+    Migration {
+        version: 172,
+        name: "operator_human_grants",
+        sql: include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
+    },
 ];
 
 const EXISTING_SESSION_ANCHOR: Migration = Migration {
@@ -1772,6 +1790,21 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../../../migrations/postgres/0168_exact_import_receipt.sql"),
     },
     EXISTING_SESSION_ANCHOR,
+    Migration {
+        version: 170,
+        name: "operator_identity_links",
+        sql: include_str!("../../../migrations/common/0170_operator_identity_links.sql"),
+    },
+    Migration {
+        version: 171,
+        name: "operator_browser_sessions",
+        sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
+    },
+    Migration {
+        version: 172,
+        name: "operator_human_grants",
+        sql: include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
+    },
 ];
 
 pub(super) async fn validate_started_capability(
@@ -1881,6 +1914,9 @@ impl Database {
                 }
                 None => None,
             };
+            if identity.is_none() {
+                operator_identity170::inspect(&mut inspection, POSTGRES_MIGRATIONS).await?;
+            }
             inspection.rollback().await?;
             online147::prepare(&mut connection).await?;
             if wait_for_parent {
@@ -1939,6 +1975,12 @@ impl Database {
                     ));
                 }
             }
+        }
+        if matches!(self.backend, DatabaseBackend::PostgreSql) && initial_identity_ledger.is_none()
+        {
+            // Hold the validated registered170 catalog through successor DDL,
+            // not only during the earlier read-only online-preparation preflight.
+            operator_identity170::inspect(&mut transaction, migrations).await?;
         }
         apply_migration_range(&mut transaction, migrations, i64::MIN, 1).await?;
         // The legacy `*` policy is a snapshot of routes that existed at the
@@ -2039,7 +2081,7 @@ impl Database {
                 ));
             }
         } else {
-            self.install_schema_track(super::capability::SchemaTrack::Linear169)?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear172)?;
         }
         Ok(())
     }
@@ -2167,6 +2209,15 @@ pub(super) async fn apply_migration_range(
             online147::apply(&mut *transaction, migration.sql).await
         } else if migration.version == 164 && transaction.as_mut().backend_name() == "PostgreSQL" {
             online164::apply(&mut *transaction, migration.sql).await
+        } else if migration.version == 170 && transaction.as_mut().backend_name() == "PostgreSQL" {
+            if operator_identity170::adopt(transaction, migrations).await? {
+                Ok(())
+            } else {
+                sqlx::raw_sql(migration.sql)
+                    .execute(&mut **transaction)
+                    .await
+                    .map(|_| ())
+            }
         } else {
             sqlx::raw_sql(migration.sql)
                 .execute(&mut **transaction)
@@ -2338,6 +2389,16 @@ fn is_default_partition_overlap(error: &sqlx::Error) -> bool {
 async fn remove_post153_fixture_schema(database: &Database) {
     // These isolated fixtures replay migrations after deleting their ledger.
     // Remove later schema in dependency order, preserving real migration DDL.
+    for table in [
+        "operator_human_grants",
+        "operator_browser_sessions",
+        "operator_identity_links",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
     sqlx::query("DROP TABLE existing_session_archive_anchors")
         .execute(&database.pool)
         .await

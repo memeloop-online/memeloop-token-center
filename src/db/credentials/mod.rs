@@ -3,6 +3,9 @@ use super::*;
 mod copy;
 mod keys;
 mod lifecycle;
+mod operator_grants;
+pub(crate) use operator_grants::OperatorGrantSelector;
+mod operator_sessions;
 mod service_tokens;
 
 pub(crate) use keys::{
