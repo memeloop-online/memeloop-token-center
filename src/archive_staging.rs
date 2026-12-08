@@ -290,6 +290,8 @@ impl ArchiveStagingCleanupLease {
 pub struct ArchiveStagingUnreferencedLease {
     pub(crate) lease: ArchiveStagingCleanupLease,
     pub(crate) proved_at: i64,
+    pub(crate) historical_marker: Option<String>,
+    pub(crate) historical_locator: Option<String>,
 }
 
 impl ArchiveStagingUnreferencedLease {

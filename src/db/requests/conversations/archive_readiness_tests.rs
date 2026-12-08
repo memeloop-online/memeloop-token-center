@@ -3681,6 +3681,17 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
             };
             let old = format!("{}/body.json", lease.key.canonical_prefix());
             archive.put(&old, bytes.clone()).await.unwrap();
+            let sibling = format!(
+                "{}/carrier-{}",
+                lease.key.canonical_prefix(),
+                Uuid::now_v7()
+            );
+            let sibling_bytes = Bytes::from_static(b"independently owned live carrier");
+            let sibling_owner =
+                crate::archive::CarrierObjectOwner::new(lease.key, sibling.clone(), &sibling_bytes)
+                    .unwrap();
+            archive.begin_carrier_object(&sibling_owner).await.unwrap();
+            archive.put(&sibling, sibling_bytes.clone()).await.unwrap();
             assert!(db.bind_archive_staging_attempt(&lease, &old).await.unwrap());
             assert_eq!(
                 sqlx::query(
@@ -3852,8 +3863,36 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
                 ArchiveStagingLeaseOwner::new("history-retirement-reaper").unwrap(),
             );
             reaper.reap_once().await.unwrap();
+            let first = db
+                .archive_staging_attempt(lease.key.attempt_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                first.state,
+                crate::archive_staging::ArchiveStagingState::CleanupPending
+            );
             assert!(
-                archive
+                first.empty_observed_at.is_some(),
+                "first exact HEAD does not close cleanup"
+            );
+            let retry_at = first.next_cleanup_at.unwrap();
+            let wait = retry_at.saturating_sub(unix_millis()).saturating_add(100);
+            tokio::time::sleep(std::time::Duration::from_millis(wait.max(0) as u64)).await;
+            reaper.reap_once().await.unwrap();
+            let second = db
+                .archive_staging_attempt(lease.key.attempt_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                second.state,
+                crate::archive_staging::ArchiveStagingState::Cleaned
+            );
+            assert!(archive.get(&old).await.is_err());
+            assert_eq!(archive.get(&sibling).await.unwrap(), sibling_bytes);
+            assert!(
+                !archive
                     .archive_staging_segment_is_empty(lease.key)
                     .await
                     .unwrap()
