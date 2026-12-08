@@ -15,6 +15,16 @@ type CoverageReadGates =
 static COVERAGE_READ_GATES: std::sync::LazyLock<std::sync::Mutex<CoverageReadGates>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Persist only references and digests, never body bytes.
+#[derive(serde::Serialize)]
+pub(super) struct HistoricalRetirementReadback {
+    history: crate::request_history::HistoryIdentity,
+    history_revision: i64,
+    history_hash: String,
+    request: crate::archive::CasArchiveObject,
+    response: crate::archive::CasArchiveObject,
+}
+
 impl Database {
     #[cfg(test)]
     pub(crate) async fn wait_raw_projection_gate_for_test(request: Uuid) {
@@ -165,6 +175,160 @@ impl Database {
         Ok(())
     }
 
+    /// Use the same immutable sources as the semantic publication and the
+    /// selected product history reader. No object I/O under database locks.
+    pub(super) async fn verify_historical_retirement_readback(
+        &self,
+        tenant_id: Uuid,
+        request_id: Uuid,
+        publication: &crate::archive::SemanticPublication,
+    ) -> Result<Option<HistoricalRetirementReadback>, AppError> {
+        if publication.tenant_id != tenant_id || publication.request_id != request_id {
+            return Ok(None);
+        }
+        let archive = self.body_archive()?;
+        let manifest = archive
+            .get_semantic_manifest_streamed(tenant_id, &publication.manifest)
+            .await?;
+        let Some(sources) = manifest.raw_sources else {
+            return Ok(None);
+        };
+        let Some(response) = sources.response else {
+            return Ok(None);
+        };
+        let Some(row) = sqlx::query(
+            "SELECT l.key_id,l.created_at,r.request_object,r.response_object,h.head_revision,h.acknowledged_hash FROM request_record_locators l JOIN request_records r ON r.id=l.id AND r.created_at=l.created_at AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id JOIN request_history_identities h ON h.source='native' AND h.request_id=l.id AND h.created_at=l.created_at AND h.tenant_id=l.tenant_id AND h.key_id=l.key_id WHERE l.id=$1 AND l.tenant_id=$2 AND h.head_revision=h.acknowledged_revision AND h.head_revision>0",
+        )
+        .bind(request_id.to_string())
+        .bind(tenant_id.to_string())
+        .fetch_optional(&self.pool)
+        .await? else { return Ok(None) };
+        let request_locator: Option<String> = row.try_get("request_object")?;
+        let response_locator: Option<String> = row.try_get("response_object")?;
+        if request_locator.as_deref() != Some(sources.request.object_locator.as_str())
+            || response_locator.as_deref() != Some(response.object_locator.as_str())
+        {
+            return Ok(None);
+        }
+        let Some(history_hash): Option<String> = row.try_get("acknowledged_hash")? else {
+            return Ok(None);
+        };
+        let history_revision = row.try_get("head_revision")?;
+        let history = crate::request_history::HistoryIdentity {
+            tenant_id,
+            key_id: parse_uuid(row.try_get("key_id")?)?,
+            created_at: row.try_get("created_at")?,
+            request_id,
+            source: "native".into(),
+        };
+        let history_error = |_| AppError::storage("historical_retirement_history_read_failed");
+        let Some(reader) = self.history_reader().await.map_err(history_error)? else {
+            return Ok(None);
+        };
+        let Some(snapshot) = reader
+            .read_retirement_statistics(&history, history_revision, &history_hash)
+            .await
+            .map_err(history_error)?
+        else {
+            return Ok(None);
+        };
+        let history_archive = &snapshot.read_model["archive"];
+        if history_archive["request_object"].as_str() != request_locator.as_deref()
+            || history_archive["response_object"].as_str() != response_locator.as_deref()
+        {
+            return Ok(None);
+        }
+        archive
+            .verify_tenant_content(tenant_id, &sources.request)
+            .await?;
+        archive.verify_tenant_content(tenant_id, &response).await?;
+        Ok(Some(HistoricalRetirementReadback {
+            history,
+            history_revision,
+            history_hash,
+            request: sources.request,
+            response,
+        }))
+    }
+
+    async fn confirm_historical_staging_retirement(
+        &self,
+        request: &str,
+        snapshot: &str,
+        readback: &HistoricalRetirementReadback,
+    ) -> Result<bool, AppError> {
+        let mut new_snapshot: serde_json::Value = serde_json::from_str(snapshot)
+            .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
+        if new_snapshot["semantic_coverage_ack"]["publication"]
+            != new_snapshot["semantic_coverage_pending"]
+            || new_snapshot["semantic_coverage_ack"]["projected_at"]
+                .as_i64()
+                .is_none()
+            || new_snapshot["semantic_coverage_ack"]["leaf_node_hash"]
+                .as_str()
+                .is_none()
+        {
+            return Ok(false);
+        }
+        new_snapshot["historical_retirement_ack_v1"] = serde_json::to_value(readback)
+            .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
+        let mut tx = self.begin_write_transaction().await?;
+        let outbox = sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2 AND tenant_id=$3 AND key_id=$4 AND semantic_snapshot_json=$5 AND projected_at IS NOT NULL AND statistics_outcome='session_body' AND lease_owner='semantic-raw-retire-v1'")
+            .bind(new_snapshot.to_string())
+            .bind(request)
+            .bind(readback.history.tenant_id.to_string())
+            .bind(readback.history.key_id.to_string())
+            .bind(snapshot)
+            .execute(&mut *tx)
+            .await?;
+        if outbox.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        // Serialize against immutable history capture and repeat the exact
+        // read fence. This is not a new history revision or delivery request.
+        let sql = match self.backend {
+            DatabaseBackend::PostgreSql => {
+                "SELECT head_revision FROM request_history_identities WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4 AND head_revision=$5 AND acknowledged_revision=$5 AND acknowledged_hash=$6 FOR UPDATE"
+            }
+            DatabaseBackend::Sqlite => {
+                "SELECT head_revision FROM request_history_identities WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4 AND head_revision=$5 AND acknowledged_revision=$5 AND acknowledged_hash=$6"
+            }
+        };
+        let history: Option<i64> = sqlx::query_scalar(sql)
+            .bind(request)
+            .bind(readback.history.tenant_id.to_string())
+            .bind(readback.history.key_id.to_string())
+            .bind(readback.history.created_at)
+            .bind(readback.history_revision)
+            .bind(&readback.history_hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if history.is_none() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let released = sqlx::query(
+            "UPDATE archive_staging_attempts SET historical_retirement=NULL, state='cleanup_pending', bound_locator=NULL, next_cleanup_at=$1, updated_at=$1 WHERE owner_id=$2 AND owner_kind='proxy_request' AND purpose IN ('request','response') AND ((state='cleanup_pending' AND attempt_id=$2 AND purpose='request' AND backend_identity IS NULL) OR (state='bound' AND bound_locator IS NOT NULL AND bound_locator NOT IN ($7,$8))) AND historical_retirement=$3 AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL AND EXISTS (SELECT 1 FROM request_records WHERE id=$2 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND request_object=$7 AND response_object=$8)",
+        )
+        .bind(unix_millis())
+        .bind(request)
+        .bind(super::archive_staging::HISTORICAL_RETIREMENT_PENDING)
+        .bind(readback.history.tenant_id.to_string())
+        .bind(readback.history.key_id.to_string())
+        .bind(readback.history.created_at)
+        .bind(&readback.request.object_locator)
+        .bind(&readback.response.object_locator)
+        .execute(&mut *tx)
+        .await?;
+        if !(1..=2).contains(&released.rows_affected()) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Resume retirement independently from projection and finance. The
     /// outbox marker is cleared only after every exact root is a verified
     /// reference-free marker; failures and commit-unknown retain retry duty.
@@ -197,6 +361,22 @@ impl Database {
             // Logical root retirement leaves every CAS object readable. It
             // does not use a global owner scan as physical-GC permission.
             if busy != 0 {
+                continue;
+            }
+            let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND historical_retirement IS NOT NULL")
+                .bind(&request)
+                .fetch_one(&self.pool)
+                .await?;
+            if held != 0 {
+                if let Some(readback) = self
+                    .verify_historical_retirement_readback(tenant_id, request_id, &publication)
+                    .await?
+                {
+                    self.confirm_historical_staging_retirement(&request, &old, &readback)
+                        .await?;
+                }
+                // Detached roots use the normal retry on the now-persisted
+                // receipt, never the pre-confirmation snapshot.
                 continue;
             }
             let manifest = archive
