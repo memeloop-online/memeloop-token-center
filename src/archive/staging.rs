@@ -22,6 +22,15 @@ pub trait ArchiveStagingObjectStore: Send + Sync {
         Ok(0)
     }
 
+    /// Historical evidence identifies only one owned physical object.
+    async fn delete_and_verify_archive_staging_object(
+        &self,
+        _key: ArchiveStagingKey,
+        _locator: &str,
+    ) -> Result<bool, AppError> {
+        Err(AppError::storage("exact_staging_cleanup_unavailable"))
+    }
+
     async fn delete_archive_staging_segment(&self, key: ArchiveStagingKey) -> Result<(), AppError>;
 
     async fn archive_staging_segment_is_empty(
@@ -147,6 +156,20 @@ impl ArchiveStagingObjectStore for ArchiveStore {
         database: &crate::db::Database,
     ) -> Result<u64, AppError> {
         ArchiveStore::reap_released_carrier_objects(self, Some(database)).await
+    }
+
+    async fn delete_and_verify_archive_staging_object(
+        &self,
+        key: ArchiveStagingKey,
+        locator: &str,
+    ) -> Result<bool, AppError> {
+        let deletion = self.delete_archive_staging_object(key, locator).await;
+        let (store, path) = self.resolve(locator)?;
+        match store.head(&path).await {
+            Err(object_store::Error::NotFound { .. }) => Ok(true),
+            Ok(_) => deletion.map(|_| false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn delete_archive_staging_segment(&self, key: ArchiveStagingKey) -> Result<(), AppError> {

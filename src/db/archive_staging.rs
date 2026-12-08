@@ -395,10 +395,10 @@ impl Database {
         let now = archive_database_now(&mut transaction, self.backend).await?;
         let query = match self.backend {
             DatabaseBackend::PostgreSql => {
-                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND historical_retirement IS NULL AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, attempt_id FOR UPDATE SKIP LOCKED LIMIT 1"
+                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%') AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, attempt_id FOR UPDATE SKIP LOCKED LIMIT 1"
             }
             DatabaseBackend::Sqlite => {
-                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND historical_retirement IS NULL AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, attempt_id LIMIT 1"
+                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%') AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, attempt_id LIMIT 1"
             }
         };
         let Some(row) = sqlx::query(query)
@@ -492,7 +492,13 @@ impl Database {
         .fetch_optional(&self.pool)
         .await?
         .flatten();
-        Ok(marker.is_some())
+        match marker.as_deref() {
+            None => Ok(false),
+            Some(marker) => match marker.strip_prefix("verified:") {
+                None => Ok(true),
+                Some(encoded) => verified_historical_staging_locator(key, encoded).map(|_| false),
+            },
+        }
     }
 
     /// Proves that no normalized application locator references this exact
@@ -509,10 +515,20 @@ impl Database {
             lock_and_verify_cleanup_lease(&mut transaction, self.backend, &lease, now).await?;
         let prefix = lease.canonical_prefix();
         let historical: Option<String> = locked.try_get("historical_retirement")?;
-        let referenced = if historical.is_some() {
+        let historical_locator = historical
+            .as_deref()
+            .and_then(|marker| marker.strip_prefix("verified:"))
+            .map(|encoded| verified_historical_staging_locator(lease.attempt.key, encoded))
+            .transpose()?;
+        let referenced = if historical.is_some() && historical_locator.is_none() {
             Some(prefix.clone())
         } else {
-            archive_staging_reference(&mut transaction, lease.attempt.key, &prefix).await?
+            archive_staging_reference(
+                &mut transaction,
+                lease.attempt.key,
+                historical_locator.as_deref().unwrap_or(&prefix),
+            )
+            .await?
         };
         if let Some(locator) = referenced {
             let old_failures: i64 = locked.try_get("cleanup_failures")?;
@@ -554,6 +570,8 @@ impl Database {
             ArchiveStagingUnreferencedLease {
                 lease,
                 proved_at: now,
+                historical_marker: historical,
+                historical_locator,
             },
         )))
     }
@@ -569,7 +587,11 @@ impl Database {
         let now = archive_database_now(&mut transaction, self.backend).await?;
         let row = lock_and_verify_cleanup_lease(&mut transaction, self.backend, &proof.lease, now)
             .await?;
-        if proof.proved_at > now || proof.proved_at < proof.lease.attempt.updated_at {
+        let current_marker: Option<String> = row.try_get("historical_retirement")?;
+        if proof.proved_at > now
+            || proof.proved_at < proof.lease.attempt.updated_at
+            || current_marker != proof.historical_marker
+        {
             transaction.rollback().await?;
             return Err(AppError::Conflict(
                 "archive staging reference proof is stale".into(),
@@ -852,6 +874,24 @@ pub(super) struct HistoricalStagingHold {
     pub(super) backend_identity: Option<String>,
     pub(super) purpose: String,
     pub(super) bare: bool,
+}
+
+fn verified_historical_staging_locator(
+    key: ArchiveStagingKey,
+    encoded: &str,
+) -> Result<String, AppError> {
+    let hold: HistoricalStagingHold = serde_json::from_str(encoded)
+        .map_err(|_| AppError::storage("historical_retirement_hold_invalid"))?;
+    if key.owner.kind() != "proxy_request"
+        || hold.attempt_id != key.attempt_id.to_string()
+        || hold.purpose != key.purpose.as_str()
+        || hold.backend_identity != key.backend_identity_text()
+        || crate::archive::CarrierObjectOwner::is_exact_carrier_locator(key, &hold.old_locator)
+    {
+        return Err(AppError::storage("historical_retirement_hold_invalid"));
+    }
+    validate_bound_locator(key, &hold.old_locator)?;
+    Ok(hold.old_locator)
 }
 
 async fn archive_staging_reference(

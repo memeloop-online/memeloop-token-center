@@ -270,7 +270,7 @@ impl Database {
         {
             return Ok(false);
         }
-        let markers: Vec<String> = sqlx::query_scalar("SELECT historical_retirement FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND historical_retirement IS NOT NULL ORDER BY attempt_id LIMIT 3")
+        let markers: Vec<String> = sqlx::query_scalar("SELECT historical_retirement FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND historical_retirement IS NOT NULL AND historical_retirement NOT LIKE 'verified:%' ORDER BY attempt_id LIMIT 3")
             .bind(request)
             .fetch_all(&self.pool)
             .await?;
@@ -351,7 +351,7 @@ impl Database {
         }
         for (hold, marker) in holds.iter().zip(&markers) {
             let released = sqlx::query(
-                "UPDATE archive_staging_attempts SET historical_retirement=NULL, state='cleanup_pending', bound_locator=NULL, next_cleanup_at=$1, updated_at=$1 WHERE owner_id=$2 AND owner_kind='proxy_request' AND attempt_id=$9 AND purpose=$10 AND backend_identity IS NOT DISTINCT FROM $11 AND historical_retirement=$3 AND ((state='cleanup_pending' AND $13=1 AND bound_locator IS NULL) OR (state='bound' AND $13=0 AND bound_locator=$12)) AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL AND EXISTS (SELECT 1 FROM request_records WHERE id=$2 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND request_object=$7 AND response_object=$8)",
+                "UPDATE archive_staging_attempts SET historical_retirement='verified:' || historical_retirement, state='cleanup_pending', bound_locator=NULL, next_cleanup_at=$1, updated_at=$1 WHERE owner_id=$2 AND owner_kind='proxy_request' AND attempt_id=$9 AND purpose=$10 AND backend_identity IS NOT DISTINCT FROM $11 AND historical_retirement=$3 AND ((state='cleanup_pending' AND $13=1 AND bound_locator IS NULL) OR (state='bound' AND $13=0 AND bound_locator=$12)) AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL AND EXISTS (SELECT 1 FROM request_records WHERE id=$2 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND request_object=$7 AND response_object=$8)",
             )
             .bind(unix_millis())
             .bind(request)
@@ -411,7 +411,7 @@ impl Database {
             if busy != 0 {
                 continue;
             }
-            let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND historical_retirement IS NOT NULL")
+            let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND historical_retirement IS NOT NULL AND historical_retirement NOT LIKE 'verified:%'")
                 .bind(&request)
                 .fetch_one(&self.pool)
                 .await?;
