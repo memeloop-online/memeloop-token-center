@@ -3803,6 +3803,19 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
                     .await
                     .unwrap()
             );
+            // The projector installs object coverage. The separate real
+            // recovery lane acknowledges that coverage in PG and hands the
+            // request to semantic raw retirement.
+            db.recover_semantic_coverage().await.unwrap();
+            let pending: (Option<String>, String) = sqlx::query_as(
+                "SELECT lease_owner, semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id=$1",
+            )
+            .bind(request.to_string())
+            .fetch_one(&db.pool)
+            .await.unwrap();
+            assert_eq!(pending.0.as_deref(), Some("semantic-raw-retire-v1"), "coverage recovery must hand off the exact retirement obligation");
+            let pending: serde_json::Value = serde_json::from_str(&pending.1).unwrap();
+            assert!(!pending["semantic_coverage_ack"]["publication"].is_null(), "the negative case must have acknowledged coverage, not merely missing coverage");
             db.recover_semantic_raw_retirement().await.unwrap();
             assert_eq!(archive.get(&old).await.unwrap(), bytes);
             assert!(
@@ -3857,6 +3870,12 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
                 true
             );
             db.history_switch_watermark(&clickhouse).await.unwrap();
+            let history_head: (i64, Option<i64>, Option<String>) = sqlx::query_as(
+                "SELECT head_revision, acknowledged_revision, acknowledged_hash FROM request_history_identities WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3",
+            ).bind(request.to_string()).bind(tenant.to_string()).bind(fixture.key.key_id.to_string())
+                .fetch_one(&db.pool).await.expect("real delivery must create the exact native history head");
+            assert_eq!(history_head.1, Some(history_head.0), "real delivery must acknowledge the current native revision");
+            assert!(history_head.2.is_some(), "current native acknowledgement must carry its immutable digest");
             db.recover_semantic_raw_retirement().await.unwrap();
             assert!(
                 !db.historical_staging_retirement_held(lease.key)
