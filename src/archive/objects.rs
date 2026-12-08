@@ -12,7 +12,7 @@ const DEFAULT_ARCHIVE_READ_LIMIT: usize = 16 * 1024 * 1024;
 
 impl ArchiveStore {
     pub(crate) async fn source_object_exists(&self, location: &str) -> Result<bool, AppError> {
-        let (store, path) = self.resolve(location)?;
+        let (store, path) = self.resolve_read(location)?;
         match store.head(&path).await {
             Ok(_) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
@@ -21,6 +21,15 @@ impl ArchiveStore {
     }
 
     pub async fn put(&self, location: &str, data: Bytes) -> Result<(), AppError> {
+        self.put_payload(location, PutPayload::from_bytes(data))
+            .await
+    }
+
+    pub(crate) async fn put_payload(
+        &self,
+        location: &str,
+        payload: PutPayload,
+    ) -> Result<(), AppError> {
         if location.starts_with(super::routing::LEGACY_QUALIFIED_CAS_PREFIX) {
             return Err(AppError::storage(
                 "archive_qualified_location_requires_immutable_cas",
@@ -34,9 +43,9 @@ impl ArchiveStore {
         let (store, path) = self.resolve(location)?;
         let mut observation = self.write_context(location).start(
             super::write_observation::Operation::Put,
-            Some(data.len() as u64),
+            Some(payload.content_length() as u64),
         );
-        let result = store.put(&path, PutPayload::from_bytes(data)).await;
+        let result = store.put(&path, payload).await;
         observation.result(&result);
         result?;
         Ok(())
@@ -83,7 +92,7 @@ impl ArchiveStore {
             }
             return Ok(body.freeze());
         }
-        let (store, path) = self.resolve(location)?;
+        let (store, path) = self.resolve_read(location)?;
         let metadata = store.head(&path).await?;
         if metadata.size > maximum as u64 {
             return Err(AppError::storage("archive_object_exceeds_byte_read_limit"));
@@ -111,7 +120,7 @@ impl ArchiveStore {
         if location.ends_with(super::compressed::SUFFIX) {
             return self.compressed_size(location).await;
         }
-        let (store, path) = self.resolve(location)?;
+        let (store, path) = self.resolve_read(location)?;
         Ok(store.head(&path).await?.size)
     }
 }

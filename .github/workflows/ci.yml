@@ -865,24 +865,35 @@ jobs:
           retention-days: 14
 
   memory-binary:
-    needs: changes
-    if: needs.changes.outputs.memory == 'true'
+    # Run the same fail-closed scope detector here so runner queueing overlaps changes.
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
+      - name: Resolve the existing memory scope independently
+        id: memory-scope
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          GITHUB_EVENT_AFTER: ${{ github.event.after }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: node scripts/ci/detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"
       - id: release-input
+        if: steps.memory-scope.outputs.memory == 'true'
         name: Resolve Docker-native release binary identity
         run: |
           echo "timestamp=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
           echo 'target=linux/amd64' >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - if: steps.memory-scope.outputs.memory == 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build, runtime-smoke, and export the exact Docker-native service input
+        if: steps.memory-scope.outputs.memory == 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -897,12 +908,14 @@ jobs:
           cache-from: type=gha,scope=service-release-input
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=service-release-input,ignore-error=true' || '' }}
       - name: Seal the binary identity for same-run acceptance
+        if: steps.memory-scope.outputs.memory == 'true'
         run: >-
           node scripts/ci/create-memory-binary-manifest.ts
           "$RUNNER_TEMP/release-service-input/memeloop-token-center"
           "$GITHUB_SHA"
           "$RUNNER_TEMP/memory-binary"
       - name: Copy the Docker-native runtime libraries into the sealed artifact
+        if: steps.memory-scope.outputs.memory == 'true'
         run: |
           install -m 0644 "$RUNNER_TEMP/release-service-input/libgcc_s.so.1" \
             "$RUNNER_TEMP/memory-binary/libgcc_s.so.1"
@@ -921,13 +934,16 @@ jobs:
           cp -R "$RUNNER_TEMP/release-service-input/third-party-licenses" \
             "$RUNNER_TEMP/memory-binary/third-party-licenses"
       - name: Seal the complete Docker-native service release input
+        if: steps.memory-scope.outputs.memory == 'true'
         run: >-
           node scripts/ci/create-release-service-input-manifest.ts
           "$RUNNER_TEMP/memory-binary"
           "$GITHUB_SHA"
       - name: Normalize exported binary permissions for artifact transport
+        if: steps.memory-scope.outputs.memory == 'true'
         run: chmod 0644 "$RUNNER_TEMP/memory-binary/memeloop-token-center"
       - name: Upload the exact-revision memory acceptance binary
+        if: steps.memory-scope.outputs.memory == 'true'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: memory-binary-${{ github.sha }}
@@ -1369,7 +1385,9 @@ jobs:
           load: true
           pull: true
           tags: mtc-plugin-installer-contract:${{ github.run_id }}
-          cache-from: type=gha,scope=plugin-installer
+          cache-from: |
+            type=gha,scope=plugin-installer
+            type=gha,scope=service-release-input
           cache-to: type=gha,mode=max,scope=plugin-installer
       - name: Build and exercise the hardened plugin installer image
         if: needs.changes.outputs.plugin_installer == 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')

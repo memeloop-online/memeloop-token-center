@@ -418,6 +418,7 @@ pub(crate) struct ResponseArchiveProducer {
     capture: CarrierCaptureInput,
     writer: super::OwnedTask<()>,
     active: Arc<AtomicBool>,
+    drain_accepted: Arc<AtomicBool>,
     _queue_memory: Arc<CaptureQueueMemory>,
 }
 
@@ -601,6 +602,16 @@ impl CarrierCaptureInput {
             self.send_offer(offered)?;
         }
         Ok(())
+    }
+
+    fn stop_ingress(&mut self, drain_accepted: bool) {
+        if drain_accepted {
+            // Pending coalesced bytes are already paid, just like queued bytes.
+            let _ = self.flush_offer();
+        } else {
+            self.pending.take();
+        }
+        self.source.take();
     }
 
     fn offer(&mut self, bytes: Bytes) -> Result<(), CaptureOfferError> {
@@ -1024,6 +1035,8 @@ impl ResponseArchiveProducer {
         let (source, source_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (progress, progress_receiver) = tokio::sync::watch::channel((0_u64, false));
         let active = Arc::new(AtomicBool::new(true));
+        let drain_accepted = Arc::new(AtomicBool::new(false));
+        let capture_drain_accepted = drain_accepted.clone();
         let writer_active = active.clone();
         let failure_active = active.clone();
         let capture_owner = Arc::new(());
@@ -1031,8 +1044,10 @@ impl ResponseArchiveProducer {
         let capture_state = state.clone();
         let capture_progress = progress_receiver.clone();
         let capture_active = active.clone();
+        let source_activity = state.persistence.register_archive();
         let captured = super::OwnedTask::spawn(
             async move {
+                let _source_activity = source_activity;
                 let _source_owner = source_owner;
                 let key = capture_state
                     .archive
@@ -1047,11 +1062,29 @@ impl ResponseArchiveProducer {
                     key,
                 )
                 .with_upload_workspace(capture_state.persistence.clone())
-                .with_background_spill(capture_state.persistence.clone());
-                tokio::select! {
+                .with_background_spill(capture_state.persistence.clone())
+                .with_response_spill_groups();
+                let result = tokio::select! {
                     result = crate::gateway_body::carrier::BodyCarrier::capture_owned(carrier_capture_stream(source_receiver), capture) => result.map(|source| CapturedResponse { source, staging: key }),
-                    () = capture_abandoned(capture_progress, capture_active) => Err(AppError::internal("response_capture_cancelled")),
+                    () = async {
+                        capture_abandoned(capture_progress, capture_active.clone()).await;
+                        if capture_drain_accepted.load(Ordering::Acquire) {
+                            // Ingress is fenced, but the accepted FIFO still
+                            // belongs to this existing capture owner.
+                            std::future::pending::<()>().await;
+                        }
+                    } => Err(AppError::internal("response_capture_cancelled")),
+                };
+                if capture_drain_accepted.load(Ordering::Acquire)
+                    && !capture_active.load(Ordering::Acquire)
+                {
+                    // A fenced prefix is never a publishable source. Destroy
+                    // its Arc and paid RAM here, while source activity is live,
+                    // rather than returning it inside a detached JoinHandle.
+                    drop(result);
+                    return Err(AppError::internal("response_capture_cancelled"));
                 }
+                result
             },
             "response_carrier_capture",
             None,
@@ -1118,6 +1151,7 @@ impl ResponseArchiveProducer {
             },
             writer,
             active,
+            drain_accepted,
             _queue_memory: queue_memory,
         }
     }
@@ -1176,6 +1210,7 @@ impl ResponseArchiveProducer {
                         source_used_bytes, source_limit_bytes, retained_bytes, retained_limit_bytes,
                         pending_bytes = self.capture.pending.as_ref().map_or(0, OfferedCaptureChunk::len),
                         "response archive ingress credit unavailable");
+                    self.drain_accepted.store(true, Ordering::Release);
                     if self.active.swap(false, Ordering::AcqRel) {
                         self.persistence.record_capacity_gap();
                     }
@@ -1195,8 +1230,8 @@ impl ResponseArchiveProducer {
     fn abandon(&mut self, reason: &'static str) {
         tracing::warn!(request_id = %self.identity.request_id, phase = "response_spool_producer", outcome = reason, "response capture abandoned");
         self.active.store(false, Ordering::Release);
-        self.capture.pending.take();
-        self.capture.source.take();
+        self.capture
+            .stop_ingress(self.drain_accepted.load(Ordering::Acquire));
         self.capture
             .progress
             .send_replace((self.capture.length, true));
