@@ -1,6 +1,5 @@
-import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
-import { useLayoutEffect, useState } from 'react';
+import { useState } from 'react';
 import { I18nProvider, useI18n } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system';
 import { ProvidersPage, RoutesPage } from '../../src/operator/pages/ManagementPages';
@@ -77,7 +76,7 @@ window.fetch = async (input, init) => {
     if (account.can_update_transport_proxy !== true) return new Response(JSON.stringify({ error: { code: 'forbidden' } }), { status: 403 });
     if (method === 'GET') {
       if (url.searchParams.get('tenant_external_id') !== account.tenant_external_id) throw new Error('Proxy policy tenant mismatch');
-      if (init?.cache !== 'no-store' || init.credentials !== 'same-origin' || init.referrerPolicy !== 'no-referrer') throw new Error('Proxy policy reads must stay private and uncached');
+      if (init?.cache !== 'no-store' || init.credentials !== 'omit' || init.referrerPolicy !== 'no-referrer') throw new Error('Proxy policy reads must stay private and uncached');
       window.formJourneyReads.push(path);
       if (path === '/internal/v1/transport-proxies') return Response.json({ items: networkProxies });
       if (path === '/internal/v1/transport-proxy-groups') return Response.json({ items: [] });
@@ -249,9 +248,8 @@ function Preview() {
   const { locale, setLocale } = useI18n();
   const [view, setView] = useState<AppRouteKey>(routes ? 'routes' : 'providers');
   const [scope, setScope] = useState({ token: 'mock-only', tenant: 'fixture', writeTenant: 'fixture' });
-  useLayoutEffect(() => activateOperatorFixtureSession(scope.token), [scope.token]);
   window.changeFormProviderScope = field => setScope(current => ({ ...current, [field]: `${current[field]}-next` }));
-  const content = view === 'routes' ? <RoutesPage token={scope.token} tenant="fixture" /> : <ProvidersPage {...scope} />;
+  const content = view === 'routes' ? <RoutesPage token="mock-only" tenant="fixture" /> : <ProvidersPage {...scope} />;
   return <>{new URLSearchParams(location.search).has('provider-create-shape') && <button type="button" data-change-locale onClick={() => setLocale(locale === 'en' ? 'zh-CN' : 'en')}>Change language</button>}{workflows ? <AppShell surface="operator" route={view} onNavigate={setView}>{content}</AppShell> : <main style={{ padding: 20, maxWidth: 1100, margin: 'auto' }}>{content}</main>}</>;
 }
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><Preview /></MtcFluentProvider></I18nProvider>);

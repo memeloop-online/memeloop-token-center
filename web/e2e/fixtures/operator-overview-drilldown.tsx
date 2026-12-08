@@ -4,7 +4,6 @@ import { useEffect, useState } from 'react';
 import { I18nProvider } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system';
 import { Operator } from '../../src/operator/Operator';
-import { AppBootstrap } from '../../src/app/AppBootstrap';
 import type { OperatorMonitoringSnapshot, OperatorUsageAnalysis, OperatorUsageAnalysisTrends, RequestDetail, RequestView, UsageAnalysisMetrics } from '../../src/types';
 import type { OperatorRouteKey } from '../../src/operator/scope/operatorRoutes';
 import '../../src/styles.css';
@@ -16,7 +15,6 @@ import '../../src/operator/operator.css';
 
 declare global {
   interface Window {
-    overviewSessionEpoch?: string;
     overviewDrilldownFixture: {
       calls: string[];
       requestQueryBodies: unknown[];
@@ -32,7 +30,6 @@ declare global {
   }
 }
 
-const currentSessionEpoch = () => window.overviewSessionEpoch ?? '00000000-0000-4000-8000-000000000001';
 const credential = 'mts_overview_drilldown_fixture';
 const tenant = 'drilldown-tenant';
 const now = Date.UTC(2026, 8, 8, 12, 0, 0);
@@ -106,30 +103,24 @@ const drilledRequestDetail: RequestDetail = { ...drilledRequest, request_body: {
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const source = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const url = new URL(source, location.origin);
-  if (new Headers(init?.headers).has('Authorization')) throw new Error('Operator fixture received an authorization header');
-  if (url.pathname === '/ui-assets/operator-login-mode') return Response.json({ unified: true, operator_origin: location.origin });
-  if (url.pathname === '/operator/auth/session') return Response.json({ session_epoch: currentSessionEpoch() });
-  if (url.pathname === '/operator/auth/logout' && init?.method === 'POST') return new Response(null, { status: 204 });
   const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
   window.overviewDrilldownFixture.calls.push(`${method} ${url.pathname}${url.search}`);
   if (url.pathname === '/internal/v1/request-events') return new Response(new ReadableStream({
     start(controller) { controller.enqueue(new TextEncoder().encode(': fixture connected\n\n')); },
   }), { headers: { 'Content-Type': 'text/event-stream' } });
   if (url.pathname === '/internal/v1/tenants') {
-    const epoch = currentSessionEpoch();
-    const tenantResponse = (allowed: string[]) => Response.json(allowed.map(external_id => ({ external_id })), { headers: { 'x-mtc-operator-session-epoch': epoch } });
     const tenants = [tenant, ...(new URLSearchParams(location.search).has('filter-state') ? ['second-tenant'] : [])];
     if (holdReloadAuth) {
       window.overviewDrilldownFixture.authPending = true;
       return new Promise<Response>(resolve => {
         window.overviewDrilldownFixture.releaseTenants = (allowed = tenants, status = 200) => {
           window.overviewDrilldownFixture.authPending = false;
-          resolve(status === 200 ? tenantResponse(allowed)
+          resolve(status === 200 ? json(allowed.map(external_id => ({ external_id })))
             : json({ error: { message: 'synthetic scope denied' } }, status));
         };
       });
     }
-    return tenantResponse(tenants);
+    return json(tenants.map(external_id => ({ external_id })));
   }
   if (url.pathname === '/internal/v1/plugins') return json([]);
   if (url.pathname === '/internal/v1/usage-analysis/trends') return json(usageTrends);
@@ -219,4 +210,4 @@ function Fixture() {
 }
 
 localStorage.setItem('mtc.operator.service-credential.v1', credential);
-createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><AppBootstrap><Fixture /></AppBootstrap></MtcFluentProvider></I18nProvider>);
+createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><Fixture /></MtcFluentProvider></I18nProvider>);

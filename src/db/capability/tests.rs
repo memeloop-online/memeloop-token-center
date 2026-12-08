@@ -285,14 +285,13 @@ async fn postgres_operator_grant_upgrade_preserves_worker_171_compatibility() {
     db.close().await;
 
     let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
-    let outcome = db
-        .verify_startup_capabilities(CapabilityRole::Control)
-        .await
-        .unwrap_err();
-    assert!(
-        outcome
-            .to_string()
-            .contains("requires verified operator human grants schema 172")
+    assert_eq!(
+        db.verify_startup_capabilities(CapabilityRole::Control)
+            .await
+            .unwrap()
+            .unwrap()
+            .track,
+        SchemaTrack::Linear171
     );
     assert_eq!(
         db.verify_startup_capabilities(CapabilityRole::Worker)

@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser } from 'playwright';
-import { seedOidcIdentity } from './oidc-https-fixture.mjs';
 import { ApiError, streamSse } from '../../src/api.js';
 import type { RequestEvent } from '../../src/types.js';
 
@@ -249,9 +248,6 @@ interface JsonRequest {
 class E2ERuntime {
   browser?: Browser;
   seed?: SeedState;
-  oidcOAuthAccount?: { id: string; credential_generation: number };
-  oidcOtherAccount?: { id: string; tenant_external_id: string };
-  oidc?: { origin: string; issuer: string; chromiumHome: string; ca: string };
   private server?: ChildProcess;
   private serverExit?: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
@@ -264,67 +260,14 @@ class E2ERuntime {
       env: { ...process.env, MTC_E2E_SERVICE_TOKEN: bootstrapToken },
       stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
     });
-    const oidcReady = process.env.MTC_E2E_OIDC_FIXTURE === '1' ? new Promise<void>((resolveReady, reject) => {
-      assert.ok(process.env.MTC_E2E_BINARY, 'OIDC browser contract requires the existing GHA-built binary');
-      const onMessage = (message: unknown) => {
-        if (!message || typeof message !== 'object' || !('type' in message) || message.type !== 'oidc-fixture') return;
-        const value = message as Record<string, unknown>;
-        if (![value.origin, value.issuer, value.chromiumHome, value.ca].every(field => typeof field === 'string')) {
-          reject(new Error('Invalid synthetic OIDC runtime metadata')); return;
-        }
-        this.oidc = { origin: value.origin as string, issuer: value.issuer as string, chromiumHome: value.chromiumHome as string, ca: value.ca as string };
-        server.off('message', onMessage); resolveReady();
-      };
-      server.on('message', onMessage);
-      server.once('exit', () => reject(new Error('OIDC fixture exited before HTTPS readiness')));
-      server.once('error', () => reject(new Error('OIDC fixture could not start')));
-    }) : undefined;
     this.server = server;
     this.serverExit = new Promise((resolveExit) => {
       server.once('exit', (code, signal) => resolveExit({ code, signal }));
     });
-    await Promise.all([this.waitUntilMockOwned(), oidcReady]);
+    await this.waitUntilMockOwned();
     await this.waitUntilReady();
     this.seed = await seedThroughHttp();
-    if (this.oidc) {
-      await seedOidcIdentity({ controlOrigin: baseURL.origin, bootstrapToken, tenant });
-      // The shared secondary upstream belongs to tenant A for routing tests.
-      // Seed an actual tenant B account only for this isolation scenario.
-      this.oidcOtherAccount = await requestJson<{ id: string; tenant_external_id: string }>('/internal/v1/upstreams', {
-        method: 'POST', credential: bootstrapToken,
-        body: {
-          tenant_external_id: 'default', name: 'Synthetic OIDC other tenant account', driver: 'http-json',
-          config: { base_url: `http://127.0.0.1:${mockPort}` },
-          credential: { type: 'api_key', value: 'synthetic-other-tenant-not-a-secret' },
-        },
-      });
-      assert.equal(this.oidcOtherAccount.tenant_external_id, 'default');
-      assert.notEqual(this.oidcOtherAccount.tenant_external_id, tenant);
-      const scopedAccounts = await requestJson<Array<{ id: string; tenant_external_id: string }>>(`/internal/v1/upstreams?tenant_external_id=${encodeURIComponent(tenant)}`, { credential: bootstrapToken });
-      for (const id of [this.seed.upstreamId, this.seed.otherUpstreamId]) {
-        assert.ok(scopedAccounts.some(account => account.id === id && account.tenant_external_id === tenant));
-        assert.notEqual(this.oidcOtherAccount.id, id);
-      }
-      const mockOrigin = `http://127.0.0.1:${mockPort}`;
-      const login = await requestJson<{ session_token: string }>('/internal/v1/oauth/cursor/start', {
-        method: 'POST', credential: bootstrapToken,
-        body: {
-          tenant_external_id: tenant, account_name: 'Synthetic managed OAuth account',
-          provider_driver: 'http-json', provider_config: { base_url: mockOrigin },
-          endpoints: {
-            login_url: `${mockOrigin}/__e2e/oidc-oauth/login`,
-            poll_url: `${mockOrigin}/__e2e/oidc-oauth/poll`,
-            refresh_url: `${mockOrigin}/__e2e/oidc-oauth/refresh`,
-          },
-        },
-      });
-      this.oidcOAuthAccount = await requestJson<{ id: string; credential_generation: number }>('/internal/v1/oauth/cursor/poll', {
-        method: 'POST', credential: bootstrapToken, body: { session_token: login.session_token },
-      });
-    }
-    this.browser = await chromium.launch({ headless: true, executablePath: chromium.executablePath(),
-      ...(this.oidc ? { env: { ...process.env, HOME: this.oidc.chromiumHome } } : {}),
-    });
+    this.browser = await chromium.launch({ headless: true, executablePath: chromium.executablePath() });
   }
 
   async stop(): Promise<void> {
@@ -434,7 +377,7 @@ export async function requestJson<T>(path: string, options: JsonRequest = {}): P
     signal: options.signal ?? AbortSignal.timeout(30_000),
   });
   const text = await response.text();
-  assert.ok(response.ok, `${options.method ?? 'GET'} ${path}: ${response.status}${path.startsWith('/internal/v1/oauth/') ? '' : ` ${text}`}`);
+  assert.ok(response.ok, `${options.method ?? 'GET'} ${path}: ${response.status} ${text}`);
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
@@ -735,10 +678,4 @@ async function endpointIsReachable(url: URL): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-export async function oidcOAuthExchangeCount(): Promise<number> {
-  const response = await fetch(`http://127.0.0.1:${mockPort}/__e2e/oidc-oauth/count`);
-  assert.equal(response.status, 200);
-  return ((await response.json()) as { exchanges: number }).exchanges;
 }

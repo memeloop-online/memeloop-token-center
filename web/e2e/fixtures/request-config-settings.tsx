@@ -1,6 +1,5 @@
-import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
-import { useLayoutEffect, useState } from 'react';
+import { useState } from 'react';
 import { I18nProvider, useI18n } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system/MtcFluentProvider';
 import { SystemSettingsPage } from '../../src/operator/pages/SystemSettingsPage';
@@ -66,7 +65,6 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 function Fixture() {
   const { locale, setLocale } = useI18n();
   const [generation, setGeneration] = useState(0);
-  useLayoutEffect(() => activateOperatorFixtureSession(`fixture-${generation}`), [generation]);
   const [tenant, setTenant] = useState('tenant');
   return <main style={{ padding: 12 }}>
     <button type="button" onClick={() => setLocale(locale === 'en' ? 'zh-CN' : 'en')}>Switch language</button>

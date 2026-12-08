@@ -11,7 +11,7 @@ test('service credential copying uses original values and explains every unavail
   const origin = `http://127.0.0.1:${address.port}`;
   const browser = await chromium.launch({ headless: true });
   try {
-    for (const mode of ['', 'anonymous', 'forbidden', 'missing-original', 'suspended', 'revoked', 'clipboard-failure']) {
+    for (const mode of ['', 'forbidden', 'missing-original', 'suspended', 'revoked', 'clipboard-failure']) {
       const page = await browser.newPage();
       await page.route('**/*', route => {
         const url = new URL(route.request().url());
@@ -51,14 +51,9 @@ test('service credential copying uses original values and explains every unavail
       }
       if (disabledReason) {
         assert.equal(await page.locator('.credential-revealed-value').count(), 0);
-      } else if (mode === 'anonymous') {
-        await page.getByRole('alert').getByText('Sign in to the operator console again, then copy the credential.', { exact: true }).waitFor();
-        assert.equal(await page.locator('.one-time').count(), 0);
-        assert.equal(await page.locator('html').getAttribute('data-copied-service-fixture'), null);
       } else if (mode === 'forbidden') {
         await page.getByRole('alert').getByText('Service credential write permission is required to copy.', { exact: true }).waitFor();
         assert.equal(await page.locator('.one-time').count(), 0);
-        assert.equal(await page.locator('html').getAttribute('data-copied-service-fixture'), null);
       } else if (mode === 'clipboard-failure') {
         await page.getByText('mts_service_original', { exact: true }).waitFor();
         await page.getByRole('status').filter({ hasText: 'Original value for Existing service credential is open. Select it or use Copy credential.' }).waitFor();
@@ -77,7 +72,6 @@ test('service credential copying uses original values and explains every unavail
       if (writes.length) {
         assert.equal(writes[0].path, '/internal/v1/service-tokens/service-existing/copy');
         assert.equal(writes[0].cache, 'no-store');
-        assert.equal(writes[0].credentials, 'same-origin');
         assert.equal(writes[0].hasSignal, true);
       }
       await page.close();

@@ -2111,31 +2111,3 @@ where
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
-
-/// Accepted native requests grouped by tenant and public model, not route attempts
-/// or generation jobs. `requests` is authoritative only with complete coverage.
-/// A missing model means zero only when `missing_model_requests == Some(0)`;
-/// otherwise both missing models and null counts remain unknown. `as_of` is the
-/// source statement snapshot time, not a promise of zero-lag delivery.
-#[derive(Clone, Debug, Serialize)]
-pub struct ModelRequestCounts {
-    /// Native admissions, independent of the selected history presentation store.
-    pub authority: String,
-    pub tenant_external_id: Option<String>,
-    pub from_created_at: i64,
-    pub to_created_at: i64,
-    pub dimension: String,
-    pub coverage: String,
-    pub coverage_reason: String,
-    pub as_of: Option<i64>,
-    pub missing_model_requests: Option<i64>,
-    pub observed_model_counts: Vec<ModelRequestCount>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct ModelRequestCount {
-    pub tenant_id: Uuid,
-    pub model: String,
-    pub observed_requests: i64,
-    pub requests: Option<i64>,
-}

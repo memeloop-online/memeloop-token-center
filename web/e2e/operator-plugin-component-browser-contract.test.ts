@@ -3,8 +3,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
-import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
-import { operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
+import { createServer } from 'vite';
 
 test('plugin charts load on demand, resize on narrow screens and unmount cleanly', { timeout: 60_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
@@ -97,7 +96,7 @@ test('an installed runtime module renders without rebuilding MTC and failures st
     });
     await page.route('**/internal/v1/**', async (route) => {
       const url = new URL(route.request().url());
-      if (url.pathname === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [{ external_id: 'alpha' }] });
+      if (url.pathname === '/internal/v1/tenants') return route.fulfill({ json: [{ external_id: 'alpha' }] });
       if (url.pathname === '/internal/v1/plugins') return route.fulfill({ json: [{
         id: 'component-dashboard', version: '1.0.0', wit_version: '0.2.0', capabilities: [],
         contributions: {
@@ -118,7 +117,7 @@ test('an installed runtime module renders without rebuilding MTC and failures st
     });
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-plugin-component.html`);
     await page.getByTestId('trusted-plugin-workspace').getByText('ready', { exact: true }).waitFor();
-    assert.deepEqual(dataCalls, [{ tenant: 'alpha', authorization: undefined }]);
+    assert.deepEqual(dataCalls, [{ tenant: 'alpha', authorization: 'Bearer mts_component_fixture' }]);
     await page.getByRole('button', { name: 'Refresh host view 0' }).click();
     await page.getByRole('button', { name: 'Refresh host view 1' }).waitFor();
     await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));

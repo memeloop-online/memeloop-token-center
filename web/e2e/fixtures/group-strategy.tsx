@@ -1,4 +1,3 @@
-import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 import { useState } from 'react';
 import { api } from '../../src/api';
@@ -31,6 +30,5 @@ function ResourceFixture() {
     <GroupManager kind="provider" token="test" tenant="tenant" groups={[group]} onChanged={async () => {}}
       resources={[{ value: 'alpha', label: 'Alpha account', description: 'OpenAI' }, { value: 'beta', label: 'Beta account', description: 'Anthropic' }, { value: 'gamma', label: 'Gamma account', description: 'Google' }, { value: 'outside', label: 'Outside group' }]} /></>;
 }
-activateOperatorFixtureSession('test');
 createRoot(document.getElementById('root')!).render(<MtcFluentProvider><I18nProvider>{new URLSearchParams(location.search).has('resources')
   ? <ResourceFixture /> : new URLSearchParams(location.search).has('lifecycle') ? <Lifecycle /> : <StrategyFixture />}</I18nProvider></MtcFluentProvider>);

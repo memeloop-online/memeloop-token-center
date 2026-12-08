@@ -1,8 +1,7 @@
-import { operatorFixtureSession, operatorFixtureSessionHeaders } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 import { AppShell } from '../../src/app/AppShell';
 import { useAppLocation } from '../../src/app/useAppLocation';
-import { configureAppRouting, isPluginRouteKey } from '../../src/app/routes';
+import { isPluginRouteKey } from '../../src/app/routes';
 import { isOperatorRouteKey } from '../../src/operator/scope/operatorRoutes';
 import { I18nProvider } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system';
@@ -25,7 +24,6 @@ const slowAccess = new URL(location.href).searchParams.get('access') === 'slow';
 
 globalThis.fetch = async (input, init) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, location.origin);
-  if (url.pathname === '/operator/auth/session') return Response.json(operatorFixtureSession);
   if (url.pathname === '/internal/v1/upstreams/quota/batch') {
     return new Response(JSON.stringify(quotaBatchFixtureResponse(JSON.parse(String(init?.body ?? '{}')), [{ id: account.id, tenant: account.tenant_external_id, driver: account.driver }])), { headers: { 'Content-Type': 'application/json' } });
   }
@@ -46,10 +44,8 @@ globalThis.fetch = async (input, init) => {
   if (url.pathname === '/internal/v1/provider-types') value = [{ id: 'openai-codex', display_name: 'Codex', source: 'builtin', protocols: ['openai'], credential_schema: { type: 'object', properties: {} }, config_schema: { type: 'object', properties: {} } }];
   if (url.pathname.includes('monitoring')) value = { contract_version: 'v1', top_upstream_models: [] };
   if (url.pathname.includes('availability')) value = { contract_version: 'upstream_account_availability_v1', accounts: [] };
-  return new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json', ...(url.pathname === '/internal/v1/tenants' ? operatorFixtureSessionHeaders : {}) } });
+  return new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
 };
-
-configureAppRouting(location.origin, location.origin);
 
 function Fixture() {
   const { route, context, navigate } = useAppLocation();

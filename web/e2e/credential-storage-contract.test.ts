@@ -3,7 +3,6 @@ import test from 'node:test';
 
 import {
   clearRememberedCredential,
-  clearLegacyOperatorCredential,
   readRememberedCredential,
   readRememberedOperatorTenant,
   rememberCredential,
@@ -20,19 +19,17 @@ class MemoryStorage {
   setItem(key: string, value: string) { this.values.set(key, value); }
 }
 
-test('retired operator secrets are removed without reading them or changing portal credentials', () => {
+test('operator and self-service credentials persist in isolated browser keys', () => {
   const storage = new MemoryStorage() as Storage;
-  storage.setItem('mtc.operator.service-credential.v1', 'synthetic-retired-secret');
-  storage.setItem('mtc.operator.login-cycle.v1', 'synthetic-retired-cycle');
+  rememberCredential('operator', '  mts_operator  ', storage);
   rememberCredential('self', '  mtk_client  ', storage);
-  clearLegacyOperatorCredential(storage);
-  assert.equal(storage.getItem('mtc.operator.service-credential.v1'), null);
-  assert.equal(storage.getItem('mtc.operator.login-cycle.v1'), null);
+
+  assert.equal(readRememberedCredential('operator', storage), 'mts_operator');
   assert.equal(readRememberedCredential('self', storage), 'mtk_client');
-  const unreadable = { getItem() { throw new Error('must not read'); }, removeItem() {} } as unknown as Storage;
-  assert.doesNotThrow(() => clearLegacyOperatorCredential(unreadable));
-  clearRememberedCredential('self', storage);
-  assert.equal(readRememberedCredential('self', storage), '');
+
+  clearRememberedCredential('operator', storage);
+  assert.equal(readRememberedCredential('operator', storage), '');
+  assert.equal(readRememberedCredential('self', storage), 'mtk_client');
 });
 
 test('operator tenant selection persists without coupling it to the credential value', () => {
@@ -46,7 +43,7 @@ test('operator tenant selection persists without coupling it to the credential v
 
 test('empty values and unavailable storage never break login state', () => {
   const storage = new MemoryStorage() as Storage;
-  rememberCredential('self', '   ', storage);
+  rememberCredential('operator', '   ', storage);
   assert.equal(storage.length, 0);
 
   const blocked = {

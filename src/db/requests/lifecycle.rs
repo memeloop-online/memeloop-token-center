@@ -3086,7 +3086,12 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
         .bind(&request_id)
         .execute(&mut **tx)
         .await?;
-            add_request_fact_to_session_projection_in_transaction(tx, &request_id, 1).await?;
+            super::super::session_projection::add_request_fact_to_session_projection_with_stats_gate_held(
+                tx,
+                &request_id,
+                1,
+            )
+            .await?;
             for statement in [
                 request_analysis_sql!("usage_analysis_hourly", "hour_bucket", "3600000"),
                 request_analysis_sql!("usage_analysis_daily", "day_bucket", "86400000"),

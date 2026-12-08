@@ -1,4 +1,3 @@
-import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 import { useLayoutEffect, useState } from 'react';
 import { Tooltip } from '@fluentui/react-components';
@@ -159,5 +158,4 @@ function Fixture() {
   }, [tenant]);
   return <div data-request-fixture-scope={tenant} data-request-fixture-revision={revision} data-request-fixture-event-kind={events.get(base.request_id)?.event_kind} data-request-fixture-completed-at={events.get(base.request_id)?.completed_at}><RequestsPage token="fixture-token" tenant={tenant} liveEvents={events} streamRevision={revision} streamState="live" streamError="" onOpenSessions={() => {}} onOpenSession={() => {}} requestDrilldown={drilldown} requestRefresh={operationalMode ? { intervalMs: 5000, paused: false, onIntervalChange: () => {} } : undefined} /><Tooltip content="Background scope help" visible={backgroundHelpVisible} relationship="description"><button id="background-help">Background helper</button></Tooltip>{revision > 0 && <Tooltip content="Live-added background help" visible={backgroundHelpVisible} relationship="description"><button>Live-added helper</button></Tooltip>}</div>;
 }
-activateOperatorFixtureSession('fixture-token');
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><Fixture /></MtcFluentProvider></I18nProvider>);

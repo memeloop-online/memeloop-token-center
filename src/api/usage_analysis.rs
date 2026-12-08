@@ -123,32 +123,3 @@ pub(super) async fn internal_usage_analysis_trends(
     };
     Ok(Json(response))
 }
-
-/// Explicit instants come from the existing displayed-time-zone day filter. The end is
-/// next local midnight minus one millisecond, never `start + 24h` across DST.
-#[derive(Deserialize)]
-pub(super) struct ModelRequestCountsQuery {
-    tenant_external_id: Option<String>,
-    from_created_at: i64,
-    to_created_at: i64,
-}
-
-pub(super) async fn internal_model_request_counts(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<ModelRequestCountsQuery>,
-) -> Result<Json<crate::model::ModelRequestCounts>, AppError> {
-    let service = require_service(&headers, &state, "requests:read").await?;
-    let tenant = management_tenant(&service, query.tenant_external_id)?;
-    let filter = crate::db::StatsFilter {
-        from_created_at: Some(query.from_created_at),
-        to_created_at: Some(query.to_created_at),
-        ..Default::default()
-    };
-    Ok(Json(
-        state
-            .db
-            .model_request_counts(tenant.as_deref(), &filter)
-            .await?,
-    ))
-}

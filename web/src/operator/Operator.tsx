@@ -15,6 +15,7 @@ import { useOperatorScope } from './hooks/useOperatorScope';
 import { useOperatorResource } from './hooks/useOperatorResource';
 import { useOperatorRequestStream } from './hooks/useOperatorRequestStream';
 import { useRequestRefreshPreference } from './hooks/useRequestRefreshPreference';
+import { OperatorAccessSettings } from './OperatorAccessSettings';
 import { isOperatorRouteKey, type OperatorRouteKey } from './scope/operatorRoutes';
 import { isPluginRouteKey } from '../app/routes';
 import { useGuardedNavigation } from '../app/NavigationGuard';
@@ -22,8 +23,7 @@ import { resolvePluginNavigationContext, type PluginNavigationContext } from './
 import { IdentityPage } from './pages/IdentityPage';
 import { identityCopy } from './identityCopy';
 import { transportProxyGroupCopy } from './transportProxyGroupCopy';
-import { operatorLoginHref } from '../app/routes';
-import type { ProxyGroupNavigationContext } from '../app/proxyGroupNavigation';
+import { currentProxyGroupNavigationContext, type ProxyGroupNavigationContext } from '../app/proxyGroupNavigation';
 import { Button, LoadingState, PageLoadingRegion } from '../design-system';
 import {
   PluginContributionPage,
@@ -35,6 +35,7 @@ import {
   type PluginNavigationSection,
 } from './pluginContributions';
 import type { PluginRouteKey } from '../app/routes';
+import { isOperatorLoginCycleCurrent } from '../credentialStorage';
 import { clearRequestFilterReload, readRequestFilterReload, rememberRequestFilterReload } from './requestFilterReload';
 
 const CredentialsPage = lazy(() => import('./pages/ManagementPages').then((module) => ({ default: module.CredentialsPage })));
@@ -87,7 +88,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   const { t, locale } = useI18n();
   const scope = useOperatorScope();
   const guardedNavigation = useGuardedNavigation();
-  const [proxyContext, setProxyContext] = useState<ProxyGroupNavigationContext>(() => navigationContext ?? {});
+  const [proxyContext, setProxyContext] = useState<ProxyGroupNavigationContext>(currentProxyGroupNavigationContext);
   const restoredProxyContext = useRef<string | undefined>(undefined);
   const [internalRoute, setInternalRoute] = useState<OperatorApplicationRoute>('requests');
   const [sessionFocus, setSessionFocus] = useState<SessionFocus>();
@@ -95,20 +96,20 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   const [requestDrilldown, setRequestDrilldown] = useState<(RequestDrilldown & { token: string; tenant: string })>();
   const requestDrilldownRevision = useRef(0);
   const pluginCatalog = useOperatorResource(
-    Boolean(scope.activeSessionKey), scope.activeSessionKey,
-    (signal) => api<PluginManifest[]>('/internal/v1/plugins', scope.activeSessionKey, { signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) }),
+    Boolean(scope.activeCredential), scope.activeCredential,
+    (signal) => api<PluginManifest[]>('/internal/v1/plugins', scope.activeCredential, { signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) }),
     t('common.requestFailed'),
   );
   const pluginManifests = pluginCatalog.state.kind === 'ready' ? pluginCatalog.state.value : undefined;
   const pluginRegistry = useMemo(() => registerOperatorPluginContributions(pluginManifests ?? []), [pluginManifests]);
-  const sessionScope = useRef({ key: '', generation: 0 });
-  if (sessionScope.current.key !== scope.activeSessionKey) {
-    sessionScope.current = {
-      key: scope.activeSessionKey,
-      generation: sessionScope.current.generation + 1,
+  const credentialScope = useRef({ credential: '', generation: 0 });
+  if (credentialScope.current.credential !== scope.activeCredential) {
+    credentialScope.current = {
+      credential: scope.activeCredential,
+      generation: credentialScope.current.generation + 1,
     };
   }
-  const filterScope = `${sessionScope.current.generation}:${scope.tenant}`;
+  const filterScope = `${credentialScope.current.generation}:${scope.tenant}`;
   const [reloadSnapshot] = useState(readRequestFilterReload);
   const reloadPending = useRef(true);
   const [requestFilters, setRequestFilters] = useState({ scope: filterScope, ast: emptyTypedFilterAst, revision: 0 });
@@ -116,7 +117,8 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   if (reloadPending.current && scope.loginCycle && scope.validated && scope.status.kind === 'ready'
     && scope.tenants.some(tenant => tenant.external_id === scope.tenant)) {
     reloadPending.current = false;
-    if (reloadSnapshot?.cycle === scope.loginCycle && reloadSnapshot.tenant === scope.tenant) restoredFilters = reloadSnapshot.ast;
+    if (reloadSnapshot?.cycle === scope.loginCycle && reloadSnapshot.tenant === scope.tenant
+      && isOperatorLoginCycleCurrent(scope.loginCycle)) restoredFilters = reloadSnapshot.ast;
     else clearRequestFilterReload();
   }
   if (requestFilters.scope !== filterScope || restoredFilters) {
@@ -144,20 +146,20 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   }, [scope.loginCycle, scope.validated, scope.status.kind, scope.tenant, scope.tenants, requestFilters, filterScope]);
   const activeRoute = route ?? internalRoute;
   const [pluginNavigationContext, setPluginNavigationContext] = useState<PluginNavigationContext>();
-  const pluginContext = resolvePluginNavigationContext(pluginNavigationContext, activeRoute, sessionScope.current.generation, scope.tenant);
-  useEffect(() => { setPluginNavigationContext(undefined); }, [scope.activeSessionKey, scope.tenant]);
+  const pluginContext = resolvePluginNavigationContext(pluginNavigationContext, activeRoute, credentialScope.current.generation, scope.tenant);
+  useEffect(() => { setPluginNavigationContext(undefined); }, [scope.activeCredential, scope.tenant]);
   useEffect(() => {
     setPluginNavigationContext(current => current?.route === activeRoute ? current : undefined);
   }, [activeRoute]);
-  const pageScopeKey = `${sessionScope.current.generation}:${scope.tenant}:${activeRoute === 'service-credentials' ? 'tenants' : activeRoute}`;
+  const pageScopeKey = `${credentialScope.current.generation}:${scope.tenant}:${activeRoute === 'service-credentials' ? 'tenants' : activeRoute}`;
   const requestRefresh = useRequestRefreshPreference();
   const stream = useOperatorRequestStream({
-    token: scope.activeSessionKey,
+    token: scope.activeCredential,
     tenant: scope.tenant,
     // A credential is not a resolved resource scope. Do not open an
     // all-tenant stream while tenant discovery or a scope replacement is in
     // flight; the explicit tenant is part of the stream authorization.
-    enabled: Boolean(scope.activeSessionKey && scope.validated && scope.tenant)
+    enabled: Boolean(scope.activeCredential && scope.validated && scope.tenant)
       && (activeRoute === 'requests' || activeRoute === 'sessions'),
     disconnectedMessage: t('traffic.streamDisconnected'),
     intervalMs: requestRefresh.intervalMs,
@@ -169,21 +171,21 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   }, [onPluginNavigation, pluginRegistry]);
 
   useEffect(() => {
-    if (route) setProxyContext(navigationContext ?? {});
-  }, [route, navigationContext]);
+    setProxyContext(navigationContext ?? currentProxyGroupNavigationContext());
+  }, [activeRoute, navigationContext]);
 
   useEffect(() => {
     if (activeRoute !== 'proxy-groups' || !proxyContext.tenant || !scope.validated) return;
-    const key = `${scope.activeSessionKey}\0${proxyContext.tenant}\0${proxyContext.accountId ?? ''}`;
+    const key = `${scope.activeCredential}\0${proxyContext.tenant}\0${proxyContext.accountId ?? ''}`;
     if (restoredProxyContext.current === key || !scope.tenants.some(tenant => tenant.external_id === proxyContext.tenant)) return;
     restoredProxyContext.current = key;
     if (scope.tenant !== proxyContext.tenant) scope.setTenant(proxyContext.tenant);
-  }, [activeRoute, proxyContext, scope.activeSessionKey, scope.validated, scope.tenants, scope.tenant, scope.setTenant]);
+  }, [activeRoute, proxyContext, scope.activeCredential, scope.validated, scope.tenants, scope.tenant, scope.setTenant]);
 
   async function navigate(next: OperatorApplicationRoute, context?: ProxyGroupNavigationContext, pluginContext?: Record<string, unknown>) {
     if (next === activeRoute) return false;
     return guardedNavigation(() => {
-      setPluginNavigationContext(pluginContext ? { route: next, credentialGeneration: sessionScope.current.generation, tenant: scope.tenant, value: pluginContext } : undefined);
+      setPluginNavigationContext(pluginContext ? { route: next, credentialGeneration: credentialScope.current.generation, tenant: scope.tenant, value: pluginContext } : undefined);
       if (route === undefined) setInternalRoute(next);
       onRouteChange?.(next, context);
       requestAnimationFrame(() => document.getElementById('app-main-content')?.focus({ preventScroll: true }));
@@ -270,7 +272,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
     setRequestDrilldown({
       ast,
       revision: ++requestDrilldownRevision.current,
-      token: scope.activeSessionKey,
+      token: scope.activeCredential,
       tenant: scope.tenant,
     });
   }
@@ -284,17 +286,21 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
     void navigate('requests');
   }
 
-  const activeRequestDrilldown = requestDrilldown?.token === scope.activeSessionKey && requestDrilldown.tenant === scope.tenant
+  const activeRequestDrilldown = requestDrilldown?.token === scope.activeCredential && requestDrilldown.tenant === scope.tenant
     ? requestDrilldown
     : undefined;
 
-  const loginHref = operatorLoginHref(activeRoute, navigationContext ?? proxyContext);
-  const sessionDisplay = scope.status.kind === 'ready' && !scope.revalidating ? scope.sessionDisplay : undefined;
-  const accessSettings = scope.status.kind === 'disconnected' && loginHref ? (
-    <Button as="a" appearance="secondary" href={loginHref}>{t('operator.signIn')}</Button>
-  ) : null;
+  const accessSettings = <OperatorAccessSettings
+    credentialInput={scope.credentialInput}
+    credential={scope.credential}
+    validated={scope.validated}
+    authenticating={scope.authenticating}
+    onCredentialInput={scope.setCredentialInput}
+    onConnect={(credential) => { void scope.authenticate(credential); }}
+    onClear={scope.clearCredential}
+  />;
 
-  const emptyTenantScope = Boolean(scope.activeSessionKey && scope.validated
+  const emptyTenantScope = Boolean(scope.activeCredential && scope.validated
     && scope.status.kind === 'ready' && !scope.tenant && scope.tenants.length === 0);
   const globalBootstrapPage = activeRoute === 'plugins' || activeRoute === 'tenants';
   let page: ReactNode = null;
@@ -302,48 +308,51 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   // an exact scope. Only global bootstrap pages accept a confirmed empty list.
   // This prevents a transient empty tenant from turning a
   // tenant-scoped resource request into an accidental all-tenant read.
-  if (scope.activeSessionKey && scope.validated && (scope.tenant || (emptyTenantScope && globalBootstrapPage))) {
-    const pageProps = { token: scope.activeSessionKey, tenant: scope.tenant, writeTenant: scope.writeTenant, tenants: scope.tenants };
+  if (scope.activeCredential && scope.validated && (scope.tenant || (emptyTenantScope && globalBootstrapPage))) {
+    const pageProps = { token: scope.activeCredential, tenant: scope.tenant, writeTenant: scope.writeTenant, tenants: scope.tenants };
     if (isOperatorRouteKey(activeRoute)) {
       switch (activeRoute) {
-        case 'overview': page = <><OverviewPage {...pageProps} onNavigate={navigate} onRequestDrilldown={queueRequestDrilldown} onOpenUsageSession={openSession} onOpenRequest={openRequestById} onOpenSession={openSessionById} /><PluginOverviewCards cards={pluginRegistry.overviewCards} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} /></>; break;
+        case 'overview': page = <><OverviewPage {...pageProps} onNavigate={navigate} onRequestDrilldown={queueRequestDrilldown} onOpenUsageSession={openSession} onOpenRequest={openRequestById} onOpenSession={openSessionById} /><PluginOverviewCards cards={pluginRegistry.overviewCards} token={scope.activeCredential} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} /></>; break;
         case 'requests':
         case 'generations': page = <RequestWorkspace mode={activeRoute === 'generations' ? 'generations' : 'requests'} onModeChange={(mode) => navigate(mode)} {...pageProps} requestRefresh={requestRefresh} streamOverflowRevision={stream.overflowRevision} onProtectRequests={stream.protectRequests} liveEvents={stream.events.current} streamRevision={stream.revision} streamState={stream.state} streamError={stream.error} onOpenSessions={() => navigate('sessions')} onOpenSession={openSessionById} requestFocus={requestFocus} onRequestFocusHandled={(revision) => setRequestFocus((current) => current?.revision === revision ? undefined : current)} appliedFilters={activeRequestFilters} onApplyFilters={applyRequestFilters} requestDrilldown={activeRequestDrilldown} onRequestDrilldownHandled={(revision) => setRequestDrilldown((current) => current?.revision === revision ? undefined : current)} />; break;
         case 'sessions': page = <SessionsPage {...pageProps} focus={sessionFocus} sessionEvents={stream.sessionEvents} streamState={stream.state} streamError={stream.error} requestRefresh={requestRefresh} onOpenRequests={() => navigate('requests')} onOpenUnlinkedRequests={openUnlinkedRequests} onReturnOrigin={returnFromSession} />; break;
         case 'usage': page = <UsagePage {...pageProps} onOpenSession={openSession} />; break;
-        case 'providers': page = <ProvidersPage {...pageProps} renderResetSettings={(account, snapshot) => <PluginUpstreamAccountResetSettings contributions={pluginRegistry.upstreamAccountResetSettings} quotaSnapshot={snapshot} token={scope.activeSessionKey} accountId={account.id} accountName={account.name} provider={account.driver} tenant={account.tenant_external_id ?? scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />} onOpenProxyGroups={openProxyGroups} onOpenRequest={openRequestById} onOpenPricing={(tenant) => {
+        case 'providers': page = <ProvidersPage {...pageProps} renderResetSettings={(account, snapshot) => <PluginUpstreamAccountResetSettings contributions={pluginRegistry.upstreamAccountResetSettings} quotaSnapshot={snapshot} token={scope.activeCredential} accountId={account.id} accountName={account.name} provider={account.driver} tenant={account.tenant_external_id ?? scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />} onOpenProxyGroups={openProxyGroups} onOpenRequest={openRequestById} onOpenPricing={(tenant) => {
           if (!scope.tenants.some(value => value.external_id === tenant)) return;
           scope.setTenant(tenant);
           navigate('pricing');
         }} />; break;
-        case 'proxy-groups': page = <ProxyGroupsPage token={scope.activeSessionKey} tenant={scope.tenant} initialAccountId={!proxyContext.tenant || proxyContext.tenant === scope.tenant ? proxyContext.accountId : undefined} onBack={() => navigate('providers')} />; break;
-        case 'routes': page = <RoutesPage {...pageProps} renderModelRouteActions={(modelRoute) => <PluginModelRouteActions actions={pluginRegistry.modelRouteActions} modelRoute={modelRoute} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />} />; break;
+        case 'proxy-groups': page = <ProxyGroupsPage token={scope.activeCredential} tenant={scope.tenant} initialAccountId={!proxyContext.tenant || proxyContext.tenant === scope.tenant ? proxyContext.accountId : undefined} onBack={() => navigate('providers')} />; break;
+        case 'routes': page = <RoutesPage {...pageProps} renderModelRouteActions={(modelRoute) => <PluginModelRouteActions actions={pluginRegistry.modelRouteActions} modelRoute={modelRoute} token={scope.activeCredential} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />} />; break;
         case 'pricing': page = <PricingPage {...pageProps} />; break;
-        case 'tenants': page = <IdentityPage session={sessionDisplay} tab="tenants" onNavigate={navigateIdentityTab}><TenantManager token={scope.activeSessionKey} onChanged={scope.refreshTenants} /></IdentityPage>; break;
+        case 'tenants': page = <IdentityPage tab="tenants" onNavigate={navigateIdentityTab}><TenantManager token={scope.activeCredential} onChanged={scope.refreshTenants} /></IdentityPage>; break;
         case 'credentials': page = <CredentialsPage {...pageProps} />; break;
-        case 'service-credentials': page = <IdentityPage session={sessionDisplay} tab="service-credentials" onNavigate={navigateIdentityTab}><ServiceCredentialsPage {...pageProps} /></IdentityPage>; break;
+        case 'service-credentials': page = <IdentityPage tab="service-credentials" onNavigate={navigateIdentityTab}><ServiceCredentialsPage {...pageProps} /></IdentityPage>; break;
         case 'plugins': page = <PluginsPage {...pageProps} catalog={pluginCatalog.state} reloadCatalog={pluginCatalog.reload} />; break;
         case 'system-settings': page = <>{accessSettings}<SystemSettingsPage {...pageProps} /></>; break;
       }
       const extensions = pluginRegistry.pageExtensions.get(activeRoute);
       if (page && extensions && scope.tenant) {
         page = <>
-          <PluginPageExtensions extensions={extensions.before} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />
+          <PluginPageExtensions extensions={extensions.before} token={scope.activeCredential} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />
           {page}
-          <PluginPageExtensions extensions={extensions.after} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />
+          <PluginPageExtensions extensions={extensions.after} token={scope.activeCredential} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />
         </>;
       }
     } else {
       const registered = pluginRegistry.pages.get(activeRoute);
       page = registered
-        ? <PluginContributionPage registered={registered} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} context={pluginContext} />
+        ? <PluginContributionPage registered={registered} token={scope.activeCredential} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} context={pluginContext} />
         : <div className="notice error" role="alert">This plugin page is no longer installed or available.</div>;
     }
-  } else if (!scope.authenticating) page = accessSettings;
+  // A settings user may explicitly replace a credential while tenant
+  // discovery is still in flight. Keep only that access form mounted; all
+  // tenant-scoped pages remain withheld until discovery resolves.
+  } else if (!scope.authenticating || activeRoute === 'system-settings') page = accessSettings;
 
   const content = <>
     {emptyTenantScope && <div className="console-context"><div><b>{t('operator.noTenants')}</b></div>{activeRoute !== 'tenants' && <Button appearance="secondary" onClick={() => void navigate('tenants')}>{t('tenants.create')}</Button>}</div>}
-    {scope.activeSessionKey && (scope.tenants.length > 1 || activeRoute === 'credentials') && <div className="tenant-scope-switcher"><label className="tenant-picker"><span>{t('operator.tenant')}</span><select value={scope.tenant} onChange={(event) => {
+    {scope.activeCredential && (scope.tenants.length > 1 || activeRoute === 'credentials') && <div className="tenant-scope-switcher"><label className="tenant-picker"><span>{t('operator.tenant')}</span><select value={scope.tenant} onChange={(event) => {
       const tenant = event.target.value;
       void guardedNavigation(() => { clearRequestFilterReload(); reloadPending.current = false; setProxyContext({}); scope.setTenant(tenant); });
     }}>{scope.tenants.map((value) => <option key={value.external_id} value={value.external_id}>{tenantDisplayName(value.external_id, locale)}</option>)}</select></label></div>}
@@ -351,18 +360,10 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
       const selected = activeRoute === item.route || activeRoute === 'service-credentials' && item.route === 'tenants' || activeRoute === 'generations' && item.route === 'requests';
       return <button id={`operator-tab-${item.domId}`} role="tab" aria-selected={selected} aria-controls={`operator-panel-${item.domId}`} tabIndex={selected ? 0 : -1} key={item.route} className={selected ? 'active' : ''} onClick={() => navigate(item.route)} onKeyDown={(event) => changeRouteByKeyboard(event, item.route)}>{item.route === 'tenants' ? identityCopy(locale).title : item.route === 'proxy-groups' ? transportProxyGroupCopy(locale).pageTitle : t(item.label)}</button>;
     })}</nav>}
-    {scope.sessionKey && <div className="console-context">
-      {sessionDisplay && <div className="operator-session-display">
-        <b>{sessionDisplay.displayName}</b>
-        <span>{t(sessionDisplay.authorizationScope === 'global' ? 'operator.sessionScopeGlobal' : 'operator.sessionScopeTenant')}</span>
-      </div>}
-      <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>
-    </div>}
-    {scope.revalidating && scope.validated && <div className="notice" role="status">{t('operator.sessionRevalidating')}</div>}
     {scope.error && <div className="notice error" role="alert">{scope.error}</div>}
-    {scope.serviceFault && <div className="notice error" role="alert">{scope.serviceFault}<Button appearance="secondary" onClick={scope.retry} disabled={scope.authenticating || scope.signingOut}>{t('common.retry')}</Button></div>}
+    {scope.serviceFault && <div className="notice error" role="alert">{scope.serviceFault}<Button appearance="secondary" onClick={scope.retry} disabled={scope.authenticating}>{t('common.retry')}</Button></div>}
     <section id={`operator-panel-${pageId(activeRoute)}`} role="tabpanel" aria-labelledby={showNavigation ? `operator-tab-${pageId(activeRoute)}` : undefined} tabIndex={0}>
-      {scope.authenticating && !scope.activeSessionKey && activeRoute !== 'system-settings'
+      {scope.authenticating && !scope.activeCredential && activeRoute !== 'system-settings'
         ? <LoadingState label={t('common.loading')} level="page" />
         : <Fragment key={pageScopeKey}><Suspense fallback={<LoadingState label={t('common.loading')} level="page" />}>{page}</Suspense></Fragment>}
     </section>

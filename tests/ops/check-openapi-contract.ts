@@ -76,7 +76,7 @@ function failOnUnparsedRouterComposition(body: string, functionName: string, mas
     let opening = marker + 6; while (/\s/u.test(body[opening] ?? "")) opening += 1;
     if (body[opening] !== "(") { cursor = opening; continue; }
     const [argumentsText, end] = balancedSlice(body, opening, "(", ")"); const expression = argumentsText.trim();
-    if (expression !== "authenticated" && !(functionName === "control_router" && ["human_management", "machine_integrations"].includes(expression)) && !expression.startsWith("control_router(") && !expression.startsWith("gateway_router(")) throw new ContractFailure(`${functionName} merges an unparsed Router expression: ${expression.slice(0, 120)}`);
+    if (expression !== "authenticated" && !expression.startsWith("control_router(") && !expression.startsWith("gateway_router(")) throw new ContractFailure(`${functionName} merges an unparsed Router expression: ${expression.slice(0, 120)}`);
     cursor = end;
   }
 }

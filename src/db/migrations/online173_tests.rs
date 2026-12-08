@@ -276,3 +276,103 @@ async fn postgres173_full_172_ledger_upgrade_preserves_business_and_reentry() {
     db.close().await;
     isolated.cleanup().await;
 }
+
+#[tokio::test]
+async fn postgres173_concurrent_startup_wait_releases_snapshot_before_retry() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect_for_migration(isolated.url(), 4)
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    remove_post172_fixture_schema(&db).await;
+    sqlx::query("DELETE FROM schema_migrations WHERE version IN (173,174,175,176)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let prior: Vec<(i64, String, i64)> =
+        sqlx::query_as("SELECT version,name,applied_at FROM schema_migrations ORDER BY version")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    let first = Database::connect_for_migration(isolated.url(), 1)
+        .await
+        .unwrap();
+    let second = Database::connect_for_migration(isolated.url(), 1)
+        .await
+        .unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    // A real old snapshot keeps the concurrent index unfinished while the
+    // second production migration entry attempts to acquire the same lock.
+    let mut snapshot = db.pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *snapshot)
+        .await
+        .unwrap();
+    sqlx::query("SELECT COUNT(*) FROM request_record_locators")
+        .fetch_one(&mut *snapshot)
+        .await
+        .unwrap();
+    let first = tokio::spawn(async move {
+        let result = first.migrate().await;
+        first.close().await;
+        result
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let building: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_progress_create_index p JOIN pg_stat_activity a ON a.pid=p.pid WHERE p.datid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND p.relid='request_record_locators'::regclass AND a.query LIKE 'CREATE INDEX CONCURRENTLY request_record_locators_created_tenant_id_idx%'",
+            ).fetch_one(&db.pool).await.unwrap();
+            if building == 1 { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("first migration must reach the real concurrent index");
+    let observed = attempts.clone();
+    let second = tokio::spawn(MIGRATION_LOCK_WAIT_ATTEMPTS.scope(attempts, async move {
+        let result = second.migrate().await;
+        second.close().await;
+        result
+    }));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while observed.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second migration must finish an unsuccessful lock query");
+    assert!(!first.is_finished());
+    snapshot.rollback().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+    })
+    .await
+    .expect("both real migration entries must complete after snapshot release");
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid AND indisready AND indislive FROM pg_index WHERE indexrelid='request_record_locators_created_tenant_id_idx'::regclass",
+    ).fetch_one(&db.pool).await.unwrap();
+    assert!(valid);
+    let versions: Vec<i64> = sqlx::query_scalar(
+        "SELECT version FROM schema_migrations WHERE version>=173 ORDER BY version",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(versions, vec![173, 174, 175, 176]);
+    let preserved: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT version,name,applied_at FROM schema_migrations WHERE version<173 ORDER BY version",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(prior, preserved);
+    db.close().await;
+    isolated.cleanup().await;
+}
