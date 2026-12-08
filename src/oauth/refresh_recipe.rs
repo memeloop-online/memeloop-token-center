@@ -44,7 +44,7 @@ impl ManagedOAuthRefreshRecipe {
             client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
             scope: "openid profile email".into(),
             token_encoding: RefreshTokenEncoding::Form,
-            adapter_state_schema: "openai-codex-oauth-v1".into(),
+            adapter_state_schema: super::managed::codex::NATIVE_ADAPTER_SCHEMA.into(),
         }
     }
 
@@ -67,7 +67,7 @@ impl ManagedOAuthRefreshRecipe {
             || self.provider_id != super::codex_device::PROVIDER_DRIVER
             || self.api_version != "managed-oauth-refresh-v1"
             || self.token_endpoint != super::managed::codex::TOKEN_ENDPOINT
-            || self.adapter_state_schema != "openai-codex-oauth-v1"
+            || self.adapter_state_schema != super::managed::codex::NATIVE_ADAPTER_SCHEMA
             || !plain(&self.client_id)
             || !plain(&self.scope)
         {
@@ -89,6 +89,60 @@ pub(crate) fn binding(
                 .map_err(|_| AppError::Conflict("invalid OAuth refresh package binding".into()))
         })
         .transpose()
+}
+
+pub(crate) fn reject_supplied_codex_binding(
+    credential: &crate::provider::UpstreamCredential,
+) -> Result<(), AppError> {
+    if credential
+        .adapter_state()
+        .is_some_and(|state| state.get("refresh_binding").is_some())
+    {
+        return Err(AppError::BadRequest(
+            "OAuth refresh binding is managed by the host".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A device reauthorization has proven the upstream account identity. Keep
+/// the binding from the locked current credential, never from the replacement.
+pub(crate) fn preserve_codex_reauthorization_binding(
+    account_id: Uuid,
+    current: &crate::provider::UpstreamCredential,
+    mut replacement: crate::provider::UpstreamCredential,
+    native_lifecycle: bool,
+) -> Result<crate::provider::UpstreamCredential, AppError> {
+    use super::managed::codex::account_header_value;
+    use crate::provider::UpstreamCredential;
+
+    reject_supplied_codex_binding(&replacement)?;
+    let current_state = current.adapter_state();
+    let Some(binding) = binding(current_state)? else {
+        return Ok(replacement);
+    };
+    if !native_lifecycle
+        || binding.account_id != account_id
+        || account_header_value(current)? != account_header_value(&replacement)?
+    {
+        return Err(AppError::Conflict(
+            "OAuth reauthorization must retain the bound OpenAI account and lifecycle".into(),
+        ));
+    }
+    let UpstreamCredential::OAuth {
+        adapter_state: Some(serde_json::Value::Object(state)),
+        ..
+    } = &mut replacement
+    else {
+        return Err(AppError::Conflict(
+            "OAuth reauthorization could not retain the refresh binding".into(),
+        ));
+    };
+    let value = current_state
+        .and_then(|state| state.get("refresh_binding"))
+        .ok_or_else(|| AppError::internal("missing_codex_reauthorization_binding"))?;
+    state.insert("refresh_binding".into(), value.clone());
+    Ok(replacement)
 }
 
 #[cfg(test)]
@@ -153,6 +207,26 @@ mod tests {
         assert!(
             resolve(&credential).is_err(),
             "native driver must not rescue a missing signed binding"
+        );
+        let mut foreign = credential.clone();
+        if let UpstreamCredential::OAuth {
+            adapter_state: Some(state),
+            ..
+        } = &mut foreign
+        {
+            state["schema"] = json!("foreign-oauth-v1");
+        }
+        assert!(
+            super::super::adapter::resolve_bound_refresh_for_credential(
+                &catalog,
+                "external-oauth",
+                "https://external.invalid/token",
+                &foreign,
+                account_id,
+                "external-provider",
+            )
+            .unwrap()
+            .is_none()
         );
         if let UpstreamCredential::OAuth {
             adapter_state: Some(state),

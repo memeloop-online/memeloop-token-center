@@ -17,7 +17,7 @@ pub(crate) const USER_AGENT: &str =
     "codex-tui/0.160.0 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.160.0)";
 #[cfg(test)]
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-const NATIVE_ADAPTER_SCHEMA: &str = "openai-codex-oauth-v1";
+pub(crate) const NATIVE_ADAPTER_SCHEMA: &str = "openai-codex-oauth-v1";
 pub async fn refresh(
     http: &dyn crate::http_settings::HttpClientSource,
     credential: &UpstreamCredential,

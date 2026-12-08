@@ -73,6 +73,14 @@ pub(crate) fn resolve_bound_refresh_for_credential(
         UpstreamCredential::OAuth { adapter_state, .. } => adapter_state.as_ref(),
         _ => None,
     };
+    if provider_driver != super::codex_device::PROVIDER_DRIVER
+        && state
+            .and_then(|state| state.get("schema"))
+            .and_then(serde_json::Value::as_str)
+            != Some(managed::codex::NATIVE_ADAPTER_SCHEMA)
+    {
+        return Ok(None);
+    }
     let Some(binding) = super::refresh_recipe::binding(state)? else {
         return Ok(None);
     };
