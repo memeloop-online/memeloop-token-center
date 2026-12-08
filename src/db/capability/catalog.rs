@@ -366,7 +366,7 @@ impl Database {
                 "PostgreSQL startup requires a proven supported schema",
             ));
         }
-        if self.backend == DatabaseBackend::PostgreSql
+        if matches!(self.backend, DatabaseBackend::PostgreSql)
             && matches!(role, CapabilityRole::Gateway | CapabilityRole::Worker)
             && report.as_ref().is_some_and(|r| {
                 r.track.linear_generation() >= 164

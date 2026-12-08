@@ -2920,7 +2920,7 @@ async fn queued_archive_event_contract(url: String) {
     .expect("admission and durable started obligation are independent of queued archive permits")
     .unwrap();
     assert_eq!(started.archive_admission, RequestArchiveAdmission::Queued);
-    let committed_sql = if state.db.backend == DatabaseBackend::PostgreSql {
+    let committed_sql = if matches!(state.db.backend, DatabaseBackend::PostgreSql) {
         "SELECT COUNT(*) FROM request_records r JOIN usage_reservations reservation ON reservation.id = r.reservation_id AND reservation.key_id = r.key_id WHERE r.id = $1 AND r.tenant_id = $2 AND r.key_id = $3 AND r.reservation_id = $4 AND reservation.account_id = $5 AND EXISTS(SELECT 1 FROM request_started_event_duties d WHERE d.request_id=r.id AND d.created_at=r.created_at AND d.tenant_id=r.tenant_id AND d.key_id=r.key_id) AND r.request_object = $6"
     } else {
         "SELECT COUNT(*) FROM request_records r JOIN usage_reservations reservation ON reservation.id = r.reservation_id AND reservation.key_id = r.key_id WHERE r.id = $1 AND r.tenant_id = $2 AND r.key_id = $3 AND r.reservation_id = $4 AND reservation.account_id = $5 AND r.started_event_pending = 1 AND r.request_object = $6"
@@ -2971,7 +2971,7 @@ async fn queued_archive_event_contract(url: String) {
         } else {
             published_event_id = Some(events[0].0.clone());
         }
-        let pending_sql = if state.db.backend == DatabaseBackend::PostgreSql {
+        let pending_sql = if matches!(state.db.backend, DatabaseBackend::PostgreSql) {
             "SELECT (SELECT COUNT(*) FROM request_started_event_duties d WHERE d.request_id=r.id AND d.created_at=r.created_at),request_object FROM request_records r WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4"
         } else {
             "SELECT started_event_pending, request_object FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4"

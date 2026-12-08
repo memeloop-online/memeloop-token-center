@@ -206,7 +206,7 @@ impl crate::db::Database {
     /// SHARE until commit, so all pre-handoff markers precede the final sweep.
     /// Retrying never restarts an in-progress/completed sweep.
     pub async fn retire_legacy_started_publishers(&self) -> Result<(), sqlx::Error> {
-        if self.backend != crate::db::DatabaseBackend::PostgreSql {
+        if !matches!(self.backend, crate::db::DatabaseBackend::PostgreSql) {
             return Ok(());
         }
         let mut tx = self.pool.begin().await?;

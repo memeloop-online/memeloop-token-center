@@ -127,7 +127,7 @@ impl Database {
     ) -> Result<(), AppError> {
         // Only the transaction that created this exact request may initialize
         // its owner. No acquisition retry may take over an existing request.
-        let thin_started = defer_started && self.backend == DatabaseBackend::PostgreSql;
+        let thin_started = defer_started && matches!(self.backend, DatabaseBackend::PostgreSql);
         let (lease_assignment, expiry_or_duration) = if defer_started && !thin_started {
             (
                 format!(

@@ -4,7 +4,7 @@ use sqlx::{Any, Transaction};
 /// writes the original migration receipt in this same linear transaction.
 pub(super) async fn apply(
     tx: &mut Transaction<'_, Any>,
-    original_sql: &str,
+    original_sql: &'static str,
 ) -> Result<(), sqlx::Error> {
     // Keep the inspected catalog stable until the caller commits its receipt.
     sqlx::query("LOCK TABLE request_history_baseline_runs IN ACCESS SHARE MODE")

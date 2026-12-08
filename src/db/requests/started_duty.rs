@@ -198,7 +198,7 @@ impl Database {
     /// One bounded keyset page from one known leaf. No pending-index build or
     /// startup scan is needed. A busy source leaves its cursor unadvanced.
     pub(super) async fn recover_legacy_started_duty_page(&self) -> Result<(), AppError> {
-        if self.backend != DatabaseBackend::PostgreSql {
+        if !matches!(self.backend, DatabaseBackend::PostgreSql) {
             return Ok(());
         }
         let scan:bool=sqlx::query_scalar("SELECT legacy_column AND NOT legacy_sweep_complete FROM request_started_duty_receipt WHERE singleton=1")
