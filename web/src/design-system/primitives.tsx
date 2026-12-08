@@ -12,6 +12,7 @@ export function DetailTooltip({ children, content }: {
 }) {
   const [visible, setVisible] = useState(false);
   const triggerRef = useRef<HTMLElement>(null);
+  const explicitlyDismissed = useRef(false);
   const mergedTriggerRef = useMergedRefs(triggerRef, children.props.ref);
   return <Tooltip content={{ children: content, style: { maxWidth: 'min(240px, calc(100vw - 16px))', overflowWrap: 'anywhere' } }}
     positioning={{ strategy: 'fixed', overflowBoundary: 'window', flipBoundary: 'window', overflowBoundaryPadding: 8, autoSize: 'width' }}
@@ -22,14 +23,22 @@ export function DetailTooltip({ children, content }: {
       const trigger = triggerRef.current;
       const focusedPointerLeave = event?.type === 'pointerleave' && trigger !== null
         && trigger.contains(trigger.ownerDocument.activeElement);
-      // A delayed leave cannot reopen an explicitly dismissed description.
-      setVisible(current => data.visible || (current && focusedPointerLeave));
+      if (data.documentKeyboardEvent?.key === 'Escape') explicitlyDismissed.current = true;
+      // Pointer leave may replace Fluent's pending focus-show timer before the
+      // description becomes visible. Preserve that focus intent, but never an
+      // explicitly dismissed description until focus enters the trigger again.
+      setVisible(data.visible || (focusedPointerLeave && !explicitlyDismissed.current));
     }}>
     {cloneElement(children, {
       ref: mergedTriggerRef,
+      onFocus: (event) => {
+        explicitlyDismissed.current = false;
+        children.props.onFocus?.(event);
+      },
       onKeyDown: (event) => {
         children.props.onKeyDown?.(event);
         if (event.key === 'Escape' && visible) {
+          explicitlyDismissed.current = true;
           event.preventDefault();
           event.stopPropagation();
           setVisible(false);
@@ -37,7 +46,10 @@ export function DetailTooltip({ children, content }: {
       },
       onClick: (event) => {
         children.props.onClick?.(event);
-        if (!event.defaultPrevented) setVisible(true);
+        if (!event.defaultPrevented) {
+          explicitlyDismissed.current = false;
+          setVisible(true);
+        }
       },
     })}
   </Tooltip>;
