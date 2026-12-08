@@ -3,7 +3,7 @@ use futures_util::TryStreamExt;
 use super::super::*;
 
 pub(in crate::api) use super::super::media_body::MediaBodyReadError as ImageResponseReadError;
-use super::super::media_body::collect_bounded;
+use super::super::media_body::collect_bounded_with_length;
 
 pub(in crate::api) fn scoped_upstream_image_idempotency(
     pepper: &[u8],
@@ -537,6 +537,7 @@ where
 pub(in crate::api) async fn read_synchronous_image_response_bounded(
     response: reqwest::Response,
 ) -> Result<Bytes, ImageResponseReadError> {
+    let declared_length = response.content_length();
     let stream = response.bytes_stream().inspect_err(|error| {
         tracing::warn!(
             is_timeout = error.is_timeout(),
@@ -544,7 +545,7 @@ pub(in crate::api) async fn read_synchronous_image_response_bounded(
             "synchronous image upstream response stream failed"
         );
     });
-    collect_bounded(stream, MAX_IMAGE_RESPONSE).await
+    collect_bounded_with_length(stream, MAX_IMAGE_RESPONSE, declared_length).await
 }
 
 #[allow(clippy::too_many_arguments)]

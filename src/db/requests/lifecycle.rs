@@ -6,7 +6,7 @@ use super::conversations::{
 };
 use super::settlement::{
     reserve_metered_usage_with_id_in_transaction, resize_usage_reservation_in_transaction,
-    settle_metered_usage_in_transaction,
+    settle_metered_usage_with_stats_gate_held, settle_token_usage_with_stats_gate_held,
 };
 use crate::archive_staging::{
     ArchiveStagingOwner, ArchiveStagingPurpose, ArchiveStagingWriteLease,
@@ -15,6 +15,14 @@ use crate::model::MeteredUsageReservation;
 use tracing::Instrument;
 
 use super::super::usage_rollup_sql::generation_dimensions_sql;
+
+#[cfg(test)]
+type InFlightStageTestGates =
+    std::collections::HashMap<Uuid, std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>>;
+
+#[cfg(test)]
+static IN_FLIGHT_STAGE_TEST_GATES: std::sync::LazyLock<std::sync::Mutex<InFlightStageTestGates>> =
+    std::sync::LazyLock::new(Default::default);
 
 macro_rules! request_analysis_sql {
     ($table:literal, $bucket:literal, $divisor:literal) => {
@@ -341,7 +349,15 @@ struct MeteredRequestUsage<'a> {
 }
 
 #[derive(Default)]
+enum TerminalStatsGate {
+    #[default]
+    Acquire,
+    AlreadyHeld,
+}
+
+#[derive(Default)]
 struct TerminalMetadata {
+    stats_gate: TerminalStatsGate,
     started_marker: bool,
     cause: Option<crate::model::RequestTerminalCause>,
     cache_coverage: Option<crate::model::CacheUsageCoverage>,
@@ -423,6 +439,7 @@ async fn enqueue_conversation_task(
 pub(crate) struct StartedProxyRequest {
     pub(crate) reservation: UsageReservation,
     pub(crate) archive_admission: RequestArchiveAdmission,
+    pub(crate) initial_owner: Option<(ProxyRequestOwner, tokio::time::Instant)>,
 }
 
 impl std::ops::Deref for StartedProxyRequest {
@@ -553,7 +570,7 @@ impl Database {
         input: StartProxyRequest<'_>,
     ) -> Result<UsageReservation, AppError> {
         let output_token_limit = Some(input.output_token_ceiling);
-        self.start_proxy_request_inner(input, None, true, None, output_token_limit)
+        self.start_proxy_request_inner(input, None, true, None, output_token_limit, false)
             .await
             .map(|started| started.reservation)
     }
@@ -573,21 +590,34 @@ impl Database {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn start_proxy_forwarding_request_with_output_limit(
         &self,
         input: StartProxyRequest<'_>,
         upstream_model: Option<&str>,
         output_token_limit: Option<i64>,
     ) -> Result<UsageReservation, AppError> {
+        self.start_proxy_forwarding_admission(input, upstream_model, output_token_limit, false)
+            .await
+            .map(|started| started.reservation)
+    }
+
+    pub(in crate::db) async fn start_proxy_forwarding_admission(
+        &self,
+        input: StartProxyRequest<'_>,
+        upstream_model: Option<&str>,
+        output_token_limit: Option<i64>,
+        initialize_owner: bool,
+    ) -> Result<StartedProxyRequest, AppError> {
         self.start_proxy_request_inner(
             input,
             None,
             self.legacy163_mode()?,
             upstream_model,
             output_token_limit,
+            initialize_owner,
         )
         .await
-        .map(|started| started.reservation)
         .map_err(|error| match error {
             error @ (AppError::Storage { .. } | AppError::Internal { .. }) => error
                 .retarget_capacity(
@@ -719,6 +749,7 @@ impl Database {
                 true,
                 None,
                 output_token_limit,
+                false,
             )
             .await
             .map_err(|error| match error {
@@ -747,6 +778,7 @@ impl Database {
         publish_started: bool,
         upstream_model: Option<&str>,
         output_token_limit: Option<i64>,
+        initialize_owner: bool,
     ) -> Result<StartedProxyRequest, AppError> {
         let price_snapshot_json = output_validity_price_snapshot(input.price, output_token_limit)?;
         // A stable reservation UUID supplies the authenticated encryption owner
@@ -938,13 +970,29 @@ impl Database {
                     admission_failure(input.request_id, "started_event_history", error)
                 })?;
         }
-        if !publish_started {
+        if !publish_started && !initialize_owner {
             mark_started_event_pending(&mut transaction, &started_request)
                 .await
                 .map_err(|error| {
                     admission_failure(input.request_id, "started_obligation", error)
                 })?;
         }
+        let initial_owner = if initialize_owner {
+            let owner = ProxyRequestOwner {
+                request_id: input.request_id,
+                tenant_id: input.key.tenant_id,
+                key_id: input.key.key_id,
+                reservation_id,
+                token: Uuid::now_v7(),
+            };
+            let lease_started = tokio::time::Instant::now();
+            self.initialize_proxy_request_owner(&mut transaction, &owner, now, !publish_started)
+                .await
+                .map_err(|error| admission_failure(input.request_id, "initial_owner", error))?;
+            Some((owner, lease_started))
+        } else {
+            None
+        };
         // No cancellation deadline: only a positively observed COMMIT permits
         // dispatch. Unknown COMMIT returns unavailable, leaving orphan recovery
         // to settle any admission which actually committed without dispatch.
@@ -972,6 +1020,7 @@ impl Database {
         Ok(StartedProxyRequest {
             reservation,
             archive_admission,
+            initial_owner,
         })
     }
 
@@ -1315,6 +1364,21 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn gate_in_flight_stage_for_test(
+        request_id: Uuid,
+    ) -> std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)> {
+        let gate = std::sync::Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        assert!(
+            IN_FLIGHT_STAGE_TEST_GATES
+                .lock()
+                .unwrap()
+                .insert(request_id, gate.clone())
+                .is_none()
+        );
+        gate
+    }
+
     /// Stores the stage a still-open proxy request has actually reached.
     /// This is operator evidence for the request list. It is not delivery
     /// preparation, not a settlement claim, and not a terminal cause.
@@ -1332,8 +1396,21 @@ impl Database {
                 "lifecycle_record_proxy_in_flight_stage_1",
             ));
         }
+        #[cfg(test)]
+        if stage == "upstream_response_body" {
+            let gate = {
+                IN_FLIGHT_STAGE_TEST_GATES
+                    .lock()
+                    .unwrap()
+                    .remove(&request_id)
+            };
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+        }
         sqlx::query(
-            "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR in_flight_stage <> $1)",
+            "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR in_flight_stage <> $1) AND ($1 <> 'upstream_response_body' OR COALESCE(in_flight_stage, '') <> 'response_delivery')",
         )
         .bind(stage)
         .bind(request_id.to_string())
@@ -2179,7 +2256,7 @@ impl Database {
                     )
                     .await?
                 } else if let Some(trusted_metered) = trusted_metered.as_ref() {
-                    settle_metered_usage_in_transaction(
+                    settle_metered_usage_with_stats_gate_held(
                         &mut transaction,
                         trusted_metered,
                         metered.map(|input| input.billed_units).unwrap_or_default(),
@@ -2187,7 +2264,7 @@ impl Database {
                     )
                     .await?
                 } else {
-                    settle_token_usage_in_transaction(
+                    settle_token_usage_with_stats_gate_held(
                         &mut transaction,
                         &trusted_reservation,
                         &usage,
@@ -2244,6 +2321,13 @@ impl Database {
                     billing_unit: &reservation.billing_unit,
                 }),
             TerminalMetadata {
+                // The non-deferred transaction joined the writer cohort before
+                // taking its private request and financial locks above.
+                stats_gate: if defer_projection {
+                    TerminalStatsGate::Acquire
+                } else {
+                    TerminalStatsGate::AlreadyHeld
+                },
                 started_marker: !self.legacy163_mode()?,
                 cause: input.terminal_cause,
                 cache_coverage: usage.cache_coverage.filter(|coverage| {
@@ -2861,6 +2945,7 @@ pub(super) async fn record_early_terminal_in_transaction(
         Some(crate::model::RequestUsageBasis::NotObserved),
         None,
         TerminalMetadata {
+            stats_gate: TerminalStatsGate::Acquire,
             started_marker: false,
             cause: Some(crate::model::RequestTerminalCause::GatewayPreAdmission),
             cache_coverage: None,
@@ -2879,11 +2964,12 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
     metadata: TerminalMetadata,
 ) -> Result<bool, AppError> {
     let TerminalMetadata {
+        stats_gate,
         started_marker,
         cause: terminal_cause,
         cache_coverage,
     } = metadata;
-    if project_aggregates.is_some() {
+    if project_aggregates.is_some() && matches!(stats_gate, TerminalStatsGate::Acquire) {
         lock_request_stats_projection_writer_in_transaction(tx).await?;
     }
     let request_id = request.request_id.to_string();
@@ -2979,7 +3065,12 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
         .bind(&request_id)
         .execute(&mut **tx)
         .await?;
-        add_request_fact_to_session_projection_in_transaction(tx, &request_id, 1).await?;
+        super::super::session_projection::add_request_fact_to_session_projection_with_stats_gate_held(
+            tx,
+            &request_id,
+            1,
+        )
+        .await?;
         for statement in [
             request_analysis_sql!("usage_analysis_hourly", "hour_bucket", "3600000"),
             request_analysis_sql!("usage_analysis_daily", "day_bucket", "86400000"),

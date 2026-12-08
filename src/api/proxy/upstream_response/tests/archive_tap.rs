@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    config::{ArchiveBackend, TrainingS3Config},
+    config::{ArchiveBackend, ArchiveObjectS3Config},
     gateway_body::memory::ProxyMemoryBudget,
 };
 use axum::response::IntoResponse;
@@ -92,7 +92,7 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                 config.s3_access_key = Some("synthetic".into());
                 config.s3_secret_key = Some("synthetic".into());
                 config.s3_allow_http = true;
-                config.training_s3 = Some(TrainingS3Config {
+                config.archive_object_s3 = Some(ArchiveObjectS3Config {
                     endpoint: secondary.uri(),
                     bucket: "tap-contract".into(),
                     region: "us-east-1".into(),
@@ -100,8 +100,7 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                     secret_key: "synthetic".into(),
                     allow_http: true,
                 });
-                config.training_staging_writes = training;
-                config.training_cas_writes = training;
+                crate::archive::set_backend_defaults_for_test(&mut config, training, training);
                 state.archive = crate::archive::ArchiveStore::from_config(&config)
                     .await
                     .unwrap();
@@ -243,7 +242,7 @@ async fn exhausted_upload_workspace_and_failed_s3_do_not_block_small_original_eo
     config.s3_access_key = Some("synthetic".into());
     config.s3_secret_key = Some("synthetic".into());
     config.s3_allow_http = true;
-    config.training_s3 = Some(TrainingS3Config {
+    config.archive_object_s3 = Some(ArchiveObjectS3Config {
         endpoint: secondary.uri(),
         bucket: "workspace-contract".into(),
         region: "us-east-1".into(),
@@ -251,8 +250,7 @@ async fn exhausted_upload_workspace_and_failed_s3_do_not_block_small_original_eo
         secret_key: "synthetic".into(),
         allow_http: true,
     });
-    config.training_cas_writes = true;
-    config.training_staging_writes = true;
+    crate::archive::set_backend_defaults_for_test(&mut config, true, true);
     state.archive = crate::archive::ArchiveStore::from_config(&config)
         .await
         .unwrap();

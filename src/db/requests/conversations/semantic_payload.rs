@@ -49,6 +49,15 @@ pub(super) fn snapshot_matches(
                                     digest.len() == 64
                                         && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
                                 })
+                                || (value.as_object().is_some_and(|object| object.len() == 1)
+                                    && matches!(
+                                        value["session_body_skip"].as_str(),
+                                        Some(
+                                            "session_body_skipped_missing_request_locator"
+                                                | "session_body_skipped_archive_unreadable"
+                                                | "session_body_skipped_missing_source"
+                                        )
+                                    ))
                         }))
         });
     }
@@ -256,13 +265,11 @@ async fn resolve_payload(
             let reference: crate::archive::ConversationBodyReference =
                 serde_json::from_str(&stored)
                     .map_err(|_| AppError::storage("semantic_payload_reference_invalid"))?;
-            // Version two is exclusively qualified training CAS, never a bare
-            // legacy key or an inline JSON document that happens to parse.
-            if !reference
-                .conversation_body_v1
-                .object_locator
-                .starts_with("stores/training/")
-                || encoded_bytes < 2
+            // Version two is exclusively backend-qualified CAS, never a bare
+            // primary key or an inline JSON document that happens to parse.
+            if !crate::archive::has_qualified_cas_prefix(
+                &reference.conversation_body_v1.object_locator,
+            ) || encoded_bytes < 2
                 || u64::try_from(encoded_bytes).ok()
                     != Some(reference.conversation_body_v1.size_bytes)
                 || row.try_get::<String, _>("tenant_id")? != tenant_id
@@ -524,6 +531,21 @@ mod receipt_tests {
             Some(empty),
             true
         ));
+        for reason in [
+            "session_body_skipped_missing_request_locator",
+            "session_body_skipped_archive_unreadable",
+            "session_body_skipped_missing_source",
+        ] {
+            let skipped = serde_json::json!({"session_body_skip": reason}).to_string();
+            assert!(snapshot_matches(Some(&skipped), Some(empty), true));
+            assert!(!snapshot_matches(Some(&skipped), Some(empty), false));
+            assert!(!snapshot_matches(Some(&skipped), Some(&snapshot), true));
+        }
+        assert!(!snapshot_matches(
+            Some(r#"{"session_body_skip":"unknown"}"#),
+            Some(empty),
+            true
+        ));
         assert_eq!(
             completed_receipt(empty),
             empty,
@@ -753,6 +775,25 @@ mod receipt_tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+        let skipped = serde_json::json!({
+            "session_body_skip": "session_body_skipped_missing_source"
+        })
+        .to_string();
+        sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2")
+            .bind(&skipped).bind(request.to_string()).execute(&db.pool).await.unwrap();
+        let mut tx = db.begin_write_transaction().await.unwrap();
+        enqueue_conversation_projection_in_transaction(&mut tx, enqueue(Some("Codex")))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let retained: (i64, String, i64) = sqlx::query_as(
+            "SELECT projected_at,semantic_snapshot_json,(SELECT COUNT(*) FROM conversation_semantic_payloads WHERE request_id=$1) FROM conversation_projection_outbox WHERE request_id=$1",
+        ).bind(request.to_string()).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(
+            retained,
+            (2, skipped, 0),
+            "replay preserves the skip receipt without inventing source bytes"
+        );
         let mut tx = db.begin_write_transaction().await.unwrap();
         assert!(
             enqueue_conversation_projection_in_transaction(&mut tx, enqueue(Some("other")))

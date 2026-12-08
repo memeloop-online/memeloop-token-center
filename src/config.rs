@@ -151,7 +151,7 @@ impl RuntimeRole {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct TrainingS3Config {
+pub struct ArchiveObjectS3Config {
     pub endpoint: String,
     pub bucket: String,
     pub region: String,
@@ -217,13 +217,12 @@ pub struct Config {
     pub s3_allow_http: bool,
     #[serde(default)]
     pub s3_timeouts: S3Timeouts,
-    /// Independent immutable training CAS. Legacy S3 settings retain their meaning.
+    /// Optional object backend. Primary S3 settings retain their meaning.
     #[serde(default)]
-    pub training_s3: Option<TrainingS3Config>,
+    pub archive_object_s3: Option<ArchiveObjectS3Config>,
+    /// Optional read-only binding for existing qualified archive objects.
     #[serde(default)]
-    pub training_cas_writes: bool,
-    #[serde(default)]
-    pub training_staging_writes: bool,
+    pub archive_historical_object_s3: Option<ArchiveObjectS3Config>,
     #[serde(default)]
     pub archive_response_write_rules: Option<String>,
     pub upstream_openai_url: Option<String>,
@@ -514,19 +513,32 @@ impl Config {
             s3_secret_key: env::var("MTC_S3_SECRET_KEY").ok(),
             s3_allow_http: env_bool("MTC_S3_ALLOW_HTTP", false),
             s3_timeouts: S3Timeouts::from_env()?,
-            training_s3: match env::var("MTC_TRAINING_S3_ENDPOINT").ok() {
-                Some(endpoint) => Some(TrainingS3Config {
+            archive_object_s3: match env::var("MTC_ARCHIVE_OBJECT_S3_ENDPOINT").ok() {
+                Some(endpoint) => Some(ArchiveObjectS3Config {
                     endpoint,
-                    bucket: required("MTC_TRAINING_S3_BUCKET")?,
-                    region: env_string("MTC_TRAINING_S3_REGION", "us-east-1"),
-                    access_key: required("MTC_TRAINING_S3_ACCESS_KEY")?,
-                    secret_key: required("MTC_TRAINING_S3_SECRET_KEY")?,
-                    allow_http: env_bool("MTC_TRAINING_S3_ALLOW_HTTP", false),
+                    bucket: required("MTC_ARCHIVE_OBJECT_S3_BUCKET")?,
+                    region: env_string("MTC_ARCHIVE_OBJECT_S3_REGION", "us-east-1"),
+                    access_key: required("MTC_ARCHIVE_OBJECT_S3_ACCESS_KEY")?,
+                    secret_key: required("MTC_ARCHIVE_OBJECT_S3_SECRET_KEY")?,
+                    allow_http: env_bool("MTC_ARCHIVE_OBJECT_S3_ALLOW_HTTP", false),
                 }),
                 None => None,
             },
-            training_cas_writes: env_bool("MTC_TRAINING_CAS_WRITES", false),
-            training_staging_writes: env_bool("MTC_TRAINING_STAGING_WRITES", false),
+            archive_historical_object_s3: match env::var(
+                "MTC_ARCHIVE_HISTORICAL_OBJECT_S3_ENDPOINT",
+            )
+            .ok()
+            {
+                Some(endpoint) => Some(ArchiveObjectS3Config {
+                    endpoint,
+                    bucket: required("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_BUCKET")?,
+                    region: env_string("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_REGION", "us-east-1"),
+                    access_key: required("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_ACCESS_KEY")?,
+                    secret_key: required("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_SECRET_KEY")?,
+                    allow_http: env_bool("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_ALLOW_HTTP", false),
+                }),
+                None => None,
+            },
             archive_response_write_rules: env::var("MTC_ARCHIVE_RESPONSE_WRITE_RULES").ok(),
             upstream_openai_url: env::var("MTC_UPSTREAM_OPENAI_URL").ok(),
             upstream_openai_key: env::var("MTC_UPSTREAM_OPENAI_KEY").ok(),
@@ -613,9 +625,8 @@ impl Config {
             s3_secret_key: None,
             s3_allow_http: true,
             s3_timeouts: S3Timeouts::default(),
-            training_s3: None,
-            training_cas_writes: false,
-            training_staging_writes: false,
+            archive_object_s3: None,
+            archive_historical_object_s3: None,
             archive_response_write_rules: None,
             upstream_openai_url: None,
             upstream_openai_key: None,

@@ -8,7 +8,7 @@ pub(crate) const REQUEST_OWNER_LEASE_MILLIS: i64 =
 pub(crate) const REQUEST_OWNER_HEARTBEAT_MILLIS: i64 =
     crate::archive_staging::ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ProxyRequestOwner {
     pub(crate) request_id: Uuid,
     pub(crate) tenant_id: Uuid,
@@ -99,21 +99,69 @@ impl Database {
             .fetch_optional(&self.pool).await?.is_some())
     }
 
+    pub(super) fn request_owner_clock_sql(&self) -> &'static str {
+        match self.backend {
+            DatabaseBackend::PostgreSql => {
+                "CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)"
+            }
+            DatabaseBackend::Sqlite => "CAST((julianday('now') - 2440587.5) * 86400000 AS BIGINT)",
+        }
+    }
+
     pub(super) async fn request_owner_now(
         &self,
         connection: &mut AnyConnection,
     ) -> Result<i64, AppError> {
-        let query = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                "SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)"
-            }
-            DatabaseBackend::Sqlite => {
-                "SELECT CAST((julianday('now') - 2440587.5) * 86400000 AS BIGINT)"
-            }
-        };
-        Ok(sqlx::query_scalar(query).fetch_one(connection).await?)
+        let query = format!("SELECT {}", self.request_owner_clock_sql());
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .fetch_one(connection)
+            .await?)
     }
 
+    pub(super) async fn initialize_proxy_request_owner(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        owner: &ProxyRequestOwner,
+        created_at: i64,
+        defer_started: bool,
+    ) -> Result<(), AppError> {
+        // Only the transaction that created this exact request may initialize
+        // its owner. No acquisition retry may take over an existing request.
+        let (lease_assignment, expiry_or_duration) = if defer_started {
+            (
+                format!(
+                    "proxy_owner_expires_at={} + $7,started_event_pending=1",
+                    self.request_owner_clock_sql()
+                ),
+                REQUEST_OWNER_LEASE_MILLIS,
+            )
+        } else {
+            let now = self.request_owner_now(tx).await?;
+            (
+                "proxy_owner_expires_at=$7".to_owned(),
+                now.saturating_add(REQUEST_OWNER_LEASE_MILLIS),
+            )
+        };
+        let query = format!(
+            "UPDATE request_records SET proxy_owner_token=$6,{lease_assignment} WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND reservation_id=$5 AND completed_at IS NULL AND submission_started_at IS NULL AND proxy_owner_token IS NULL"
+        );
+        let updated = sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(owner.request_id.to_string())
+            .bind(created_at)
+            .bind(owner.tenant_id.to_string())
+            .bind(owner.key_id.to_string())
+            .bind(owner.reservation_id.to_string())
+            .bind(owner.token.to_string())
+            .bind(expiry_or_duration)
+            .execute(&mut **tx)
+            .await?;
+        if updated.rows_affected() != 1 {
+            return Err(AppError::Conflict("new request ownership changed".into()));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) async fn acquire_proxy_request_owner(
         &self,
         owner: &ProxyRequestOwner,

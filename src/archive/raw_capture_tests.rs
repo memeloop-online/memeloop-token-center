@@ -81,7 +81,7 @@ async fn durable_raw_roots_are_idempotent_and_reject_changed_bytes() {
 
 #[tokio::test]
 async fn relocated_raw_root_replays_and_binds_published_body_without_retired_copy() {
-    use super::routing::TrainingStore;
+    use super::routing::BoundObjectBackend;
     use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
     use std::sync::Arc;
 
@@ -94,11 +94,11 @@ async fn relocated_raw_root_replays_and_binds_published_body_without_retired_cop
         .await
         .unwrap();
     let training = Arc::new(InMemory::new());
-    archive.training = Some(TrainingStore {
+    archive.bound_objects = Some(BoundObjectBackend {
         store: training.clone(),
         identity: "a".repeat(64),
     });
-    archive.training_cas_writes = true;
+    archive.set_write_defaults_for_test(Some(true), None);
     let published = archive.put_tenant_content(tenant, body).await.unwrap();
     archive
         .publish_raw_capture(tenant, request, "request", &published)

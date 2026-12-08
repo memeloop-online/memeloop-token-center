@@ -38,7 +38,7 @@ test('release contains only runtime images and no retired migration delivery sur
 
   const workflow = read('.github/workflows/ci.yml');
   const manualRelease = parse(read('.github/workflows/manual-release.yml')) as Workflow;
-  const browserSteps = (parse(workflow) as Workflow).jobs?.web?.steps ?? [];
+  const browserSteps = (parse(workflow) as Workflow).jobs?.['web-e2e']?.steps ?? [];
   const cucumber = browserSteps.find((step) => step.run === 'npm run test:e2e');
   assert.equal(cucumber?.env?.MTC_E2E_BINARY, '${{ github.workspace }}/target/debug/memeloop-token-center');
   contains('web/e2e/server.mjs', "'--features', 'experimental-plugin-revisions'");
@@ -103,10 +103,9 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.match(String(cancelInProgress ?? ''), /github\.event_name == 'pull_request'/);
   assert.match(String(cancelInProgress ?? ''), /github\.event_name == 'push'.*github\.ref == 'refs\/heads\/master'/);
   const memoryBinary = parsed.jobs?.['memory-binary'];
-  const memoryAcceptance = parsed.jobs?.['memory-acceptance'];
   const releaseInputAssembly = parsed.jobs?.['release-input-assembly'];
   const rust = parsed.jobs?.rust;
-  const web = parsed.jobs?.web;
+  const web = parsed.jobs?.['web-e2e'];
   const migration = parsed.jobs?.['migration-smoke'];
   const verifier = parsed.jobs?.['verify-ghcr-release'];
   const hasRuntimeFeature = (command: string): boolean => {
@@ -129,7 +128,7 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(memoryDockerBuild?.with?.platforms, 'linux/amd64');
   assert.equal(memoryDockerBuild?.with?.outputs, 'type=local,dest=${{ runner.temp }}/release-service-input');
   assert.equal(memoryDockerBuild?.with?.['cache-from'], 'type=gha,scope=service-release-input');
-  assert.equal(memoryDockerBuild?.with?.['cache-to'], 'type=gha,mode=max,scope=service-release-input,ignore-error=true');
+  assert.equal(memoryDockerBuild?.with?.['cache-to'], "${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=service-release-input,ignore-error=true' || '' }}");
   assert.match(String(memoryDockerBuild?.with?.['build-args']), /MTC_BUILD_GIT_SHA_INPUT=\$\{\{ github\.sha \}\}/);
   assert.match(String(memoryDockerBuild?.with?.['build-args']), /MTC_BUILD_TARGET_INPUT=\$\{\{ steps\.release-input\.outputs\.target \}\}/);
   contains('Dockerfile', 'FROM scratch AS release-input-export');
@@ -146,22 +145,19 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(!read('src/plugin/application/installation.rs').includes('LD_LIBRARY_PATH", "/usr/local/lib'));
   assert.ok(!read('src/plugin_runtime_companions.rs').includes('/usr/local/bin/cosign'));
   assert.ok(!read('Dockerfile.release').includes('npm run build'));
-  assert.equal(memoryBinary?.if, "needs.changes.outputs.memory == 'true'");
-  assert.equal(memoryAcceptance?.if, "needs.changes.outputs.memory_acceptance == 'true'");
+  assert.equal(memoryBinary?.needs, undefined);
+  const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
+  assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
+  assert.equal(memoryDockerBuild?.if, "steps.memory-scope.outputs.memory == 'true'");
+  for (const step of memoryBinary?.steps?.slice((memoryBinary?.steps?.indexOf(memoryScope!) ?? -1) + 1) ?? []) {
+    assert.equal(step.if, "steps.memory-scope.outputs.memory == 'true'", 'every artifact step must follow the same memory scope');
+  }
   assert.equal(rust?.if, "needs.changes.outputs.rust == 'true'");
   assert.equal(web?.if, "needs.changes.outputs.web == 'true'");
   assert.equal(migration?.if, "needs.changes.outputs.migration == 'true'");
   assert.ok(web?.needs?.includes('changes'));
   assert.ok(rust?.needs?.includes('changes'));
   assert.ok(migration?.needs?.includes('changes'));
-  assert.ok(memoryBinary?.needs?.includes('changes'));
-  assert.ok(memoryAcceptance?.needs?.includes('memory-binary'));
-  const memoryAcceptanceNeeds = Array.isArray(memoryAcceptance?.needs)
-    ? memoryAcceptance.needs
-    : memoryAcceptance?.needs === undefined ? [] : [memoryAcceptance.needs];
-  assert.deepEqual(new Set(memoryAcceptanceNeeds), new Set(['changes', 'memory-binary']));
-  assert.equal(memoryAcceptance?.uses, './.github/workflows/memory-acceptance.yml');
-  assert.equal(memoryAcceptance?.with?.binary_artifact, 'memory-binary-${{ github.sha }}');
   assert.equal(releaseInputAssembly?.if, "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.memory == 'true'");
   const releaseInputAssemblyNeeds = Array.isArray(releaseInputAssembly?.needs)
     ? releaseInputAssembly.needs
@@ -235,7 +231,10 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(githubRelease?.steps?.some((step) => step.run?.includes('gh release create')));
   const packaging = parsed.jobs?.packaging;
   const cachedPluginBuild = packaging?.steps?.find((step) => step.name === 'Build the cached hardened plugin installer contract image');
-  assert.equal(cachedPluginBuild?.with?.['cache-from'], 'type=gha,scope=plugin-installer');
+  assert.deepEqual(String(cachedPluginBuild?.with?.['cache-from']).trim().split('\n'), [
+    'type=gha,scope=plugin-installer',
+    'type=gha,scope=service-release-input',
+  ]);
   assert.equal(cachedPluginBuild?.with?.['cache-to'], 'type=gha,mode=max,scope=plugin-installer');
   assert.equal(cachedPluginBuild?.with?.load, true);
   for (const line of workflow.split('\n').filter((line) => /cargo (?:build|clippy|test|run|tree)(?:\s|$)/.test(line))) assert.ok(line.includes('--locked'), `Cargo command lacks --locked: ${line}`);
@@ -247,16 +246,17 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   assert.ok(Object.hasOwn(workflow.on ?? {}, 'workflow_dispatch'));
   assert.equal(workflow.on?.workflow_dispatch, null, 'dispatch must offer no gate-bypass inputs');
   const jobs = workflow.jobs ?? {};
-  const outputs = { rust: 'true', web: 'true', migration: 'true', memory: 'true', memory_acceptance: 'true', plugin_installer: 'true', is_version_tag: 'false' };
-  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web', 'rust', 'rust-suite', 'migration-smoke', 'memory-acceptance', 'release-input-assembly'];
+  const outputs = { rust: 'true', web: 'true', migration: 'true', memory: 'true', plugin_installer: 'true', is_version_tag: 'false' };
+  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web', 'rust', 'signed-host-contracts', 'signed-release-http', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };
+  const steps = { 'memory-scope': { outputs: { memory: 'true' } } };
   const admits = (condition: string | undefined): boolean => {
     assert.ok(condition, 'a guarded job must have a condition');
     // These fixture expressions use GitHub's common boolean/equality subset.
     // Bracket access preserves hyphenated GitHub job identifiers in JavaScript.
-    return runInNewContext(condition.replace(/needs\.([\w-]+)/g, 'needs["$1"]'), {
-      github, needs, always: () => true, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
+    return runInNewContext(condition.replace(/needs\.([\w-]+)/g, 'needs["$1"]').replace(/steps\.([\w-]+)/g, 'steps["$1"]'), {
+      github, needs, steps, always: () => true, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
     }) === true;
   };
   for (const name of ['publish-ghcr', 'verify-ghcr-release']) {
@@ -282,9 +282,15 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   needs['publish-ghcr']!.result = 'skipped';
   assert.equal(admits(jobs['verify-ghcr-release']?.if), false);
   needs['publish-ghcr']!.result = 'success';
-  for (const name of ['web', 'rust', 'rust-suite', 'migration-smoke', 'memory-binary', 'memory-acceptance', 'release-input-assembly']) {
+  for (const name of ['web', 'rust', 'signed-host-contracts', 'signed-release-http', 'rust-suite', 'migration-smoke', 'release-input-assembly']) {
     assert.equal(admits(jobs[name]?.if), true, `${name} must execute on dispatch`);
   }
+  assert.equal(jobs['memory-binary']?.if, undefined, 'memory scope must run independently on dispatch');
+  const memoryBuild = jobs['memory-binary']?.steps?.find(step => step.name === 'Build, runtime-smoke, and export the exact Docker-native service input');
+  assert.equal(admits(memoryBuild?.if), true, 'full-scope dispatch builds the binary');
+  steps['memory-scope'].outputs.memory = 'false';
+  assert.equal(admits(memoryBuild?.if), false, 'non-memory scope must not build');
+  steps['memory-scope'].outputs.memory = 'true';
   for (const name of ['Build the cached hardened plugin installer contract image', 'Build and exercise the hardened plugin installer image']) {
     assert.equal(admits(jobs.packaging?.steps?.find(step => step.name === name)?.if), true, name);
   }

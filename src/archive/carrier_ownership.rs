@@ -225,8 +225,8 @@ impl ArchiveStore {
     pub(crate) async fn reap_released_carrier_objects(&self) -> Result<u64, AppError> {
         let prefix = archive_path(RELEASES)?;
         let mut stores = vec![(self.inner.clone(), None)];
-        if let Some(training) = &self.training {
-            stores.push((training.store.clone(), Some(training.identity.clone())));
+        if let Some(backend) = &self.bound_objects {
+            stores.push((backend.store.clone(), Some(backend.identity.clone())));
         }
         let mut cleaned = 0;
         for (store, identity) in stores {

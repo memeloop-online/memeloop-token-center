@@ -4,16 +4,16 @@ use crate::error::AppError;
 use object_store::{ObjectStore, path::Path};
 use std::sync::Arc;
 
-pub(super) const STAGING_PREFIX: &str = "stores/staging/";
-pub(super) const PREFIX: &str = "stores/training/";
+pub(super) use crate::archive_staging::LEGACY_STAGING_PREFIX;
+pub(super) const LEGACY_QUALIFIED_CAS_PREFIX: &str = "stores/training/";
 #[derive(Clone)]
-pub(super) struct TrainingStore {
+pub(super) struct BoundObjectBackend {
     pub store: Arc<dyn ObjectStore>,
     pub identity: String,
 }
 
 pub(super) fn split(location: &str) -> Result<Option<(&str, &str)>, AppError> {
-    let Some(rest) = location.strip_prefix(PREFIX) else {
+    let Some(rest) = location.strip_prefix(LEGACY_QUALIFIED_CAS_PREFIX) else {
         return Ok(None);
     };
     let (identity, key) = rest.split_once('/').ok_or_else(invalid)?;
@@ -36,7 +36,7 @@ pub(super) fn split(location: &str) -> Result<Option<(&str, &str)>, AppError> {
 /// Parse only a canonical typed staging segment, never a caller supplied bucket
 /// or backend alias. The UUID/enums are the same identities persisted in SQL.
 pub(super) fn split_staging(location: &str) -> Result<Option<(&str, &str)>, AppError> {
-    let Some(rest) = location.strip_prefix(STAGING_PREFIX) else {
+    let Some(rest) = location.strip_prefix(LEGACY_STAGING_PREFIX) else {
         return Ok(None);
     };
     let (identity, key) = rest.split_once('/').ok_or_else(invalid)?;
@@ -71,52 +71,102 @@ impl ArchiveStore {
         location: &str,
     ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
         match split(location)?.or(split_staging(location)?) {
-            Some((identity, key)) => {
-                let training = self
-                    .training
-                    .as_ref()
-                    .ok_or_else(|| AppError::storage("archive_training_backend_missing"))?;
-                if training.identity != identity {
-                    return Err(AppError::storage(
-                        "archive_training_backend_identity_mismatch",
-                    ));
-                }
-                Ok((&training.store, path::archive_path(key)?))
-            }
+            Some((identity, key)) => Ok((
+                &self.bound_backend(identity)?.store,
+                path::archive_path(key)?,
+            )),
             None => Ok((&self.inner, path::archive_path(location)?)),
         }
     }
+    pub(super) fn resolve_read(
+        &self,
+        location: &str,
+    ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
+        if let Some((identity, key)) = split(location)? {
+            return Ok((
+                &self.bound_backend_for_read(identity)?.store,
+                path::archive_path(key)?,
+            ));
+        }
+        self.resolve(location)
+    }
+
+    pub(super) fn bound_backend_for_read(
+        &self,
+        identity: &str,
+    ) -> Result<&BoundObjectBackend, AppError> {
+        match self.historical_objects.as_ref() {
+            Some(backend) if backend.identity == identity => Ok(backend),
+            _ => self.bound_backend(identity),
+        }
+    }
+
+    pub(super) fn bound_backend(&self, identity: &str) -> Result<&BoundObjectBackend, AppError> {
+        let backend = self
+            .bound_objects
+            .as_ref()
+            .ok_or_else(|| AppError::storage("archive_object_backend_missing"))?;
+        if backend.identity != identity {
+            return Err(AppError::storage(
+                "archive_object_backend_identity_mismatch",
+            ));
+        }
+        Ok(backend)
+    }
+
+    pub(crate) fn validate_staging_key(
+        &self,
+        key: crate::archive_staging::ArchiveStagingKey,
+    ) -> Result<crate::archive_staging::ArchiveStagingKey, AppError> {
+        if let Some(identity) = key.backend_identity_text() {
+            self.bound_backend(&identity)?;
+        }
+        Ok(key)
+    }
+
     pub(crate) fn select_staging_key(
         &self,
         key: crate::archive_staging::ArchiveStagingKey,
     ) -> Result<crate::archive_staging::ArchiveStagingKey, AppError> {
-        if key.backend_identity.is_some() {
-            self.resolve(&key.canonical_prefix())?;
-            return Ok(key);
-        }
-        if !self.training_staging_writes {
-            return Ok(key);
-        }
-        let training = self
-            .training
-            .as_ref()
-            .ok_or_else(|| AppError::storage("archive_training_backend_missing"))?;
-        key.with_backend_identity(Some(&training.identity))
+        let key = if key.backend_identity.is_none() {
+            key.with_backend_identity(
+                self.write_rules
+                    .defaults
+                    .staging_backend_identity
+                    .as_deref(),
+            )?
+        } else {
+            key
+        };
+        self.validate_staging_key(key)
     }
 
     pub(super) fn cas_backend_identity(&self) -> Result<Option<&str>, AppError> {
-        if !self.training_cas_writes {
-            return Ok(None);
+        let identity = self.write_rules.defaults.cas_backend_identity.as_deref();
+        if let Some(identity) = identity {
+            self.bound_backend(identity)?;
         }
-        self.training
+        Ok(identity)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_write_defaults_for_test(&mut self, cas: Option<bool>, staging: Option<bool>) {
+        let identity = self
+            .bound_objects
             .as_ref()
-            .map(|training| Some(training.identity.as_str()))
-            .ok_or_else(|| AppError::storage("archive_training_backend_missing"))
+            .map(|store| store.identity.clone());
+        let defaults = &mut Arc::make_mut(&mut self.write_rules).defaults;
+        if let Some(cas) = cas {
+            defaults.cas_backend_identity = if cas { identity.clone() } else { None };
+        }
+        if let Some(staging) = staging {
+            defaults.staging_backend_identity = if staging { identity } else { None };
+        }
     }
 
     pub(super) fn new_cas_locator(&self, key: String) -> Result<String, AppError> {
         Ok(match self.cas_backend_identity()? {
-            Some(identity) => format!("{PREFIX}{identity}/{key}"),
+            Some(identity) => format!("{LEGACY_QUALIFIED_CAS_PREFIX}{identity}/{key}"),
             None => key,
         })
     }
@@ -142,6 +192,14 @@ impl From<&crate::model::AuthenticatedKey> for TrustedArchiveWriteScope {
 pub(crate) struct ArchiveWriteRules {
     version: u32,
     rules: Vec<ArchiveWriteRule>,
+    #[serde(default)]
+    defaults: ArchivePlacementDefaults,
+}
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchivePlacementDefaults {
+    cas_backend_identity: Option<String>,
+    staging_backend_identity: Option<String>,
 }
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,6 +214,7 @@ impl Default for ArchiveWriteRules {
         Self {
             version: 1,
             rules: Vec::new(),
+            defaults: ArchivePlacementDefaults::default(),
         }
     }
 }
@@ -168,6 +227,17 @@ impl ArchiveWriteRules {
         };
         if rules.version != 1 {
             return Err(AppError::storage("archive_write_rules_version_invalid"));
+        }
+        for selected in [
+            rules.defaults.cas_backend_identity.as_deref(),
+            rules.defaults.staging_backend_identity.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if Some(selected) != identity {
+                return Err(AppError::storage("archive_write_rules_invalid"));
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for rule in &rules.rules {
@@ -183,7 +253,7 @@ impl ArchiveWriteRules {
 }
 impl ArchiveStore {
     /// Only a newly generated attempt may select a new backend. Existing NULL
-    /// bindings use select_staging_key/resolve under their original lifecycle.
+    /// bindings use validate_staging_key/resolve under their original lifecycle.
     pub(crate) fn new_response_staging_key(
         &self,
         owner: uuid::Uuid,

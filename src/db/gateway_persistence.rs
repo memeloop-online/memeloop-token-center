@@ -63,7 +63,11 @@ pub(super) struct GatewayPersistence {
 }
 
 impl GatewayPersistence {
-    pub(super) fn new(url: &str, backend: DatabaseBackend) -> Result<Self, sqlx::Error> {
+    pub(super) fn new(
+        url: &str,
+        backend: DatabaseBackend,
+        maximum_connections: u32,
+    ) -> Result<Self, sqlx::Error> {
         let acquire_timeout = match backend {
             DatabaseBackend::PostgreSql => Duration::from_secs(30),
             DatabaseBackend::Sqlite => Duration::from_millis(250),
@@ -73,11 +77,11 @@ impl GatewayPersistence {
             .try_with(|timeout| *timeout)
             .unwrap_or(acquire_timeout);
         let application_name = super::postgres_application_name("mtc-gateway-archive");
-        // SQLite still has a single writer. PostgreSQL must not queue archive
-        // work behind one session; this pool adds no connection ceiling.
+        // Keep archive sessions isolated from foreground connections, within
+        // the configured auxiliary connection budget. SQLite has one writer.
         let max_connections = match backend {
             DatabaseBackend::Sqlite => 1,
-            DatabaseBackend::PostgreSql => u32::MAX,
+            DatabaseBackend::PostgreSql => maximum_connections,
         };
         let pool = AnyPoolOptions::new()
             .max_connections(max_connections)
@@ -203,12 +207,8 @@ impl Database {
         {
             return Err(AppError::internal("gateway_request_source_identity"));
         }
-        let reservation = self
-            .start_proxy_forwarding_request_with_output_limit(
-                input,
-                upstream_model,
-                output_token_limit,
-            )
+        let started = self
+            .start_proxy_forwarding_admission(input, upstream_model, output_token_limit, true)
             .await?;
         self.gateway_persistence
             .accepted
@@ -216,7 +216,7 @@ impl Database {
         let identity = ArchiveSpoolIdentity {
             request_id,
             tenant_id,
-            reservation_id: reservation.id,
+            reservation_id: started.reservation.id,
         };
         source.retain_for_archive(self.clone(), identity);
         #[cfg(test)]
@@ -235,8 +235,8 @@ impl Database {
             .await;
         }
         Ok(StartedProxyRequest {
-            reservation,
             archive_admission: RequestArchiveAdmission::Queued,
+            ..started
         })
     }
 
@@ -1047,6 +1047,20 @@ impl Database {
     }
 
     #[cfg(test)]
+    pub(crate) async fn hold_gateway_archive_pool_for_test(
+        &self,
+    ) -> Vec<super::request_connection::RequestConnection> {
+        let pool = &self.gateway_persistence.pool;
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        assert_eq!(pool.size(), pool.options().get_max_connections());
+        assert_eq!(pool.num_idle(), 0, "all configured archive slots are held");
+        held
+    }
+
+    #[cfg(test)]
     pub(crate) fn request_source_write_failures_for_test(&self) -> u64 {
         self.gateway_persistence.failed.load(Ordering::Relaxed)
     }
@@ -1176,6 +1190,7 @@ impl Database {
         Ok(StartedProxyRequest {
             reservation,
             archive_admission,
+            initial_owner: None,
         })
     }
 

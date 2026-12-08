@@ -41,9 +41,8 @@ async fn fixture_with_normalize_log(
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    let mut source =
-        include_str!("../../../.plugin-examples/examples/plugins/policy-rewrite/plugin.wat")
-            .replace("(memory $memory 1)", "(memory $memory 512)");
+    let mut source = include_str!("../../../tests/fixtures/host-policy-abi.wat")
+        .replace("(memory $memory 1)", "(memory $memory 512)");
     if let Some(body) = post_auth {
         let (prefix, remaining) = source.split_once(";; BEGIN POST-AUTH BODY").unwrap();
         let (_, suffix) = remaining.split_once(";; END POST-AUTH BODY").unwrap();
