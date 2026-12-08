@@ -187,7 +187,7 @@ jobs:
           WEB_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           if [[ "$WEB_RUNNER_ENVIRONMENT" == self-hosted ]]; then
-            export PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright
+            export PLAYWRIGHT_BROWSERS_PATH=/home/user/.cache/ms-playwright
             echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
             npx playwright install chromium
           else
