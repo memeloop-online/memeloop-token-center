@@ -164,7 +164,7 @@ Then('the existing scoped accounts remain authorized after reloading', async fun
     await beforeLeaving(this, reload ? 'reload providers' : 'open providers');
     const accountsRead = page.waitForResponse(response => new URL(response.url()).pathname === '/internal/v1/upstreams' && response.request().method() === 'GET');
     if (reload) await page.reload();
-    else await page.goto('/?view=providers');
+    else await page.goto('/providers');
     const response = await accountsRead;
     assert.equal(response.status(), 200);
     const accounts = await response.json() as Array<{ id: string }>;

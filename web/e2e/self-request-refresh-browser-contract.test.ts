@@ -47,13 +47,15 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/self-request-refresh.html`);
     const credential = page.getByLabel('Client credential', { exact: true });
     await credential.fill('first');
-    await page.evaluate(() => {
+    // Keep the clipboard mock in the browser realm without Node-side
+    // transpilation of its accessor and async method.
+    await page.evaluate(`(() => {
       let writes = 0;
       Object.defineProperty(window, 'fixtureCopyWrites', { get: () => writes });
       Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
         writeText: async () => { writes += 1; throw new DOMException('Clipboard denied', 'NotAllowedError'); },
       } });
-    });
+    })()`);
     await page.getByRole('button', { name: 'Copy credential', exact: true }).click();
     const copyFailure = page.getByRole('status').filter({ hasText: /^Request failed$/ });
     await copyFailure.waitFor({ state: 'visible' });

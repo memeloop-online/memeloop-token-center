@@ -8418,7 +8418,8 @@ async fn wait_for_projected_conversation_requests(world: &TokenCenterWorld, expe
         }
     }
     if result.is_err() {
-        report_full_context_timeout(world).await;    }
+        report_full_context_timeout(world).await;
+    }
     inspection.close().await;
     assert!(
         result.is_ok(),

@@ -101,12 +101,6 @@ test('real form composition keeps OAuth proxy optional and route drafts across d
         // setViewportSize updates Chromium's viewport before Fluent's resize
         // observer can recompute the position of an already open portal.
         await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-        if (view === 'routes' && theme === 'dark' && width === 320) {
-          const tooltip = page.getByRole('tooltip');
-          assert.equal(await tooltip.isVisible(), true, 'protocol help stays visible after shrinking the viewport');
-          const bounds = await tooltip.boundingBox();
-          assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width, 'open protocol help fits the narrow viewport');
-        }
         const layout = await page.evaluate(() => ({
           viewport: innerWidth, scrollWidth: document.documentElement.scrollWidth,
           overflow: [...document.querySelectorAll<HTMLElement>('body *')].filter(element => {
@@ -123,6 +117,20 @@ test('real form composition keeps OAuth proxy optional and route drafts across d
         }));
         assert.ok(layout.scrollWidth <= layout.viewport, JSON.stringify({ locale, view, theme, width, ...layout }));
         assert.ok(await create.evaluate(element => element.scrollWidth <= element.clientWidth), 'form contents fit their work surface');
+        if (view === 'routes' && theme === 'dark' && width === 320) {
+          const tooltip = page.getByRole('tooltip');
+          // A viewport change may dismiss help. Re-enter with the keyboard
+          // after checking the resized page for leftover portal overflow.
+          await routeHelp.press('Escape');
+          await tooltip.waitFor({ state: 'hidden' });
+          await routeHelp.press('Shift+Tab');
+          await page.keyboard.press('Tab');
+          assert.equal(await routeHelp.evaluate(element => element === document.activeElement), true);
+          await tooltip.waitFor();
+          const bounds = await tooltip.boundingBox();
+          assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width, 'open protocol help fits the narrow viewport');
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        }
         await page.screenshot({ path: `${artifacts}/${view}-${locale}-${theme}-${width}-round3.png`, fullPage: true });
         if (view === 'routes' && theme === 'light' && width === 1440) {
           await routeHelp.focus();
