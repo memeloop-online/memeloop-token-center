@@ -154,7 +154,7 @@ pub(super) async fn inspect_locked(
 ) -> Result<IdentityLedger, sqlx::Error> {
     let rows = read_ledger(transaction, backend).await?;
     verify_optional_forward114(transaction, &rows).await?;
-    let ledger = if backend == DatabaseBackend::PostgreSql {
+    let ledger = if matches!(backend, DatabaseBackend::PostgreSql) {
         classify_registered(transaction, &rows, canonical).await?
     } else {
         classify(&rows, canonical)?
