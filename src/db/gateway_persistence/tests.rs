@@ -63,11 +63,11 @@ async fn postgres_archive_pool_cold_reconnect_and_wait_preserve_session_policy()
     let proxy = DelayedPostgres::new().await;
     sqlx::any::install_default_drivers();
     let persistence =
-        GatewayPersistence::new(proxy.url.as_str(), DatabaseBackend::PostgreSql).unwrap();
+        GatewayPersistence::new(proxy.url.as_str(), DatabaseBackend::PostgreSql, 2).unwrap();
     assert_eq!(
         persistence.pool.options().get_max_connections(),
-        u32::MAX,
-        "postgres archive pool must not impose a connection ceiling"
+        2,
+        "postgres archive pool uses the configured connection budget"
     );
     assert_eq!(persistence.pool.size(), 0, "the pool remains lazy");
     for _ in 0..2 {

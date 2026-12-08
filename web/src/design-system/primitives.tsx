@@ -14,7 +14,7 @@ export function DetailTooltip({ children, content }: {
   const triggerRef = useRef<HTMLElement>(null);
   const mergedTriggerRef = useMergedRefs(triggerRef, children.props.ref);
   return <Tooltip content={{ children: content, style: { maxWidth: 'min(240px, calc(100vw - 16px))', overflowWrap: 'anywhere' } }}
-    positioning={{ overflowBoundary: 'window', flipBoundary: 'window', overflowBoundaryPadding: 8, autoSize: 'width' }}
+    positioning={{ strategy: 'fixed', overflowBoundary: 'window', flipBoundary: 'window', overflowBoundaryPadding: 8, autoSize: 'width' }}
     relationship="description" withArrow
     visible={visible} onVisibleChange={(event, data) => {
       // Hover ending must not dismiss a description whose trigger still owns focus.
@@ -22,10 +22,19 @@ export function DetailTooltip({ children, content }: {
       const trigger = triggerRef.current;
       const focusedPointerLeave = event?.type === 'pointerleave' && trigger !== null
         && trigger.contains(trigger.ownerDocument.activeElement);
-      setVisible(data.visible || focusedPointerLeave);
+      // A delayed leave cannot reopen an explicitly dismissed description.
+      setVisible(current => data.visible || (current && focusedPointerLeave));
     }}>
     {cloneElement(children, {
       ref: mergedTriggerRef,
+      onKeyDown: (event) => {
+        children.props.onKeyDown?.(event);
+        if (event.key === 'Escape' && visible) {
+          event.preventDefault();
+          event.stopPropagation();
+          setVisible(false);
+        }
+      },
       onClick: (event) => {
         children.props.onClick?.(event);
         if (!event.defaultPrevented) setVisible(true);
