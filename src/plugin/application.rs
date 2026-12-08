@@ -521,7 +521,7 @@ impl ApplicationPlugins {
         }))?;
         let mut providers = ProviderCatalog::builtins();
         providers.extend(runtime.provider_types())?;
-        providers.extend_verified_refresh_recipes(&runtime)?;
+        providers.extend_verified_provider_contracts(&runtime)?;
         let revision_reason = match reason {
             "initial" => RevisionReason::Initial,
             "reload" => RevisionReason::Reload,

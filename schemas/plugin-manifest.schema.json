@@ -169,6 +169,24 @@
             }
           }
         },
+        "provider_forward": {
+          "description": "Host forwarding metadata for an explicitly bound account. The package receives no credentials or body.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider_id", "api_version", "method", "decision", "path", "headers"],
+          "properties": {
+            "provider_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9-]+$" },
+            "api_version": { "const": "provider-forward-v1" },
+            "method": { "const": "post" },
+            "decision": { "const": "forward" },
+            "path": { "const": "host" },
+            "headers": {
+              "type": "object",
+              "maxProperties": 64,
+              "additionalProperties": { "type": "string", "maxLength": 16384 }
+            }
+          }
+        },
         "managed_oauth_refresh": {
           "description": "Host-executed refresh for explicitly bound accounts. Does not register or replace a provider type.",
           "type": "array",

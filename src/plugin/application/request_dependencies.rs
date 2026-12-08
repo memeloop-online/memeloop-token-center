@@ -78,6 +78,7 @@ impl ApplicationPlugins {
                 && !contributions.request_rewrite
                 && contributions.wire_shim.is_none()
                 && contributions.managed_oauth_refresh.is_empty()
+                && contributions.provider_forward.is_none()
                 // Provider selection remains explicit, but baseline providers
                 // must never silently replace an installed provider override.
                 && contributions.providers.iter().all(|provider|

@@ -3,7 +3,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::error::AppError;
+use crate::{
+    error::AppError,
+    plugin::provider_forward::{ForwardBinding, ProviderForwardPlan},
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -418,6 +421,14 @@ pub struct ProviderCatalog {
     pub(super) types: Arc<Vec<ProviderType>>,
     pub(super) builtin_managed_oauth: Arc<Vec<BuiltinManagedOAuthRegistration>>,
     signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
+    signed_forward: Arc<std::collections::BTreeMap<String, SignedForwardPlan>>,
+}
+
+#[derive(Clone)]
+struct SignedForwardPlan {
+    provider_id: String,
+    package_digest: String,
+    plan: ProviderForwardPlan,
 }
 
 #[derive(Clone)]
@@ -944,6 +955,16 @@ impl ProviderCatalog {
             true,
         );
         kimi.protocols = vec!["openai".to_owned(), "anthropic".to_owned()];
+        kimi.config_schema["properties"][crate::plugin::provider_forward::CONFIG_KEY] = json!({
+            "type": ["object", "null"],
+            "title": "Signed forwarding package",
+            "additionalProperties": false,
+            "required": ["package_id", "package_digest"],
+            "properties": {
+                "package_id": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"},
+                "package_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+            }
+        });
         kimi.config_schema["properties"]["timeout_seconds"] = json!({
             "type": "integer",
             "minimum": 1,
@@ -1026,6 +1047,7 @@ impl ProviderCatalog {
         Self {
             types: Arc::new(types),
             signed_refresh: Arc::default(),
+            signed_forward: Arc::default(),
             builtin_managed_oauth: Arc::new(vec![
                 BuiltinManagedOAuthRegistration {
                     provider_driver: crate::oauth::managed::kimi::PROVIDER_DRIVER,
@@ -1181,21 +1203,33 @@ impl ProviderCatalog {
     }
 
     /// Only ApplicationPluginSnapshot's verified loader may populate this map.
-    /// Directory-only runtimes and default AppState never adopt refresh recipes.
+    /// Directory-only runtimes never activate these provider contracts.
     #[cfg(feature = "experimental-plugin-revisions")]
-    pub(crate) fn extend_verified_refresh_recipes(
+    pub(crate) fn extend_verified_provider_contracts(
         &mut self,
         runtime: &crate::plugin::PluginRuntime,
     ) -> Result<(), AppError> {
         let identities = runtime.package_identities();
         for manifest in runtime.manifests() {
-            if manifest.contributions.managed_oauth_refresh.is_empty() {
+            if manifest.contributions.managed_oauth_refresh.is_empty()
+                && manifest.contributions.provider_forward.is_none()
+            {
                 continue;
             }
             let provenance = identities
                 .get(&manifest.id)
                 .and_then(|i| i.provenance.as_ref())
                 .ok_or(AppError::Forbidden)?;
+            if let Some(forward) = manifest.contributions.provider_forward {
+                Arc::make_mut(&mut self.signed_forward).insert(
+                    manifest.id.clone(),
+                    SignedForwardPlan {
+                        provider_id: forward.provider_id.clone(),
+                        package_digest: provenance.digest.clone(),
+                        plan: forward.compile()?,
+                    },
+                );
+            }
             for recipe in manifest.contributions.managed_oauth_refresh {
                 recipe.validate()?;
                 // The grant pins this recipe's driver and endpoint along with
@@ -1218,6 +1252,26 @@ impl ProviderCatalog {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn bound_forward_plan(
+        &self,
+        driver: &str,
+        config: &Value,
+    ) -> Result<Option<&ProviderForwardPlan>, AppError> {
+        let Some(binding) = ForwardBinding::from_config(config)? else {
+            return Ok(None);
+        };
+        let entry = self
+            .signed_forward
+            .get(binding.package_id)
+            .filter(|entry| {
+                entry.provider_id == driver && entry.package_digest == binding.package_digest
+            })
+            .ok_or_else(|| {
+                AppError::Conflict("provider forwarding package binding is unavailable".into())
+            })?;
+        Ok(Some(&entry.plan))
     }
 
     pub(crate) fn bound_refresh_adapter(

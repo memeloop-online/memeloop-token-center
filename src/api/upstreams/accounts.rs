@@ -682,7 +682,26 @@ pub(in crate::api) async fn update_upstream(
     } else {
         super::config_secrets::preserve(&provider.config_schema, &previous_config, &mut config)?;
     }
+    if driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
+        && let Some(config) = config.as_object_mut()
+    {
+        let key = crate::plugin::provider_forward::CONFIG_KEY;
+        let previous = current.config.get(key);
+        if let Some(requested) = config.get(key) {
+            if previous != Some(requested) {
+                require_global_service(&service)?;
+            }
+            if requested.is_null() {
+                config.remove(key);
+            }
+        } else if let Some(previous) = previous {
+            config.insert(key.into(), previous.clone());
+        }
+    }
     validate_provider_config_schema(&state, &driver, &config)?;
+    if driver == crate::oauth::managed::kimi::PROVIDER_DRIVER {
+        state.providers.bound_forward_plan(&driver, &config)?;
+    }
     validate_upstream_destination(&driver, &config, &service, &state).await?;
     let should_sync_models = driver != crate::oauth::codex_device::PROVIDER_DRIVER
         || codex_model_sync_config(&current.config) != codex_model_sync_config(&config);
