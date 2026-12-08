@@ -157,6 +157,7 @@ pub(super) async fn send_proxy_route(
     outbound_attempt: usize,
     recovery: &mut super::policy::PreExecutionRecovery,
     within_attempt_budget: bool,
+    inspect_preexecution: bool,
 ) -> Result<ProxyRouteResponse, ProxySendError> {
     let outbound_base_url = codex_transport::outbound_base_url(&route.route.base_url);
     network::validate_codex_transport(
@@ -275,6 +276,7 @@ pub(super) async fn send_proxy_route(
             return Ok(ProxyRouteResponse {
                 admission_authority: None,
                 preoutput_quota: None,
+                preoutput_replay_proven: false,
                 codex_transient_bad_request,
                 egress_selection,
                 response,
@@ -283,6 +285,10 @@ pub(super) async fn send_proxy_route(
                 sse_framing_limits: transport_policy.sse_framing_limits,
             });
         }
+        // A synthesized Content-Type may split an upstream chunk during
+        // admission. Only the original declared SSE boundary proves no
+        // conflicting event was already buffered with the rejection.
+        let declared_event_stream = codex_transport::is_event_stream(&response);
         let content_type_class = codex_transport::content_type_class(&response);
         let http_version = codex_transport::http_version_class(&response);
         match codex_transport::admit_event_stream_response(
@@ -292,19 +298,29 @@ pub(super) async fn send_proxy_route(
         .await
         {
             Ok(response) => {
-                let (response, preoutput_quota) = if route.inspect_stream_rejection {
-                    super::classify_stream_quota(
+                let (response, preoutput_quota, preoutput_replay_proven) = if route
+                    .inspect_stream_rejection
+                    || (inspect_preexecution && declared_event_stream)
+                {
+                    quota::classify_stream_quota_with_replay(
                         response,
                         transport_policy.sse_framing_limits,
                         &state.proxy_memory_budget,
                     )
                     .await
                 } else {
-                    (response, None)
+                    (response, None, false)
                 };
                 return Ok(ProxyRouteResponse {
                     admission_authority: None,
-                    preoutput_quota,
+                    // Single-candidate preflight does not change the legacy
+                    // quota/failover policy if no replay is possible.
+                    preoutput_quota: if route.inspect_stream_rejection {
+                        preoutput_quota
+                    } else {
+                        None
+                    },
+                    preoutput_replay_proven: declared_event_stream && preoutput_replay_proven,
                     codex_transient_bad_request: false,
                     egress_selection,
                     response,
