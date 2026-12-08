@@ -603,10 +603,11 @@ test('supplier cause stays shared through list, keyboard tooltip, detail and ter
       await page.keyboard.press('Tab');
       await page.clock.runFor(250);
       await tooltip.waitFor();
-      await drawer.locator('.close').focus();
+      await drawer.getByRole('button', { name: close, exact: true }).focus();
       await page.clock.runFor(0);
       await tooltip.waitFor({ state: 'hidden' });
-      await drawer.getByRole('button', { name: close, exact: true }).click();
+      await page.keyboard.press('Escape');
+      await drawer.waitFor({ state: 'hidden' });
       await page.close();
     }
   } finally { await browser.close(); await server.close(); }

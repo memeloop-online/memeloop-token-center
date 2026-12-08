@@ -26,14 +26,6 @@ export function DetailTooltip({ children, content }: {
     }}>
     {cloneElement(children, {
       ref: mergedTriggerRef,
-      onKeyDown: (event) => {
-        children.props.onKeyDown?.(event);
-        if (!event.defaultPrevented && event.key === 'Escape' && visible) {
-          event.preventDefault();
-          event.stopPropagation();
-          setVisible(false);
-        }
-      },
       onClick: (event) => {
         children.props.onClick?.(event);
         if (!event.defaultPrevented) setVisible(true);
