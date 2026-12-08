@@ -432,6 +432,7 @@ fn validate_provider_config(driver: &str, config: &Value) -> Result<(), AppError
 
 #[derive(serde::Serialize)]
 struct UpstreamAccountReadView {
+    #[serde(flatten)]
     account: crate::provider::UpstreamAccountView,
     #[serde(skip_serializing_if = "Option::is_none")]
     oauth_refresh: Option<crate::oauth::OAuthRefreshStatus>,
@@ -628,7 +629,6 @@ struct RefreshBindingUpdate {
 
 #[derive(serde::Serialize)]
 struct RefreshBindingReceipt {
-    #[serde(flatten)]
     account: crate::provider::UpstreamAccountView,
     oauth_refresh_binding: RefreshRecipeBinding,
 }
@@ -1458,6 +1458,8 @@ mod tests {
             .await
             .unwrap();
         let receipt: Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(receipt["account"]["id"], json!(original.id));
+        assert!(receipt.get("id").is_none());
         let new_pin = &receipt["oauth_refresh_binding"];
         assert_eq!(new_pin["account_id"], json!(original.id));
         assert_eq!(new_pin["package_digest"], package_digest);
