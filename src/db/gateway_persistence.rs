@@ -977,8 +977,15 @@ impl Database {
                 ),
                 None => None,
             };
-            crate::db::history_immutable_outbox::PreparedEventCapture::publish(
+            self.publish_or_defer_archive_event_in_transaction(
                 &mut transaction,
+                crate::response_archive_spool::BufferedArchivePurpose::Request,
+                existing.as_deref().unwrap_or("absent"),
+                if success {
+                    crate::db::history_immutable_outbox::ArchiveEventTransition::Bound
+                } else {
+                    crate::db::history_immutable_outbox::ArchiveEventTransition::Gap
+                },
                 prepared,
                 now,
             )

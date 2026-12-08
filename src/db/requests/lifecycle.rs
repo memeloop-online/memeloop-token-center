@@ -343,6 +343,7 @@ struct MeteredRequestUsage<'a> {
 #[derive(Default)]
 struct TerminalMetadata {
     started_marker: bool,
+    defer_finished_event: bool,
     cause: Option<crate::model::RequestTerminalCause>,
     cache_coverage: Option<crate::model::CacheUsageCoverage>,
 }
@@ -2246,6 +2247,9 @@ impl Database {
             input.usage_basis
         };
         BudgetHold::set_phase(&mut hold, "terminal_facts_and_event");
+        let defer_finished_event = self
+            .defer_terminal_events_for_request(&mut transaction, &input.request_id.to_string())
+            .await?;
         let finished = record_request_finished_with_basis_and_metering_in_transaction(
             &mut transaction,
             &FinishRequest {
@@ -2278,6 +2282,7 @@ impl Database {
                 }),
             TerminalMetadata {
                 started_marker: !self.legacy163_mode()?,
+                defer_finished_event,
                 cause: input.terminal_cause,
                 cache_coverage: usage.cache_coverage.filter(|coverage| {
                     usage_basis == Some(crate::model::RequestUsageBasis::ProviderReported)
@@ -2895,6 +2900,7 @@ pub(super) async fn record_early_terminal_in_transaction(
         None,
         TerminalMetadata {
             started_marker: false,
+            defer_finished_event: false,
             cause: Some(crate::model::RequestTerminalCause::GatewayPreAdmission),
             cache_coverage: None,
         },
@@ -2913,6 +2919,7 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
 ) -> Result<bool, AppError> {
     let TerminalMetadata {
         started_marker,
+        defer_finished_event,
         cause: terminal_cause,
         cache_coverage,
     } = metadata;
@@ -2930,8 +2937,8 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
         return Ok(false);
     };
     let created_at: i64 = locator.try_get("created_at")?;
-    let _tenant_id: String = locator.try_get("tenant_id")?;
-    let _key_id: String = locator.try_get("key_id")?;
+    let tenant_id: String = locator.try_get("tenant_id")?;
+    let key_id: String = locator.try_get("key_id")?;
     let billed_units = metered_usage
         .as_ref()
         .map(|usage| usage.billed_units)
@@ -3072,6 +3079,36 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
         ),
         None => None,
     };
+    if defer_finished_event {
+        use crate::db::history_immutable_outbox::{
+            FrozenOperationalEvents, TerminalEventAuthority,
+        };
+        // The winning completed_at CAS above is the single enqueue authority.
+        // Even if the source partition is retired, the locator keeps the draft.
+        let finished =
+            prepared.ok_or_else(|| AppError::storage("history_settled_event_draft_missing"))?;
+        let follows_operational: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1",
+        )
+        .bind(&request_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        let envelope = FrozenOperationalEvents::freeze_as(
+            tx,
+            pending_started,
+            finished,
+            TerminalEventAuthority::Settled,
+            follows_operational != 0,
+        )
+        .await?;
+        let queued = sqlx::query("UPDATE request_record_locators SET finished_event_envelope_json=$1 WHERE id=$2 AND created_at=$3 AND tenant_id=$4 AND key_id=$5 AND finished_event_envelope_json IS NULL")
+            .bind(envelope).bind(&request_id).bind(created_at).bind(&tenant_id).bind(&key_id)
+            .execute(&mut **tx).await?;
+        if queued.rows_affected() != 1 {
+            return Err(AppError::storage("history_settled_event_enqueue_conflict"));
+        }
+        return Ok(true);
+    }
     let (_, inserted) = crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
         tx,
         pending_started,

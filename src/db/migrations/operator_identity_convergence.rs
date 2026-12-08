@@ -22,7 +22,12 @@ pub(super) fn classify(
     }
     let schema_rows: Vec<_> = rows
         .iter()
-        .filter(|(version, name)| !super::is_data_conversion_receipt(*version, name))
+        .filter(|(version, name)| {
+            !super::is_data_conversion_receipt(*version, name)
+                // Released optional 114 has a real receipt but is deliberately
+                // absent from the fresh SQL catalog. Accept only its exact identity.
+                && !super::forward_114::is_receipt(*version, name)
+        })
         .collect();
     let Some((last, _)) = schema_rows.last().copied() else {
         return if rows.is_empty() {
@@ -73,6 +78,26 @@ pub(super) fn classify(
     })
 }
 
+/// Check optional receipt identity and its entity before treating it as outside the SQL sequence.
+pub(super) async fn verify_optional_forward114(
+    connection: &mut AnyConnection,
+    ledger: &[(i64, String)],
+) -> Result<(), sqlx::Error> {
+    if let Some((version, name)) = ledger
+        .iter()
+        .find(|(version, _)| *version == super::forward_114::VERSION)
+    {
+        if !super::forward_114::is_receipt(*version, name) {
+            return Err(rejected());
+        }
+        sqlx::query("LOCK TABLE ledger_resource_route_switches IN ACCESS SHARE MODE NOWAIT")
+            .execute(&mut *connection)
+            .await?;
+        super::forward_114::verify_postgres(connection).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn read_ledger(
     connection: &mut AnyConnection,
     backend: DatabaseBackend,
@@ -110,6 +135,7 @@ pub(super) async fn inspect_locked(
     canonical: &[Migration],
 ) -> Result<IdentityLedger, sqlx::Error> {
     let rows = read_ledger(transaction, backend).await?;
+    verify_optional_forward114(transaction, &rows).await?;
     let ledger = classify(&rows, canonical)?;
     if ledger == IdentityLedger::LegacyIdentity169 {
         validate_legacy_catalog(transaction, backend).await?;
@@ -119,7 +145,7 @@ pub(super) async fn inspect_locked(
 
 /// Validate constraints as well as column names before touching the old table.
 /// PostgreSQL is the released legacy branch; SQLite remains a canonical ledger.
-async fn validate_legacy_catalog(
+pub(super) async fn validate_legacy_catalog(
     connection: &mut AnyConnection,
     backend: DatabaseBackend,
 ) -> Result<(), sqlx::Error> {
@@ -263,6 +289,32 @@ mod tests {
         assert!(classify(&rows, &migrations).is_err());
         let mut rows = old_rows(&migrations);
         rows.swap(0, 1);
+        assert!(classify(&rows, &migrations).is_err());
+    }
+
+    #[test]
+    fn accepts_only_the_released_optional_forward114_receipt() {
+        let mut migrations = migrations();
+        migrations.retain(|step| step.version != super::super::forward_114::VERSION);
+        let mut rows: Vec<_> = migrations
+            .iter()
+            .map(|step| (step.version, step.name.to_owned()))
+            .collect();
+        rows.push((
+            super::super::forward_114::VERSION,
+            super::super::forward_114::NAME.to_owned(),
+        ));
+        rows.sort_by_key(|row| row.0);
+        assert_eq!(
+            classify(&rows, &migrations).unwrap(),
+            IdentityLedger::Canonical
+        );
+        let receipt = rows.iter_mut().find(|row| row.0 == 114).unwrap();
+        receipt.1 = "unknown optional migration".into();
+        assert!(classify(&rows, &migrations).is_err());
+        rows.iter_mut().find(|row| row.0 == 114).unwrap().1 =
+            super::super::forward_114::NAME.to_owned();
+        rows.retain(|row| row.0 != 115);
         assert!(classify(&rows, &migrations).is_err());
     }
 

@@ -315,6 +315,15 @@ async fn upgrade_contract(database: &Database) {
         .execute(&database.pool)
         .await
         .unwrap();
+    if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        // This second rewind undoes only151, retaining the canonical identity
+        // schema. Replay the real owned step before strict full-catalog startup.
+        let mut transaction = database.pool.begin().await.unwrap();
+        apply_migration_range(&mut transaction, migrations, 151, 151)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+    }
     database.migrate().await.unwrap();
     let saved =
         sqlx::query("SELECT * FROM upstream_transport_proxy_selections WHERE account_id = $1")
@@ -377,7 +386,7 @@ fn terminal_projection_migration_precedes_routing_snapshot_in_both_registries() 
                 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
                 133, 134, 135, 136, 137, 138, 139, 140, 141, 143, 144, 145, 146, 147, 148, 149,
                 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165,
-                166, 167, 168, 169
+                166, 167, 168, 169, 170, 171, 172, 173, 174, 175
             ]
         );
     }

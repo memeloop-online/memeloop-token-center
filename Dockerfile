@@ -57,6 +57,7 @@ RUN mkdir -p src/bin tests \
     && rm -rf src
 COPY build.rs ./build.rs
 COPY src ./src
+COPY web/src/app/operatorRouteKeys.ts ./web/src/app/operatorRouteKeys.ts
 COPY migrations ./migrations
 COPY schemas ./schemas
 COPY openapi/openapi.json ./openapi/openapi.json

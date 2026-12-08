@@ -215,8 +215,8 @@ pub use billing::{
     ReplaceEntitlementInput, SettlementAdjustmentReconcileResult,
 };
 pub(crate) use credentials::{
-    CloudCredentialProvisioningInput, replace_key_routing_grants_in_transaction,
-    validate_key_policy,
+    CloudCredentialProvisioningInput, OperatorGrantSelector,
+    replace_key_routing_grants_in_transaction, validate_key_policy,
 };
 pub use credentials::{CreateKeyInput, CreateServiceTokenInput, ProvisionedCloudCredential};
 pub use failed_request_cost_backfill::{
@@ -328,8 +328,11 @@ pub struct Database {
     connection_profile: ConnectionProfile,
     backend: DatabaseBackend,
     terminal_projection_enabled: bool,
+    deferred_request_events: crate::config::DeferredRequestEvents,
     schema_track: std::sync::Arc<std::sync::OnceLock<capability::SchemaTrack>>,
     gateway_persistence: std::sync::Arc<gateway_persistence::GatewayPersistence>,
+    #[cfg(test)]
+    deferred_operational_events_test: (bool, bool),
     #[cfg(test)]
     pub(crate) oauth_refresh_write_phase_seam:
         std::sync::Arc<tokio::sync::Mutex<Option<OAuthRefreshWritePhaseSeam>>>,
@@ -495,6 +498,38 @@ impl Database {
     pub fn with_terminal_projection_enabled(mut self, enabled: bool) -> Self {
         self.terminal_projection_enabled = enabled;
         self
+    }
+
+    pub(crate) fn with_deferred_request_events(
+        mut self,
+        mode: crate::config::DeferredRequestEvents,
+    ) -> Result<Self, AppError> {
+        use crate::config::DeferredRequestEvents;
+        let minimum = match mode {
+            DeferredRequestEvents::Off => 0,
+            // Archive producers must be able to retain accepted terminal predecessors.
+            DeferredRequestEvents::Terminal => 175,
+            DeferredRequestEvents::TerminalAndArchive => 175,
+        };
+        if minimum != 0
+            && self
+                .schema_track
+                .get()
+                .is_none_or(|track| track.linear_generation() < minimum)
+        {
+            return Err(AppError::storage("deferred_event_catalog_not_verified"));
+        }
+        #[cfg(test)]
+        {
+            self.deferred_operational_events_test = (
+                self.schema_track
+                    .get()
+                    .is_some_and(|track| track.linear_generation() >= 174),
+                mode != DeferredRequestEvents::Off,
+            );
+        }
+        self.deferred_request_events = mode;
+        Ok(self)
     }
 
     #[cfg(test)]
@@ -783,9 +818,12 @@ impl Database {
             },
             backend,
             terminal_projection_enabled: false,
+            deferred_request_events: crate::config::DeferredRequestEvents::Off,
             schema_track: std::sync::Arc::new(std::sync::OnceLock::new()),
             auxiliary_pool_max_connections: 2,
             connection_profile: profile,
+            #[cfg(test)]
+            deferred_operational_events_test: (false, false),
             #[cfg(test)]
             oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         };
@@ -965,9 +1003,12 @@ impl Database {
             },
             backend: self.backend,
             terminal_projection_enabled: self.terminal_projection_enabled,
+            deferred_request_events: self.deferred_request_events,
             schema_track: self.schema_track.clone(),
             auxiliary_pool_max_connections: self.auxiliary_pool_max_connections,
             connection_profile: self.connection_profile,
+            #[cfg(test)]
+            deferred_operational_events_test: self.deferred_operational_events_test,
             #[cfg(test)]
             oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }

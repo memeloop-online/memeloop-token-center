@@ -2,6 +2,7 @@
 //! reservations; streaming append and GC update the global counter only at
 //! their transaction tail. No global budget lock spans account/session work or
 //! buffered compression. No transaction encompasses object I/O.
+use super::history_immutable_outbox::ArchiveEventTransition;
 use crate::response_archive_spool::BufferedArchivePurpose;
 mod hold_diagnostics;
 mod partition_claim;
@@ -793,6 +794,13 @@ impl Database {
         let purpose = BufferedArchivePurpose::Response;
         let mut tx = self.archive_state_transaction().await?;
         let now = archive_clock(&mut tx, self.backend).await?;
+        if self.can_drain_archive_events() && matches!(self.backend, DatabaseBackend::PostgreSql) {
+            sqlx::query("SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND reservation_id=$3 FOR UPDATE")
+                .bind(identity.request_id.to_string())
+                .bind(identity.tenant_id.to_string())
+                .bind(identity.reservation_id.to_string())
+                .fetch_optional(&mut *tx).await?;
+        }
         // A lost seal ACK must not destroy a complete, recoverable pending spool.
         // The audit row and terminal reason remain retained, but incomplete
         // ciphertext can never be uploaded. Make it immediately eligible for
@@ -802,11 +810,13 @@ impl Database {
             .bind(identity.tenant_id.to_string()).bind(identity.reservation_id.to_string()).execute(&mut *tx).await?;
         if changed.rows_affected() == 1 {
             emit_response_archive_transition_event_in_transaction(
+                self,
                 &mut tx,
                 purpose,
                 identity.request_id,
                 now,
-                "archive_gap",
+                "capturing",
+                ArchiveEventTransition::Gap,
             )
             .await?;
         }
@@ -1050,11 +1060,13 @@ impl Database {
             return Ok(false);
         }
         emit_response_archive_transition_event_in_transaction(
+            self,
             &mut tx,
             purpose,
             task.identity.request_id,
             now,
-            "archive_bound",
+            "uploading",
+            ArchiveEventTransition::Bound,
         )
         .await?;
         tx.commit().await?;
@@ -1112,11 +1124,13 @@ impl Database {
             return Ok(false);
         }
         emit_response_archive_transition_event_in_transaction(
+            self,
             &mut tx,
             purpose,
             task.identity.request_id,
             now,
-            "archive_bound",
+            "uploading",
+            ArchiveEventTransition::Bound,
         )
         .await?;
         tx.commit().await?;
@@ -1279,6 +1293,42 @@ impl Database {
         let Some(row) = row else { return Ok(None) };
         let id: String = row.try_get("request_id")?;
         let now: i64 = row.try_get("db_now")?;
+        let previous_state: String = row.try_get("state")?;
+        let may_continue_events = self.can_drain_archive_events();
+        if may_continue_events
+            && matches!(self.backend, DatabaseBackend::PostgreSql)
+            && !matches!(previous_state.as_str(), "bound" | "gap")
+        {
+            // GC already owns s. Never wait for q behind that lock, and never
+            // acquire q or its event anchor after the shared budget row.
+            let owner = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose,
+                "SELECT r.id, r.tenant_id, r.key_id FROM request_records r JOIN response_archive_spools s ON s.request_id=r.id AND s.tenant_id=r.tenant_id AND s.reservation_id=r.reservation_id WHERE s.request_id=$1 FOR UPDATE OF r SKIP LOCKED")))
+                .bind(&id).fetch_optional(&mut *tx).await?;
+            if let Some(owner) = owner.as_ref() {
+                let tenant: String = owner.try_get("tenant_id")?;
+                let key: String = owner.try_get("key_id")?;
+                let anchor = sqlx::query("SELECT id FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3 FOR UPDATE SKIP LOCKED")
+                    .bind(&id).bind(&tenant).bind(&key).fetch_optional(&mut *tx).await?;
+                if anchor.is_none() {
+                    let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3")
+                        .bind(&id).bind(&tenant).bind(&key).fetch_one(&mut *tx).await?;
+                    if exists != 0 {
+                        return Ok(None);
+                    }
+                }
+            } else {
+                let exists: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(spool_sql(purpose,
+                    "SELECT COUNT(*) FROM request_records r JOIN response_archive_spools s ON s.request_id=r.id AND s.tenant_id=r.tenant_id AND s.reservation_id=r.reservation_id WHERE s.request_id=$1")))
+                    .bind(&id).fetch_one(&mut *tx).await?;
+                if exists != 0 {
+                    return Ok(None);
+                }
+            }
+        }
+        // Resolve continuation under the request/locator locks, before budget
+        // acquisition. Catalog support alone must not reorder synchronous Off.
+        let deferred_event = self.should_defer_archive_events()
+            || (may_continue_events && self.has_pending_request_events(&mut tx, &id).await?);
         let retained: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(spool_sql(
             purpose,
             "SELECT COUNT(*) FROM response_archive_spool_chunks WHERE request_id = $1",
@@ -1337,31 +1387,48 @@ impl Database {
         // Partial cleanup fences expired uploaders immediately, but retains
         // the fixed overhead and cleaned_at=NULL until the final chunk is gone.
         // Every deletion and both accounting changes commit or roll back together.
-        let previous_state: String = row.try_get("state")?;
         let bound = previous_state == "bound";
         sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, "UPDATE response_archive_spools SET state = $1, cleaned_at = $2, cipher_bytes = cipher_bytes - $3, updated_at = $4, expires_at = CASE WHEN $5 = 1 THEN expires_at ELSE $4 END, lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL WHERE request_id = $6")))
             .bind(if bound { "bound" } else { "gap" }).bind(cleaned.then_some(now))
             .bind(released).bind(now).bind(i64::from(bound)).bind(&id).execute(&mut *tx).await?;
-        // The shared budget and this bounded spool mutation still commit or
-        // roll back together; acquire it before the global request-event
-        // cursor to preserve the budget -> cursor order used by admission and
-        // buffered terminal transactions. Empty polls still touch neither.
+        let transition_request = if matches!(previous_state.as_str(), "bound" | "gap") {
+            None
+        } else {
+            Some(Uuid::parse_str(&id).map_err(|_| AppError::internal("archive_spool_site_1"))?)
+        };
+        if deferred_event && let Some(request_id) = transition_request {
+            // Wake, freeze and enqueue before taking the shared budget. A
+            // failed final decrement rolls back this obligation with the spool.
+            hold.phase("event_enqueue");
+            emit_response_archive_transition_event_in_transaction(
+                self,
+                &mut tx,
+                purpose,
+                request_id,
+                now,
+                &previous_state,
+                ArchiveEventTransition::Gap,
+            )
+            .await?;
+        }
+        // The legacy publisher still needs budget -> cursor ordering. The
+        // deferred path has no remaining event work after this final decrement.
         hold.phase("budget_update");
         let budget = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, "UPDATE response_archive_spool_budget SET cipher_bytes = cipher_bytes - $1 WHERE singleton = 1 AND cipher_bytes >= $1")))
             .bind(released).execute(&mut *tx).await?;
         if budget.rows_affected() != 1 {
             return Err(AppError::internal("archive_spool_site_5"));
         }
-        if !matches!(previous_state.as_str(), "bound" | "gap") {
+        if !deferred_event && let Some(request_id) = transition_request {
             hold.phase("event_cursor");
-            let request_id =
-                Uuid::parse_str(&id).map_err(|_| AppError::internal("archive_spool_site_1"))?;
             emit_response_archive_transition_event_in_transaction(
+                self,
                 &mut tx,
                 purpose,
                 request_id,
                 now,
-                "archive_gap",
+                &previous_state,
+                ArchiveEventTransition::Gap,
             )
             .await?;
         }
@@ -1462,17 +1529,23 @@ async fn archive_clock(
 
 /// Emit a sparse, locator-free convergence signal only after a real terminal
 /// spool transition. The same write transaction owns both the state change and
-/// the globally monotonic request-event cursor, so rollback cannot expose one
-/// without the other. Missing legacy request rows are tolerated for bounded GC
+/// the event publication obligation, so rollback cannot expose one without
+/// the other. Deferred publication allocates its cursor after this commit.
+/// Missing legacy request rows are tolerated for bounded GC
 /// of pre-invariant audit data; live spool admission always has this owner row.
 async fn emit_response_archive_transition_event_in_transaction(
+    database: &Database,
     tx: &mut Transaction<'_, Any>,
     purpose: BufferedArchivePurpose,
     request_id: Uuid,
     now: i64,
-    event_kind: &'static str,
+    previous_state: &str,
+    transition: ArchiveEventTransition,
 ) -> Result<(), AppError> {
-    debug_assert!(matches!(event_kind, "archive_bound" | "archive_gap"));
+    let event_kind = match transition {
+        ArchiveEventTransition::Bound => "archive_bound",
+        ArchiveEventTransition::Gap => "archive_gap",
+    };
     let request_id = request_id.to_string();
     let owner = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose,
         "SELECT r.tenant_id, locator.key_id FROM request_records r JOIN request_record_locators locator ON locator.id = r.id AND locator.tenant_id = r.tenant_id JOIN response_archive_spools s ON s.request_id = r.id AND s.tenant_id = r.tenant_id AND s.reservation_id = r.reservation_id WHERE r.id = $1")))
@@ -1512,9 +1585,16 @@ async fn emit_response_archive_transition_event_in_transaction(
         ),
         None => None,
     };
-    let inserted =
-        crate::db::history_immutable_outbox::PreparedEventCapture::publish(tx, prepared, now)
-            .await?;
+    let inserted = database
+        .publish_or_defer_archive_event_in_transaction(
+            tx,
+            purpose,
+            previous_state,
+            transition,
+            prepared,
+            now,
+        )
+        .await?;
     if inserted != 1 {
         return Err(AppError::internal(
             "archive_spool_emit_response_archive_transition_event_in_transact",

@@ -28,6 +28,12 @@ pub enum SchemaTrack {
     Linear167,
     Linear168,
     Linear169,
+    Linear170,
+    Linear171,
+    Linear172,
+    Linear173,
+    Linear174,
+    Linear175,
 }
 impl SchemaTrack {
     pub(crate) fn linear_generation(&self) -> i64 {
@@ -39,6 +45,12 @@ impl SchemaTrack {
             Self::Linear167 => 167,
             Self::Linear168 => 168,
             Self::Linear169 => 169,
+            Self::Linear170 => 170,
+            Self::Linear171 => 171,
+            Self::Linear172 => 172,
+            Self::Linear173 => 173,
+            Self::Linear174 => 174,
+            Self::Linear175 => 175,
         }
     }
 }
@@ -96,7 +108,7 @@ pub fn manifest() -> CapabilityManifest {
             CapabilityRole::Maintenance,
         ]
         .into_iter()
-        .map(|role| (role, permissions::requirements_at(role, 169)))
+        .map(|role| (role, permissions::requirements_at(role, 172)))
         .collect(),
         nodes: vec![
             CapabilityNode {
@@ -128,6 +140,75 @@ pub fn manifest() -> CapabilityManifest {
             },
             history::baseline_receipt(),
             exact_import::receipt(),
+            CapabilityNode {
+                id: "operator.identity_links.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["schema.legacy163.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0170_operator_identity_links.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: ["link_id", "issuer", "subject", "service_principal_id"]
+                    .into_iter()
+                    .map(|name| ColumnContract {
+                        table: "operator_identity_links",
+                        name,
+                        postgres_type: "text",
+                        nullable: false,
+                    })
+                    .collect(),
+            },
+            CapabilityNode {
+                id: "operator.browser_sessions.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["operator.identity_links.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0171_operator_browser_sessions.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: [
+                    ("token_hash", "text"),
+                    ("payload", "text"),
+                    ("expires_at", "bigint"),
+                ]
+                .into_iter()
+                .map(|(name, postgres_type)| ColumnContract {
+                    table: "operator_browser_sessions",
+                    name,
+                    postgres_type,
+                    nullable: false,
+                })
+                .collect(),
+            },
+            CapabilityNode {
+                id: "operator.human_grants.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["operator.browser_sessions.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0172_operator_human_grants.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: [
+                    ("grant_id", false),
+                    ("issuer", false),
+                    ("selector_kind", false),
+                    ("selector_id", false),
+                    ("principal_id", false),
+                    ("scopes_json", false),
+                    ("tenant_external_id", true),
+                ]
+                .into_iter()
+                .map(|(name, nullable)| ColumnContract {
+                    table: "operator_human_grants",
+                    name,
+                    postgres_type: "text",
+                    nullable,
+                })
+                .collect(),
+            },
             CapabilityNode {
                 id: "archive.existing_session_anchor.v1",
                 semantic_version: "1.0.0",
@@ -214,6 +295,59 @@ pub fn manifest() -> CapabilityManifest {
                     nullable,
                 })
                 .collect(),
+            },
+            CapabilityNode {
+                id: "model.native_request_window.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["schema.legacy163.v1"],
+                migration_source_digest: blake3::hash(include_bytes!(
+                    "../../migrations/common/0173_request_locator_window.sql"
+                ))
+                .to_hex()
+                .to_string(),
+                columns: Vec::new(),
+            },
+            CapabilityNode {
+                id: "history.deferred_request_events.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["proxy.started_pending.v1", "model.native_request_window.v1"],
+                migration_source_digest: blake3::hash(
+                    concat!(
+                        include_str!("../../migrations/common/0174_deferred_request_events.sql"),
+                        include_str!(
+                            "../../migrations/postgres/0174_deferred_request_events_guard.sql"
+                        ),
+                        include_str!(
+                            "../../migrations/sqlite/0174_deferred_request_events_guard.sql"
+                        ),
+                    )
+                    .as_bytes(),
+                )
+                .to_hex()
+                .to_string(),
+                // The resumable preparation may stage these columns before ledger 174.
+                // The registered capability validates the more exact 174 catalog.
+                columns: Vec::new(),
+            },
+            CapabilityNode {
+                id: "history.deferred_archive_events.v1",
+                semantic_version: "1.0.0",
+                prerequisites: &["history.deferred_request_events.v1"],
+                migration_source_digest: blake3::hash(
+                    concat!(
+                        include_str!("../../migrations/common/0175_deferred_archive_events.sql"),
+                        include_str!(
+                            "../../migrations/postgres/0175_deferred_archive_events_guard.sql"
+                        ),
+                        include_str!(
+                            "../../migrations/sqlite/0175_deferred_archive_events_guard.sql"
+                        ),
+                    )
+                    .as_bytes(),
+                )
+                .to_hex()
+                .to_string(),
+                columns: Vec::new(),
             },
         ],
     }

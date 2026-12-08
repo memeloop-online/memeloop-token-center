@@ -1583,14 +1583,17 @@ impl Database {
         }
         sqlx::query("DELETE FROM conversation_semantic_payloads WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3")
             .bind(request_id.to_string()).bind(tenant_id.to_string()).bind(key_id.to_string()).execute(&mut *transaction).await?;
-        emit_conversation_projected_event_in_transaction(
+        if !emit_conversation_projected_event_in_transaction(
             &mut transaction,
             request_id,
             tenant_id,
             key_id,
             !self.legacy163_mode()?,
+            (self.can_drain_deferred_terminal_events(), self.can_drain_archive_events()),
         )
-        .await?;
+        .await? {
+            return Ok(false);
+        }
         Ok(true)
         }.await;
         match result {
@@ -1611,6 +1614,18 @@ impl Database {
             Err(error) => {
                 let retryable_sqlstate = error.retryable_sqlstate();
                 let rollback_confirmed = transaction.rollback().await.is_ok();
+                let failure_kind = match &error {
+                    ConversationContentError::CandidatesChanged => "candidates_changed",
+                    ConversationContentError::ProjectionBusy => "projection_busy",
+                    ConversationContentError::Database(_) => "database",
+                    ConversationContentError::Application(_) => "application",
+                };
+                tracing::debug!(
+                    %request_id, %lease_owner, stage = "semantic_projection_rollback",
+                    failure_kind, rollback_confirmed,
+                    sqlstate = retryable_sqlstate.unwrap_or("unclassified"),
+                    "conversation projection stage"
+                );
                 tracing::warn!(
                     %request_id,
                     rollback_confirmed,
@@ -2599,7 +2614,8 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     tenant_id: Uuid,
     key_id: Uuid,
     started_marker: bool,
-) -> Result<(), AppError> {
+    deferred_events: (bool, bool),
+) -> Result<bool, AppError> {
     // Take the cursor timestamp only after semantic materialization and the
     // outbox acknowledgement have succeeded. Reusing the projector's lease
     // timestamp would let a live cursor advance past this still-uncommitted
@@ -2651,6 +2667,17 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         ),
         None => None,
     };
+    if deferred_events.0
+        && (!super::lifecycle::try_request_event_cursor(transaction).await?
+            || !super::terminal_projection::terminal_events_are_delivered_in_transaction(
+                transaction,
+                &request_id,
+                deferred_events.1,
+            )
+            .await?)
+    {
+        return Ok(false);
+    }
     let (_, inserted) = crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
         transaction,
         pending_started,
@@ -2665,7 +2692,7 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         ));
     }
 
-    Ok(())
+    Ok(true)
 }
 
 async fn lock_conversation_references_in_transaction(
