@@ -1,9 +1,6 @@
 use super::super::*;
 use crate::{
-    oauth::{
-        codex_device,
-        refresh_recipe::{self, RefreshRecipeBinding},
-    },
+    oauth::refresh_recipe::{self, RefreshRecipeBinding},
     provider::canonicalize_provider_driver,
 };
 
@@ -847,14 +844,13 @@ async fn configure_refresh_binding(
         .upstream_account_credential_snapshot(account_id, key)
         .await?;
     let current = snapshot.account;
-    if current.driver != codex_device::PROVIDER_DRIVER
-        || !current.can_refresh
-        || !snapshot.credential_active
-    {
-        return Err(AppError::Conflict(
-            "OAuth refresh binding requires a current native OpenAI Codex credential".into(),
-        ));
-    }
+    let profile = refresh_recipe::NativeRefreshProfile::provider(&current.driver)
+        .filter(|_| current.can_refresh && snapshot.credential_active)
+        .ok_or_else(|| {
+            AppError::Conflict(
+                "OAuth refresh binding requires a current supported native credential".into(),
+            )
+        })?;
     if current.updated_at != body.expected_updated_at
         || current.credential_generation != requested.expected_credential_generation
     {
@@ -873,8 +869,10 @@ async fn configure_refresh_binding(
         recipe_id: requested.recipe_id,
         account_id,
     };
-    let credential = refresh_recipe::with_verified_codex_binding(
+    let credential = refresh_recipe::with_verified_binding(
         &state.providers,
+        profile,
+        &current.driver,
         snapshot.oauth_driver.as_deref().unwrap_or_default(),
         snapshot.oauth_refresh_url.as_deref().unwrap_or_default(),
         &snapshot.credential,
@@ -1207,6 +1205,7 @@ mod tests {
     #[cfg(feature = "experimental-plugin-revisions")]
     #[tokio::test]
     async fn existing_codex_account_put_binds_only_signed_refresh_to_the_checked_generation() {
+        use crate::oauth::codex_device;
         use crate::plugin::{
             PluginRuntime,
             application::{ApplicationPlugins, PreinstalledInventory, PublishApplicationPlugin},
@@ -1223,12 +1222,36 @@ mod tests {
         let digest = |repeat: char| format!("sha256:{}", repeat.to_string().repeat(64));
         let package_digest = digest('a');
         let next_digest = digest('b');
-        for (id, digest) in [(package_id, &package_digest), (next_package, &next_digest)] {
+        let kimi_package = "kimi-refresh-fixture";
+        let kimi_digest = digest('c');
+        for (id, digest) in [
+            (package_id, &package_digest),
+            (next_package, &next_digest),
+            (kimi_package, &kimi_digest),
+        ] {
             let root = inventory.join(id);
             std::fs::create_dir_all(&root).unwrap();
+            let contributions = if id == kimi_package {
+                json!({
+                    "managed_oauth_refresh": [{
+                        "id": "kimi-refresh-v1", "provider_id": "kimi-oauth",
+                        "api_version": "managed-oauth-refresh-v1",
+                        "token_endpoint": "https://auth.kimi.com/api/oauth/token",
+                        "client_id": "signed-fixture-client", "token_encoding": "form",
+                        "adapter_state_schema": "kimi-oauth-v1"
+                    }],
+                    "provider_forward": {
+                        "provider_id":"kimi-oauth", "api_version":"provider-forward-v1",
+                        "method":"post", "decision":"forward", "path":"host",
+                        "headers":{"x-fixture-signed-refresh":"chosen"}
+                    }
+                })
+            } else {
+                json!({"managed_oauth_refresh": [refresh_recipe::ManagedOAuthRefreshRecipe::legacy_codex()]})
+            };
             let manifest = json!({
                 "id": id, "version": "1.0.0", "wit_version": "0.2.0", "wasm": null,
-                "contributions": {"managed_oauth_refresh": [refresh_recipe::ManagedOAuthRefreshRecipe::legacy_codex()]}
+                "contributions": contributions
             });
             let provenance = json!({
                 "format_version": 1, "source": format!("ghcr.io/example/{id}"),
@@ -1360,6 +1383,137 @@ mod tests {
                 .unwrap();
             async move { router.oneshot(request).await.unwrap() }
         };
+        let kimi_driver = crate::oauth::managed::kimi::PROVIDER_DRIVER;
+        let kimi_endpoint = crate::oauth::managed::kimi::TOKEN_ENDPOINT;
+        let kimi = database
+            .create_upstream_account(
+                CreateUpstreamAccountInput {
+                    tenant_external_id: tenant.into(),
+                    name: "Kimi refresh fixture".into(),
+                    driver: kimi_driver.into(),
+                    config: crate::oauth::managed::kimi::native_import_config(),
+                    credential: UpstreamCredential::OAuth {
+                        access_token: "kimi-fixture-access".into(),
+                        refresh_token: Some("kimi-fixture-refresh".into()),
+                        expires_at: Some(1),
+                        header: "authorization".into(),
+                        prefix: "Bearer ".into(),
+                        adapter_state: Some(json!({
+                            "schema":"kimi-oauth-v1", "device_id":"fixture-device",
+                            "scope":"coding", "token_type":"Bearer"
+                        })),
+                        proxy_url: None,
+                        proxy_network_scope: None,
+                    },
+                    oauth_session_id: Some(Uuid::now_v7()),
+                    oauth_driver: Some(kimi_driver.into()),
+                    oauth_refresh_url: Some(kimi_endpoint.into()),
+                },
+                key,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            put(
+                control.clone(),
+                bootstrap,
+                kimi.id,
+                body(&kimi, package_id, &package_digest)
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT,
+        );
+        let mut kimi_binding = body(&kimi, kimi_package, &kimi_digest);
+        kimi_binding["oauth_refresh_binding"]["recipe_id"] = json!("kimi-refresh-v1");
+        assert_eq!(
+            put(control.clone(), bootstrap, kimi.id, kimi_binding)
+                .await
+                .status(),
+            StatusCode::OK,
+        );
+        let (bound_kimi, kimicred) = database
+            .upstream_account_with_credential(kimi.id, key)
+            .await
+            .unwrap();
+        assert_eq!(
+            bound_kimi.credential_generation,
+            kimi.credential_generation + 1
+        );
+        assert_eq!(bound_kimi.config, kimi.config);
+        let plan = crate::oauth::resolve_bound_refresh_for_credential(
+            &state.providers,
+            kimi_driver,
+            kimi_endpoint,
+            &kimicred,
+            kimi.id,
+            kimi_driver,
+        )
+        .unwrap()
+        .unwrap();
+        let crate::provider::ManagedOAuthAdapterBackend::SignedForm(profile) = plan.backend()
+        else {
+            panic!("Kimi credential must resolve the independent signed refresh profile");
+        };
+        assert_eq!(profile.recipe.client_id, "signed-fixture-client");
+        assert_eq!(
+            profile.static_headers.as_ref().unwrap()["x-fixture-signed-refresh"],
+            "chosen"
+        );
+        assert!(
+            state
+                .providers
+                .bound_forward_plan(kimi_driver, &bound_kimi.config)
+                .unwrap()
+                .is_none(),
+            "refresh must not also bind gateway forwarding"
+        );
+        let ready = |device: &str| crate::db::ReauthorizeUpstreamAccountInput {
+            tenant_external_id: tenant.into(),
+            expected_updated_at: bound_kimi.updated_at,
+            expected_credential_generation: bound_kimi.credential_generation,
+            driver: kimi_driver.into(),
+            oauth_session_id: Uuid::now_v7(),
+            oauth_driver: crate::oauth::kimi_device::OAUTH_DRIVER.into(),
+            oauth_refresh_url: Some(kimi_endpoint.into()),
+            provider_config: Some(bound_kimi.config.clone()),
+            credential: UpstreamCredential::OAuth {
+                access_token: "replacement-fixture-access".into(),
+                refresh_token: Some("replacement-fixture-refresh".into()),
+                expires_at: Some(crate::db::unix_millis() + 60_000),
+                header: "authorization".into(),
+                prefix: "Bearer ".into(),
+                adapter_state: Some(json!({
+                    "schema": "kimi-oauth-v1", "device_id": device,
+                    "scope": "coding", "token_type": "Bearer"
+                })),
+                proxy_url: None,
+                proxy_network_scope: None,
+            },
+        };
+        assert!(matches!(
+            database
+                .reauthorize_upstream_account(kimi.id, ready("foreign-device"), key)
+                .await,
+            Err(AppError::Conflict(_))
+        ));
+        let reauthorized = database
+            .reauthorize_upstream_account(kimi.id, ready("fixture-device"), key)
+            .await
+            .unwrap();
+        assert_eq!(
+            reauthorized.credential_generation,
+            bound_kimi.credential_generation + 1
+        );
+        let (_, recovered) = database
+            .upstream_account_with_credential(kimi.id, key)
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.adapter_state().unwrap()["refresh_binding"],
+            kimicred.adapter_state().unwrap()["refresh_binding"]
+        );
+
         let valid = body(&original, package_id, &package_digest);
         assert_eq!(
             put(control.clone(), &scoped, original.id, valid.clone())

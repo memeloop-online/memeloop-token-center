@@ -137,11 +137,17 @@ pub(crate) struct ResolvedManagedOAuthAdapter {
 
 /// The administrator-reviewed implementation selected by the server catalog.
 /// Builtins never synthesize an HTTP contribution or accept a client URL.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) enum ManagedOAuthAdapterBackend {
     Kimi,
     Codex,
-    SignedForm(crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe),
+    SignedForm(ApprovedRefreshRecipe),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ApprovedRefreshRecipe {
+    pub(crate) recipe: crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe,
+    pub(crate) static_headers: Option<Arc<reqwest::header::HeaderMap>>,
 }
 
 impl ResolvedManagedOAuthAdapter {
@@ -153,7 +159,7 @@ impl ResolvedManagedOAuthAdapter {
         match &self.backend {
             ManagedOAuthAdapterBackend::Kimi => crate::oauth::managed::kimi::TOKEN_ENDPOINT,
             ManagedOAuthAdapterBackend::Codex => crate::oauth::managed::codex::TOKEN_ENDPOINT,
-            ManagedOAuthAdapterBackend::SignedForm(recipe) => &recipe.token_endpoint,
+            ManagedOAuthAdapterBackend::SignedForm(approved) => &approved.recipe.token_endpoint,
         }
     }
 }
@@ -434,7 +440,7 @@ struct SignedForwardPlan {
 #[derive(Clone)]
 struct SignedRefreshRecipe {
     package_digest: String,
-    recipe: crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe,
+    approved: ApprovedRefreshRecipe,
 }
 
 #[derive(Clone)]
@@ -1229,18 +1235,35 @@ impl ProviderCatalog {
                 .get(&manifest.id)
                 .and_then(|i| i.provenance.as_ref())
                 .ok_or(AppError::Forbidden)?;
-            if let Some(forward) = manifest.contributions.provider_forward {
-                Arc::make_mut(&mut self.signed_forward).insert(
-                    manifest.id.clone(),
-                    SignedForwardPlan {
+            let forward = manifest
+                .contributions
+                .provider_forward
+                .map(|forward| {
+                    Ok::<_, AppError>(SignedForwardPlan {
                         provider_id: forward.provider_id.clone(),
                         package_digest: provenance.digest.clone(),
                         plan: forward.compile()?,
-                    },
-                );
-            }
+                    })
+                })
+                .transpose()?;
             for recipe in manifest.contributions.managed_oauth_refresh {
                 recipe.validate()?;
+                let static_headers = if recipe.profile()
+                    == Some(crate::oauth::refresh_recipe::NativeRefreshProfile::Kimi)
+                {
+                    // Reuse only the non-secret wire profile approved in this
+                    // same package. The caller binds refresh independently.
+                    let header_profile = forward.as_ref()
+                        .filter(|entry| entry.provider_id == recipe.provider_id)
+                        .ok_or_else(|| AppError::BadRequest(
+                            "managed Kimi refresh requires an approved forwarding header profile in the same package".into()
+                        ))?;
+                    Some(Arc::new(
+                        header_profile.plan.approved_static_headers().clone(),
+                    ))
+                } else {
+                    None
+                };
                 // The grant pins this recipe's driver and endpoint along with
                 // its source identity. Recipes never replace provider entries.
                 let key = (manifest.id.clone(), recipe.id.clone());
@@ -1249,7 +1272,10 @@ impl ProviderCatalog {
                         key,
                         SignedRefreshRecipe {
                             package_digest: provenance.digest.clone(),
-                            recipe,
+                            approved: ApprovedRefreshRecipe {
+                                recipe,
+                                static_headers,
+                            },
                         },
                     )
                     .is_some()
@@ -1258,6 +1284,9 @@ impl ProviderCatalog {
                         "duplicate managed OAuth refresh recipe".into(),
                     ));
                 }
+            }
+            if let Some(forward) = forward {
+                Arc::make_mut(&mut self.signed_forward).insert(manifest.id, forward);
             }
         }
         Ok(())
@@ -1294,7 +1323,7 @@ impl ProviderCatalog {
             .get(&(binding.package_id.clone(), binding.recipe_id.clone()));
         let Some(entry) = entry.filter(|entry| {
             entry.package_digest == binding.package_digest
-                && entry.recipe.provider_id == provider_driver
+                && entry.approved.recipe.provider_id == provider_driver
                 && binding.account_id == account_id
         }) else {
             return Err(AppError::Conflict(
@@ -1302,7 +1331,7 @@ impl ProviderCatalog {
             ));
         };
         Ok(ResolvedManagedOAuthAdapter {
-            backend: ManagedOAuthAdapterBackend::SignedForm(entry.recipe.clone()),
+            backend: ManagedOAuthAdapterBackend::SignedForm(entry.approved.clone()),
         })
     }
 

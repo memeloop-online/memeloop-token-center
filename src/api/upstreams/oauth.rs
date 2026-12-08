@@ -1149,8 +1149,9 @@ async fn refresh_managed_upstream_oauth_impl(
                 .await?
             }
             (bound, _) => {
-                let use_codex_loopback =
-                    bound.is_some() || driver == crate::oauth::codex_device::OAUTH_DRIVER;
+                let use_codex_loopback = driver == crate::oauth::codex_device::OAUTH_DRIVER
+                    || (bound.is_some()
+                        && account.driver == crate::oauth::codex_device::PROVIDER_DRIVER);
                 let adapter = match bound {
                     Some(adapter) => adapter,
                     None => crate::oauth::resolve_managed_oauth_refresh_adapter(

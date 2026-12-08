@@ -41,6 +41,10 @@ pub(super) async fn refresh(
 ) -> Result<UpstreamCredential, AppError> {
     recipe.validate()?;
     let refresh_token = codex_refresh_token(credential)?;
+    let scope = recipe
+        .scope
+        .as_deref()
+        .ok_or_else(|| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
 
     let client = network::client_for_codex_oauth_url(
         http,
@@ -54,7 +58,7 @@ pub(super) async fn refresh(
         .append_pair("grant_type", "refresh_token")
         .append_pair("client_id", &recipe.client_id)
         .append_pair("refresh_token", refresh_token)
-        .append_pair("scope", &recipe.scope)
+        .append_pair("scope", scope)
         .finish();
     let request = client
         .post(endpoint)

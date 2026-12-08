@@ -18,7 +18,7 @@ pub const PROVIDER_DRIVER: &str = "kimi-oauth";
 pub const BASE_URL: &str = "https://api.kimi.com/coding";
 pub const TOKEN_ENDPOINT: &str = "https://auth.kimi.com/api/oauth/token";
 pub(crate) const CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
-const SCHEMA: &str = "kimi-oauth-v1";
+pub(crate) const SCHEMA: &str = "kimi-oauth-v1";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,9 +152,12 @@ pub(crate) fn validate_credential(credential: &UpstreamCredential) -> Result<(),
     super::bearer_token(access_token, "Kimi")?;
     super::required_secret(refresh_token, "Kimi")?;
     let object = state.as_object().ok_or_else(invalid)?;
+    let has_refresh_binding = super::super::refresh_recipe::binding(Some(state))
+        .map_err(|_| invalid())?
+        .is_some();
     if header != "authorization"
         || prefix != "Bearer "
-        || object.len() != 4
+        || object.len() != 4 + usize::from(has_refresh_binding)
         || state["schema"].as_str() != Some(SCHEMA)
         || !state["token_type"]
             .as_str()
@@ -185,16 +188,20 @@ pub(crate) fn apply_headers(
 
 pub(crate) const DEVICE_ID_HEADER: &str = "x-msh-device-id";
 
+pub(crate) fn account_device_id(credential: &UpstreamCredential) -> Option<&str> {
+    credential
+        .adapter_state()
+        .and_then(|state| state.get("device_id"))
+        .and_then(Value::as_str)
+        .filter(|device| !device.is_empty())
+}
+
 pub(crate) fn apply_account_device_header(
     request: reqwest::RequestBuilder,
     credential: &UpstreamCredential,
 ) -> Result<reqwest::RequestBuilder, AppError> {
     validate_credential(credential)?;
-    let device = credential
-        .adapter_state()
-        .and_then(|v| v["device_id"].as_str())
-        .filter(|v| !v.is_empty())
-        .unwrap_or("cli-proxy-api-device");
+    let device = account_device_id(credential).unwrap_or("cli-proxy-api-device");
     Ok(request.header(DEVICE_ID_HEADER, device))
 }
 
@@ -253,6 +260,62 @@ async fn refresh_at(
     endpoint: &str,
     request_guard: &dyn OAuthRefreshRequestGuard,
 ) -> Result<UpstreamCredential, AppError> {
+    refresh_at_with_wire(
+        http,
+        credential,
+        allow_test_loopback,
+        endpoint,
+        RefreshWire::legacy(),
+        request_guard,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+struct RefreshWire<'a> {
+    client_id: &'a str,
+    static_headers: Option<&'a reqwest::header::HeaderMap>,
+}
+
+impl RefreshWire<'_> {
+    fn legacy() -> Self {
+        Self {
+            client_id: CLIENT_ID,
+            static_headers: None,
+        }
+    }
+}
+
+pub(in crate::oauth) async fn refresh_signed(
+    http: &dyn crate::http_settings::HttpClientSource,
+    credential: &UpstreamCredential,
+    recipe: &super::super::refresh_recipe::ManagedOAuthRefreshRecipe,
+    static_headers: &reqwest::header::HeaderMap,
+    allow_test_loopback: bool,
+    request_guard: &dyn OAuthRefreshRequestGuard,
+) -> Result<UpstreamCredential, AppError> {
+    refresh_at_with_wire(
+        http,
+        credential,
+        allow_test_loopback,
+        &recipe.token_endpoint,
+        RefreshWire {
+            client_id: &recipe.client_id,
+            static_headers: Some(static_headers),
+        },
+        request_guard,
+    )
+    .await
+}
+
+async fn refresh_at_with_wire(
+    http: &dyn crate::http_settings::HttpClientSource,
+    credential: &UpstreamCredential,
+    allow_test_loopback: bool,
+    endpoint: &str,
+    wire: RefreshWire<'_>,
+    request_guard: &dyn OAuthRefreshRequestGuard,
+) -> Result<UpstreamCredential, AppError> {
     validate_credential(credential)
         .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
     let client = network::client_for_config_url_no_retry(
@@ -264,13 +327,31 @@ async fn refresh_at(
     )
     .await
     .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
-    refresh_with_client(&client, credential, endpoint, request_guard).await
+    refresh_with_wire_client(&client, credential, endpoint, wire, request_guard).await
 }
 
+#[cfg(test)]
 async fn refresh_with_client(
     client: &reqwest::Client,
     credential: &UpstreamCredential,
     endpoint: &str,
+    request_guard: &dyn OAuthRefreshRequestGuard,
+) -> Result<UpstreamCredential, AppError> {
+    refresh_with_wire_client(
+        client,
+        credential,
+        endpoint,
+        RefreshWire::legacy(),
+        request_guard,
+    )
+    .await
+}
+
+async fn refresh_with_wire_client(
+    client: &reqwest::Client,
+    credential: &UpstreamCredential,
+    endpoint: &str,
+    wire: RefreshWire<'_>,
     request_guard: &dyn OAuthRefreshRequestGuard,
 ) -> Result<UpstreamCredential, AppError> {
     let UpstreamCredential::OAuth {
@@ -286,17 +367,21 @@ async fn refresh_with_client(
         ));
     };
     let form = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("client_id", CLIENT_ID)
+        .append_pair("client_id", wire.client_id)
         .append_pair("grant_type", "refresh_token")
         .append_pair("refresh_token", refresh_token)
         .finish();
-    let request = apply_headers(client.post(endpoint), credential)
-        .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(form)
-        .build()
-        .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
+    let request = client.post(endpoint);
+    let request = match wire.static_headers {
+        Some(headers) => apply_account_device_header(request.headers(headers.clone()), credential),
+        None => apply_headers(request, credential),
+    }
+    .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?
+    .header("Accept", "application/json")
+    .header("Content-Type", "application/x-www-form-urlencoded")
+    .body(form)
+    .build()
+    .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
     // A dispatched refresh may rotate the token even when its response is lost.
     // Only the shared connector boundary can prove that no request was sent.
     request_guard.mark_request_started().await?;
@@ -523,6 +608,113 @@ mod tests {
             );
             assert_eq!(value["adapter_state"]["device_id"], "fixture-device");
             assert!(value["expires_at"].as_i64().unwrap() > crate::db::unix_millis());
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_refresh_wire_keeps_device_and_pin_without_bearer_or_scope() {
+        struct OnlyOnce(AtomicBool);
+        #[async_trait::async_trait]
+        impl OAuthRefreshRequestGuard for OnlyOnce {
+            async fn mark_request_started(&self) -> Result<(), AppError> {
+                if self.0.swap(true, Ordering::SeqCst) {
+                    return Err(AppError::Conflict(
+                        "fixture exchange already started".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        for rotated in [false, true] {
+            let server = MockServer::start().await;
+            let mut response = if rotated {
+                json!({"access_token":"next-access","refresh_token":"next-refresh",
+                    "expires_in":3600.5,"token_type":"Bearer","scope":"coding-next"})
+            } else {
+                json!({"access_token":"next-access","refresh_token":""})
+            };
+            // Zero TTL and a missing TTL use the same existing account expiry.
+            if !rotated {
+                response["expires_in"] = json!(0);
+            }
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .and(header("x-msh-device-id", "signed-device"))
+                .and(header("x-fixture-signed-refresh", "chosen"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let pin = json!({
+                "package_id":"kimi-refresh-fixture", "recipe_id":"kimi-refresh-v1",
+                "package_digest":format!("sha256:{}", "a".repeat(64)),
+                "account_id":uuid::Uuid::new_v4()
+            });
+            let mut credential = credential("signed-device");
+            let UpstreamCredential::OAuth {
+                adapter_state: Some(state),
+                ..
+            } = &mut credential
+            else {
+                unreachable!()
+            };
+            state["refresh_binding"] = pin.clone();
+            let endpoint = format!("{}/token", server.uri());
+            let client = crate::build_http_client().unwrap();
+            let guard = OnlyOnce(AtomicBool::new(false));
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert("x-fixture-signed-refresh", "chosen".parse().unwrap());
+            let wire = RefreshWire {
+                client_id: "selected-client",
+                static_headers: Some(&headers),
+            };
+            let start = crate::db::unix_millis();
+            let result = refresh_at_with_wire(&client, &credential, true, &endpoint, wire, &guard)
+                .await
+                .unwrap();
+            assert!(
+                refresh_at_with_wire(&client, &credential, true, &endpoint, wire, &guard)
+                    .await
+                    .is_err()
+            );
+            let value = serde_json::to_value(result).unwrap();
+            assert_eq!(value["adapter_state"]["refresh_binding"], pin);
+            assert_eq!(value["adapter_state"]["device_id"], "signed-device");
+            assert_eq!(
+                value["adapter_state"]["scope"],
+                if rotated { "coding-next" } else { "coding" }
+            );
+            assert_eq!(
+                value["refresh_token"],
+                if rotated {
+                    "next-refresh"
+                } else {
+                    "fixture-refresh"
+                }
+            );
+            let expiry = value["expires_at"].as_i64().unwrap();
+            if rotated {
+                assert!(
+                    (start + 3_600_500..=crate::db::unix_millis() + 3_600_500).contains(&expiry)
+                );
+            } else {
+                assert_eq!(expiry, 1);
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let request = &requests[0];
+            assert!(!request.headers.contains_key("authorization"));
+            assert!(!request.headers.contains_key("x-msh-platform"));
+            assert_eq!(
+                request.headers.get("content-type").unwrap(),
+                "application/x-www-form-urlencoded"
+            );
+            assert_eq!(
+                request.body.as_slice(),
+                b"client_id=selected-client&grant_type=refresh_token&refresh_token=fixture-refresh"
+            );
             server.verify().await;
         }
     }

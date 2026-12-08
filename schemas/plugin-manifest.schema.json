@@ -200,7 +200,6 @@
               "api_version",
               "token_endpoint",
               "client_id",
-              "scope",
               "token_encoding",
               "adapter_state_schema"
             ],
@@ -210,13 +209,13 @@
                 "pattern": "^[a-z0-9-]{1,64}$"
               },
               "provider_id": {
-                "const": "openai-codex"
+                "enum": ["openai-codex", "kimi-oauth"]
               },
               "api_version": {
                 "const": "managed-oauth-refresh-v1"
               },
               "token_endpoint": {
-                "const": "https://auth.openai.com/oauth/token"
+                "type": "string"
               },
               "client_id": {
                 "type": "string",
@@ -232,9 +231,28 @@
                 "const": "form"
               },
               "adapter_state_schema": {
-                "const": "openai-codex-oauth-v1"
+                "type": "string"
               }
-            }
+            },
+            "allOf": [
+              {
+                "if": { "properties": { "provider_id": { "const": "openai-codex" } } },
+                "then": {
+                  "required": ["scope"],
+                  "properties": {
+                    "token_endpoint": { "const": "https://auth.openai.com/oauth/token" },
+                    "adapter_state_schema": { "const": "openai-codex-oauth-v1" }
+                  }
+                },
+                "else": {
+                  "not": { "required": ["scope"] },
+                  "properties": {
+                    "token_endpoint": { "const": "https://auth.kimi.com/api/oauth/token" },
+                    "adapter_state_schema": { "const": "kimi-oauth-v1" }
+                  }
+                }
+              }
+            ]
           }
         },
         "providers": {

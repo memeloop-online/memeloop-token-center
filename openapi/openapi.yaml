@@ -1949,7 +1949,7 @@ paths:
         is safe; a stale, non-identical representation returns 409. Provider JSON
         Schema and outbound destination policy are revalidated before the write.
         An unscoped provider operator can set or replace a signed refresh recipe
-        on an existing managed Codex account with `oauth_refresh_binding`. Omit
+        on an existing managed Codex or Kimi account with `oauth_refresh_binding`. Omit
         `config` and keep the current name. Both account revision and credential
         generation must match, even when confirming an existing binding.
         An already dispatched refresh or a refresh with a pending local result

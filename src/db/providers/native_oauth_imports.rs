@@ -73,6 +73,7 @@ impl Database {
             validate_upstream_account_name(&input.account_name)?;
             input.credential.validate(i64::MIN)?;
             crate::oauth::managed::kimi::validate_credential(&input.credential)?;
+            crate::oauth::refresh_recipe::reject_supplied_binding(&input.credential)?;
             if input.tenant_external_id != tenant_external_id
                 || input.config != expected_config
                 || !matches!(input.ordinal, 1 | 2)
@@ -585,8 +586,18 @@ async fn rotate_native_kimi_credential(
     // A source document may omit transport settings because proxy ownership is
     // managed independently in MTC. Preserve the installed account proxy in
     // that case; an explicit source proxy still replaces it.
-    let credential = input.credential.clone().preserve_proxy_from(&current);
-    let credential_ciphertext = if credential.proxy() == input.credential.proxy() {
+    let local_id = Uuid::parse_str(&account_id)
+        .map_err(|_| AppError::internal("invalid_kimi_import_account_id"))?;
+    let credential = crate::oauth::refresh_recipe::preserve_kimi_refresh_binding(
+        local_id,
+        &current,
+        input.credential.clone(),
+        true, // The current row was already checked against the native lifecycle.
+    )?
+    .preserve_proxy_from(&current);
+    let credential_ciphertext = if credential.proxy() == input.credential.proxy()
+        && crate::oauth::refresh_recipe::binding(credential.adapter_state())?.is_none()
+    {
         credential_ciphertext
     } else {
         seal_credential(&credential, key_material)?
@@ -759,27 +770,49 @@ mod tests {
             json!({"package_id":"kimi-second", "package_digest":format!("sha256:{}", "b".repeat(64))}),
         ];
         let key_name = crate::plugin::provider_forward::CONFIG_KEY;
+        let mut bound_accounts = Vec::new();
+        let mut refresh_pins = Vec::new();
         for (account, pin) in created.accounts.iter().zip(&pins) {
             let mut config = account.config.clone();
             config[key_name] = pin.clone();
-            db.update_upstream_account(
-                account.id,
-                tenant,
-                crate::db::UpdateUpstreamAccountInput {
-                    name: account.name.clone(),
-                    config,
-                    expected_updated_at: account.updated_at,
-                    expected_credential_generation: None,
-                    credential: None,
-                },
-                key,
-            )
-            .await
-            .unwrap();
+            let (_, mut credential) = db
+                .upstream_account_with_credential(account.id, key)
+                .await
+                .unwrap();
+            let UpstreamCredential::OAuth {
+                adapter_state: Some(state),
+                ..
+            } = &mut credential
+            else {
+                unreachable!()
+            };
+            let refresh_pin = json!({
+                "package_id":"kimi-refresh-fixture", "recipe_id":"kimi-refresh-v1",
+                "package_digest":format!("sha256:{}", "d".repeat(64)),
+                "account_id":account.id
+            });
+            state["refresh_binding"] = refresh_pin.clone();
+            refresh_pins.push(refresh_pin);
+            let bound = db
+                .update_upstream_account(
+                    account.id,
+                    tenant,
+                    crate::db::UpdateUpstreamAccountInput {
+                        name: account.name.clone(),
+                        config,
+                        expected_updated_at: account.updated_at,
+                        expected_credential_generation: Some(account.credential_generation),
+                        credential: Some(credential),
+                    },
+                    key,
+                )
+                .await
+                .unwrap();
+            bound_accounts.push(bound);
         }
 
         let mut current_inputs = created_inputs;
-        bind_current(&mut current_inputs, &created.accounts);
+        bind_current(&mut current_inputs, &bound_accounts);
         let mut forged = current_inputs.clone();
         forged[0].config[key_name] = pins[1].clone();
         assert!(matches!(
@@ -812,14 +845,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((rotated.created, rotated.rotated), (0, 2));
-        for (account, pin) in rotated.accounts.iter().zip(&pins) {
+        for ((account, pin), refresh_pin) in rotated.accounts.iter().zip(&pins).zip(&refresh_pins) {
             assert_eq!(&account.config[key_name], pin);
+            let (_, credential) = db
+                .upstream_account_with_credential(account.id, key)
+                .await
+                .unwrap();
+            assert_eq!(
+                &credential.adapter_state().unwrap()["refresh_binding"],
+                refresh_pin
+            );
         }
         assert!(
             rotated
                 .accounts
                 .iter()
-                .all(|account| account.credential_generation == 2)
+                .all(|account| account.credential_generation == 3)
         );
         let rotation_retry = db
             .import_native_kimi_oauth_cohort(current_inputs.clone(), approval(), key)
@@ -833,7 +874,7 @@ mod tests {
             rotation_retry
                 .accounts
                 .iter()
-                .all(|account| account.credential_generation == 2)
+                .all(|account| account.credential_generation == 3)
         );
         assert!(matches!(
             db.import_native_kimi_oauth_cohort(stale, approval(), key)
@@ -863,7 +904,7 @@ mod tests {
         assert!(
             inventory
                 .iter()
-                .all(|account| account.credential_generation == 2)
+                .all(|account| account.credential_generation == 3)
         );
 
         let expired_tenant = format!("{tenant}-expired");

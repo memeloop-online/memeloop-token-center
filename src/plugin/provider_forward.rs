@@ -103,6 +103,10 @@ impl ProviderForwardContribution {
 }
 
 impl ProviderForwardPlan {
+    pub(crate) fn approved_static_headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
     fn validate_header_ownership(&self) -> Result<(), AppError> {
         if self.headers.keys().any(|name| {
             let name = name.as_str();

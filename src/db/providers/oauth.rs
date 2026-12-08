@@ -788,6 +788,15 @@ impl Database {
                     && input.oauth_refresh_url.as_deref()
                         == Some(crate::oauth::codex_device::TOKEN_ENDPOINT),
             )?
+        } else if current_driver == crate::oauth::managed::kimi::PROVIDER_DRIVER {
+            crate::oauth::refresh_recipe::preserve_kimi_refresh_binding(
+                account_id,
+                &current_credential,
+                input.credential,
+                input.oauth_driver == crate::oauth::kimi_device::OAUTH_DRIVER
+                    && input.oauth_refresh_url.as_deref()
+                        == Some(crate::oauth::managed::kimi::TOKEN_ENDPOINT),
+            )?
         } else {
             input.credential
         };
@@ -1732,9 +1741,12 @@ impl Database {
             ));
         }
         if resource_kind == UPSTREAM_CREDENTIAL_ROTATION_RESOURCE
-            && row.try_get::<String, _>("driver")? == crate::oauth::codex_device::PROVIDER_DRIVER
+            && crate::oauth::refresh_recipe::NativeRefreshProfile::provider(
+                &row.try_get::<String, _>("driver")?,
+            )
+            .is_some()
         {
-            crate::oauth::refresh_recipe::reject_supplied_codex_binding(&credential)?;
+            crate::oauth::refresh_recipe::reject_supplied_binding(&credential)?;
             let current_ciphertext: String = sqlx::query_scalar(
                 "SELECT credential_ciphertext FROM upstream_credentials WHERE upstream_account_id = $1 AND generation = $2",
             )
@@ -1747,7 +1759,7 @@ impl Database {
                 // A raw token replacement cannot prove the authorization
                 // server account that issued the new credential.
                 return Err(AppError::Conflict(
-                    "reauthorize the bound OpenAI account to replace its credential".into(),
+                    "reauthorize the bound OAuth account to replace its credential".into(),
                 ));
             }
         }

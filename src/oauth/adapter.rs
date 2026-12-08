@@ -6,7 +6,7 @@ use crate::{
     },
 };
 
-use super::{OAuthRefreshRequestGuard, managed};
+use super::{OAuthRefreshRequestGuard, managed, refresh_recipe::NativeRefreshProfile};
 
 pub async fn refresh_managed_oauth_credential(
     http: &dyn crate::http_settings::HttpClientSource,
@@ -23,17 +23,36 @@ pub async fn refresh_managed_oauth_credential(
         ));
     }
     match adapter.backend() {
-        ManagedOAuthAdapterBackend::SignedForm(recipe) => {
-            super::form_refresh::refresh(
-                http,
-                credential,
-                recipe,
-                allow_test_loopback,
-                &recipe.token_endpoint,
-                request_guard,
-            )
-            .await
-        }
+        ManagedOAuthAdapterBackend::SignedForm(approved) => match (
+            approved.recipe.profile(),
+            approved.static_headers.as_deref(),
+        ) {
+            (Some(NativeRefreshProfile::Kimi), Some(headers)) => {
+                managed::kimi::refresh_signed(
+                    http,
+                    credential,
+                    &approved.recipe,
+                    headers,
+                    allow_test_loopback,
+                    request_guard,
+                )
+                .await
+            }
+            (Some(NativeRefreshProfile::Codex), None) => {
+                super::form_refresh::refresh(
+                    http,
+                    credential,
+                    &approved.recipe,
+                    allow_test_loopback,
+                    &approved.recipe.token_endpoint,
+                    request_guard,
+                )
+                .await
+            }
+            _ => Err(AppError::Conflict(
+                "managed OAuth refresh profile is incomplete".into(),
+            )),
+        },
         ManagedOAuthAdapterBackend::Kimi => {
             managed::kimi::refresh(http, credential, allow_test_loopback, request_guard).await
         }
@@ -73,22 +92,16 @@ pub(crate) fn resolve_bound_refresh_for_credential(
         UpstreamCredential::OAuth { adapter_state, .. } => adapter_state.as_ref(),
         _ => None,
     };
-    if provider_driver != super::codex_device::PROVIDER_DRIVER
-        && state
-            .and_then(|state| state.get("schema"))
-            .and_then(serde_json::Value::as_str)
-            != Some(managed::codex::NATIVE_ADAPTER_SCHEMA)
-    {
+    let profile = NativeRefreshProfile::provider(provider_driver);
+    let state_profile = NativeRefreshProfile::from_credential(credential);
+    if profile.is_none() && state_profile.is_none() {
         return Ok(None);
     }
     let Some(binding) = super::refresh_recipe::binding(state)? else {
         return Ok(None);
     };
-    if provider_driver != super::codex_device::PROVIDER_DRIVER
-        || !matches!(
-            driver,
-            super::codex_device::PROVIDER_DRIVER | super::codex_device::OAUTH_DRIVER
-        )
+    if !profile
+        .is_some_and(|profile| state_profile == Some(profile) && profile.supports_lifecycle(driver))
     {
         return Err(AppError::Conflict(
             "OAuth refresh package lifecycle does not match".into(),

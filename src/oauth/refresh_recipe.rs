@@ -12,7 +12,8 @@ pub struct ManagedOAuthRefreshRecipe {
     pub api_version: String,
     pub token_endpoint: String,
     pub client_id: String,
-    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     pub token_encoding: RefreshTokenEncoding,
     pub adapter_state_schema: String,
 }
@@ -42,15 +43,19 @@ impl ManagedOAuthRefreshRecipe {
             api_version: "managed-oauth-refresh-v1".into(),
             token_endpoint: super::managed::codex::TOKEN_ENDPOINT.into(),
             client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
-            scope: "openid profile email".into(),
+            scope: Some("openid profile email".into()),
             token_encoding: RefreshTokenEncoding::Form,
             adapter_state_schema: super::managed::codex::NATIVE_ADAPTER_SCHEMA.into(),
         }
     }
 
+    pub(crate) fn profile(&self) -> Option<NativeRefreshProfile> {
+        NativeRefreshProfile::provider(&self.provider_id)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), AppError> {
-        // V1 is the closed native Codex response/state profile. Additional
-        // protocols require an explicit host contract, never arbitrary templates.
+        // Native endpoints and state profiles are closed. The package only
+        // supplies approved wire metadata, never a template for its secrets.
         let identifier = |s: &str| {
             !s.is_empty()
                 && s.len() <= 64
@@ -63,19 +68,92 @@ impl ManagedOAuthRefreshRecipe {
                 && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
                 && !s.contains(['{', '}'])
         };
+        let valid_profile = self.profile().is_some_and(|profile| {
+            self.token_endpoint == profile.endpoint()
+                && self.adapter_state_schema == profile.schema()
+                && match profile {
+                    NativeRefreshProfile::Codex => self.scope.as_deref().is_some_and(plain),
+                    NativeRefreshProfile::Kimi => self.scope.is_none(),
+                }
+        });
         if !identifier(&self.id)
-            || self.provider_id != super::codex_device::PROVIDER_DRIVER
             || self.api_version != "managed-oauth-refresh-v1"
-            || self.token_endpoint != super::managed::codex::TOKEN_ENDPOINT
-            || self.adapter_state_schema != super::managed::codex::NATIVE_ADAPTER_SCHEMA
             || !plain(&self.client_id)
-            || !plain(&self.scope)
+            || !valid_profile
         {
             return Err(AppError::BadRequest(
                 "invalid managed OAuth refresh recipe".into(),
             ));
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NativeRefreshProfile {
+    Codex,
+    Kimi,
+}
+
+impl NativeRefreshProfile {
+    pub(crate) fn provider(value: &str) -> Option<Self> {
+        match value {
+            super::codex_device::PROVIDER_DRIVER => Some(Self::Codex),
+            super::managed::kimi::PROVIDER_DRIVER => Some(Self::Kimi),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_credential(
+        credential: &crate::provider::UpstreamCredential,
+    ) -> Option<Self> {
+        match credential.adapter_state()?.get("schema")?.as_str()? {
+            super::managed::codex::NATIVE_ADAPTER_SCHEMA => Some(Self::Codex),
+            super::managed::kimi::SCHEMA => Some(Self::Kimi),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn schema(self) -> &'static str {
+        match self {
+            Self::Codex => super::managed::codex::NATIVE_ADAPTER_SCHEMA,
+            Self::Kimi => super::managed::kimi::SCHEMA,
+        }
+    }
+
+    pub(crate) fn endpoint(self) -> &'static str {
+        match self {
+            Self::Codex => super::managed::codex::TOKEN_ENDPOINT,
+            Self::Kimi => super::managed::kimi::TOKEN_ENDPOINT,
+        }
+    }
+
+    pub(crate) fn supports_lifecycle(self, lifecycle: &str) -> bool {
+        match self {
+            Self::Codex => matches!(
+                lifecycle,
+                super::codex_device::PROVIDER_DRIVER | super::codex_device::OAUTH_DRIVER
+            ),
+            Self::Kimi => lifecycle == super::kimi_device::OAUTH_DRIVER,
+        }
+    }
+
+    fn validate_credential(
+        self,
+        credential: &crate::provider::UpstreamCredential,
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Codex => super::form_refresh::codex_refresh_token(credential).map(|_| ()),
+            Self::Kimi => {
+                super::managed::kimi::validate_credential(credential)?;
+                if super::managed::kimi::account_device_id(credential).is_none() {
+                    return Err(AppError::Conflict(
+                        "Kimi refresh binding requires an authorized account device".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -94,8 +172,10 @@ pub(crate) fn binding(
 /// Prepare a replacement of the existing native credential, with only its
 /// host-managed binding changed. Resolve against the same pinned catalog the
 /// refresh executor uses; a signed plan must match this account's lifecycle.
-pub(crate) fn with_verified_codex_binding(
+pub(crate) fn with_verified_binding(
     catalog: &crate::provider::ProviderCatalog,
+    profile: NativeRefreshProfile,
+    provider_driver: &str,
     lifecycle_driver: &str,
     stored_refresh_url: &str,
     credential: &crate::provider::UpstreamCredential,
@@ -103,7 +183,7 @@ pub(crate) fn with_verified_codex_binding(
 ) -> Result<Option<crate::provider::UpstreamCredential>, AppError> {
     use crate::provider::UpstreamCredential;
 
-    super::form_refresh::codex_refresh_token(credential)?;
+    profile.validate_credential(credential)?;
     let previous = binding(credential.adapter_state())?;
     if previous
         .as_ref()
@@ -120,7 +200,7 @@ pub(crate) fn with_verified_codex_binding(
     } = &mut replacement
     else {
         return Err(AppError::BadRequest(
-            "OpenAI Codex OAuth credential is invalid".into(),
+            "native OAuth credential is invalid".into(),
         ));
     };
     state.insert(
@@ -134,13 +214,13 @@ pub(crate) fn with_verified_codex_binding(
         stored_refresh_url,
         &replacement,
         selected.account_id,
-        super::codex_device::PROVIDER_DRIVER,
+        provider_driver,
     )?
     .ok_or_else(|| AppError::Conflict("OAuth refresh package binding is unavailable".into()))?;
     Ok((previous.as_ref() != Some(selected)).then_some(replacement))
 }
 
-pub(crate) fn reject_supplied_codex_binding(
+pub(crate) fn reject_supplied_binding(
     credential: &crate::provider::UpstreamCredential,
 ) -> Result<(), AppError> {
     if credential
@@ -165,7 +245,7 @@ pub(crate) fn preserve_codex_reauthorization_binding(
     use super::managed::codex::account_header_value;
     use crate::provider::UpstreamCredential;
 
-    reject_supplied_codex_binding(&replacement)?;
+    reject_supplied_binding(&replacement)?;
     let current_state = current.adapter_state();
     let Some(binding) = binding(current_state)? else {
         return Ok(replacement);
@@ -191,6 +271,46 @@ pub(crate) fn preserve_codex_reauthorization_binding(
         .and_then(|state| state.get("refresh_binding"))
         .ok_or_else(|| AppError::internal("missing_codex_reauthorization_binding"))?;
     state.insert("refresh_binding".into(), value.clone());
+    Ok(replacement)
+}
+
+/// Retain the approved package when an already authorized native Kimi
+/// replacement proves the same account, lifecycle and local device slot.
+pub(crate) fn preserve_kimi_refresh_binding(
+    account_id: Uuid,
+    current: &crate::provider::UpstreamCredential,
+    mut replacement: crate::provider::UpstreamCredential,
+    native_lifecycle: bool,
+) -> Result<crate::provider::UpstreamCredential, AppError> {
+    use crate::provider::UpstreamCredential;
+
+    reject_supplied_binding(&replacement)?;
+    let Some(pin) = binding(current.adapter_state())? else {
+        return Ok(replacement);
+    };
+    let current_device = super::managed::kimi::account_device_id(current);
+    if !native_lifecycle
+        || pin.account_id != account_id
+        || current_device.is_none()
+        || current_device != super::managed::kimi::account_device_id(&replacement)
+    {
+        return Err(AppError::Conflict(
+            "Kimi credential replacement must retain the bound account and device".into(),
+        ));
+    }
+    let UpstreamCredential::OAuth {
+        adapter_state: Some(serde_json::Value::Object(state)),
+        ..
+    } = &mut replacement
+    else {
+        return Err(AppError::Conflict(
+            "Kimi refresh binding could not be retained".into(),
+        ));
+    };
+    state.insert(
+        "refresh_binding".into(),
+        serde_json::to_value(pin).map_err(|_| AppError::internal("encode_kimi_refresh_binding"))?,
+    );
     Ok(replacement)
 }
 
