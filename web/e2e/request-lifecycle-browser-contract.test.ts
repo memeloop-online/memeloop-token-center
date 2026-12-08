@@ -358,9 +358,13 @@ test('request detail follows terminal events and fences late responses after sel
     await page.evaluate(() => { window.requestLifecycleFixture.hold(); window.requestLifecycleFixture.finish(); });
     await page.waitForFunction(() => window.requestLifecycleFixture.held);
     await page.getByRole('button', { name: 'Close', exact: true }).click();
-    await page.locator('#background-help').focus();
+    const backgroundHelp = page.locator('#background-help');
+    await backgroundHelp.press('Shift+Tab');
+    await page.keyboard.press('Tab');
+    assert.equal(await backgroundHelp.evaluate(element => element === document.activeElement), true, 'real keyboard navigation restores background help focus');
     await page.getByRole('tooltip').filter({ hasText: 'Background scope help' }).waitFor();
-    await page.getByRole('button', { name: 'Live-added helper', exact: true }).focus();
+    await page.keyboard.press('Tab');
+    assert.equal(await page.getByRole('button', { name: 'Live-added helper', exact: true }).evaluate(element => element === document.activeElement), true, 'Tab reaches the restored live-added helper');
     await page.getByRole('tooltip').filter({ hasText: 'Live-added background help' }).waitFor();
     assert.equal(await liveHelp.evaluate(element => !!element.closest('[inert], [aria-hidden="true"]')), false, 'new background portal regains its original accessibility on close');
     assert.deepEqual(await page.locator('#already-inert-background').evaluate(element => ({ inert: element instanceof HTMLElement && element.inert, hidden: element.getAttribute('aria-hidden') })), { inert: true, hidden: 'false' }, 'cleanup restores original attributes, not generic accessibility defaults');
