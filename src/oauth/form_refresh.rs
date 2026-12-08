@@ -14,15 +14,7 @@ struct TokenResponse {
     expires_in: i64,
 }
 
-pub(super) async fn refresh(
-    http: &dyn crate::http_settings::HttpClientSource,
-    credential: &UpstreamCredential,
-    recipe: &ManagedOAuthRefreshRecipe,
-    allow_test_loopback: bool,
-    endpoint: &str,
-    request_guard: &dyn OAuthRefreshRequestGuard,
-) -> Result<UpstreamCredential, AppError> {
-    recipe.validate()?;
+pub(super) fn codex_refresh_token(credential: &UpstreamCredential) -> Result<&str, AppError> {
     let UpstreamCredential::OAuth {
         refresh_token: Some(refresh_token),
         adapter_state,
@@ -36,6 +28,19 @@ pub(super) async fn refresh(
     super::managed::required_secret(refresh_token, "OpenAI Codex")
         .map_err(|_| AppError::BadRequest("OpenAI Codex OAuth credential is invalid".into()))?;
     super::managed::codex::validate_adapter_state(adapter_state.as_ref())?;
+    Ok(refresh_token)
+}
+
+pub(super) async fn refresh(
+    http: &dyn crate::http_settings::HttpClientSource,
+    credential: &UpstreamCredential,
+    recipe: &ManagedOAuthRefreshRecipe,
+    allow_test_loopback: bool,
+    endpoint: &str,
+    request_guard: &dyn OAuthRefreshRequestGuard,
+) -> Result<UpstreamCredential, AppError> {
+    recipe.validate()?;
+    let refresh_token = codex_refresh_token(credential)?;
 
     let client = network::client_for_codex_oauth_url(
         http,
@@ -94,7 +99,7 @@ pub(super) async fn refresh(
         expires_at: Some(expires_at),
         header: "authorization".to_owned(),
         prefix: "Bearer ".to_owned(),
-        adapter_state: adapter_state.clone(),
+        adapter_state: credential.adapter_state().cloned(),
         proxy_url: credential.proxy().map(|(url, _)| url.to_owned()),
         proxy_network_scope: credential.proxy().map(|(_, scope)| scope),
     })

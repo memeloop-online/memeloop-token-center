@@ -24,7 +24,7 @@ pub enum RefreshTokenEncoding {
 }
 
 /// Stored only inside the existing encrypted, generation-bound credential.
-/// There is deliberately no API that attaches a package to a live account.
+/// Only the authorized account control path can attach or replace this binding.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RefreshRecipeBinding {
@@ -89,6 +89,55 @@ pub(crate) fn binding(
                 .map_err(|_| AppError::Conflict("invalid OAuth refresh package binding".into()))
         })
         .transpose()
+}
+
+/// Prepare a replacement of the existing native credential, with only its
+/// host-managed binding changed. Resolve against the same pinned catalog the
+/// refresh executor uses; a signed plan must match this account's lifecycle.
+pub(crate) fn with_verified_codex_binding(
+    catalog: &crate::provider::ProviderCatalog,
+    lifecycle_driver: &str,
+    stored_refresh_url: &str,
+    credential: &crate::provider::UpstreamCredential,
+    selected: &RefreshRecipeBinding,
+) -> Result<Option<crate::provider::UpstreamCredential>, AppError> {
+    use crate::provider::UpstreamCredential;
+
+    super::form_refresh::codex_refresh_token(credential)?;
+    let previous = binding(credential.adapter_state())?;
+    if previous
+        .as_ref()
+        .is_some_and(|pin| pin.account_id != selected.account_id)
+    {
+        return Err(AppError::Conflict(
+            "OAuth refresh package account does not match".into(),
+        ));
+    }
+    let mut replacement = credential.clone();
+    let UpstreamCredential::OAuth {
+        adapter_state: Some(serde_json::Value::Object(state)),
+        ..
+    } = &mut replacement
+    else {
+        return Err(AppError::BadRequest(
+            "OpenAI Codex OAuth credential is invalid".into(),
+        ));
+    };
+    state.insert(
+        "refresh_binding".into(),
+        serde_json::to_value(selected)
+            .map_err(|_| AppError::internal("encode_oauth_refresh_recipe_binding"))?,
+    );
+    super::adapter::resolve_bound_refresh_for_credential(
+        catalog,
+        lifecycle_driver,
+        stored_refresh_url,
+        &replacement,
+        selected.account_id,
+        super::codex_device::PROVIDER_DRIVER,
+    )?
+    .ok_or_else(|| AppError::Conflict("OAuth refresh package binding is unavailable".into()))?;
+    Ok((previous.as_ref() != Some(selected)).then_some(replacement))
 }
 
 pub(crate) fn reject_supplied_codex_binding(
