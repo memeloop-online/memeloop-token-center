@@ -349,7 +349,15 @@ struct MeteredRequestUsage<'a> {
 }
 
 #[derive(Default)]
+enum TerminalStatsGate {
+    #[default]
+    Acquire,
+    AlreadyHeld,
+}
+
+#[derive(Default)]
 struct TerminalMetadata {
+    stats_gate: TerminalStatsGate,
     started_marker: bool,
     cause: Option<crate::model::RequestTerminalCause>,
     cache_coverage: Option<crate::model::CacheUsageCoverage>,
@@ -2313,6 +2321,13 @@ impl Database {
                     billing_unit: &reservation.billing_unit,
                 }),
             TerminalMetadata {
+                // The non-deferred transaction joined the writer cohort before
+                // taking its private request and financial locks above.
+                stats_gate: if defer_projection {
+                    TerminalStatsGate::Acquire
+                } else {
+                    TerminalStatsGate::AlreadyHeld
+                },
                 started_marker: !self.legacy163_mode()?,
                 cause: input.terminal_cause,
                 cache_coverage: usage.cache_coverage.filter(|coverage| {
@@ -2930,6 +2945,7 @@ pub(super) async fn record_early_terminal_in_transaction(
         Some(crate::model::RequestUsageBasis::NotObserved),
         None,
         TerminalMetadata {
+            stats_gate: TerminalStatsGate::Acquire,
             started_marker: false,
             cause: Some(crate::model::RequestTerminalCause::GatewayPreAdmission),
             cache_coverage: None,
@@ -2948,11 +2964,12 @@ async fn record_request_finished_with_basis_and_metering_in_transaction(
     metadata: TerminalMetadata,
 ) -> Result<bool, AppError> {
     let TerminalMetadata {
+        stats_gate,
         started_marker,
         cause: terminal_cause,
         cache_coverage,
     } = metadata;
-    if project_aggregates.is_some() {
+    if project_aggregates.is_some() && matches!(stats_gate, TerminalStatsGate::Acquire) {
         lock_request_stats_projection_writer_in_transaction(tx).await?;
     }
     let request_id = request.request_id.to_string();

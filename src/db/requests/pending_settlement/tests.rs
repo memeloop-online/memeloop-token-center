@@ -370,7 +370,19 @@ async fn receipt_authority_rejects_foreign_contract_and_invalid_or_unobserved_us
         Err(AppError::Conflict(_))
     ));
     f.assert_pending().await;
-    let ack = f.finish(&claim, Uuid::now_v7()).await.unwrap();
+    let ack = crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST
+        .scope(std::cell::Cell::new(0), async {
+            let ack = f.finish(&claim, Uuid::now_v7()).await.unwrap();
+            crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
+                assert_eq!(
+                    count.get(),
+                    1,
+                    "terminal must reuse its existing stats gate"
+                );
+            });
+            ack
+        })
+        .await;
     assert_eq!(ack.cost_micros, 12);
     f.assert_applied_once(12).await;
     f.close().await;
