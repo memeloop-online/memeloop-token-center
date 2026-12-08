@@ -92,8 +92,6 @@ impl Database {
         request: Uuid,
         publication: &crate::archive::SemanticPublication,
     ) -> Result<bool, AppError> {
-        new_snapshot["historical_retirement_ack_v1"]["old_attempts"] = serde_json::to_value(&holds)
-            .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
         let mut tx = self.begin_write_transaction().await?;
         let row = sqlx::query("SELECT semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id=$1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner,lease_owner)=$2")
             .bind(request.to_string()).bind(owner.to_string()).fetch_optional(&mut *tx).await?;
@@ -312,6 +310,8 @@ impl Database {
             }
         }
         new_snapshot["historical_retirement_ack_v1"] = serde_json::to_value(readback)
+            .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
+        new_snapshot["historical_retirement_ack_v1"]["old_attempts"] = serde_json::to_value(&holds)
             .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
         let mut tx = self.begin_write_transaction().await?;
         let outbox = sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2 AND tenant_id=$3 AND key_id=$4 AND semantic_snapshot_json=$5 AND projected_at IS NOT NULL AND statistics_outcome='session_body' AND lease_owner='semantic-raw-retire-v1'")
