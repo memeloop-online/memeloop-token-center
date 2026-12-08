@@ -12,7 +12,7 @@ export function DetailTooltip({ children, content }: {
 }) {
   const [visible, setVisible] = useState(false);
   return <Tooltip content={{ children: content, style: { maxWidth: 'min(240px, calc(100vw - 16px))', overflowWrap: 'anywhere' } }}
-    positioning={{ overflowBoundary: 'window', flipBoundary: 'window', overflowBoundaryPadding: 8, autoSize: 'width' }}
+    positioning={{ strategy: 'fixed', overflowBoundary: 'window', flipBoundary: 'window', overflowBoundaryPadding: 8, autoSize: 'width' }}
     relationship="description" withArrow
     visible={visible} onVisibleChange={(_, data) => setVisible(data.visible)}>
     {cloneElement(children, {

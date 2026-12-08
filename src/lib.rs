@@ -269,14 +269,19 @@ impl AppState {
             Database::connect_for_conversation_projector(
                 &config.database_url,
                 config.database_max_connections,
+                config.database_aux_pool_max_connections,
             )
             .await
         } else {
-            Database::connect_with_max(&config.database_url, config.database_max_connections).await
+            Database::connect_with_max_and_auxiliary(
+                &config.database_url,
+                config.database_max_connections,
+                config.database_aux_pool_max_connections,
+            )
+            .await
         }
         .map_err(|error| InitializationError::Database(error.into()))?
-        .with_terminal_projection_enabled(config.terminal_projection_enabled)
-        .with_auxiliary_pool_max_connections(config.database_aux_pool_max_connections);
+        .with_terminal_projection_enabled(config.terminal_projection_enabled);
         let roles = match runtime_role {
             Some(config::RuntimeRole::Gateway) => vec![db::capability::CapabilityRole::Gateway],
             Some(config::RuntimeRole::Control) => vec![db::capability::CapabilityRole::Control],

@@ -69,6 +69,18 @@ test('history credentials follow deployed roles without generic or admin fallbac
   for (const field of ['existingSecret', 'userKey', 'passwordKey']) assert.throws(() => render([...readerOnly, '--set', `history.reader.${field}=`]));
 });
 
+test('keyless Helm mode requires host policy without a signing-key Secret', () => {
+  const flags = ['template', 'plugin-keyless', chart,
+    '--set', 'plugins.runtimeInventory.enabled=true',
+    '--set', 'plugins.runtimeInventory.existingClaim=reviewed-rwx',
+    '--set', 'plugins.runtimeInventory.installationEnabled=true',
+    '--set', 'plugins.runtimeInventory.policyConfigMap=reviewed-policy'];
+  const keyless = run(helm, [...flags, '--set', 'plugins.runtimeInventory.signaturePolicy=cosign-keyless']);
+  assert.match(keyless, /plugin-runtime-policy/);
+  assert.doesNotMatch(keyless, /plugin-runtime-trust/);
+  assert.throws(() => run(helm, flags), 'default public-key mode must still require its Secret');
+});
+
 test('dedicated RustFS is isolated and archive routing requires explicit cutover', () => {
   const render = (flags: string[] = []): any[] => parseAllDocuments(run(helm, ['template', 'rustfs-test', chart, '--namespace', 'token-center', ...flags])).map(document => document.toJSON()).filter(Boolean);
   const flags = ['--values', join(chart, 'values-rustfs-test.yaml')];

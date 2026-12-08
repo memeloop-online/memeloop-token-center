@@ -38,7 +38,7 @@ test('release contains only runtime images and no retired migration delivery sur
 
   const workflow = read('.github/workflows/ci.yml');
   const manualRelease = parse(read('.github/workflows/manual-release.yml')) as Workflow;
-  const browserSteps = (parse(workflow) as Workflow).jobs?.web?.steps ?? [];
+  const browserSteps = (parse(workflow) as Workflow).jobs?.['web-e2e']?.steps ?? [];
   const cucumber = browserSteps.find((step) => step.run === 'npm run test:e2e');
   assert.equal(cucumber?.env?.MTC_E2E_BINARY, '${{ github.workspace }}/target/debug/memeloop-token-center');
   contains('web/e2e/server.mjs', "'--features', 'experimental-plugin-revisions'");
@@ -105,7 +105,7 @@ test('release contains only runtime images and no retired migration delivery sur
   const memoryBinary = parsed.jobs?.['memory-binary'];
   const releaseInputAssembly = parsed.jobs?.['release-input-assembly'];
   const rust = parsed.jobs?.rust;
-  const web = parsed.jobs?.web;
+  const web = parsed.jobs?.['web-e2e'];
   const migration = parsed.jobs?.['migration-smoke'];
   const verifier = parsed.jobs?.['verify-ghcr-release'];
   const hasRuntimeFeature = (command: string): boolean => {
@@ -247,7 +247,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   assert.equal(workflow.on?.workflow_dispatch, null, 'dispatch must offer no gate-bypass inputs');
   const jobs = workflow.jobs ?? {};
   const outputs = { rust: 'true', web: 'true', migration: 'true', memory: 'true', plugin_installer: 'true', is_version_tag: 'false' };
-  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web', 'rust', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
+  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web', 'rust', 'signed-host-contracts', 'signed-release-http', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };
   const steps = { 'memory-scope': { outputs: { memory: 'true' } } };
@@ -282,7 +282,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   needs['publish-ghcr']!.result = 'skipped';
   assert.equal(admits(jobs['verify-ghcr-release']?.if), false);
   needs['publish-ghcr']!.result = 'success';
-  for (const name of ['web', 'rust', 'rust-suite', 'migration-smoke', 'release-input-assembly']) {
+  for (const name of ['web', 'rust', 'signed-host-contracts', 'signed-release-http', 'rust-suite', 'migration-smoke', 'release-input-assembly']) {
     assert.equal(admits(jobs[name]?.if), true, `${name} must execute on dispatch`);
   }
   assert.equal(jobs['memory-binary']?.if, undefined, 'memory scope must run independently on dispatch');

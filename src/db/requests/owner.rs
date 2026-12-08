@@ -99,7 +99,7 @@ impl Database {
             .fetch_optional(&self.pool).await?.is_some())
     }
 
-    fn request_owner_clock_sql(&self) -> &'static str {
+    pub(super) fn request_owner_clock_sql(&self) -> &'static str {
         match self.backend {
             DatabaseBackend::PostgreSql => {
                 "CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)"

@@ -1,4 +1,4 @@
-//! Real CI-built guest, persisted read-only quota evidence and mock-only upstreams.
+//! Real prebuilt guest, persisted read-only quota evidence and mock-only upstreams.
 use super::*;
 use crate::{
     db::{
@@ -36,7 +36,7 @@ fn quota_plugin(fixture: &ResilientRouteFixture) -> PluginRuntime {
 }
 
 #[tokio::test]
-#[ignore = "requires MTC_SOONEST_RESET_PACKAGE built in CI"]
+#[ignore = "requires MTC_SOONEST_RESET_PACKAGE supplied to CI"]
 async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_health() {
     let native = MockServer::start().await;
     let preferred = MockServer::start().await;
@@ -362,12 +362,18 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
 }
 
 #[tokio::test]
-#[ignore = "requires MTC_SOONEST_RESET_PACKAGE with remaining_balance built in CI"]
+#[ignore = "requires MTC_SOONEST_RESET_PACKAGE with remaining_balance supplied to CI"]
 async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
-    let _ = tracing_subscriber::fmt()
-        .with_test_writer()
-        .with_max_level(tracing::Level::INFO)
-        .try_init();
+    remaining_quota_contract(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MTC_SOONEST_RESET_PACKAGE with remaining_balance supplied to CI"]
+async fn remaining_quota_release_gateway_over_http() {
+    remaining_quota_contract(true).await;
+}
+
+async fn remaining_quota_contract(release_http: bool) {
     let high = MockServer::start().await;
     let low = MockServer::start().await;
     for (name, upstream) in [("high", &high), ("low", &low)] {
@@ -431,12 +437,146 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
         sqlx::query("INSERT INTO upstream_quota_observations (upstream_account_id,tenant_id,credential_generation,config_revision,observation_json,valid_until) VALUES ($1,$2,$3,$4,$5,$6)")
             .bind(account).bind(group.tenant_id.to_string()).bind(generation).bind(revision).bind(observation.to_string()).bind(now+300_000).execute(&pool).await.unwrap();
     }
-    fixture.state.plugins = quota_plugin(&fixture);
+    if !release_http {
+        fixture.state.plugins = quota_plugin(&fixture);
+    }
+    // Gateway roles intentionally reject bootstrap credentials. Use a normal
+    // persisted identity with only the existing metrics:read scope for probes.
+    let metrics_token = if release_http {
+        Some(
+            fixture
+                .state
+                .db
+                .create_service_token(
+                    crate::db::CreateServiceTokenInput {
+                        name: "release-http-overlap-probe".into(),
+                        scopes: vec!["metrics:read".into()],
+                        tenant_external_id: None,
+                    },
+                    fixture.state.config.key_pepper.as_bytes(),
+                )
+                .await
+                .unwrap()
+                .token,
+        )
+    } else {
+        None
+    };
+    let mut release = if release_http {
+        Some({
+            let temporary_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = temporary_listener.local_addr().unwrap();
+            drop(temporary_listener);
+            let plugin_path =
+                std::path::PathBuf::from(std::env::var_os("MTC_SOONEST_RESET_PACKAGE").unwrap());
+            let catalog = MockServer::start().await;
+            let upstream_catalog = format!("{}/catalog", catalog.uri());
+            let mut gateway = tokio::process::Command::new(
+                std::env::var_os("MTC_RELEASE_GATEWAY_BINARY").unwrap(),
+            )
+            .args(["serve", "--role", "gateway"])
+            .env("MTC_LISTEN", address.to_string())
+            .env("MTC_DATABASE_URL", &fixture.database_url)
+            .env("MTC_DATABASE_MAX_CONNECTIONS", "8")
+            .env("MTC_KEY_PEPPER", &fixture.state.config.key_pepper)
+            .env(
+                "MTC_SERVICE_TOKEN",
+                "diagnostic-synthetic-service-token-not-a-credential",
+            )
+            .env("MTC_ARCHIVE_BACKEND", "filesystem")
+            .env(
+                "MTC_ARCHIVE_PATH",
+                fixture._directory.path().join("archive"),
+            )
+            .env(
+                "MTC_RESPONSES_REQUEST_SPOOL_PATH",
+                fixture._directory.path().join("request-spool"),
+            )
+            .env("MTC_PLUGIN_DIR", plugin_path.parent().unwrap())
+            .env("MTC_ALLOW_OAUTH_LOOPBACK", "true")
+            .env("MTC_PRICING_MODELS_DEV_URL", &upstream_catalog)
+            .env("MTC_PRICING_LITELLM_URL", &upstream_catalog)
+            .env("MTC_PRICING_OPENROUTER_URL", &upstream_catalog)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start optimized gateway");
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let startup = format!("http://{address}/startupz");
+            let chat = format!("http://{address}/v1/chat/completions");
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    assert!(
+                        gateway.try_wait().unwrap().is_none(),
+                        "gateway exited at startup"
+                    );
+                    if client
+                        .get(&startup)
+                        .send()
+                        .await
+                        .is_ok_and(|reply| reply.status().is_success())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("optimized gateway did not start");
+            (gateway, client, chat)
+        })
+    } else {
+        None
+    };
+    let request_ids = std::sync::Mutex::new(Vec::<String>::new());
+    let send = |session: &'static str| {
+        let (release, fixture, request_ids) = (&release, &fixture, &request_ids);
+        async move {
+            let response = if let Some((_, client, chat)) = release {
+                let response = client.post(chat.as_str()).bearer_auth(&fixture.key)
+                .header("x-mtc-conversation-id", session)
+                .json(&json!({"model":fixture.model,"messages":[{"role":"user","content":"probe"}],"stream":false}))
+                .send().await.expect("release gateway loopback HTTP response");
+                let status = response.status();
+                let headers = response.headers().clone();
+                let bytes = response.bytes().await.unwrap();
+                let mut response = axum::response::Response::builder()
+                    .status(status)
+                    .body(Body::from(bytes))
+                    .unwrap();
+                *response.headers_mut() = headers;
+                response
+            } else {
+                send_resilient_chat(fixture, Some(session), false).await
+            };
+            let status = response.status();
+            let id = response
+                .headers()
+                .get(REQUEST_ID_HEADER)
+                .expect("server request identity")
+                .to_str()
+                .unwrap()
+                .to_owned();
+            Uuid::parse_str(&id).unwrap();
+            request_ids.lock().unwrap().push(id);
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            axum::response::Response::builder()
+                .status(status)
+                .body(Body::from(body))
+                .unwrap()
+        }
+    };
     for _ in 0..4 {
-        let response = send_resilient_chat(&fixture, Some("one-shared-session"), false).await;
+        let response = send("one-shared-session").await;
         let status = response.status();
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["id"],
+            "high"
+        );
         let reserved: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM group_allocation_reservations WHERE tenant_id=$1",
         )
@@ -461,17 +601,25 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
         high_count, 4,
         "the initially larger remaining quota receives the first session"
     );
+    eprintln!("release-http stage=initial-affinity high={high_count} low={low_count}");
     let hour = unix_millis() / 3_600_000;
     for (account, requests) in [(fixture.accounts[0], 90_i64), (fixture.accounts[1], 10_i64)] {
         sqlx::query("INSERT INTO group_allocation_usage(tenant_id,account_id,hour_bucket,requests,tokens) VALUES($1,$2,$3,$4,$5) ON CONFLICT(tenant_id,account_id,hour_bucket) DO UPDATE SET requests=excluded.requests,tokens=excluded.tokens")
             .bind(group.tenant_id.to_string()).bind(account.to_string()).bind(hour).bind(requests).bind(requests*1000).execute(&pool).await.unwrap();
     }
     // New sessions correct historical load while the established conversation keeps its account.
-    for session in ["new-session-after-long-conversation", "one-shared-session"] {
-        let response = send_resilient_chat(&fixture, Some(session), false).await;
+    for (session, expected) in [
+        ("new-session-after-long-conversation", "low"),
+        ("one-shared-session", "high"),
+    ] {
+        let response = send(session).await;
         let status = response.status();
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["id"],
+            expected
+        );
     }
     assert_eq!(high.received_requests().await.unwrap().len(), 5);
     assert_eq!(
@@ -489,11 +637,12 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
         bindings, 2,
         "both choices committed through the allocation path"
     );
+    eprintln!("release-http stage=historical-correction high=5 low=1 bindings={bindings}");
     sqlx::query("UPDATE upstream_quota_observations SET valid_until=0")
         .execute(&pool)
         .await
         .unwrap();
-    let response = send_resilient_chat(&fixture, Some("one-shared-session"), false).await;
+    let response = send("one-shared-session").await;
     let status = response.status();
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(status, StatusCode::OK);
@@ -513,14 +662,39 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
     )
     .await
     .unwrap();
+    let active_before = if let Some((_, client, chat)) = &release {
+        Some(release_active_requests(client, chat, metrics_token.as_deref().unwrap()).await)
+    } else {
+        None
+    };
+    let dispatch_before = high.received_requests().await.unwrap().len()
+        + low.received_requests().await.unwrap().len();
     let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let (response, ()) = tokio::join!(
-        send_resilient_chat(&fixture, Some("one-shared-session"), false),
-        async {
+    let (response, ()) = tokio::join!(send("one-shared-session"), async {
+        if let Some((_, client, chat)) = &release {
+            let overlap = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let active = release_active_requests(client, chat, metrics_token.as_deref().unwrap()).await;
+                    let dispatch = high.received_requests().await.unwrap().len()
+                        + low.received_requests().await.unwrap().len();
+                    if active > active_before.unwrap() || dispatch == dispatch_before + 1 {
+                        eprintln!("release-http stage=sqlite-overlap writer=held server_active={active} baseline={} dispatch={dispatch} previous_dispatch={dispatch_before}", active_before.unwrap());
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            // Release before asserting timeout so a failed observation cannot
+            // strand the SQLite writer or turn a lock probe into a deadlock.
+            writer.rollback().await.unwrap();
+            overlap.expect(
+                "server handler or exact eighth dispatch must overlap the held SQLite writer",
+            );
+        } else {
             tokio::time::sleep(Duration::from_millis(75)).await;
             writer.rollback().await.unwrap();
-        },
-    );
+        }
+    });
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(
@@ -536,8 +710,8 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
     .unwrap();
     sqlx::query("CREATE TRIGGER allocation_count_failure BEFORE INSERT ON group_allocation_reservations BEGIN SELECT RAISE(ABORT,'allocation_count_failure'); END").execute(&pool).await.unwrap();
     let (existing, new_session) = tokio::join!(
-        send_resilient_chat(&fixture, Some("one-shared-session"), false),
-        send_resilient_chat(&fixture, Some("new-session-during-counter-failure"), false),
+        send("one-shared-session"),
+        send("new-session-during-counter-failure"),
     );
     assert_eq!(existing.status(), StatusCode::OK);
     assert_eq!(new_session.status(), StatusCode::OK);
@@ -587,11 +761,14 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
         requests, 10,
         "completed history counts each request once after reconciliation"
     );
+    eprintln!(
+        "release-http stage=counter-failure-reconciled pending={pending} requests={requests}"
+    );
     sqlx::query("DROP TABLE group_allocation_sessions")
         .execute(&pool)
         .await
         .unwrap();
-    let response = send_resilient_chat(&fixture, Some("one-shared-session"), false).await;
+    let response = send("one-shared-session").await;
     assert_eq!(response.status(), StatusCode::OK);
     let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(
@@ -632,8 +809,18 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
     })
     .await
     .unwrap();
-    let financial=sqlx::query("SELECT q.status_code,(SELECT COUNT(*) FROM ledger_entries l WHERE l.source=q.reservation_id) AS ledgers,(SELECT COUNT(*) FROM request_stats_facts f WHERE f.request_id=q.id) AS facts,(SELECT COUNT(*) FROM session_routing_terminals s WHERE s.request_id=q.id) AS terminals FROM request_records q WHERE key_id=$1")
+    let financial=sqlx::query("SELECT q.id,q.status_code,(SELECT COUNT(*) FROM ledger_entries l WHERE l.source=q.reservation_id) AS ledgers,(SELECT COUNT(*) FROM request_stats_facts f WHERE f.request_id=q.id) AS facts,(SELECT COUNT(*) FROM session_routing_terminals s WHERE s.request_id=q.id) AS terminals FROM request_records q WHERE key_id=$1")
         .bind(fixture.key_id.to_string()).fetch_all(&pool).await.unwrap();
+    let ids = request_ids.into_inner().unwrap();
+    assert_eq!(ids.len(), 11);
+    let expected_ids: std::collections::BTreeSet<_> = ids.into_iter().collect();
+    assert_eq!(expected_ids.len(), 11);
+    let actual_ids: std::collections::BTreeSet<String> =
+        financial.iter().map(|row| row.get("id")).collect();
+    assert_eq!(
+        actual_ids, expected_ids,
+        "every terminal belongs to this HTTP run"
+    );
     assert_eq!(financial.len(), 11);
     for row in financial {
         assert_eq!(row.get::<i64, _>("status_code"), 200);
@@ -641,5 +828,25 @@ async fn remaining_quota_real_gateway_keeps_one_session_on_one_account() {
         assert_eq!(row.get::<i64, _>("facts"), 1);
         assert_eq!(row.get::<i64, _>("terminals"), 1);
     }
+    eprintln!(
+        "release-http evidence: request_ids={expected_ids:?}; dispatch=11; unique_ledger=11; unique_stats=11; unique_routing_terminal=11"
+    );
+    if let Some((gateway, _, _)) = release.as_mut() {
+        assert!(gateway.try_wait().unwrap().is_none());
+        gateway.kill().await.unwrap();
+    }
     pool.close().await;
+}
+
+async fn release_active_requests(client: &reqwest::Client, chat: &str, token: &str) -> i64 {
+    let url = chat.replace("/v1/chat/completions", "/metrics");
+    let response = client.get(url).bearer_auth(token).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let metrics = response.text().await.unwrap();
+    metrics
+        .lines()
+        .find_map(|line| line.strip_prefix("memeloop_token_center_http_active_requests "))
+        .expect("server active handler gauge")
+        .parse()
+        .unwrap()
 }
