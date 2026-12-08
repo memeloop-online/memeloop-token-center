@@ -146,6 +146,9 @@ pub(super) async fn take(
         }
         let prepared: PreparedEventCapture = serde_json::from_value(frozen)
             .map_err(|_| AppError::storage("started_duty_envelope"))?;
+        // Native preparation is frozen, but the off-mode fence must still be
+        // acquired before any caller owns the global event cursor.
+        prepared.lock_publication_mode(tx).await?;
         Some(prepared)
     };
     sqlx::query("DELETE FROM request_started_event_duties WHERE request_id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4")

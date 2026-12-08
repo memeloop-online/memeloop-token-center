@@ -367,6 +367,17 @@ impl FrozenGenerationEvents {
 }
 
 impl PreparedEventCapture {
+    /// Fence a frozen off-mode draft before its caller takes the global cursor.
+    pub(crate) async fn lock_publication_mode(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+    ) -> Result<(), AppError> {
+        if self.capture.is_none() && locked_capture_mode(tx).await? != "off" {
+            return Err(AppError::storage("history_event_capture_mode_changed"));
+        }
+        Ok(())
+    }
+
     pub async fn publish(
         tx: &mut Transaction<'_, Any>,
         prepared: Option<Self>,
