@@ -291,7 +291,7 @@ async fn postgres_operator_grant_upgrade_preserves_worker_171_compatibility() {
             .unwrap()
             .unwrap()
             .track,
-        SchemaTrack::Linear171
+        SchemaTrack::StartedDuty { generation: 171 }
     );
     assert_eq!(
         db.verify_startup_capabilities(CapabilityRole::Worker)
