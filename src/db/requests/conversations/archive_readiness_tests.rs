@@ -1492,7 +1492,57 @@ async fn source_contract(database_url: String) {
             .verify_startup_capabilities(crate::db::capability::CapabilityRole::Worker)
             .await
             .unwrap();
-        fixture.assert_completed(true).await;
+        let owner = fixture.claim().await;
+        if protocol == "openai" {
+            let qualified = format!(
+                "{}{}/{}",
+                crate::archive_staging::LEGACY_STAGING_PREFIX,
+                "a".repeat(64),
+                locator
+            );
+            assert_eq!(
+                crate::gateway_body::request_spool::source_request_id(&qualified),
+                Some(fixture.request_id),
+                "the qualified key must be valid and match the same request",
+            );
+            let object = fixture
+                .state
+                .archive
+                .put_tenant_content(fixture.identity.tenant_id, original.clone())
+                .await
+                .unwrap();
+            let set_pointer = |locator: String| {
+                sqlx::query("UPDATE request_records SET request_object=$2 WHERE id=$1")
+                    .bind(fixture.request_id.to_string())
+                    .bind(locator)
+                    .execute(&fixture.state.db.pool)
+            };
+            set_pointer(qualified.clone()).await.unwrap();
+            assert!(
+                !fixture
+                    .state
+                    .db
+                    .bind_raw_capture_for_projection(
+                        fixture.identity.tenant_id,
+                        fixture.request_id,
+                        "request",
+                        &object,
+                        owner,
+                    )
+                    .await
+                    .unwrap(),
+                "a qualified source without an attempt is rejected before resolving its backend",
+            );
+            let retained: String =
+                sqlx::query_scalar("SELECT request_object FROM request_records WHERE id=$1")
+                    .bind(fixture.request_id.to_string())
+                    .fetch_one(&fixture.state.db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(retained, qualified);
+            set_pointer(locator.clone()).await.unwrap();
+        }
+        fixture.assert_completed_by(owner, true).await;
         let retained: String =
             sqlx::query_scalar("SELECT request_object FROM request_records WHERE id=$1")
                 .bind(fixture.request_id.to_string())
