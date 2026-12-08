@@ -685,10 +685,17 @@ pub(in crate::api) async fn update_upstream(
     if driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
         && let Some(config) = config.as_object_mut()
     {
+        // Authorize against the same revision the database will compare and
+        // swap, including when the caller omits the host-managed binding.
+        if current.updated_at != body.expected_updated_at {
+            return Err(AppError::Conflict(
+                "reload the upstream provider before saving it again".into(),
+            ));
+        }
         let key = crate::plugin::provider_forward::CONFIG_KEY;
         let previous = current.config.get(key);
         if let Some(requested) = config.get(key) {
-            if previous != Some(requested) {
+            if previous != (!requested.is_null()).then_some(requested) {
                 require_global_service(&service)?;
             }
             if requested.is_null() {
@@ -703,8 +710,16 @@ pub(in crate::api) async fn update_upstream(
         state.providers.bound_forward_plan(&driver, &config)?;
     }
     validate_upstream_destination(&driver, &config, &service, &state).await?;
-    let should_sync_models = driver != crate::oauth::codex_device::PROVIDER_DRIVER
-        || codex_model_sync_config(&current.config) != codex_model_sync_config(&config);
+    let model_sync_irrelevant_field = match driver.as_str() {
+        crate::oauth::codex_device::PROVIDER_DRIVER => Some("transport_policy"),
+        crate::oauth::managed::kimi::PROVIDER_DRIVER => {
+            Some(crate::plugin::provider_forward::CONFIG_KEY)
+        }
+        _ => None,
+    };
+    let should_sync_models = model_sync_irrelevant_field.is_none_or(|field| {
+        config_without_field(&current.config, field) != config_without_field(&config, field)
+    });
     let policy_change = if driver == crate::oauth::codex_device::PROVIDER_DRIVER
         && current.config.get("transport_policy") != config.get("transport_policy")
     {
@@ -778,10 +793,10 @@ pub(in crate::api) async fn update_upstream(
     Ok(Json(super::config_secrets::public_account(&state, account)?).into_response())
 }
 
-fn codex_model_sync_config(config: &Value) -> Value {
+fn config_without_field(config: &Value, field: &str) -> Value {
     let mut config = config.clone();
     if let Some(config) = config.as_object_mut() {
-        config.remove("transport_policy");
+        config.remove(field);
     }
     config
 }

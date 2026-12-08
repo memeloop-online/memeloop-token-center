@@ -35,7 +35,7 @@ use tower_http::{
 };
 use uuid::Uuid;
 
-mod anthropic;
+pub(crate) mod anthropic;
 mod api_schema;
 mod audio;
 mod auth;

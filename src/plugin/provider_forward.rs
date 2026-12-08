@@ -50,6 +50,7 @@ pub(crate) struct ProviderForwardPlan {
     decision: ForwardDecision,
     path: ForwardPath,
     headers: HeaderMap,
+    account_identity_header: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -79,10 +80,37 @@ impl ProviderForwardContribution {
         for (name, value) in &self.headers {
             let name =
                 HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid_contribution())?;
-            if headers.contains_key(&name)
-                || super::forbidden_plugin_transport_header(name.as_str())
+            if headers.contains_key(&name) {
+                return Err(invalid_contribution());
+            }
+            headers.insert(
+                name,
+                HeaderValue::from_str(value).map_err(|_| invalid_contribution())?,
+            );
+        }
+        let plan = ProviderForwardPlan {
+            method: self.method,
+            decision: self.decision,
+            path: self.path,
+            headers,
+            account_identity_header: (self.provider_id
+                == crate::oauth::managed::kimi::PROVIDER_DRIVER)
+                .then_some(crate::oauth::managed::kimi::DEVICE_ID_HEADER),
+        };
+        plan.validate_header_ownership()?;
+        Ok(plan)
+    }
+}
+
+impl ProviderForwardPlan {
+    fn validate_header_ownership(&self) -> Result<(), AppError> {
+        if self.headers.keys().any(|name| {
+            let name = name.as_str();
+            self.account_identity_header == Some(name)
+                || super::forbidden_plugin_transport_header(name)
+                || crate::api::anthropic::owns_request_header(name)
                 || matches!(
-                    name.as_str(),
+                    name,
                     "accept"
                         | "accept-encoding"
                         | "content-type"
@@ -93,24 +121,12 @@ impl ProviderForwardContribution {
                         | "api-key"
                         | "x-auth-token"
                 )
-            {
-                return Err(invalid_contribution());
-            }
-            headers.insert(
-                name,
-                HeaderValue::from_str(value).map_err(|_| invalid_contribution())?,
-            );
+        }) {
+            return Err(invalid_contribution());
         }
-        Ok(ProviderForwardPlan {
-            method: self.method,
-            decision: self.decision,
-            path: self.path,
-            headers,
-        })
+        Ok(())
     }
-}
 
-impl ProviderForwardPlan {
     pub(crate) fn prepare(
         &self,
         request: ForwardRequestMetadata,
@@ -120,6 +136,7 @@ impl ProviderForwardPlan {
                 "provider forwarding method no longer matches".into(),
             ));
         }
+        self.validate_header_ownership()?;
         match (self.decision, self.path) {
             (ForwardDecision::Forward, ForwardPath::Host) => Ok(ForwardRequest {
                 path: request.path,

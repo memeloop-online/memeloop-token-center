@@ -183,20 +183,9 @@ pub(crate) fn apply_headers(
     )?))
 }
 
-pub(crate) fn apply_forward_headers(
-    request: reqwest::RequestBuilder,
-    headers: &reqwest::header::HeaderMap,
-    credential: &UpstreamCredential,
-) -> Result<reqwest::RequestBuilder, AppError> {
-    if headers.contains_key("x-msh-device-id") {
-        return Err(AppError::Conflict(
-            "provider forwarding headers overlap host account identity".into(),
-        ));
-    }
-    apply_account_device_header(request.headers(headers.clone()), credential)
-}
+pub(crate) const DEVICE_ID_HEADER: &str = "x-msh-device-id";
 
-fn apply_account_device_header(
+pub(crate) fn apply_account_device_header(
     request: reqwest::RequestBuilder,
     credential: &UpstreamCredential,
 ) -> Result<reqwest::RequestBuilder, AppError> {
@@ -206,14 +195,14 @@ fn apply_account_device_header(
         .and_then(|v| v["device_id"].as_str())
         .filter(|v| !v.is_empty())
         .unwrap_or("cli-proxy-api-device");
-    Ok(request.header("X-Msh-Device-Id", device))
+    Ok(request.header(DEVICE_ID_HEADER, device))
 }
 
 pub(crate) fn apply_device_headers(
     request: reqwest::RequestBuilder,
     device: &str,
 ) -> reqwest::RequestBuilder {
-    apply_client_headers(request.header("X-Msh-Device-Id", device))
+    apply_client_headers(request.header(DEVICE_ID_HEADER, device))
 }
 
 fn apply_client_headers(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {

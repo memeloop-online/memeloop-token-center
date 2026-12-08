@@ -309,9 +309,8 @@ where
         .apply(request, credential_now)
         .map_err(|_| credential_application_error(&route.route.credential, credential_now))?;
     if let Some(forward) = forward {
-        request = crate::oauth::managed::kimi::apply_forward_headers(
-            request,
-            forward.headers,
+        request = crate::oauth::managed::kimi::apply_account_device_header(
+            request.headers(forward.headers.clone()),
             &route.route.credential,
         )
         .map_err(|_| ProxySendError::Credential)?;
@@ -1099,19 +1098,37 @@ mod tests {
             "id": package_id, "version": "1.0.0", "wit_version": "0.2.0", "wasm": null,
             "contributions": {"provider_forward": {
                 "provider_id": "kimi-oauth", "api_version": "provider-forward-v1", "method": "post",
-                "decision": "forward", "path": "host", "headers": {"x-msh-platform": "signed-forward-fixture"}
+                "decision": "forward", "path": "host", "headers": {
+                    "user-agent": concat!("memeloop-token-center/", env!("CARGO_PKG_VERSION")),
+                    "x-msh-platform": "MemeLoop",
+                    "x-msh-version": env!("CARGO_PKG_VERSION"),
+                    "x-msh-device-name": "memeloop-token-center",
+                    "x-msh-device-model": "Linux",
+                    "x-fixture-signed-forward": "selected"
+                }
             }}
         });
         let manifest_path = root.join("plugin.json");
-        let mut rejected_manifest = manifest.clone();
-        rejected_manifest["contributions"]["provider_forward"]["headers"]["authorization"] =
-            json!("untrusted-fixture-header");
-        std::fs::write(
-            &manifest_path,
-            serde_json::to_vec(&rejected_manifest).unwrap(),
-        )
-        .unwrap();
-        assert!(crate::plugin::validate_plugin_package(&root).is_err());
+        for forbidden in [
+            "authorization",
+            "x-msh-device-id",
+            "anthropic-version",
+            "anthropic-beta",
+            "x-claude-code-client-extension",
+        ] {
+            let mut rejected_manifest = manifest.clone();
+            rejected_manifest["contributions"]["provider_forward"]["headers"][forbidden] =
+                json!("untrusted-fixture-header");
+            std::fs::write(
+                &manifest_path,
+                serde_json::to_vec(&rejected_manifest).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                crate::plugin::validate_plugin_package(&root).is_err(),
+                "accepted host-owned header {forbidden}"
+            );
+        }
         std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         std::fs::write(root.join(".mtc-oci-install.json"), serde_json::to_vec(&json!({
             "format_version": 1, "source": "ghcr.io/example/kimi-forward-fixture", "digest": package_digest, "signature_policy": "cosign-public-key"
@@ -1148,45 +1165,59 @@ mod tests {
             )
             .await
             .unwrap();
-        let state = state
+        let mut state = state
             .with_pinned_application_plugins(authority.request_snapshot().await.unwrap().unwrap());
 
         let upstream = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .and(matches_header("x-msh-platform", "signed-forward-fixture"))
-            .and(matches_header("x-msh-device-id", "fixture-device"))
-            .and(matches_header("authorization", "Bearer fixture-access"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_raw(SSE.to_vec(), "text/event-stream"),
-            )
-            .expect(1)
-            .mount(&upstream)
-            .await;
+        // Exercise the normal control and transport paths without resolving or
+        // contacting a real provider. Only the fixture's endpoint const changes.
+        state.providers.set_config_base_url_for_test(
+            crate::oauth::managed::kimi::PROVIDER_DRIVER,
+            &upstream.uri(),
+        );
+        let (account, credential) = exercise_signed_forward_binding_put(
+            &state,
+            &upstream.uri(),
+            package_id,
+            &package_digest,
+        )
+        .await;
+        let legacy_headers = crate::oauth::managed::kimi::apply_headers(
+            crate::build_http_client().unwrap().post(upstream.uri()),
+            &credential,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        for (supplier_path, response) in [
+            ("/v1/chat/completions", SSE),
+            ("/v1/messages", MESSAGES_SSE),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(supplier_path))
+                .and(matches_header("x-fixture-signed-forward", "selected"))
+                .and(matches_header("x-msh-device-id", "fixture-device"))
+                .and(matches_header("authorization", "Bearer fixture-access"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(response.to_vec(), "text/event-stream"),
+                )
+                .expect(1)
+                .mount(&upstream)
+                .await;
+        }
         let mut route = PreparedProxyRoute {
             request_workspace: None,
             inspect_stream_rejection: false,
             route: ResolvedUpstream {
                 route_id: Uuid::now_v7(),
-                account_id: Uuid::now_v7(),
-                transport_revision: 1,
-                credential_generation: 1,
-                driver: crate::oauth::managed::kimi::PROVIDER_DRIVER.into(),
+                account_id: account.id,
+                transport_revision: account.updated_at,
+                credential_generation: account.credential_generation,
+                driver: account.driver,
                 base_url: upstream.uri(),
-                config: json!({"provider_forward":{"package_id":package_id,"package_digest":format!("sha256:{}", "b".repeat(64))}}),
+                config: account.config,
                 upstream_model: "kimi-fixture".into(),
-                credential: UpstreamCredential::OAuth {
-                    access_token: "fixture-access".into(),
-                    refresh_token: Some("fixture-refresh".into()),
-                    expires_at: None,
-                    header: "authorization".into(),
-                    prefix: "Bearer ".into(),
-                    adapter_state: Some(
-                        json!({"schema":"kimi-oauth-v1","device_id":"fixture-device","scope":"coding","token_type":"Bearer"}),
-                    ),
-                    proxy_url: None,
-                    proxy_network_scope: None,
-                },
+                credential,
             },
             forwarded_body: Bytes::from_static(REQUEST),
             component_input_bytes: 0,
@@ -1200,6 +1231,9 @@ mod tests {
             wrap_compact_as_sse: false,
             responses_anthropic: None,
         };
+        let bound_config = route.route.config.clone();
+        route.route.config["provider_forward"]["package_digest"] =
+            json!(format!("sha256:{}", "b".repeat(64)));
         let result = send_reqwest_proxy_route_with_preparation(
             &state,
             &HeaderMap::new(),
@@ -1208,35 +1242,261 @@ mod tests {
             &route,
             1,
             None,
-            async {
-                panic!("incorrect signed binding reached transport preparation");
-            },
+            async { panic!("incorrect signed binding reached transport preparation") },
         )
         .await;
         assert!(matches!(result, Err(ProxySendError::CandidateUnavailable)));
-        route.route.config["provider_forward"]["package_digest"] = json!(package_digest);
-        let result = send_reqwest_proxy_route_with_preparation(
-            &state,
-            &HeaderMap::new(),
-            Protocol::OpenAiChat,
-            Uuid::now_v7(),
-            &route,
-            1,
-            None,
-            async { Ok(crate::build_http_client().unwrap()) },
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.response.status(), StatusCode::OK);
-        let mut stream = result.response.bytes_stream();
-        let mut body = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            body.extend_from_slice(&chunk.unwrap());
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+
+        route.route.config = bound_config;
+        let mut messages_headers = HeaderMap::new();
+        messages_headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        messages_headers.append("anthropic-beta", HeaderValue::from_static("feature-one"));
+        messages_headers.append("anthropic-beta", HeaderValue::from_static("feature-two"));
+        messages_headers.append(
+            "x-claude-code-client-extension",
+            HeaderValue::from_static("fixture"),
+        );
+        for (protocol, headers, supplier_path, request, response) in [
+            (
+                Protocol::OpenAiChat,
+                HeaderMap::new(),
+                "/v1/chat/completions",
+                REQUEST,
+                SSE,
+            ),
+            (
+                Protocol::AnthropicMessages,
+                messages_headers,
+                "/v1/messages",
+                MESSAGES_REQUEST,
+                MESSAGES_SSE,
+            ),
+        ] {
+            route.upstream_path = supplier_path;
+            route.forwarded_body = Bytes::from_static(request);
+            let result = send_reqwest_proxy_route_with_preparation(
+                &state,
+                &headers,
+                protocol,
+                Uuid::now_v7(),
+                &route,
+                1,
+                None,
+                async { Ok(crate::build_http_client().unwrap()) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.response.status(), StatusCode::OK);
+            let mut stream = result.response.bytes_stream();
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                body.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(body, response);
         }
-        assert_eq!(body, SSE);
         let received = upstream.received_requests().await.unwrap();
-        assert_eq!(received.len(), 1);
-        assert_eq!(received[0].body, REQUEST);
+        assert_eq!(received.len(), 2);
+        for (request, body) in received.iter().zip([REQUEST, MESSAGES_REQUEST]) {
+            assert_eq!(request.body, body);
+            for (name, value) in legacy_headers.headers() {
+                assert_eq!(
+                    request.headers.get_all(name).iter().collect::<Vec<_>>(),
+                    [value]
+                );
+            }
+            assert_eq!(request.headers.get_all("authorization").iter().count(), 1);
+        }
+        let protocol_headers = [
+            ("anthropic-version", "2023-06-01"),
+            ("anthropic-beta", "feature-one,feature-two"),
+            ("x-claude-code-client-extension", "fixture"),
+        ];
+        for (name, value) in protocol_headers {
+            assert!(!received[0].headers.contains_key(name));
+            assert_eq!(
+                received[1].headers.get_all(name).iter().collect::<Vec<_>>(),
+                [&HeaderValue::from_static(value)]
+            );
+        }
+        let mut config = route.route.config;
+        config["provider_forward"] = serde_json::Value::Null;
+        let control =
+            crate::api::router_for_role(state.clone(), crate::config::RuntimeRole::Control);
+        let name = "kimi after binding";
+        let body = json!({
+            "tenant_external_id": "forward-fixture-tenant", "name": name,
+            "config": config, "expected_updated_at": route.route.transport_revision,
+        });
+        assert_eq!(
+            signed_forward_put(
+                control,
+                route.route.account_id,
+                &state.config.service_token,
+                body
+            )
+            .await,
+            StatusCode::OK
+        );
+        let (unbound, _) = state
+            .db
+            .upstream_account_with_credential(
+                route.route.account_id,
+                state.config.key_pepper.as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(unbound.config.get("provider_forward").is_none());
+        assert_eq!(
+            unbound.credential_generation,
+            route.route.credential_generation
+        );
+        assert!(
+            state
+                .providers
+                .bound_forward_plan(&route.route.driver, &unbound.config)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    async fn exercise_signed_forward_binding_put(
+        state: &AppState,
+        base_url: &str,
+        package_id: &str,
+        package_digest: &str,
+    ) -> (crate::provider::UpstreamAccountView, UpstreamCredential) {
+        let tenant = "forward-fixture-tenant";
+        let key = state.config.key_pepper.as_bytes();
+        let bootstrap = &state.config.service_token;
+        let mut base_config = crate::oauth::managed::kimi::native_import_config();
+        base_config["base_url"] = json!(base_url);
+        let account = state.db.create_upstream_account(
+            crate::db::CreateUpstreamAccountInput {
+                tenant_external_id: tenant.into(),
+                name: "kimi before binding".into(),
+                driver: crate::oauth::managed::kimi::PROVIDER_DRIVER.into(),
+                config: base_config.clone(),
+                credential: UpstreamCredential::OAuth {
+                    access_token: "fixture-access".into(),
+                    refresh_token: Some("fixture-refresh".into()),
+                    expires_at: None,
+                    header: "authorization".into(),
+                    prefix: "Bearer ".into(),
+                    adapter_state: Some(
+                        json!({"schema":"kimi-oauth-v1","device_id":"fixture-device","scope":"coding","token_type":"Bearer"}),
+                    ),
+                    proxy_url: None,
+                    proxy_network_scope: None,
+                },
+                oauth_session_id: None,
+                oauth_driver: Some(crate::oauth::managed::kimi::PROVIDER_DRIVER.into()),
+                oauth_refresh_url: Some(crate::oauth::managed::kimi::TOKEN_ENDPOINT.into()),
+            },
+            key,
+        ).await.unwrap();
+        let scoped = state
+            .db
+            .create_service_token(
+                crate::db::CreateServiceTokenInput {
+                    tenant_external_id: Some(tenant.into()),
+                    name: "forward-fixture-operator".into(),
+                    scopes: vec!["providers:write".into()],
+                },
+                key,
+            )
+            .await
+            .unwrap()
+            .token;
+        let control =
+            crate::api::router_for_role(state.clone(), crate::config::RuntimeRole::Control);
+        let account_id = account.id;
+        let put = |token: &str, name: &str, config: serde_json::Value, revision: i64| {
+            signed_forward_put(
+                control.clone(),
+                account_id,
+                token,
+                json!({
+                    "tenant_external_id": tenant, "name": name,
+                    "config": config, "expected_updated_at": revision
+                }),
+            )
+        };
+        let reload = || state.db.upstream_account_with_credential(account_id, key);
+        let binding = json!({"package_id":package_id,"package_digest":package_digest});
+        let mut proposed = base_config.clone();
+        proposed["provider_forward"] = binding.clone();
+        assert_eq!(
+            put(&scoped, &account.name, proposed.clone(), account.updated_at).await,
+            StatusCode::FORBIDDEN
+        );
+        let mut untrusted = proposed.clone();
+        untrusted["provider_forward"]["package_digest"] =
+            json!(format!("sha256:{}", "b".repeat(64)));
+        assert_eq!(
+            put(bootstrap, &account.name, untrusted, account.updated_at).await,
+            StatusCode::CONFLICT
+        );
+        assert!(
+            reload()
+                .await
+                .unwrap()
+                .0
+                .config
+                .get("provider_forward")
+                .is_none()
+        );
+
+        assert_eq!(
+            put(bootstrap, &account.name, proposed, account.updated_at).await,
+            StatusCode::OK
+        );
+        let (bound, _) = reload().await.unwrap();
+        assert_eq!(bound.config["provider_forward"], binding);
+
+        let mut clear = base_config.clone();
+        clear["provider_forward"] = serde_json::Value::Null;
+        assert_eq!(
+            put(&scoped, &bound.name, clear.clone(), bound.updated_at).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            put(&scoped, "kimi after binding", base_config, bound.updated_at).await,
+            StatusCode::OK
+        );
+        let (kept, credential) = reload().await.unwrap();
+        assert_eq!(kept.name, "kimi after binding");
+        assert_eq!(kept.config["provider_forward"], binding);
+        assert_eq!(kept.credential_generation, account.credential_generation);
+        assert_eq!(
+            put(bootstrap, &kept.name, clear.clone(), bound.updated_at).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            reload().await.unwrap().0.config["provider_forward"],
+            binding
+        );
+
+        (kept, credential)
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    fn signed_forward_put(
+        control: axum::Router,
+        account_id: Uuid,
+        token: &str,
+        body: serde_json::Value,
+    ) -> impl Future<Output = StatusCode> + use<> {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let request = Request::put(format!("/internal/v1/upstreams/{account_id}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        async move { control.oneshot(request).await.unwrap().status() }
     }
 
     #[tokio::test]

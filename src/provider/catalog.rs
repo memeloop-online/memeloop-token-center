@@ -1126,6 +1126,15 @@ impl ProviderCatalog {
         self.types.iter().find(|provider| provider.id == driver)
     }
 
+    #[cfg(all(test, feature = "experimental-plugin-revisions"))]
+    pub(crate) fn set_config_base_url_for_test(&mut self, driver: &str, base_url: &str) {
+        let provider = Arc::make_mut(&mut self.types)
+            .iter_mut()
+            .find(|provider| provider.id == driver)
+            .expect("test provider is registered");
+        provider.config_schema["properties"]["base_url"]["const"] = json!(base_url);
+    }
+
     pub fn supports_codex_multi_agent_v2(&self, driver: &str, config: &Value) -> bool {
         self.get(driver).is_some_and(|provider| {
             provider
