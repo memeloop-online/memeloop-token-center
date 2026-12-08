@@ -844,7 +844,15 @@ pub(super) async fn release_bound_archive_staging_attempt_in_transaction(
 
 /// A deferred historical staging attempt is not claimable by the ordinary
 /// reaper until the matching post-publication verification transaction.
-pub(super) const HISTORICAL_RETIREMENT_PENDING: &str = "awaiting_readback_v1";
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HistoricalStagingHold {
+    pub(super) old_locator: String,
+    pub(super) attempt_id: String,
+    pub(super) backend_identity: Option<String>,
+    pub(super) purpose: String,
+    pub(super) bare: bool,
+}
 
 async fn archive_staging_reference(
     transaction: &mut Transaction<'_, Any>,
