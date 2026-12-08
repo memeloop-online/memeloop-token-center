@@ -39,3 +39,13 @@ jobs:
           set -o pipefail
           cargo test --locked --all-features --lib db::migrations::online164_tests::postgres164_explicit_parent_wait_is_bounded_and_keeps_leaf_nowait -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/online164-parent-wait.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/online164-parent-wait.log"
+      - name: Verify forward started duties without partition DDL
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features --lib db::requests::started_duty::tests::postgres_started_duty_replaces_partial164_without_parent_or_leaf_ddl -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/started-duty-forward.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/started-duty-forward.log"
+      - name: Verify thin admission and exactly once started publication
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features --lib db::requests::lifecycle::admission_lock_tests::postgres_thin_started_admission_commits_while_cursor_held_and_publishes_once -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/started-duty-admission.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/started-duty-admission.log"
