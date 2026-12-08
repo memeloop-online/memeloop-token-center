@@ -63,12 +63,10 @@ pub(crate) fn validate_adapter_state(state: Option<&Value>) -> Result<(), AppErr
             "OpenAI Codex OAuth credential has invalid adapter state".into(),
         ));
     };
-    if object.len()
-        != if object.contains_key("refresh_binding") {
-            3
-        } else {
-            2
-        }
+    // Refresh resolves the optional binding on the control plane. Inference
+    // only needs the provider account identity.
+    let fields = 2 + usize::from(object.contains_key("refresh_binding"));
+    if object.len() != fields
         || !matches!(
             object.get("schema").and_then(Value::as_str),
             Some(NATIVE_ADAPTER_SCHEMA)
@@ -78,7 +76,6 @@ pub(crate) fn validate_adapter_state(state: Option<&Value>) -> Result<(), AppErr
             "OpenAI Codex OAuth credential has invalid adapter state".into(),
         ));
     }
-    crate::oauth::refresh_recipe::binding(Some(state))?;
     let account_id = object
         .get("account_id")
         .and_then(Value::as_str)

@@ -158,7 +158,6 @@ mod tests {
                 proxy_network_scope: None,
             };
             let mut recipe = ManagedOAuthRefreshRecipe::legacy_codex();
-            recipe.provider_id = "synthetic-codex".into();
             recipe.client_id = "synthetic-client".into();
             let client = crate::build_http_client().unwrap();
             let guard = OnceGuard(AtomicBool::new(false));

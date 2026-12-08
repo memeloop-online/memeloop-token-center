@@ -38,7 +38,7 @@ impl ManagedOAuthRefreshRecipe {
     pub(crate) fn legacy_codex() -> Self {
         Self {
             id: "codex-refresh-v1".into(),
-            provider_id: "openai-codex".into(),
+            provider_id: super::codex_device::PROVIDER_DRIVER.into(),
             api_version: "managed-oauth-refresh-v1".into(),
             token_endpoint: super::managed::codex::TOKEN_ENDPOINT.into(),
             client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
@@ -64,7 +64,7 @@ impl ManagedOAuthRefreshRecipe {
                 && !s.contains(['{', '}'])
         };
         if !identifier(&self.id)
-            || !identifier(&self.provider_id)
+            || self.provider_id != super::codex_device::PROVIDER_DRIVER
             || self.api_version != "managed-oauth-refresh-v1"
             || self.token_endpoint != super::managed::codex::TOKEN_ENDPOINT
             || self.adapter_state_schema != "openai-codex-oauth-v1"
@@ -85,7 +85,7 @@ pub(crate) fn binding(
     state
         .and_then(|value| value.get("refresh_binding"))
         .map(|value| {
-            serde_json::from_value(value.clone())
+            RefreshRecipeBinding::deserialize(value)
                 .map_err(|_| AppError::Conflict("invalid OAuth refresh package binding".into()))
         })
         .transpose()
@@ -107,6 +107,7 @@ mod tests {
             assert!(serde_json::from_value::<ManagedOAuthRefreshRecipe>(value).is_err());
         }
         for (key, value) in [
+            ("provider_id", "kimi-oauth"),
             ("token_endpoint", "https://other.invalid/oauth/token"),
             ("scope", "${refresh_token}"),
             ("adapter_state_schema", "unknown"),
@@ -140,7 +141,7 @@ mod tests {
         };
         let catalog = ProviderCatalog::builtins();
         let resolve = |credential: &UpstreamCredential| {
-            super::super::adapter::resolve_refresh_for_credential(
+            super::super::adapter::resolve_bound_refresh_for_credential(
                 &catalog,
                 "openai-codex",
                 super::super::managed::codex::TOKEN_ENDPOINT,
@@ -168,6 +169,6 @@ mod tests {
         {
             state.as_object_mut().unwrap().remove("refresh_binding");
         }
-        resolve(&credential).unwrap();
+        assert!(resolve(&credential).unwrap().is_none());
     }
 }

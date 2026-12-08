@@ -170,6 +170,7 @@
           }
         },
         "managed_oauth_refresh": {
+          "description": "Host-executed refresh for explicitly bound accounts. Does not register or replace a provider type.",
           "type": "array",
           "maxItems": 16,
           "items": {
@@ -191,8 +192,7 @@
                 "pattern": "^[a-z0-9-]{1,64}$"
               },
               "provider_id": {
-                "type": "string",
-                "pattern": "^[a-z0-9-]{1,64}$"
+                "const": "openai-codex"
               },
               "api_version": {
                 "const": "managed-oauth-refresh-v1"

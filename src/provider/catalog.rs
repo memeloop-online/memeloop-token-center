@@ -1198,17 +1198,8 @@ impl ProviderCatalog {
                 .ok_or(AppError::Forbidden)?;
             for recipe in manifest.contributions.managed_oauth_refresh {
                 recipe.validate()?;
-                // Do not overlay a native driver or weaken extend's duplicate-ID guard.
-                if !manifest
-                    .contributions
-                    .providers
-                    .iter()
-                    .any(|p| p.id == recipe.provider_id)
-                {
-                    return Err(AppError::BadRequest(
-                        "refresh recipe must belong to a contributed provider".into(),
-                    ));
-                }
+                // The grant pins this recipe's driver and endpoint along with
+                // its source identity. Recipes never replace provider entries.
                 let key = (manifest.id.clone(), recipe.id.clone());
                 if Arc::make_mut(&mut self.signed_refresh)
                     .insert(

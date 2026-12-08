@@ -61,32 +61,36 @@ pub fn resolve_managed_oauth_refresh_adapter(
 
 /// Binding resolution precedes network construction and the durable send fence.
 /// A bound recipe that is absent or mismatched never falls back to a builtin.
-pub(crate) fn resolve_refresh_for_credential(
+pub(crate) fn resolve_bound_refresh_for_credential(
     catalog: &ProviderCatalog,
     driver: &str,
     stored_refresh_url: &str,
     credential: &UpstreamCredential,
     account_id: uuid::Uuid,
     provider_driver: &str,
-) -> Result<ResolvedManagedOAuthAdapter, AppError> {
+) -> Result<Option<ResolvedManagedOAuthAdapter>, AppError> {
     let state = match credential {
         UpstreamCredential::OAuth { adapter_state, .. } => adapter_state.as_ref(),
         _ => None,
     };
-    if let Some(binding) = super::refresh_recipe::binding(state)? {
-        if driver != provider_driver && driver != super::codex_device::OAUTH_DRIVER {
-            return Err(AppError::Conflict(
-                "OAuth refresh package lifecycle does not match".into(),
-            ));
-        }
-        let adapter = catalog.bound_refresh_adapter(&binding, account_id, provider_driver)?;
-        if adapter.refresh_url() != stored_refresh_url {
-            return Err(AppError::Conflict(
-                "managed OAuth adapter lifecycle metadata no longer matches the active catalog"
-                    .into(),
-            ));
-        }
-        return Ok(adapter);
+    let Some(binding) = super::refresh_recipe::binding(state)? else {
+        return Ok(None);
+    };
+    if provider_driver != super::codex_device::PROVIDER_DRIVER
+        || !matches!(
+            driver,
+            super::codex_device::PROVIDER_DRIVER | super::codex_device::OAUTH_DRIVER
+        )
+    {
+        return Err(AppError::Conflict(
+            "OAuth refresh package lifecycle does not match".into(),
+        ));
     }
-    resolve_managed_oauth_refresh_adapter(catalog, driver, stored_refresh_url)
+    let adapter = catalog.bound_refresh_adapter(&binding, account_id, provider_driver)?;
+    if adapter.refresh_url() != stored_refresh_url {
+        return Err(AppError::Conflict(
+            "managed OAuth adapter lifecycle metadata no longer matches the active catalog".into(),
+        ));
+    }
+    Ok(Some(adapter))
 }
