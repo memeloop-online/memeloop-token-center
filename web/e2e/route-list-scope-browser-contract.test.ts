@@ -52,10 +52,18 @@ test('route list exposes group-only candidate scope and readable models without 
       const group = rows.filter({ hasText: 'Kimi group-only' });
       await group.getByText('Kimi 模型组', { exact: true }).waitFor();
       const range = group.getByRole('button', { name: locale === 'en' ? '2 candidate accounts' : '2 个候选账号', exact: true });
-      assert.equal(await rows.filter({ hasText: 'Kimi mixed' }).getByRole('button', { name: locale === 'en' ? '1 candidate accounts' : '1 个候选账号', exact: true }).count(), 1);
-      assert.equal(await rows.filter({ hasText: 'Kimi empty' }).getByText(locale === 'en' ? '0 candidate accounts' : '0 个候选账号', { exact: true }).count(), 1);
-      assert.equal(await rows.filter({ hasText: 'Kimi unknown' }).getByText(locale === 'en' ? 'Account range unknown' : '账号范围未知', { exact: true }).count(), 1);
-      assert.match(await rows.filter({ hasText: 'Kimi direct' }).locator('.route-list-source-name').innerText(), /Kimi personal account/);
+      const mixed = rows.filter({ hasText: 'Kimi mixed' });
+      await revealWindowedTableRow(table, mixed);
+      assert.equal(await mixed.getByRole('button', { name: locale === 'en' ? '1 candidate accounts' : '1 个候选账号', exact: true }).count(), 1);
+      const empty = rows.filter({ hasText: 'Kimi empty' });
+      await revealWindowedTableRow(table, empty);
+      assert.equal(await empty.getByText(locale === 'en' ? '0 candidate accounts' : '0 个候选账号', { exact: true }).count(), 1);
+      const unknown = rows.filter({ hasText: 'Kimi unknown' });
+      await revealWindowedTableRow(table, unknown);
+      assert.equal(await unknown.getByText(locale === 'en' ? 'Account range unknown' : '账号范围未知', { exact: true }).count(), 1);
+      const direct = rows.filter({ hasText: 'Kimi direct' });
+      await revealWindowedTableRow(table, direct);
+      assert.match(await direct.locator('.route-list-source-name').innerText(), /Kimi personal account/);
       const kimiDuplicate = rows.filter({ hasText: 'terra-model-7770' });
       const otherDuplicate = rows.filter({ hasText: 'terra-model-other' });
       await revealWindowedTableRow(table, kimiDuplicate);
@@ -159,6 +167,11 @@ test('large route and request tables retain stable actions with a viewport-sized
           assert.ok(initial.mountedHeight <= initial.viewportHeight * 3 + initial.largestRow * 3, 'resident DOM follows the viewport and measured boundary/focus rows');
         }
         assert.equal(initial.pageReads, kind === 'routes' ? Math.floor(size / 100) + 1 : 0);
+        if (!baseline && kind === 'routes') {
+          const modelHeader = table.locator('th').filter({ has: page.getByRole('button', { name: 'Public model', exact: true }) });
+          await modelHeader.getByRole('button').click();
+          assert.equal(await modelHeader.getAttribute('aria-sort'), 'ascending');
+        }
         let filterMs: number | null = null;
         const scrollStarted = performance.now();
         await table.evaluate(element => { const viewport = element.closest('.table-scroll')!; viewport.scrollTop = viewport.scrollHeight; });
@@ -201,7 +214,7 @@ test('large route and request tables retain stable actions with a viewport-sized
             return rows.length === 1 && rows[0].getAttribute(attribute) === expected;
           }, { selector: kind === 'routes' ? '.model-route-list' : '.request-table', attribute, expected: id(size - 1) });
           await columnFilter.fill('');
-          await sortHeader.getByRole('button').click();
+          if (kind === 'requests') await sortHeader.getByRole('button').click();
           assert.equal(await sortHeader.getAttribute('aria-sort'), 'ascending');
           await sortHeader.getByRole('button').click();
           assert.equal(await sortHeader.getAttribute('aria-sort'), 'descending');
