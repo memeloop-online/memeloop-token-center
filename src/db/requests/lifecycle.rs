@@ -6,7 +6,7 @@ use super::conversations::{
 };
 use super::settlement::{
     reserve_metered_usage_with_id_in_transaction, resize_usage_reservation_in_transaction,
-    settle_metered_usage_in_transaction,
+    settle_metered_usage_with_stats_gate_held, settle_token_usage_with_stats_gate_held,
 };
 use crate::archive_staging::{
     ArchiveStagingOwner, ArchiveStagingPurpose, ArchiveStagingWriteLease,
@@ -2256,7 +2256,7 @@ impl Database {
                     )
                     .await?
                 } else if let Some(trusted_metered) = trusted_metered.as_ref() {
-                    settle_metered_usage_in_transaction(
+                    settle_metered_usage_with_stats_gate_held(
                         &mut transaction,
                         trusted_metered,
                         metered.map(|input| input.billed_units).unwrap_or_default(),
@@ -2264,7 +2264,7 @@ impl Database {
                     )
                     .await?
                 } else {
-                    settle_token_usage_in_transaction(
+                    settle_token_usage_with_stats_gate_held(
                         &mut transaction,
                         &trusted_reservation,
                         &usage,

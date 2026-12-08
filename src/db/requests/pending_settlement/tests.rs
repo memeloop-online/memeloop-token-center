@@ -233,7 +233,15 @@ async fn pending_claim_survives_owner_expiry_and_rejects_zero_orphan_and_split_w
 
     // Durable replay needs the persisted claim, not a still-live process lease.
     let receipt = Uuid::now_v7();
-    let ack = f.finish(&claim, receipt).await.unwrap();
+    let ack = crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST
+        .scope(std::cell::Cell::new(0), async {
+            let ack = f.finish(&claim, receipt).await.unwrap();
+            crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
+                assert_eq!(count.get(), 1);
+            });
+            ack
+        })
+        .await;
     assert_eq!(ack.cost_micros, 12);
     assert_eq!(f.finish(&claim, receipt).await.unwrap(), ack);
     assert!(matches!(
