@@ -1366,6 +1366,32 @@ async fn signed_refresh_recipe_is_loaded_only_after_grants_and_pinned_to_package
             .bound_refresh_adapter(&binding, account_id, PROVIDER)
             .is_err()
     );
+    let credential = crate::provider::UpstreamCredential::OAuth {
+        access_token: "synthetic-access".into(),
+        refresh_token: Some("synthetic-refresh".into()),
+        expires_at: Some(1),
+        header: "authorization".into(),
+        prefix: "Bearer ".into(),
+        adapter_state: Some(
+            json!({"schema":"openai-codex-oauth-v1", "account_id":"synthetic-provider-account",
+            "refresh_binding": {"package_id":"example-policy-rewrite", "package_digest":format!("sha256:{}", "a".repeat(64)), "recipe_id":"codex-refresh-v1", "account_id":account_id}}),
+        ),
+        proxy_url: None,
+        proxy_network_scope: None,
+    };
+    let resolve = |driver: &str, endpoint: &str| {
+        crate::oauth::resolve_refresh_for_credential(
+            &snapshot.providers,
+            driver,
+            endpoint,
+            &credential,
+            account_id,
+            PROVIDER,
+        )
+    };
+    resolve(PROVIDER, crate::oauth::managed::codex::TOKEN_ENDPOINT).unwrap();
+    assert!(resolve(PROVIDER, "https://other.invalid/oauth/token").is_err());
+    assert!(resolve("cursor", crate::oauth::managed::codex::TOKEN_ENDPOINT).is_err());
     let mut changed = manifest.clone();
     changed["contributions"]["managed_oauth_refresh"][0]["client_id"] = json!("changed-client");
     std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
