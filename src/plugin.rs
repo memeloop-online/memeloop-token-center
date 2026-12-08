@@ -32,6 +32,7 @@ mod configuration;
 #[cfg(feature = "experimental-plugin-revisions")]
 pub mod lifecycle;
 pub mod network_proxy_strategy;
+pub mod provider_forward;
 pub mod routing;
 pub(crate) mod service_data;
 mod ui_projection;
@@ -159,6 +160,11 @@ pub struct PluginContributions {
     pub configuration: Option<PluginConfigurationContribution>,
     #[serde(default)]
     pub providers: Vec<ProviderType>,
+    /// Signed declarative host refresh recipes; credentials never enter guest code.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_oauth_refresh: Vec<crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_forward: Option<provider_forward::ProviderForwardContribution>,
     /// Operator tabs and cards. `typed_data_v1` uses a core projection;
     /// `component_v1` loads a digest-addressed module captured from the active
     /// installed plugin package through the versioned UI SDK.
@@ -1868,33 +1874,7 @@ fn validate_plugin_http_headers(
         if !normalized_names.insert(normalized.to_owned()) {
             return Err("plugin HTTP request contains a duplicate header".to_owned());
         }
-        let forbidden = matches!(
-            normalized,
-            "host"
-                | "content-length"
-                | "connection"
-                | "keep-alive"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "te"
-                | "trailer"
-                | "transfer-encoding"
-                | "upgrade"
-                | "http2-settings"
-                | "proxy"
-                | "forwarded"
-                | "via"
-                | "max-forwards"
-                | "x-real-ip"
-                | "x-original-url"
-                | "x-rewrite-url"
-                | "x-http-method"
-                | "x-http-method-override"
-                | "x-method-override"
-        ) || normalized.starts_with("proxy-")
-            || normalized.starts_with("x-proxy-")
-            || normalized.starts_with("x-forwarded-");
-        if forbidden {
+        if forbidden_plugin_transport_header(normalized) {
             return Err("plugin HTTP request contains a forbidden header".to_owned());
         }
 
@@ -1903,6 +1883,35 @@ fn validate_plugin_http_headers(
         validated.push((name, value));
     }
     Ok(validated)
+}
+
+fn forbidden_plugin_transport_header(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "host"
+            | "content-length"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "http2-settings"
+            | "proxy"
+            | "forwarded"
+            | "via"
+            | "max-forwards"
+            | "x-real-ip"
+            | "x-original-url"
+            | "x-rewrite-url"
+            | "x-http-method"
+            | "x-http-method-override"
+            | "x-method-override"
+    ) || normalized.starts_with("proxy-")
+        || normalized.starts_with("x-proxy-")
+        || normalized.starts_with("x-forwarded-")
 }
 
 fn epoch_deadline_ticks(timeout: Duration) -> u64 {
@@ -2381,6 +2390,23 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
     }
     for provider in &manifest.contributions.providers {
         validate_provider_contribution(&manifest.id, provider)?;
+    }
+    if manifest.contributions.managed_oauth_refresh.len() > 16 {
+        return Err(AppError::BadRequest(
+            "too many managed OAuth refresh recipes".into(),
+        ));
+    }
+    for recipe in &manifest.contributions.managed_oauth_refresh {
+        recipe.validate_for_package(
+            manifest
+                .contributions
+                .provider_forward
+                .as_ref()
+                .map(|forward| forward.provider_id.as_str()),
+        )?;
+    }
+    if let Some(forward) = &manifest.contributions.provider_forward {
+        forward.compile()?;
     }
     validate_operator_ui_contributions(manifest)?;
     validate_service_data_contributions(manifest)?;
