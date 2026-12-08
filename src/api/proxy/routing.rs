@@ -533,6 +533,45 @@ pub(super) async fn materialize_proxy_route(
     })
 }
 
+fn concurrency_policy_for_account<'a>(
+    state: &'a AppState,
+    route: &ResolvedUpstream,
+) -> codex::quota::ConcurrencyPolicy<'a> {
+    use codex::quota::ConcurrencyPolicy;
+    if route.driver != crate::oauth::managed::kimi::PROVIDER_DRIVER {
+        return ConcurrencyPolicy::Legacy;
+    }
+    match state
+        .providers
+        .bound_forward_plan(&route.driver, &route.config)
+    {
+        Ok(None) => ConcurrencyPolicy::Legacy,
+        Ok(Some(plan)) if route.base_url == crate::oauth::managed::kimi::BASE_URL => {
+            ConcurrencyPolicy::Signed(plan.concurrency_refusal())
+        }
+        _ => ConcurrencyPolicy::Signed(None),
+    }
+}
+
+pub(super) async fn classify_account_supplier_quota(
+    state: &AppState,
+    route: &ResolvedUpstream,
+    response: UpstreamResponse,
+) -> (
+    UpstreamResponse,
+    UpstreamFailureKind,
+    crate::db::SupplierQuotaEvidence,
+) {
+    let policy = if response.status() == StatusCode::FORBIDDEN {
+        concurrency_policy_for_account(state, route)
+    } else {
+        codex::quota::ConcurrencyPolicy::Legacy
+    };
+    let (response, kind, evidence, _) =
+        codex::quota::inspect_supplier_quota(response, policy).await;
+    (response, kind, evidence)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn send_proxy_route(
     state: &AppState,
@@ -592,6 +631,7 @@ pub(super) async fn send_proxy_route(
                 // Keep the original rejection if its required delay is unknown.
                 codex::quota::RetryAfter::Unusable => return Ok(result),
             };
+        let mut signed_kimi_retry = false;
         let retry_at = if preoutput {
             // A structured first-event delay may be stricter than Retry-After.
             retry_at.max(
@@ -601,16 +641,20 @@ pub(super) async fn send_proxy_route(
                     .and_then(|(_, evidence)| evidence.reset_at),
             )
         } else {
-            let (response, _, evidence, rejected_before_execution) = if direct_429 {
+            let (response, kind, evidence, rejected_before_execution) = if direct_429 {
                 codex::quota::inspect_direct_admission(result.response, replayable_codex).await
             } else {
-                codex::quota::inspect_supplier_quota(result.response).await
+                let policy = concurrency_policy_for_account(state, &route.route);
+                signed_kimi_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
+                codex::quota::inspect_supplier_quota(result.response, policy).await
             };
             result.response = response;
+            let reset_at = evidence.reset_at;
+            result.rejection_quota = Some((kind, evidence));
             if !rejected_before_execution {
                 return Ok(result);
             }
-            retry_at.max(evidence.reset_at)
+            retry_at.max(reset_at)
         };
         let mut retained = PreExecutionWaitResponse {
             result: Some(result),
@@ -621,11 +665,20 @@ pub(super) async fn send_proxy_route(
         let retry = recovery
             .wait_and_claim(within_attempt_budget, retry_at)
             .await;
+        // Keep archive ownership in the guard across the recheck. A signed
+        // retry belongs to the exact revision that used the plan; rebinding
+        // or rotation while waiting invalidates that admission evidence.
+        let current = !retry
+            || !signed_kimi_retry
+            || matches!(
+                refresh_route_snapshot(state, &mut route.route.clone()).await,
+                Ok(PreparedRouteReadiness::Ready)
+            );
         let result = retained
             .result
             .take()
             .expect("rejection retained during wait");
-        if !retry {
+        if !retry || !current {
             return Ok(result);
         }
         if let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity) {

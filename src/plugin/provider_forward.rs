@@ -18,6 +18,46 @@ pub struct ProviderForwardContribution {
     decision: ForwardDecision,
     path: ForwardPath,
     headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
+}
+
+/// Match only decoded fields from the host's complete bounded error envelope.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConcurrencyRefusalMatcher {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SupplierErrorEvidence {
+    Unknown,
+    ConcurrencyRefused,
+}
+
+impl ConcurrencyRefusalMatcher {
+    fn validate(&self) -> Result<(), AppError> {
+        let literal = |value: &str, limit| {
+            !value.is_empty()
+                && value.len() <= limit
+                && value == value.trim()
+                && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+        };
+        if !literal(&self.kind, 64) || !literal(&self.message, 256) {
+            return Err(invalid_contribution());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn evidence(&self, kind: &str, message: &str) -> SupplierErrorEvidence {
+        if self.kind == kind && self.message == message {
+            SupplierErrorEvidence::ConcurrencyRefused
+        } else {
+            SupplierErrorEvidence::Unknown
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -51,6 +91,7 @@ pub(crate) struct ProviderForwardPlan {
     path: ForwardPath,
     headers: HeaderMap,
     account_identity_header: Option<&'static str>,
+    concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
 }
 
 #[derive(Clone, Copy)]
@@ -88,14 +129,21 @@ impl ProviderForwardContribution {
                 HeaderValue::from_str(value).map_err(|_| invalid_contribution())?,
             );
         }
+        let native_kimi = self.provider_id == crate::oauth::managed::kimi::PROVIDER_DRIVER;
+        if let Some(matcher) = &self.concurrency_refusal {
+            if !native_kimi {
+                return Err(invalid_contribution());
+            }
+            matcher.validate()?;
+        }
         let plan = ProviderForwardPlan {
             method: self.method,
             decision: self.decision,
             path: self.path,
             headers,
-            account_identity_header: (self.provider_id
-                == crate::oauth::managed::kimi::PROVIDER_DRIVER)
+            account_identity_header: native_kimi
                 .then_some(crate::oauth::managed::kimi::DEVICE_ID_HEADER),
+            concurrency_refusal: self.concurrency_refusal.clone(),
         };
         plan.validate_header_ownership()?;
         Ok(plan)
@@ -103,6 +151,10 @@ impl ProviderForwardContribution {
 }
 
 impl ProviderForwardPlan {
+    pub(crate) fn concurrency_refusal(&self) -> Option<&ConcurrencyRefusalMatcher> {
+        self.concurrency_refusal.as_ref()
+    }
+
     fn validate_header_ownership(&self) -> Result<(), AppError> {
         if self.headers.keys().any(|name| {
             let name = name.as_str();

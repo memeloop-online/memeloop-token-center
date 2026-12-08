@@ -1788,8 +1788,17 @@ fn dispatch_admitted_proxy_request<'a>(
                             && result.response.status() == StatusCode::TOO_MANY_REQUESTS) =>
                 {
                     let observed_at = unix_millis();
-                    let (response, kind, evidence) =
-                        routing::classify_supplier_quota(result.response).await;
+                    let (response, kind, evidence) = match result.rejection_quota.take() {
+                        Some((kind, evidence)) => (result.response, kind, evidence),
+                        None => {
+                            routing::classify_account_supplier_quota(
+                                state,
+                                &active_route.route,
+                                result.response,
+                            )
+                            .await
+                        }
+                    };
                     if response.status() == StatusCode::TOO_MANY_REQUESTS || evidence.exhausted {
                         publish_supplier_quota(
                             state,
