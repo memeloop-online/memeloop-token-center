@@ -485,11 +485,15 @@ fn direct_temporary_rejection(body: &[u8], require_machine_reason: bool) -> bool
 }
 
 fn machine_temporary_error(error: &serde_json::Map<String, Value>) -> bool {
-    error.get("code").and_then(Value::as_str).is_some_and(|value| {
-        value == "rate_limit_error"
-            || crate::supplier_error::SafeReason::from_supplier(Some(value), None)
-                == Some(crate::supplier_error::SafeReason::RateLimited)
-    }) && structured_temporary_error(error)
+    error
+        .get("code")
+        .and_then(Value::as_str)
+        .is_some_and(|value| {
+            value == "rate_limit_error"
+                || crate::supplier_error::SafeReason::from_supplier(Some(value), None)
+                    == Some(crate::supplier_error::SafeReason::RateLimited)
+        })
+        && structured_temporary_error(error)
 }
 
 fn structured_temporary_error(error: &serde_json::Map<String, Value>) -> bool {
