@@ -2804,7 +2804,7 @@ pub(super) async fn prepare_pending_started_in_transaction(
     }
     // The row lock serializes recovery with terminal publishers. Clearing the
     // obligation and publishing the event share a commit, including retries.
-    let row = sqlx::query("UPDATE request_records SET started_event_pending = started_event_pending WHERE id = $1 AND started_event_pending = 1 RETURNING *")
+    let row = sqlx::query("UPDATE request_records SET started_event_pending = started_event_pending WHERE id = $1 AND started_event_pending = 1 RETURNING id,created_at,tenant_id,key_id,reservation_id,protocol,model,request_object")
         .bind(request_id).fetch_optional(&mut **transaction).await?;
     let Some(row) = row else {
         return Ok(None);
