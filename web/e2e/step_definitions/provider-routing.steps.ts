@@ -13,41 +13,56 @@ import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, 
 When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示产品接入方式', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   await connectOperator(this, 'dark');
+  // Let Chromium send the original request so its own Fetch Metadata reaches
+  // the real session guard. APIRequestContext forwarding cannot supply it.
+  const providerTypesResponse = page.waitForResponse(response =>
+    response.url() === new URL('/internal/v1/provider-types', runtime.oidc!.origin).toString()
+    && response.request().method() === 'GET'
+    && response.request().frame() === page.mainFrame());
+  await page.evaluate(`fetch('/internal/v1/provider-types', {
+    credentials: 'same-origin', cache: 'no-store', redirect: 'error'
+  }).then(response => response.arrayBuffer()).then(() => undefined)`);
+  const response = await providerTypesResponse;
+  const originalRequest = response.request();
+  const originalHeaders = await originalRequest.allHeaders();
+  assert.equal(new URL(originalRequest.frame().url()).origin, runtime.oidc!.origin);
+  assert.equal(originalRequest.resourceType(), 'fetch');
+  assert.equal(originalHeaders.authorization, undefined);
+  assert.ok(originalHeaders.cookie, 'authenticated browser request must carry its session cookie');
+  assert.equal(response.status(), 200, 'native authenticated provider-types response must succeed');
+  const providerTypes: unknown = await response.json();
+  assert.ok(Array.isArray(providerTypes), 'provider-types success DTO must be an array');
+  providerTypes.push({
+    id: 'browser-dual-method',
+    display_name: 'Browser dual method',
+    protocols: ['openai'],
+    modalities: ['text'],
+    config_schema: { type: 'object', additionalProperties: false, properties: {} },
+    credential_schema: {
+      oneOf: [
+        { title: 'API key', type: 'object', properties: { type: { const: 'api_key' }, value: { type: 'string' } } },
+        { title: 'OAuth', type: 'object', properties: { type: { const: 'oauth' }, access_token: { type: 'string' } } },
+      ],
+    },
+    oauth_adapter: {
+      api_version: 'oauth-adapter-v1',
+      flow_kind: 'openai_device',
+      login_url: 'https://authorization.example.test/start',
+      poll_url: 'https://authorization.example.test/poll',
+      refresh_url: 'https://authorization.example.test/refresh',
+    },
+    source: 'browser-contract',
+  });
   await page.route('**/internal/v1/provider-types', async (route) => {
     const request = route.request();
     const headers = await request.allHeaders();
     assert.equal(new URL(request.url()).origin, runtime.oidc!.origin);
-    assert.equal(new URL(request.frame().url()).origin, runtime.oidc!.origin, 'provider-types originates in the authenticated operator page');
+    assert.equal(new URL(request.frame().url()).origin, runtime.oidc!.origin);
     assert.equal(request.method(), 'GET');
     assert.equal(request.resourceType(), 'fetch');
     assert.equal(headers.authorization, undefined);
-    assert.ok(headers.cookie, 'authenticated browser request must carry its session cookie');
-    const response = await route.fetch({ headers, maxRedirects: 0 });
-    assert.equal(response.status(), 200, 'authenticated provider-types response must succeed');
-    const providerTypes: unknown = await response.json();
-    assert.ok(Array.isArray(providerTypes), 'provider-types success DTO must be an array');
-    providerTypes.push({
-      id: 'browser-dual-method',
-      display_name: 'Browser dual method',
-      protocols: ['openai'],
-      modalities: ['text'],
-      config_schema: { type: 'object', additionalProperties: false, properties: {} },
-      credential_schema: {
-        oneOf: [
-          { title: 'API key', type: 'object', properties: { type: { const: 'api_key' }, value: { type: 'string' } } },
-          { title: 'OAuth', type: 'object', properties: { type: { const: 'oauth' }, access_token: { type: 'string' } } },
-        ],
-      },
-      oauth_adapter: {
-        api_version: 'oauth-adapter-v1',
-        flow_kind: 'openai_device',
-        login_url: 'https://authorization.example.test/start',
-        poll_url: 'https://authorization.example.test/poll',
-        refresh_url: 'https://authorization.example.test/refresh',
-      },
-      source: 'browser-contract',
-    });
-    await route.fulfill({ response, json: providerTypes });
+    assert.ok(headers.cookie, 'enhanced provider-types request must retain its session cookie');
+    await route.fulfill({ status: 200, json: providerTypes });
   });
   await page.route('**/internal/v1/oauth/codex/start', async (route) => {
     assert.equal(route.request().method(), 'POST');
