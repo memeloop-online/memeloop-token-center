@@ -309,6 +309,24 @@ jobs:
       - run: cargo test --locked --lib api::audio::tests
       - run: cargo test --locked --lib api::proxy::tests::kimi
       - run: cargo test --locked --lib saturated_request_archive_does_not_change_sse_or_exactly_once_settlement
+      - name: Preserve the validated local RustFS image as OCI
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends skopeo
+          archive="$RUNNER_TEMP/rustfs-contract-validated.oci.tar"
+          image_id="$(docker image inspect rustfs-contract-reviewed:local --format '{{.Id}}')"
+          test "$image_id" = "$(docker inspect rustfs-contract --format '{{.Image}}')"
+          skopeo copy docker-daemon:rustfs-contract-reviewed:local "oci-archive:$archive:reviewed"
+          python3 .github/rustfs-contract/verify-oci-archive.py "$archive" "$image_id" "$RUNNER_TEMP/rustfs-contract-evidence"
+          sha256sum "$archive" > "$RUNNER_TEMP/rustfs-contract-evidence/oci-archive.sha256"
+          df -h "$RUNNER_TEMP" > "$RUNNER_TEMP/rustfs-contract-evidence/disk-after-oci.txt"
+      - name: Upload the validated RustFS OCI archive
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: rustfs-contract-validated-oci-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rustfs-contract-validated.oci.tar
+          if-no-files-found: error
+          retention-days: 7
       - name: RustFS fixture diagnostics
         if: always()
         run: |
@@ -332,4 +350,5 @@ jobs:
           sudo rm -rf -- "$RUNNER_TEMP/rustfs-contract-native-volume" \
             "$RUNNER_TEMP/rustfs-contract-usage-inputs" "$RUNNER_TEMP/rustfs-contract-source" \
             "$RUNNER_TEMP/rustfs-contract-target" "$RUNNER_TEMP/rustfs-contract-image" \
-            "$RUNNER_TEMP/rustfs-contract-source.patch" "$RUNNER_TEMP/rustfs-contract-marker"
+            "$RUNNER_TEMP/rustfs-contract-source.patch" "$RUNNER_TEMP/rustfs-contract-marker" \
+            "$RUNNER_TEMP/rustfs-contract-validated.oci.tar"

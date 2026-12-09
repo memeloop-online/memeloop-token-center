@@ -43,9 +43,9 @@ async function emit(name, data, legacyFence = false) {
     await write((i ? "," : "") + `"fixture-${String(i).padStart(7, "0")}"` + suffix);
   }
   await write("}");
-  if (legacyFence) {
+  {
     await write(',"bucket_sizes":{');
-    for (let i = 0; i < rows; ++i) {
+    if (legacyFence) for (let i = 0; i < rows; ++i) {
       await write((i ? "," : "") + `"fixture-${String(i).padStart(7, "0")}":1024`);
     }
     await write("}");
