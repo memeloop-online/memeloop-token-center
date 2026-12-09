@@ -6,6 +6,23 @@ fn drift(message: &str) -> sqlx::Error {
     sqlx::Error::Protocol(format!("capability catalog rejected: {message}"))
 }
 
+async fn verify_postgres_historical_staging_column(
+    c: &mut AnyConnection,
+) -> Result<(), sqlx::Error> {
+    let retirement_column = sqlx::query(
+        "SELECT format_type(a.atttypid,a.atttypmod) AS typ,a.attnotnull FROM pg_attribute a WHERE a.attrelid=to_regclass('archive_staging_attempts') AND a.attname='historical_retirement' AND NOT a.attisdropped",
+    )
+    .fetch_optional(&mut *c)
+    .await?
+    .ok_or_else(|| drift("historical retirement column missing"))?;
+    if retirement_column.try_get::<String, _>("typ")? != "text"
+        || retirement_column.try_get::<bool, _>("attnotnull")?
+    {
+        return Err(drift("historical retirement column signature differs"));
+    }
+    Ok(())
+}
+
 pub(in crate::db) async fn inspect(
     c: &mut AnyConnection,
     role: CapabilityRole,
@@ -184,17 +201,7 @@ pub(in crate::db) async fn inspect(
         crate::db::migrations::validate_archive_event_capability(c).await?;
     }
     if last >= 176 {
-        let retirement_column = sqlx::query(
-            "SELECT format_type(a.atttypid,a.atttypmod) AS typ,a.attnotnull FROM pg_attribute a WHERE a.attrelid=to_regclass('archive_staging_attempts') AND a.attname='historical_retirement' AND NOT a.attisdropped",
-        )
-        .fetch_optional(&mut *c)
-        .await?
-        .ok_or_else(|| drift("historical retirement column missing"))?;
-        if retirement_column.try_get::<String, _>("typ")? != "text"
-            || retirement_column.try_get::<bool, _>("attnotnull")?
-        {
-            return Err(drift("historical retirement column signature differs"));
-        }
+        verify_postgres_historical_staging_column(c).await?;
         signatures.push(CatalogSignature {
             object: "archive_staging_attempts.historical_retirement".into(),
             signature: "text:nullable=true".into(),
@@ -387,6 +394,73 @@ impl Database {
         }
         self.verify_generation_receipt_capture().await?;
         Ok(report)
+    }
+
+    /// Verify only the receipts and catalog used by the exact archive writer.
+    /// This does not certify the full serving schema or install its track.
+    pub(crate) async fn verify_reviewed_session_projection_schema(
+        &self,
+    ) -> Result<(), sqlx::Error> {
+        use crate::db::migrations;
+        let mut tx = self.pool.begin().await?;
+        let (registry, postgres) = match self.backend {
+            DatabaseBackend::PostgreSql => {
+                sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    .execute(&mut *tx)
+                    .await?;
+                (POSTGRES_MIGRATIONS, true)
+            }
+            DatabaseBackend::Sqlite => (migrations::SQLITE_MIGRATIONS, false),
+        };
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT version,name FROM schema_migrations WHERE version IN (174,175,176) ORDER BY version",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let expected = registry
+            .iter()
+            .filter(|migration| matches!(migration.version, 174..=176))
+            .map(|migration| (migration.version, migration.name));
+        if !rows
+            .iter()
+            .map(|(version, name)| (*version, name.as_str()))
+            .eq(expected)
+        {
+            return Err(drift(
+                "reviewed session projection requires migrations 174 through 176",
+            ));
+        }
+        if postgres {
+            migrations::validate_started_capability(&mut tx).await?;
+            migrations::validate_deferred_event_capability(&mut tx).await?;
+            migrations::validate_archive_event_capability(&mut tx).await?;
+            verify_postgres_historical_staging_column(&mut tx).await?;
+        } else {
+            migrations::validate_sqlite_deferred_event_capability(&mut tx).await?;
+            migrations::validate_sqlite_archive_event_capability(&mut tx).await?;
+            let columns: i64 = sqlx::query_scalar(
+                "SELECT CAST(COUNT(*) AS BIGINT)
+                 FROM pragma_table_info('archive_staging_attempts')
+                 WHERE name='historical_retirement' AND upper(type)='TEXT'
+                   AND [notnull]=0 AND dflt_value IS NULL AND pk=0",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            let started: i64 = sqlx::query_scalar(
+                "SELECT CAST(COUNT(*) AS BIGINT)
+                 FROM pragma_table_info('request_records')
+                 WHERE name='started_event_pending' AND upper(type)='BIGINT' AND [notnull]=1",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if columns != 1 || started != 1 {
+                return Err(drift(
+                    "reviewed session projection column signature differs",
+                ));
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn verify_capabilities(

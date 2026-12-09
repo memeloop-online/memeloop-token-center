@@ -1873,13 +1873,24 @@ impl Database {
         }
         sqlx::query("DELETE FROM conversation_semantic_payloads WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3")
             .bind(request_id.to_string()).bind(tenant_id.to_string()).bind(key_id.to_string()).execute(&mut *transaction).await?;
+        // The exact worker verified the started, terminal and archive
+        // event contracts before claiming this row. Ordinary workers still
+        // take all three decisions from their verified serving schema.
+        let (started_marker, deferred_events) = if exact.is_some() {
+            (true, (true, true))
+        } else {
+            (
+                !self.legacy163_mode()?,
+                (self.can_drain_deferred_terminal_events(), self.can_drain_archive_events()),
+            )
+        };
         if !emit_conversation_projected_event_in_transaction(
             &mut transaction,
             request_id,
             tenant_id,
             key_id,
-            !self.legacy163_mode()?,
-            (self.can_drain_deferred_terminal_events(), self.can_drain_archive_events()),
+            started_marker,
+            deferred_events,
         )
         .await? {
             return Ok(false);
