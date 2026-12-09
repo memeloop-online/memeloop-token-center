@@ -211,13 +211,15 @@ jobs:
           jq -e '.status == "reset" and .usage_state == "bootstrap-pending" and (.leader_epoch | type == "number" and . > 0 and floor == .)' \
             "$RUNNER_TEMP/rustfs-contract-evidence/bootstrap-reset.json" >/dev/null
           marker_epoch="$(jq -r .leader_epoch "$RUNNER_TEMP/rustfs-contract-evidence/bootstrap-reset.json")"
+          marker_next="$(jq -er ' .next_cycle | select(type == "number" and . >= 0 and floor == .)' "$RUNNER_TEMP/rustfs-contract-evidence/bootstrap-reset.json")"
           read_marker() {
             local result=0 label="$1"
             docker stop rustfs-contract >/dev/null
             sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/rustfs-contract-native-volume"
             RUSTUP_TOOLCHAIN=1.99.0 CARGO_TARGET_DIR="$RUNNER_TEMP/rustfs-contract-target" \
             RUSTFS_CONTRACT_VOLUME_ROOT="$RUNNER_TEMP/rustfs-contract-native-volume" \
-            RUSTFS_CONTRACT_EXPECT_EPOCH="$marker_epoch" \
+            RUSTFS_CONTRACT_EXPECT_EPOCH="$marker_epoch" RUSTFS_CONTRACT_EXPECT_NEXT_CYCLE="$marker_next" \
+            RUSTFS_CONTRACT_MARKER_STAGE="$label" \
               cargo test --manifest-path "$RUNNER_TEMP/rustfs-contract-source/Cargo.toml" --locked \
                 -p rustfs-scanner --lib scanner::tests::scanner_archive_contract_reads_actual_bootstrap_marker \
                 -- --exact --ignored --test-threads=1 \
