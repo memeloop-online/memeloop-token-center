@@ -28,6 +28,7 @@ async fn scanner_archive_contract_reads_actual_bootstrap_marker() {
         let successor = expected.checked_add(1).expect("reset epoch must have a direct successor");
         assert_eq!(marker.scanner_epoch, Some(successor), "only the immediately succeeding epoch is allowed");
         assert_eq!(fence_epoch, successor, "converged usage must match persisted fence epoch");
+        assert!(marker.is_complete_bucket_usage_snapshot(), "successor must satisfy the product completeness predicate");
         assert!(marker.usage_snapshot_complete && !marker.usage_snapshot_partial
             && marker.usage_snapshot_converged == Some(true) && !marker.usage_snapshot_bootstrap_pending,
             "successor must be a complete converged snapshot");

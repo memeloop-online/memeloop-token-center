@@ -36,7 +36,9 @@ cgroup=$(awk -F: '$1=="0"{print "/sys/fs/cgroup"$3}' "/proc/$pid/cgroup")
 cat "$cgroup/memory.swap.max" > "$RECEIPTS/swap-limit"
 awk '$5=="/data"{print}' "/proc/$pid/mountinfo" > "$RECEIPTS/data-mount"
 test -s "$RECEIPTS/data-mount"
-df -PT "/proc/$pid/root/data" > "$RECEIPTS/filesystem"
+assert_identity
+docker exec --user 10001:10001 "$container" df -P /data > "$RECEIPTS/filesystem"
+assert_identity
 signed() {
   curl --fail --silent --show-error --max-time 5 --aws-sigv4 'aws:amz:us-east-1:s3' \
     --user "$MTC_RUSTFS_TEST_ACCESS_KEY:$MTC_RUSTFS_TEST_SECRET_KEY" "$@"
@@ -62,7 +64,7 @@ capture() {
     mem=$(memory)
     io=$(cat "$cgroup/io.stat")
     [[ -n "$io" ]]
-    inode=$(df -Pi "/proc/$pid/root/data" | awk 'NR==2{printf "{\"total\":%s,\"used\":%s,\"free\":%s}",$2,$3,$4}')
+    inode=$(docker exec --user 10001:10001 "$container" df -Pi /data | awk 'NR==2{printf "{\"total\":%s,\"used\":%s,\"free\":%s}",$2,$3,$4}')
   fi
   http=$(signed "$MTC_RUSTFS_TEST_ENDPOINT/rustfs/admin/v3/realtime?types=512&n=1" |
     jq -ce '[.aggregated.http.requests[]|{method,operation,outcome,total}] | select(length>0)')
@@ -86,7 +88,7 @@ if [[ ${STARTUP_ONLY:-0} == 1 ]]; then
     mem=$(memory)
     io=$(cat "$cgroup/io.stat")
     [[ -n "$io" ]]
-    inode=$(df -Pi "/proc/$pid/root/data" | awk 'NR==2{printf "{\"total\":%s,\"used\":%s,\"free\":%s}",$2,$3,$4}')
+    inode=$(docker exec --user 10001:10001 "$container" df -Pi /data | awk 'NR==2{printf "{\"total\":%s,\"used\":%s,\"free\":%s}",$2,$3,$4}')
     jq -nce --arg at "$(date -u +%FT%T.%NZ)" --argjson identity "$expected" --argjson memory "$mem" \
       --arg io "$io" --argjson inodes "$inode" '{$at,$identity,$memory,$io,$inodes}' >> "$RECEIPTS/startup.jsonl"
     if (( SECONDS >= end )); then break; fi
