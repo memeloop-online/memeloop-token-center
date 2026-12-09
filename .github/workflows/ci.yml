@@ -1048,6 +1048,8 @@ jobs:
 
   memory-binary:
     # Run the same fail-closed scope detector here so runner queueing overlaps changes.
+    outputs:
+      memory: ${{ steps.memory-scope.outputs.memory }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -1134,8 +1136,8 @@ jobs:
           retention-days: 1
 
   release-input-assembly:
-    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.memory == 'true'
-    needs: [changes, memory-binary]
+    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.memory-binary.outputs.memory == 'true'
+    needs: [memory-binary]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
