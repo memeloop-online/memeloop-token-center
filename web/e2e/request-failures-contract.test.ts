@@ -35,3 +35,13 @@ test('request-page cleanup permits only its aborted read-only query POST', () =>
   assert.equal(isExpectedResourceAbort('POST', 'http://127.0.0.1/internal/v1/generations', 'net::ERR_ABORTED'), false);
   assert.equal(isExpectedResourceAbort('POST', 'not a URL', 'net::ERR_ABORTED'), false);
 });
+
+
+test('usage projection cleanup permits only its exact aborted read-only GET', () => {
+  const url = 'http://127.0.0.1/internal/v1/usage-analysis?projection=overview&tenant_external_id=e2e';
+  assert.equal(isExpectedResourceAbort('GET', url, 'net::ERR_ABORTED'), true);
+  assert.equal(isExpectedResourceAbort('POST', url, 'net::ERR_ABORTED'), false);
+  assert.equal(isExpectedResourceAbort('GET', url, 'net::ERR_CONNECTION_RESET'), false);
+  assert.equal(isExpectedResourceAbort('GET', url, 'net::ERR_FAILED'), false);
+  assert.equal(isExpectedResourceAbort('GET', `${url.split('?')[0]}/trends`, 'net::ERR_ABORTED'), false);
+});
