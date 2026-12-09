@@ -275,6 +275,9 @@ pub(super) async fn prepare(connection: &mut AnyConnection) -> Result<(), sqlx::
     }
     let mut busy = None;
     for group in 0..3 {
+        if group_metadata_present(connection, group).await? {
+            continue;
+        }
         let mut tx = connection.begin().await?;
         match install_metadata_group(&mut tx, group).await {
             Ok(()) => tx.commit().await?,
@@ -433,9 +436,14 @@ mod tests {
                 .unwrap();
         assert_eq!(registered, 0);
         blocked.rollback().await.unwrap();
-        drop(blocker);
-
+        let mut completed_group_reader = blocker.begin().await.unwrap();
+        sqlx::query("LOCK TABLE request_record_locators IN ACCESS SHARE MODE")
+            .execute(&mut *completed_group_reader)
+            .await
+            .unwrap();
         prepare(&mut conn).await.unwrap();
+        completed_group_reader.rollback().await.unwrap();
+        drop(blocker);
         let before: Vec<(String, i64)> = sqlx::query_as(
             "SELECT c.relname::text,c.oid::bigint FROM pg_class c
              JOIN pg_index i ON i.indexrelid=c.oid JOIN pg_namespace n ON n.oid=c.relnamespace
