@@ -984,22 +984,43 @@ impl Fixture {
             .await
             .unwrap();
         if project_terminal {
-            let terminal_owner = Uuid::now_v7();
-            assert!(
-                state
-                    .db
-                    .claim_terminal_projection_tasks(terminal_owner, 32)
+            // Request-source metadata is published independently and can enqueue
+            // archive events after finish returns. Drive the same ordered event
+            // publisher and fresh lease acquisition as the worker; a legitimate
+            // projection deferral is not a completed projection.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    state.db.publish_pending_proxy_started_events().await.unwrap();
+                    let terminal_owner = Uuid::now_v7();
+                    assert!(
+                        state
+                            .db
+                            .claim_terminal_projection_tasks(terminal_owner, 32)
+                            .await
+                            .unwrap()
+                            .contains(&request_id)
+                    );
+                    if state
+                        .db
+                        .project_claimed_terminal_projection_task(terminal_owner, request_id)
+                        .await
+                        .unwrap()
+                    {
+                        break;
+                    }
+                    let released: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM terminal_projection_outbox WHERE request_id=$1 AND projected_at IS NULL AND lease_owner IS NULL AND lease_expires_at IS NULL",
+                    )
+                    .bind(request_id.to_string())
+                    .fetch_one(&state.db.pool)
                     .await
-                    .unwrap()
-                    .contains(&request_id)
-            );
-            assert!(
-                state
-                    .db
-                    .project_claimed_terminal_projection_task(terminal_owner, request_id)
-                    .await
-                    .unwrap()
-            );
+                    .unwrap();
+                    assert_eq!(released, 1, "deferred projection must release its lease");
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the real ordered publisher must complete terminal projection");
         }
         Self {
             state,
