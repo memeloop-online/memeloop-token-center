@@ -57,7 +57,7 @@ def http_delta(a, b, mode, range_receipt=None):
     delta = {k: n-x.get(k, 0) for k, n in y.items()}
     writes = {m: sum(n for (method, _, _), n in delta.items() if method == m) for m in METHODS}
     get = sum(n for (method, op, status), n in delta.items()
-              if method == "GET" and "".join(c for c in op.lower() if c.isalpha()) in {"getobject", "s3getobject"}
+              if method == "GET" and "".join(c for c in op.lower().removeprefix("s3:") if c.isalpha()) == "getobject"
               and status == "2xx")
     if mode == "canary":
         need(all(writes[m] > 0 for m in ("PUT", "POST", "DELETE")) and get > 0,
