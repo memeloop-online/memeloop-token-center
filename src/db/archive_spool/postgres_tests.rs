@@ -6,6 +6,7 @@ use sqlx::{AnyPool, any::AnyPoolOptions};
 use tokio::task::JoinHandle;
 
 use super::*;
+use crate::db::requests::allocate_request_event_cursor;
 
 fn isolated_gateway_persistence(
     database_url: &str,
