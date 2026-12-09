@@ -433,15 +433,33 @@ async fn exercise_authority(database_url: String, directory: &std::path::Path, c
         CACHED_REVISIONS
     );
 
-    // Tampering cannot change a persisted inventory identity, and an absent
-    // local package cannot fall back to the old AppState startup runtime.
-    let manifest = a_root.join("example-policy-rewrite/plugin.json");
+    // Check tampering against the same grant and persisted candidate without
+    // changing the live inventory that the two AppStates can load.
+    let mut scratch_entry = trusted["a"].clone();
+    scratch_entry.root = directory.join("inventory-a-tamper");
+    let live_package = a_root.join("example-policy-rewrite");
+    let scratch_package = scratch_entry.root.join("example-policy-rewrite");
+    std::fs::create_dir_all(&scratch_package).unwrap();
+    for filename in ["plugin.json", "plugin.wasm", ".mtc-oci-install.json"] {
+        std::fs::copy(live_package.join(filename), scratch_package.join(filename)).unwrap();
+    }
+    let scratch = ApplicationPlugins::new(
+        first.db.clone(),
+        BTreeMap::from([("a".into(), scratch_entry)]),
+        &first.plugins,
+    )
+    .unwrap();
+    scratch.stage("a").await.unwrap();
+    let manifest = scratch_package.join("plugin.json");
     let original = std::fs::read(&manifest).unwrap();
     let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
     changed["contributions"]["providers"][0]["display_name"] = json!("forged contract");
     std::fs::write(&manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
-    assert!(authority_a.stage("a").await.is_err());
+    assert!(matches!(scratch.stage("a").await, Err(AppError::Forbidden)));
     std::fs::write(&manifest, original).unwrap();
+    scratch.stage("a").await.unwrap();
+
+    // An absent local package cannot fall back to the old AppState startup runtime.
     let warm_current = authority_a.pin().await.unwrap();
     let cold_authority = Arc::new(
         ApplicationPlugins::new(first.db.clone(), trusted.clone(), &first.plugins).unwrap(),

@@ -42,7 +42,10 @@ pub(in crate::db) async fn inspect(
         return Ok(None);
     }
     let last = *versions.last().unwrap();
-    if !(163..=173).contains(&last) {
+    if !POSTGRES_MIGRATIONS
+        .iter()
+        .any(|migration| migration.version == last)
+    {
         return Err(drift("unsupported migration sequence"));
     }
     let expected: Vec<_> = POSTGRES_MIGRATIONS
@@ -70,7 +73,11 @@ pub(in crate::db) async fn inspect(
         170 => SchemaTrack::Linear170,
         171 => SchemaTrack::Linear171,
         172 => SchemaTrack::Linear172,
-        _ => SchemaTrack::Linear173,
+        173 => SchemaTrack::Linear173,
+        174 => SchemaTrack::Linear174,
+        175 => SchemaTrack::Linear175,
+        176 => SchemaTrack::Linear176,
+        _ => return Err(drift("unsupported runtime schema track")),
     };
     let mut signatures = Vec::new();
     for requirement in permissions::requirements_at(role, last) {
@@ -139,6 +146,29 @@ pub(in crate::db) async fn inspect(
     }
     if last >= 173 {
         crate::db::migrations::validate_locator_window_capability(c).await?;
+    }
+    if last >= 174 {
+        crate::db::migrations::validate_deferred_event_capability(c).await?;
+    }
+    if last >= 175 {
+        crate::db::migrations::validate_archive_event_capability(c).await?;
+    }
+    if last >= 176 {
+        let retirement_column = sqlx::query(
+            "SELECT format_type(a.atttypid,a.atttypmod) AS typ,a.attnotnull FROM pg_attribute a WHERE a.attrelid=to_regclass('archive_staging_attempts') AND a.attname='historical_retirement' AND NOT a.attisdropped",
+        )
+        .fetch_optional(&mut *c)
+        .await?
+        .ok_or_else(|| drift("historical retirement column missing"))?;
+        if retirement_column.try_get::<String, _>("typ")? != "text"
+            || retirement_column.try_get::<bool, _>("attnotnull")?
+        {
+            return Err(drift("historical retirement column signature differs"));
+        }
+        signatures.push(CatalogSignature {
+            object: "archive_staging_attempts.historical_retirement".into(),
+            signature: "text:nullable=true".into(),
+        });
     }
     if last >= 168 {
         super::exact_import::verify_postgres(c).await?;
@@ -218,6 +248,12 @@ pub(in crate::db) async fn inspect(
             if last >= 173 {
                 ids.push("model.native_request_window.v1".to_owned());
             }
+            if last >= 174 {
+                ids.push("history.deferred_request_events.v1".to_owned());
+            }
+            if last >= 175 {
+                ids.push("history.deferred_archive_events.v1".to_owned());
+            }
             ids
         },
         verified_at: crate::db::unix_millis(),
@@ -234,6 +270,35 @@ impl Database {
         self.schema_track
             .set(track)
             .map_err(|_| drift("concurrent schema verification; retry initialization"))
+    }
+
+    /// Consumer readiness is established independently of producer activation.
+    /// It covers drain, ordering against projections and history transitions.
+    pub(crate) fn can_drain_deferred_terminal_events(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.deferred_operational_events_test.0
+        }
+        #[cfg(not(test))]
+        {
+            self.schema_track
+                .get()
+                .is_some_and(|track| track.linear_generation() >= 174)
+        }
+    }
+
+    /// Keep old synchronous producers until every publisher can drain and
+    /// fence deferred events. A local schema check alone cannot attest that.
+    pub(crate) fn should_defer_terminal_events(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.can_drain_deferred_terminal_events() && self.deferred_operational_events_test.1
+        }
+        #[cfg(not(test))]
+        {
+            self.can_drain_deferred_terminal_events()
+                && self.deferred_request_events != crate::config::DeferredRequestEvents::Off
+        }
     }
 
     pub(crate) fn legacy163_mode(&self) -> Result<bool, sqlx::Error> {
@@ -279,6 +344,7 @@ impl Database {
                 "Control requires verified operator human grants schema 172",
             ));
         }
+        self.verify_generation_receipt_capture().await?;
         Ok(report)
     }
 

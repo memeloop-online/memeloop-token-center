@@ -1236,5 +1236,3 @@ mod operational_plan_tests {
         isolated.cleanup().await;
     }
 }
-
-mod model_counts;

@@ -91,6 +91,40 @@ async fn contract(database_url: &str) {
         .unwrap();
     assert_eq!(stored.key, lease.key);
     assert_eq!(stored.bound_locator.as_deref(), Some(locator.as_str()));
+    sqlx::query("UPDATE archive_staging_attempts SET historical_retirement=$1 WHERE attempt_id=$2")
+        .bind("unknown-marker-fails-closed")
+        .bind(lease.key.attempt_id.to_string())
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    assert!(
+        database
+            .historical_staging_retirement_held(lease.key)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !database
+            .historical_staging_retirement_held(forged.key)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !database
+            .release_bound_archive_staging_attempt(lease.key, &locator)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        database
+            .archive_staging_attempt(lease.key.attempt_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .bound_locator
+            .as_deref(),
+        Some(locator.as_str()),
+    );
     database.pool.close().await;
 }
 
