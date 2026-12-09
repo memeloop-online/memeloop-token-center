@@ -17,6 +17,20 @@ const run = (command, args, env) => {
   if (r.error || r.status !== 0) throw r.error ?? new Error(`${command} exited ${r.status}`);
 };
 run(process.execPath, [join(dirname(new URL(import.meta.url).pathname), "rustfs-synthetic-usage-fixture.mjs"), input], process.env);
+for (const selector of [
+  "data_usage_define::cancelled_usage_decoder_releases_pending_object_reader",
+  "scanner::tests::scanner_usage_reset_rejects_complete_json_short_of_advertised_size",
+  "scanner::tests::scanner_usage_state_reset_slots_reject_primary_aba",
+  "scanner::tests::scanner_usage_state_reset_publishes_fenced_bootstrap_marker",
+]) {
+  const result = spawnSync("cargo", ["test", "--locked", "-p", "rustfs-scanner", "--lib", selector,
+    "--", "--exact", "--test-threads=1"], { cwd: source, env: process.env, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+  process.stdout.write(result.stdout ?? "");
+  process.stderr.write(result.stderr ?? "");
+  if (result.error || result.status !== 0 || !/^test result: ok\. 1 passed; 0 failed; 0 ignored;/m.test(result.stdout ?? "")) {
+    throw result.error ?? new Error(`Required exact test did not pass once: ${selector}`);
+  }
+}
 const seed = spawnSync("cargo", ["test", "--locked", "-p", "rustfs-scanner", "--lib", "scanner::tests::scanner_seed_legacy_usage_on_archive_contract_volume",
               "--", "--exact", "--ignored", "--test-threads=1"], {
   cwd: source,
