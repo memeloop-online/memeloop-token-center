@@ -26,6 +26,7 @@ on:
           - bfa-reader
           - e2db-raw
           - staging-155
+          - historical-retirement
           - next-release
           - admission-cancel
           - quota-outage
@@ -339,12 +340,18 @@ jobs:
           cargo test --locked --lib relocated_raw_root_replays_and_binds_published_body_without_retired_copy 2>&1 | tee /tmp/raw-publish-test.log
           grep -F '1 passed; 0 failed' /tmp/raw-publish-test.log
   staging-contract:
-    if: inputs.contract == 'staging-155'
+    if: inputs.contract == 'staging-155' || inputs.contract == 'historical-retirement'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
     services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8
+        env:
+          CLICKHOUSE_SKIP_USER_SETUP: '1'
+        ports: ['8123:8123']
+        options: --health-cmd "clickhouse-client --query 'SELECT 1'" --health-interval 5s --health-retries 20
       postgres:
         image: postgres:16-alpine
         env:
@@ -399,9 +406,27 @@ jobs:
           cargo test --locked --lib db::archive_staging::backend_tests 2>&1 | tee /tmp/staging-db.log
           grep -F '2 passed; 0 failed' /tmp/staging-db.log
           cargo test --locked --lib archive::routing_tests 2>&1 | tee /tmp/staging-routing.log
-          grep -F '6 passed; 0 failed' /tmp/staging-routing.log
+          case "${{ inputs.contract }}" in
+            historical-retirement) grep -F '9 passed; 0 failed; 1 ignored' /tmp/staging-routing.log ;;
+            staging-155) grep -F '6 passed; 0 failed' /tmp/staging-routing.log ;;
+          esac
           cargo test --locked --lib training_cas_real_s3_configuration_and_reader -- --ignored 2>&1 | tee /tmp/staging-rustfs.log
           grep -F '1 passed; 0 failed' /tmp/staging-rustfs.log
+      - name: Verify historical retirement with real PostgreSQL, ClickHouse and RustFS
+        if: inputs.contract == 'historical-retirement'
+        env:
+          SOURCE_REVISION: ${{ inputs.source_revision }}
+          MTC_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
+          MTC_REQUEST_HISTORY_URL: http://127.0.0.1:8123
+          MTC_REQUEST_HISTORY_DATABASE: historical_retirement_acceptance
+          MTC_RUSTFS_TEST_ENDPOINT: http://127.0.0.1:19000
+          MTC_RUSTFS_TEST_BUCKET: conversation-contract-test
+          MTC_RUSTFS_TEST_ACCESS_KEY: rustfs-test-fixture
+          MTC_RUSTFS_TEST_SECRET_KEY: synthetic-test-only-secret-707
+        run: |
+          test -n "$SOURCE_REVISION"
+          curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE historical_retirement_acceptance'
+          timeout 240s cargo test --locked --lib historical_retirement_waits_for_current_history_on_real_services -- --ignored --nocapture
   next-release-contract:
     if: inputs.contract == 'next-release'
     runs-on: ubuntu-24.04

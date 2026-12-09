@@ -8,6 +8,8 @@ struct VerifiedLegacyBinding {
     created_at: i64,
     attempt_id: String,
     updated_at: i64,
+    backend: Option<String>,
+    bare: bool,
 }
 
 impl Database {
@@ -319,7 +321,7 @@ impl Database {
         // A projection may discover a CAS root produced from a historical
         // original. Verify that original outside SQL locks; only the exact
         // observed pointer and complete request identity may then be replaced.
-        let legacy = if owner.is_some() {
+        let legacy = if let Some(owner) = owner {
             let query = match side {
                 "request" => {
                     "SELECT r.request_object AS old_locator, r.key_id, r.created_at FROM request_record_locators l JOIN request_records r ON r.id=l.id AND r.created_at=l.created_at AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id WHERE l.id=$1 AND l.tenant_id=$2"
@@ -340,20 +342,47 @@ impl Database {
                     !old.is_empty()
                         && old != &effective.object_locator
                         && old != &format!("gap://{request_id}/{side}")
-                        && !(side == "request"
-                            && old
-                                == &format!(
-                                    "staging/proxy/{request_id}/request/{request_id}/body.json"
-                                ))
                 }) {
                     // Completed typed attempts have a unique writer/key. A
                     // bound attempt cannot be reopened by begin/replay, and its
                     // writer finishes object I/O before committing this receipt.
-                    let receipt = sqlx::query("SELECT attempt_id, backend_identity, updated_at FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND purpose=$2 AND bound_locator=$3 AND state='bound' AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL")
-                        .bind(request_id.to_string()).bind(side).bind(&old)
+                    let bare = side == "request"
+                        && old
+                            == format!("staging/proxy/{request_id}/request/{request_id}/body.json");
+                    let receipt = sqlx::query("SELECT attempt_id, backend_identity, updated_at FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND purpose=$2 AND (($4=0 AND bound_locator=$3 AND state='bound') OR ($4=1 AND attempt_id=$1 AND backend_identity IS NULL AND state='cleanup_pending')) AND historical_retirement IS NULL AND empty_observed_at IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL")
+                        .bind(request_id.to_string()).bind(side).bind(&old).bind(i64::from(bare))
                         .fetch_optional(&self.pool).await?;
                     let Some(receipt) = receipt else {
-                        return Ok(false);
+                        // A historical request spool can be reconstructed after
+                        // both SQL bindings disappeared. With no staging receipt
+                        // there is nothing to retire: use the verified raw capture
+                        // for this projection, but keep the old request pointer.
+                        if !bare || !archive.verified_legacy_source(&old, &effective).await? {
+                            return Ok(false);
+                        }
+                        let mut tx = self.begin_write_transaction().await?;
+                        let still_owned = sqlx::query(
+                            "UPDATE conversation_projection_outbox SET attempts=attempts
+                             WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3
+                              AND projected_at IS NULL
+                              AND COALESCE(terminal_lease_owner,lease_owner)=$4
+                              AND COALESCE(terminal_lease_expires_at,lease_expires_at)>$5
+                              AND EXISTS (SELECT 1 FROM request_records
+                                WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$6 AND request_object=$7)
+                              AND NOT EXISTS (SELECT 1 FROM archive_staging_attempts WHERE attempt_id=$1)",
+                        )
+                        .bind(request_id.to_string())
+                        .bind(tenant_id.to_string())
+                        .bind(row.try_get::<String, _>("key_id")?)
+                        .bind(owner.to_string())
+                        .bind(unix_millis())
+                        .bind(row.try_get::<i64, _>("created_at")?)
+                        .bind(&old)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected() == 1;
+                        tx.commit().await?;
+                        return Ok(still_owned);
                     };
                     let attempt_id: String = receipt.try_get("attempt_id")?;
                     let backend: Option<String> = receipt.try_get("backend_identity")?;
@@ -364,7 +393,13 @@ impl Database {
                         &attempt_id,
                     )?
                     .with_backend_identity(backend.as_deref())?;
-                    if crate::archive_staging::validate_bound_locator(key, &old).is_err() {
+                    if crate::archive_staging::validate_bound_locator(key, &old).is_err()
+                        || crate::archive::CarrierObjectOwner::is_exact_carrier_locator(key, &old)
+                    {
+                        // Carrier callbacks can own this exact object outside
+                        // PG. Keep it on the original owner path rather than
+                        // giving the historical staging transaction authority
+                        // over a key independently releasable by that owner.
                         return Ok(false);
                     }
                     if archive.verified_legacy_source(&old, &effective).await? {
@@ -374,6 +409,8 @@ impl Database {
                             created_at: row.try_get("created_at")?,
                             attempt_id,
                             updated_at: receipt.try_get("updated_at")?,
+                            backend,
+                            bare,
                         })
                     } else {
                         return Ok(false);
@@ -393,7 +430,7 @@ impl Database {
         }
         let statement = match side {
             "request" => {
-                "UPDATE request_records SET request_object = $1 WHERE id = $2 AND tenant_id = $3 AND (($7 = 0 AND (request_object IS NULL OR request_object = '' OR request_object = $1 OR request_object = 'gap://' || id || '/request' OR request_object = 'staging/proxy/' || id || '/request/' || id || '/body.json')) OR ($7 = 1 AND request_object = $4 AND created_at = $5 AND key_id = $6))"
+                "UPDATE request_records SET request_object = $1 WHERE id = $2 AND tenant_id = $3 AND (($7 = 0 AND (request_object IS NULL OR request_object = '' OR request_object = $1 OR request_object = 'gap://' || id || '/request')) OR ($7 = 1 AND request_object = $4 AND created_at = $5 AND key_id = $6))"
             }
             "response" => {
                 "UPDATE request_records SET response_object = $1 WHERE id = $2 AND tenant_id = $3 AND (($7 = 0 AND (response_object IS NULL OR response_object = '' OR response_object = $1 OR response_object = 'gap://' || id || '/response')) OR ($7 = 1 AND response_object = $4 AND created_at = $5 AND key_id = $6))"
@@ -411,23 +448,30 @@ impl Database {
             }
         }
         if let Some(proof) = legacy.as_ref() {
-            let sql = match self.backend {
-                DatabaseBackend::PostgreSql => {
-                    "SELECT attempt_id FROM archive_staging_attempts WHERE attempt_id=$1 AND owner_kind='proxy_request' AND owner_id=$2 AND purpose=$3 AND bound_locator=$4 AND state='bound' AND updated_at=$5 AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL FOR UPDATE"
-                }
-                DatabaseBackend::Sqlite => {
-                    "SELECT attempt_id FROM archive_staging_attempts WHERE attempt_id=$1 AND owner_kind='proxy_request' AND owner_id=$2 AND purpose=$3 AND bound_locator=$4 AND state='bound' AND updated_at=$5 AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL"
-                }
+            // Hold the exact typed attempt under the same transaction and
+            // lease fence as the pointer swap. The generic release operation
+            // cannot move a held bound attempt into cleanup.
+            let held = super::archive_staging::HistoricalStagingHold {
+                old_locator: proof.old_locator.clone(),
+                attempt_id: proof.attempt_id.clone(),
+                backend_identity: proof.backend.clone(),
+                purpose: side.to_owned(),
+                bare: proof.bare,
             };
-            if sqlx::query(sql)
+            let marker = serde_json::to_string(&held)
+                .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
+            if sqlx::query("UPDATE archive_staging_attempts SET historical_retirement=$1 WHERE attempt_id=$2 AND owner_kind='proxy_request' AND owner_id=$3 AND purpose=$4 AND ((state='bound' AND bound_locator=$5 AND $7=0) OR (state='cleanup_pending' AND $7=1 AND attempt_id=owner_id AND backend_identity IS NULL)) AND backend_identity IS NOT DISTINCT FROM $8 AND updated_at=$6 AND historical_retirement IS NULL AND empty_observed_at IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL")
+                .bind(marker)
                 .bind(&proof.attempt_id)
                 .bind(request_id.to_string())
                 .bind(side)
                 .bind(&proof.old_locator)
                 .bind(proof.updated_at)
-                .fetch_optional(&mut *transaction)
+                .bind(i64::from(proof.bare))
+                .bind(&proof.backend)
+                .execute(&mut *transaction)
                 .await?
-                .is_none()
+                .rows_affected() != 1
             {
                 transaction.rollback().await?;
                 return Ok(false);
