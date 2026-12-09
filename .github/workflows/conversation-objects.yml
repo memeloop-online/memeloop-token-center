@@ -201,6 +201,37 @@ jobs:
           cargo test --locked --lib training_cas_real_s3_configuration_and_reader -- --ignored
           MTC_RUSTFS_TEST_CANONICAL_BUCKET=conversation-canonical-test cargo test --locked --lib rustfs_projection_writes_canonical_cas_and_preserves_old_sources -- --ignored
           cargo test --locked --lib rustfs_multipart_cas_promotion_and_restart_reconstruction -- --ignored
+          # Stop the normal scanner leader before the one-shot admin reset. Both
+          # fixture containers use the same tested image and disposable data volume.
+          start_marker_fixture() {
+            local scanner_enabled="$1"
+            docker run --detach --name rustfs-contract --publish 127.0.0.1:19000:9000 \
+              --mount "type=bind,source=$RUNNER_TEMP/rustfs-contract-native-volume/pool0/disk0,target=/data" \
+              --memory 1g --cpus 2 \
+              --env RUSTFS_ACCESS_KEY="$MTC_RUSTFS_TEST_ACCESS_KEY" \
+              --env RUSTFS_SECRET_KEY="$MTC_RUSTFS_TEST_SECRET_KEY" \
+              --env RUSTFS_SCANNER_ENABLED="$scanner_enabled" \
+              --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false \
+              --env RUSTFS_OBS_LOG_DIRECTORY= --env RUSTFS_OBS_LOGGER_LEVEL=warn \
+              --entrypoint /usr/bin/rustfs rustfs-contract-reviewed:local /data >/dev/null
+            test "$(docker inspect -f '{{.Image}}' rustfs-contract)" = "$(docker image inspect rustfs-contract-reviewed:local --format '{{.Id}}')"
+            # Observe the enabled scanner immediately, including its cold start.
+            if [ "$scanner_enabled" = true ]; then return; fi
+            local ready=false
+            for attempt in $(seq 1 60); do
+              if curl --fail --silent --aws-sigv4 'aws:amz:us-east-1:s3' \
+                --user "$MTC_RUSTFS_TEST_ACCESS_KEY:$MTC_RUSTFS_TEST_SECRET_KEY" \
+                "$MTC_RUSTFS_TEST_ENDPOINT/conversation-contract-test" >/dev/null; then
+                ready=true
+                break
+              fi
+              sleep 2
+            done
+            test "$ready" = true
+          }
+          docker stop rustfs-contract >/dev/null
+          docker rm rustfs-contract >/dev/null
+          start_marker_fixture false
           # This reset is restricted to the disposable fixture; its response contains
           # the persisted marker epoch, not a synthetic expected value.
           curl --fail --silent --show-error --aws-sigv4 'aws:amz:us-east-1:s3' \
@@ -229,7 +260,8 @@ jobs:
             grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/rustfs-contract-evidence/marker-$label.log"
           }
           read_marker before-restart
-          docker start rustfs-contract >/dev/null
+          docker rm rustfs-contract >/dev/null
+          start_marker_fixture true
           RUSTFS_REVIEW_IMAGE_ID="$(docker image inspect rustfs-contract-reviewed:local --format '{{.Id}}')" \
           RECEIPTS="$RUNNER_TEMP/rustfs-contract-evidence/marker-restart-startup" STARTUP_ONLY=1 \
             bash .github/rustfs-contract/observe-review-image.sh
