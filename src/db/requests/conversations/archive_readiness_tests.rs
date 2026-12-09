@@ -3947,6 +3947,14 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
                 source: "native".into(), tenant_id: tenant, request_id: request,
                 key_id: exact.key_id, created_at,
             };
+            // This fixture starts History after projection. Backfill journals
+            // that legacy source, but does not freeze a current exact head.
+            // Use the same capture as the live projector before exact delivery.
+            let mut capture = db.begin_write_transaction().await.unwrap();
+            crate::db::history_immutable_outbox::capture_request_in_transaction(
+                &mut capture, &request.to_string(),
+            ).await.unwrap();
+            capture.commit().await.unwrap();
             let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_history_export WHERE source <> 'native' OR request_id <> $1")
                 .bind(request.to_string()).fetch_one(&db.pool).await.unwrap();
             let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
