@@ -106,10 +106,6 @@ async fn conversion_contract(url: &str) {
             .await
             .unwrap();
     }
-    sqlx::query("DROP INDEX request_record_locators_created_tenant_id_idx")
-        .execute(&database.pool)
-        .await
-        .unwrap();
     sqlx::query("DELETE FROM schema_migrations WHERE version >= 127")
         .execute(&database.pool)
         .await

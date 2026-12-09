@@ -183,10 +183,6 @@ async fn upgrade_contract(database: &Database) {
             .await
             .unwrap();
     }
-    sqlx::query("DROP INDEX request_record_locators_created_tenant_id_idx")
-        .execute(&database.pool)
-        .await
-        .unwrap();
     sqlx::query("DELETE FROM schema_migrations WHERE version >= 115")
         .execute(&database.pool)
         .await
