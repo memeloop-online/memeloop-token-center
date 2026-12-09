@@ -74,6 +74,7 @@ pub(crate) use semantic_publication::SemanticBindingProof;
 pub use semantic_publication::{SemanticArchiveAuthority, SemanticPublication};
 pub(crate) use semantic_view::SemanticViewPage;
 mod session_projection;
+pub(crate) use session_projection::same_raw_bytes;
 mod staging;
 mod supplier_summary;
 mod terminal_receipts;
