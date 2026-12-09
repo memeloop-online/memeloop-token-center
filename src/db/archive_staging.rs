@@ -391,6 +391,24 @@ impl Database {
         &self,
         owner: ArchiveStagingLeaseOwner,
     ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
+        self.claim_archive_staging_cleanup_scoped(owner, None).await
+    }
+
+    pub(crate) async fn claim_reviewed_staging_cleanup(
+        &self,
+        owner: ArchiveStagingLeaseOwner,
+        key: ArchiveStagingKey,
+        marker: &str,
+    ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
+        self.claim_archive_staging_cleanup_scoped(owner, Some((key, marker)))
+            .await
+    }
+
+    async fn claim_archive_staging_cleanup_scoped(
+        &self,
+        owner: ArchiveStagingLeaseOwner,
+        exact: Option<(ArchiveStagingKey, &str)>,
+    ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
         let mut transaction = self.begin_write_transaction().await?;
         let now = archive_database_now(&mut transaction, self.backend).await?;
         let query = match self.backend {
@@ -401,12 +419,39 @@ impl Database {
                 "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%') AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, attempt_id LIMIT 1"
             }
         };
-        let Some(row) = sqlx::query(query)
-            .bind(now)
-            .bind(now)
-            .fetch_optional(&mut *transaction)
-            .await?
-        else {
+        let row = if let Some((key, marker)) = exact {
+            if !marker.starts_with("verified:") {
+                return Ok(None);
+            }
+            let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+                " FOR UPDATE SKIP LOCKED"
+            } else {
+                ""
+            };
+            let statement = format!("SELECT * FROM archive_staging_attempts WHERE attempt_id=$3 AND historical_retirement=$4
+                AND state='cleanup_pending' AND next_cleanup_at <= $1
+                AND (lease_expires_at IS NULL OR lease_expires_at <= $2){lock}");
+            let row = sqlx::query(sqlx::AssertSqlSafe(statement))
+                .bind(now)
+                .bind(now)
+                .bind(key.attempt_id.to_string())
+                .bind(marker)
+                .fetch_optional(&mut *transaction)
+                .await?;
+            if let Some(row) = &row
+                && archive_staging_key_from_row(row)? != key
+            {
+                return Ok(None);
+            }
+            row
+        } else {
+            sqlx::query(query)
+                .bind(now)
+                .bind(now)
+                .fetch_optional(&mut *transaction)
+                .await?
+        };
+        let Some(row) = row else {
             transaction.commit().await?;
             return Ok(None);
         };

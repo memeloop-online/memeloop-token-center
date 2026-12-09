@@ -2,14 +2,41 @@ use super::*;
 use crate::archive::{ArchiveStore, ConversationBodyReference};
 use bytes::Bytes;
 
+use super::archive_staging::HistoricalStagingHold;
+
+pub(in crate::db) struct VerifiedLegacyStaging {
+    hold: HistoricalStagingHold,
+    updated_at: i64,
+}
+
 struct VerifiedLegacyBinding {
-    old_locator: String,
     key_id: String,
     created_at: i64,
-    attempt_id: String,
-    updated_at: i64,
-    backend: Option<String>,
-    bare: bool,
+    staging: VerifiedLegacyStaging,
+}
+
+fn is_bare_legacy_request(request_id: Uuid, side: &str, old: &str) -> bool {
+    side == "request" && old == format!("staging/proxy/{request_id}/request/{request_id}/body.json")
+}
+
+impl VerifiedLegacyStaging {
+    fn validates_owner(&self, request_id: Uuid) -> Result<bool, AppError> {
+        let hold = &self.hold;
+        let key = crate::archive_staging::ArchiveStagingKey::from_database(
+            "proxy_request",
+            &request_id.to_string(),
+            &hold.purpose,
+            &hold.attempt_id,
+        )?
+        .with_backend_identity(hold.backend_identity.as_deref())?;
+        Ok(
+            crate::archive_staging::validate_bound_locator(key, &hold.old_locator).is_ok()
+                && !crate::archive::CarrierObjectOwner::is_exact_carrier_locator(
+                    key,
+                    &hold.old_locator,
+                ),
+        )
+    }
 }
 
 impl Database {
@@ -343,16 +370,9 @@ impl Database {
                         && old != &effective.object_locator
                         && old != &format!("gap://{request_id}/{side}")
                 }) {
-                    // Completed typed attempts have a unique writer/key. A
-                    // bound attempt cannot be reopened by begin/replay, and its
-                    // writer finishes object I/O before committing this receipt.
-                    let bare = side == "request"
-                        && old
-                            == format!("staging/proxy/{request_id}/request/{request_id}/body.json");
-                    let receipt = sqlx::query("SELECT attempt_id, backend_identity, updated_at FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND purpose=$2 AND (($4=0 AND bound_locator=$3 AND state='bound') OR ($4=1 AND attempt_id=$1 AND backend_identity IS NULL AND state='cleanup_pending')) AND historical_retirement IS NULL AND empty_observed_at IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL")
-                        .bind(request_id.to_string()).bind(side).bind(&old).bind(i64::from(bare))
-                        .fetch_optional(&self.pool).await?;
-                    let Some(receipt) = receipt else {
+                    let bare = is_bare_legacy_request(request_id, side, &old);
+                    let Some(staging) = self.inspect_legacy_staging(request_id, side, &old).await?
+                    else {
                         // A historical request spool can be reconstructed after
                         // both SQL bindings disappeared. With no staging receipt
                         // there is nothing to retire: use the verified raw capture
@@ -384,33 +404,14 @@ impl Database {
                         tx.commit().await?;
                         return Ok(still_owned);
                     };
-                    let attempt_id: String = receipt.try_get("attempt_id")?;
-                    let backend: Option<String> = receipt.try_get("backend_identity")?;
-                    let key = crate::archive_staging::ArchiveStagingKey::from_database(
-                        "proxy_request",
-                        &request_id.to_string(),
-                        side,
-                        &attempt_id,
-                    )?
-                    .with_backend_identity(backend.as_deref())?;
-                    if crate::archive_staging::validate_bound_locator(key, &old).is_err()
-                        || crate::archive::CarrierObjectOwner::is_exact_carrier_locator(key, &old)
-                    {
-                        // Carrier callbacks can own this exact object outside
-                        // PG. Keep it on the original owner path rather than
-                        // giving the historical staging transaction authority
-                        // over a key independently releasable by that owner.
+                    if !staging.validates_owner(request_id)? {
                         return Ok(false);
                     }
                     if archive.verified_legacy_source(&old, &effective).await? {
                         Some(VerifiedLegacyBinding {
-                            old_locator: old,
                             key_id: row.try_get("key_id")?,
                             created_at: row.try_get("created_at")?,
-                            attempt_id,
-                            updated_at: receipt.try_get("updated_at")?,
-                            backend,
-                            bare,
+                            staging,
                         })
                     } else {
                         return Ok(false);
@@ -447,41 +448,22 @@ impl Database {
                 return Ok(false);
             }
         }
-        if let Some(proof) = legacy.as_ref() {
-            // Hold the exact typed attempt under the same transaction and
-            // lease fence as the pointer swap. The generic release operation
-            // cannot move a held bound attempt into cleanup.
-            let held = super::archive_staging::HistoricalStagingHold {
-                old_locator: proof.old_locator.clone(),
-                attempt_id: proof.attempt_id.clone(),
-                backend_identity: proof.backend.clone(),
-                purpose: side.to_owned(),
-                bare: proof.bare,
-            };
-            let marker = serde_json::to_string(&held)
-                .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
-            if sqlx::query("UPDATE archive_staging_attempts SET historical_retirement=$1 WHERE attempt_id=$2 AND owner_kind='proxy_request' AND owner_id=$3 AND purpose=$4 AND ((state='bound' AND bound_locator=$5 AND $7=0) OR (state='cleanup_pending' AND $7=1 AND attempt_id=owner_id AND backend_identity IS NULL)) AND backend_identity IS NOT DISTINCT FROM $8 AND updated_at=$6 AND historical_retirement IS NULL AND empty_observed_at IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL")
-                .bind(marker)
-                .bind(&proof.attempt_id)
-                .bind(request_id.to_string())
-                .bind(side)
-                .bind(&proof.old_locator)
-                .bind(proof.updated_at)
-                .bind(i64::from(proof.bare))
-                .bind(&proof.backend)
-                .execute(&mut *transaction)
+        if let Some(proof) = legacy.as_ref()
+            && !Self::hold_verified_legacy_staging(&mut transaction, request_id, &proof.staging)
                 .await?
-                .rows_affected() != 1
-            {
-                transaction.rollback().await?;
-                return Ok(false);
-            }
+        {
+            transaction.rollback().await?;
+            return Ok(false);
         }
         let changed = sqlx::query(statement)
             .bind(&effective.object_locator)
             .bind(request_id.to_string())
             .bind(tenant_id.to_string())
-            .bind(legacy.as_ref().map(|proof| proof.old_locator.as_str()))
+            .bind(
+                legacy
+                    .as_ref()
+                    .map(|proof| proof.staging.hold.old_locator.as_str()),
+            )
             .bind(legacy.as_ref().map(|proof| proof.created_at))
             .bind(legacy.as_ref().map(|proof| proof.key_id.as_str()))
             .bind(if legacy.is_some() { 1_i64 } else { 0_i64 })
@@ -500,6 +482,86 @@ impl Database {
         }
         transaction.commit().await?;
         Ok(changed.rows_affected() == 1)
+    }
+
+    async fn inspect_legacy_staging(
+        &self,
+        request_id: Uuid,
+        side: &str,
+        old: &str,
+    ) -> Result<Option<VerifiedLegacyStaging>, AppError> {
+        let bare = is_bare_legacy_request(request_id, side, old);
+        let receipt = sqlx::query("SELECT attempt_id, backend_identity, updated_at FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND purpose=$2 AND (($4=0 AND bound_locator=$3 AND state='bound') OR ($4=1 AND attempt_id=$1 AND backend_identity IS NULL AND state='cleanup_pending')) AND historical_retirement IS NULL AND empty_observed_at IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL")
+            .bind(request_id.to_string()).bind(side).bind(old).bind(i64::from(bare))
+            .fetch_optional(&self.pool).await?;
+        receipt
+            .map(|row| {
+                Ok(VerifiedLegacyStaging {
+                    hold: HistoricalStagingHold {
+                        old_locator: old.to_owned(),
+                        attempt_id: row.try_get("attempt_id")?,
+                        backend_identity: row.try_get("backend_identity")?,
+                        purpose: side.to_owned(),
+                        bare,
+                    },
+                    updated_at: row.try_get("updated_at")?,
+                })
+            })
+            .transpose()
+    }
+
+    pub(in crate::db) async fn verify_exact_secondary_staging(
+        &self,
+        exact: &crate::db::ExactSecondaryBodyClaim,
+        objects: &[crate::archive::CasArchiveObject; 2],
+    ) -> Result<Vec<VerifiedLegacyStaging>, AppError> {
+        let archive = self.body_archive()?;
+        let mut holds = Vec::new();
+        for (side, old, new) in [
+            ("request", &exact.request.object_locator, &objects[0]),
+            ("response", &exact.response.object_locator, &objects[1]),
+        ] {
+            if old == &new.object_locator
+                || crate::archive::is_tenant_cas_location(exact.tenant_id, old)
+            {
+                continue;
+            }
+            let Some(staging) = self
+                .inspect_legacy_staging(exact.request_id, side, old)
+                .await?
+            else {
+                return Err(AppError::storage("exact_session_body_staging_unprotected"));
+            };
+            if !staging.validates_owner(exact.request_id)?
+                || !archive.verified_legacy_source(old, new).await?
+            {
+                return Err(AppError::storage("exact_session_body_staging_unprotected"));
+            }
+            holds.push(staging);
+        }
+        Ok(holds)
+    }
+
+    pub(in crate::db) async fn hold_verified_legacy_staging(
+        transaction: &mut Transaction<'_, Any>,
+        request_id: Uuid,
+        proof: &VerifiedLegacyStaging,
+    ) -> Result<bool, AppError> {
+        let hold = &proof.hold;
+        let marker = serde_json::to_string(hold)
+            .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
+        let updated = sqlx::query("UPDATE archive_staging_attempts SET historical_retirement=$1 WHERE attempt_id=$2 AND owner_kind='proxy_request' AND owner_id=$3 AND purpose=$4 AND ((state='bound' AND bound_locator=$5 AND $7=0) OR (state='cleanup_pending' AND $7=1 AND attempt_id=owner_id AND backend_identity IS NULL)) AND backend_identity IS NOT DISTINCT FROM $8 AND updated_at=$6 AND historical_retirement IS NULL AND empty_observed_at IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL")
+            .bind(marker)
+            .bind(&hold.attempt_id)
+            .bind(request_id.to_string())
+            .bind(&hold.purpose)
+            .bind(&hold.old_locator)
+            .bind(proof.updated_at)
+            .bind(i64::from(hold.bare))
+            .bind(&hold.backend_identity)
+            .execute(&mut **transaction)
+            .await?;
+        Ok(updated.rows_affected() == 1)
     }
 
     pub(crate) async fn conversation_object_context(
