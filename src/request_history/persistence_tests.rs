@@ -1694,8 +1694,8 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
             .await
             .unwrap();
             assert_eq!(
-                canonical_hash(&delivered).unwrap(),
-                canonical_hash(&replay).unwrap()
+                crate::request_history::canonical_hash(&delivered).unwrap(),
+                crate::request_history::canonical_hash(&replay).unwrap()
             );
             let unrelated_after: Vec<(i64, String, String)> = sqlx::query_as(
                 "SELECT revision,source,request_id FROM request_history_export WHERE NOT(source='native' AND request_id=$1) ORDER BY revision",
