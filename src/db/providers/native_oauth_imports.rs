@@ -742,9 +742,21 @@ mod tests {
     }
 
     fn bind_current(inputs: &mut [NativeOAuthImportAccountInput], current: &[UpstreamAccountView]) {
-        for (input, account) in inputs.iter_mut().zip(current) {
+        for input in inputs {
+            let account = current
+                .iter()
+                .find(|account| {
+                    account.import_source_identity_hash.as_deref()
+                        == Some(input.source_identity_hash.as_str())
+                })
+                .expect("current account with persisted import provenance");
             input.expected_current_account_id = Some(account.id.to_string());
-            input.expected_current_document_sha256 = account.import_source_document_sha256.clone();
+            input.expected_current_document_sha256 = Some(
+                account
+                    .import_source_document_sha256
+                    .clone()
+                    .expect("current import receipt document digest"),
+            );
             input.expected_current_credential_generation = Some(account.credential_generation);
         }
     }
@@ -771,7 +783,6 @@ mod tests {
             json!({"package_id":"kimi-second", "package_digest":format!("sha256:{}", "b".repeat(64))}),
         ];
         let key_name = crate::plugin::provider_forward::CONFIG_KEY;
-        let mut bound_accounts = Vec::new();
         let mut refresh_pins = Vec::new();
         for (account, pin) in created.accounts.iter().zip(&pins) {
             let mut config = account.config.clone();
@@ -794,24 +805,23 @@ mod tests {
             });
             state["refresh_binding"] = refresh_pin.clone();
             refresh_pins.push(refresh_pin);
-            let bound = db
-                .update_upstream_account(
-                    account.id,
-                    tenant,
-                    crate::db::UpdateUpstreamAccountInput {
-                        name: account.name.clone(),
-                        config,
-                        expected_updated_at: account.updated_at,
-                        expected_credential_generation: Some(account.credential_generation),
-                        credential: Some(credential),
-                    },
-                    key,
-                )
-                .await
-                .unwrap();
-            bound_accounts.push(bound);
+            db.update_upstream_account(
+                account.id,
+                tenant,
+                crate::db::UpdateUpstreamAccountInput {
+                    name: account.name.clone(),
+                    config,
+                    expected_updated_at: account.updated_at,
+                    expected_credential_generation: Some(account.credential_generation),
+                    credential: Some(credential),
+                },
+                key,
+            )
+            .await
+            .unwrap();
         }
 
+        let bound_accounts = db.list_upstream_accounts(tenant).await.unwrap();
         let mut current_inputs = created_inputs;
         bind_current(&mut current_inputs, &bound_accounts);
         let mut forged = current_inputs.clone();
@@ -819,7 +829,7 @@ mod tests {
         assert!(matches!(
             db.import_native_kimi_oauth_cohort(forged, approval(), key)
                 .await,
-            Err(AppError::BadRequest(_))
+            Err(AppError::BadRequest(message)) if message == "native Kimi OAuth cohort is invalid"
         ));
         let replayed = db
             .import_native_kimi_oauth_cohort(current_inputs.clone(), approval(), key)
