@@ -328,11 +328,44 @@ async fn pending_fast_terminal_contract(fixture: Fixture) {
         .unwrap();
     rearm_started(&fixture, &mut tx).await;
     tx.commit().await.unwrap();
+    let audit_sqlite = matches!(fixture.database.backend, DatabaseBackend::Sqlite);
+    if audit_sqlite {
+        sqlx::raw_sql("CREATE TABLE started_pending_mutations (request_id TEXT NOT NULL); CREATE TRIGGER audit_started_pending_mutation AFTER UPDATE OF started_event_pending ON request_records BEGIN INSERT INTO started_pending_mutations VALUES (NEW.id); END")
+            .execute(&fixture.database.pool)
+            .await
+            .unwrap();
+    }
     let mut interrupted = fixture.database.begin_write_transaction().await.unwrap();
     crate::db::requests::lifecycle::publish_pending_started_in_transaction(&mut interrupted, &id)
         .await
         .unwrap();
+    if audit_sqlite {
+        let mutations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM started_pending_mutations WHERE request_id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&mut *interrupted)
+        .await
+        .unwrap();
+        assert_eq!(
+            mutations, 1,
+            "SQLite preparation clears pending in one mutation"
+        );
+    }
     interrupted.rollback().await.unwrap();
+    if audit_sqlite {
+        let mutations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM started_pending_mutations WHERE request_id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&fixture.database.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            mutations, 0,
+            "rollback discards the SQLite pending mutation"
+        );
+    }
     let pending = pending_started(&fixture, &id, &fixture.reservation.id.to_string()).await;
     assert_eq!(
         pending, 1,
@@ -359,6 +392,19 @@ async fn pending_fast_terminal_contract(fixture: Fixture) {
         .map(|row| row.try_get("event_kind").unwrap())
         .collect();
     assert_eq!(kinds, ["started", "finished"]);
+    if audit_sqlite {
+        let mutations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM started_pending_mutations WHERE request_id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&fixture.database.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            mutations, 1,
+            "SQLite commit and replay retain only one pending mutation"
+        );
+    }
     fixture.assert_unsettled().await;
     fixture.close().await;
 }
