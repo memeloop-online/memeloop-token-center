@@ -295,9 +295,11 @@ pub(crate) async fn run(state: AppState, mut shutdown: tokio::sync::watch::Recei
             _ = crate::worker::wait_for_shutdown(&mut shutdown) => return,
             result = async {
                 let cleanup = async {
-                    if cleanup_due {
-                        let _ = tokio::time::timeout(Duration::from_millis(100),
-                            state.db.prune_allocation_history(tick_at)).await;
+                    if cleanup_due
+                        && let Err(error) = state.db.prune_allocation_history(tick_at).await
+                    {
+                        tracing::warn!(%error, operation = "allocation_history_prune",
+                            "allocation history cleanup deferred");
                     }
                 };
                 let (result, ()) = tokio::join!(refresh_batch(&state, tick_at), cleanup);

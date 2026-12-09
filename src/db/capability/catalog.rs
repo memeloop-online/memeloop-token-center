@@ -75,7 +75,9 @@ pub(in crate::db) async fn inspect(
         172 => SchemaTrack::Linear172,
         173 => SchemaTrack::Linear173,
         174 => SchemaTrack::Linear174,
-        _ => SchemaTrack::Linear175,
+        175 => SchemaTrack::Linear175,
+        176 => SchemaTrack::Linear176,
+        _ => return Err(drift("unsupported runtime schema track")),
     };
     let mut signatures = Vec::new();
     for requirement in permissions::requirements_at(role, last) {

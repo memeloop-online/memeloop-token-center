@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser } from 'playwright';
 import { seedOidcIdentity } from './oidc-https-fixture.mjs';
-import { ApiError, streamSse } from '../../src/api.js';
+import { ApiError, consumeSseResponse } from '../../src/api.js';
 import type { RequestEvent } from '../../src/types.js';
 
 const bootstrapToken = process.env.MTC_E2E_SERVICE_TOKEN
@@ -117,9 +119,12 @@ export function observeSessionReadyRequests({
         url.searchParams.set('after_event_id', eventId);
       }
       try {
-        await streamSse<RequestEvent>(
-          url.toString(),
-          credential,
+        const response = await fetch(url, {
+          headers: { Authorization: `Bearer ${credential}` },
+          signal, redirect: 'error', cache: 'no-store',
+        });
+        await consumeSseResponse<RequestEvent>(
+          response,
           signal,
           ({ id, event: eventName, data: event }) => {
             assert.equal(id, event.event_id, 'request-event SSE id must match its durable event id');
@@ -252,11 +257,15 @@ class E2ERuntime {
   oidcOAuthAccount?: { id: string; credential_generation: number };
   oidcOtherAccount?: { id: string; tenant_external_id: string };
   oidc?: { origin: string; issuer: string; chromiumHome: string; ca: string };
+  private originalNodeCertificates?: string[];
   private server?: ChildProcess;
   private serverExit?: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
   async start(): Promise<void> {
     assert.equal(this.server, undefined, 'the e2e runtime must start only once');
+    // Existing browser journeys use the signed HTTPS fixture by default.
+    // Missing binary or NSS tooling remains a startup error.
+    process.env.MTC_E2E_OIDC_FIXTURE ??= '1';
     const serverPath = fileURLToPath(new URL('../server.mjs', import.meta.url));
     const webRoot = resolve(dirname(serverPath), '..');
     const server = spawn(process.execPath, [serverPath], {
@@ -284,6 +293,11 @@ class E2ERuntime {
       server.once('exit', (code, signal) => resolveExit({ code, signal }));
     });
     await Promise.all([this.waitUntilMockOwned(), oidcReady]);
+    if (this.oidc) {
+      // route.fetch runs in this Node process, outside Chromium's NSS store.
+      this.originalNodeCertificates = getCACertificates('default');
+      setDefaultCACertificates([...this.originalNodeCertificates, await readFile(this.oidc.ca, 'utf8')]);
+    }
     await this.waitUntilReady();
     this.seed = await seedThroughHttp();
     if (this.oidc) {
@@ -331,6 +345,10 @@ class E2ERuntime {
     const browser = this.browser;
     this.browser = undefined;
     if (browser) await browser.close();
+    if (this.originalNodeCertificates) {
+      setDefaultCACertificates(this.originalNodeCertificates);
+      this.originalNodeCertificates = undefined;
+    }
 
     const server = this.server;
     const serverExit = this.serverExit;

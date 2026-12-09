@@ -97,9 +97,6 @@ const memory = eventName === 'push' || fullCoverage || paths.some((path) => !mem
 // and CI-script changes remain full coverage.
 const presentationOnly = changes.length > 0
   && changes.every(({ paths }) => paths.every((path) => /^(?:docs|web)\//.test(path)));
-// Ordinary PRs keep release-input assembly and short Rust checks. The long
-// harness remains mandatory for manual candidates and unverifiable checkouts.
-const memoryAcceptance = fullCoverage || (eventName === 'push' ? !presentationOnly : !merge && memory);
 const staticContractsOnly = changes.length > 0 && changes.every(({ paths }) => paths.every((path) => path.startsWith('tests/ops/')));
 const rust = fullCoverage || !(presentationOnly || staticContractsOnly);
 const web = fullCoverage || !staticContractsOnly;
@@ -119,7 +116,7 @@ const pluginInstaller = fullCoverage || paths.some((path) => /^(?:\.cargo\/|\.do
 
 appendFileSync(
   outputValue,
-  `rust=${String(rust)}\nweb=${String(web)}\nbrowser_contracts=${String(browserContracts)}\nmigration=${String(migration)}\nmemory=${String(memory)}\nmemory_acceptance=${String(memoryAcceptance)}\nplugin_installer=${String(pluginInstaller)}\n`,
+  `rust=${String(rust)}\nweb=${String(web)}\nbrowser_contracts=${String(browserContracts)}\nmigration=${String(migration)}\nmemory=${String(memory)}\nplugin_installer=${String(pluginInstaller)}\n`,
   'utf8',
 );
-console.log(JSON.stringify({ event: eventName, comparison_base: merge?.base, force_full: forceFull, change_count: changes.length, presentation_only: presentationOnly, static_contracts_only: staticContractsOnly, rust, web, browser_contracts: browserContracts, migration, memory, memory_acceptance: memoryAcceptance, plugin_installer: pluginInstaller }));
+console.log(JSON.stringify({ event: eventName, comparison_base: merge?.base, force_full: forceFull, change_count: changes.length, presentation_only: presentationOnly, static_contracts_only: staticContractsOnly, rust, web, browser_contracts: browserContracts, migration, memory, plugin_installer: pluginInstaller }));

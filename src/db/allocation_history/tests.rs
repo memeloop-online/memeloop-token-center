@@ -359,6 +359,27 @@ async fn exercise_coverage(url: &str) {
             .await
             .unwrap();
     }
+    renew(&db, fresh, sweep_at).await;
+    assert!(
+        !db.apply_allocation_history(fresh, "fixture", sweep_at)
+            .await
+            .unwrap()
+    );
+    let before_prune: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_allocation_history_contributions WHERE tenant_id=$1",
+    )
+    .bind(fresh.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        before_prune > 0,
+        "apply leaves expired physical rows to the shared prune"
+    );
+    assert!(
+        counts(&db, fresh, &accounts, sweep_at).await.is_empty(),
+        "expired hours cannot re-enter current allocation usage"
+    );
     db.prune_allocation_history(sweep_at).await.unwrap();
     let session_tenants: Vec<String> = sqlx::query_scalar(
         "SELECT tenant_id FROM group_allocation_sessions WHERE session_key='shared-session'",
@@ -472,13 +493,88 @@ async fn allocation_history_real_services_acceptance() {
         .unwrap();
     let request = values[0].identity.request_id;
     assert!(
-        db.allocation_reserve(tenant, None, request, None, (&a.to_string(), 1), now - 1000)
+        db.allocation_reserve(
+            tenant,
+            Some(0),
+            request,
+            None,
+            (&a.to_string(), 1),
+            now - 1000
+        )
+        .await
+        .unwrap()
+    );
+    // The foreground and history consumer fence the same tenant revision.
+    // A failed background apply must leave its committed exact receipts intact.
+    let mut foreground = db.begin_write_transaction().await.unwrap();
+    sqlx::query("UPDATE group_allocation_revisions SET revision=revision WHERE tenant_id=$1")
+        .bind(tenant.to_string())
+        .execute(&mut *foreground)
+        .await
+        .unwrap();
+    let contested_request = Uuid::now_v7();
+    assert!(
+        !db.allocation_reserve(
+            tenant,
+            Some(1),
+            contested_request,
+            None,
+            (&a.to_string(), 1),
+            now
+        )
+        .await
+        .unwrap(),
+        "foreground contention must return without an uncommitted reservation"
+    );
+    assert!(
+        db.refresh_allocation_clickhouse_batches(&client, tenant, now - 2000, 1)
+            .await
+            .is_err()
+    );
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_allocation_history_receipts WHERE tenant_id=$1",
+    )
+    .bind(tenant.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retained, ALLOCATION_PAGE as i64,
+        "failed revision acquisition retains every exact bootstrap receipt"
+    );
+    let applied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_allocation_history_contributions WHERE tenant_id=$1",
+    )
+    .bind(tenant.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(applied, 0);
+    foreground.rollback().await.unwrap();
+    let lease: String =
+        sqlx::query_scalar("SELECT lease FROM group_allocation_history_state WHERE tenant_id=$1")
+            .bind(tenant.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(
+        db.apply_allocation_history(tenant, &lease, now - 2000)
             .await
             .unwrap()
     );
-    db.refresh_allocation_clickhouse_batches(&client, tenant, now - 2000, 1)
+    assert!(
+        !db.allocation_reserve(
+            tenant,
+            Some(1),
+            contested_request,
+            None,
+            (&a.to_string(), 1),
+            now
+        )
         .await
-        .unwrap();
+        .unwrap(),
+        "the stale foreground revision must not overwrite the committed history batch"
+    );
     let ready: i64 =
         sqlx::query_scalar("SELECT ready FROM group_allocation_history_state WHERE tenant_id=$1")
             .bind(tenant.to_string())
@@ -513,14 +609,24 @@ async fn allocation_history_real_services_acceptance() {
     assert_eq!(correction_pending, 0);
     client.append(&[values[0].clone()]).await.unwrap();
     db.history_acknowledge(&[values[0].clone()]).await.unwrap();
+    // The interrupted owner keeps its real lease until expiry. Advance the
+    // fixture clock to that persisted boundary so restart takes over normally.
+    let resume_at: i64 = sqlx::query_scalar(
+        "SELECT lease_until FROM group_allocation_history_state WHERE tenant_id=$1",
+    )
+    .bind(tenant.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(resume_at > now);
     db.close().await;
     let db = Database::connect(isolated.as_str()).await.unwrap();
     for _ in 0..4 {
-        db.refresh_allocation_clickhouse(&client, tenant, now)
+        db.refresh_allocation_clickhouse(&client, tenant, resume_at)
             .await
             .unwrap();
     }
-    let result = counts(&db, tenant, &[a.to_string(), b.to_string()], now).await;
+    let result = counts(&db, tenant, &[a.to_string(), b.to_string()], resume_at).await;
     assert_eq!(
         result.get(&a.to_string()),
         Some(&(

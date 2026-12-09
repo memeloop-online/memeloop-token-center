@@ -331,7 +331,7 @@ impl HistorySourceSnapshot {
             .map(|row| row.0.clone())
             .collect::<Vec<_>>();
         let existing = reader.baseline_snapshots(&identities).await?;
-        let mut summaries = history_immutable_outbox::SummaryBatch::default();
+        let summaries = history_immutable_outbox::SummaryBatch::default();
         let mut expected = Vec::with_capacity(page.rows.len());
         let mut missing = Vec::new();
         for ((identity, revision, authority), existing) in page.rows.iter().zip(existing) {
@@ -342,7 +342,7 @@ impl HistorySourceSnapshot {
                             envelope,
                             identity.clone(),
                             *revision,
-                            &mut summaries,
+                            &summaries,
                         )
                         .await?
                 }
@@ -823,7 +823,6 @@ mod tests {
         database.migrate().await.unwrap();
         database.history_start().await.unwrap();
         let source = Database::connect_with_max(fixture.url(), 1).await.unwrap();
-        let writer = Database::connect_with_max(fixture.url(), 1).await.unwrap();
         // Deterministically race the successful horizon preflight with a new
         // activation epoch before either source barrier is acquired.
         let rejected = database
@@ -839,10 +838,31 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(receipts, 0, "pending epoch cannot obtain a source receipt");
-        // Await the rejected RR socket's queued rollback before inspecting its
-        // virtual transaction; the coordinator must not mistake it for a user.
-        drop(source.pool.acquire().await.unwrap());
-        assert!(database.history_capture_horizon_ready().await.unwrap());
+        // Finish a round trip after the rejected RR rollback, then keep the
+        // socket idle and checked out while observing the horizon. Dropping a
+        // checkout starts an asynchronous return-to-pool ping of its own.
+        {
+            let mut source_connection = source.pool.acquire().await.unwrap();
+            sqlx::query("SELECT 1")
+                .execute(&mut *source_connection)
+                .await
+                .unwrap();
+            let horizon_ready = database.history_capture_horizon_ready().await.unwrap();
+            if !horizon_ready {
+                // Failure-only metadata: identify whether the stored cohort is
+                // still live without printing session IDs, SQL or business data.
+                let diagnostic = sqlx::query_scalar::<_, String>(
+                    r#"WITH activation AS (SELECT phase, COALESCE(transactions_json, '[]')::jsonb AS cohort FROM request_history_activation WHERE id=1), live AS (SELECT a.state, a.pid=pg_backend_pid() AS observer FROM activation CROSS JOIN LATERAL jsonb_array_elements(cohort) identity JOIN pg_locks l ON l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.granted AND l.pid::BIGINT=(identity->>'pid')::BIGINT AND l.virtualxid::TEXT=identity->>'virtualxid' JOIN pg_stat_activity a ON a.pid=l.pid AND a.backend_start=(identity->>'backend_start')::timestamptz) SELECT json_build_object('phase', phase, 'stored_cohort_count', jsonb_array_length(cohort), 'live_cohort_count', (SELECT COUNT(*) FROM live), 'observer_count', (SELECT COUNT(*) FROM live WHERE observer), 'idle_in_transaction_count', (SELECT COUNT(*) FROM live WHERE state='idle in transaction'), 'active_count', (SELECT COUNT(*) FROM live WHERE state='active'))::TEXT FROM activation"#,
+                )
+                .fetch_one(&database.pool)
+                .await;
+                match diagnostic {
+                    Ok(summary) => eprintln!("HISTORY_SOURCE_HORIZON_NOT_READY {summary}"),
+                    Err(_) => eprintln!("HISTORY_SOURCE_HORIZON_NOT_READY metadata_unavailable"),
+                }
+            }
+            assert!(horizon_ready);
+        }
         // The next preflight naturally drains that cohort. A second activation
         // in the backfill gap must also fail before reading a source or cursor.
         let rejected = database
@@ -868,20 +888,26 @@ mod tests {
         let request = Uuid::now_v7().to_string();
         let tenant = Uuid::now_v7().to_string();
         let key = Uuid::now_v7().to_string();
+        // No unrelated writer socket participates in either activation horizon.
+        // Open it only after the snapshot preflight has accepted the cohort.
+        let mut writer = None;
         let mut snapshot = database.history_begin_source_snapshot_after_ready(
             &source, Uuid::now_v7(), async {
+                let writer_database = Database::connect_with_max(fixture.url(), 1).await.unwrap();
                 // This commit happens after source BEGIN/SET but before the
                 // capture barrier. Any accidental earlier MVCC read makes the
                 // returned RR snapshot miss this committed row.
-                let mut transaction = writer.pool.begin().await?;
+                let mut transaction = writer_database.pool.begin().await?;
                 sqlx::query("SELECT id FROM request_history_state WHERE id=1 FOR SHARE")
                     .execute(&mut *transaction).await?;
                 sqlx::query("INSERT INTO request_history_export (source,request_id,tenant_id,key_id,created_at) VALUES ('event',$1,$2,$3,42)")
                     .bind(&request).bind(&tenant).bind(&key).execute(&mut *transaction).await?;
                 transaction.commit().await?;
+                writer = Some(writer_database);
                 Ok(())
             },
         ).await.unwrap();
+        let writer = writer.expect("successful barrier hook created the fixture writer");
         let at_barrier: i64 =
             sqlx::query_scalar("SELECT revision FROM request_history_export WHERE request_id=$1")
                 .bind(&request)

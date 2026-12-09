@@ -480,6 +480,7 @@ where
                 admission_authority,
                 codex_transient_bad_request: false,
                 preoutput_quota,
+                preoutput_replay_proven: false,
                 egress_selection,
                 response,
                 upstream_activity,
@@ -1543,6 +1544,17 @@ mod tests {
     async fn assert_preparation_failure_has_one_terminal_writer(drain_before_terminal: bool) {
         let (state, _directory) = crate::api::tests::test_state().await;
         let request_id = Uuid::now_v7();
+        // Exercise diagnostic/terminal ordering with the independent writer ready.
+        // Its first lazy connection is otherwise included in the diagnostic's
+        // production deadline, which is a separate cold-start contract.
+        assert!(
+            state
+                .routing_persistence_db
+                .request_upstream_transport_diagnostics(request_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let account_id = Uuid::now_v7();
         let route = PreparedProxyRoute {
             request_workspace: None,

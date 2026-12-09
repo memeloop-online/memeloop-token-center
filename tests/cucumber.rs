@@ -8352,6 +8352,71 @@ async fn wait_for_projected_conversation_requests(world: &TokenCenterWorld, expe
         }
     })
     .await;
+    if result.is_err() && std::env::var_os("MTC_CUCUMBER_PROJECTION_DIAGNOSTICS").is_some() {
+        let sampled_at = memeloop_token_center::db::unix_millis();
+        // One post-timeout statement/snapshot; no locks, body or locator values.
+        // This sample may be later than the final readiness poll above.
+        let diagnostic = sqlx::query(
+            "SELECT o.request_id, o.attempts, o.projected_at, o.statistics_outcome,
+             o.lease_owner, o.terminal_lease_owner,
+             o.lease_expires_at - $2 AS primary_expiry_delta_ms,
+             o.terminal_lease_expires_at - $2 AS terminal_expiry_delta_ms,
+             CAST(CASE WHEN o.semantic_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS snapshot_present,
+             CAST(CASE WHEN o.semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_present,
+             CAST(CASE WHEN t.request_id IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS terminal_present,
+             t.projected_at AS terminal_projected_at,
+             t.account_projected_at AS terminal_account_projected_at,
+             request_spool.state AS request_archive_state,
+             response_spool.state AS response_archive_state,
+             CAST(CASE WHEN EXISTS (SELECT 1 FROM conversation_observations v WHERE v.request_id=o.request_id AND v.key_id=o.key_id) THEN 1 ELSE 0 END AS BIGINT) AS observed
+             FROM conversation_projection_outbox o
+             LEFT JOIN terminal_projection_outbox t ON t.request_id=o.request_id
+             LEFT JOIN request_archive_spools request_spool ON request_spool.request_id=o.request_id
+             LEFT JOIN response_archive_spools response_spool ON response_spool.request_id=o.request_id
+             WHERE o.key_id=$1 ORDER BY o.request_id LIMIT $3"
+        )
+        .bind(&key_id)
+        .bind(sampled_at)
+        .bind(i64::try_from(expected).expect("bounded conversation fixture size"))
+        .fetch_all(&inspection)
+        .await;
+        match diagnostic {
+            Ok(rows) => {
+                let rows: Vec<Value> = rows.iter().map(|row| {
+                    let primary = row.get::<Option<String>, _>("lease_owner");
+                    let terminal = row.get::<Option<String>, _>("terminal_lease_owner");
+                    json!({
+                        "request_id": row.get::<String, _>("request_id"),
+                        "attempts": row.get::<i64, _>("attempts"),
+                        "primary_owner_present": primary.is_some(),
+                        "terminal_owner_present": terminal.is_some(),
+                        "owners_equal": primary.as_ref().zip(terminal.as_ref()).map(|(a,b)| a == b),
+                        "primary_owner": primary, "terminal_owner": terminal,
+                        "primary_expiry_delta_ms": row.get::<Option<i64>, _>("primary_expiry_delta_ms"),
+                        "terminal_expiry_delta_ms": row.get::<Option<i64>, _>("terminal_expiry_delta_ms"),
+                        "terminal_present": row.get::<i64, _>("terminal_present"),
+                        "terminal_projected_at": row.get::<Option<i64>, _>("terminal_projected_at"),
+                        "terminal_account_projected_at": row.get::<Option<i64>, _>("terminal_account_projected_at"),
+                        "conversation_projected_at": row.get::<Option<i64>, _>("projected_at"),
+                        "outcome": row.get::<Option<String>, _>("statistics_outcome"),
+                        "observed": row.get::<i64, _>("observed"),
+                        "request_archive_state": row.get::<Option<String>, _>("request_archive_state"),
+                        "response_archive_state": row.get::<Option<String>, _>("response_archive_state"),
+                        "snapshot_present": row.get::<i64, _>("snapshot_present"),
+                        "payload_present": row.get::<i64, _>("payload_present")
+                    })
+                }).collect();
+                eprintln!(
+                    "projection_timeout_diagnostics {}",
+                    json!({
+                        "sampled_at": sampled_at, "sample_after_timeout": true,
+                        "last_readiness_snapshot": snapshot, "rows": rows
+                    })
+                );
+            }
+            Err(error) => eprintln!("projection_timeout_diagnostics query_failed: {error}"),
+        }
+    }
     if result.is_err() {
         report_full_context_timeout(world).await;
     }
@@ -9304,6 +9369,16 @@ async fn rotated_group_routing_is_stable(world: &mut TokenCenterWorld) {
 
 #[tokio::main]
 async fn main() {
+    if std::env::var_os("MTC_CUCUMBER_PROJECTION_DIAGNOSTICS").is_some() {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                "memeloop_token_center::worker=debug,memeloop_token_center::db::requests::conversations=debug",
+            )
+            .with_writer(std::io::stderr)
+            .json()
+            .try_init()
+            .expect("install projection diagnostics subscriber");
+    }
     assert_lifecycle_contract().await;
     let postgres_enabled = std::env::var_os("MTC_TEST_POSTGRES_URL").is_some();
     TokenCenterWorld::cucumber()

@@ -2,6 +2,11 @@ use super::*;
 use sqlx::Connection;
 
 #[cfg(test)]
+tokio::task_local! {
+    static MIGRATION_LOCK_WAIT_ATTEMPTS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
+
+#[cfg(test)]
 mod archive_numbering_tests;
 #[cfg(test)]
 mod execution_lock_tests;
@@ -1954,9 +1959,22 @@ impl Database {
         let mut connection = self.pool.acquire().await?;
         let initial_identity_ledger = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             connection.close_on_drop();
-            sqlx::query("SELECT pg_advisory_lock(734627102948311)")
-                .execute(&mut *connection)
-                .await?;
+            // A blocking advisory-lock query keeps its statement snapshot alive.
+            // A concurrent index built by the lock holder can wait for that
+            // snapshot, so finish each unsuccessful autocommit query before
+            // waiting on the client. Keep this same session through migration.
+            let mut lock_backoff = std::time::Duration::from_millis(1);
+            while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(734627102948311)")
+                .fetch_one(&mut *connection)
+                .await?
+            {
+                #[cfg(test)]
+                let _ = MIGRATION_LOCK_WAIT_ATTEMPTS.try_with(|attempts| {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                });
+                tokio::time::sleep(lock_backoff).await;
+                lock_backoff = (lock_backoff * 2).min(std::time::Duration::from_millis(100));
+            }
             // Reject an unknown old branch before even committed online DDL.
             // The same session lock remains held through prepare and commit.
             let mut inspection = connection.begin().await?;
@@ -2164,7 +2182,7 @@ impl Database {
             online173::verify(&mut connection).await?;
             online174::verify(&mut connection).await?;
             online175::verify(&mut connection).await?;
-            self.install_schema_track(super::capability::SchemaTrack::Linear175)?;
+            self.install_schema_track(super::capability::SchemaTrack::Linear176)?;
         }
         Ok(())
     }
@@ -2477,6 +2495,10 @@ fn is_default_partition_overlap(error: &sqlx::Error) -> bool {
 #[cfg(test)]
 async fn remove_post172_fixture_schema(database: &Database) {
     // Restore the real pre173 catalog before replaying its ledger in isolated fixtures.
+    sqlx::query("ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement")
+        .execute(&database.pool)
+        .await
+        .unwrap();
     let archive_guard = if matches!(database.backend, DatabaseBackend::PostgreSql) {
         "DROP TRIGGER request_locator_archive_event_delete_guard ON request_record_locators; DROP FUNCTION guard_request_locator_archive_event();"
     } else {

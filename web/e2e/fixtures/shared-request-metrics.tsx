@@ -1,3 +1,4 @@
+import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 import { I18nProvider } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system';
@@ -21,4 +22,5 @@ window.fetch = async input => {
   if (path !== '/internal/v1/requests/query' && path !== '/internal/v1/upstreams') throw new Error(`Unexpected fixture request: ${path}`);
   return new Response(JSON.stringify(path.endsWith('/query') ? { requests, next_cursor: null } : []), { headers: { 'Content-Type': 'application/json' } });
 };
+activateOperatorFixtureSession('fixture');
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><main className="main"><RequestsPage token="fixture" tenant="fixture" liveEvents={new Map()} streamRevision={0} streamState="live" streamError="" onOpenSessions={() => {}} onOpenSession={() => {}} /></main></MtcFluentProvider></I18nProvider>);

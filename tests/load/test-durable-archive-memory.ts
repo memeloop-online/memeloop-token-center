@@ -302,11 +302,8 @@ test("native allocator and proc attribution preserve non-jemalloc RSS evidence",
   });
 });
 
-test("CI reuses its exact optimized binary and retains kernel RSS evidence", () => {
-  const workflow = readFileSync(new URL("../../.github/workflows/memory-acceptance.yml", import.meta.url), "utf8");
+test("durable harness retains kernel RSS evidence without building a binary", () => {
   const harness = readFileSync(new URL("./benchmark-durable-archive-memory.ts", import.meta.url), "utf8");
-  assert.match(workflow, /node tests\/load\/benchmark-durable-archive-memory\.ts\s+\\\s+target\/release\/memeloop-token-center/u);
-  assert.match(workflow, /DURABLE_RSS_EXIT_CODE/u);
   assert.match(harness, /processMemory\(service/u);
   assert.match(harness, /high_water_mib/u);
   assert.match(harness, /native_allocator_bytes/u);

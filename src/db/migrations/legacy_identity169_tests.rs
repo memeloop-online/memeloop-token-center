@@ -321,7 +321,7 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
         .expect("converged schema must pass normal strict Worker startup");
     assert_eq!(
         capability.track,
-        crate::db::capability::SchemaTrack::Linear175
+        crate::db::capability::SchemaTrack::Linear176
     );
     runtime.migrate().await.unwrap();
     assert_eq!(ledger(&runtime).await, after);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { api, apiDiagnosticMessage, ApiError, streamSse } from '../src/api.js';
+import { api, apiDiagnosticMessage, ApiError, consumeSseResponse, streamSse } from '../src/api.js';
 
 const requestId = '01900000-0000-7000-8000-000000000001';
 const labels = { requestId: '关联请求 ID', streamInterrupted: '事件流响应中断或格式无效' };
@@ -93,4 +93,26 @@ test('SSE only classifies body transport termination as recoverable interruption
       },
     );
   } finally { globalThis.fetch = original; }
+});
+
+
+test('an already authorized SSE response uses the same parser and releases its reader on completion', async () => {
+  const controller = new AbortController();
+  let cancelled = false;
+  let opened = 0;
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(stream) {
+      stream.enqueue(new TextEncoder().encode('id: event-3\r\nevent: request.finished\r\ndata: {"event_id":"event-3"}\r\n\r\n'));
+    },
+    cancel() { cancelled = true; },
+  }));
+  const events: unknown[] = [];
+  await consumeSseResponse(response, controller.signal, event => {
+    events.push(event);
+    controller.abort();
+  }, () => { opened++; });
+  assert.deepEqual(events, [{ id: 'event-3', event: 'request.finished', data: { event_id: 'event-3' } }]);
+  assert.equal(opened, 1);
+  assert.equal(cancelled, true);
+  assert.equal(response.body!.locked, false);
 });
