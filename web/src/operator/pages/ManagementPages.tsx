@@ -444,8 +444,9 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
   function oauthAction(value: UpstreamAccount): 'refresh' | 'resume_local' | undefined {
     if (value.auth_kind !== 'oauth') return undefined;
     const actions = providerAccountStatus(value, accountStatusNow).allowedActions;
-    if (actions) return actions.includes('resume_local') ? 'resume_local' : actions.includes('refresh') ? 'refresh' : undefined;
-    return value.can_refresh ? 'refresh' : undefined;
+    if (actions?.includes('resume_local')) return 'resume_local';
+    if (!Number.isSafeInteger(value.credential_generation) || value.credential_generation <= 0) return undefined;
+    return (actions ? actions.includes('refresh') : value.can_refresh) ? 'refresh' : undefined;
   }
 
   async function checkAuthorization(value: UpstreamAccount) {
@@ -462,7 +463,8 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
     setBusy(`refresh-${value.id}`);
     setError(''); setMessage('');
     try {
-      await api(`/internal/v1/upstreams/${encodeURIComponent(value.id)}/oauth/${action === 'resume_local' ? 'recover' : 'refresh'}`, token, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } });
+      const query = new URLSearchParams({ expected_credential_generation: String(value.credential_generation) });
+      await api(`/internal/v1/upstreams/${encodeURIComponent(value.id)}/oauth/${action === 'resume_local' ? 'recover' : `refresh?${query}`}`, token, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } });
       setMessage(action === 'resume_local' ? connectionCopy.authorizationRecovered : t('providers.refreshed', { name: value.name }));
       await onChanged();
     } catch (reason) { if (!(reason instanceof AccountListRefreshError)) setError(messageOf(reason, t('common.requestFailed'))); }
