@@ -1068,8 +1068,18 @@ async fn refresh_managed_upstream_oauth_impl(
         let transport_credential = transport_selection
             .as_ref()
             .map_or(&credential, |selection| &selection.credential);
-        let refreshed = match driver.as_str() {
-            crate::oauth::authorization_code::FLOW => {
+        // A bound package is resolved before any legacy dispatcher branch.
+        // Missing, replaced or cross-account bindings fail without sending.
+        let bound_adapter = crate::oauth::resolve_bound_refresh_for_credential(
+            &state.providers,
+            &driver,
+            &refresh_url,
+            transport_credential,
+            account_id,
+            &account.driver,
+        )?;
+        let refreshed = match (bound_adapter, driver.as_str()) {
+            (None, crate::oauth::authorization_code::FLOW) => {
                 let adapter = state
                     .providers
                     .get(&account.driver)
@@ -1087,7 +1097,7 @@ async fn refresh_managed_upstream_oauth_impl(
                 )
                 .await?
             }
-            crate::oauth::claude::OAUTH_DRIVER => {
+            (None, crate::oauth::claude::OAUTH_DRIVER) => {
                 crate::oauth::claude::refresh_claude_credential(
                     &state.http,
                     &credential,
@@ -1097,7 +1107,7 @@ async fn refresh_managed_upstream_oauth_impl(
                 )
                 .await?
             }
-            crate::oauth::copilot::OAUTH_DRIVER => {
+            (None, crate::oauth::copilot::OAUTH_DRIVER) => {
                 crate::oauth::copilot::refresh_copilot_credential(
                     &state.http,
                     &credential,
@@ -1107,16 +1117,7 @@ async fn refresh_managed_upstream_oauth_impl(
                 )
                 .await?
             }
-            crate::oauth::codex_device::OAUTH_DRIVER => {
-                crate::oauth::managed::codex::refresh(
-                    &state.http,
-                    transport_credential,
-                    state.config.codex_test_loopback,
-                    &request_guard,
-                )
-                .await?
-            }
-            "cursor" | "provider_adapter" => {
+            (None, "cursor" | "provider_adapter") => {
                 let refresh_scope = if driver == "provider_adapter" {
                     crate::oauth::oauth_adapter_endpoint_scope(
                         &refresh_url,
@@ -1155,14 +1156,27 @@ async fn refresh_managed_upstream_oauth_impl(
                 )
                 .await?
             }
-            _ => {
-                let adapter =
-                    resolve_managed_oauth_refresh_adapter(&state.providers, &driver, &refresh_url)?;
+            (bound, _) => {
+                let use_codex_loopback = driver == crate::oauth::codex_device::OAUTH_DRIVER
+                    || (bound.is_some()
+                        && account.driver == crate::oauth::codex_device::PROVIDER_DRIVER);
+                let adapter = match bound {
+                    Some(adapter) => adapter,
+                    None => crate::oauth::resolve_managed_oauth_refresh_adapter(
+                        &state.providers,
+                        &driver,
+                        &refresh_url,
+                    )?,
+                };
                 refresh_managed_oauth_credential(
                     &state.http,
                     &adapter,
                     transport_credential,
-                    state.config.allow_oauth_loopback,
+                    if use_codex_loopback {
+                        state.config.codex_test_loopback
+                    } else {
+                        state.config.allow_oauth_loopback
+                    },
                     &request_guard,
                 )
                 .await?

@@ -1,0 +1,228 @@
+//! Signed request metadata plans. HTTP bodies and credentials stay with the host.
+use std::collections::BTreeMap;
+
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::AppError;
+
+pub(crate) const CONFIG_KEY: &str = "provider_forward";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderForwardContribution {
+    pub(crate) provider_id: String,
+    api_version: ForwardVersion,
+    method: ForwardMethod,
+    decision: ForwardDecision,
+    path: ForwardPath,
+    headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
+}
+
+/// Match only decoded fields from the host's complete bounded error envelope.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConcurrencyRefusalMatcher {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SupplierErrorEvidence {
+    Unknown,
+    ConcurrencyRefused,
+}
+
+impl ConcurrencyRefusalMatcher {
+    fn validate(&self) -> Result<(), AppError> {
+        let literal = |value: &str, limit| {
+            !value.is_empty()
+                && value.len() <= limit
+                && value == value.trim()
+                && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+        };
+        if !literal(&self.kind, 64) || !literal(&self.message, 256) {
+            return Err(invalid_contribution());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn evidence(&self, kind: &str, message: &str) -> SupplierErrorEvidence {
+        if self.kind == kind && self.message == message {
+            SupplierErrorEvidence::ConcurrencyRefused
+        } else {
+            SupplierErrorEvidence::Unknown
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+enum ForwardVersion {
+    #[serde(rename = "provider-forward-v1")]
+    V1,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ForwardMethod {
+    Post,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ForwardDecision {
+    Forward,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ForwardPath {
+    Host,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProviderForwardPlan {
+    method: ForwardMethod,
+    decision: ForwardDecision,
+    path: ForwardPath,
+    headers: HeaderMap,
+    account_identity_header: Option<&'static str>,
+    concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ForwardRequestMetadata {
+    pub(crate) method: ForwardMethod,
+    /// Already selected and validated by the existing host protocol planner.
+    pub(crate) path: &'static str,
+}
+
+pub(crate) struct ForwardRequest<'a> {
+    pub(crate) path: &'static str,
+    pub(crate) headers: &'a HeaderMap,
+}
+
+impl ProviderForwardContribution {
+    pub(crate) fn compile(&self) -> Result<ProviderForwardPlan, AppError> {
+        let ForwardVersion::V1 = self.api_version;
+        if !super::safe_plugin_token(&self.provider_id, super::MAX_PLUGIN_ID_BYTES) {
+            return Err(invalid_contribution());
+        }
+        // Existing provider header limits apply. The signed manifest defines
+        // the exact static header set; transport and credential headers stay
+        // exclusively with the host.
+        super::validate_provider_headers(&self.headers, true)
+            .map_err(|_| invalid_contribution())?;
+        let mut headers = HeaderMap::with_capacity(self.headers.len());
+        for (name, value) in &self.headers {
+            let name =
+                HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid_contribution())?;
+            if headers.contains_key(&name) {
+                return Err(invalid_contribution());
+            }
+            headers.insert(
+                name,
+                HeaderValue::from_str(value).map_err(|_| invalid_contribution())?,
+            );
+        }
+        let native_kimi = self.provider_id == crate::oauth::managed::kimi::PROVIDER_DRIVER;
+        if let Some(matcher) = &self.concurrency_refusal {
+            if !native_kimi {
+                return Err(invalid_contribution());
+            }
+            matcher.validate()?;
+        }
+        let plan = ProviderForwardPlan {
+            method: self.method,
+            decision: self.decision,
+            path: self.path,
+            headers,
+            account_identity_header: native_kimi
+                .then_some(crate::oauth::managed::kimi::DEVICE_ID_HEADER),
+            concurrency_refusal: self.concurrency_refusal.clone(),
+        };
+        plan.validate_header_ownership()?;
+        Ok(plan)
+    }
+}
+
+impl ProviderForwardPlan {
+    pub(crate) fn approved_static_headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    pub(crate) fn concurrency_refusal(&self) -> Option<&ConcurrencyRefusalMatcher> {
+        self.concurrency_refusal.as_ref()
+    }
+
+    fn validate_header_ownership(&self) -> Result<(), AppError> {
+        if self.headers.keys().any(|name| {
+            let name = name.as_str();
+            self.account_identity_header == Some(name)
+                || super::forbidden_plugin_transport_header(name)
+                || crate::api::anthropic::owns_request_header(name)
+                || matches!(
+                    name,
+                    "accept"
+                        | "accept-encoding"
+                        | "content-type"
+                        | "content-encoding"
+                        | "expect"
+                        | "range"
+                        | "content-range"
+                        | "api-key"
+                        | "x-auth-token"
+                )
+        }) {
+            return Err(invalid_contribution());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        request: ForwardRequestMetadata,
+    ) -> Result<ForwardRequest<'_>, AppError> {
+        if request.method != self.method {
+            return Err(AppError::Conflict(
+                "provider forwarding method no longer matches".into(),
+            ));
+        }
+        self.validate_header_ownership()?;
+        match (self.decision, self.path) {
+            (ForwardDecision::Forward, ForwardPath::Host) => Ok(ForwardRequest {
+                path: request.path,
+                headers: &self.headers,
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ForwardBinding<'a> {
+    pub(crate) package_id: &'a str,
+    pub(crate) package_digest: &'a str,
+}
+
+impl<'a> ForwardBinding<'a> {
+    pub(crate) fn from_config(config: &'a Value) -> Result<Option<Self>, AppError> {
+        config
+            .get(CONFIG_KEY)
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                Self::deserialize(value).map_err(|_| {
+                    AppError::BadRequest("invalid provider forwarding package binding".into())
+                })
+            })
+            .transpose()
+    }
+}
+
+fn invalid_contribution() -> AppError {
+    AppError::BadRequest("invalid provider forwarding contribution".into())
+}

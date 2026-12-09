@@ -735,6 +735,198 @@ fn kimi_concurrency_rejection() -> Value {
     json!({"error":{"type":"access_terminated_error","message":"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again."}})
 }
 
+#[cfg(feature = "experimental-plugin-revisions")]
+async fn bind_signed_kimi_refusal(
+    fixture: &mut ResilientRouteFixture,
+    pool: &sqlx::AnyPool,
+    error_type: &str,
+    message: &str,
+) {
+    use crate::plugin::{
+        PluginRuntime,
+        application::{ApplicationPlugins, PreinstalledInventory, PublishApplicationPlugin},
+        lifecycle::{PluginGrant, manifest_digest},
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+
+    const PACKAGE_ID: &str = "kimi-refusal-fixture";
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let root = fixture._directory.path().join("signed-kimi-refusal");
+    std::fs::create_dir(&root).unwrap();
+    let manifest = json!({
+        "id": PACKAGE_ID, "version": "1.0.0", "wit_version": "0.2.0", "wasm": null,
+        "contributions": {"provider_forward": {
+            "provider_id": "kimi-oauth", "api_version": "provider-forward-v1",
+            "method": "post", "decision": "forward", "path": "host",
+            "headers": {"x-fixture-signed-forward": "selected"},
+            "concurrency_refusal": {"type": error_type, "message": message}
+        }}
+    });
+    for (file, value) in [
+        ("plugin.json", manifest),
+        (
+            ".mtc-oci-install.json",
+            json!({
+                "format_version": 1, "source": "ghcr.io/example/kimi-refusal-fixture",
+                "digest": digest, "signature_policy": "cosign-public-key"
+            }),
+        ),
+    ] {
+        std::fs::write(root.join(file), serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+    let runtime = PluginRuntime::load(root.to_str(), fixture.state.db.clone()).unwrap();
+    let manifest = runtime.manifests().pop().unwrap();
+    let grant = PluginGrant {
+        version: manifest.version.clone(),
+        capabilities: Vec::new(),
+        manifest_digest: manifest_digest(&manifest).unwrap(),
+        identity: runtime.package_identities().remove(PACKAGE_ID).unwrap(),
+    };
+    let authority = Arc::new(
+        ApplicationPlugins::new(
+            fixture.state.db.clone(),
+            BTreeMap::from([(
+                "signed-refusal".into(),
+                PreinstalledInventory {
+                    root,
+                    grants: BTreeMap::from([(PACKAGE_ID.into(), vec![grant])]),
+                },
+            )]),
+            &fixture.state.plugins,
+        )
+        .unwrap(),
+    );
+    authority
+        .publish(
+            PublishApplicationPlugin {
+                inventory_id: "signed-refusal".into(),
+                expected_revision: 0,
+            },
+            "signed-kimi-refusal-fixture",
+        )
+        .await
+        .unwrap();
+    fixture.state = fixture
+        .state
+        .clone()
+        .with_pinned_application_plugins(authority.request_snapshot().await.unwrap().unwrap());
+    let binding = json!({"package_id": PACKAGE_ID, "package_digest": digest});
+    sqlx::query("UPDATE upstream_accounts SET config_json=json_set(config_json,'$.provider_forward',json($1)) WHERE id=$2")
+        .bind(binding.to_string())
+        .bind(fixture.accounts[0].to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "experimental-plugin-revisions")]
+#[tokio::test]
+async fn signed_kimi_refusal_controls_only_the_existing_bounded_retry() {
+    // The first case proves the *package* owns the literals rather than the
+    // built-in wording. The second uses the built-in wording to catch a
+    // fallback to the native matcher while an explicit pin is active.
+    const SIGNED_MESSAGE: &str = "Fixture capacity is full; no request was started.";
+    for (matches, unbind, exhausted) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let error_type = if exhausted {
+            "usage_limit_reached"
+        } else {
+            "access_terminated_error"
+        };
+        let upstream = MockServer::start().await;
+        let mut refusal = kimi_concurrency_rejection();
+        refusal["error"]["type"] = json!(error_type);
+        if matches {
+            refusal["error"]["message"] = json!(SIGNED_MESSAGE);
+        }
+        let same_account_retry = matches && !unbind && !exhausted;
+        let source = serde_json::to_vec(&refusal).unwrap();
+        let response_body = source.clone();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::header(
+                "x-fixture-signed-forward",
+                "selected",
+            ))
+            .respond_with(move |_: &wiremock::Request| {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    let reply = ResponseTemplate::new(403)
+                        .set_body_raw(response_body.clone(), "application/json");
+                    if unbind {
+                        reply.insert_header("retry-after", "1")
+                    } else {
+                        reply
+                    }
+                } else {
+                    successful_chat_response()
+                }
+            })
+            .expect(if same_account_retry { 2 } else { 1 })
+            .mount(&upstream)
+            .await;
+        let standby = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(successful_chat_response())
+            .expect(u64::from(exhausted))
+            .mount(&standby)
+            .await;
+        let mut fixture = resilient_route_fixture(
+            "signed-kimi-refusal",
+            &[(upstream.uri(), 0), (standby.uri(), 10)],
+        )
+        .await;
+        let pool = install_native_kimi_primary(&fixture).await;
+        bind_signed_kimi_refusal(&mut fixture, &pool, error_type, SIGNED_MESSAGE).await;
+        let request = routing::with_native_kimi_mock_target(
+            upstream.uri(),
+            send_resilient_chat(&fixture, None, false),
+        );
+        tokio::pin!(request);
+        if unbind {
+            let waiting = routing::test_preexecution_wait(fixture.accounts[0]);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::select! {
+                    _ = waiting.notified() => {},
+                    response = &mut request => panic!("request returned before controlled refusal: {}", response.status()),
+                }
+            }).await.unwrap();
+            sqlx::query("UPDATE upstream_accounts SET config_json=json_remove(config_json,'$.provider_forward'),updated_at=updated_at+1 WHERE id=$1")
+                .bind(fixture.accounts[0].to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let response = tokio::time::timeout(Duration::from_secs(4), request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        if same_account_retry || exhausted {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["choices"][0]["message"]["content"],
+                "ok"
+            );
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(bytes.as_ref(), source.as_slice());
+        }
+        assert_eq!(
+            upstream.received_requests().await.unwrap().len(),
+            if same_account_retry { 2 } else { 1 }
+        );
+        upstream.verify().await;
+        standby.verify().await;
+        pool.close().await;
+    }
+}
+
 #[tokio::test]
 async fn unusable_retry_after_retains_original_kimi_rejection_without_second_post() {
     for values in [vec!["999999999999999999999999999999"], vec!["1", "2"]] {

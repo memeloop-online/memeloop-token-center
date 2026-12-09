@@ -35,7 +35,7 @@ use tower_http::{
 };
 use uuid::Uuid;
 
-mod anthropic;
+pub(crate) mod anthropic;
 mod api_schema;
 mod audio;
 mod auth;
@@ -202,7 +202,7 @@ use crate::{
             poll_codex_device_login, start_codex_device_login,
         },
         poll_cursor_login, refresh_cursor_credential, refresh_managed_oauth_credential,
-        resolve_managed_oauth_refresh_adapter, start_cursor_login,
+        start_cursor_login,
     },
     plugin::{PreparedProviderRequest, memeloop::token_center::types::RequestContext},
     provider::{ResolvedUpstream, UpstreamCredential, validate_config},
