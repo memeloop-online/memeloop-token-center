@@ -971,7 +971,7 @@ jobs:
               ALTER TABLE request_history_baseline_runs DROP COLUMN sources_complete;
               ALTER TABLE request_history_baseline_runs DROP COLUMN parity_json;
               ALTER TABLE request_history_baseline_runs DROP COLUMN target_identity;
-              $started164_undo
+              '"$started164_undo"'
               ALTER TABLE request_history_backfill DROP COLUMN after_created_at;
               ALTER TABLE request_history_backfill DROP COLUMN legacy_after_id;
               DROP INDEX request_records_orphan_settled_candidates;

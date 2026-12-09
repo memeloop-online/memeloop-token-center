@@ -2601,6 +2601,25 @@ async fn remove_post153_fixture_schema(database: &Database) {
             .await
             .unwrap();
     }
+    let started_schema: &[&'static str] = if matches!(database.backend, DatabaseBackend::PostgreSql)
+    {
+        &[
+            "DROP TABLE request_started_event_duties",
+            "DROP TABLE request_started_duty_scan",
+            "DROP TABLE request_started_duty_receipt",
+        ]
+    } else {
+        &[
+            "DROP INDEX request_records_started_pending",
+            "ALTER TABLE request_records DROP COLUMN started_event_pending",
+        ]
+    };
+    for &statement in started_schema {
+        sqlx::query(statement)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
     for statement in [
         "DROP TABLE exact_import_receipts",
         "DROP TABLE request_identity_claims",
@@ -2616,8 +2635,6 @@ async fn remove_post153_fixture_schema(database: &Database) {
         "DROP TABLE request_history_activation",
         "DROP TABLE request_history_baseline_chunks",
         "DROP TABLE request_history_baseline_runs",
-        "DROP INDEX request_records_started_pending",
-        "ALTER TABLE request_records DROP COLUMN started_event_pending",
         "DROP INDEX request_records_orphan_settled_candidates",
         "ALTER TABLE upstream_supplier_availability DROP COLUMN capacity_scope",
         "ALTER TABLE upstream_quota_observations DROP COLUMN observed_at",
