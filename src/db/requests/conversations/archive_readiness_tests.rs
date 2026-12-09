@@ -3993,13 +3993,23 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
             baseline.finish(db).await.unwrap();
             db.history_resume_delivery(owner, epoch).await.unwrap();
             source.close().await;
-            assert_eq!(
-                crate::request_history::migration::verify(db, &clickhouse)
-                    .await
-                    .unwrap()["cutover_ready"],
-                true
-            );
-            db.history_switch_watermark(&clickhouse).await.unwrap();
+            // Complete the source transaction before waiting for the real
+            // two-observation reaper grace. Keep the formal reader in Shadow.
+            assert_eq!(sqlx::query_scalar::<_, String>("SELECT mode FROM request_history_state WHERE id=1")
+                .fetch_one(&db.pool).await.unwrap(), "shadow");
+            let target = serde_json::to_value(reader.target_identity().await.unwrap()).unwrap();
+            let mut wrong = target.clone();
+            wrong["authority"] = serde_json::json!(Uuid::now_v7());
+            let set_target = "UPDATE request_history_baseline_runs SET target_identity=$1 WHERE owner=$2 AND epoch=$3";
+            assert_eq!(sqlx::query(set_target).bind(wrong.to_string()).bind(owner.to_string())
+                .bind(epoch).execute(&db.pool).await.unwrap().rows_affected(), 1);
+            assert_eq!(reaper.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(),
+                ReviewedStagingCleanup::Protected);
+            assert_eq!(sqlx::query(set_target).bind(target.to_string()).bind(owner.to_string())
+                .bind(epoch).execute(&db.pool).await.unwrap().rows_affected(), 1);
+            db.recover_semantic_raw_retirement().await.unwrap();
+            assert!(db.historical_staging_retirement_held(lease.key).await.unwrap(),
+                "ordinary recovery cannot authorize a Shadow deletion");
             let history_head: (i64, Option<i64>, Option<String>) = sqlx::query_as(
                 "SELECT head_revision, acknowledged_revision, acknowledged_hash FROM request_history_identities WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3",
             ).bind(request.to_string()).bind(tenant.to_string()).bind(fixture.key.key_id.to_string())
@@ -4009,6 +4019,12 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
             assert_eq!(reaper.reap_reviewed_staging(&exact, carrier.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::Protected);
             assert_eq!(reaper.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::FirstEmpty);
             assert!(!db.historical_staging_retirement_held(lease.key).await.unwrap());
+            db.recover_semantic_raw_retirement().await.unwrap();
+            assert_eq!(
+                db.reviewed_session_body_history_sources(&exact).await.unwrap().unwrap(),
+                sources,
+                "exact Shadow cleanup must leave the published roots readable",
+            );
             let first = db
                 .archive_staging_attempt(lease.key.attempt_id)
                 .await

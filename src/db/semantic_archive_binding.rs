@@ -21,8 +21,42 @@ pub(super) struct HistoricalRetirementReadback {
     history: crate::request_history::HistoryIdentity,
     history_revision: i64,
     history_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadow_target: Option<ShadowRetirementTarget>,
     request: crate::archive::CasArchiveObject,
     response: crate::archive::CasArchiveObject,
+}
+
+#[derive(PartialEq, Eq, serde::Serialize)]
+struct ShadowRetirementTarget {
+    owner: String,
+    epoch: i64,
+    identity: crate::request_history::HistoryTargetIdentity,
+}
+
+// Reuse the existing durable authority; a configured endpoint alone is not a binding.
+const SHADOW_RETIREMENT_TARGET: &str = "SELECT r.owner,r.epoch,r.target_identity,r.read_model_version,r.activation_epoch,a.epoch AS current_activation_epoch FROM request_history_baseline_runs r JOIN request_history_activation a ON a.id=1 JOIN request_history_delivery_control d ON d.id=1 JOIN request_history_state s ON s.id=1 WHERE s.mode='shadow' AND a.phase IN ('drained','legacy') AND ((r.owner=d.owner AND r.epoch=d.epoch AND r.status='active') OR (r.owner=a.baseline_owner AND r.epoch=a.baseline_epoch AND r.status='source_complete')) ORDER BY CASE WHEN r.owner=d.owner AND r.epoch=d.epoch THEN 0 ELSE 1 END LIMIT 1";
+
+fn shadow_retirement_target(
+    row: sqlx::any::AnyRow,
+) -> Result<Option<ShadowRetirementTarget>, AppError> {
+    if row.try_get::<Option<i64>, _>("read_model_version")?
+        != Some(crate::request_history::READ_MODEL_VERSION)
+        || row.try_get::<Option<i64>, _>("activation_epoch")?
+            != Some(row.try_get("current_activation_epoch")?)
+    {
+        return Ok(None);
+    }
+    let Some(encoded): Option<String> = row.try_get("target_identity")? else {
+        // A current but unbound run shadows any earlier completed run.
+        return Ok(None);
+    };
+    Ok(Some(ShadowRetirementTarget {
+        owner: row.try_get("owner")?,
+        epoch: row.try_get("epoch")?,
+        identity: serde_json::from_str(&encoded)
+            .map_err(|_| AppError::storage("historical_retirement_target_invalid"))?,
+    }))
 }
 
 impl Database {
@@ -195,6 +229,7 @@ impl Database {
         tenant_id: Uuid,
         request_id: Uuid,
         publication: &crate::archive::SemanticPublication,
+        allow_bound_shadow: bool,
     ) -> Result<Option<HistoricalRetirementReadback>, AppError> {
         if publication.tenant_id != tenant_id || publication.request_id != request_id {
             return Ok(None);
@@ -235,9 +270,35 @@ impl Database {
             source: "native".into(),
         };
         let history_error = |_| AppError::storage("historical_retirement_history_read_failed");
-        let Some(reader) = self.history_reader().await.map_err(history_error)? else {
-            return Ok(None);
-        };
+        let (reader, shadow_target) =
+            if let Some(reader) = self.history_reader().await.map_err(history_error)? {
+                (reader, None)
+            } else {
+                if !allow_bound_shadow || !matches!(self.backend, DatabaseBackend::PostgreSql) {
+                    return Ok(None);
+                }
+                let Some(bound) = sqlx::query(SHADOW_RETIREMENT_TARGET)
+                    .fetch_optional(&self.pool)
+                    .await?
+                    .map(shadow_retirement_target)
+                    .transpose()?
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                let Some(reader) = crate::request_history::ClickHouse::reader_from_env(
+                    self.http_clients
+                        .handle(crate::http_settings::HttpPurpose::General),
+                )
+                .map_err(history_error)?
+                else {
+                    return Ok(None);
+                };
+                if reader.target_identity().await.map_err(history_error)? != bound.identity {
+                    return Ok(None);
+                }
+                (reader, Some(bound))
+            };
         let Some(snapshot) = reader
             .read_retirement_statistics(&history, history_revision, &history_hash)
             .await
@@ -259,6 +320,7 @@ impl Database {
             history,
             history_revision,
             history_hash,
+            shadow_target,
             request: sources.request,
             response,
         }))
@@ -390,7 +452,12 @@ impl Database {
             return Ok(None);
         };
         let Some(readback) = self
-            .verify_historical_retirement_readback(exact.tenant_id, exact.request_id, &publication)
+            .verify_historical_retirement_readback(
+                exact.tenant_id,
+                exact.request_id,
+                &publication,
+                true,
+            )
             .await?
         else {
             return Ok(None);
@@ -506,6 +573,20 @@ impl Database {
         new_snapshot["historical_retirement_ack_v1"]["old_attempts"] =
             serde_json::Value::Array(acknowledged);
         let mut tx = self.begin_write_transaction().await?;
+        if let Some(expected) = &readback.shadow_target {
+            // Keep the authority pinned through the CAS; remote I/O is already complete.
+            let guarded = format!("{SHADOW_RETIREMENT_TARGET} FOR SHARE OF s,a,d,r NOWAIT");
+            let current = sqlx::query(sqlx::AssertSqlSafe(guarded))
+                .fetch_optional(&mut *tx)
+                .await?
+                .map(shadow_retirement_target)
+                .transpose()?
+                .flatten();
+            if current.as_ref() != Some(expected) {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
         let outbox = sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2 AND tenant_id=$3 AND key_id=$4 AND semantic_snapshot_json=$5 AND projected_at IS NOT NULL AND statistics_outcome='session_body' AND lease_owner='semantic-raw-retire-v1'")
             .bind(new_snapshot.to_string())
             .bind(request)
@@ -609,7 +690,12 @@ impl Database {
                 .await?;
             if held != 0 {
                 if let Some(readback) = self
-                    .verify_historical_retirement_readback(tenant_id, request_id, &publication)
+                    .verify_historical_retirement_readback(
+                        tenant_id,
+                        request_id,
+                        &publication,
+                        false,
+                    )
                     .await?
                 {
                     self.confirm_historical_staging_retirement(&request, &old, &readback, None)
@@ -617,6 +703,17 @@ impl Database {
                 }
                 // Detached roots use the normal retry on the now-persisted
                 // receipt, never the pre-confirmation snapshot.
+                continue;
+            }
+            // Exact Shadow proof frees one old staging key. Current raw and
+            // dialogue reads still use the published roots until formal cutover.
+            if !pending["historical_retirement_ack_v1"]["shadow_target"].is_null()
+                && self
+                    .history_reader()
+                    .await
+                    .map_err(|_| AppError::storage("historical_retirement_history_read_failed"))?
+                    .is_none()
+            {
                 continue;
             }
             let manifest = archive
