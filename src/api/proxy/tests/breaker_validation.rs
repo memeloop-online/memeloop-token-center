@@ -123,11 +123,16 @@ async fn codex_connect_failure_does_not_replay_and_keeps_transport_observation()
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+    let successful_request_id =
+        Uuid::parse_str(response.headers()[REQUEST_ID_HEADER].to_str().unwrap()).unwrap();
+    assert_ne!(successful_request_id, request_id);
     let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("next independent request"));
-    tokio::time::timeout(Duration::from_secs(3), async {
+    let mut row_count = 0;
+    let mut completed_count = 0;
+    let completed_request_id = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let rows = fixture
                 .state
@@ -135,28 +140,32 @@ async fn codex_connect_failure_does_not_replay_and_keeps_transport_observation()
                 .list_requests(fixture.key_id, 10)
                 .await
                 .unwrap();
-            if rows.len() == 2
-                && rows
-                    .iter()
-                    .any(|row| row.status_code == Some(200) && row.completed_at.is_some())
-            {
-                let completed = rows
-                    .iter()
-                    .find(|row| row.status_code == Some(200))
-                    .unwrap();
-                assert_exactly_once_side_effects(
-                    &fixture,
-                    completed.request_id,
-                    Some("resp-codex"),
-                )
-                .await;
-                break;
+            row_count = rows.len();
+            completed_count = rows
+                .iter()
+                .filter(|row| row.status_code == Some(200) && row.completed_at.is_some())
+                .count();
+            if rows.len() == 2 {
+                assert!(rows.iter().any(|row| row.request_id == request_id));
+                if let Some(completed) = rows.iter().find(|row| {
+                    row.request_id == successful_request_id
+                        && row.status_code == Some(200)
+                        && row.completed_at.is_some()
+                }) {
+                    break completed.request_id;
+                }
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "request completion timed out: {error}; rows={row_count}, completed_200={completed_count}"
+        )
+    });
+    assert_eq!(completed_request_id, successful_request_id);
+    assert_exactly_once_side_effects(&fixture, completed_request_id, Some("resp-codex")).await;
     upstream.verify().await;
 }
 
