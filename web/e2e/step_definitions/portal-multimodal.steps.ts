@@ -120,6 +120,12 @@ When('下游用户筛选失败请求并打开详情', async function (this: Dogf
   const seed = runtime.requireSeed();
   await completeSelfRequestQuery(page, emptyRequestFilters,
     () => openAppRoute(page, 'portal', 'requests'));
+  // This scenario tests filters and invalid credentials; polling has its own contract.
+  // Stop future ticks and settle an existing read before the first filter change.
+  const refresh = page.locator('.self-request-refresh');
+  await refresh.getByRole('slider').press('Home');
+  await assertAttribute(refresh.locator('[data-refresh-state]'), 'data-refresh-state', 'manual');
+  await eventually(async () => assert.equal(await refresh.getByRole('button', { name: '刷新', exact: true }).isEnabled(), true));
   const filters = page.locator('.self-request-filter-panel');
   await filters.getByRole('button', { name: '高级筛选' }).click();
   await filters.getByLabel('上游 ID').fill(seed.upstreamId);
@@ -215,12 +221,6 @@ Then('下游凭据不能读取管理资源或选择另一个凭据身份', async
 
 When('下游用户输入无效凭据并切换英文', async function (this: DogfoodWorld) {
   const page = this.requirePage();
-  // This scenario tests invalid credentials, not cancellation of a live poll.
-  // Stop future ticks through the real control, then let an existing read settle.
-  const refresh = page.locator('.self-request-refresh');
-  await refresh.getByRole('slider').press('Home');
-  await assertAttribute(refresh.locator('[data-refresh-state]'), 'data-refresh-state', 'manual');
-  await eventually(async () => assert.equal(await refresh.getByRole('button', { name: '刷新', exact: true }).isEnabled(), true));
   await page.getByRole('button', { name: '清空凭据', exact: true }).click();
   await clientCredentialInput(page).fill('invalid-browser-test-credential');
   await rejectInvalidSelfCredential(page,
