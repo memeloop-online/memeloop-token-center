@@ -787,7 +787,8 @@ async fn discover_models(
             None
         };
     let credential = selected_credential.as_ref().unwrap_or(credential);
-    // Native Cursor credentials never enter a compatibility/plugin catalog.
+    // Cursor's transport and public field projection stay in the host. Never
+    // enter the compatibility catalog for a native account.
     if account.driver == crate::cursor_native::DRIVER {
         let body = crate::cursor_native::unary(
             state,
@@ -795,7 +796,17 @@ async fn discover_models(
             crate::cursor_native::Method::UsableModels,
         )
         .await?;
-        return crate::cursor_native::models::decode(&body).map(|models| ("cursor_native", models));
+        let ids = crate::cursor_native::models::project_public_ids(&body)?;
+        // Installing an adapter does not activate it for an existing account.
+        // Until the pinned revision can prove an explicit signed binding,
+        // retain the original catalog behavior for every live account.
+        let models = ids
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(cursor_public_model)
+            .collect();
+        return Ok(("cursor_native", models));
     }
     if account.driver == crate::oauth::claude::PROVIDER_DRIVER {
         return discover_claude_models(state, account, credential).await;
@@ -1476,6 +1487,40 @@ fn require_complete_catalog(value: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn cursor_public_model(model_id: String) -> DiscoveredUpstreamModel {
+    DiscoveredUpstreamModel {
+        model_id,
+        protocol: "cursor_agent".into(),
+        context_window: None,
+        reservation_token_bound: None,
+        reservation_bound_source: None,
+    }
+}
+
+#[cfg(test)]
+fn collect_cursor_public_catalog(
+    ids: Vec<String>,
+    order: Vec<u32>,
+) -> Result<Vec<DiscoveredUpstreamModel>, &'static str> {
+    let mut remaining: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut models = Vec::with_capacity(order.len());
+    for index in order {
+        let id = ids.get(index as usize).ok_or("invalid_response")?;
+        if models
+            .last()
+            .is_some_and(|last: &DiscoveredUpstreamModel| last.model_id.as_str() >= id.as_str())
+            || !remaining.remove(id.as_str())
+        {
+            return Err("invalid_response");
+        }
+        models.push(cursor_public_model(id.clone()));
+    }
+    if !remaining.is_empty() {
+        return Err("invalid_response");
+    }
+    Ok(models)
+}
+
 fn parse_component_model_catalog(
     value: &Value,
     require_complete: bool,
@@ -1607,6 +1652,36 @@ fn validate_model_id(id: &str) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    #[ignore = "requires the external Cursor component built by the example repository"]
+    async fn cursor_catalog_external_component_projection() {
+        let path = std::env::var("MTC_CURSOR_READ_PACKAGE").expect("external component path");
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(crate::config::Config::for_test(format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("cursor-catalog.db").display()
+        )))
+        .await
+        .unwrap();
+        let plugins = crate::plugin::PluginRuntime::load(Some(&path), state.db.clone()).unwrap();
+        let body = [
+            10, 3, 10, 1, b'z', 10, 6, 10, 1, b'a', 66, 1, b'k', 10, 3, 10, 1, b'z',
+        ];
+        let ids = crate::cursor_native::models::project_public_ids(&body).unwrap();
+        let result = plugins
+            .decode_model_catalog("mtc-cursor-read", "cursor", &ids)
+            .unwrap();
+        let models = collect_cursor_public_catalog(ids.clone(), result).unwrap();
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "z"]
+        );
+        assert!(collect_cursor_public_catalog(ids, vec![0]).is_err());
+    }
 
     #[test]
     fn managed_pricing_requires_the_reconciled_catalog_to_remain_current() {
