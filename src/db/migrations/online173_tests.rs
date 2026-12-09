@@ -170,7 +170,7 @@ async fn postgres173_full_172_ledger_upgrade_preserves_business_and_reentry() {
         .unwrap();
     assert_eq!(
         report.track,
-        super::super::capability::SchemaTrack::Linear172
+        super::super::capability::SchemaTrack::StartedDuty { generation: 172 }
     );
     assert!(
         !report

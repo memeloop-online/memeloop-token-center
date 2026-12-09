@@ -16,7 +16,7 @@ pub(super) async fn inspect(
         operator_identity_convergence::read_ledger(connection, DatabaseBackend::PostgreSql).await?;
     operator_identity_convergence::verify_optional_forward114(connection, &ledger).await?;
     if ledger.iter().any(|(version, _)| *version == 170) {
-        operator_identity_convergence::classify(&ledger, migrations)?;
+        operator_identity_convergence::classify_registered(connection, &ledger, migrations).await?;
         validate_registered_catalog(connection, &ledger).await?;
         return Ok(false); // Valid standard/adopted re-entry never rewrites IDs.
     }
@@ -27,7 +27,7 @@ pub(super) async fn inspect(
     if !exists {
         return Ok(false);
     }
-    operator_identity_convergence::classify(&ledger, migrations)?;
+    operator_identity_convergence::classify_registered(connection, &ledger, migrations).await?;
     let canonical169 = migrations
         .iter()
         .find(|migration| migration.version == 169)
