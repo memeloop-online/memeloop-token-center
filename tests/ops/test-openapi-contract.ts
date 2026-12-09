@@ -692,10 +692,12 @@ test("operator Responses declares SSE without relaxing other inference transport
   assert.ok(responses.responses["200"].content["application/json"]);
   assert.deepEqual(responses.responses["200"].content["text/event-stream"].schema, { type: "string" });
   assert.deepEqual(responses.security, [{ serviceBearer: [] }]);
-  assert.equal(responses["x-required-scope"], "keys:write");
+  assert.deepEqual(responses["x-required-any-scopes"], ["keys:write", "inference:execute"]);
+  assert.ok(document.components.schemas.ServiceScope.enum.includes("inference:execute"));
   for (const path of ["/internal/v1/inference/chat/completions", "/internal/v1/inference/messages"]) {
     const operation = document.paths[path].post;
     assert.deepEqual(operation.requestBody.content["application/json"].schema.properties.request.properties.stream, { type: "boolean", const: false });
     assert.equal(operation.responses["200"].content["text/event-stream"], undefined);
+    assert.deepEqual(operation["x-required-any-scopes"], ["keys:write", "inference:execute"]);
   }
 });

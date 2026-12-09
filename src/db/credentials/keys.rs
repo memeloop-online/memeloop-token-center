@@ -779,6 +779,58 @@ impl Database {
         super::authenticated_key_from_row(row, value, pepper)
     }
 
+    pub(crate) async fn scoped_operator_inference_key(
+        &self,
+        service: &AuthenticatedService,
+        key_id: Uuid,
+    ) -> Result<AuthenticatedKey, AppError> {
+        let (Some(service_id), Some(generation), Some(tenant)) = (
+            service.service_id,
+            service.credential_generation,
+            service.tenant_external_id.as_deref(),
+        ) else {
+            return Err(AppError::Forbidden);
+        };
+        if !service.allows("inference:execute") {
+            return Err(AppError::Forbidden);
+        }
+
+        // Select only identity and policy. Both current credential generations
+        // and the server-assigned tenant must still match at lookup time.
+        let row = sqlx::query(
+            "SELECT k.id AS key_id, k.tenant_id, k.principal_id, k.account_id, k.alias,
+                    k.currency, k.policy_json, c.generation, sc.scopes_json
+             FROM key_records k
+             JOIN tenants t ON t.id = k.tenant_id AND t.status = 'active'
+             JOIN key_credentials c ON c.key_id = k.id AND c.generation = k.credential_generation
+                                  AND c.revoked_at IS NULL
+             JOIN service_credentials sc ON sc.tenant_external_id = t.external_id
+                                        AND sc.service_principal_id = $1 AND sc.generation = $2
+                                        AND sc.revoked_at IS NULL
+             JOIN service_principals sp ON sp.id = sc.service_principal_id
+                                       AND sp.credential_generation = sc.generation
+                                       AND sp.status = 'active'
+             WHERE k.id = $3 AND t.external_id = $4 AND k.status = 'active'",
+        )
+        .bind(service_id.to_string())
+        .bind(generation)
+        .bind(key_id.to_string())
+        .bind(tenant)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(AppError::Forbidden)?;
+        let scopes_json: String = row.try_get("scopes_json")?;
+        let scopes: Vec<String> =
+            serde_json::from_str(&scopes_json).map_err(|_| AppError::Forbidden)?;
+        if super::validate_service_scopes(&scopes).is_err()
+            || !scopes.iter().any(|scope| scope == "inference:execute")
+        {
+            return Err(AppError::Forbidden);
+        }
+
+        super::active_key_identity_from_row(row)
+    }
+
     fn observe_key_authentication(
         &self,
         phase: &'static str,

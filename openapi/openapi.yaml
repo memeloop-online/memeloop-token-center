@@ -251,18 +251,21 @@ paths:
       operationId: operatorChatCompletion
       summary: Run inference using an explicitly authorized billing credential
       description: |
-        Requires the same keys:write scope and tenant authorization as copying the
-        selected existing key. Does not mint a credential or infer a user identity
-        from a service token. The selected key's normal gateway model grants,
+        Requires keys:write with existing key-copy authorization, or
+        inference:execute on a managed service credential bound to the selected
+        key's active tenant. The tenant query cannot grant access. The
+        inference-only scope does not permit key copying or require a stored
+        plaintext key. Does not mint or infer an end-user identity. The selected
+        key's normal gateway model grants,
         routing policy, expiry, rate limits, balance and billing apply. Its secret
         and the operator credential never enter the plugin request or response.
         Optional conversation identifiers connect requests to the core session and
         usage records; the wrapper is consumed by the gateway. Request and response
         bodies use the normal core archive pipeline.
-        Requires an active key with a stored copyable credential. Only JSON
+        Requires an active key with a current, non-revoked credential. Only JSON
         completions are supported; stream=true is rejected.
       security: [{ serviceBearer: [] }]
-      x-required-scope: keys:write
+      x-required-any-scopes: ["keys:write", "inference:execute"]
       parameters:
         - $ref: '#/components/parameters/TenantFilter'
       requestBody:
@@ -300,18 +303,21 @@ paths:
       operationId: operatorMessages
       summary: Run inference using an explicitly authorized billing credential
       description: |
-        Requires the same keys:write scope and tenant authorization as copying the
-        selected existing key. Does not mint a credential or infer a user identity
-        from a service token. The selected key's normal gateway model grants,
+        Requires keys:write with existing key-copy authorization, or
+        inference:execute on a managed service credential bound to the selected
+        key's active tenant. The tenant query cannot grant access. The
+        inference-only scope does not permit key copying or require a stored
+        plaintext key. Does not mint or infer an end-user identity. The selected
+        key's normal gateway model grants,
         routing policy, expiry, rate limits, balance and billing apply. Its secret
         and the operator credential never enter the plugin request or response.
         Optional conversation identifiers connect requests to the core session and
         usage records; the wrapper is consumed by the gateway. Request and response
         bodies use the normal core archive pipeline.
-        Requires an active key with a stored copyable credential. Only JSON
+        Requires an active key with a current, non-revoked credential. Only JSON
         messages are supported; stream=true is rejected.
       security: [{ serviceBearer: [] }]
-      x-required-scope: keys:write
+      x-required-any-scopes: ["keys:write", "inference:execute"]
       parameters:
         - $ref: '#/components/parameters/TenantFilter'
       requestBody:
@@ -349,22 +355,25 @@ paths:
       operationId: operatorResponse
       summary: Run inference using an explicitly authorized billing credential
       description: |
-        Requires the same keys:write scope and tenant authorization as copying the
-        selected existing key. Does not mint a credential or infer a user identity
-        from a service token. The selected key's normal gateway model grants,
+        Requires keys:write with existing key-copy authorization, or
+        inference:execute on a managed service credential bound to the selected
+        key's active tenant. The tenant query cannot grant access. The
+        inference-only scope does not permit key copying or require a stored
+        plaintext key. Does not mint or infer an end-user identity. The selected
+        key's normal gateway model grants,
         routing policy, expiry, rate limits, balance and billing apply. Its secret
         and the operator credential never enter the plugin request or response.
         Optional conversation identifiers connect requests to the core session and
         usage records; the wrapper is consumed by the gateway. Request and response
         bodies use the normal core archive pipeline.
-        Requires an active key with a stored copyable credential. Responses support
+        Requires an active key with a current, non-revoked credential. Responses support
         JSON (stream=false or omitted) and server-sent events (stream=true).
         Streaming uses the normal gateway backpressure, cancellation, request/session
         archive and usage settlement lifecycle. Consume response.completed before
         declaring a completed turn. Cancellation leaves usage unknown until the
         upstream reports its normal settlement.
       security: [{ serviceBearer: [] }]
-      x-required-scope: keys:write
+      x-required-any-scopes: ["keys:write", "inference:execute"]
       parameters:
         - $ref: '#/components/parameters/TenantFilter'
       requestBody:
@@ -10046,6 +10055,7 @@ components:
         - entitlements:read
         - entitlements:write
         - filter_assistant:execute
+        - inference:execute
         - generations:write
         - generations:quarantine:read
         - generations:reconcile

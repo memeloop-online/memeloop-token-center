@@ -16,6 +16,7 @@ const SUPPORTED_SERVICE_SCOPES: &[&str] = &[
     "generations:quarantine:read",
     "generations:reconcile",
     "generations:write",
+    "inference:execute",
     "keys:read",
     "keys:write",
     "metrics:read",
