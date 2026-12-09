@@ -59,9 +59,17 @@ fn drift() -> sqlx::Error {
     sqlx::Error::Protocol("migration174 deferred request event catalog differs".into())
 }
 
-async fn metadata_present(connection: &mut AnyConnection) -> Result<bool, sqlx::Error> {
+async fn group_metadata_present(
+    connection: &mut AnyConnection,
+    group: usize,
+) -> Result<bool, sqlx::Error> {
+    let columns = match group {
+        0 => &COLUMNS[..2],
+        1 => &COLUMNS[2..3],
+        _ => &COLUMNS[3..],
+    };
     let mut count = 0;
-    for (table, column, ty) in COLUMNS {
+    for &(table, column, ty) in columns {
         let status: Option<bool> = sqlx::query_scalar(
             "SELECT format_type(atttypid, atttypmod)=$3 AND NOT attnotnull AND NOT atthasdef AND attgenerated='' AND attidentity=''
              FROM pg_attribute WHERE attrelid=to_regclass($1) AND attname=$2 AND NOT attisdropped",
@@ -76,66 +84,97 @@ async fn metadata_present(connection: &mut AnyConnection) -> Result<bool, sqlx::
     if count == 0 {
         return Ok(false);
     }
-    if count != COLUMNS.len() {
+    if count != columns.len() {
         return Err(drift());
     }
-    for (name, expected) in CHECKS {
-        let expression: Option<String> = sqlx::query_scalar(
-            "SELECT pg_get_expr(conbin,conrelid,true) FROM pg_constraint
+    if group == 0 {
+        for (name, expected) in CHECKS {
+            let expression: Option<String> = sqlx::query_scalar(
+                "SELECT pg_get_expr(conbin,conrelid,true) FROM pg_constraint
              WHERE conrelid='proxy_operational_terminals'::regclass AND conname=$1
                AND contype='c' AND NOT connoinherit",
-        )
-        .bind(name)
-        .fetch_optional(&mut *connection)
-        .await?;
-        let normalized = |sql: &str| {
-            sql.to_ascii_lowercase()
-                .replace("'0'::bigint", "0")
-                .replace("'1'::bigint", "1")
-                .replace("::bigint", "")
-        };
-        let expected = if name == CHECKS[1].0 {
-            "COALESCE(finished_event_pending, 0) = 1 AND finished_event_envelope_json IS NOT NULL OR COALESCE(finished_event_pending, 0) = 0 AND finished_event_envelope_json IS NULL"
-        } else {
-            expected
-        };
-        if expression.as_deref().map(normalized) != Some(normalized(expected)) {
-            return Err(drift());
+            )
+            .bind(name)
+            .fetch_optional(&mut *connection)
+            .await?;
+            let normalized = |sql: &str| {
+                sql.to_ascii_lowercase()
+                    .replace("'0'::bigint", "0")
+                    .replace("'1'::bigint", "1")
+                    .replace("::bigint", "")
+            };
+            let expected = if name == CHECKS[1].0 {
+                "COALESCE(finished_event_pending, 0) = 1 AND finished_event_envelope_json IS NOT NULL OR COALESCE(finished_event_pending, 0) = 0 AND finished_event_envelope_json IS NULL"
+            } else {
+                expected
+            };
+            if expression.as_deref().map(normalized) != Some(normalized(expected)) {
+                return Err(drift());
+            }
         }
     }
-    let guard: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+    if group == 1 {
+        let guard: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
          JOIN pg_language l ON l.oid=p.prolang
          WHERE t.tgrelid='request_record_locators'::regclass
            AND t.tgname='request_locator_finished_event_delete_guard' AND NOT t.tgisinternal
            AND t.tgtype=11 AND t.tgenabled='O' AND t.tgnargs=0 AND t.tgqual IS NULL
            AND p.proname='guard_request_locator_finished_event' AND l.lanname='plpgsql'
            AND p.prosrc=$1 AND NOT p.prosecdef AND p.proconfig IS NULL)",
-    )
-    .bind(PG_GUARD.split("$$").nth(1).ok_or_else(drift)?)
-    .fetch_one(&mut *connection)
-    .await?;
-    if !guard {
-        return Err(drift());
+        )
+        .bind(PG_GUARD.split("$$").nth(1).ok_or_else(drift)?)
+        .fetch_one(&mut *connection)
+        .await?;
+        if !guard {
+            return Err(drift());
+        }
     }
     Ok(true)
 }
 
-async fn install_metadata(connection: &mut AnyConnection) -> Result<(), sqlx::Error> {
-    sqlx::query("LOCK TABLE generation_jobs, proxy_operational_terminals, request_record_locators IN ACCESS EXCLUSIVE MODE NOWAIT")
-        .execute(&mut *connection).await?;
-    for (table, column, ty) in COLUMNS {
+async fn metadata_present(connection: &mut AnyConnection) -> Result<bool, sqlx::Error> {
+    let mut complete = true;
+    for group in 0..3 {
+        complete &= group_metadata_present(connection, group).await?;
+    }
+    Ok(complete)
+}
+
+async fn install_metadata_group(
+    connection: &mut AnyConnection,
+    group: usize,
+) -> Result<(), sqlx::Error> {
+    let columns = match group {
+        0 => &COLUMNS[..2],
+        1 => &COLUMNS[2..3],
+        _ => &COLUMNS[3..],
+    };
+    let table = columns[0].0;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE NOWAIT"
+    )))
+    .execute(&mut *connection)
+    .await?;
+    if group_metadata_present(connection, group).await? {
+        return Ok(());
+    }
+    for &(table, column, ty) in columns {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE {table} ADD COLUMN {column} {ty}"
         )))
         .execute(&mut *connection)
         .await?;
     }
-    for (name, predicate) in CHECKS {
-        sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE proxy_operational_terminals ADD CONSTRAINT {name} CHECK ({predicate}) NOT VALID")))
-            .execute(&mut *connection).await?;
+    if group == 0 {
+        for (name, predicate) in CHECKS {
+            sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE proxy_operational_terminals ADD CONSTRAINT {name} CHECK ({predicate}) NOT VALID")))
+                .execute(&mut *connection).await?;
+        }
     }
-    sqlx::raw_sql(PG_GUARD).execute(connection).await?;
+    if group == 1 {
+        sqlx::raw_sql(PG_GUARD).execute(connection).await?;
+    }
     Ok(())
 }
 
@@ -234,10 +273,31 @@ pub(super) async fn prepare(connection: &mut AnyConnection) -> Result<(), sqlx::
             return Ok(());
         }
     }
-    if !metadata_present(connection).await? {
+    let mut busy = None;
+    for group in 0..3 {
+        if group_metadata_present(connection, group).await? {
+            continue;
+        }
         let mut tx = connection.begin().await?;
-        install_metadata(&mut tx).await?;
-        tx.commit().await?;
+        match install_metadata_group(&mut tx, group).await {
+            Ok(()) => tx.commit().await?,
+            Err(error) => {
+                tx.rollback().await?;
+                if error
+                    .as_database_error()
+                    .is_some_and(|e| e.code().as_deref() == Some("55P03"))
+                {
+                    if busy.is_none() {
+                        busy = Some(error);
+                    }
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    if let Some(error) = busy {
+        return Err(error);
     }
     validate_checks(connection).await?;
     install_indexes(connection).await?;
@@ -355,7 +415,35 @@ mod tests {
             .execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
 
+        let mut blocker = database.pool.acquire().await.unwrap();
+        let mut blocked = blocker.begin().await.unwrap();
+        sqlx::query("LOCK TABLE generation_jobs IN ACCESS SHARE MODE")
+            .execute(&mut *blocked)
+            .await
+            .unwrap();
+        let error = prepare(&mut conn).await.unwrap_err();
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("55P03")
+        );
+        assert!(group_metadata_present(&mut conn, 0).await.unwrap());
+        assert!(group_metadata_present(&mut conn, 1).await.unwrap());
+        assert!(!group_metadata_present(&mut conn, 2).await.unwrap());
+        let registered: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version=174")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(registered, 0);
+        blocked.rollback().await.unwrap();
+        let mut completed_group_reader = blocker.begin().await.unwrap();
+        sqlx::query("LOCK TABLE request_record_locators IN ACCESS SHARE MODE")
+            .execute(&mut *completed_group_reader)
+            .await
+            .unwrap();
         prepare(&mut conn).await.unwrap();
+        completed_group_reader.rollback().await.unwrap();
+        drop(blocker);
         let before: Vec<(String, i64)> = sqlx::query_as(
             "SELECT c.relname::text,c.oid::bigint FROM pg_class c
              JOIN pg_index i ON i.indexrelid=c.oid JOIN pg_namespace n ON n.oid=c.relnamespace
