@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Given, Then, When } from '@cucumber/cucumber';
-import type { Locator, Page, Request } from 'playwright';
+import type { Locator, Page, Request, Response } from 'playwright';
 import type { RequestListResponse } from '../../src/types.js';
 import { baseURL, eventually, model, requestJson, runtime, tenant } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
@@ -96,10 +96,32 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   const page = this.requirePage();
   const seed = runtime.requireSeed();
 
-  const usageResponse = page.waitForResponse((response) => response.url().includes('/internal/v1/usage-analysis?')
-    && new URL(response.url()).searchParams.get('projection') === 'overview');
+  const usageOrigin = new URL(page.url()).origin;
+  const isUsageProjection = (response: Response, projection: string) => {
+    const url = new URL(response.url());
+    return url.origin === usageOrigin && url.pathname === '/internal/v1/usage-analysis'
+      && response.request().method() === 'GET' && url.searchParams.get('projection') === projection;
+  };
+  const usageResponse = page.waitForResponse(response => isUsageProjection(response, 'overview'));
+  // The overview starts its precise rate read only after becoming usable.
+  // Finish both real reads before this scenario leaves Usage for Requests.
+  const outputRateResponse = page.waitForResponse(response => isUsageProjection(response, 'output_rate'));
   await openAppRoute(page, 'operator', 'usage');
-  await assertUsageTotalTokens(page, await usageResponse);
+  const overview = await usageResponse;
+  assert.equal(overview.status(), 200);
+  await assertUsageTotalTokens(page, overview);
+  const outputRate = await outputRateResponse;
+  assert.equal(outputRate.status(), 200);
+  const scope = (url: string) => {
+    const params = new URL(url).searchParams;
+    params.delete('projection');
+    params.sort();
+    return params.toString();
+  };
+  assert.equal(scope(outputRate.url()), scope(overview.url()), 'rate and overview must use the same tenant, period and filters');
+  assert.equal(await outputRate.finished(), null, 'the precise rate response body must finish before navigation');
+  await assertVisible(page.locator('.usage-metrics'));
+  await assertNoCount(page.locator('.usage-metrics [role="status"]'));
   await assertNoCount(page.locator('.notice.error'));
 
   await openAppRoute(page, 'operator', 'requests');
