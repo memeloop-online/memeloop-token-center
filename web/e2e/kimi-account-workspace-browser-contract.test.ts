@@ -139,3 +139,80 @@ test('account recovery uses the production shell and workspace with contained Fl
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await server.close(); }
 });
+
+
+test('account refresh binds the observed safe generation and preserves local recovery', { timeout: 60_000 }, async () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const server = await createIsolatedFixtureServer({ root, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    const failures: string[] = [];
+    page.on('pageerror', error => failures.push(error.message));
+    const cases = [
+      { generation: 3, actions: ['refresh'], action: 'refresh' },
+      { generation: Number.MAX_SAFE_INTEGER, actions: undefined, action: 'refresh' },
+      { generation: undefined, actions: ['refresh'], action: undefined },
+      { generation: 0, actions: undefined, action: undefined },
+      { generation: Number.MAX_SAFE_INTEGER + 1, actions: ['refresh'], action: undefined },
+      { generation: Number.MAX_SAFE_INTEGER + 1, actions: undefined, action: undefined },
+      { generation: undefined, actions: ['resume_local', 'refresh'], action: 'recover' },
+    ];
+    let current = cases[0];
+    let writes = 0;
+    page.on('request', request => {
+      const url = new URL(request.url());
+      if (request.method() === 'POST' && url.origin === origin
+          && /^\/internal\/v1\/upstreams\/observed-generation\/oauth\/(refresh|recover)$/.test(url.pathname)) writes++;
+    });
+    const account = () => ({ id: 'observed-generation', name: 'Observed generation account', tenant_id: 'fixture-tenant', tenant_external_id: 'fixture-a', driver: 'kimi-oauth', auth_kind: 'oauth', connection_method: 'oauth', status: 'active', credential_generation: current.generation, credential_expires_at: null, can_refresh: true, can_rotate: false, can_reauthorize: true, can_update_transport_proxy: false, route_count: 0, config: {}, created_at: 1, updated_at: 1,
+      oauth_refresh: { credential_generation: current.generation, access_state: 'expired', refresh_state: current.action === 'recover' ? 'pending_local' : 'not_observed', failure_class: null, reauthorization_required: false, automatic_refresh_paused: false, allowed_actions: current.actions } });
+    const eligible = [{ id: 'observed-generation', tenant: 'fixture-a', driver: 'kimi-oauth' }];
+    await page.route('**/*', async route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      assert.equal(url.origin, origin);
+      if (!url.pathname.startsWith('/internal/')) return route.continue();
+      if (url.pathname === '/internal/v1/upstreams/quota/batch') return route.fulfill({ json: quotaBatchFixtureResponse(request.postDataJSON(), eligible) });
+      if (request.method() === 'GET') {
+        if (url.pathname === '/internal/v1/upstreams') return route.fulfill({ json: [account()] });
+        if (url.pathname === '/internal/v1/provider-types') return route.fulfill({ json: [{ id: 'kimi-oauth', display_name: 'Kimi', source: 'builtin', protocols: ['openai'], modalities: ['text'], config_schema: { type: 'object' }, credential_schema: { type: 'object' }, oauth_adapter: { flow_kind: 'kimi_device' } }] });
+        if (url.pathname.endsWith('/quota')) return route.fulfill({ json: quotaReadFixtureResponse(url, eligible) });
+        return route.fulfill({ json: [] });
+      }
+      assert.equal(request.method(), 'POST');
+      assert.equal(url.pathname, `/internal/v1/upstreams/observed-generation/oauth/${current.action}`);
+      assert.equal(request.headers().authorization, undefined);
+      assert.ok(request.headers()['idempotency-key']);
+      assert.equal(request.postData(), null);
+      if (current.action === 'refresh') assert.deepEqual([...url.searchParams], [['expected_credential_generation', String(current.generation)]]);
+      else assert.equal(url.search, '');
+      await route.fulfill({ json: account() });
+    });
+    for (const entry of cases) {
+      const before = writes;
+      current = entry;
+      await page.goto(`${origin}/e2e/fixtures/authorization-code.html?full-page`);
+      const workspace = await manageProviderAccount(page, 'observed-generation');
+      const refresh = workspace.getByRole('button', { name: 'Refresh authorization', exact: true });
+      const recover = workspace.getByRole('button', { name: 'Finish saving credential', exact: true });
+      if (!entry.action) {
+        assert.equal(await refresh.count(), 0);
+        assert.equal(await recover.count(), 0);
+        assert.equal(writes, before, 'missing, zero or unsafe generation never sends a refresh');
+      } else {
+        const response = page.waitForResponse(value => value.request().method() === 'POST' && new URL(value.url()).pathname === `/internal/v1/upstreams/observed-generation/oauth/${entry.action}`);
+        await (entry.action === 'recover' ? recover : refresh).click();
+        assert.equal((await response).status(), 200);
+        assert.equal(writes, before + 1);
+      }
+    }
+    assert.equal(writes, 3);
+    assert.deepEqual(failures, []);
+  } finally { await browser.close(); await server.close(); }
+});

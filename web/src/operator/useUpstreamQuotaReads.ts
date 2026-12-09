@@ -41,7 +41,7 @@ export function useUpstreamQuotaReads(token: string, tenant: string, accounts: Q
       const entry = previous[account.id];
       return entry?.generation === generation ? { ...previous, [account.id]: { ...entry, busy: false, queued: false } } : previous;
     });
-    if (!token || !accountTenant || !ownsIdentity() || !isEligible()) return Promise.resolve();
+    if (!token || !accountTenant || !Number.isSafeInteger(generation) || generation <= 0 || !ownsIdentity() || !isEligible()) return Promise.resolve();
     const key = `${scope}\0${accountTenant}\0${account.id}\0${generation}`;
     const existing = requests.current.get(key); if (existing) return existing.promise;
     const controller = new AbortController();
