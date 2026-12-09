@@ -1650,6 +1650,66 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
         )
         .unwrap();
         client.initialize().await.unwrap();
+        if terminal_case {
+            let (writer, reader) =
+                crate::request_history::exact_native::fixture_roles(&endpoint, &schema).await;
+            // Use the reviewed native head, never the event-only selector or a
+            // page export. Both unrelated work and source cursors must survive.
+            let unrelated_before: Vec<(i64, String, String)> = sqlx::query_as(
+                "SELECT revision,source,request_id FROM request_history_export WHERE NOT(source='native' AND request_id=$1) ORDER BY revision",
+            ).bind(request_id.to_string()).fetch_all(&database.pool).await.unwrap();
+            let checkpoints_before: Vec<String> = sqlx::query_scalar(
+                "SELECT CAST(to_jsonb(b) AS TEXT) FROM request_history_backfill b ORDER BY source",
+            )
+            .fetch_all(&database.pool)
+            .await
+            .unwrap();
+            let delivered = crate::request_history::exact_native::deliver(
+                &database,
+                &writer,
+                &reader,
+                &native.identity,
+            )
+            .await
+            .unwrap();
+            assert_eq!(delivered.identity, native.identity);
+            assert_eq!(delivered.revision, native.revision);
+            assert!(
+                crate::request_history::exact_native::deliver(
+                    &database,
+                    &writer,
+                    &writer,
+                    &native.identity,
+                )
+                .await
+                .is_err(),
+                "INSERT-only credentials cannot substitute for the native FINAL reader"
+            );
+            let replay = crate::request_history::exact_native::deliver(
+                &database,
+                &writer,
+                &reader,
+                &native.identity,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                canonical_hash(&delivered).unwrap(),
+                canonical_hash(&replay).unwrap()
+            );
+            let unrelated_after: Vec<(i64, String, String)> = sqlx::query_as(
+                "SELECT revision,source,request_id FROM request_history_export WHERE NOT(source='native' AND request_id=$1) ORDER BY revision",
+            ).bind(request_id.to_string()).fetch_all(&database.pool).await.unwrap();
+            assert_eq!(unrelated_before, unrelated_after);
+            let checkpoints_after: Vec<String> = sqlx::query_scalar(
+                "SELECT CAST(to_jsonb(b) AS TEXT) FROM request_history_backfill b ORDER BY source",
+            )
+            .fetch_all(&database.pool)
+            .await
+            .unwrap();
+            assert_eq!(checkpoints_before, checkpoints_after);
+        }
+
         client.append(&snapshots).await.unwrap();
         client.append(&snapshots).await.unwrap();
         database.history_acknowledge(&snapshots).await.unwrap();
