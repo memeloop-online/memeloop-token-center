@@ -234,12 +234,32 @@ async fn upgrade_contract(database: &Database) {
             .await
             .unwrap();
     assert_eq!(applied_at, replayed_at);
-    let tail: Vec<i64> = sqlx::query_scalar(
+    let mut tail: Vec<i64> = sqlx::query_scalar(
         "SELECT version FROM schema_migrations WHERE version >= 117 ORDER BY version",
     )
     .fetch_all(&database.pool)
     .await
     .unwrap();
+    if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        // This upgrade installs the authenticated forward replacement, not the
+        // old partition-wide SQL. Verify the real catalog before comparing
+        // coverage; never manufacture an applied migration 164 receipt.
+        let mut transaction = database.pool.begin().await.unwrap();
+        assert!(
+            super::started_duty::verified(&mut transaction)
+                .await
+                .unwrap()
+        );
+        let historical164: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version=164")
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        assert_eq!(historical164, 0);
+        transaction.rollback().await.unwrap();
+        tail.push(164);
+        tail.sort_unstable();
+    }
     assert_eq!(
         tail,
         migrations

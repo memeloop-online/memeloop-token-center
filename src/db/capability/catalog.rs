@@ -48,9 +48,12 @@ pub(in crate::db) async fn inspect(
     {
         return Err(drift("unsupported migration sequence"));
     }
+    let started_duty = crate::db::migrations::started_duty::verified(c).await?;
     let expected: Vec<_> = POSTGRES_MIGRATIONS
         .iter()
-        .filter(|m| m.version <= last)
+        .filter(|m| {
+            m.version <= last && (m.version != 164 || versions.contains(&164) || !started_duty)
+        })
         .collect();
     if rows.len() != expected.len() {
         return Err(drift("migration ledger gap"));
@@ -78,6 +81,11 @@ pub(in crate::db) async fn inspect(
         175 => SchemaTrack::Linear175,
         176 => SchemaTrack::Linear176,
         _ => return Err(drift("unsupported runtime schema track")),
+    };
+    let track = if started_duty {
+        SchemaTrack::StartedDuty { generation: last }
+    } else {
+        track
     };
     let mut signatures = Vec::new();
     for requirement in permissions::requirements_at(role, last) {
@@ -110,9 +118,31 @@ pub(in crate::db) async fn inspect(
             ),
         });
     }
-    let manifest = manifest();
+    if started_duty {
+        for requirement in permissions::started_duty_requirements(role) {
+            for operation in requirement.operations {
+                let allowed: bool =
+                    sqlx::query_scalar("SELECT has_table_privilege(to_regclass($1),$2)")
+                        .bind(requirement.table)
+                        .bind(*operation)
+                        .fetch_one(&mut *c)
+                        .await?;
+                if !allowed {
+                    return Err(drift("started duty role privilege missing"));
+                }
+            }
+        }
+    }
+    let manifest = if started_duty {
+        started_duty_manifest()
+    } else {
+        manifest()
+    };
     for node in manifest.nodes.iter().skip(1) {
         for column in &node.columns {
+            if node.id == "proxy.started_pending.v1" && started_duty {
+                continue;
+            }
             let row=sqlx::query("SELECT format_type(a.atttypid,a.atttypmod) AS typ,a.attnotnull FROM pg_attribute a WHERE a.attrelid=to_regclass($1) AND a.attname=$2 AND NOT a.attisdropped")
                 .bind(column.table).bind(column.name).fetch_optional(&mut *c).await?;
             let required = last
@@ -218,7 +248,9 @@ pub(in crate::db) async fn inspect(
         object_signatures: signatures,
         available_capabilities: {
             let mut ids = vec!["schema.legacy163.v1".to_owned()];
-            if last >= 164 {
+            if started_duty {
+                ids.push("proxy.started_duty.v1".to_owned());
+            } else if last >= 164 {
                 ids.push("proxy.started_pending.v1".to_owned());
             }
             if last >= 165 {
@@ -304,7 +336,7 @@ impl Database {
     pub(crate) fn legacy163_mode(&self) -> Result<bool, sqlx::Error> {
         self.schema_track
             .get()
-            .map(|track| *track == SchemaTrack::Legacy163)
+            .map(|track| track.linear_generation() == 163)
             .ok_or_else(|| drift("runtime schema capability has not been verified"))
     }
 
@@ -318,7 +350,7 @@ impl Database {
             .verify_capabilities(role)
             .await?
             .ok_or_else(|| drift("legacy startup requires an existing verified database"))?;
-        if report.track != SchemaTrack::Legacy163 {
+        if report.track.linear_generation() != 163 {
             return Err(drift("legacy startup requires exact163"));
         }
         Ok(report)
@@ -333,6 +365,15 @@ impl Database {
             return Err(drift(
                 "PostgreSQL startup requires a proven supported schema",
             ));
+        }
+        if matches!(self.backend, DatabaseBackend::PostgreSql)
+            && matches!(role, CapabilityRole::Gateway | CapabilityRole::Worker)
+            && report.as_ref().is_some_and(|r| {
+                r.track.linear_generation() >= 164
+                    && !matches!(r.track, SchemaTrack::StartedDuty { .. })
+            })
+        {
+            return Err(drift("PostgreSQL started duty forward migration required"));
         }
         if role == CapabilityRole::Control
             && self

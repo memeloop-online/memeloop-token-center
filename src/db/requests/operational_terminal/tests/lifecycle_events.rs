@@ -1,5 +1,52 @@
 use super::*;
 
+async fn pending_started(fixture: &Fixture, id: &str, reservation: &str) -> i64 {
+    let sql = if matches!(fixture.database.backend, DatabaseBackend::PostgreSql) {
+        "SELECT COUNT(*) FROM request_started_event_duties WHERE request_id=$1 AND reservation_id=$2"
+    } else {
+        "SELECT started_event_pending FROM request_records WHERE id=$1 AND reservation_id=$2"
+    };
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(reservation)
+        .fetch_one(&fixture.database.pool)
+        .await
+        .unwrap()
+}
+
+async fn rearm_started(fixture: &Fixture, tx: &mut Transaction<'_, Any>) {
+    let id = fixture.claim.request_id.to_string();
+    if matches!(fixture.database.backend, DatabaseBackend::PostgreSql) {
+        let row = sqlx::query("SELECT created_at,protocol,model,request_object FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4 FOR UPDATE")
+            .bind(&id).bind(fixture.key.tenant_id.to_string()).bind(fixture.key.key_id.to_string())
+            .bind(fixture.reservation.id.to_string()).fetch_one(&mut **tx).await.unwrap();
+        let request = NewRequest {
+            request_id: fixture.claim.request_id,
+            tenant_id: fixture.key.tenant_id,
+            key_id: fixture.key.key_id,
+            reservation_id: fixture.reservation.id,
+            protocol: row.try_get("protocol").unwrap(),
+            model: row.try_get("model").unwrap(),
+            request_object: row.try_get("request_object").unwrap(),
+            upstream_account_id: None,
+            model_route_id: None,
+        };
+        crate::db::requests::started_duty::enqueue(
+            tx,
+            &request,
+            row.try_get("created_at").unwrap(),
+        )
+        .await
+        .unwrap();
+    } else {
+        sqlx::query("UPDATE request_records SET started_event_pending=1 WHERE id=$1")
+            .bind(&id)
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn sqlite_lifecycle_events_do_not_wait_for_archive_or_financial_projection() {
     lifecycle_events_contract(Fixture::sqlite().await).await;
@@ -56,14 +103,12 @@ async fn lifecycle_events_contract(fixture: Fixture) {
     .await
     .expect("admission cannot wait for archive permits")
     .unwrap();
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT started_event_pending FROM request_records WHERE id = $1 AND reservation_id = $2",
+    let pending = pending_started(
+        &fixture,
+        &request_id.to_string(),
+        &reservation.id.to_string(),
     )
-    .bind(request_id.to_string())
-    .bind(reservation.id.to_string())
-    .fetch_one(&fixture.database.pool)
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         pending, 1,
         "admission commits its durable publication obligation"
@@ -281,23 +326,14 @@ async fn pending_fast_terminal_contract(fixture: Fixture) {
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("UPDATE request_records SET started_event_pending = 1 WHERE id = $1")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    rearm_started(&fixture, &mut tx).await;
     tx.commit().await.unwrap();
     let mut interrupted = fixture.database.begin_write_transaction().await.unwrap();
     crate::db::requests::lifecycle::publish_pending_started_in_transaction(&mut interrupted, &id)
         .await
         .unwrap();
     interrupted.rollback().await.unwrap();
-    let pending: i64 =
-        sqlx::query_scalar("SELECT started_event_pending FROM request_records WHERE id = $1")
-            .bind(&id)
-            .fetch_one(&fixture.database.pool)
-            .await
-            .unwrap();
+    let pending = pending_started(&fixture, &id, &fixture.reservation.id.to_string()).await;
     assert_eq!(
         pending, 1,
         "uncommitted publication retains its recovery obligation"
@@ -332,12 +368,9 @@ async fn postgres_started_preparation_wait_never_holds_global_cursor() {
     let Some(fixture) = Fixture::postgres().await else {
         return;
     };
-    let id = fixture.claim.request_id.to_string();
-    sqlx::query("UPDATE request_records SET started_event_pending = 1 WHERE id = $1")
-        .bind(&id)
-        .execute(&fixture.database.pool)
-        .await
-        .unwrap();
+    let mut tx = fixture.database.begin_write_transaction().await.unwrap();
+    rearm_started(&fixture, &mut tx).await;
+    tx.commit().await.unwrap();
     let mut history_gate = fixture.database.begin_write_transaction().await.unwrap();
     sqlx::query("SELECT mode FROM request_history_state WHERE id = 1 FOR UPDATE")
         .execute(&mut *history_gate)

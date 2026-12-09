@@ -131,3 +131,37 @@ pub fn requirements_at(role: CapabilityRole, version: i64) -> Vec<RelationOperat
     }
     rows
 }
+
+/// Additional operations of the verified forward started-duty track.
+pub fn started_duty_requirements(role: CapabilityRole) -> Vec<RelationOperations> {
+    let reader = matches!(
+        role,
+        CapabilityRole::Control | CapabilityRole::HistoryReader
+    );
+    vec![
+        RelationOperations {
+            table: "request_started_event_duties",
+            operations: if reader {
+                &["SELECT"]
+            } else {
+                &["SELECT", "INSERT", "UPDATE", "DELETE"]
+            },
+        },
+        RelationOperations {
+            table: "request_started_duty_receipt",
+            operations: if reader {
+                &["SELECT"]
+            } else {
+                &["SELECT", "UPDATE"]
+            },
+        },
+        RelationOperations {
+            table: "request_started_duty_scan",
+            operations: if reader {
+                &["SELECT"]
+            } else {
+                &["SELECT", "UPDATE"]
+            },
+        },
+    ]
+}

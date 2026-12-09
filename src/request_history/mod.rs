@@ -3,6 +3,7 @@ mod clickhouse;
 mod contract;
 pub(crate) mod delivery;
 pub(crate) mod event_original;
+pub(crate) mod exact_native;
 pub mod migration;
 mod monitoring;
 mod native_collections;
@@ -29,13 +30,16 @@ mod tests;
 
 pub(crate) use sessions::SessionDirectory;
 
-/// An operator-selected existing event revision; never allocates a revision.
+/// A full identity and existing revision; never allocates a revision.
 #[derive(Clone, Debug)]
-pub(crate) struct ExactEventExport {
+pub(crate) struct ExactHistoryExport {
     pub identity: HistoryIdentity,
     pub revision: i64,
 }
-impl ExactEventExport {
+// Preserve the existing event command and its callers.
+pub(crate) type ExactEventExport = ExactHistoryExport;
+
+impl ExactHistoryExport {
     pub(crate) fn matches(&self, row: &HistorySnapshot) -> bool {
         row.identity == self.identity && row.revision == self.revision
     }

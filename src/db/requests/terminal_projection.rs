@@ -267,28 +267,33 @@ impl Database {
             return Ok(());
         }
         let deferred = self.can_drain_deferred_terminal_events();
+        let started = match self.backend {
+            DatabaseBackend::PostgreSql => {
+                "SELECT request_id AS id,created_at,tenant_id,key_id,CAST(-1 AS BIGINT) AS generation FROM request_started_event_duties ORDER BY created_at,request_id LIMIT 32"
+            }
+            DatabaseBackend::Sqlite => {
+                "SELECT id,created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM request_records WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32"
+            }
+        };
         let candidates = if deferred {
-            "SELECT id, created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
-                SELECT id, created_at, tenant_id, key_id FROM request_records
-                WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32
-             ) starts
+            format!("SELECT id,created_at,tenant_id,key_id,generation FROM ({started}) starts
              UNION
-             SELECT request_id, request_created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
-                SELECT request_id, request_created_at, tenant_id, key_id FROM proxy_operational_terminals
+             SELECT request_id,request_created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM (
+                SELECT request_id,request_created_at,tenant_id,key_id FROM proxy_operational_terminals
                 WHERE finished_event_pending=1 ORDER BY request_created_at,request_id LIMIT 32
              ) finishes
              UNION
-             SELECT id, created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
-                SELECT id, created_at, tenant_id, key_id FROM request_record_locators
+             SELECT id,created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM (
+                SELECT id,created_at,tenant_id,key_id FROM request_record_locators
                 WHERE finished_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
              ) settled
              UNION
-             SELECT id, created_at, tenant_id, key_id, CAST(1 AS BIGINT) AS generation FROM (
-                SELECT id, created_at, tenant_id, key_id FROM generation_jobs
+             SELECT id,created_at,tenant_id,key_id,CAST(1 AS BIGINT) AS generation FROM (
+                SELECT id,created_at,tenant_id,key_id FROM generation_jobs
                 WHERE request_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
-             ) jobs"
+             ) jobs")
         } else {
-            "SELECT id,created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM request_records WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32"
+            format!("SELECT id,created_at,tenant_id,key_id,generation FROM ({started}) starts")
         };
         let candidates = if archives {
             format!(
@@ -312,6 +317,26 @@ impl Database {
             let tenant_id: String = row.try_get("tenant_id")?;
             let key_id: String = row.try_get("key_id")?;
             let mut transaction = self.begin_write_transaction().await?;
+            if row.try_get::<i64, _>("generation")? == -1 {
+                let prepared = super::lifecycle::prepare_pending_started_in_transaction(
+                    &mut transaction,
+                    &id,
+                    true,
+                )
+                .await?;
+                if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
+                    transaction.rollback().await?;
+                    continue;
+                }
+                crate::db::history_immutable_outbox::PreparedEventCapture::publish(
+                    &mut transaction,
+                    prepared,
+                    unix_millis(),
+                )
+                .await?;
+                transaction.commit().await?;
+                continue;
+            }
             if row.try_get::<i64, _>("generation")? != 0 {
                 use crate::db::history_immutable_outbox::{
                     FrozenGenerationEvents, FrozenOperationalEvents,
@@ -532,6 +557,7 @@ impl Database {
             .await?;
             transaction.commit().await?;
         }
+        self.recover_legacy_started_duty_page().await?;
         Ok(())
     }
 

@@ -32,6 +32,15 @@ pub struct ArchiveReaperPass {
     pub cleaned: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewedStagingCleanup {
+    Protected,
+    RetryLater,
+    FirstEmpty,
+    Cleaned,
+}
+
 #[derive(Clone)]
 pub struct ArchiveReaper {
     database: Database,
@@ -58,6 +67,36 @@ impl ArchiveReaper {
             owner,
             source_cursor: Arc::default(),
         }
+    }
+
+    pub async fn reap_reviewed_staging(
+        &self,
+        exact: &crate::db::ExactSecondaryBodyClaim,
+        attempt: uuid::Uuid,
+    ) -> Result<ReviewedStagingCleanup, AppError> {
+        let Some((key, marker, cleaned)) = self
+            .database
+            .prepare_reviewed_staging_cleanup(exact, attempt)
+            .await?
+        else {
+            return Ok(ReviewedStagingCleanup::Protected);
+        };
+        if cleaned {
+            return Ok(ReviewedStagingCleanup::Cleaned);
+        }
+        let Some(lease) = self
+            .database
+            .claim_reviewed_staging_cleanup(self.owner.clone(), key, &marker)
+            .await?
+        else {
+            return Ok(ReviewedStagingCleanup::RetryLater);
+        };
+        Ok(match self.cleanup_claim(lease).await {
+            CleanupClaimResult::Cleaned => ReviewedStagingCleanup::Cleaned,
+            CleanupClaimResult::ObservedEmpty => ReviewedStagingCleanup::FirstEmpty,
+            CleanupClaimResult::Protected => ReviewedStagingCleanup::Protected,
+            CleanupClaimResult::Failed => ReviewedStagingCleanup::RetryLater,
+        })
     }
 
     /// Runs one bounded promote-and-claim pass. Per-attempt failures are

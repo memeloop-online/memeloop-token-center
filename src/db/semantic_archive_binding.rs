@@ -114,8 +114,21 @@ impl Database {
     }
 
     pub(crate) async fn recover_semantic_coverage(&self) -> Result<(), AppError> {
-        let rows = sqlx::query("SELECT request_id,tenant_id,semantic_snapshot_json FROM conversation_projection_outbox WHERE projected_at IS NOT NULL AND lease_owner='semantic-coverage-v2' ORDER BY observed_at,request_id LIMIT 4")
-            .fetch_all(&self.pool).await?;
+        self.recover_semantic_coverage_scoped(None).await
+    }
+
+    async fn recover_semantic_coverage_scoped(
+        &self,
+        exact: Option<&crate::db::ExactSecondaryBodyClaim>,
+    ) -> Result<(), AppError> {
+        let rows = if let Some(exact) = exact {
+            sqlx::query("SELECT request_id,tenant_id,semantic_snapshot_json FROM conversation_projection_outbox WHERE projected_at IS NOT NULL AND lease_owner='semantic-coverage-v2' AND request_id=$1 AND tenant_id=$2 AND key_id=$3")
+                .bind(exact.request_id.to_string()).bind(exact.tenant_id.to_string())
+                .bind(exact.key_id.to_string()).fetch_all(&self.pool).await?
+        } else {
+            sqlx::query("SELECT request_id,tenant_id,semantic_snapshot_json FROM conversation_projection_outbox WHERE projected_at IS NOT NULL AND lease_owner='semantic-coverage-v2' ORDER BY observed_at,request_id LIMIT 4")
+            .fetch_all(&self.pool).await?
+        };
         let archive = self
             .archive
             .as_ref()
@@ -251,11 +264,174 @@ impl Database {
         }))
     }
 
+    /// May deliver the exact native head only after reading both bodies
+    /// behind the committed semantic publication on this same request.
+    pub(crate) async fn reviewed_session_body_history_sources(
+        &self,
+        exact: &crate::db::ExactSecondaryBodyClaim,
+    ) -> Result<Option<[crate::archive::CasArchiveObject; 2]>, AppError> {
+        self.recover_semantic_coverage_scoped(Some(exact)).await?;
+        let row = sqlx::query("SELECT o.semantic_snapshot_json,r.request_object,r.response_object
+            FROM conversation_projection_outbox o JOIN request_record_locators l ON
+              l.id=o.request_id AND l.tenant_id=o.tenant_id AND l.key_id=o.key_id
+            JOIN request_records r ON r.id=l.id AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id AND r.created_at=l.created_at
+            WHERE o.request_id=$1 AND o.tenant_id=$2 AND o.key_id=$3 AND l.created_at=$4
+              AND o.projected_at IS NOT NULL AND o.statistics_outcome='session_body'")
+            .bind(exact.request_id.to_string()).bind(exact.tenant_id.to_string())
+            .bind(exact.key_id.to_string()).bind(exact.created_at).fetch_optional(&self.pool).await?;
+        let Some(row) = row else { return Ok(None) };
+        let snapshot: Option<String> = row.try_get("semantic_snapshot_json")?;
+        let Some(snapshot) = snapshot else {
+            return Ok(None);
+        };
+        let value: serde_json::Value = serde_json::from_str(&snapshot)
+            .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
+        let Ok(publication) = serde_json::from_value::<crate::archive::SemanticPublication>(
+            value["semantic_coverage_ack"]["publication"].clone(),
+        ) else {
+            return Ok(None);
+        };
+        if publication.tenant_id != exact.tenant_id
+            || publication.request_id != exact.request_id
+            || value["semantic_coverage_ack"]["publication"] != value["semantic_coverage_pending"]
+        {
+            return Ok(None);
+        }
+        let archive = self.body_archive()?;
+        let manifest = archive
+            .get_semantic_manifest_streamed(exact.tenant_id, &publication.manifest)
+            .await?;
+        let Some(raw) = manifest.raw_sources else {
+            return Ok(None);
+        };
+        let Some(response) = raw.response else {
+            return Ok(None);
+        };
+        let request_locator: Option<String> = row.try_get("request_object")?;
+        let response_locator: Option<String> = row.try_get("response_object")?;
+        if request_locator.as_deref() != Some(raw.request.object_locator.as_str())
+            || response_locator.as_deref() != Some(response.object_locator.as_str())
+            || !crate::archive::same_raw_bytes(&exact.request, &raw.request)
+            || !crate::archive::same_raw_bytes(&exact.response, &response)
+        {
+            return Ok(None);
+        }
+        archive
+            .verify_tenant_content(exact.tenant_id, &raw.request)
+            .await?;
+        archive
+            .verify_tenant_content(exact.tenant_id, &response)
+            .await?;
+        Ok(Some([raw.request, response]))
+    }
+
+    /// Reuse the current product readback before authorizing exactly one old staging attempt.
+    pub(crate) async fn prepare_reviewed_staging_cleanup(
+        &self,
+        exact: &crate::db::ExactSecondaryBodyClaim,
+        attempt: Uuid,
+    ) -> Result<Option<(crate::archive_staging::ArchiveStagingKey, String, bool)>, AppError> {
+        let request = exact.request_id.to_string();
+        let target = sqlx::query(
+            "SELECT historical_retirement, state FROM archive_staging_attempts
+            WHERE owner_kind='proxy_request' AND owner_id=$1 AND attempt_id=$2",
+        )
+        .bind(&request)
+        .bind(attempt.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let Some(marker) = target.try_get::<Option<String>, _>("historical_retirement")? else {
+            return Ok(None);
+        };
+        let verified = marker.strip_prefix("verified:");
+        let hold: super::archive_staging::HistoricalStagingHold =
+            serde_json::from_str(verified.unwrap_or(&marker))
+                .map_err(|_| AppError::storage("historical_retirement_hold_invalid"))?;
+        let old = match hold.purpose.as_str() {
+            "request" => &exact.request,
+            "response" => &exact.response,
+            _ => return Ok(None),
+        };
+        if hold.attempt_id != attempt.to_string()
+            || hold.old_locator != old.object_locator
+            || crate::archive::is_tenant_cas_location(exact.tenant_id, &hold.old_locator)
+        {
+            return Ok(None);
+        }
+        let key = crate::archive_staging::ArchiveStagingKey::from_database(
+            "proxy_request",
+            &request,
+            &hold.purpose,
+            &hold.attempt_id,
+        )?
+        .with_backend_identity(hold.backend_identity.as_deref())?;
+        crate::archive_staging::validate_bound_locator(key, &hold.old_locator)?;
+        self.recover_semantic_coverage_scoped(Some(exact)).await?;
+        let snapshot = sqlx::query_scalar::<_, String>(
+            "SELECT semantic_snapshot_json FROM conversation_projection_outbox
+            WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND projected_at IS NOT NULL
+            AND statistics_outcome='session_body' AND semantic_snapshot_json IS NOT NULL",
+        )
+        .bind(&request)
+        .bind(exact.tenant_id.to_string())
+        .bind(exact.key_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(snapshot) = snapshot else {
+            return Ok(None);
+        };
+        let value: serde_json::Value = serde_json::from_str(&snapshot)
+            .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
+        let Ok(publication) = serde_json::from_value(value["semantic_coverage_pending"].clone())
+        else {
+            return Ok(None);
+        };
+        let Some(readback) = self
+            .verify_historical_retirement_readback(exact.tenant_id, exact.request_id, &publication)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if readback.history.key_id != exact.key_id
+            || readback.history.created_at != exact.created_at
+            || !crate::archive::same_raw_bytes(&exact.request, &readback.request)
+            || !crate::archive::same_raw_bytes(&exact.response, &readback.response)
+        {
+            return Ok(None);
+        }
+        if verified.is_none()
+            && !self
+                .confirm_historical_staging_retirement(
+                    &request,
+                    &snapshot,
+                    &readback,
+                    Some((attempt, &marker)),
+                )
+                .await?
+        {
+            return Ok(None);
+        }
+        let cleaned = target.try_get::<String, _>("state")? == "cleaned";
+        Ok(Some((
+            key,
+            if verified.is_some() {
+                marker
+            } else {
+                format!("verified:{marker}")
+            },
+            cleaned,
+        )))
+    }
+
     async fn confirm_historical_staging_retirement(
         &self,
         request: &str,
         snapshot: &str,
         readback: &HistoricalRetirementReadback,
+        exact: Option<(Uuid, &str)>,
     ) -> Result<bool, AppError> {
         let mut new_snapshot: serde_json::Value = serde_json::from_str(snapshot)
             .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
@@ -270,10 +446,16 @@ impl Database {
         {
             return Ok(false);
         }
-        let markers: Vec<String> = sqlx::query_scalar("SELECT historical_retirement FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND historical_retirement IS NOT NULL AND historical_retirement NOT LIKE 'verified:%' ORDER BY attempt_id LIMIT 3")
+        let markers: Vec<String> = if let Some((attempt, marker)) = exact {
+            sqlx::query_scalar("SELECT historical_retirement FROM archive_staging_attempts
+                WHERE owner_kind='proxy_request' AND owner_id=$1 AND attempt_id=$2 AND historical_retirement=$3")
+                .bind(request).bind(attempt.to_string()).bind(marker).fetch_all(&self.pool).await?
+        } else {
+            sqlx::query_scalar("SELECT historical_retirement FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND historical_retirement IS NOT NULL AND historical_retirement NOT LIKE 'verified:%' ORDER BY attempt_id LIMIT 3")
             .bind(request)
             .fetch_all(&self.pool)
-            .await?;
+            .await?
+        };
         if markers.is_empty() || markers.len() > 2 {
             return Ok(false);
         }
@@ -309,10 +491,20 @@ impl Database {
                 return Ok(false);
             }
         }
+        let mut acknowledged = new_snapshot["historical_retirement_ack_v1"]["old_attempts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for hold in &holds {
+            acknowledged.push(
+                serde_json::to_value(hold)
+                    .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?,
+            );
+        }
         new_snapshot["historical_retirement_ack_v1"] = serde_json::to_value(readback)
             .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
-        new_snapshot["historical_retirement_ack_v1"]["old_attempts"] = serde_json::to_value(&holds)
-            .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
+        new_snapshot["historical_retirement_ack_v1"]["old_attempts"] =
+            serde_json::Value::Array(acknowledged);
         let mut tx = self.begin_write_transaction().await?;
         let outbox = sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2 AND tenant_id=$3 AND key_id=$4 AND semantic_snapshot_json=$5 AND projected_at IS NOT NULL AND statistics_outcome='session_body' AND lease_owner='semantic-raw-retire-v1'")
             .bind(new_snapshot.to_string())
@@ -420,7 +612,7 @@ impl Database {
                     .verify_historical_retirement_readback(tenant_id, request_id, &publication)
                     .await?
                 {
-                    self.confirm_historical_staging_retirement(&request, &old, &readback)
+                    self.confirm_historical_staging_retirement(&request, &old, &readback, None)
                         .await?;
                 }
                 // Detached roots use the normal retry on the now-persisted

@@ -67,9 +67,26 @@ enum Command {
         command: TerminalProjectionCommand,
     },
     Migrate {
-        /// Wait once, at most 2s total, for migration164's parent column lock.
+        /// Compatibility flag; forward started duties require no parent-column DDL.
         #[arg(long, default_value_t = false)]
         wait_for_started_column: bool,
+        /// Confirm every legacy started-event producer and publisher has stopped;
+        /// request the bounded final marker sweep, then remain thin-table-only.
+        #[arg(long, default_value_t = false)]
+        retire_legacy_started_publishers: bool,
+    },
+    /// Recover one reviewed pending session body through the normal projector.
+    RecoverSessionBody {
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long)]
+        manifest_sha256: String,
+        /// Continue verified retirement for this one old staging attempt.
+        #[arg(long)]
+        retire_staging_attempt: Option<uuid::Uuid>,
+        /// Verify body readback and deliver this exact native history head before retirement.
+        #[arg(long, conflicts_with = "retire_staging_attempt")]
+        deliver_history: bool,
     },
     /// Bind one pre-verified archive to an existing observation in this database.
     ActivateExistingSessionArchive {
@@ -323,6 +340,59 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
     let config = Config::from_env().map_err(|_| "configuration_invalid")?;
 
     match cli.command {
+        Command::RecoverSessionBody {
+            manifest,
+            manifest_sha256,
+            retire_staging_attempt,
+            deliver_history,
+        } => {
+            use sha2::{Digest, Sha256};
+            let bytes = std::fs::read(manifest).map_err(|_| "session_body_manifest_unreadable")?;
+            if format!("{:x}", Sha256::digest(&bytes)) != manifest_sha256 {
+                return Err("session_body_manifest_digest_mismatch");
+            }
+            let exact =
+                serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?;
+            let mut config = config;
+            config.run_migrations_on_start = false;
+            let state = AppState::initialize_for_maintenance(config)
+                .await
+                .map_err(|_| "session_body_recovery_initialization_failed")?;
+            if deliver_history {
+                let acknowledged = worker::deliver_exact_secondary_session_history(&state, &exact)
+                    .await
+                    .map_err(|_| "session_body_history_delivery_failed")?;
+                println!(
+                    "{}",
+                    serde_json::json!({"history_acknowledged": acknowledged})
+                );
+                return Ok(());
+            }
+            if let Some(attempt) = retire_staging_attempt {
+                let owner = memeloop_token_center::archive_staging::ArchiveStagingLeaseOwner::new(
+                    "reviewed-session-body",
+                )
+                .map_err(|_| "session_body_recovery_initialization_failed")?;
+                let reaper = memeloop_token_center::archive_reaper::ArchiveReaper::new(
+                    state.db.clone(),
+                    state.archive.clone(),
+                    owner,
+                );
+                let status = reaper
+                    .reap_reviewed_staging(&exact, attempt)
+                    .await
+                    .map_err(|_| "session_body_retirement_failed")?;
+                println!("{}", serde_json::json!({"staging_retirement": status}));
+                return Ok(());
+            }
+            let (claimed, projected) = worker::recover_exact_secondary_session_body(&state, &exact)
+                .await
+                .map_err(|_| "session_body_recovery_failed")?;
+            println!(
+                "{}",
+                serde_json::json!({ "claimed": claimed, "projected": projected })
+            );
+        }
         Command::ActivateExistingSessionArchive {
             manifest,
             manifest_sha256,
@@ -426,6 +496,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
         }
         Command::Migrate {
             wait_for_started_column,
+            retire_legacy_started_publishers,
         } => {
             let database = Database::connect_for_migration(
                 &config.database_url,
@@ -437,6 +508,12 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 .migrate_with_started_column_wait(wait_for_started_column)
                 .await
                 .map_err(|_| "database_migration_failed")?;
+            if retire_legacy_started_publishers {
+                database
+                    .retire_legacy_started_publishers()
+                    .await
+                    .map_err(|_| "started_duty_handoff_failed")?;
+            }
             if let Err(error) = database
                 .convert_sealed_state(config.key_pepper.as_bytes())
                 .await

@@ -35,6 +35,7 @@ pub enum SchemaTrack {
     Linear174,
     Linear175,
     Linear176,
+    StartedDuty { generation: i64 },
 }
 impl SchemaTrack {
     pub(crate) fn linear_generation(&self) -> i64 {
@@ -53,6 +54,7 @@ impl SchemaTrack {
             Self::Linear174 => 174,
             Self::Linear175 => 175,
             Self::Linear176 => 176,
+            Self::StartedDuty { generation } => *generation,
         }
     }
 }
@@ -384,4 +386,24 @@ fn sql_schema_rows(rows: Vec<sqlx::any::AnyRow>) -> Result<Vec<sqlx::any::AnyRow
         }
     }
     Ok(schema)
+}
+
+/// PostgreSQL forward authority, independent of the issued migration 164.
+fn started_duty_manifest() -> CapabilityManifest {
+    let mut manifest = manifest();
+    for (role, operations) in &mut manifest.role_operations {
+        operations.extend(permissions::started_duty_requirements(*role));
+    }
+    for node in &mut manifest.nodes {
+        if node.id == "proxy.started_pending.v1" {
+            node.id = "proxy.started_duty.v1";
+            node.migration_source_digest = crate::db::migrations::started_duty::source_digest();
+            // The full thin-table catalog is verified by started_duty::verified.
+            node.columns.clear();
+        }
+        if node.id == "history.deferred_request_events.v1" {
+            node.prerequisites = &["proxy.started_duty.v1", "model.native_request_window.v1"];
+        }
+    }
+    manifest
 }

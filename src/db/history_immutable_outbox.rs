@@ -758,8 +758,8 @@ impl Database {
         // Source writers update their source row before their AFTER trigger
         // advances this journal. Hold its revision fence while reading source
         // rows with plain MVCC SELECTs; never reverse it with source FOR UPDATE.
-        let rows=sqlx::query("SELECT revision,source,request_id,tenant_id,key_id,created_at FROM request_history_export WHERE snapshot IS NULL AND ($2 IS NULL OR (revision=$2 AND source='event' AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND revision<=COALESCE($7,9223372036854775807))) ORDER BY revision LIMIT $1")
-            .bind(page_size).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).bind(ceiling).fetch_all(&self.pool).await?;
+        let rows=sqlx::query("SELECT revision,source,request_id,tenant_id,key_id,created_at FROM request_history_export WHERE snapshot IS NULL AND ($2 IS NULL OR (revision=$2 AND source=$8 AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND revision<=COALESCE($7,9223372036854775807))) ORDER BY revision LIMIT $1")
+            .bind(page_size).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).bind(ceiling).bind(scope.map(|s|s.identity.source.as_str())).fetch_all(&self.pool).await?;
         for row in rows {
             let revision: i64 = row.try_get("revision")?;
             let identity = crate::request_history::HistoryIdentity {
@@ -898,8 +898,8 @@ impl Database {
         // Materialize only the indexed page before probing the legacy journal.
         // The join preserves the original legacy lookup identity and avoids one
         // connection checkout / SQL round trip per unfrozen delivery.
-        let rows = sqlx::query("WITH page AS MATERIALIZED (SELECT revision,source,request_id,tenant_id,key_id,created_at,snapshot,delivery_snapshot FROM request_history_immutable_outbox WHERE revision <= COALESCE($2,9223372036854775807) AND ($3 IS NULL OR (revision=$3 AND source='event' AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7)) ORDER BY revision LIMIT $1) SELECT p.*,e.snapshot AS legacy_snapshot FROM page p LEFT JOIN request_history_export e ON p.delivery_snapshot IS NULL AND e.revision=p.revision AND e.source=p.source AND e.request_id=p.request_id ORDER BY p.revision")
-            .bind(page_size).bind(ceiling).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).fetch_all(&self.pool).await?;
+        let rows = sqlx::query("WITH page AS MATERIALIZED (SELECT revision,source,request_id,tenant_id,key_id,created_at,snapshot,delivery_snapshot FROM request_history_immutable_outbox WHERE revision <= COALESCE($2,9223372036854775807) AND ($3 IS NULL OR (revision=$3 AND source=$8 AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7)) ORDER BY revision LIMIT $1) SELECT p.*,e.snapshot AS legacy_snapshot FROM page p LEFT JOIN request_history_export e ON p.delivery_snapshot IS NULL AND e.revision=p.revision AND e.source=p.source AND e.request_id=p.request_id ORDER BY p.revision")
+            .bind(page_size).bind(ceiling).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).bind(scope.map(|s|s.identity.source.as_str())).fetch_all(&self.pool).await?;
         let mut snapshots = Vec::with_capacity(rows.len());
         let summaries = SummaryBatch::default();
         let prepared = stream::iter(rows).map(|row| {

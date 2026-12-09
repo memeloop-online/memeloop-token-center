@@ -888,9 +888,18 @@ jobs:
             check_migration_ledger() {
               # v142 is a Rust data conversion recorded by the migrate CLI
               # separately from the SQL migrations; require both.
-              diff -u --label "$backend expected SQL versions" --label "$backend applied SQL versions" \
+              if [ "$backend" = postgres ]; then
+                # migrate verifies the exact catalog and source digest before
+                # accepting this independent forward receipt instead of SQL 164.
+                test "$(sql "SELECT count(*) FROM request_started_duty_receipt WHERE singleton=1 AND contract='proxy.started-duty.v1/replaces-164' AND NOT legacy_column AND NOT legacy_writers_active AND legacy_sweep_complete AND source_digest ~ '^[0-9a-f]{64}$'")" = 1
+                test "$(sql 'SELECT count(*) FROM schema_migrations WHERE version=164')" = 0
+                covered_versions="$(sql 'SELECT version FROM schema_migrations WHERE version <> 142 UNION ALL SELECT 164 FROM request_started_duty_receipt WHERE singleton=1 ORDER BY version')"
+              else
+                covered_versions="$(sql 'SELECT version FROM schema_migrations WHERE version <> 142 ORDER BY version')"
+              fi
+              diff -u --label "$backend expected migration coverage" --label "$backend verified migration coverage" \
                 <(printf '%s\n' "$expected_versions") \
-                <(sql 'SELECT version FROM schema_migrations WHERE version <> 142 ORDER BY version')
+                <(printf '%s\n' "$covered_versions")
               test "$(sql 'SELECT name FROM schema_migrations WHERE version = 142')" = 'plaintext state instead of sealed envelopes'
             }
             if ! cargo run --locked --bin memeloop-token-center -- migrate; then
@@ -905,6 +914,9 @@ jobs:
             # changes, on an empty smoke database. Keep the boundary fixed so the
             # upgrade still exercises history activation as migrations advance.
             if [ "$backend" = postgres ]; then
+              started164_undo='DROP TABLE request_started_event_duties;
+                DROP TABLE request_started_duty_scan;
+                DROP TABLE request_started_duty_receipt;'
               deferred174_guard_undo='DROP TRIGGER request_locator_archive_event_delete_guard ON request_record_locators;
                 DROP FUNCTION guard_request_locator_archive_event();
                 DROP TRIGGER request_locator_finished_event_delete_guard ON request_record_locators;
@@ -917,6 +929,8 @@ jobs:
                 DROP TABLE exact_import_receipts;
                 DROP TABLE request_identity_claims;'
             else
+              started164_undo='DROP INDEX request_records_started_pending;
+                ALTER TABLE request_records DROP COLUMN started_event_pending;'
               deferred174_guard_undo='DROP TRIGGER request_locator_archive_event_delete_guard;
                 DROP TRIGGER request_locator_finished_event_delete_guard;'
               import168_undo='DROP TRIGGER request_locator_exact_import_guard;
@@ -957,8 +971,7 @@ jobs:
               ALTER TABLE request_history_baseline_runs DROP COLUMN sources_complete;
               ALTER TABLE request_history_baseline_runs DROP COLUMN parity_json;
               ALTER TABLE request_history_baseline_runs DROP COLUMN target_identity;
-              DROP INDEX request_records_started_pending;
-              ALTER TABLE request_records DROP COLUMN started_event_pending;
+              '"$started164_undo"'
               ALTER TABLE request_history_backfill DROP COLUMN after_created_at;
               ALTER TABLE request_history_backfill DROP COLUMN legacy_after_id;
               DROP INDEX request_records_orphan_settled_candidates;
@@ -981,8 +994,15 @@ jobs:
                 AND read_model_version IS NULL AND activation_epoch IS NULL")" = 19
             sql "UPDATE request_history_activation SET epoch=7, phase='observing', transactions_json='{}', baseline_owner='migration-smoke', baseline_epoch=7 WHERE id=1"
             ledger="$(sql "SELECT version || ':' || name || ':' || applied_at FROM schema_migrations ORDER BY version")"
+            if [ "$backend" = postgres ]; then
+              started_receipt="$(sql 'SELECT row_to_json(r)::text FROM request_started_duty_receipt r ORDER BY singleton')"
+            fi
             cargo run --locked --bin memeloop-token-center -- migrate
             test "$(sql "SELECT version || ':' || name || ':' || applied_at FROM schema_migrations ORDER BY version")" = "$ledger"
+            check_migration_ledger
+            if [ "$backend" = postgres ]; then
+              test "$(sql 'SELECT row_to_json(r)::text FROM request_started_duty_receipt r ORDER BY singleton')" = "$started_receipt"
+            fi
             test "$(sql "SELECT count(*) FROM request_history_activation WHERE id=1 AND epoch=7 AND phase='observing' AND transactions_json='{}' AND baseline_owner='migration-smoke' AND baseline_epoch=7")" = 1
           done
       - name: Seed 100k-row observability scale fixture
@@ -1048,6 +1068,8 @@ jobs:
 
   memory-binary:
     # Run the same fail-closed scope detector here so runner queueing overlaps changes.
+    outputs:
+      memory: ${{ steps.memory-scope.outputs.memory }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -1134,8 +1156,8 @@ jobs:
           retention-days: 1
 
   release-input-assembly:
-    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.memory == 'true'
-    needs: [changes, memory-binary]
+    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.memory-binary.outputs.memory == 'true'
+    needs: [memory-binary]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
