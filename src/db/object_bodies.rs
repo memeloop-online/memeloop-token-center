@@ -9,6 +9,21 @@ pub(in crate::db) struct VerifiedLegacyStaging {
     updated_at: i64,
 }
 
+/// Reviewed handoff from an existing exact, live projection claim.
+/// A gap is represented by its original nullable SQL value.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExactRequestArchiveCopy {
+    pub tenant_id: Uuid,
+    pub key_id: Uuid,
+    pub request_id: Uuid,
+    pub created_at: i64,
+    pub lease_owner: Uuid,
+    pub old_locator: String,
+    pub response_gap: Option<String>,
+    pub request: crate::archive::CasArchiveObject,
+}
+
 struct VerifiedLegacyBinding {
     key_id: String,
     created_at: i64,
@@ -482,6 +497,153 @@ impl Database {
         }
         transaction.commit().await?;
         Ok(changed.rows_affected() == 1)
+    }
+
+    /// Rebind only the reviewed request after independently checking both
+    /// original and replacement bytes. Keep the old attempt durably held.
+    pub async fn bind_exact_request_archive_copy(
+        &self,
+        exact: &ExactRequestArchiveCopy,
+    ) -> Result<bool, AppError> {
+        use crate::archive::is_tenant_cas_location;
+
+        if !is_bare_legacy_request(exact.request_id, "request", &exact.old_locator)
+            || exact
+                .response_gap
+                .as_ref()
+                .is_some_and(|gap| gap != &format!("gap://{}/response", exact.request_id))
+            || !is_tenant_cas_location(exact.tenant_id, &exact.request.object_locator)
+        {
+            return Ok(false);
+        }
+
+        let archive = self.body_archive()?;
+        let id = exact.request_id.to_string();
+        let tenant = exact.tenant_id.to_string();
+        let key = exact.key_id.to_string();
+        let owner = exact.lease_owner.to_string();
+        let Some(staging) = self
+            .inspect_legacy_staging(exact.request_id, "request", &exact.old_locator)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if !staging.validates_owner(exact.request_id)?
+            || !archive
+                .verified_legacy_source(&exact.old_locator, &exact.request)
+                .await?
+        {
+            return Ok(false);
+        }
+        if !self.exact_request_archive_root_is_readable(exact).await? {
+            return Ok(false);
+        }
+
+        // The permanently published root is immutable. Keep remote I/O outside
+        // the SQL transaction; fence the reviewed lease, staging and pointers
+        // again before committing their transition.
+        let mut tx = self.begin_write_transaction().await?;
+        let claimed = sqlx::query(
+            "UPDATE conversation_projection_outbox SET attempts=attempts
+            WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND projected_at IS NULL
+              AND COALESCE(terminal_lease_owner,lease_owner)=$4
+              AND COALESCE(terminal_lease_expires_at,lease_expires_at)>$5",
+        )
+        .bind(&id)
+        .bind(&tenant)
+        .bind(&key)
+        .bind(&owner)
+        .bind(unix_millis())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if !claimed
+            || !Self::hold_verified_legacy_staging(&mut tx, exact.request_id, &staging).await?
+        {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let changed = sqlx::query(
+            "UPDATE request_records SET request_object=$1
+            WHERE id=$2 AND tenant_id=$3 AND key_id=$4 AND created_at=$5 AND request_object=$6
+              AND response_object IS NOT DISTINCT FROM $7 AND completed_at IS NOT NULL
+              AND EXISTS (SELECT 1 FROM request_record_locators l
+                WHERE l.id=$2 AND l.tenant_id=$3 AND l.key_id=$4 AND l.created_at=$5)",
+        )
+        .bind(&exact.request.object_locator)
+        .bind(&id)
+        .bind(&tenant)
+        .bind(&key)
+        .bind(exact.created_at)
+        .bind(&exact.old_locator)
+        .bind(&exact.response_gap)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if !changed {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn exact_request_archive_root_is_readable(
+        &self,
+        exact: &ExactRequestArchiveCopy,
+    ) -> Result<bool, AppError> {
+        let archive = self.body_archive()?;
+        let root = archive
+            .raw_capture_reference(exact.tenant_id, exact.request_id, "request")
+            .await?;
+        if root.as_ref() != Some(&exact.request) {
+            return Ok(false);
+        }
+        archive
+            .verify_tenant_content(exact.tenant_id, &exact.request)
+            .await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn exact_request_archive_copy_is_bound(
+        &self,
+        exact: &ExactRequestArchiveCopy,
+    ) -> Result<bool, AppError> {
+        let id = exact.request_id.to_string();
+        let tenant = exact.tenant_id.to_string();
+        let key = exact.key_id.to_string();
+        Ok(sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM request_record_locators l
+            JOIN request_records r ON r.id=l.id AND r.tenant_id=l.tenant_id
+              AND r.key_id=l.key_id AND r.created_at=l.created_at
+            JOIN archive_staging_attempts a ON a.owner_kind='proxy_request'
+              AND a.owner_id=l.id AND a.attempt_id=l.id AND a.purpose='request'
+            WHERE l.id=$1 AND l.tenant_id=$2 AND l.key_id=$3 AND l.created_at=$4
+              AND r.request_object=$5 AND r.response_object IS NOT DISTINCT FROM $6
+              AND a.backend_identity IS NULL AND a.state='cleanup_pending'
+              AND a.historical_retirement=$7",
+        )
+        .bind(&id)
+        .bind(&tenant)
+        .bind(&key)
+        .bind(exact.created_at)
+        .bind(&exact.request.object_locator)
+        .bind(&exact.response_gap)
+        .bind(
+            serde_json::to_string(&HistoricalStagingHold {
+                old_locator: exact.old_locator.clone(),
+                attempt_id: id.clone(),
+                backend_identity: None,
+                purpose: "request".into(),
+                bare: true,
+            })
+            .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?,
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .is_some())
     }
 
     async fn inspect_legacy_staging(

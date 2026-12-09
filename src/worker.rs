@@ -1526,6 +1526,46 @@ pub async fn recover_exact_secondary_session_body(
     Ok((true, projected?))
 }
 
+/// Finish the verified request copy and identify its exact native snapshot.
+pub async fn deliver_exact_request_archive_copy(
+    state: &AppState,
+    exact: &crate::db::ExactRequestArchiveCopy,
+) -> Result<bool, AppError> {
+    if !state.db.exact_request_archive_copy_is_bound(exact).await? {
+        return Ok(false);
+    }
+    if !state
+        .db
+        .exact_request_archive_root_is_readable(exact)
+        .await?
+    {
+        return Ok(false);
+    }
+
+    let writer =
+        crate::request_history::ClickHouse::from_env_role(state.http.clone(), "WRITER")?
+            .ok_or_else(|| AppError::storage("exact_session_body_history_target_unavailable"))?;
+    let reader = crate::request_history::ClickHouse::reader_from_env(state.http.clone())?
+        .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
+    let identity = crate::request_history::HistoryIdentity {
+        source: "native".into(),
+        tenant_id: exact.tenant_id,
+        key_id: exact.key_id,
+        request_id: exact.request_id,
+        created_at: exact.created_at,
+    };
+    let snapshot =
+        crate::request_history::exact_native::deliver(&state.db, &writer, &reader, &identity)
+            .await
+            .map_err(|_| AppError::storage("exact_request_archive_history_changed"))?;
+    let archive = &snapshot.read_model["archive"];
+    Ok(
+        archive["request_object"].as_str() == Some(exact.request.object_locator.as_str())
+            && archive["response_object"].as_str() == exact.response_gap.as_deref()
+            && state.db.exact_request_archive_copy_is_bound(exact).await?,
+    )
+}
+
 /// Deliver the current native history only for the reviewed and readable body.
 pub async fn deliver_exact_secondary_session_history(
     state: &AppState,
