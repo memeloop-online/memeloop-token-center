@@ -49,5 +49,10 @@ jobs:
           set -o pipefail
           cargo test --locked --all-features --lib db::requests::lifecycle::admission_lock_tests::postgres_thin_started_admission_commits_while_cursor_held_and_publishes_once -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/started-duty-admission.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/started-duty-admission.log"
+      - name: Verify resumable independent deferred event metadata groups
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features --lib db::migrations::online174::tests::postgres174_prepares_partial_indexes_and_verifies_before_ledger_commit -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/online174-independent-groups.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/online174-independent-groups.log"
       - name: Verify supported schema tracks and runtime privileges
         run: cargo test --locked --all-features --lib postgres_capability_ -- --nocapture
