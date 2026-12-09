@@ -20,6 +20,14 @@ pub struct BatchUpstreamAccountCredential {
     pub result: Result<(UpstreamAccountView, UpstreamCredential), AppError>,
 }
 
+pub(crate) struct UpstreamAccountCredentialSnapshot {
+    pub(crate) account: UpstreamAccountView,
+    pub(crate) credential: UpstreamCredential,
+    pub(crate) credential_active: bool,
+    pub(crate) oauth_driver: Option<String>,
+    pub(crate) oauth_refresh_url: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct UpdateUpstreamAccountInput {
     pub name: String,
@@ -321,6 +329,22 @@ impl Database {
         ),
         AppError,
     > {
+        let snapshot = self
+            .upstream_account_credential_snapshot(account_id, key_material)
+            .await?;
+        Ok((
+            snapshot.account,
+            snapshot.credential,
+            snapshot.credential_active,
+            snapshot.oauth_driver,
+        ))
+    }
+
+    pub(crate) async fn upstream_account_credential_snapshot(
+        &self,
+        account_id: Uuid,
+        key_material: &[u8],
+    ) -> Result<UpstreamAccountCredentialSnapshot, AppError> {
         let row = sqlx::query(
             "SELECT a.id, a.tenant_id, t.external_id AS tenant_external_id, a.name, a.notes, a.driver, a.auth_kind, a.config_json, a.status, a.credential_generation, a.oauth_session_id, a.oauth_driver, a.oauth_refresh_url, a.created_at, a.updated_at, c.expires_at, c.credential_ciphertext, c.revoked_at, (SELECT COUNT(DISTINCT candidate.model_route_id) FROM model_route_eligible_upstream_accounts candidate JOIN model_routes counted_route ON counted_route.tenant_id = candidate.tenant_id AND counted_route.id = candidate.model_route_id AND counted_route.archived_at IS NULL WHERE candidate.tenant_id = a.tenant_id AND candidate.upstream_account_id = a.id) AS route_count FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation WHERE a.id = $1",
         )
@@ -330,12 +354,19 @@ impl Database {
         .ok_or(AppError::NotFound)?;
         let ciphertext: String = row.try_get("credential_ciphertext")?;
         let active = row.try_get::<Option<i64>, _>("revoked_at")?.is_none();
-        let oauth_driver = row.try_get::<Option<String>, _>("oauth_driver")?;
+        let oauth_driver = row.try_get("oauth_driver")?;
+        let oauth_refresh_url = row.try_get("oauth_refresh_url")?;
         let credential = open_credential(&ciphertext, key_material)?;
         let mut view = upstream_account_view(row)?;
         view.config = credential.hydrate_provider_adapter_config(view.config)?;
         view.can_update_transport_proxy = active && credential.supports_transport_proxy();
-        Ok((view, credential, active, oauth_driver))
+        Ok(UpstreamAccountCredentialSnapshot {
+            account: view,
+            credential,
+            credential_active: active,
+            oauth_driver,
+            oauth_refresh_url,
+        })
     }
 
     /// Reads the encrypted identity-bearing OAuth credential for a
@@ -564,17 +595,28 @@ impl Database {
             super::super::OAuthRefreshWritePhase::ProviderConfigUpdate,
         )
         .await;
-        if current_view.name == input.name.trim()
+        let unchanged = current_view.name == input.name.trim()
             && current_view.config == input.config
-            && credential_ciphertext.is_none()
+            && credential_ciphertext.is_none();
+        let checks_credential_generation =
+            input.expected_credential_generation.is_some() || credential_ciphertext.is_some();
+        if current_view.updated_at != input.expected_updated_at
+            && (!unchanged || checks_credential_generation)
         {
-            tx.commit().await?;
-            return Ok(current_view);
-        }
-        if current_view.updated_at != input.expected_updated_at {
             return Err(AppError::Conflict(
                 "reload the upstream provider before saving it again".into(),
             ));
+        }
+        if checks_credential_generation
+            && input.expected_credential_generation != Some(current_view.credential_generation)
+        {
+            return Err(AppError::Conflict(
+                "upstream credential changed while saving provider configuration; retry".into(),
+            ));
+        }
+        if unchanged {
+            tx.commit().await?;
+            return Ok(current_view);
         }
         let duplicate = sqlx::query(
             "SELECT id FROM upstream_accounts WHERE tenant_id = $1 AND name = $2 AND id <> $3",
@@ -594,11 +636,6 @@ impl Database {
         let updated_at = now.max(current_view.updated_at.saturating_add(1));
         let mut credential_generation = current_view.credential_generation;
         if let Some(ciphertext) = credential_ciphertext {
-            if input.expected_credential_generation != Some(current_view.credential_generation) {
-                return Err(AppError::Conflict(
-                    "upstream credential changed while saving provider configuration; retry".into(),
-                ));
-            }
             let refresh_in_flight = sqlx::query(
                 "SELECT 1 FROM upstream_oauth_refresh_leases WHERE account_id = $1 AND credential_generation = $2 AND (request_started_at IS NOT NULL OR pending_credential_ciphertext IS NOT NULL)",
             )

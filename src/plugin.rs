@@ -9,7 +9,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
 use uuid::Uuid;
 use wasmtime::component::{Component, HasSelf, Linker};
@@ -32,6 +32,7 @@ mod configuration;
 #[cfg(feature = "experimental-plugin-revisions")]
 pub mod lifecycle;
 pub mod network_proxy_strategy;
+pub mod provider_forward;
 pub mod routing;
 pub(crate) mod service_data;
 mod ui_projection;
@@ -148,6 +149,9 @@ pub struct PluginContributions {
     pub group_routing: Option<routing::GroupRoutingContribution>,
     #[serde(default)]
     pub traffic_policy: bool,
+    /// An explicit opt-in to post-auth context without request JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_auth_input: Option<PostAuthInput>,
     /// Runs the same post-auth component hook but explicitly declares that the
     /// package contributes request/model/route rewriting. Keeping this
     /// separate in the manifest lets operators audit installed capabilities;
@@ -159,6 +163,11 @@ pub struct PluginContributions {
     pub configuration: Option<PluginConfigurationContribution>,
     #[serde(default)]
     pub providers: Vec<ProviderType>,
+    /// Signed declarative host refresh recipes; credentials never enter guest code.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_oauth_refresh: Vec<crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_forward: Option<provider_forward::ProviderForwardContribution>,
     /// Operator tabs and cards. `typed_data_v1` uses a core projection;
     /// `component_v1` loads a digest-addressed module captured from the active
     /// installed plugin package through the versioned UI SDK.
@@ -172,6 +181,12 @@ pub struct PluginContributions {
     pub background_actions: Option<background_actions::BackgroundActionContribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_shim: Option<WireShimContribution>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostAuthInput {
+    ContextOnly,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -496,14 +511,16 @@ impl TrafficDecision {
     /// explicit model decision remains authoritative across later body rewrites.
     /// Keep the JSON presented to the next guest consistent with its context,
     /// without changing the original authentication identity or returned metadata.
-    fn project_context<'request>(
+    fn project_context(
         &self,
         original: &types::RequestContext,
-        request: &'request Value,
-    ) -> (types::RequestContext, Cow<'request, Value>) {
+        request: &Value,
+        inherited_model: Option<&str>,
+    ) -> types::RequestContext {
         let model = self
             .model
             .as_deref()
+            .or(inherited_model)
             .or_else(|| {
                 request
                     .get("model")
@@ -514,17 +531,9 @@ impl TrafficDecision {
             })
             .unwrap_or(&original.model)
             .to_owned();
-        // Preserve non-object rewrites so the proxy still rejects them instead
-        // of accidentally turning malformed guest output into a valid request.
-        let mut request = Cow::Borrowed(request);
-        if request.is_object()
-            && request.get("model").and_then(Value::as_str) != Some(model.as_str())
-        {
-            request.to_mut()["model"] = Value::String(model.clone());
-        }
         let mut context = original.clone();
         context.model = model;
-        (context, request)
+        context
     }
 
     pub(crate) fn log_denial(&self) {
@@ -534,6 +543,46 @@ impl TrafficDecision {
             decision_code = self.decision_code.unwrap_or("policy_denied"),
             "traffic policy plugin denied request"
         );
+    }
+}
+
+/// Apply the effective model to the JSON passed to a guest without cloning its
+/// request tree. The original Value still determines the proxy's own rewrite.
+struct TrafficRequest<'a> {
+    body: &'a Value,
+    model: &'a str,
+}
+
+impl Serialize for TrafficRequest<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Leave non-objects intact so a malformed guest rewrite still reaches
+        // the proxy's existing validation.
+        let Some(fields) = self.body.as_object() else {
+            return self.body.serialize(serializer);
+        };
+        let existing = fields.get("model");
+        if existing.and_then(Value::as_str) == Some(self.model) {
+            return self.body.serialize(serializer);
+        }
+        let mut insert = existing.is_none();
+        let mut map = serializer.serialize_map(Some(fields.len() + usize::from(insert)))?;
+        // serde_json uses sorted object keys here. Match the serialized order
+        // of inserting into its map, including when a rewrite omitted model.
+        for (key, value) in fields {
+            if insert && key.as_str() > "model" {
+                map.serialize_entry("model", self.model)?;
+                insert = false;
+            }
+            if key == "model" {
+                map.serialize_entry(key, self.model)?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        if insert {
+            map.serialize_entry("model", self.model)?;
+        }
+        map.end()
     }
 }
 
@@ -1226,6 +1275,16 @@ impl PluginRuntime {
         request_json: &Value,
         configurations: &BTreeMap<String, Value>,
     ) -> Result<TrafficDecision, AppError> {
+        self.apply_traffic_with_inherited_model(context, request_json, configurations, None)
+    }
+
+    fn apply_traffic_with_inherited_model(
+        &self,
+        context: types::RequestContext,
+        request_json: &Value,
+        configurations: &BTreeMap<String, Value>,
+        inherited_model: Option<&str>,
+    ) -> Result<TrafficDecision, AppError> {
         let Some(engine) = &self.engine else {
             return Ok(TrafficDecision {
                 allow: true,
@@ -1246,13 +1305,27 @@ impl PluginRuntime {
             plugin.manifest.contributions.traffic_policy
                 || plugin.manifest.contributions.request_rewrite
         }) {
-            let (mut plugin_context, current) = decision.project_context(
-                &context,
-                decision.request_json.as_ref().unwrap_or(request_json),
+            let body = decision.request_json.as_ref().unwrap_or(request_json);
+            let mut plugin_context = decision.project_context(&context, body, inherited_model);
+            let context_only = matches!(
+                plugin.manifest.contributions.post_auth_input,
+                Some(PostAuthInput::ContextOnly)
             );
-            let request = serde_json::to_string(current.as_ref())
-                .map_err(|_| AppError::internal("plugin_apply_traffic_with_config_and_memory_1"))?;
-            drop(current);
+            // WIT still takes a string. Context-only policies receive a fixed
+            // valid object without serializing any of the request into it.
+            let request = if context_only {
+                Cow::Borrowed("{}")
+            } else {
+                Cow::Owned(
+                    serde_json::to_string(&TrafficRequest {
+                        body,
+                        model: &plugin_context.model,
+                    })
+                    .map_err(|_| {
+                        AppError::internal("plugin_apply_traffic_with_config_and_memory_1")
+                    })?,
+                )
+            };
             plugin_context.config_json =
                 serde_json::to_string(traffic_configuration(plugin, configurations)).map_err(
                     |_| AppError::internal("plugin_apply_traffic_with_config_and_memory_2"),
@@ -1295,7 +1368,7 @@ impl PluginRuntime {
                 .map_err(|error| plugin_failure(&plugin.manifest.id, error))?;
             let result = bindings
                 .memeloop_token_center_traffic_policy()
-                .call_post_auth(&mut store, &plugin_context, &request)
+                .call_post_auth(&mut store, &plugin_context, request.as_ref())
                 .map_err(|error| plugin_failure(&plugin.manifest.id, error))?
                 .map_err(|error| {
                     plugin_reported_error(&plugin.manifest.id, "traffic-policy", &error)
@@ -1316,11 +1389,22 @@ impl PluginRuntime {
                         validate_plugin_text(account_id, MAX_TRAFFIC_ACCOUNT_ID_BYTES, false)
                             .is_ok()
                     });
-            let validated_request = result
-                .request_json
-                .as_deref()
-                .map(validate_traffic_request_json)
-                .transpose();
+            let validated_request =
+                match (context_only, result.request_json.as_deref()) {
+                    (_, None) => Ok(None),
+                    (true, Some(_)) => Err(invalid_plugin_result(
+                        &plugin.manifest.id,
+                        "context-only traffic policy request JSON",
+                    )),
+                    (false, Some(request)) => validate_traffic_request_json(request)
+                        .map(Some)
+                        .map_err(|_| {
+                            invalid_plugin_result(
+                                &plugin.manifest.id,
+                                "traffic policy request JSON",
+                            )
+                        }),
+                };
             if !result.allow {
                 return Ok(TrafficDecision {
                     allow: false,
@@ -1357,9 +1441,7 @@ impl PluginRuntime {
                     "traffic policy upstream account id",
                 ));
             }
-            if let Some(request) = validated_request.map_err(|_| {
-                invalid_plugin_result(&plugin.manifest.id, "traffic policy request JSON")
-            })? {
+            if let Some(request) = validated_request? {
                 decision.request_json = Some(request);
             }
             if let Some(model) = result.model {
@@ -1868,33 +1950,7 @@ fn validate_plugin_http_headers(
         if !normalized_names.insert(normalized.to_owned()) {
             return Err("plugin HTTP request contains a duplicate header".to_owned());
         }
-        let forbidden = matches!(
-            normalized,
-            "host"
-                | "content-length"
-                | "connection"
-                | "keep-alive"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "te"
-                | "trailer"
-                | "transfer-encoding"
-                | "upgrade"
-                | "http2-settings"
-                | "proxy"
-                | "forwarded"
-                | "via"
-                | "max-forwards"
-                | "x-real-ip"
-                | "x-original-url"
-                | "x-rewrite-url"
-                | "x-http-method"
-                | "x-http-method-override"
-                | "x-method-override"
-        ) || normalized.starts_with("proxy-")
-            || normalized.starts_with("x-proxy-")
-            || normalized.starts_with("x-forwarded-");
-        if forbidden {
+        if forbidden_plugin_transport_header(normalized) {
             return Err("plugin HTTP request contains a forbidden header".to_owned());
         }
 
@@ -1903,6 +1959,35 @@ fn validate_plugin_http_headers(
         validated.push((name, value));
     }
     Ok(validated)
+}
+
+fn forbidden_plugin_transport_header(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "host"
+            | "content-length"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "http2-settings"
+            | "proxy"
+            | "forwarded"
+            | "via"
+            | "max-forwards"
+            | "x-real-ip"
+            | "x-original-url"
+            | "x-rewrite-url"
+            | "x-http-method"
+            | "x-http-method-override"
+            | "x-method-override"
+    ) || normalized.starts_with("proxy-")
+        || normalized.starts_with("x-proxy-")
+        || normalized.starts_with("x-forwarded-")
 }
 
 fn epoch_deadline_ticks(timeout: Duration) -> u64 {
@@ -2283,6 +2368,14 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
             manifest.id
         )));
     }
+    if manifest.contributions.post_auth_input.is_some()
+        && (!manifest.contributions.traffic_policy || manifest.contributions.request_rewrite)
+    {
+        return Err(AppError::BadRequest(format!(
+            "plugin {} must declare only a traffic policy to use context-only post-auth input",
+            manifest.id
+        )));
+    }
     if (manifest.contributions.traffic_policy || manifest.contributions.request_rewrite)
         && manifest.wasm.is_none()
     {
@@ -2381,6 +2474,23 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
     }
     for provider in &manifest.contributions.providers {
         validate_provider_contribution(&manifest.id, provider)?;
+    }
+    if manifest.contributions.managed_oauth_refresh.len() > 16 {
+        return Err(AppError::BadRequest(
+            "too many managed OAuth refresh recipes".into(),
+        ));
+    }
+    for recipe in &manifest.contributions.managed_oauth_refresh {
+        recipe.validate_for_package(
+            manifest
+                .contributions
+                .provider_forward
+                .as_ref()
+                .map(|forward| forward.provider_id.as_str()),
+        )?;
+    }
+    if let Some(forward) = &manifest.contributions.provider_forward {
+        forward.compile()?;
     }
     validate_operator_ui_contributions(manifest)?;
     validate_service_data_contributions(manifest)?;

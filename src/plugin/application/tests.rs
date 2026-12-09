@@ -1324,3 +1324,209 @@ async fn runtime_management_rejects_scoped_credentials_and_forged_candidate_fiel
         StatusCode::FORBIDDEN
     );
 }
+
+#[tokio::test]
+async fn signed_refresh_recipe_is_loaded_only_after_grants_and_pinned_to_package_and_account() {
+    use crate::oauth::{
+        codex_device::{OAUTH_DRIVER, PROVIDER_DRIVER},
+        refresh_recipe::{ManagedOAuthRefreshRecipe, RefreshRecipeBinding},
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("inventory");
+    let package = root.join("codex-refresh-fixture");
+    std::fs::create_dir_all(&package).unwrap();
+    let path = package.join("plugin.json");
+    let manifest = json!({
+        "id": "codex-refresh-fixture", "version": "1.0.0", "wit_version": "0.2.0",
+        "wasm": null,
+        "contributions": {"managed_oauth_refresh": [ManagedOAuthRefreshRecipe::legacy_codex()]}
+    });
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let provenance_path = package.join(".mtc-oci-install.json");
+    let package_digest = format!("sha256:{}", "a".repeat(64));
+    let mut provenance = json!({
+        "format_version": 1, "source": "ghcr.io/example/codex-refresh-fixture",
+        "digest": package_digest, "signature_policy": "cosign-public-key"
+    });
+    std::fs::write(&provenance_path, serde_json::to_vec(&provenance).unwrap()).unwrap();
+    let database_url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("signed-refresh-recipe.db").display()
+    );
+    let db = Database::connect(&database_url).await.unwrap();
+    db.migrate().await.unwrap();
+    let runtime = PluginRuntime::load(root.to_str(), db.clone()).unwrap();
+    assert!(runtime.provider_types().is_empty());
+    let trusted = inventory(&db, &[("signed", root.clone())]);
+    let authority =
+        Arc::new(ApplicationPlugins::new(db.clone(), trusted.clone(), &runtime).unwrap());
+    authority
+        .publish(
+            PublishApplicationPlugin {
+                inventory_id: "signed".into(),
+                expected_revision: 0,
+            },
+            "refresh-recipe-fixture-publish",
+        )
+        .await
+        .unwrap();
+    let snapshot = authority
+        .request_snapshot()
+        .await
+        .unwrap()
+        .expect("cold pin must load a published refresh-only package");
+    let native_catalog = ProviderCatalog::builtins();
+    assert_eq!(
+        snapshot.providers.get(PROVIDER_DRIVER).unwrap().source,
+        "builtin"
+    );
+
+    let account_id = uuid::Uuid::new_v4();
+    let binding = RefreshRecipeBinding {
+        package_id: "codex-refresh-fixture".into(),
+        package_digest,
+        recipe_id: "codex-refresh-v1".into(),
+        account_id,
+    };
+    let mut credential = crate::provider::UpstreamCredential::OAuth {
+        access_token: "synthetic-access".into(),
+        refresh_token: Some("synthetic-refresh".into()),
+        expires_at: Some(1),
+        header: "authorization".into(),
+        prefix: "Bearer ".into(),
+        adapter_state: Some(json!({
+            "schema": "openai-codex-oauth-v1", "account_id": "synthetic-provider-account",
+            "refresh_binding": binding,
+        })),
+        proxy_url: None,
+        proxy_network_scope: None,
+    };
+    let endpoint = crate::oauth::managed::codex::TOKEN_ENDPOINT;
+    let resolve = crate::oauth::resolve_bound_refresh_for_credential;
+    let adapter = resolve(
+        &snapshot.providers,
+        OAUTH_DRIVER,
+        endpoint,
+        &credential,
+        account_id,
+        PROVIDER_DRIVER,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        adapter.backend(),
+        crate::provider::ManagedOAuthAdapterBackend::SignedForm(_)
+    ));
+    for (catalog, driver, url, id, provider) in [
+        (
+            &native_catalog,
+            OAUTH_DRIVER,
+            endpoint,
+            account_id,
+            PROVIDER_DRIVER,
+        ),
+        (
+            &snapshot.providers,
+            OAUTH_DRIVER,
+            endpoint,
+            uuid::Uuid::new_v4(),
+            PROVIDER_DRIVER,
+        ),
+        (
+            &snapshot.providers,
+            OAUTH_DRIVER,
+            "https://other.invalid/oauth/token",
+            account_id,
+            PROVIDER_DRIVER,
+        ),
+        (
+            &snapshot.providers,
+            "cursor",
+            endpoint,
+            account_id,
+            PROVIDER_DRIVER,
+        ),
+        (
+            &snapshot.providers,
+            OAUTH_DRIVER,
+            endpoint,
+            account_id,
+            "kimi-oauth",
+        ),
+    ] {
+        assert!(resolve(catalog, driver, url, &credential, id, provider).is_err());
+    }
+    if let crate::provider::UpstreamCredential::OAuth {
+        adapter_state: Some(state),
+        ..
+    } = &mut credential
+    {
+        state["refresh_binding"]["package_digest"] = json!(format!("sha256:{}", "b".repeat(64)));
+    }
+    assert!(
+        resolve(
+            &snapshot.providers,
+            OAUTH_DRIVER,
+            endpoint,
+            &credential,
+            account_id,
+            PROVIDER_DRIVER
+        )
+        .is_err()
+    );
+    if let crate::provider::UpstreamCredential::OAuth {
+        adapter_state: Some(state),
+        ..
+    } = &mut credential
+    {
+        state.as_object_mut().unwrap().remove("refresh_binding");
+    }
+    assert!(
+        resolve(
+            &snapshot.providers,
+            OAUTH_DRIVER,
+            endpoint,
+            &credential,
+            account_id,
+            PROVIDER_DRIVER
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(matches!(
+        crate::oauth::resolve_managed_oauth_refresh_adapter(
+            &snapshot.providers,
+            OAUTH_DRIVER,
+            endpoint
+        )
+        .unwrap()
+        .backend(),
+        crate::provider::ManagedOAuthAdapterBackend::Codex
+    ));
+
+    provenance["source"] = json!("ghcr.io/example/unapproved-substitute");
+    std::fs::write(&provenance_path, serde_json::to_vec(&provenance).unwrap()).unwrap();
+    let unchanged_approval = ApplicationPlugins::new(db.clone(), trusted, &runtime).unwrap();
+    assert!(matches!(
+        unchanged_approval.load("signed", 2, "reload").await,
+        Err(AppError::Forbidden)
+    ));
+    provenance["source"] = json!("ghcr.io/example/codex-refresh-fixture");
+    std::fs::write(&provenance_path, serde_json::to_vec(&provenance).unwrap()).unwrap();
+    let mut changed = manifest;
+    changed["contributions"]["managed_oauth_refresh"][0]["client_id"] = json!("changed-client");
+    std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(matches!(
+        unchanged_approval.load("signed", 2, "reload").await,
+        Err(AppError::Forbidden)
+    ));
+
+    let mut duplicate = native_catalog;
+    assert!(
+        duplicate
+            .extend([duplicate.get(PROVIDER_DRIVER).unwrap().clone()])
+            .is_err()
+    );
+    db.close().await;
+}

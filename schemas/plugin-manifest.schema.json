@@ -89,8 +89,35 @@
     "contributions": {
       "type": "object",
       "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "managed_oauth_refresh": {
+              "items": { "not": { "properties": { "provider_id": { "const": "kimi-oauth" } } } }
+            }
+          }
+        },
+        {
+          "required": ["provider_forward"],
+          "properties": {
+            "provider_forward": { "properties": { "provider_id": { "const": "kimi-oauth" } } }
+          }
+        }
+      ],
+      "if": { "required": ["post_auth_input"] },
+      "then": {
+        "required": ["traffic_policy"],
+        "properties": {
+          "traffic_policy": { "const": true },
+          "request_rewrite": { "const": false }
+        }
+      },
       "properties": {
         "traffic_policy": { "type": "boolean", "default": false },
+        "post_auth_input": {
+          "const": "context_only",
+          "description": "Receives the usual post-auth context and a fixed empty JSON object in place of the request. Cannot return replacement request JSON. Omit to retain the complete JSON input."
+        },
         "background_actions": {
           "type": "object", "additionalProperties": false,
           "required": ["interval_seconds"],
@@ -167,6 +194,102 @@
               "default": {},
               "description": "Validated global fallback when no persisted global or tenant override exists."
             }
+          }
+        },
+        "provider_forward": {
+          "description": "Host forwarding metadata for an explicitly bound account. The package receives no credentials or body.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider_id", "api_version", "method", "decision", "path", "headers"],
+          "properties": {
+            "provider_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9-]+$" },
+            "api_version": { "const": "provider-forward-v1" },
+            "method": { "const": "post" },
+            "decision": { "const": "forward" },
+            "path": { "const": "host" },
+            "concurrency_refusal": {
+              "description": "Match two literal strings from a complete native provider HTTP 403 error. The host owns response admission and any retry decision.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "message"],
+              "properties": {
+                "type": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "message": { "type": "string", "minLength": 1, "maxLength": 256 }
+              }
+            },
+            "headers": {
+              "type": "object",
+              "maxProperties": 64,
+              "additionalProperties": { "type": "string", "maxLength": 16384 }
+            }
+          }
+        },
+        "managed_oauth_refresh": {
+          "description": "Host-executed refresh for explicitly bound accounts. Does not register or replace a provider type.",
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "provider_id",
+              "api_version",
+              "token_endpoint",
+              "client_id",
+              "token_encoding",
+              "adapter_state_schema"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9-]{1,64}$"
+              },
+              "provider_id": {
+                "enum": ["openai-codex", "kimi-oauth"]
+              },
+              "api_version": {
+                "const": "managed-oauth-refresh-v1"
+              },
+              "token_endpoint": {
+                "type": "string"
+              },
+              "client_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "scope": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "token_encoding": {
+                "const": "form"
+              },
+              "adapter_state_schema": {
+                "type": "string"
+              }
+            },
+            "allOf": [
+              {
+                "if": { "properties": { "provider_id": { "const": "openai-codex" } } },
+                "then": {
+                  "required": ["scope"],
+                  "properties": {
+                    "token_endpoint": { "const": "https://auth.openai.com/oauth/token" },
+                    "adapter_state_schema": { "const": "openai-codex-oauth-v1" }
+                  }
+                },
+                "else": {
+                  "not": { "required": ["scope"] },
+                  "properties": {
+                    "token_endpoint": { "const": "https://auth.kimi.com/api/oauth/token" },
+                    "adapter_state_schema": { "const": "kimi-oauth-v1" }
+                  }
+                }
+              }
+            ]
           }
         },
         "providers": {

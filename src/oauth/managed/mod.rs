@@ -21,14 +21,14 @@ pub(super) fn required_secret(value: &str, kind: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn bearer_token(value: &str, kind: &str) -> Result<(), AppError> {
+pub(super) fn bearer_token(value: &str, kind: &str) -> Result<(), AppError> {
     required_secret(value, kind)?;
     reqwest::header::HeaderValue::from_str(&format!("Bearer {value}"))
         .map(|_| ())
         .map_err(|_| invalid_document(kind))
 }
 
-fn optional_secret(value: Option<&str>, kind: &str) -> Result<(), AppError> {
+pub(super) fn optional_secret(value: Option<&str>, kind: &str) -> Result<(), AppError> {
     if let Some(value) = value {
         required_secret(value, kind)?;
     }
