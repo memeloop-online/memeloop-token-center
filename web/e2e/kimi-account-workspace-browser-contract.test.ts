@@ -165,6 +165,11 @@ test('account refresh binds the observed safe generation and preserves local rec
     ];
     let current = cases[0];
     let writes = 0;
+    page.on('request', request => {
+      const url = new URL(request.url());
+      if (request.method() === 'POST' && url.origin === origin
+          && /^\/internal\/v1\/upstreams\/observed-generation\/oauth\/(refresh|recover)$/.test(url.pathname)) writes++;
+    });
     const account = () => ({ id: 'observed-generation', name: 'Observed generation account', tenant_id: 'fixture-tenant', tenant_external_id: 'fixture-a', driver: 'kimi-oauth', auth_kind: 'oauth', connection_method: 'oauth', status: 'active', credential_generation: current.generation, credential_expires_at: null, can_refresh: true, can_rotate: false, can_reauthorize: true, can_update_transport_proxy: false, route_count: 0, config: {}, created_at: 1, updated_at: 1,
       oauth_refresh: { credential_generation: current.generation, access_state: 'expired', refresh_state: current.action === 'recover' ? 'pending_local' : 'not_observed', failure_class: null, reauthorization_required: false, automatic_refresh_paused: false, allowed_actions: current.actions } });
     const eligible = [{ id: 'observed-generation', tenant: 'fixture-a', driver: 'kimi-oauth' }];
@@ -187,16 +192,15 @@ test('account refresh binds the observed safe generation and preserves local rec
       assert.equal(request.postData(), null);
       if (current.action === 'refresh') assert.deepEqual([...url.searchParams], [['expected_credential_generation', String(current.generation)]]);
       else assert.equal(url.search, '');
-      writes++;
       await route.fulfill({ json: account() });
     });
     for (const entry of cases) {
+      const before = writes;
       current = entry;
       await page.goto(`${origin}/e2e/fixtures/authorization-code.html?full-page`);
       const workspace = await manageProviderAccount(page, 'observed-generation');
       const refresh = workspace.getByRole('button', { name: 'Refresh authorization', exact: true });
       const recover = workspace.getByRole('button', { name: 'Finish saving credential', exact: true });
-      const before = writes;
       if (!entry.action) {
         assert.equal(await refresh.count(), 0);
         assert.equal(await recover.count(), 0);
