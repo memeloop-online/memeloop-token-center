@@ -210,6 +210,19 @@ impl Database {
         projected_updates_only: bool,
         terminal_lease_guard: bool,
     ) -> Result<Vec<CaptureDefinition>, HistoryError> {
+        self.history_capture_definitions_with_guards(
+            projected_updates_only,
+            terminal_lease_guard,
+            self.can_drain_deferred_terminal_events(),
+        )
+    }
+
+    fn history_capture_definitions_with_guards(
+        &self,
+        projected_updates_only: bool,
+        terminal_lease_guard: bool,
+        generation_receipt_guard: bool,
+    ) -> Result<Vec<CaptureDefinition>, HistoryError> {
         let sources = [
             ("request_events", Some(("event", "event_id", "event_at"))),
             ("request_records", Some(("native", "id", "created_at"))),
@@ -339,7 +352,13 @@ impl Database {
                 let name = format!("history_{table}_{}", event.to_lowercase());
                 let upstream_update =
                     projected_updates_only && table == "upstream_accounts" && event == "UPDATE";
-                let projection_guard = if upstream_update {
+                let generation_event_guard =
+                    generation_receipt_guard && table == "generation_jobs" && event == "UPDATE";
+                let projection_guard = if generation_event_guard
+                    && matches!(self.backend, DatabaseBackend::PostgreSql)
+                {
+                    "IF (to_jsonb(OLD) - 'request_event_envelope_json') IS NOT DISTINCT FROM (to_jsonb(NEW) - 'request_event_envelope_json') THEN RETURN NULL; END IF; "
+                } else if upstream_update {
                     "IF OLD.id IS NOT DISTINCT FROM NEW.id AND OLD.name IS NOT DISTINCT FROM NEW.name THEN RETURN NULL; END IF; "
                 } else if terminal_lease_guard
                     && table == "terminal_projection_outbox"
@@ -371,6 +390,19 @@ impl Database {
                         } else {
                             ""
                         };
+                        // SQLite UPDATE OF responds to the statement's target list, so
+                        // receipt-only writes cannot enqueue the job or its published events.
+                        let event = if generation_event_guard {
+                            concat!("UPDATE OF id, tenant_id, key_id, upstream_account_id, reservation_id, ",
+                                "public_model, upstream_model, driver, status, request_object, upstream_job_id, ",
+                                "result_json, error_code, estimated_units, billed_units, cost_micros, attempt_count, ",
+                                "failure_count, next_attempt_at, lease_owner, lease_expires_at, created_at, updated_at, ",
+                                "completed_at, client_idempotency_key, request_hash, model_route_id, billing_unit_snapshot, ",
+                                "micros_per_unit_snapshot, submission_nonce, staged_assets_json, stats_aggregated_at, ",
+                                "delivery_confirmed_at, reconciliation_deadline_at, routing_snapshot")
+                        } else {
+                            event
+                        };
                         format!(
                             "DROP TRIGGER IF EXISTS {name}; CREATE TRIGGER {name} AFTER {event} ON {table}{when} BEGIN {identity_guard} {enqueue} END;"
                         )
@@ -387,6 +419,150 @@ impl Database {
             }
         }
         Ok(definitions)
+    }
+
+    fn generation_receipt_capture_definition(
+        &self,
+        guarded: bool,
+    ) -> Result<CaptureDefinition, HistoryError> {
+        self.history_capture_definitions_with_guards(true, true, guarded)?
+            .into_iter()
+            .find(|definition| {
+                definition.table == "generation_jobs" && definition.event == "UPDATE"
+            })
+            .ok_or(HistoryError::Mismatch)
+    }
+
+    async fn generation_receipt_capture_matches(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        definition: &CaptureDefinition,
+    ) -> Result<bool, HistoryError> {
+        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            return definition.matches(tx).await;
+        }
+        let actual: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name='generation_jobs' AND name=$1",
+        )
+        .bind(&definition.name)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let expected = definition
+            .sql
+            .split_once("; ")
+            .map(|(_, create)| create.trim_end_matches(';'));
+        Ok(actual.as_deref().is_some_and(|sql| Some(sql) == expected))
+    }
+
+    /// Run inside migration 174's ledger transaction before workers accept it.
+    /// Only the verified old trigger can be replaced on a capturing database.
+    pub(super) async fn upgrade_generation_receipt_capture(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+    ) -> Result<(), HistoryError> {
+        let pg = matches!(self.backend, DatabaseBackend::PostgreSql);
+        if pg {
+            Self::history_bootstrap_maintenance_lock(tx).await?;
+        }
+        let mode: String = sqlx::query(sqlx::AssertSqlSafe(if pg {
+            "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE NOWAIT"
+        } else {
+            "SELECT mode FROM request_history_state WHERE id=1"
+        }))
+        .fetch_one(&mut **tx)
+        .await?
+        .try_get("mode")?;
+        if mode == "off" {
+            return Ok(());
+        }
+        let next = self.generation_receipt_capture_definition(true)?;
+        if !self.generation_receipt_capture_matches(tx, &next).await? {
+            let previous = self.generation_receipt_capture_definition(false)?;
+            if !self
+                .generation_receipt_capture_matches(tx, &previous)
+                .await?
+            {
+                return Err(HistoryError::Verification(
+                    "unknown generation update capture trigger",
+                ));
+            }
+            if pg {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                    "CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $history${}$history$; COMMENT ON FUNCTION {}() IS '{}';",
+                    next.name, next.body, next.name, next.manifest,
+                ))).execute(&mut **tx).await?;
+            } else {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(next.sql.clone()))
+                    .execute(&mut **tx)
+                    .await?;
+            }
+            if !self.generation_receipt_capture_matches(tx, &next).await? {
+                return Err(HistoryError::Verification(
+                    "generation update capture upgrade",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A staged table alone does not prove the worker and producer can safely
+    /// write generation receipts in an already capturing database.
+    pub(super) async fn verify_generation_receipt_capture(&self) -> Result<(), sqlx::Error> {
+        if !self.can_drain_deferred_terminal_events() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .execute(&mut *tx)
+                .await?;
+        }
+        let mode: String = sqlx::query_scalar("SELECT mode FROM request_history_state WHERE id=1")
+            .fetch_one(&mut *tx)
+            .await?;
+        if mode != "off" {
+            let definition = self
+                .generation_receipt_capture_definition(true)
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+            if !self
+                .generation_receipt_capture_matches(&mut tx, &definition)
+                .await
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
+            {
+                return Err(sqlx::Error::Protocol(
+                    "generation receipt capture trigger must be upgraded before startup".into(),
+                ));
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    // Call after taking the exclusive history state row lock. Producers
+    // freeze their captures under its shared lock before committing a marker.
+    async fn require_operational_events_drained(
+        &self,
+        transaction: &mut Transaction<'_, Any>,
+    ) -> Result<(), HistoryError> {
+        if self.can_drain_deferred_terminal_events() {
+            let archive_pending = if self.can_drain_archive_events() {
+                " OR EXISTS (SELECT 1 FROM request_record_locators WHERE archive_event_envelope_json IS NOT NULL)"
+            } else {
+                ""
+            };
+            let pending: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM proxy_operational_terminals WHERE finished_event_pending=1)
+                 OR EXISTS (SELECT 1 FROM request_record_locators WHERE finished_event_envelope_json IS NOT NULL)
+                 OR EXISTS (SELECT 1 FROM generation_jobs WHERE request_event_envelope_json IS NOT NULL)
+                 {archive_pending} THEN 1 ELSE 0 END AS BIGINT)",
+            )))
+            .fetch_one(&mut **transaction)
+            .await?;
+            if pending != 0 {
+                return Err(HistoryError::Changed);
+            }
+        }
+        Ok(())
     }
 
     pub async fn history_start(&self) -> Result<(), HistoryError> {
@@ -416,6 +592,8 @@ impl Database {
         )
         .execute(&mut *transaction)
         .await?;
+        self.require_operational_events_drained(&mut transaction)
+            .await?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             Self::history_mark_activation(&mut transaction).await?;
         }
@@ -427,6 +605,7 @@ impl Database {
     pub async fn history_refresh(&self) -> Result<(), HistoryError> {
         let mut tx = self.begin_write_transaction().await?;
         sqlx::query("UPDATE request_history_state SET mode = 'shadow', verified_revision = NULL, verification_json = NULL WHERE id = 1").execute(&mut *tx).await?;
+        self.require_operational_events_drained(&mut tx).await?;
         let pending: i64 = sqlx::query_scalar(PENDING_COUNT_SQL)
             .fetch_one(&mut *tx)
             .await?;
@@ -1109,6 +1288,8 @@ impl Database {
         sqlx::query("UPDATE request_history_state SET mode = $1 WHERE id = 1")
             .bind(if clickhouse { "clickhouse" } else { "shadow" })
             .execute(&mut *transaction)
+            .await?;
+        self.require_operational_events_drained(&mut transaction)
             .await?;
         transaction.commit().await?;
         Ok(())

@@ -1,3 +1,4 @@
+import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 import { I18nProvider } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system';
@@ -53,4 +54,5 @@ window.fetch = async (input, init) => {
   if (url.pathname.startsWith('/internal/v1/upstreams/') && url.pathname.endsWith('/models')) return json({ status: 'ready', models: [{ id: 'kimi-k2', protocol: 'openai' }] });
   throw new Error(`Unexpected mock read: ${url.pathname}`);
 };
+activateOperatorFixtureSession('mock');
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><main style={{ padding: 16, maxWidth: 1100, margin: 'auto' }}><RoutesPage token="mock" tenant="fixture" writeTenant={parameters.has('read-only') ? '' : 'fixture'} /></main></MtcFluentProvider></I18nProvider>);

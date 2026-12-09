@@ -44,7 +44,7 @@ async function* contentFrames(_request: string, cursor: string): AsyncGenerator<
 const originalFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = new URL(String(input), location.origin);
-  if (url.pathname !== '/fixture-content') return originalFetch(input, init);
+  if (url.pathname !== '/internal/v1/fixture-content') return originalFetch(input, init);
   window.semanticContentReads++; window.semanticContentCursors.push(url.searchParams.get('content_cursor')!);
   const frames = contentFrames('request-a', url.searchParams.get('content_cursor')!);
   let pending = new Uint8Array();
@@ -60,7 +60,7 @@ window.fetch = async (input, init) => {
     async cancel() { await frames.return(undefined); },
   }), { headers: { 'content-type': 'application/x-ndjson' } });
 };
-const contentLoader = createSemanticViewLoader('fixture', () => '/fixture-content');
+const contentLoader = createSemanticViewLoader('fixture', () => '/internal/v1/fixture-content');
 const loader: SemanticViewLoader = {
   page: async (_request, cursor) => {
     window.semanticPageReads++; window.semanticPageRequest = _request;

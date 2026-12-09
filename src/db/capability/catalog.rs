@@ -20,6 +20,20 @@ pub(in crate::db) async fn inspect(
         .fetch_all(&mut *c)
         .await?;
     let rows = super::sql_schema_rows(rows)?;
+    let mut canonical_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let version: i64 = row.try_get("version")?;
+        let name: String = row.try_get("name")?;
+        if version == crate::db::migrations::forward_114::VERSION {
+            if !crate::db::migrations::forward_114::is_receipt(version, &name) {
+                return Err(drift("optional migration 114 identity differs"));
+            }
+            crate::db::migrations::forward_114::verify_postgres(c).await?;
+            continue;
+        }
+        canonical_rows.push(row);
+    }
+    let rows = canonical_rows;
     let versions: Vec<i64> = rows
         .iter()
         .map(|r| r.try_get("version"))
@@ -28,12 +42,18 @@ pub(in crate::db) async fn inspect(
         return Ok(None);
     }
     let last = *versions.last().unwrap();
-    if !(163..=169).contains(&last) {
+    if !POSTGRES_MIGRATIONS
+        .iter()
+        .any(|migration| migration.version == last)
+    {
         return Err(drift("unsupported migration sequence"));
     }
+    let started_duty = crate::db::migrations::started_duty::verified(c).await?;
     let expected: Vec<_> = POSTGRES_MIGRATIONS
         .iter()
-        .filter(|m| m.version <= last)
+        .filter(|m| {
+            m.version <= last && (m.version != 164 || versions.contains(&164) || !started_duty)
+        })
         .collect();
     if rows.len() != expected.len() {
         return Err(drift("migration ledger gap"));
@@ -52,7 +72,20 @@ pub(in crate::db) async fn inspect(
         166 => SchemaTrack::Linear166,
         167 => SchemaTrack::Linear167,
         168 => SchemaTrack::Linear168,
-        _ => SchemaTrack::Linear169,
+        169 => SchemaTrack::Linear169,
+        170 => SchemaTrack::Linear170,
+        171 => SchemaTrack::Linear171,
+        172 => SchemaTrack::Linear172,
+        173 => SchemaTrack::Linear173,
+        174 => SchemaTrack::Linear174,
+        175 => SchemaTrack::Linear175,
+        176 => SchemaTrack::Linear176,
+        _ => return Err(drift("unsupported runtime schema track")),
+    };
+    let track = if started_duty {
+        SchemaTrack::StartedDuty { generation: last }
+    } else {
+        track
     };
     let mut signatures = Vec::new();
     for requirement in permissions::requirements_at(role, last) {
@@ -85,9 +118,31 @@ pub(in crate::db) async fn inspect(
             ),
         });
     }
-    let manifest = manifest();
+    if started_duty {
+        for requirement in permissions::started_duty_requirements(role) {
+            for operation in requirement.operations {
+                let allowed: bool =
+                    sqlx::query_scalar("SELECT has_table_privilege(to_regclass($1),$2)")
+                        .bind(requirement.table)
+                        .bind(*operation)
+                        .fetch_one(&mut *c)
+                        .await?;
+                if !allowed {
+                    return Err(drift("started duty role privilege missing"));
+                }
+            }
+        }
+    }
+    let manifest = if started_duty {
+        started_duty_manifest()
+    } else {
+        manifest()
+    };
     for node in manifest.nodes.iter().skip(1) {
         for column in &node.columns {
+            if node.id == "proxy.started_pending.v1" && started_duty {
+                continue;
+            }
             let row=sqlx::query("SELECT format_type(a.atttypid,a.atttypmod) AS typ,a.attnotnull FROM pg_attribute a WHERE a.attrelid=to_regclass($1) AND a.attname=$2 AND NOT a.attisdropped")
                 .bind(column.table).bind(column.name).fetch_optional(&mut *c).await?;
             let required = last
@@ -98,6 +153,9 @@ pub(in crate::db) async fn inspect(
                     "routing.key_pair_signal.v1" => 167,
                     "archive.exact_import_receipt.v1" => 168,
                     "archive.existing_session_anchor.v1" => 169,
+                    "operator.identity_links.v1" => 170,
+                    "operator.browser_sessions.v1" => 171,
+                    "operator.human_grants.v1" => 172,
                     _ => return Err(drift("unknown capability node")),
                 };
             if required {
@@ -115,6 +173,32 @@ pub(in crate::db) async fn inspect(
                 return Err(drift("unregistered capability column; provenance required"));
             }
         }
+    }
+    if last >= 173 {
+        crate::db::migrations::validate_locator_window_capability(c).await?;
+    }
+    if last >= 174 {
+        crate::db::migrations::validate_deferred_event_capability(c).await?;
+    }
+    if last >= 175 {
+        crate::db::migrations::validate_archive_event_capability(c).await?;
+    }
+    if last >= 176 {
+        let retirement_column = sqlx::query(
+            "SELECT format_type(a.atttypid,a.atttypmod) AS typ,a.attnotnull FROM pg_attribute a WHERE a.attrelid=to_regclass('archive_staging_attempts') AND a.attname='historical_retirement' AND NOT a.attisdropped",
+        )
+        .fetch_optional(&mut *c)
+        .await?
+        .ok_or_else(|| drift("historical retirement column missing"))?;
+        if retirement_column.try_get::<String, _>("typ")? != "text"
+            || retirement_column.try_get::<bool, _>("attnotnull")?
+        {
+            return Err(drift("historical retirement column signature differs"));
+        }
+        signatures.push(CatalogSignature {
+            object: "archive_staging_attempts.historical_retirement".into(),
+            signature: "text:nullable=true".into(),
+        });
     }
     if last >= 168 {
         super::exact_import::verify_postgres(c).await?;
@@ -164,7 +248,9 @@ pub(in crate::db) async fn inspect(
         object_signatures: signatures,
         available_capabilities: {
             let mut ids = vec!["schema.legacy163.v1".to_owned()];
-            if last >= 164 {
+            if started_duty {
+                ids.push("proxy.started_duty.v1".to_owned());
+            } else if last >= 164 {
                 ids.push("proxy.started_pending.v1".to_owned());
             }
             if last >= 165 {
@@ -181,6 +267,24 @@ pub(in crate::db) async fn inspect(
             }
             if last >= 167 {
                 ids.push("routing.key_pair_signal.v1".to_owned());
+            }
+            if last >= 170 {
+                ids.push("operator.identity_links.v1".to_owned());
+            }
+            if last >= 171 {
+                ids.push("operator.browser_sessions.v1".to_owned());
+            }
+            if last >= 172 {
+                ids.push("operator.human_grants.v1".to_owned());
+            }
+            if last >= 173 {
+                ids.push("model.native_request_window.v1".to_owned());
+            }
+            if last >= 174 {
+                ids.push("history.deferred_request_events.v1".to_owned());
+            }
+            if last >= 175 {
+                ids.push("history.deferred_archive_events.v1".to_owned());
             }
             ids
         },
@@ -200,10 +304,39 @@ impl Database {
             .map_err(|_| drift("concurrent schema verification; retry initialization"))
     }
 
+    /// Consumer readiness is established independently of producer activation.
+    /// It covers drain, ordering against projections and history transitions.
+    pub(crate) fn can_drain_deferred_terminal_events(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.deferred_operational_events_test.0
+        }
+        #[cfg(not(test))]
+        {
+            self.schema_track
+                .get()
+                .is_some_and(|track| track.linear_generation() >= 174)
+        }
+    }
+
+    /// Keep old synchronous producers until every publisher can drain and
+    /// fence deferred events. A local schema check alone cannot attest that.
+    pub(crate) fn should_defer_terminal_events(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.can_drain_deferred_terminal_events() && self.deferred_operational_events_test.1
+        }
+        #[cfg(not(test))]
+        {
+            self.can_drain_deferred_terminal_events()
+                && self.deferred_request_events != crate::config::DeferredRequestEvents::Off
+        }
+    }
+
     pub(crate) fn legacy163_mode(&self) -> Result<bool, sqlx::Error> {
         self.schema_track
             .get()
-            .map(|track| *track == SchemaTrack::Legacy163)
+            .map(|track| track.linear_generation() == 163)
             .ok_or_else(|| drift("runtime schema capability has not been verified"))
     }
 
@@ -217,7 +350,7 @@ impl Database {
             .verify_capabilities(role)
             .await?
             .ok_or_else(|| drift("legacy startup requires an existing verified database"))?;
-        if report.track != SchemaTrack::Legacy163 {
+        if report.track.linear_generation() != 163 {
             return Err(drift("legacy startup requires exact163"));
         }
         Ok(report)
@@ -233,6 +366,26 @@ impl Database {
                 "PostgreSQL startup requires a proven supported schema",
             ));
         }
+        if matches!(self.backend, DatabaseBackend::PostgreSql)
+            && matches!(role, CapabilityRole::Gateway | CapabilityRole::Worker)
+            && report.as_ref().is_some_and(|r| {
+                r.track.linear_generation() >= 164
+                    && !matches!(r.track, SchemaTrack::StartedDuty { .. })
+            })
+        {
+            return Err(drift("PostgreSQL started duty forward migration required"));
+        }
+        if role == CapabilityRole::Control
+            && self
+                .schema_track
+                .get()
+                .is_none_or(|track| track.linear_generation() < 172)
+        {
+            return Err(drift(
+                "Control requires verified operator human grants schema 172",
+            ));
+        }
+        self.verify_generation_receipt_capture().await?;
         Ok(report)
     }
 

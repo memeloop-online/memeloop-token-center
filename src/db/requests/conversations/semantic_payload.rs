@@ -7,7 +7,11 @@ pub(super) fn completed_receipt(snapshot: &str) -> String {
         "completed_snapshot_digest_v1": blake3::hash(snapshot.as_bytes()).to_hex().to_string()
     });
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(snapshot) {
-        for field in ["semantic_coverage_pending", "semantic_coverage_ack"] {
+        for field in [
+            "semantic_coverage_pending",
+            "semantic_coverage_ack",
+            "historical_retirement_ack_v1",
+        ] {
             if let Some(value) = value.get(field) {
                 receipt[field] = value.clone();
             }
@@ -49,6 +53,15 @@ pub(super) fn snapshot_matches(
                                     digest.len() == 64
                                         && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
                                 })
+                                || (value.as_object().is_some_and(|object| object.len() == 1)
+                                    && matches!(
+                                        value["session_body_skip"].as_str(),
+                                        Some(
+                                            "session_body_skipped_missing_request_locator"
+                                                | "session_body_skipped_archive_unreadable"
+                                                | "session_body_skipped_missing_source"
+                                        )
+                                    ))
                         }))
         });
     }
@@ -522,6 +535,21 @@ mod receipt_tests {
             Some(empty),
             true
         ));
+        for reason in [
+            "session_body_skipped_missing_request_locator",
+            "session_body_skipped_archive_unreadable",
+            "session_body_skipped_missing_source",
+        ] {
+            let skipped = serde_json::json!({"session_body_skip": reason}).to_string();
+            assert!(snapshot_matches(Some(&skipped), Some(empty), true));
+            assert!(!snapshot_matches(Some(&skipped), Some(empty), false));
+            assert!(!snapshot_matches(Some(&skipped), Some(&snapshot), true));
+        }
+        assert!(!snapshot_matches(
+            Some(r#"{"session_body_skip":"unknown"}"#),
+            Some(empty),
+            true
+        ));
         assert_eq!(
             completed_receipt(empty),
             empty,
@@ -751,6 +779,25 @@ mod receipt_tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+        let skipped = serde_json::json!({
+            "session_body_skip": "session_body_skipped_missing_source"
+        })
+        .to_string();
+        sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2")
+            .bind(&skipped).bind(request.to_string()).execute(&db.pool).await.unwrap();
+        let mut tx = db.begin_write_transaction().await.unwrap();
+        enqueue_conversation_projection_in_transaction(&mut tx, enqueue(Some("Codex")))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let retained: (i64, String, i64) = sqlx::query_as(
+            "SELECT projected_at,semantic_snapshot_json,(SELECT COUNT(*) FROM conversation_semantic_payloads WHERE request_id=$1) FROM conversation_projection_outbox WHERE request_id=$1",
+        ).bind(request.to_string()).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(
+            retained,
+            (2, skipped, 0),
+            "replay preserves the skip receipt without inventing source bytes"
+        );
         let mut tx = db.begin_write_transaction().await.unwrap();
         assert!(
             enqueue_conversation_projection_in_transaction(&mut tx, enqueue(Some("other")))

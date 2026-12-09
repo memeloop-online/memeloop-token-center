@@ -1,4 +1,4 @@
-import { ApiError } from './api.js';
+import { ApiError, apiRequestInit } from './api.js';
 
 export interface ArchiveRangeChunk {
   bytes: Uint8Array;
@@ -21,11 +21,11 @@ export class ArchiveUnavailableError extends Error {
 /** The owner supplies an authorized product API path, never an object-store URL. */
 export async function readArchiveRange(path: string, credential: string, offset: number, length: number, etag: string | undefined, signal: AbortSignal): Promise<ArchiveRangeChunk> {
   if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length <= 0 || !Number.isSafeInteger(offset + length)) throw new Error('Invalid archive byte range');
-  const response = await fetch(path, {
+  const response = await fetch(path, apiRequestInit(path, credential, {
     signal,
-    headers: { Authorization: `Bearer ${credential}`, Range: `bytes=${offset}-${offset + length - 1}`, ...(etag ? { 'If-Match': etag } : {}) },
+    headers: { Range: `bytes=${offset}-${offset + length - 1}`, ...(etag ? { 'If-Match': etag } : {}) },
     cache: 'no-store',
-  });
+  }));
   if (response.status === 412) { await response.body?.cancel(); throw new ArchiveChangedError(); }
   if (response.status === 409) {
     const problem: unknown = await response.json().catch(() => undefined);

@@ -1,5 +1,52 @@
 use super::*;
 
+async fn pending_started(fixture: &Fixture, id: &str, reservation: &str) -> i64 {
+    let sql = if matches!(fixture.database.backend, DatabaseBackend::PostgreSql) {
+        "SELECT COUNT(*) FROM request_started_event_duties WHERE request_id=$1 AND reservation_id=$2"
+    } else {
+        "SELECT started_event_pending FROM request_records WHERE id=$1 AND reservation_id=$2"
+    };
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(reservation)
+        .fetch_one(&fixture.database.pool)
+        .await
+        .unwrap()
+}
+
+async fn rearm_started(fixture: &Fixture, tx: &mut Transaction<'_, Any>) {
+    let id = fixture.claim.request_id.to_string();
+    if matches!(fixture.database.backend, DatabaseBackend::PostgreSql) {
+        let row = sqlx::query("SELECT created_at,protocol,model,request_object FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4 FOR UPDATE")
+            .bind(&id).bind(fixture.key.tenant_id.to_string()).bind(fixture.key.key_id.to_string())
+            .bind(fixture.reservation.id.to_string()).fetch_one(&mut **tx).await.unwrap();
+        let request = NewRequest {
+            request_id: fixture.claim.request_id,
+            tenant_id: fixture.key.tenant_id,
+            key_id: fixture.key.key_id,
+            reservation_id: fixture.reservation.id,
+            protocol: row.try_get("protocol").unwrap(),
+            model: row.try_get("model").unwrap(),
+            request_object: row.try_get("request_object").unwrap(),
+            upstream_account_id: None,
+            model_route_id: None,
+        };
+        crate::db::requests::started_duty::enqueue(
+            tx,
+            &request,
+            row.try_get("created_at").unwrap(),
+        )
+        .await
+        .unwrap();
+    } else {
+        sqlx::query("UPDATE request_records SET started_event_pending=1 WHERE id=$1")
+            .bind(&id)
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn sqlite_lifecycle_events_do_not_wait_for_archive_or_financial_projection() {
     lifecycle_events_contract(Fixture::sqlite().await).await;
@@ -56,14 +103,12 @@ async fn lifecycle_events_contract(fixture: Fixture) {
     .await
     .expect("admission cannot wait for archive permits")
     .unwrap();
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT started_event_pending FROM request_records WHERE id = $1 AND reservation_id = $2",
+    let pending = pending_started(
+        &fixture,
+        &request_id.to_string(),
+        &reservation.id.to_string(),
     )
-    .bind(request_id.to_string())
-    .bind(reservation.id.to_string())
-    .fetch_one(&fixture.database.pool)
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         pending, 1,
         "admission commits its durable publication obligation"
@@ -154,6 +199,7 @@ async fn lifecycle_events_contract(fixture: Fixture) {
         fixture.key.tenant_id,
         fixture.key.key_id,
         true,
+        (false, false),
     )
     .await
     .unwrap();
@@ -280,56 +326,47 @@ async fn pending_fast_terminal_contract(fixture: Fixture) {
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("UPDATE request_records SET started_event_pending = 1 WHERE id = $1")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    rearm_started(&fixture, &mut tx).await;
     tx.commit().await.unwrap();
-    sqlx::query("CREATE TABLE started_pending_mutations (request_id TEXT NOT NULL)")
-        .execute(&fixture.database.pool)
-        .await
-        .unwrap();
-    let audit_trigger = match fixture.database.backend {
-        DatabaseBackend::PostgreSql => {
-            "CREATE FUNCTION audit_started_pending_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO started_pending_mutations VALUES (NEW.id); RETURN NEW; END $$; CREATE TRIGGER audit_started_pending_mutation AFTER UPDATE OF started_event_pending ON request_records FOR EACH ROW EXECUTE FUNCTION audit_started_pending_mutation()"
-        }
-        DatabaseBackend::Sqlite => {
-            "CREATE TRIGGER audit_started_pending_mutation AFTER UPDATE OF started_event_pending ON request_records BEGIN INSERT INTO started_pending_mutations VALUES (NEW.id); END"
-        }
-    };
-    sqlx::raw_sql(audit_trigger)
-        .execute(&fixture.database.pool)
-        .await
-        .unwrap();
+    let audit_sqlite = matches!(fixture.database.backend, DatabaseBackend::Sqlite);
+    if audit_sqlite {
+        sqlx::raw_sql("CREATE TABLE started_pending_mutations (request_id TEXT NOT NULL); CREATE TRIGGER audit_started_pending_mutation AFTER UPDATE OF started_event_pending ON request_records BEGIN INSERT INTO started_pending_mutations VALUES (NEW.id); END")
+            .execute(&fixture.database.pool)
+            .await
+            .unwrap();
+    }
     let mut interrupted = fixture.database.begin_write_transaction().await.unwrap();
     crate::db::requests::lifecycle::publish_pending_started_in_transaction(&mut interrupted, &id)
         .await
         .unwrap();
-    let mutations: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM started_pending_mutations WHERE request_id = $1")
-            .bind(&id)
-            .fetch_one(&mut *interrupted)
-            .await
-            .unwrap();
-    assert_eq!(
-        mutations, 1,
-        "preparing started clears pending in one mutation"
-    );
+    if audit_sqlite {
+        let mutations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM started_pending_mutations WHERE request_id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&mut *interrupted)
+        .await
+        .unwrap();
+        assert_eq!(
+            mutations, 1,
+            "SQLite preparation clears pending in one mutation"
+        );
+    }
     interrupted.rollback().await.unwrap();
-    let mutations: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM started_pending_mutations WHERE request_id = $1")
-            .bind(&id)
-            .fetch_one(&fixture.database.pool)
-            .await
-            .unwrap();
-    assert_eq!(mutations, 0, "rollback also discards the pending mutation");
-    let pending: i64 =
-        sqlx::query_scalar("SELECT started_event_pending FROM request_records WHERE id = $1")
-            .bind(&id)
-            .fetch_one(&fixture.database.pool)
-            .await
-            .unwrap();
+    if audit_sqlite {
+        let mutations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM started_pending_mutations WHERE request_id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&fixture.database.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            mutations, 0,
+            "rollback discards the SQLite pending mutation"
+        );
+    }
+    let pending = pending_started(&fixture, &id, &fixture.reservation.id.to_string()).await;
     assert_eq!(
         pending, 1,
         "uncommitted publication retains its recovery obligation"
@@ -355,16 +392,19 @@ async fn pending_fast_terminal_contract(fixture: Fixture) {
         .map(|row| row.try_get("event_kind").unwrap())
         .collect();
     assert_eq!(kinds, ["started", "finished"]);
-    let mutations: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM started_pending_mutations WHERE request_id = $1")
-            .bind(&id)
-            .fetch_one(&fixture.database.pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        mutations, 1,
-        "only one pending mutation survives commit and replay"
-    );
+    if audit_sqlite {
+        let mutations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM started_pending_mutations WHERE request_id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&fixture.database.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            mutations, 1,
+            "SQLite commit and replay retain only one pending mutation"
+        );
+    }
     fixture.assert_unsettled().await;
     fixture.close().await;
 }
@@ -374,12 +414,9 @@ async fn postgres_started_preparation_wait_never_holds_global_cursor() {
     let Some(fixture) = Fixture::postgres().await else {
         return;
     };
-    let id = fixture.claim.request_id.to_string();
-    sqlx::query("UPDATE request_records SET started_event_pending = 1 WHERE id = $1")
-        .bind(&id)
-        .execute(&fixture.database.pool)
-        .await
-        .unwrap();
+    let mut tx = fixture.database.begin_write_transaction().await.unwrap();
+    rearm_started(&fixture, &mut tx).await;
+    tx.commit().await.unwrap();
     let mut history_gate = fixture.database.begin_write_transaction().await.unwrap();
     sqlx::query("SELECT mode FROM request_history_state WHERE id = 1 FOR UPDATE")
         .execute(&mut *history_gate)
@@ -406,5 +443,186 @@ async fn postgres_started_preparation_wait_never_holds_global_cursor() {
     unrelated.rollback().await.unwrap();
     history_gate.rollback().await.unwrap();
     worker.await.unwrap().unwrap();
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_deferred_operational_terminal_orders_lifecycle_events() {
+    deferred_operational_terminal_contract(Fixture::sqlite().await).await;
+}
+
+#[tokio::test]
+async fn postgres_deferred_operational_terminal_commits_while_cursor_is_locked() {
+    if let Some(fixture) = Fixture::postgres().await {
+        deferred_operational_terminal_contract(fixture).await;
+    }
+}
+
+#[tokio::test]
+async fn ready_consumer_accepts_old_synchronous_operational_producer() {
+    let mut fixture = Fixture::sqlite().await;
+    fixture.database.deferred_operational_events_test = (true, false);
+    let db = &fixture.database;
+    let id = fixture.claim.request_id.to_string();
+    fixture
+        .record(Uuid::now_v7(), &fixture.operational(499))
+        .await
+        .unwrap();
+    let (pending, finished): (Option<i64>, i64) = sqlx::query_as(
+        "SELECT o.finished_event_pending,
+                (SELECT COUNT(*) FROM request_events WHERE request_id=o.request_id AND event_kind='finished')
+         FROM proxy_operational_terminals o WHERE o.request_id=$1",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((pending, finished), (None, 1));
+    db.publish_pending_proxy_started_events().await.unwrap();
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='finished'",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(event_count, 1);
+    fixture.close().await;
+}
+
+async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
+    fixture.database.deferred_operational_events_test = (true, true);
+    let db = &fixture.database;
+    let id = fixture.claim.request_id;
+    let mut gate =
+        if matches!(db.backend, DatabaseBackend::PostgreSql) {
+            // Hold the projection's empty-obligation check open on a separate
+            // connection. A late foreground owner must still write this same row.
+            let mut projection = db.begin_write_transaction().await.unwrap();
+            assert!(
+            crate::db::requests::terminal_projection::terminal_events_are_delivered_in_transaction(
+                &mut projection, &id.to_string(), false,
+            ).await.unwrap()
+        );
+            let mut foreground = db.begin_write_transaction().await.unwrap();
+            let row =
+                sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
+                    .bind(id.to_string())
+                    .fetch_one(&mut *foreground)
+                    .await
+                    .unwrap();
+            assert_eq!(row.try_get::<String, _>("id").unwrap(), id.to_string());
+            let updated =
+                sqlx::query("UPDATE request_records SET duration_ms=duration_ms WHERE id=$1")
+                    .bind(id.to_string())
+                    .execute(&mut *foreground)
+                    .await
+                    .unwrap();
+            assert_eq!(updated.rows_affected(), 1);
+            foreground.commit().await.unwrap();
+            projection.rollback().await.unwrap();
+            let mut tx = db.begin_write_transaction().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+                .bind(0x4d54_4345_i32)
+                .bind(1_i32)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            Some(tx)
+        } else {
+            None
+        };
+    let receipt = Uuid::now_v7();
+    let terminal = fixture.operational(499);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fixture.record(receipt, &terminal),
+    )
+    .await
+    .expect("execution receipt commits with the global observation cursor held")
+    .unwrap();
+    fixture.record(receipt, &terminal).await.unwrap();
+    fixture.assert_unsettled().await;
+
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT finished_event_pending FROM proxy_operational_terminals WHERE request_id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 1);
+    assert!(matches!(
+        db.history_refresh().await,
+        Err(crate::request_history::HistoryError::Changed)
+    ));
+
+    // Recording execution alone leaves accounting pending. Declare the
+    // real unknown outcome to create the financial projection obligation.
+    db.mark_pending_proxy_settlement_unknown(&fixture.claim)
+        .await
+        .unwrap();
+    if let Some(tx) = gate.take() {
+        db.publish_pending_proxy_started_events().await.unwrap();
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT finished_event_pending FROM proxy_operational_terminals WHERE request_id=$1",
+        )
+        .bind(id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 1);
+        tx.rollback().await.unwrap();
+    }
+
+    // Model a preexisting lease and verify the projector fences it again
+    // inside the write transaction, independently of the claim filter.
+    let owner = Uuid::now_v7();
+    let leased = sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=$1,lease_expires_at=$2 WHERE request_id=$3")
+        .bind(owner.to_string()).bind(unix_millis()+60_000).bind(id.to_string())
+        .execute(&db.pool).await.unwrap();
+    assert_eq!(leased.rows_affected(), 1);
+    assert!(
+        !db.project_claimed_terminal_projection_task(owner, id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.claim_terminal_projection_tasks(owner, 32)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    db.publish_pending_proxy_started_events().await.unwrap();
+    fixture.record(receipt, &terminal).await.unwrap();
+    db.publish_pending_proxy_started_events().await.unwrap();
+    assert_eq!(
+        db.claim_terminal_projection_tasks(owner, 32).await.unwrap(),
+        vec![id]
+    );
+    assert!(
+        db.project_claimed_terminal_projection_task(owner, id)
+            .await
+            .unwrap()
+    );
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
+    )
+    .bind(id.to_string())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, ["started", "finished", "projected"]);
+    let receipt_state: (i64, Option<String>, i64) = sqlx::query_as(
+        "SELECT finished_event_pending,finished_event_envelope_json,
+                (SELECT COUNT(*) FROM ledger_entries WHERE source=o.reservation_id)
+         FROM proxy_operational_terminals o WHERE request_id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(receipt_state, (0, None, 0));
     fixture.close().await;
 }

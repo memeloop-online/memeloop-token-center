@@ -64,8 +64,13 @@ impl ArchiveReaper {
     /// persisted and do not prevent another candidate in the batch from being
     /// claimed.
     pub async fn reap_once(&self) -> Result<ArchiveReaperPass, AppError> {
-        // Retry a persisted release even if SQL is temporarily unavailable.
-        if self.archive.reap_released_carrier_objects().await.is_err() {
+        // Retry persisted releases with current historical retention authority.
+        if self
+            .archive
+            .reap_released_carrier_objects(&self.database)
+            .await
+            .is_err()
+        {
             tracing::warn!(
                 stage = "carrier_cleanup",
                 "released carrier cleanup deferred"
@@ -214,6 +219,16 @@ impl ArchiveReaper {
 
         let key = failure_lease.attempt.key;
         let store_result = tokio::time::timeout(ARCHIVE_REAPER_OPERATION_TIMEOUT, async {
+            if let Some(locator) = proof.historical_locator.as_deref() {
+                return match self
+                    .archive
+                    .delete_and_verify_archive_staging_object(key, locator)
+                    .await
+                {
+                    Ok(true) => Ok(()),
+                    Ok(false) | Err(_) => Err(ArchiveStagingCleanupErrorCode::VerificationFailed),
+                };
+            }
             self.archive
                 .delete_archive_staging_segment(key)
                 .await

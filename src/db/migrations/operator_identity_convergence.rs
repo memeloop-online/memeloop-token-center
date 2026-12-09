@@ -17,12 +17,25 @@ pub(super) fn classify(
     rows: &[(i64, String)],
     canonical: &[Migration],
 ) -> Result<IdentityLedger, sqlx::Error> {
+    classify_with_started_replacement(rows, canonical, false)
+}
+
+fn classify_with_started_replacement(
+    rows: &[(i64, String)],
+    canonical: &[Migration],
+    replacement: bool,
+) -> Result<IdentityLedger, sqlx::Error> {
     if rows.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
         return Err(rejected());
     }
     let schema_rows: Vec<_> = rows
         .iter()
-        .filter(|(version, name)| !super::is_data_conversion_receipt(*version, name))
+        .filter(|(version, name)| {
+            !super::is_data_conversion_receipt(*version, name)
+                // Released optional 114 has a real receipt but is deliberately
+                // absent from the fresh SQL catalog. Accept only its exact identity.
+                && !super::forward_114::is_receipt(*version, name)
+        })
         .collect();
     let Some((last, _)) = schema_rows.last().copied() else {
         return if rows.is_empty() {
@@ -47,6 +60,7 @@ pub(super) fn classify(
         .filter(|migration| migration.version <= *last)
         .filter_map(|migration| match migration.version {
             164..=168 if legacy => None,
+            164 if replacement && !rows.iter().any(|(version, _)| *version == 164) => None,
             169 if legacy => Some((169, "operator_identity_links")),
             version => Some((version, migration.name)),
         })
@@ -71,6 +85,26 @@ pub(super) fn classify(
     } else {
         IdentityLedger::CanonicalPrefix
     })
+}
+
+/// Check optional receipt identity and its entity before treating it as outside the SQL sequence.
+pub(super) async fn verify_optional_forward114(
+    connection: &mut AnyConnection,
+    ledger: &[(i64, String)],
+) -> Result<(), sqlx::Error> {
+    if let Some((version, name)) = ledger
+        .iter()
+        .find(|(version, _)| *version == super::forward_114::VERSION)
+    {
+        if !super::forward_114::is_receipt(*version, name) {
+            return Err(rejected());
+        }
+        sqlx::query("LOCK TABLE ledger_resource_route_switches IN ACCESS SHARE MODE NOWAIT")
+            .execute(&mut *connection)
+            .await?;
+        super::forward_114::verify_postgres(connection).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn read_ledger(
@@ -100,6 +134,15 @@ pub(super) async fn read_ledger(
         .collect()
 }
 
+pub(super) async fn classify_registered(
+    connection: &mut AnyConnection,
+    rows: &[(i64, String)],
+    canonical: &[Migration],
+) -> Result<IdentityLedger, sqlx::Error> {
+    let replacement = super::started_duty::verified(connection).await?;
+    classify_with_started_replacement(rows, canonical, replacement)
+}
+
 /// The caller owns the existing migration advisory lock and the transaction.
 /// This module never commits, acquires a second lock or runs online164 itself:
 /// online164::prepare belongs before the transaction, and its apply step remains
@@ -110,7 +153,12 @@ pub(super) async fn inspect_locked(
     canonical: &[Migration],
 ) -> Result<IdentityLedger, sqlx::Error> {
     let rows = read_ledger(transaction, backend).await?;
-    let ledger = classify(&rows, canonical)?;
+    verify_optional_forward114(transaction, &rows).await?;
+    let ledger = if matches!(backend, DatabaseBackend::PostgreSql) {
+        classify_registered(transaction, &rows, canonical).await?
+    } else {
+        classify(&rows, canonical)?
+    };
     if ledger == IdentityLedger::LegacyIdentity169 {
         validate_legacy_catalog(transaction, backend).await?;
     }
@@ -119,7 +167,7 @@ pub(super) async fn inspect_locked(
 
 /// Validate constraints as well as column names before touching the old table.
 /// PostgreSQL is the released legacy branch; SQLite remains a canonical ledger.
-async fn validate_legacy_catalog(
+pub(super) async fn validate_legacy_catalog(
     connection: &mut AnyConnection,
     backend: DatabaseBackend,
 ) -> Result<(), sqlx::Error> {
@@ -263,6 +311,32 @@ mod tests {
         assert!(classify(&rows, &migrations).is_err());
         let mut rows = old_rows(&migrations);
         rows.swap(0, 1);
+        assert!(classify(&rows, &migrations).is_err());
+    }
+
+    #[test]
+    fn accepts_only_the_released_optional_forward114_receipt() {
+        let mut migrations = migrations();
+        migrations.retain(|step| step.version != super::super::forward_114::VERSION);
+        let mut rows: Vec<_> = migrations
+            .iter()
+            .map(|step| (step.version, step.name.to_owned()))
+            .collect();
+        rows.push((
+            super::super::forward_114::VERSION,
+            super::super::forward_114::NAME.to_owned(),
+        ));
+        rows.sort_by_key(|row| row.0);
+        assert_eq!(
+            classify(&rows, &migrations).unwrap(),
+            IdentityLedger::Canonical
+        );
+        let receipt = rows.iter_mut().find(|row| row.0 == 114).unwrap();
+        receipt.1 = "unknown optional migration".into();
+        assert!(classify(&rows, &migrations).is_err());
+        rows.iter_mut().find(|row| row.0 == 114).unwrap().1 =
+            super::super::forward_114::NAME.to_owned();
+        rows.retain(|row| row.0 != 115);
         assert!(classify(&rows, &migrations).is_err());
     }
 

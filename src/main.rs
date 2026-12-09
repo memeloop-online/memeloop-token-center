@@ -67,9 +67,13 @@ enum Command {
         command: TerminalProjectionCommand,
     },
     Migrate {
-        /// Wait once, at most 2s total, for migration164's parent column lock.
+        /// Compatibility flag; forward started duties require no parent-column DDL.
         #[arg(long, default_value_t = false)]
         wait_for_started_column: bool,
+        /// Confirm every legacy started-event producer and publisher has stopped;
+        /// request the bounded final marker sweep, then remain thin-table-only.
+        #[arg(long, default_value_t = false)]
+        retire_legacy_started_publishers: bool,
     },
     /// Bind one pre-verified archive to an existing observation in this database.
     ActivateExistingSessionArchive {
@@ -426,6 +430,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
         }
         Command::Migrate {
             wait_for_started_column,
+            retire_legacy_started_publishers,
         } => {
             let database = Database::connect_for_migration(
                 &config.database_url,
@@ -437,6 +442,12 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 .migrate_with_started_column_wait(wait_for_started_column)
                 .await
                 .map_err(|_| "database_migration_failed")?;
+            if retire_legacy_started_publishers {
+                database
+                    .retire_legacy_started_publishers()
+                    .await
+                    .map_err(|_| "started_duty_handoff_failed")?;
+            }
             if let Err(error) = database
                 .convert_sealed_state(config.key_pepper.as_bytes())
                 .await

@@ -110,5 +110,58 @@ pub fn requirements_at(role: CapabilityRole, version: i64) -> Vec<RelationOperat
             },
         });
     }
+    if (170..172).contains(&version) && matches!(role, CapabilityRole::Control) {
+        rows.push(RelationOperations {
+            table: "operator_identity_links",
+            operations: &["SELECT", "INSERT", "DELETE"],
+        });
+    }
+    if version >= 171 && matches!(role, CapabilityRole::Control) {
+        rows.push(RelationOperations {
+            table: "operator_browser_sessions",
+            operations: &["SELECT", "INSERT", "DELETE"],
+        });
+    }
+    if version >= 172 && matches!(role, CapabilityRole::Control) {
+        rows.push(RelationOperations {
+            table: "operator_human_grants",
+            // PostgreSQL locking reads during refresh admission require UPDATE.
+            operations: &["SELECT", "INSERT", "UPDATE", "DELETE"],
+        });
+    }
     rows
+}
+
+/// Additional operations of the verified forward started-duty track.
+pub fn started_duty_requirements(role: CapabilityRole) -> Vec<RelationOperations> {
+    let reader = matches!(
+        role,
+        CapabilityRole::Control | CapabilityRole::HistoryReader
+    );
+    vec![
+        RelationOperations {
+            table: "request_started_event_duties",
+            operations: if reader {
+                &["SELECT"]
+            } else {
+                &["SELECT", "INSERT", "UPDATE", "DELETE"]
+            },
+        },
+        RelationOperations {
+            table: "request_started_duty_receipt",
+            operations: if reader {
+                &["SELECT"]
+            } else {
+                &["SELECT", "UPDATE"]
+            },
+        },
+        RelationOperations {
+            table: "request_started_duty_scan",
+            operations: if reader {
+                &["SELECT"]
+            } else {
+                &["SELECT", "UPDATE"]
+            },
+        },
+    ]
 }

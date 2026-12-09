@@ -1082,12 +1082,13 @@ async fn postgres_metered_admission_defers_started_cursor_for_independent_accoun
         .await
         .expect("history cursor cannot block independent financial admission")
         .unwrap();
-        let pending: i64 =
-            sqlx::query_scalar("SELECT started_event_pending FROM request_records WHERE id=$1")
-                .bind(id.to_string())
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM request_started_event_duties WHERE request_id=$1",
+        )
+        .bind(id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
         assert_eq!(pending, 1);
         let limits = db.key_limit_snapshot(key.key_id).await.unwrap();
         assert_eq!(limits.reserved_balance, "1");
