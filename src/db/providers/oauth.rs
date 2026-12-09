@@ -779,7 +779,28 @@ impl Database {
                 "OAuth reauthorization must retain the proven original account identity".into(),
             ));
         }
-        let credential = input.credential.preserve_proxy_from(&current_credential);
+        let credential = if current_driver == crate::oauth::codex_device::PROVIDER_DRIVER {
+            crate::oauth::refresh_recipe::preserve_codex_reauthorization_binding(
+                account_id,
+                &current_credential,
+                input.credential,
+                input.oauth_driver == crate::oauth::codex_device::OAUTH_DRIVER
+                    && input.oauth_refresh_url.as_deref()
+                        == Some(crate::oauth::codex_device::TOKEN_ENDPOINT),
+            )?
+        } else if current_driver == crate::oauth::managed::kimi::PROVIDER_DRIVER {
+            crate::oauth::refresh_recipe::preserve_kimi_refresh_binding(
+                account_id,
+                &current_credential,
+                input.credential,
+                input.oauth_driver == crate::oauth::kimi_device::OAUTH_DRIVER
+                    && input.oauth_refresh_url.as_deref()
+                        == Some(crate::oauth::managed::kimi::TOKEN_ENDPOINT),
+            )?
+        } else {
+            input.credential
+        };
+        let credential = credential.preserve_proxy_from(&current_credential);
         if current_driver == crate::oauth::codex_device::PROVIDER_DRIVER
             && let Some((proxy_url, proxy_scope)) = credential.proxy()
         {
@@ -1762,6 +1783,29 @@ impl Database {
                 "OAuth credential changed while refresh was in progress".into(),
             ));
         }
+        if resource_kind == UPSTREAM_CREDENTIAL_ROTATION_RESOURCE
+            && crate::oauth::refresh_recipe::NativeRefreshProfile::provider(
+                &row.try_get::<String, _>("driver")?,
+            )
+            .is_some()
+        {
+            crate::oauth::refresh_recipe::reject_supplied_binding(&credential)?;
+            let current_ciphertext: String = sqlx::query_scalar(
+                "SELECT credential_ciphertext FROM upstream_credentials WHERE upstream_account_id = $1 AND generation = $2",
+            )
+            .bind(account_id.to_string())
+            .bind(current_generation)
+            .fetch_one(&mut **tx)
+            .await?;
+            let current = open_credential(&current_ciphertext, key_material)?;
+            if crate::oauth::refresh_recipe::binding(current.adapter_state())?.is_some() {
+                // A raw token replacement cannot prove the authorization
+                // server account that issued the new credential.
+                return Err(AppError::Conflict(
+                    "reauthorize the bound OAuth account to replace its credential".into(),
+                ));
+            }
+        }
         let generation = current_generation + 1;
         let updated_at = now.max(row.try_get::<i64, _>("updated_at")?.saturating_add(1));
         if resource_kind == UPSTREAM_OAUTH_REFRESH_RESOURCE
@@ -1984,6 +2028,153 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/support/http1_request.rs"
         ));
+    }
+
+    #[tokio::test]
+    async fn codex_binding_survives_verified_reauthorization_and_cannot_be_set_by_raw_rotation() {
+        use crate::oauth::{
+            codex_device::{OAUTH_DRIVER, PROVIDER_DRIVER, TOKEN_ENDPOINT},
+            refresh_recipe,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let database_url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("codex-refresh-binding.db").display()
+        );
+        let db = Database::connect(&database_url).await.unwrap();
+        db.migrate().await.unwrap();
+        let key = b"synthetic codex binding fixture";
+        let credential = |provider_account: &str, token: &str| UpstreamCredential::OAuth {
+            access_token: token.to_owned(),
+            refresh_token: Some("fixture-refresh".into()),
+            expires_at: Some(4_102_444_800_000),
+            header: "authorization".into(),
+            prefix: "Bearer ".into(),
+            adapter_state: Some(
+                json!({"schema": "openai-codex-oauth-v1", "account_id": provider_account}),
+            ),
+            proxy_url: None,
+            proxy_network_scope: None,
+        };
+        let original = db
+            .create_upstream_account(
+                CreateUpstreamAccountInput {
+                    tenant_external_id: "codex-binding-fixture".into(),
+                    name: "Codex binding fixture".into(),
+                    driver: PROVIDER_DRIVER.into(),
+                    config: json!({"base_url": "https://chatgpt.com/backend-api/codex"}),
+                    credential: credential("fixture-account", "first-access"),
+                    oauth_session_id: Some(Uuid::now_v7()),
+                    oauth_driver: Some(OAUTH_DRIVER.into()),
+                    oauth_refresh_url: Some(TOKEN_ENDPOINT.into()),
+                },
+                key,
+            )
+            .await
+            .unwrap();
+        let account_id = original.id;
+        let mut bound_credential = credential("fixture-account", "bound-access");
+        let UpstreamCredential::OAuth {
+            adapter_state: Some(state),
+            ..
+        } = &mut bound_credential
+        else {
+            unreachable!()
+        };
+        state["refresh_binding"] = json!({
+            "package_id": "codex-refresh-fixture", "package_digest": format!("sha256:{}", "a".repeat(64)),
+            "recipe_id": "codex-refresh-v1", "account_id": account_id,
+        });
+        let binding = refresh_recipe::binding(bound_credential.adapter_state())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            db.rotate_upstream_credential(
+                account_id,
+                bound_credential.clone(),
+                "submit-binding",
+                key
+            )
+            .await,
+            Err(AppError::BadRequest(_))
+        ));
+        let rotated = db
+            .rotate_upstream_credential(
+                account_id,
+                credential("fixture-account", "rotated-access"),
+                "legacy-rotation",
+                key,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rotated.credential_generation,
+            original.credential_generation + 1
+        );
+        // Seed a host-managed binding in the existing encrypted fixture. This
+        // test does not require an account adoption endpoint or a remote token.
+        sqlx::query("UPDATE upstream_credentials SET credential_ciphertext = $1 WHERE upstream_account_id = $2 AND generation = $3")
+            .bind(seal_credential(&bound_credential, key).unwrap()).bind(account_id.to_string()).bind(rotated.credential_generation)
+            .execute(&db.pool).await.unwrap();
+        assert!(matches!(
+            db.rotate_upstream_credential(
+                account_id,
+                credential("fixture-account", "raw-access"),
+                "remove-binding",
+                key
+            )
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+        let replacement = |credential| ReauthorizeUpstreamAccountInput {
+            tenant_external_id: "codex-binding-fixture".into(),
+            expected_updated_at: rotated.updated_at,
+            expected_credential_generation: rotated.credential_generation,
+            driver: PROVIDER_DRIVER.into(),
+            oauth_session_id: Uuid::now_v7(),
+            oauth_driver: OAUTH_DRIVER.into(),
+            oauth_refresh_url: Some(TOKEN_ENDPOINT.into()),
+            provider_config: None,
+            credential,
+        };
+        assert!(matches!(
+            db.reauthorize_upstream_account(
+                account_id,
+                replacement(credential("wrong-account", "wrong-access")),
+                key
+            )
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(matches!(
+            db.reauthorize_upstream_account(account_id, replacement(bound_credential), key)
+                .await,
+            Err(AppError::BadRequest(_))
+        ));
+        let installed = db
+            .reauthorize_upstream_account(
+                account_id,
+                replacement(credential("fixture-account", "reauthorized-access")),
+                key,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            installed.credential_generation,
+            rotated.credential_generation + 1
+        );
+        let (_, stored) = db
+            .upstream_account_with_credential(account_id, key)
+            .await
+            .unwrap();
+        assert_eq!(
+            refresh_recipe::binding(stored.adapter_state()).unwrap(),
+            Some(binding)
+        );
+        assert!(
+            matches!(stored, UpstreamCredential::OAuth { access_token, .. } if access_token == "reauthorized-access")
+        );
+        db.close().await;
     }
 
     #[tokio::test]

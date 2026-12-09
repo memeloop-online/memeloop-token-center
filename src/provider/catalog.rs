@@ -3,7 +3,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::error::AppError;
+use crate::{
+    error::AppError,
+    plugin::provider_forward::{ForwardBinding, ProviderForwardPlan},
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -134,10 +137,17 @@ pub(crate) struct ResolvedManagedOAuthAdapter {
 
 /// The administrator-reviewed implementation selected by the server catalog.
 /// Builtins never synthesize an HTTP contribution or accept a client URL.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) enum ManagedOAuthAdapterBackend {
     Kimi,
     Codex,
+    SignedForm(ApprovedRefreshRecipe),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ApprovedRefreshRecipe {
+    pub(crate) recipe: crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe,
+    pub(crate) static_headers: Option<Arc<reqwest::header::HeaderMap>>,
 }
 
 impl ResolvedManagedOAuthAdapter {
@@ -149,6 +159,7 @@ impl ResolvedManagedOAuthAdapter {
         match &self.backend {
             ManagedOAuthAdapterBackend::Kimi => crate::oauth::managed::kimi::TOKEN_ENDPOINT,
             ManagedOAuthAdapterBackend::Codex => crate::oauth::managed::codex::TOKEN_ENDPOINT,
+            ManagedOAuthAdapterBackend::SignedForm(approved) => &approved.recipe.token_endpoint,
         }
     }
 }
@@ -415,6 +426,21 @@ pub struct ProviderType {
 pub struct ProviderCatalog {
     pub(super) types: Arc<Vec<ProviderType>>,
     pub(super) builtin_managed_oauth: Arc<Vec<BuiltinManagedOAuthRegistration>>,
+    signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
+    signed_forward: Arc<std::collections::BTreeMap<String, SignedForwardPlan>>,
+}
+
+#[derive(Clone)]
+struct SignedForwardPlan {
+    provider_id: String,
+    package_digest: String,
+    plan: ProviderForwardPlan,
+}
+
+#[derive(Clone)]
+struct SignedRefreshRecipe {
+    package_digest: String,
+    approved: ApprovedRefreshRecipe,
 }
 
 #[derive(Clone)]
@@ -935,6 +961,16 @@ impl ProviderCatalog {
             true,
         );
         kimi.protocols = vec!["openai".to_owned(), "anthropic".to_owned()];
+        kimi.config_schema["properties"][crate::plugin::provider_forward::CONFIG_KEY] = json!({
+            "type": ["object", "null"],
+            "title": "Signed forwarding package",
+            "additionalProperties": false,
+            "required": ["package_id", "package_digest"],
+            "properties": {
+                "package_id": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"},
+                "package_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+            }
+        });
         kimi.config_schema["properties"]["timeout_seconds"] = json!({
             "type": "integer",
             "minimum": 1,
@@ -1016,6 +1052,8 @@ impl ProviderCatalog {
         }
         Self {
             types: Arc::new(types),
+            signed_refresh: Arc::default(),
+            signed_forward: Arc::default(),
             builtin_managed_oauth: Arc::new(vec![
                 BuiltinManagedOAuthRegistration {
                     provider_driver: crate::oauth::managed::kimi::PROVIDER_DRIVER,
@@ -1094,6 +1132,15 @@ impl ProviderCatalog {
         self.types.iter().find(|provider| provider.id == driver)
     }
 
+    #[cfg(all(test, feature = "experimental-plugin-revisions"))]
+    pub(crate) fn set_config_base_url_for_test(&mut self, driver: &str, base_url: &str) {
+        let provider = Arc::make_mut(&mut self.types)
+            .iter_mut()
+            .find(|provider| provider.id == driver)
+            .expect("test provider is registered");
+        provider.config_schema["properties"]["base_url"]["const"] = json!(base_url);
+    }
+
     pub fn supports_codex_multi_agent_v2(&self, driver: &str, config: &Value) -> bool {
         self.get(driver).is_some_and(|provider| {
             provider
@@ -1170,15 +1217,133 @@ impl ProviderCatalog {
             .and_then(|provider| provider.codex_model_capabilities.clone())
     }
 
+    /// Only ApplicationPluginSnapshot's verified loader may populate this map.
+    /// Directory-only runtimes never activate these provider contracts.
+    #[cfg(feature = "experimental-plugin-revisions")]
+    pub(crate) fn extend_verified_provider_contracts(
+        &mut self,
+        runtime: &crate::plugin::PluginRuntime,
+    ) -> Result<(), AppError> {
+        let identities = runtime.package_identities();
+        for manifest in runtime.manifests() {
+            if manifest.contributions.managed_oauth_refresh.is_empty()
+                && manifest.contributions.provider_forward.is_none()
+            {
+                continue;
+            }
+            let provenance = identities
+                .get(&manifest.id)
+                .and_then(|i| i.provenance.as_ref())
+                .ok_or(AppError::Forbidden)?;
+            let forward = manifest
+                .contributions
+                .provider_forward
+                .map(|forward| {
+                    Ok::<_, AppError>(SignedForwardPlan {
+                        provider_id: forward.provider_id.clone(),
+                        package_digest: provenance.digest.clone(),
+                        plan: forward.compile()?,
+                    })
+                })
+                .transpose()?;
+            for recipe in manifest.contributions.managed_oauth_refresh {
+                recipe.validate_for_package(
+                    forward.as_ref().map(|entry| entry.provider_id.as_str()),
+                )?;
+                let static_headers = if recipe.profile()
+                    == Some(crate::oauth::refresh_recipe::NativeRefreshProfile::Kimi)
+                {
+                    // Reuse only the non-secret wire profile approved in this
+                    // same package. The caller binds refresh independently.
+                    let header_profile = forward.as_ref().ok_or_else(|| {
+                        AppError::internal("missing_approved_oauth_refresh_headers")
+                    })?;
+                    Some(Arc::new(
+                        header_profile.plan.approved_static_headers().clone(),
+                    ))
+                } else {
+                    None
+                };
+                // The grant pins this recipe's driver and endpoint along with
+                // its source identity. Recipes never replace provider entries.
+                let key = (manifest.id.clone(), recipe.id.clone());
+                if Arc::make_mut(&mut self.signed_refresh)
+                    .insert(
+                        key,
+                        SignedRefreshRecipe {
+                            package_digest: provenance.digest.clone(),
+                            approved: ApprovedRefreshRecipe {
+                                recipe,
+                                static_headers,
+                            },
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(AppError::BadRequest(
+                        "duplicate managed OAuth refresh recipe".into(),
+                    ));
+                }
+            }
+            if let Some(forward) = forward {
+                Arc::make_mut(&mut self.signed_forward).insert(manifest.id, forward);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bound_forward_plan(
+        &self,
+        driver: &str,
+        config: &Value,
+    ) -> Result<Option<&ProviderForwardPlan>, AppError> {
+        let Some(binding) = ForwardBinding::from_config(config)? else {
+            return Ok(None);
+        };
+        let entry = self
+            .signed_forward
+            .get(binding.package_id)
+            .filter(|entry| {
+                entry.provider_id == driver && entry.package_digest == binding.package_digest
+            })
+            .ok_or_else(|| {
+                AppError::Conflict("provider forwarding package binding is unavailable".into())
+            })?;
+        Ok(Some(&entry.plan))
+    }
+
+    pub(crate) fn bound_refresh_adapter(
+        &self,
+        binding: &crate::oauth::refresh_recipe::RefreshRecipeBinding,
+        account_id: uuid::Uuid,
+        provider_driver: &str,
+    ) -> Result<ResolvedManagedOAuthAdapter, AppError> {
+        let entry = self
+            .signed_refresh
+            .get(&(binding.package_id.clone(), binding.recipe_id.clone()));
+        let Some(entry) = entry.filter(|entry| {
+            entry.package_digest == binding.package_digest
+                && entry.approved.recipe.provider_id == provider_driver
+                && binding.account_id == account_id
+        }) else {
+            return Err(AppError::Conflict(
+                "OAuth refresh package binding is unavailable".into(),
+            ));
+        };
+        Ok(ResolvedManagedOAuthAdapter {
+            backend: ManagedOAuthAdapterBackend::SignedForm(entry.approved.clone()),
+        })
+    }
+
     pub(crate) fn managed_oauth_adapter_for_driver(
         &self,
         driver: &str,
     ) -> Result<ResolvedManagedOAuthAdapter, AppError> {
-        if driver == crate::oauth::codex_device::PROVIDER_DRIVER {
-            return Ok(ResolvedManagedOAuthAdapter {
-                backend: ManagedOAuthAdapterBackend::Codex,
-            });
-        }
+        let driver = if driver == crate::oauth::codex_device::OAUTH_DRIVER {
+            crate::oauth::codex_device::PROVIDER_DRIVER
+        } else {
+            driver
+        };
         if let Some(registration) = self
             .builtin_managed_oauth
             .iter()

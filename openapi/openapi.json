@@ -4938,8 +4938,8 @@
           "Upstream providers"
         ],
         "operationId": "replaceUpstreamProviderConfiguration",
-        "summary": "Edit the display name or replace the configuration of one unified upstream",
-        "description": "Keeps the stable upstream identity, provider driver, authentication method,\nroutes, and history. `expected_updated_at` provides optimistic concurrency.\nOmit `config` to edit only the display name. This requires the current\n`expected_updated_at`, updates only name and revision, and works for expired\nor disconnected accounts without decrypting credentials, validating outbound\ndestinations, or triggering OAuth or model synchronization. Explicit null\nis not a name-only edit. A name-only edit returns only the account ID,\ntenant ID, tenant external ID, name, and updated revision; no configuration,\ncredential, or proxy metadata is loaded.\nWith `config` present, repeating an already-applied identical representation\nis safe; a stale, non-identical representation returns 409. Provider JSON\nSchema and outbound destination policy are revalidated before the write.\n",
+        "summary": "Edit one unified upstream account",
+        "description": "Keeps the stable upstream identity, provider driver, authentication method,\nroutes, and history. `expected_updated_at` provides optimistic concurrency.\nOmit both `config` and `oauth_refresh_binding` to edit only the display name. This requires the current\n`expected_updated_at`, updates only name and revision, and works for expired\nor disconnected accounts without decrypting credentials, validating outbound\ndestinations, or triggering OAuth or model synchronization. Explicit null\nis not a name-only edit. A name-only edit returns only the account ID,\ntenant ID, tenant external ID, name, and updated revision; no configuration,\ncredential, or proxy metadata is loaded.\nWith `config` present, repeating an already-applied identical representation\nis safe; a stale, non-identical representation returns 409. Provider JSON\nSchema and outbound destination policy are revalidated before the write.\nAn unscoped provider operator can set or replace a signed refresh recipe\non an existing managed Codex or Kimi account with `oauth_refresh_binding`. Omit\n`config` and keep the current name. Both account revision and credential\ngeneration must match, even when confirming an existing binding.\nAn already dispatched refresh or a refresh with a pending local result\ncannot be replaced. The reply contains public account metadata and the\nselected package reference. No credentials are returned.\n",
         "security": [
           {
             "serviceBearer": []
@@ -4973,6 +4973,9 @@
                     },
                     {
                       "$ref": "#/components/schemas/UpstreamProvider"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OAuthRefreshBindingReceipt"
                     }
                   ]
                 }
@@ -22724,11 +22727,90 @@
           "config": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Optional complete provider configuration, validated against the existing driver's JSON Schema when present. Omit for a display-name-only edit; null is invalid. Authentication material is not accepted here."
+            "description": "Optional complete provider configuration, validated against the existing driver's JSON Schema when present. Null is invalid. Authentication material is not accepted here."
           },
           "expected_updated_at": {
             "type": "integer",
             "format": "int64"
+          },
+          "oauth_refresh_binding": {
+            "$ref": "#/components/schemas/OAuthRefreshBindingUpdate"
+          }
+        },
+        "not": {
+          "required": [
+            "config",
+            "oauth_refresh_binding"
+          ]
+        }
+      },
+      "OAuthRefreshBindingUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "package_id",
+          "package_digest",
+          "recipe_id",
+          "expected_credential_generation"
+        ],
+        "properties": {
+          "package_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,64}$"
+          },
+          "package_digest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "recipe_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,64}$"
+          },
+          "expected_credential_generation": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          }
+        }
+      },
+      "OAuthRefreshBindingReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "account",
+          "oauth_refresh_binding"
+        ],
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/UpstreamProvider"
+          },
+          "oauth_refresh_binding": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "account_id",
+              "package_id",
+              "package_digest",
+              "recipe_id"
+            ],
+            "properties": {
+              "account_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "package_id": {
+                "type": "string",
+                "pattern": "^[a-z0-9-]{1,64}$"
+              },
+              "package_digest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              },
+              "recipe_id": {
+                "type": "string",
+                "pattern": "^[a-z0-9-]{1,64}$"
+              }
+            }
           }
         }
       },

@@ -1,6 +1,9 @@
 //! Classify structured supplier quota rejections while preserving response ownership.
 use super::super::super::*;
-use crate::db::{SupplierQuotaEvidence, UpstreamFailureKind};
+use crate::{
+    db::{SupplierQuotaEvidence, UpstreamFailureKind},
+    plugin::provider_forward::{ConcurrencyRefusalMatcher, SupplierErrorEvidence},
+};
 use futures_util::{StreamExt, stream};
 
 const MAX_BODY: usize = 64 * 1024;
@@ -85,28 +88,45 @@ fn exhausted_error(error: &Value) -> bool {
     ) && reason == Some(SafeReason::InsufficientQuota)
 }
 
-// Kimi reuses access_terminated_error for a transient concurrency refusal.
-// The type alone is also compatible with authorization loss, so only the
-// observed, complete error-only envelope proves this request was rejected.
-fn concurrency_rejected_before_execution(body: &[u8]) -> bool {
-    let Ok(value) = crate::api::sse::parse_unique_json(body) else {
-        return false;
-    };
+#[derive(Clone, Copy)]
+pub(in crate::api::proxy) enum ConcurrencyPolicy<'a> {
+    Legacy,
+    Signed(Option<&'a ConcurrencyRefusalMatcher>),
+}
+
+// A supplier's type alone can also mean authorization loss. Only the complete
+// error-only envelope and an exact match provide concurrency evidence.
+fn concurrency_rejected_before_execution(value: &Value, policy: ConcurrencyPolicy<'_>) -> bool {
     let Some(root) = value.as_object().filter(|root| root.len() == 1) else {
         return false;
     };
     let Some(error) = root.get("error").and_then(Value::as_object) else {
         return false;
     };
-    error
+    if !error
         .keys()
         .all(|key| matches!(key.as_str(), "type" | "message" | "code"))
-        && error.get("code").is_none_or(Value::is_null)
-        && error.get("type").and_then(Value::as_str) == Some("access_terminated_error")
-        && error.get("message").and_then(Value::as_str)
-            == Some(
-                "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again.",
-            )
+        || !error.get("code").is_none_or(Value::is_null)
+    {
+        return false;
+    }
+    let (Some(kind), Some(message)) = (
+        error.get("type").and_then(Value::as_str),
+        error.get("message").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    match policy {
+        // Kept for accounts that have not migrated to a signed plan.
+        ConcurrencyPolicy::Legacy => {
+            kind == "access_terminated_error"
+                && message
+                    == "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again."
+        }
+        ConcurrencyPolicy::Signed(matcher) => matcher.is_some_and(|matcher| {
+            matcher.evidence(kind, message) == SupplierErrorEvidence::ConcurrencyRefused
+        }),
+    }
 }
 
 pub(in crate::api::proxy) fn quota_evidence(
@@ -114,10 +134,17 @@ pub(in crate::api::proxy) fn quota_evidence(
     body: Option<&[u8]>,
     now: i64,
 ) -> SupplierQuotaEvidence {
-    let header_deadline = retry_after(headers, now);
     let value = body.and_then(|body| crate::api::sse::parse_unique_json(body).ok());
+    quota_evidence_from_value(headers, value.as_ref(), now)
+}
+
+fn quota_evidence_from_value(
+    headers: &HeaderMap,
+    value: Option<&Value>,
+    now: i64,
+) -> SupplierQuotaEvidence {
+    let header_deadline = retry_after(headers, now);
     let error = value
-        .as_ref()
         .and_then(|value| match value.get("error") {
             Some(error) if error.is_object() => Some(error),
             None if value.is_object() => Some(value),
@@ -434,7 +461,8 @@ fn stream_quota_evidence(
 pub(in crate::api::proxy) async fn classify_supplier_quota(
     response: UpstreamResponse,
 ) -> (UpstreamResponse, UpstreamFailureKind, SupplierQuotaEvidence) {
-    let (response, kind, evidence, _) = inspect_supplier_quota(response).await;
+    let (response, kind, evidence, _) =
+        inspect_supplier_quota(response, ConcurrencyPolicy::Legacy).await;
     (response, kind, evidence)
 }
 
@@ -442,13 +470,14 @@ pub(in crate::api::proxy) async fn classify_supplier_quota(
 // complete Kimi concurrency envelope establishes rejection before execution.
 pub(in crate::api::proxy) async fn inspect_supplier_quota(
     response: UpstreamResponse,
+    concurrency: ConcurrencyPolicy<'_>,
 ) -> (
     UpstreamResponse,
     UpstreamFailureKind,
     SupplierQuotaEvidence,
     bool,
 ) {
-    inspect_supplier_rejection(response, None).await
+    inspect_supplier_rejection(response, None, concurrency).await
 }
 
 pub(in crate::api::proxy) async fn inspect_direct_admission(
@@ -460,13 +489,15 @@ pub(in crate::api::proxy) async fn inspect_direct_admission(
     SupplierQuotaEvidence,
     bool,
 ) {
-    inspect_supplier_rejection(response, Some(require_machine_reason)).await
+    inspect_supplier_rejection(
+        response,
+        Some(require_machine_reason),
+        ConcurrencyPolicy::Legacy,
+    )
+    .await
 }
 
-fn direct_temporary_rejection(body: &[u8], require_machine_reason: bool) -> bool {
-    let Ok(value) = crate::api::sse::parse_unique_json(body) else {
-        return false;
-    };
+fn direct_temporary_rejection(value: &Value, require_machine_reason: bool) -> bool {
     let Some(root) = value.as_object().filter(|root| root.len() == 1) else {
         return false;
     };
@@ -557,6 +588,7 @@ fn structured_temporary_error(error: &serde_json::Map<String, Value>) -> bool {
 async fn inspect_supplier_rejection(
     response: UpstreamResponse,
     direct: Option<bool>,
+    concurrency: ConcurrencyPolicy<'_>,
 ) -> (
     UpstreamResponse,
     UpstreamFailureKind,
@@ -632,13 +664,20 @@ async fn inspect_supplier_rejection(
         }
     };
     let now = unix_millis();
-    let evidence = quota_evidence(&parts.headers, complete.then_some(body.as_slice()), now);
+    let value = complete
+        .then(|| crate::api::sse::parse_unique_json(&body).ok())
+        .flatten();
+    let evidence = quota_evidence_from_value(&parts.headers, value.as_ref(), now);
+    // A supplier package can identify concurrency refusal, but definitive
+    // exhaustion from the host must never enter the same-account retry.
     let concurrency_rejected = forbidden
-        && complete
+        && !evidence.exhausted
         && parts
             .content_length
             .is_none_or(|length| length == body.len() as u64)
-        && concurrency_rejected_before_execution(&body);
+        && value
+            .as_ref()
+            .is_some_and(|value| concurrency_rejected_before_execution(value, concurrency));
     let direct_rejected = direct_429
         && complete
         && !evidence.exhausted
@@ -651,7 +690,9 @@ async fn inspect_supplier_rejection(
         && parts
             .content_length
             .is_none_or(|length| length == body.len() as u64)
-        && direct_temporary_rejection(&body, direct.unwrap_or(false));
+        && value
+            .as_ref()
+            .is_some_and(|value| direct_temporary_rejection(value, direct.unwrap_or(false)));
     let kind = if forbidden && !evidence.exhausted && !concurrency_rejected {
         UpstreamFailureKind::Authentication
     } else {
@@ -698,62 +739,120 @@ mod tests {
             (serde_json::to_vec(&json!({"error":{"type":"access_terminated_error","message":"Your access has been revoked."}})).unwrap(), false),
             (format!(r#"{{"error":{{"type":"access_terminated_error","type":"authentication_error","message":{}}}}}"#, serde_json::to_string(CONCURRENCY_MESSAGE).unwrap()).into_bytes(), false),
         ];
-        for (body, expected) in bodies {
-            for length_matches in [true, false] {
-                let mut headers = HeaderMap::new();
-                headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
-                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+        let plan: crate::plugin::provider_forward::ProviderForwardContribution =
+            serde_json::from_value(json!({
+                "api_version": "provider-forward-v1", "provider_id": "kimi-oauth",
+                "method": "post", "decision": "forward", "path": "host", "headers": {},
+                "concurrency_refusal": {
+                    "type": "access_terminated_error", "message": CONCURRENCY_MESSAGE
+                }
+            }))
+            .unwrap();
+        let plan = plan.compile().unwrap();
+        for policy in [
+            ConcurrencyPolicy::Legacy,
+            ConcurrencyPolicy::Signed(plan.concurrency_refusal()),
+        ] {
+            for (body, expected) in &bodies {
                 let chunks = vec![
                     Ok(Bytes::copy_from_slice(&body[..body.len() / 2])),
                     Ok(Bytes::copy_from_slice(&body[body.len() / 2..])),
                 ];
-                let response = UpstreamResponse::Prefetched {
-                    status: StatusCode::FORBIDDEN,
-                    headers,
-                    version: http::Version::HTTP_2,
-                    content_length: Some(body.len() as u64 + u64::from(!length_matches)),
-                    stream: Box::pin(stream::iter(chunks.clone())),
-                };
-                let (response, kind, evidence) = classify_supplier_quota(response).await;
-                assert!(!evidence.exhausted);
-                if expected && length_matches {
-                    assert!(matches!(
-                        kind,
-                        UpstreamFailureKind::RateLimitedUntil {
-                            exhausted: false,
-                            ..
-                        }
-                    ));
-                } else {
-                    assert_eq!(kind, UpstreamFailureKind::Authentication);
+                for content_length in [Some(body.len() as u64), None, Some(body.len() as u64 + 1)] {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+                    let response = UpstreamResponse::Prefetched {
+                        status: StatusCode::FORBIDDEN,
+                        headers,
+                        version: http::Version::HTTP_2,
+                        content_length,
+                        stream: Box::pin(stream::iter(chunks.clone())),
+                    };
+                    let (response, kind, evidence, can_replay) =
+                        inspect_supplier_quota(response, policy).await;
+                    let matched = *expected
+                        && content_length.is_none_or(|length| length == body.len() as u64);
+                    assert!(!evidence.exhausted);
+                    assert_eq!(can_replay, matched);
+                    if matched {
+                        assert!(matches!(
+                            kind,
+                            UpstreamFailureKind::RateLimitedUntil {
+                                exhausted: false,
+                                ..
+                            }
+                        ));
+                    } else {
+                        assert_eq!(kind, UpstreamFailureKind::Authentication);
+                    }
+                    assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
                 }
-                assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
             }
         }
-        // A syntactically complete prefix followed by transport failure is
-        // still incomplete response evidence and cannot authorize replay.
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        let chunks = vec![
-            Ok(Bytes::from(serde_json::to_vec(&rejection).unwrap())),
-            Err("body interrupted"),
-        ];
-        let response = UpstreamResponse::Prefetched {
-            status: StatusCode::FORBIDDEN,
-            headers,
-            version: http::Version::HTTP_2,
-            content_length: None,
-            stream: Box::pin(stream::iter(chunks.clone())),
-        };
-        let (response, kind, _) = classify_supplier_quota(response).await;
-        assert_eq!(kind, UpstreamFailureKind::Authentication);
-        assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
+
+        let valid = Bytes::from(serde_json::to_vec(&rejection).unwrap());
+        for (content_type, encoding, chunks, want_read) in [
+            // Syntactically complete prefixes are not evidence until EOF.
+            (
+                "application/json",
+                None,
+                vec![Ok(valid.clone()), Err("body interrupted")],
+                2,
+            ),
+            // On either limit the prefix and unread tail remain with the response.
+            (
+                "application/json",
+                None,
+                vec![
+                    Ok(valid.clone()),
+                    Ok(Bytes::from(vec![b' '; upstream_error::MAX_ERROR_BYTES])),
+                    Err("late reset"),
+                ],
+                2,
+            ),
+            (
+                "text/event-stream",
+                None,
+                vec![Ok(valid.clone()), Err("late reset")],
+                0,
+            ),
+            (
+                "application/json",
+                Some("gzip"),
+                vec![Ok(valid), Err("late reset")],
+                0,
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            if let Some(encoding) = encoding {
+                headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
+            }
+            let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = read.clone();
+            let response = UpstreamResponse::Prefetched {
+                status: StatusCode::FORBIDDEN,
+                headers,
+                version: http::Version::HTTP_2,
+                content_length: None,
+                stream: Box::pin(stream::iter(chunks.clone()).inspect(move |_| {
+                    observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+            };
+            let (response, kind, _, can_replay) = inspect_supplier_quota(
+                response,
+                ConcurrencyPolicy::Signed(plan.concurrency_refusal()),
+            )
+            .await;
+            assert!(!can_replay);
+            assert_eq!(kind, UpstreamFailureKind::Authentication);
+            assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), want_read);
+            assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
+        }
     }
 
     #[tokio::test]
@@ -1395,7 +1494,7 @@ mod direct_deepseek_proof_tests {
             serde_json::json!({"message":"Too many requests","type":"rate_limit_error","param":null,"code":null}),
         ] {
             assert!(direct_temporary_rejection(
-                &serde_json::to_vec(&serde_json::json!({"error":error})).unwrap(),
+                &serde_json::json!({"error":error}),
                 false
             ));
         }
@@ -1408,22 +1507,18 @@ mod direct_deepseek_proof_tests {
             serde_json::json!({"error":{"code":"rate_limit_exceeded"},"id":"accepted"}),
             serde_json::json!({"error":{"code":"rate_limit_exceeded"},"output":["partial"]}),
         ] {
-            assert!(!direct_temporary_rejection(
-                &serde_json::to_vec(&value).unwrap(),
-                false
-            ));
+            assert!(!direct_temporary_rejection(&value, false));
         }
-        assert!(!direct_temporary_rejection(
-            br#"{"error":{"code":"rate_limit_exceeded"},"error":{"code":"rate_limit_exceeded"}}"#,
-            false
-        ));
+        assert!(crate::api::sse::parse_unique_json(
+            br#"{"error":{"code":"rate_limit_exceeded"},"error":{"code":"rate_limit_exceeded"}}"#
+        ).is_err());
         for error in [
             serde_json::json!({"type":"ModelAccountTpmRateLimitExceeded"}),
             serde_json::json!({"type":"rate_limit_error","message":"Insufficient Balance"}),
             serde_json::json!({"type":"rate_limit_error","message":"request already accepted"}),
         ] {
             assert!(!direct_temporary_rejection(
-                &serde_json::to_vec(&serde_json::json!({"error":error})).unwrap(),
+                &serde_json::json!({"error":error}),
                 false
             ));
         }
