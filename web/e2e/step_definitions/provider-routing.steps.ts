@@ -120,8 +120,10 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   };
   assert.equal(scope(outputRate.url()), scope(overview.url()), 'rate and overview must use the same tenant, period and filters');
   assert.equal(await outputRate.finished(), null, 'the precise rate response body must finish before navigation');
+  await outputRate.json();
   await assertVisible(page.locator('.usage-metrics'));
   await assertNoCount(page.locator('.usage-metrics [role="status"]'));
+  await assertNoCount(page.locator('#usage-panel-overview .notice.warning[role="status"]'));
   await assertNoCount(page.locator('.notice.error'));
 
   await openAppRoute(page, 'operator', 'requests');
