@@ -527,8 +527,9 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                     _ => None,
                 };
                 let postgres_error = match &error {
-                    sqlx::Error::Database(database_error) => database_error
-                        .try_downcast_ref::<sqlx::postgres::PgDatabaseError>(),
+                    sqlx::Error::Database(database_error) => {
+                        database_error.try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                    }
                     sqlx::Error::Migrate(migration_error) => {
                         let mut source = std::error::Error::source(migration_error.as_ref());
                         let mut postgres_error = None;
@@ -550,7 +551,9 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                         sqlstate = database_error.code().as_deref().unwrap_or("unknown"),
                         constraint = database_error.constraint().unwrap_or(""),
                         table = database_error.table().unwrap_or(""),
-                        column = postgres_error.and_then(|error| error.column()).unwrap_or(""),
+                        column = postgres_error
+                            .and_then(|error| error.column())
+                            .unwrap_or(""),
                         "database migration failed"
                     );
                 } else {
