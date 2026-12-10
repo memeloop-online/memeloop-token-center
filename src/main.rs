@@ -504,10 +504,63 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             )
             .await
             .map_err(|_| "database_connect_failed")?;
-            database
+            if let Err(error) = database
                 .migrate_with_started_column_wait(wait_for_started_column)
                 .await
-                .map_err(|_| "database_migration_failed")?;
+            {
+                let database_error = match &error {
+                    sqlx::Error::Database(database_error) => Some(database_error.as_ref()),
+                    sqlx::Error::Migrate(migration_error) => {
+                        let mut source = std::error::Error::source(migration_error.as_ref());
+                        let mut database_error = None;
+                        while let Some(cause) = source {
+                            if let Some(error) =
+                                cause.downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                            {
+                                database_error = Some(error as &dyn sqlx::error::DatabaseError);
+                                break;
+                            }
+                            source = cause.source();
+                        }
+                        database_error
+                    }
+                    _ => None,
+                };
+                let postgres_error = match &error {
+                    sqlx::Error::Database(database_error) => {
+                        database_error.try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                    }
+                    sqlx::Error::Migrate(migration_error) => {
+                        let mut source = std::error::Error::source(migration_error.as_ref());
+                        let mut postgres_error = None;
+                        while let Some(cause) = source {
+                            if let Some(error) =
+                                cause.downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                            {
+                                postgres_error = Some(error);
+                                break;
+                            }
+                            source = cause.source();
+                        }
+                        postgres_error
+                    }
+                    _ => None,
+                };
+                if let Some(database_error) = database_error {
+                    error!(
+                        sqlstate = database_error.code().as_deref().unwrap_or("unknown"),
+                        constraint = database_error.constraint().unwrap_or(""),
+                        table = database_error.table().unwrap_or(""),
+                        column = postgres_error
+                            .and_then(|error| error.column())
+                            .unwrap_or(""),
+                        "database migration failed"
+                    );
+                } else {
+                    error!("database migration failed outside a database response");
+                }
+                return Err("database_migration_failed");
+            }
             if retire_legacy_started_publishers {
                 database
                     .retire_legacy_started_publishers()
