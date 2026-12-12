@@ -3,8 +3,25 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{
     accept_async, connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
+    tungstenite::{Message, client::IntoClientRequest, handshake::server},
 };
+
+struct CheckAccount;
+
+impl server::Callback for CheckAccount {
+    fn on_request(
+        self,
+        request: &server::Request,
+        response: server::Response,
+    ) -> Result<server::Response, server::ErrorResponse> {
+        assert_eq!(request.headers()["chatgpt-account-id"], "account-123");
+        assert_eq!(
+            request.headers()[header::AUTHORIZATION],
+            "Bearer upstream-access-secret"
+        );
+        Ok(response)
+    }
+}
 
 #[tokio::test]
 async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn() {
@@ -16,19 +33,9 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
     let upstream_model = fixture.upstream_model.clone();
     let peer = tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
-        let mut socket = tokio_tungstenite::accept_hdr_async(
-            stream,
-            |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-                assert_eq!(request.headers()["chatgpt-account-id"], "account-123");
-                assert_eq!(
-                    request.headers()[header::AUTHORIZATION],
-                    "Bearer upstream-access-secret"
-                );
-                Ok(response)
-            },
-        )
-        .await
-        .unwrap();
+        let mut socket = tokio_tungstenite::accept_hdr_async(stream, CheckAccount)
+            .await
+            .unwrap();
         for index in 0..2 {
             let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
             let request: Value = serde_json::from_str(&frame).unwrap();
