@@ -1487,21 +1487,28 @@ impl Context {
                 gaps,
             },
         };
-        for node in &nodes {
+        const PAGE_SIZE: usize = 64;
+        for page in nodes.chunks(PAGE_SIZE) {
             self.runtime
-                .block_on(self.archive.put_semantic_prefix_node(
-                    &manifest,
-                    &super::SemanticNode {
-                        node_hash: node.node_hash.clone(),
-                        parent_hash: node.parent_hash.clone(),
-                        atom_hash: node.atom_hash.clone(),
-                        depth: node.depth as u64,
+                .block_on(futures_util::future::try_join_all(page.iter().map(
+                    |node| async {
+                        self.archive
+                            .put_semantic_prefix_node(
+                                &manifest,
+                                &super::SemanticNode {
+                                    node_hash: node.node_hash.clone(),
+                                    parent_hash: node.parent_hash.clone(),
+                                    atom_hash: node.atom_hash.clone(),
+                                    depth: node.depth as u64,
+                                },
+                            )
+                            .await
                     },
-                ))?;
+                )))?;
         }
-        for start in (0..atoms.len()).step_by(64) {
+        for start in (0..atoms.len()).step_by(PAGE_SIZE) {
             let mut instances = Vec::new();
-            for ordinal in start..(start + 64).min(atoms.len()) {
+            for ordinal in start..(start + PAGE_SIZE).min(atoms.len()) {
                 let atom = &atoms[ordinal];
                 let node = &nodes[ordinal];
                 let reference: ConversationBodyReference =
