@@ -273,8 +273,10 @@ pub(super) async fn send_proxy_route(
         };
         if !response.status().is_success() {
             return Ok(ProxyRouteResponse {
+                rejection_quota: None,
                 admission_authority: None,
                 preoutput_quota: None,
+                preoutput_replay_proven: false,
                 codex_transient_bad_request,
                 egress_selection,
                 response,
@@ -283,6 +285,10 @@ pub(super) async fn send_proxy_route(
                 sse_framing_limits: transport_policy.sse_framing_limits,
             });
         }
+        // A synthesized Content-Type may split an upstream chunk during
+        // admission. Only the original declared SSE boundary proves no
+        // conflicting event was already buffered with the rejection.
+        let declared_event_stream = codex_transport::is_event_stream(&response);
         let content_type_class = codex_transport::content_type_class(&response);
         let http_version = codex_transport::http_version_class(&response);
         match codex_transport::admit_event_stream_response(
@@ -292,19 +298,25 @@ pub(super) async fn send_proxy_route(
         .await
         {
             Ok(response) => {
-                let (response, preoutput_quota) = if route.inspect_stream_rejection {
-                    super::classify_stream_quota(
-                        response,
-                        transport_policy.sse_framing_limits,
-                        &state.proxy_memory_budget,
-                    )
-                    .await
-                } else {
-                    (response, None)
-                };
+                // Only the existing candidate inspection path may await a
+                // body event. A single route must deliver declared SSE headers
+                // before the downstream starts polling its body.
+                let (response, preoutput_quota, preoutput_replay_proven) =
+                    if route.inspect_stream_rejection {
+                        quota::classify_stream_quota_with_replay(
+                            response,
+                            transport_policy.sse_framing_limits,
+                            &state.proxy_memory_budget,
+                        )
+                        .await
+                    } else {
+                        (response, None, false)
+                    };
                 return Ok(ProxyRouteResponse {
+                    rejection_quota: None,
                     admission_authority: None,
                     preoutput_quota,
+                    preoutput_replay_proven: declared_event_stream && preoutput_replay_proven,
                     codex_transient_bad_request: false,
                     egress_selection,
                     response,
@@ -403,9 +415,11 @@ async fn send_codex_attempt(
     let mut transport_route = route.route.clone();
     transport_route.credential = selection.credential.clone();
     let client_snapshot = CandidatePreparationFailure::TransportSnapshot.map_result(
-        state
-            .codex_clients
-            .transport_snapshot_with_diagnostics(&transport_route, selection.generation),
+        state.codex_clients.transport_snapshot_for_protocol(
+            &transport_route,
+            selection.generation,
+            crate::api::responses_ws::current().is_some(),
+        ),
         &route.route,
         context,
     )?;
@@ -554,9 +568,11 @@ async fn send_codex_attempt_once(
     );
     let mut egress = None;
     let upstream_result = send_until_request_deadline(deadline.request, async {
-        async {
-            let mut request = request?;
+        let mut request = request.map_err(|_| ProxySendError::CandidateUnavailable)?;
+        let websocket = crate::api::responses_ws::current();
+        if websocket.is_none() {
             body_consumption.attach(&mut request);
+        }
             egress = egress::AttemptRecorder::begin(
                 state,
                 &route.route,
@@ -569,46 +585,48 @@ async fn send_codex_attempt_once(
             IndependentProbeTarget::dispatched(&route.route);
             let account_bearer = super::oauth_rejection::uses_account_bearer(request.headers(), &route.route.credential);
             let send_observation = proxy_diagnostics::UpstreamSend::start(proxy_diagnostics::Context::for_request(context.request_id), context.outbound_attempt, transport_identity.connect_attempt);
-            let response = client.execute(request).await?;
+            let response = if let Some(turn) = websocket {
+                turn.execute(&client, request, &route.route, transport_identity.client_instance_id, session_id, &route.forwarded_body)
+                    .await.map_err(|code| if turn.send_failure(code) {
+                        ProxySendError::AmbiguousResponse(code)
+                    } else {
+                        ProxySendError::CandidateUnavailable
+                    })?
+            } else {
+                client.execute(request).await.map_err(|error| {
+                    http2_evidence.observe_error(&error, true);
+                    tracing::warn!(
+                        %request_id,
+                        upstream_account_id = %route.route.account_id,
+                        configured_outbound_proxy = matches!(egress_path, CodexEgressPath::AccountProxy),
+                        transport_revision = route.route.transport_revision,
+                        credential_generation = route.route.credential_generation,
+                        candidate_rank = context.candidate_rank,
+                        outbound_attempt = context.outbound_attempt,
+                        connect_attempt = transport_identity.connect_attempt,
+                        client_instance_id = %transport_identity.client_instance_id,
+                        client_cache_hit = transport_identity.cache_hit,
+                        selected_proxy_matches_client_key = transport_identity.selected_proxy_matches_client_key,
+                        proxy_member_index = ?transport_identity.proxy_member_index,
+                        selection_epoch = transport_identity.selection_epoch,
+                        group_selection_version = ?transport_identity.group_selection_version,
+                        request_local_selection = transport_identity.request_local_selection,
+                        transport_cause = codex_transport_cause(&error),
+                        request_body_polls = body_consumption.polls(),
+                        request_body_consumed_bytes = body_consumption.bytes(),
+                        body_consumption_scope = "transport_body_poll_not_wire_commit",
+                        wire_delivery_state = "unknown",
+                        send_elapsed_ms = upstream_started.elapsed().as_millis(),
+                        stage = "codex_transport_send_failure",
+                        "Codex outbound transport send failed"
+                    );
+                    classify_codex_send_error(error, body_consumption.polls(), body_consumption.bytes())
+                })?
+            };
             send_observation.headers_available(response.status().as_u16());
             super::oauth_rejection::observe(state, route.route.account_id, route.route.credential_generation, response.status(), account_bearer).await;
             IndependentProbeTarget::response(response.status());
-            Ok::<_, reqwest::Error>(response)
-        }
-        .await
-        .map_err(|error| {
-            http2_evidence.observe_error(&error, true);
-            tracing::warn!(
-                %request_id,
-                upstream_account_id = %route.route.account_id,
-                configured_outbound_proxy = matches!(egress_path, CodexEgressPath::AccountProxy),
-                transport_revision = route.route.transport_revision,
-                credential_generation = route.route.credential_generation,
-                candidate_rank = context.candidate_rank,
-                outbound_attempt = context.outbound_attempt,
-                connect_attempt = transport_identity.connect_attempt,
-                client_instance_id = %transport_identity.client_instance_id,
-                client_cache_hit = transport_identity.cache_hit,
-                selected_proxy_matches_client_key = transport_identity.selected_proxy_matches_client_key,
-                proxy_member_index = ?transport_identity.proxy_member_index,
-                selection_epoch = transport_identity.selection_epoch,
-                group_selection_version = ?transport_identity.group_selection_version,
-                request_local_selection = transport_identity.request_local_selection,
-                transport_cause = codex_transport_cause(&error),
-                request_body_polls = body_consumption.polls(),
-                request_body_consumed_bytes = body_consumption.bytes(),
-                body_consumption_scope = "transport_body_poll_not_wire_commit",
-                wire_delivery_state = "unknown",
-                send_elapsed_ms = upstream_started.elapsed().as_millis(),
-                stage = "codex_transport_send_failure",
-                "Codex outbound transport send failed"
-            );
-            classify_codex_send_error(
-                error,
-                body_consumption.polls(),
-                body_consumption.bytes(),
-            )
-        })
+            Ok(response)
     })
     .await;
     record_codex_send_attempt_failure(&state.metrics, egress_path, &upstream_result);

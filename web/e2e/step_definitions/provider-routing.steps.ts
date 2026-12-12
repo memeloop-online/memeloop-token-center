@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Given, Then, When } from '@cucumber/cucumber';
-import type { Locator, Page, Request } from 'playwright';
+import type { Locator, Page, Request, Response } from 'playwright';
 import type { RequestListResponse } from '../../src/types.js';
 import { baseURL, eventually, model, requestJson, runtime, tenant } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
@@ -12,31 +12,57 @@ import { openIndividualAuthorization } from './form-disclosure.support.js';
 import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, connectOperator, credentialGroupObservations, groupedModel, metric, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, uuidPattern } from './dogfood.support.js';
 When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示产品接入方式', async function (this: DogfoodWorld) {
   const page = this.requirePage();
+  await connectOperator(this, 'dark');
+  // Let Chromium send the original request so its own Fetch Metadata reaches
+  // the real session guard. APIRequestContext forwarding cannot supply it.
+  const providerTypesResponse = page.waitForResponse(response =>
+    response.url() === new URL('/internal/v1/provider-types', runtime.oidc!.origin).toString()
+    && response.request().method() === 'GET'
+    && response.request().frame() === page.mainFrame());
+  await page.evaluate(`fetch('/internal/v1/provider-types', {
+    credentials: 'same-origin', cache: 'no-store', redirect: 'error'
+  }).then(response => response.arrayBuffer()).then(() => undefined)`);
+  const response = await providerTypesResponse;
+  const originalRequest = response.request();
+  const originalHeaders = await originalRequest.allHeaders();
+  assert.equal(new URL(originalRequest.frame().url()).origin, runtime.oidc!.origin);
+  assert.equal(originalRequest.resourceType(), 'fetch');
+  assert.equal(originalHeaders.authorization, undefined);
+  assert.ok(originalHeaders.cookie, 'authenticated browser request must carry its session cookie');
+  assert.equal(response.status(), 200, 'native authenticated provider-types response must succeed');
+  const providerTypes: unknown = await response.json();
+  assert.ok(Array.isArray(providerTypes), 'provider-types success DTO must be an array');
+  providerTypes.push({
+    id: 'browser-dual-method',
+    display_name: 'Browser dual method',
+    protocols: ['openai'],
+    modalities: ['text'],
+    config_schema: { type: 'object', additionalProperties: false, properties: {} },
+    credential_schema: {
+      oneOf: [
+        { title: 'API key', type: 'object', properties: { type: { const: 'api_key' }, value: { type: 'string' } } },
+        { title: 'OAuth', type: 'object', properties: { type: { const: 'oauth' }, access_token: { type: 'string' } } },
+      ],
+    },
+    oauth_adapter: {
+      api_version: 'oauth-adapter-v1',
+      flow_kind: 'openai_device',
+      login_url: 'https://authorization.example.test/start',
+      poll_url: 'https://authorization.example.test/poll',
+      refresh_url: 'https://authorization.example.test/refresh',
+    },
+    source: 'browser-contract',
+  });
   await page.route('**/internal/v1/provider-types', async (route) => {
-    const response = await route.fetch();
-    const providerTypes = await response.json() as Array<Record<string, unknown>>;
-    providerTypes.push({
-      id: 'browser-dual-method',
-      display_name: 'Browser dual method',
-      protocols: ['openai'],
-      modalities: ['text'],
-      config_schema: { type: 'object', additionalProperties: false, properties: {} },
-      credential_schema: {
-        oneOf: [
-          { title: 'API key', type: 'object', properties: { type: { const: 'api_key' }, value: { type: 'string' } } },
-          { title: 'OAuth', type: 'object', properties: { type: { const: 'oauth' }, access_token: { type: 'string' } } },
-        ],
-      },
-      oauth_adapter: {
-        api_version: 'oauth-adapter-v1',
-        flow_kind: 'openai_device',
-        login_url: 'https://authorization.example.test/start',
-        poll_url: 'https://authorization.example.test/poll',
-        refresh_url: 'https://authorization.example.test/refresh',
-      },
-      source: 'browser-contract',
-    });
-    await route.fulfill({ response, json: providerTypes });
+    const request = route.request();
+    const headers = await request.allHeaders();
+    assert.equal(new URL(request.url()).origin, runtime.oidc!.origin);
+    assert.equal(new URL(request.frame().url()).origin, runtime.oidc!.origin);
+    assert.equal(request.method(), 'GET');
+    assert.equal(request.resourceType(), 'fetch');
+    assert.equal(headers.authorization, undefined);
+    assert.ok(headers.cookie, 'enhanced provider-types request must retain its session cookie');
+    await route.fulfill({ status: 200, json: providerTypes });
   });
   await page.route('**/internal/v1/oauth/codex/start', async (route) => {
     assert.equal(route.request().method(), 'POST');
@@ -55,7 +81,6 @@ When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示�
     assert.deepEqual(route.request().postDataJSON(), { session_token: 'browser-codex-session' });
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 'pending' }) });
   });
-  await connectOperator(this, 'dark');
 });
 Then('控制台提供有效 favicon', async function (this: DogfoodWorld) {
   const page = this.requirePage();
@@ -71,10 +96,34 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   const page = this.requirePage();
   const seed = runtime.requireSeed();
 
-  const usageResponse = page.waitForResponse((response) => response.url().includes('/internal/v1/usage-analysis?')
-    && new URL(response.url()).searchParams.get('projection') === 'overview');
+  const usageOrigin = new URL(page.url()).origin;
+  const isUsageProjection = (response: Response, projection: string) => {
+    const url = new URL(response.url());
+    return url.origin === usageOrigin && url.pathname === '/internal/v1/usage-analysis'
+      && response.request().method() === 'GET' && url.searchParams.get('projection') === projection;
+  };
+  const usageResponse = page.waitForResponse(response => isUsageProjection(response, 'overview'));
+  // The overview starts its precise rate read only after becoming usable.
+  // Finish both real reads before this scenario leaves Usage for Requests.
+  const outputRateResponse = page.waitForResponse(response => isUsageProjection(response, 'output_rate'));
   await openAppRoute(page, 'operator', 'usage');
-  await assertUsageTotalTokens(page, await usageResponse);
+  const overview = await usageResponse;
+  assert.equal(overview.status(), 200);
+  await assertUsageTotalTokens(page, overview);
+  const outputRate = await outputRateResponse;
+  assert.equal(outputRate.status(), 200);
+  const scope = (url: string) => {
+    const params = new URL(url).searchParams;
+    params.delete('projection');
+    params.sort();
+    return params.toString();
+  };
+  assert.equal(scope(outputRate.url()), scope(overview.url()), 'rate and overview must use the same tenant, period and filters');
+  assert.equal(await outputRate.finished(), null, 'the precise rate response body must finish before navigation');
+  await outputRate.json();
+  await assertVisible(page.locator('.usage-metrics'));
+  await assertNoCount(page.locator('.usage-metrics [role="status"]'));
+  await assertNoCount(page.locator('#usage-panel-overview .notice.warning[role="status"]'));
   await assertNoCount(page.locator('.notice.error'));
 
   await openAppRoute(page, 'operator', 'requests');
@@ -184,7 +233,7 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   const clearedResponse = page.waitForResponse((response) => {
     const request = response.request();
     const url = new URL(response.url());
-    return url.origin === baseURL.origin && url.pathname === '/internal/v1/requests/query'
+    return url.origin === (runtime.oidc?.origin ?? baseURL.origin) && url.pathname === '/internal/v1/requests/query'
       && request.method() === 'POST' && request.postDataJSON()?.tenant_external_id === tenant
       && request.postDataJSON()?.ast?.conditions?.length === 0;
   });
@@ -217,11 +266,13 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   const page = this.requirePage();
   const seed = runtime.requireSeed();
   const bulkQuotaReads = new Set<Promise<void>>();
-  const quotaPaths = [seed.upstreamId, seed.otherUpstreamId].map(id => `/internal/v1/upstreams/${id}/quota`);
+  const accountIds = [seed.upstreamId, seed.otherUpstreamId];
+  if (runtime.oidcOAuthAccount) accountIds.push(runtime.oidcOAuthAccount.id);
+  const quotaPaths = accountIds.map(id => `/internal/v1/upstreams/${id}/quota`);
   const startedQuotaReads = new Map(quotaPaths.map(path => [path, 0]));
   const trackBulkQuotaRead = (request: Request) => {
     const url = new URL(request.url());
-    if (request.method() !== 'GET' || url.origin !== baseURL.origin || !startedQuotaReads.has(url.pathname)
+    if (request.method() !== 'GET' || url.origin !== (runtime.oidc?.origin ?? baseURL.origin) || !startedQuotaReads.has(url.pathname)
       || url.searchParams.get('tenant_external_id') !== tenant
       || url.searchParams.get('fresh') !== 'true' || url.searchParams.get('trigger') !== 'bulk') return;
     startedQuotaReads.set(url.pathname, startedQuotaReads.get(url.pathname)! + 1);
@@ -278,7 +329,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
     const menu = page.locator('.app-mobile-menu');
     if (await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
   }
-  const proxyGroupsLink = page.locator('.app-navigation a[href="/operator?view=proxy-groups"]');
+  const proxyGroupsLink = page.locator('.app-navigation a[href="/proxy-groups"]');
   const firstQuotaCount = await firstQuotaBatch();
   await proxyGroupsLink.click();
   assertQuotaBatchClosed(firstQuotaCount);
@@ -287,14 +338,14 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await assertVisible(proxyGroupDenial);
   await assertExactText(proxyGroupDenial, '你没有管理代理组的权限，请联系管理员开通。');
   assert.equal(await proxyGroupsLink.getAttribute('aria-current'), 'page');
-  assert.equal(new URL(page.url()).searchParams.get('view'), 'proxy-groups');
+  assert.equal(new URL(page.url()).pathname, '/proxy-groups');
   await assertNoCount(proxyGroups.getByRole('button', { name: '新建代理组', exact: true }));
   await assertNoCount(proxyGroups.locator('form'));
   assert.deepEqual(groupListRequests, []);
   const returnedQuotaBatch = expectQuotaBatch(quotaPaths);
   await proxyGroups.getByRole('button', { name: '返回上游账号', exact: true }).click();
   await assertVisible(page.locator('.provider-list'));
-  assert.equal(new URL(page.url()).searchParams.get('view'), 'providers');
+  assert.equal(new URL(page.url()).pathname, '/providers');
   await returnedQuotaBatch();
   const onboarding = page.locator('.create-journey');
   await onboarding.locator('[data-workspace-toggle]').click();
@@ -341,7 +392,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
       && url.pathname === `/internal/v1/upstreams/${seed.upstreamId}`;
   });
   await providerWorkspace.getByRole('button', { name: '危险操作', exact: true }).click();
-  const disabledQuotaBatch = expectQuotaBatch([quotaPaths[1]]);
+  const disabledQuotaBatch = expectQuotaBatch(quotaPaths.filter(path => path !== quotaPaths[0]));
   await providerWorkspace.getByRole('button', { name: '停用', exact: true }).click();
   assert.equal((await disabledProvider).status(), 200);
   await assertContains(providerWorkspace, '已停用');
@@ -374,7 +425,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
     (async () => {
       await assertVisible(leaveAuthorization);
       await assertExactText(leaveAuthorization.locator('p'), '离开授权页？授权可能尚未完成。已提交的请求会继续处理，结果可能仍未确认。返回后先检查账号状态。结果未确认时，先不要再提交一次。');
-      assert.equal(new URL(page.url()).searchParams.get('view'), 'providers');
+      assert.equal(new URL(page.url()).pathname, '/providers');
       await leaveAuthorization.getByRole('button', { name: '确认继续', exact: true }).click();
     })(),
   ]);
@@ -569,8 +620,7 @@ When('管理员用键盘创建提供商组和路由组', { timeout: 120_000 }, a
       });
       return;
     }
-    const response = await route.fetch();
-    await route.fulfill({ response });
+    await route.continue();
   });
 
   const existingRoute = page.locator('tbody tr').filter({ hasText: model });

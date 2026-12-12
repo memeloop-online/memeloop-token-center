@@ -156,6 +156,7 @@ roles:
 
 config:
   terminalProjectionEnabled: false
+  deferredRequestEvents: "off"
   # Keep the sum across replicas below the PostgreSQL/PgBouncer connection budget.
   databaseMaxConnections: 4
   databaseAuxPoolMaxConnections: 2

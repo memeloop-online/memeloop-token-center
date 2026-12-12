@@ -450,7 +450,7 @@ pub(super) async fn export_batch(
     export_batch_scoped(database, lease_database, client, page_size, None).await
 }
 
-async fn export_batch_scoped(
+pub(super) async fn export_batch_scoped(
     database: &Database,
     lease_database: &Database,
     client: &ClickHouse,

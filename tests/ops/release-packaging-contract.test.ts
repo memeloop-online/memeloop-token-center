@@ -6,7 +6,7 @@ import { parse } from 'yaml';
 import { contains, occurrences, read, repository, run } from './contract-helpers.ts';
 
 type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, unknown> };
-type WorkflowJob = { if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
+type WorkflowJob = { outputs?: Record<string, string>; if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
 type Workflow = {
   on?: Record<string, unknown>;
   concurrency?: { group?: string; 'cancel-in-progress'?: boolean | string };
@@ -146,6 +146,7 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(!read('src/plugin_runtime_companions.rs').includes('/usr/local/bin/cosign'));
   assert.ok(!read('Dockerfile.release').includes('npm run build'));
   assert.equal(memoryBinary?.needs, undefined);
+  assert.deepEqual(memoryBinary?.outputs, { memory: '${{ steps.memory-scope.outputs.memory }}' });
   const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
   assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
   assert.equal(memoryDockerBuild?.if, "steps.memory-scope.outputs.memory == 'true'");
@@ -158,11 +159,11 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(web?.needs?.includes('changes'));
   assert.ok(rust?.needs?.includes('changes'));
   assert.ok(migration?.needs?.includes('changes'));
-  assert.equal(releaseInputAssembly?.if, "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.memory == 'true'");
+  assert.equal(releaseInputAssembly?.if, "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.memory-binary.outputs.memory == 'true'");
   const releaseInputAssemblyNeeds = Array.isArray(releaseInputAssembly?.needs)
     ? releaseInputAssembly.needs
     : releaseInputAssembly?.needs === undefined ? [] : [releaseInputAssembly.needs];
-  assert.deepEqual(new Set(releaseInputAssemblyNeeds), new Set(['changes', 'memory-binary']));
+  assert.deepEqual(new Set(releaseInputAssemblyNeeds), new Set(['memory-binary']));
   const assemblyDownload = releaseInputAssembly?.steps?.find((step) => step.uses?.startsWith('actions/download-artifact@'));
   assert.equal(assemblyDownload?.with?.name, 'memory-binary-${{ github.sha }}');
   assert.equal(assemblyDownload?.with?.path, '${{ runner.temp }}/release-service-input');

@@ -571,6 +571,12 @@ impl ArchiveStore {
         Ok(Some(existing))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn remove_raw_body_for_test(&self, object: &CasArchiveObject) {
+        let (store, path) = self.resolve(&object.object_locator).unwrap();
+        store.delete(&path).await.unwrap();
+    }
+
     pub async fn raw_capture_reference(
         &self,
         tenant: Uuid,

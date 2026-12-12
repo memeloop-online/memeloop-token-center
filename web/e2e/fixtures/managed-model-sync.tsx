@@ -1,3 +1,4 @@
+import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { I18nProvider } from '../../src/i18n';
@@ -5,6 +6,7 @@ import { MtcFluentProvider } from '../../src/design-system';
 import { ManagedModelSync } from '../../src/operator/ManagedModelSync';
 import { ProviderModelCatalog } from '../../src/operator/ProviderModelCatalog';
 import { Operator } from '../../src/operator/Operator';
+import { AppBootstrap } from '../../src/app/AppBootstrap';
 import { appHref, type OperatorRouteKey } from '../../src/app/routes';
 import type { CatalogRouteAction } from '../../src/operator/managedModelSync';
 import { storeCatalogRouteAction } from '../../src/operator/routePrefill';
@@ -42,11 +44,12 @@ function Fixture() {
 
 function FullProvidersFixture() {
   const [route, setRoute] = useState<OperatorRouteKey>('providers');
-  return <I18nProvider><MtcFluentProvider><Operator embedded route={route} onRouteChange={next => {
+  return <I18nProvider><MtcFluentProvider><AppBootstrap><Operator embedded route={route} onRouteChange={next => {
     if (next.startsWith('plugin--')) return;
     setRoute(next as OperatorRouteKey);
     window.history.pushState({}, '', appHref('operator', next));
-  }} /></MtcFluentProvider></I18nProvider>;
+  }} /></AppBootstrap></MtcFluentProvider></I18nProvider>;
 }
 
+activateOperatorFixtureSession('fixture-token');
 createRoot(document.getElementById('root')!).render(new URLSearchParams(window.location.search).has('full-page') ? <FullProvidersFixture /> : <Fixture />);

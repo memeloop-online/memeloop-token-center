@@ -1,0 +1,16 @@
+export const operatorRouteKeys = [
+  'overview',
+  'requests',
+  'sessions',
+  'usage',
+  'generations',
+  'providers',
+  'proxy-groups',
+  'routes',
+  'pricing',
+  'tenants',
+  'credentials',
+  'service-credentials',
+  'plugins',
+  'system-settings',
+] as const;

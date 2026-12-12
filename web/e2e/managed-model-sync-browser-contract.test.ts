@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium, type Page } from 'playwright';
 import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
 import type { ManagedModelSyncResponse } from '../src/types.js';
 import { quotaBatchFixtureResponse } from './support/quota-batch.js';
 
@@ -518,7 +519,6 @@ async function stubProvidersPage(page: Page, options: { denySync?: boolean; deny
   const posts: URL[] = [];
   const unexpectedWrites: string[] = [];
   await page.addInitScript(() => {
-    localStorage.setItem('mtc.operator.service-credential.v1', 'fixture-token');
     localStorage.setItem('mtc.operator.tenant.v1', 'fixture-b');
   });
   await page.route('**/internal/v1/**', async route => {
@@ -536,7 +536,7 @@ async function stubProvidersPage(page: Page, options: { denySync?: boolean; deny
       return route.fulfill({ status: 403, json: { error: { message: 'write denied' } } });
     }
     reads.push(url);
-    if (path === '/internal/v1/tenants') return route.fulfill({ json: [
+    if (path === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [
       { external_id: 'fixture-a', name: 'Tenant A' }, { external_id: 'fixture-b', name: 'Tenant B' },
     ] });
     if (path === '/internal/v1/provider-types') return route.fulfill({ json: [{
@@ -600,7 +600,7 @@ test('full ProvidersPage review buttons open account details and the real pricin
       page.waitForResponse(response => new URL(response.url()).pathname === '/internal/v1/model-prices/usage-summary'),
       account.getByRole('button', { name: '检查模型价格', exact: true }).click(),
     ]);
-    await page.waitForURL('**/operator?view=pricing');
+    await page.waitForURL(value => value.pathname === '/pricing' && value.search === '');
     await page.locator('#operator-panel-pricing .pricing-page').waitFor();
     await page.getByText('0 个已使用模型', { exact: true }).waitFor();
     assert.equal(await page.locator('.tenant-picker select').inputValue(), 'fixture-b');
@@ -609,7 +609,8 @@ test('full ProvidersPage review buttons open account details and the real pricin
     assert.ok(usage.length > 0);
     assert.ok(usage.every(value => value.searchParams.get('tenant_external_id') === 'fixture-b'));
     assert.ok(reads.some(value => value.pathname === '/internal/v1/model-prices'));
-    assert.equal(new URL(page.url()).searchParams.toString(), 'view=pricing', 'review uses the existing route without unsupported filters');
+    assert.equal(new URL(page.url()).pathname, '/pricing', 'review uses the canonical operator pricing route');
+    assert.equal(new URL(page.url()).search, '', 'review adds no unsupported filters');
     assert.equal(await page.evaluate(() => sessionStorage.getItem('mtc-route-draft-prefill-v1')), 'existing-draft');
     assert.equal(posts.length, 2, 'review actions never post another sync');
     assert.ok(posts.every(value => value.searchParams.get('tenant_external_id') === 'fixture-b'));
@@ -636,7 +637,7 @@ test('full ProvidersPage read denial uses existing catalog and pricing error sta
     assert.equal(await detail.count(), 0);
     assert.equal(await account.locator('[data-manage-account-trigger]').evaluate(element => element === document.activeElement), true);
     await account.getByRole('button', { name: '检查模型价格', exact: true }).click();
-    await page.waitForURL('**/operator?view=pricing');
+    await page.waitForURL(value => value.pathname === '/pricing' && value.search === '');
     await page.getByRole('alert').filter({ hasText: '部分计费数据不可用，请重试。' }).waitFor();
     await page.locator('.pricing-table-caption').filter({ hasText: '价格目录未完整加载' }).waitFor();
     assert.equal(reads.filter(value => value.pathname === '/internal/v1/model-prices').length, 1, '403 read denial is not retried');

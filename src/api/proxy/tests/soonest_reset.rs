@@ -304,15 +304,109 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
     assert!(preferred.received_requests().await.unwrap().is_empty());
     pool.close().await;
     fixture.state.group_routing = saved_snapshot;
-    let response = send_resilient_chat(&fixture, None, false).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-    assert_eq!(
-        preferred.received_requests().await.unwrap().len(),
-        1,
-        "native weighted/rendezvous selection must not overwrite the guest order"
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    // Capture only the first real ingress request. Do not give it a session
+    // binding or a different deadline; both would change what this tests.
+    #[derive(Clone, Default)]
+    struct RoutingEvidence(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for RoutingEvidence {
+        fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(input);
+            Ok(input.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let evidence = RoutingEvidence::default();
+    let sink = evidence.clone();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .json()
+            .with_ansi(false)
+            .without_time()
+            .with_current_span(false)
+            .with_span_list(false)
+            .with_writer(move || sink.clone())
+            .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                metadata.target().ends_with("::group_routing")
+                    || metadata.target().ends_with("::plugin_execution")
+            })),
     );
-    assert!(native.received_requests().await.unwrap().is_empty());
+    let (request_id, status, body_complete) = async {
+        let response = send_resilient_chat(&fixture, None, false).await;
+        let id = response
+            .headers()
+            .get("x-mtc-request-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| Uuid::parse_str(value).ok());
+        let status = response.status();
+        let body_complete = to_bytes(response.into_body(), 1024 * 1024).await.is_ok();
+        (id, status, body_complete)
+    }
+    .with_subscriber(subscriber)
+    .await;
+    let rid = request_id.map(|id| id.to_string());
+    let preferred_count = preferred.received_requests().await.unwrap().len();
+    let native_count = native.received_requests().await.unwrap().len();
+    let mut phases = Vec::new();
+    for line in evidence.0.lock().unwrap().split(|byte| *byte == b'\n') {
+        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let fields = &row["fields"];
+        let stage = fields["stage"].as_str();
+        // The guest event has no RID of its own; the scoped future is the
+        // correlation boundary, and unrelated plugin event types are excluded.
+        let guest = fields["event"] == "plugin_execution_observed"
+            && fields["phase"] == "group_routing_plan";
+        if guest
+            || (fields["request_id"].as_str() == rid.as_deref()
+                && rid.is_some()
+                && matches!(
+                    stage,
+                    Some(
+                        "group_routing_candidate_snapshot"
+                            | "group_routing_transient_snapshot"
+                            | "group_routing_quota_snapshot"
+                            | "group_allocation_read"
+                            | "group_allocation_commit"
+                            | "group_routing_plan"
+                            | "group_routing_quota_fallback"
+                            | "group_routing_native_fallback"
+                    )
+                ))
+        {
+            phases.push(json!({
+                "stage": stage.or_else(|| guest.then_some("guest_plan")),
+                "outcome": fields["outcome"], "reason": fields["reason"],
+                "error_category": fields["error_category"],
+                "ms": fields.get("duration_ms").or_else(|| fields.get("elapsed_ms")),
+            }));
+        }
+    }
+    let first_http = json!({
+        "request_id": rid, "status":status.as_u16(), "body_complete":body_complete,
+        "preferred_calls":preferred_count, "native_calls":native_count, "phases":phases,
+    });
+    assert_eq!(status, StatusCode::OK, "{first_http}");
+    assert!(body_complete, "{first_http}");
+    assert_eq!(
+        preferred_count, 1,
+        "native weighted/rendezvous selection must not overwrite the guest order; {first_http}"
+    );
+    assert_eq!(native_count, 0, "{first_http}");
+    assert!(
+        phases
+            .iter()
+            .any(|phase| phase["stage"] == "group_routing_plan")
+            && phases
+                .iter()
+                .any(|phase| { phase["stage"] == "guest_plan" && phase["outcome"] == "returned" }),
+        "the selected route must have same-request plan and guest return evidence; {first_http}"
+    );
     // Expired evidence must not keep a previous preference alive or trigger
     // on-request quota refresh: the otherwise healthy native-priority route wins.
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();

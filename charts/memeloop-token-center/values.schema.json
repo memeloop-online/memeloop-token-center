@@ -209,6 +209,7 @@
         "databaseMaxConnections": { "type": "integer", "minimum": 1, "maximum": 64 },
         "databaseAuxPoolMaxConnections": { "type": "integer", "minimum": 1, "maximum": 2 },
         "terminalProjectionEnabled": { "type": "boolean" },
+        "deferredRequestEvents": { "type": "string", "enum": ["off", "terminal", "terminal_and_archive"] },
         "maxTcpConnections": { "type": "integer", "minimum": 1 },
         "maxTcpConnectionsPerIp": { "type": "integer", "minimum": 1 },
         "maxHttp2ConcurrentStreams": { "type": "integer", "minimum": 1, "maximum": 4294967295 },

@@ -1,5 +1,8 @@
 use super::super::*;
-use crate::provider::canonicalize_provider_driver;
+use crate::{
+    oauth::refresh_recipe::{self, RefreshRecipeBinding},
+    provider::canonicalize_provider_driver,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -608,6 +611,32 @@ pub(in crate::api) struct UpdateUpstreamRequest {
     #[serde(default, deserialize_with = "deserialize_supplied_config")]
     config: Option<Value>,
     expected_updated_at: i64,
+    #[serde(default, deserialize_with = "deserialize_refresh_binding")]
+    oauth_refresh_binding: Option<RefreshBindingUpdate>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefreshBindingUpdate {
+    package_id: String,
+    package_digest: String,
+    recipe_id: String,
+    expected_credential_generation: i64,
+}
+
+#[derive(serde::Serialize)]
+struct RefreshBindingReceipt {
+    account: crate::provider::UpstreamAccountView,
+    oauth_refresh_binding: RefreshRecipeBinding,
+}
+
+fn deserialize_refresh_binding<'de, D>(
+    deserializer: D,
+) -> Result<Option<RefreshBindingUpdate>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    RefreshBindingUpdate::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_supplied_config<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
@@ -629,6 +658,10 @@ pub(in crate::api) async fn update_upstream(
         .db
         .require_upstream_tenant(account_id, &body.tenant_external_id)
         .await?;
+    if let Some(binding) = body.oauth_refresh_binding.take() {
+        require_global_service(&service)?;
+        return configure_refresh_binding(&state, account_id, body, binding).await;
+    }
     let Some(mut config) = body.config.take() else {
         let receipt = state
             .db
@@ -682,10 +715,44 @@ pub(in crate::api) async fn update_upstream(
     } else {
         super::config_secrets::preserve(&provider.config_schema, &previous_config, &mut config)?;
     }
+    if driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
+        && let Some(config) = config.as_object_mut()
+    {
+        // Authorize against the same revision the database will compare and
+        // swap, including when the caller omits the host-managed binding.
+        if current.updated_at != body.expected_updated_at {
+            return Err(AppError::Conflict(
+                "reload the upstream provider before saving it again".into(),
+            ));
+        }
+        let key = crate::plugin::provider_forward::CONFIG_KEY;
+        let previous = current.config.get(key);
+        if let Some(requested) = config.get(key) {
+            if previous != (!requested.is_null()).then_some(requested) {
+                require_global_service(&service)?;
+            }
+            if requested.is_null() {
+                config.remove(key);
+            }
+        } else if let Some(previous) = previous {
+            config.insert(key.into(), previous.clone());
+        }
+    }
     validate_provider_config_schema(&state, &driver, &config)?;
+    if driver == crate::oauth::managed::kimi::PROVIDER_DRIVER {
+        state.providers.bound_forward_plan(&driver, &config)?;
+    }
     validate_upstream_destination(&driver, &config, &service, &state).await?;
-    let should_sync_models = driver != crate::oauth::codex_device::PROVIDER_DRIVER
-        || codex_model_sync_config(&current.config) != codex_model_sync_config(&config);
+    let model_sync_irrelevant_field = match driver.as_str() {
+        crate::oauth::codex_device::PROVIDER_DRIVER => Some("transport_policy"),
+        crate::oauth::managed::kimi::PROVIDER_DRIVER => {
+            Some(crate::plugin::provider_forward::CONFIG_KEY)
+        }
+        _ => None,
+    };
+    let should_sync_models = model_sync_irrelevant_field.is_none_or(|field| {
+        config_without_field(&current.config, field) != config_without_field(&config, field)
+    });
     let policy_change = if driver == crate::oauth::codex_device::PROVIDER_DRIVER
         && current.config.get("transport_policy") != config.get("transport_policy")
     {
@@ -759,10 +826,85 @@ pub(in crate::api) async fn update_upstream(
     Ok(Json(super::config_secrets::public_account(&state, account)?).into_response())
 }
 
-fn codex_model_sync_config(config: &Value) -> Value {
+async fn configure_refresh_binding(
+    state: &AppState,
+    account_id: Uuid,
+    body: UpdateUpstreamRequest,
+    requested: RefreshBindingUpdate,
+) -> Result<Response, AppError> {
+    if body.config.is_some() {
+        return Err(AppError::BadRequest(
+            "save provider configuration separately from its OAuth refresh binding".into(),
+        ));
+    }
+    let state = state.clone().pin_application_plugins().await?;
+    let key = state.config.key_pepper.as_bytes();
+    let snapshot = state
+        .db
+        .upstream_account_credential_snapshot(account_id, key)
+        .await?;
+    let current = snapshot.account;
+    let profile = refresh_recipe::NativeRefreshProfile::provider(&current.driver)
+        .filter(|_| current.can_refresh && snapshot.credential_active)
+        .ok_or_else(|| {
+            AppError::Conflict(
+                "OAuth refresh binding requires a current supported native credential".into(),
+            )
+        })?;
+    if current.updated_at != body.expected_updated_at
+        || current.credential_generation != requested.expected_credential_generation
+    {
+        return Err(AppError::Conflict(
+            "reload the upstream provider before saving its OAuth refresh binding".into(),
+        ));
+    }
+    if current.name != body.name.trim() {
+        return Err(AppError::BadRequest(
+            "rename the provider separately from its OAuth refresh binding".into(),
+        ));
+    }
+    let pin = RefreshRecipeBinding {
+        package_id: requested.package_id,
+        package_digest: requested.package_digest,
+        recipe_id: requested.recipe_id,
+        account_id,
+    };
+    let credential = refresh_recipe::with_verified_binding(
+        &state.providers,
+        profile,
+        &current.driver,
+        snapshot.oauth_driver.as_deref().unwrap_or_default(),
+        snapshot.oauth_refresh_url.as_deref().unwrap_or_default(),
+        &snapshot.credential,
+        &pin,
+    )?;
+    let mut account = state
+        .db
+        .update_upstream_account(
+            account_id,
+            &body.tenant_external_id,
+            UpdateUpstreamAccountInput {
+                name: current.name,
+                config: current.config,
+                expected_updated_at: body.expected_updated_at,
+                expected_credential_generation: Some(requested.expected_credential_generation),
+                credential,
+            },
+            key,
+        )
+        .await?;
+    account.attach_proxy_metadata(&snapshot.credential, key)?;
+    Ok(Json(RefreshBindingReceipt {
+        account: super::config_secrets::public_account(&state, account)?,
+        oauth_refresh_binding: pin,
+    })
+    .into_response())
+}
+
+fn config_without_field(config: &Value, field: &str) -> Value {
     let mut config = config.clone();
     if let Some(config) = config.as_object_mut() {
-        config.remove("transport_policy");
+        config.remove(field);
     }
     config
 }
@@ -1060,6 +1202,537 @@ fn require_proxied_rotation_kind(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "experimental-plugin-revisions")]
+    #[tokio::test]
+    async fn existing_codex_account_put_binds_only_signed_refresh_to_the_checked_generation() {
+        use crate::oauth::codex_device;
+        use crate::plugin::{
+            PluginRuntime,
+            application::{ApplicationPlugins, PreinstalledInventory, PublishApplicationPlugin},
+            lifecycle::{PluginGrant, manifest_digest},
+        };
+        use axum::{body::Body, http::Request};
+        use std::{collections::BTreeMap, sync::Arc};
+        use tower::ServiceExt;
+
+        let (state, directory) = crate::api::tests::test_state().await;
+        let inventory = directory.path().join("codex-refresh-inventory");
+        let package_id = "codex-refresh-fixture";
+        let next_package = "codex-refresh-next-fixture";
+        let digest = |repeat: char| format!("sha256:{}", repeat.to_string().repeat(64));
+        let package_digest = digest('a');
+        let next_digest = digest('b');
+        let kimi_package = "kimi-refresh-fixture";
+        let kimi_digest = digest('c');
+        for (id, digest) in [
+            (package_id, &package_digest),
+            (next_package, &next_digest),
+            (kimi_package, &kimi_digest),
+        ] {
+            let root = inventory.join(id);
+            std::fs::create_dir_all(&root).unwrap();
+            let contributions = if id == kimi_package {
+                json!({
+                    "managed_oauth_refresh": [{
+                        "id": "kimi-refresh-v1", "provider_id": "kimi-oauth",
+                        "api_version": "managed-oauth-refresh-v1",
+                        "token_endpoint": "https://auth.kimi.com/api/oauth/token",
+                        "client_id": "signed-fixture-client", "token_encoding": "form",
+                        "adapter_state_schema": "kimi-oauth-v1"
+                    }],
+                    "provider_forward": {
+                        "provider_id":"kimi-oauth", "api_version":"provider-forward-v1",
+                        "method":"post", "decision":"forward", "path":"host",
+                        "headers":{"x-fixture-signed-refresh":"chosen"}
+                    }
+                })
+            } else {
+                json!({"managed_oauth_refresh": [refresh_recipe::ManagedOAuthRefreshRecipe::legacy_codex()]})
+            };
+            let manifest = json!({
+                "id": id, "version": "1.0.0", "wit_version": "0.2.0", "wasm": null,
+                "contributions": contributions
+            });
+            if id == kimi_package {
+                let mut missing_headers = manifest.clone();
+                missing_headers["contributions"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("provider_forward");
+                let mut foreign_headers = manifest.clone();
+                foreign_headers["contributions"]["provider_forward"]["provider_id"] =
+                    json!("openai-codex");
+                for invalid in [missing_headers, foreign_headers] {
+                    std::fs::write(
+                        root.join("plugin.json"),
+                        serde_json::to_vec(&invalid).unwrap(),
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        crate::plugin::validate_plugin_package(&root),
+                        Err(AppError::BadRequest(_))
+                    ));
+                }
+            }
+            let provenance = json!({
+                "format_version": 1, "source": format!("ghcr.io/example/{id}"),
+                "digest": digest, "signature_policy": "cosign-public-key"
+            });
+            for (filename, value) in [
+                ("plugin.json", manifest),
+                (".mtc-oci-install.json", provenance),
+            ] {
+                std::fs::write(root.join(filename), serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+        }
+        let runtime = PluginRuntime::load(inventory.to_str(), state.db.clone()).unwrap();
+        let identities = runtime.package_identities();
+        let grants = runtime
+            .manifests()
+            .into_iter()
+            .map(|manifest| {
+                let grant = PluginGrant {
+                    version: manifest.version.clone(),
+                    capabilities: Vec::new(),
+                    manifest_digest: manifest_digest(&manifest).unwrap(),
+                    identity: identities[&manifest.id].clone(),
+                };
+                (manifest.id, vec![grant])
+            })
+            .collect();
+        let authority = Arc::new(
+            ApplicationPlugins::new(
+                state.db.clone(),
+                BTreeMap::from([(
+                    "signed".into(),
+                    PreinstalledInventory {
+                        root: inventory,
+                        grants,
+                    },
+                )]),
+                &state.plugins,
+            )
+            .unwrap(),
+        );
+        authority
+            .publish(
+                PublishApplicationPlugin {
+                    inventory_id: "signed".into(),
+                    expected_revision: 0,
+                },
+                "attach-codex-refresh-fixture",
+            )
+            .await
+            .unwrap();
+        let untrusted =
+            crate::api::router_for_role(state.clone(), crate::config::RuntimeRole::Control);
+        let state = state
+            .with_pinned_application_plugins(authority.request_snapshot().await.unwrap().unwrap());
+        let control =
+            crate::api::router_for_role(state.clone(), crate::config::RuntimeRole::Control);
+        let tenant = "codex-bind-fixture";
+        let key = state.config.key_pepper.as_bytes();
+        let existing_credential = UpstreamCredential::OAuth {
+            access_token: "fixture-access-token".into(),
+            refresh_token: Some("fixture-refresh-token".into()),
+            expires_at: Some(1),
+            header: "authorization".into(),
+            prefix: "Bearer ".into(),
+            adapter_state: Some(json!({
+                "schema": "openai-codex-oauth-v1", "account_id": "fixture-provider-account"
+            })),
+            proxy_url: Some("socks5h://10.0.0.17:1080".into()),
+            proxy_network_scope: Some(crate::network::OutboundScope::Private),
+        };
+        let database = &state.db;
+        let create = |name: &str, endpoint: &str, managed: bool| {
+            let input = CreateUpstreamAccountInput {
+                tenant_external_id: tenant.into(),
+                name: name.into(),
+                driver: codex_device::PROVIDER_DRIVER.into(),
+                config: json!({"base_url": codex_device::BASE_URL}),
+                credential: existing_credential.clone(),
+                oauth_session_id: managed.then(Uuid::now_v7),
+                oauth_driver: Some(codex_device::OAUTH_DRIVER.into()),
+                oauth_refresh_url: Some(endpoint.into()),
+            };
+            async move { database.create_upstream_account(input, key).await.unwrap() }
+        };
+        let original = create("codex attach fixture", codex_device::TOKEN_ENDPOINT, true).await;
+        let wrong_audience = create(
+            "codex wrong audience",
+            "https://example.invalid/refresh",
+            true,
+        )
+        .await;
+        let busy = create("codex already sent", codex_device::TOKEN_ENDPOINT, true).await;
+        let no_session = create(
+            "codex without managed session",
+            codex_device::TOKEN_ENDPOINT,
+            false,
+        )
+        .await;
+        let scoped = state
+            .db
+            .create_service_token(
+                crate::db::CreateServiceTokenInput {
+                    name: "tenant bind operator".into(),
+                    scopes: vec!["providers:write".into()],
+                    tenant_external_id: Some(tenant.into()),
+                },
+                key,
+            )
+            .await
+            .unwrap()
+            .token;
+        let bootstrap = &state.config.service_token;
+        let body = |account: &crate::provider::UpstreamAccountView, id: &str, digest: &str| {
+            json!({
+                "tenant_external_id": tenant, "name": account.name,
+                "expected_updated_at": account.updated_at,
+                "oauth_refresh_binding": {
+                    "package_id": id, "package_digest": digest, "recipe_id": "codex-refresh-v1",
+                    "expected_credential_generation": account.credential_generation
+                }
+            })
+        };
+        let put = |router: axum::Router, token: &str, id: Uuid, body: Value| {
+            let request = Request::put(format!("/internal/v1/upstreams/{id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            async move { router.oneshot(request).await.unwrap() }
+        };
+        let kimi_driver = crate::oauth::managed::kimi::PROVIDER_DRIVER;
+        let kimi_endpoint = crate::oauth::managed::kimi::TOKEN_ENDPOINT;
+        let kimi = database
+            .create_upstream_account(
+                CreateUpstreamAccountInput {
+                    tenant_external_id: tenant.into(),
+                    name: "Kimi refresh fixture".into(),
+                    driver: kimi_driver.into(),
+                    config: crate::oauth::managed::kimi::native_import_config(),
+                    credential: UpstreamCredential::OAuth {
+                        access_token: "kimi-fixture-access".into(),
+                        refresh_token: Some("kimi-fixture-refresh".into()),
+                        expires_at: Some(1),
+                        header: "authorization".into(),
+                        prefix: "Bearer ".into(),
+                        adapter_state: Some(json!({
+                            "schema":"kimi-oauth-v1", "device_id":"fixture-device",
+                            "scope":"coding", "token_type":"Bearer"
+                        })),
+                        proxy_url: None,
+                        proxy_network_scope: None,
+                    },
+                    oauth_session_id: Some(Uuid::now_v7()),
+                    oauth_driver: Some(kimi_driver.into()),
+                    oauth_refresh_url: Some(kimi_endpoint.into()),
+                },
+                key,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            put(
+                control.clone(),
+                bootstrap,
+                kimi.id,
+                body(&kimi, package_id, &package_digest)
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT,
+        );
+        let mut kimi_binding = body(&kimi, kimi_package, &kimi_digest);
+        kimi_binding["oauth_refresh_binding"]["recipe_id"] = json!("kimi-refresh-v1");
+        assert_eq!(
+            put(control.clone(), bootstrap, kimi.id, kimi_binding)
+                .await
+                .status(),
+            StatusCode::OK,
+        );
+        let (bound_kimi, kimicred) = database
+            .upstream_account_with_credential(kimi.id, key)
+            .await
+            .unwrap();
+        assert_eq!(
+            bound_kimi.credential_generation,
+            kimi.credential_generation + 1
+        );
+        assert_eq!(bound_kimi.config, kimi.config);
+        let plan = crate::oauth::resolve_bound_refresh_for_credential(
+            &state.providers,
+            kimi_driver,
+            kimi_endpoint,
+            &kimicred,
+            kimi.id,
+            kimi_driver,
+        )
+        .unwrap()
+        .unwrap();
+        let crate::provider::ManagedOAuthAdapterBackend::SignedForm(profile) = plan.backend()
+        else {
+            panic!("Kimi credential must resolve the independent signed refresh profile");
+        };
+        assert_eq!(profile.recipe.client_id, "signed-fixture-client");
+        assert_eq!(
+            profile.static_headers.as_ref().unwrap()["x-fixture-signed-refresh"],
+            "chosen"
+        );
+        assert!(
+            state
+                .providers
+                .bound_forward_plan(kimi_driver, &bound_kimi.config)
+                .unwrap()
+                .is_none(),
+            "refresh must not also bind gateway forwarding"
+        );
+        let ready = |device: &str| crate::db::ReauthorizeUpstreamAccountInput {
+            tenant_external_id: tenant.into(),
+            expected_updated_at: bound_kimi.updated_at,
+            expected_credential_generation: bound_kimi.credential_generation,
+            driver: kimi_driver.into(),
+            oauth_session_id: Uuid::now_v7(),
+            oauth_driver: crate::oauth::kimi_device::OAUTH_DRIVER.into(),
+            oauth_refresh_url: Some(kimi_endpoint.into()),
+            provider_config: Some(bound_kimi.config.clone()),
+            credential: UpstreamCredential::OAuth {
+                access_token: "replacement-fixture-access".into(),
+                refresh_token: Some("replacement-fixture-refresh".into()),
+                expires_at: Some(crate::db::unix_millis() + 60_000),
+                header: "authorization".into(),
+                prefix: "Bearer ".into(),
+                adapter_state: Some(json!({
+                    "schema": "kimi-oauth-v1", "device_id": device,
+                    "scope": "coding", "token_type": "Bearer"
+                })),
+                proxy_url: None,
+                proxy_network_scope: None,
+            },
+        };
+        assert!(matches!(
+            database
+                .reauthorize_upstream_account(kimi.id, ready("foreign-device"), key)
+                .await,
+            Err(AppError::Conflict(_))
+        ));
+        let reauthorized = database
+            .reauthorize_upstream_account(kimi.id, ready("fixture-device"), key)
+            .await
+            .unwrap();
+        assert_eq!(
+            reauthorized.credential_generation,
+            bound_kimi.credential_generation + 1
+        );
+        let (_, recovered) = database
+            .upstream_account_with_credential(kimi.id, key)
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.adapter_state().unwrap()["refresh_binding"],
+            kimicred.adapter_state().unwrap()["refresh_binding"]
+        );
+
+        let valid = body(&original, package_id, &package_digest);
+        assert_eq!(
+            put(control.clone(), &scoped, original.id, valid.clone())
+                .await
+                .status(),
+            StatusCode::FORBIDDEN,
+        );
+        assert_eq!(
+            put(untrusted, bootstrap, original.id, valid.clone())
+                .await
+                .status(),
+            StatusCode::CONFLICT,
+        );
+        for (id, invalid) in [
+            (original.id, body(&original, package_id, &digest('f'))),
+            (
+                wrong_audience.id,
+                body(&wrong_audience, package_id, &package_digest),
+            ),
+            (
+                no_session.id,
+                body(&no_session, package_id, &package_digest),
+            ),
+        ] {
+            assert_eq!(
+                put(control.clone(), bootstrap, id, invalid).await.status(),
+                StatusCode::CONFLICT,
+            );
+        }
+        for invalid in [
+            Value::Null,
+            json!({}),
+            json!({
+                "package_id": package_id, "package_digest": package_digest, "recipe_id": "codex-refresh-v1",
+                "expected_credential_generation": 1, "account_id": wrong_audience.id
+            }),
+        ] {
+            let mut rejected = valid.clone();
+            rejected["oauth_refresh_binding"] = invalid;
+            let response = put(control.clone(), bootstrap, original.id, rejected).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), 32 * 1024)
+                .await
+                .unwrap();
+            let problem: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(problem["error"]["code"], "invalid_request");
+        }
+        assert!(
+            state
+                .db
+                .begin_upstream_oauth_refresh(busy.id, "already-sent", key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        state
+            .db
+            .mark_upstream_oauth_refresh_request_started(busy.id, "already-sent")
+            .await
+            .unwrap();
+        assert_eq!(
+            put(
+                control.clone(),
+                bootstrap,
+                busy.id,
+                body(&busy, package_id, &package_digest)
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT,
+        );
+        for account in [&original, &busy, &wrong_audience, &no_session] {
+            let (view, credential) = state
+                .db
+                .upstream_account_with_credential(account.id, key)
+                .await
+                .unwrap();
+            assert!(
+                refresh_recipe::binding(credential.adapter_state())
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(view.credential_generation, account.credential_generation);
+        }
+
+        assert!(
+            state
+                .db
+                .begin_upstream_oauth_refresh(original.id, "claimed-before-bind", key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let receipt = put(control.clone(), bootstrap, original.id, valid.clone()).await;
+        assert_eq!(receipt.status(), StatusCode::OK);
+        let receipt = axum::body::to_bytes(receipt.into_body(), 32 * 1024)
+            .await
+            .unwrap();
+        let receipt: Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(receipt["account"]["id"], json!(original.id));
+        assert!(receipt.get("id").is_none());
+        let new_pin = &receipt["oauth_refresh_binding"];
+        assert_eq!(new_pin["account_id"], json!(original.id));
+        assert_eq!(new_pin["package_digest"], package_digest);
+        assert!(!receipt.to_string().contains("fixture-refresh-token"));
+        assert!(!receipt.to_string().contains("10.0.0.17"));
+        let (bound, actual) = state
+            .db
+            .upstream_account_with_credential(original.id, key)
+            .await
+            .unwrap();
+        assert_eq!(
+            bound.credential_generation,
+            original.credential_generation + 1
+        );
+        assert_eq!(bound.config, original.config);
+        assert_eq!(actual.proxy(), existing_credential.proxy());
+        let mut expected = serde_json::to_value(existing_credential).unwrap();
+        expected["adapter_state"]["refresh_binding"] = new_pin.clone();
+        assert_eq!(serde_json::to_value(actual).unwrap(), expected);
+        assert!(matches!(
+            state
+                .db
+                .mark_upstream_oauth_refresh_request_started(original.id, "claimed-before-bind")
+                .await,
+            Err(AppError::Conflict(_)),
+        ));
+
+        assert_eq!(
+            put(control.clone(), bootstrap, original.id, valid)
+                .await
+                .status(),
+            StatusCode::CONFLICT,
+        );
+        let same = body(&bound, package_id, &package_digest);
+        assert_eq!(
+            put(control.clone(), bootstrap, original.id, same.clone())
+                .await
+                .status(),
+            StatusCode::OK,
+        );
+        let mut stale = same;
+        stale["oauth_refresh_binding"]["expected_credential_generation"] =
+            json!(original.credential_generation);
+        assert_eq!(
+            put(control.clone(), bootstrap, original.id, stale)
+                .await
+                .status(),
+            StatusCode::CONFLICT,
+        );
+        let (unchanged, _) = state
+            .db
+            .upstream_account_with_credential(original.id, key)
+            .await
+            .unwrap();
+        assert_eq!(unchanged.updated_at, bound.updated_at);
+        assert_eq!(unchanged.credential_generation, bound.credential_generation);
+        assert_eq!(
+            put(
+                control.clone(),
+                bootstrap,
+                original.id,
+                body(&unchanged, next_package, &next_digest)
+            )
+            .await
+            .status(),
+            StatusCode::OK,
+        );
+        let (rebound, _) = state
+            .db
+            .upstream_account_with_credential(original.id, key)
+            .await
+            .unwrap();
+        assert_eq!(
+            rebound.credential_generation,
+            bound.credential_generation + 1
+        );
+        let rename = json!({
+            "tenant_external_id": tenant, "name": "renamed",
+            "expected_updated_at": rebound.updated_at
+        });
+        assert_eq!(
+            put(control, &scoped, original.id, rename).await.status(),
+            StatusCode::OK
+        );
+        let (renamed, credential) = state
+            .db
+            .upstream_account_with_credential(original.id, key)
+            .await
+            .unwrap();
+        assert_eq!(renamed.credential_generation, rebound.credential_generation);
+        let pin = refresh_recipe::binding(credential.adapter_state())
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin.package_id, next_package);
+        assert_eq!(pin.package_digest, next_digest);
+    }
+
     #[test]
     fn upstream_edit_distinguishes_omitted_config_from_explicit_null() {
         let rename = json!({
@@ -1140,13 +1813,13 @@ mod tests {
             json!({"connect_attempts": 2}),
         );
         assert_eq!(
-            codex_model_sync_config(&base),
-            codex_model_sync_config(&policy)
+            config_without_field(&base, "transport_policy"),
+            config_without_field(&policy, "transport_policy")
         );
         policy["reservation_token_bounds"]["gpt-codex"] = json!(200);
         assert_ne!(
-            codex_model_sync_config(&base),
-            codex_model_sync_config(&policy)
+            config_without_field(&base, "transport_policy"),
+            config_without_field(&policy, "transport_policy")
         );
     }
 

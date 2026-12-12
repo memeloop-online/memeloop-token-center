@@ -60,6 +60,21 @@ async fn legacy_coverage_contract(database: &Database) {
         .bind(Uuid::now_v7().to_string()).bind(key.tenant_id.to_string()).bind(key.key_id.to_string()).execute(&database.pool).await.unwrap();
     sqlx::query("INSERT INTO request_daily_aggregates (tenant_id, key_id, day_bucket, model, protocol, status_class, error_code, upstream_account_id, model_route_id, currency, requests, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cost_micros) VALUES ($1, $2, 0, 'legacy-cache', 'openai', 'success', '', '', '', 'USD', 5, 500, 100, 200, 0, 600)")
         .bind(key.tenant_id.to_string()).bind(key.key_id.to_string()).execute(&database.pool).await.unwrap();
+    if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        // This fixture undoes only122, retaining all later DDL. Replay that
+        // exact owned step before testing normal strict full-catalog startup;
+        // an intentionally gapped ledger is not a released legacy prefix.
+        let mut transaction = database.pool.begin().await.unwrap();
+        crate::db::migrations::apply_migration_range(
+            &mut transaction,
+            crate::db::migrations::POSTGRES_MIGRATIONS,
+            122,
+            122,
+        )
+        .await
+        .unwrap();
+        transaction.commit().await.unwrap();
+    }
     database.migrate().await.unwrap();
     for (to, expected) in [(0, 1), (86_399_999, 5)] {
         let stats = database

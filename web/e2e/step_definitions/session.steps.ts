@@ -152,7 +152,7 @@ When('管理员打开实时会话聚合', async function (this: DogfoodWorld) {
   });
   page.on('response', response => {
     const url = new URL(response.url());
-    if (url.origin !== baseURL.origin) return;
+    if (url.origin !== (runtime.oidc?.origin ?? baseURL.origin)) return;
     if (url.pathname === '/internal/v1/sessions') recordSessionRefresh(observation, 'list', response.status());
     else if (url.pathname === '/internal/v1/sessions/summaries') recordSessionRefresh(observation, 'summary', response.status());
   });
@@ -266,7 +266,7 @@ When('连续新请求进入活跃状态并分别完成为成功和错误', async
   await controls.getByLabel('会话状态').selectOption('active');
   const configuredPage = page.waitForRequest(request => {
     const url = new URL(request.url());
-    return request.method() === 'GET' && url.origin === baseURL.origin
+    return request.method() === 'GET' && url.origin === (runtime.oidc?.origin ?? baseURL.origin)
       && url.pathname === '/internal/v1/sessions' && url.searchParams.get('tenant_external_id') === tenant
       && url.searchParams.get('state') === 'active';
   });
@@ -293,7 +293,7 @@ When('连续新请求进入活跃状态并分别完成为成功和错误', async
   observation.baselineSessionListRequests = observation.sessionListRequests.length;
   observation.baselineSessionSummaryRequests = observation.sessionSummaryRequests.length;
   recordSessionRefresh(observation, 'baseline');
-  const sendCall = (index: number) => fetch(new URL('/v1/chat/completions', page.url()), {
+  const sendCall = (index: number) => fetch(new URL('/v1/chat/completions', baseURL), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${seed.sessionClientCredential}`,

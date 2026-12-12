@@ -20,6 +20,28 @@ pub const MAX_UPSTREAM_SHARED_PROBE_ATTEMPTS: u32 = 4;
 pub const DEFAULT_ARCHIVE_SPOOL_COMPRESSION_ENABLED: bool = false;
 pub const DEFAULT_TERMINAL_PROJECTION_ENABLED: bool = true;
 
+/// Deployment-controlled activation after compatible publishers and consumers
+/// have been verified on the same catalog. Off still drains accepted work.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeferredRequestEvents {
+    #[default]
+    Off,
+    Terminal,
+    TerminalAndArchive,
+}
+
+impl DeferredRequestEvents {
+    fn from_setting(value: &str) -> Result<Self, ConfigError> {
+        match value {
+            "off" => Ok(Self::Off),
+            "terminal" => Ok(Self::Terminal),
+            "terminal_and_archive" => Ok(Self::TerminalAndArchive),
+            _ => Err(ConfigError::InvalidDeferredRequestEvents),
+        }
+    }
+}
+
 const fn default_terminal_projection_enabled() -> bool {
     DEFAULT_TERMINAL_PROJECTION_ENABLED
 }
@@ -171,6 +193,8 @@ pub struct Config {
     pub database_aux_pool_max_connections: u32,
     #[serde(default = "default_terminal_projection_enabled")]
     pub terminal_projection_enabled: bool,
+    #[serde(default)]
+    pub deferred_request_events: DeferredRequestEvents,
     /// Weighted raw body/JSON/ciphertext memory admission, shared by all text routes.
     pub proxy_memory_budget_bytes: u64,
     /// Maximum concurrent readers without complete shared byte admission.
@@ -458,6 +482,10 @@ impl Config {
                 "MTC_TERMINAL_PROJECTION_ENABLED",
                 DEFAULT_TERMINAL_PROJECTION_ENABLED,
             ),
+            deferred_request_events: DeferredRequestEvents::from_setting(&env_string(
+                "MTC_DEFERRED_REQUEST_EVENTS",
+                "off",
+            ))?,
             proxy_memory_budget_bytes: env_u64(
                 "MTC_PROXY_MEMORY_BUDGET_BYTES",
                 DEFAULT_PROXY_MEMORY_BUDGET_BYTES,
@@ -595,6 +623,7 @@ impl Config {
             database_max_connections: 8,
             database_aux_pool_max_connections: 2,
             terminal_projection_enabled: false,
+            deferred_request_events: DeferredRequestEvents::Off,
             proxy_memory_budget_bytes: DEFAULT_PROXY_MEMORY_BUDGET_BYTES,
             gateway_body_read_concurrency: DEFAULT_GATEWAY_BODY_READ_CONCURRENCY,
             responses_body_max_bytes: DEFAULT_RESPONSES_BODY_MAX_BYTES,
@@ -787,6 +816,8 @@ fn responses_body_read_concurrency(value: u32) -> u32 {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("MTC_DEFERRED_REQUEST_EVENTS must be off, terminal, or terminal_and_archive")]
+    InvalidDeferredRequestEvents,
     #[error(
         "MTC_PROXY_MEMORY_BUDGET_BYTES must be at least 256 MiB, fit the process memory counter, and be at least three times MTC_AUDIO_BODY_MAX_BYTES; pod memory must cover this budget plus 256 MiB"
     )]
@@ -850,9 +881,32 @@ mod tests {
             .remove("terminal_projection_enabled");
         let defaulted: Config = serde_json::from_value(document.clone()).unwrap();
         assert!(defaulted.terminal_projection_enabled);
+        assert_eq!(
+            defaulted.deferred_request_events,
+            DeferredRequestEvents::Off
+        );
+        for (value, expected) in [
+            ("off", DeferredRequestEvents::Off),
+            ("terminal", DeferredRequestEvents::Terminal),
+            (
+                "terminal_and_archive",
+                DeferredRequestEvents::TerminalAndArchive,
+            ),
+        ] {
+            assert_eq!(
+                DeferredRequestEvents::from_setting(value).unwrap(),
+                expected
+            );
+        }
+        assert!(DeferredRequestEvents::from_setting("true").is_err());
         document["terminal_projection_enabled"] = serde_json::json!(false);
+        document["deferred_request_events"] = serde_json::json!("terminal_and_archive");
         let rollback: Config = serde_json::from_value(document).unwrap();
         assert!(!rollback.terminal_projection_enabled);
+        assert_eq!(
+            rollback.deferred_request_events,
+            DeferredRequestEvents::TerminalAndArchive
+        );
     }
 
     #[test]

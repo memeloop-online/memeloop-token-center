@@ -536,12 +536,9 @@ impl Database {
             ),
             None => None,
         };
-        let inserted = crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-            &mut transaction,
-            prepared,
-            now,
-        )
-        .await?;
+        let inserted = self
+            .publish_or_defer_generation_event(&mut transaction, input.job_id, prepared, now)
+            .await?;
         if inserted != 1 {
             return Err(AppError::internal("finish_site_5"));
         }

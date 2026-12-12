@@ -1138,6 +1138,12 @@ async fn proxy_with_cancellation_guard(
         "authorized candidate query completed"
     );
     retain_pinned_text_candidates(&state, pinned_route, &mut candidates)?;
+    if let Some(turn) = super::responses_ws::current() {
+        candidates.retain(|candidate| {
+            codex_transport::is_driver(&candidate.driver)
+                && turn.allows(candidate.account_id, candidate.route_id)
+        });
+    }
     if let Some(account_id) = pinned_account {
         candidates.retain(|candidate| candidate.account_id == account_id);
         if candidates.is_empty() {
@@ -1788,8 +1794,17 @@ fn dispatch_admitted_proxy_request<'a>(
                             && result.response.status() == StatusCode::TOO_MANY_REQUESTS) =>
                 {
                     let observed_at = unix_millis();
-                    let (response, kind, evidence) =
-                        routing::classify_supplier_quota(result.response).await;
+                    let (response, kind, evidence) = match result.rejection_quota.take() {
+                        Some((kind, evidence)) => (result.response, kind, evidence),
+                        None => {
+                            routing::classify_account_supplier_quota(
+                                state,
+                                &active_route.route,
+                                result.response,
+                            )
+                            .await
+                        }
+                    };
                     if response.status() == StatusCode::TOO_MANY_REQUESTS || evidence.exhausted {
                         publish_supplier_quota(
                             state,

@@ -8,6 +8,7 @@ async fn column_ok(c: &mut AnyConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid='request_records'::regclass AND a.attname='started_event_pending' AND NOT a.attisdropped AND a.atttypid='bigint'::regtype AND a.attnotnull AND pg_get_expr(d.adbin,d.adrelid) IN ('0','0::bigint'))")
         .fetch_one(c).await
 }
+#[cfg(test)]
 async fn index_definition_ok(
     c: &mut AnyConnection,
     table: &str,
@@ -20,6 +21,7 @@ async fn index_ok(c: &mut AnyConnection, table: &str, name: &str) -> Result<bool
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_index i JOIN pg_class x ON x.oid=i.indexrelid JOIN pg_am am ON am.oid=x.relam WHERE i.indrelid=to_regclass($1) AND i.indexrelid=to_regclass($2) AND i.indisvalid AND i.indisready AND i.indislive AND NOT i.indisunique AND NOT i.indisprimary AND am.amname='btree' AND i.indnkeyatts=2 AND i.indnatts=2 AND i.indexprs IS NULL AND pg_get_indexdef(i.indexrelid,1,true)='created_at' AND pg_get_indexdef(i.indexrelid,2,true)='id' AND pg_get_expr(i.indpred,i.indrelid)='(started_event_pending = 1)')")
         .bind(table).bind(name).fetch_one(c).await
 }
+#[cfg(test)]
 async fn leaves(c: &mut AnyConnection) -> Result<Vec<(String, String)>, sqlx::Error> {
     let rows=sqlx::query("SELECT quote_ident(n.nspname)||'.'||quote_ident(p.relname) AS relation, quote_ident(n.nspname)||'.'||quote_ident('mtc164_'||p.oid::text) AS index_name FROM pg_partition_tree('request_records') t JOIN pg_class p ON p.oid=t.relid JOIN pg_namespace n ON n.oid=p.relnamespace WHERE t.isleaf ORDER BY p.oid")
         .fetch_all(c).await?;
@@ -27,10 +29,12 @@ async fn leaves(c: &mut AnyConnection) -> Result<Vec<(String, String)>, sqlx::Er
         .map(|r| Ok((r.try_get("relation")?, r.try_get("index_name")?)))
         .collect()
 }
+#[cfg(test)]
 pub(super) async fn prepare(c: &mut AnyConnection) -> Result<(), sqlx::Error> {
     prepare_with_column_wait(c, false).await
 }
 
+#[cfg(test)]
 async fn remaining_column_budget(
     tx: &mut Transaction<'_, sqlx::Any>,
     started: std::time::Instant,
@@ -48,6 +52,7 @@ async fn remaining_column_budget(
 
 // Only the explicit migrate CLI opts in. All ordinary callers retain NOWAIT.
 // The caller holds the existing migration session advisory lock.
+#[cfg(test)]
 pub(super) async fn prepare_with_column_wait(
     c: &mut AnyConnection,
     wait_for_parent: bool,

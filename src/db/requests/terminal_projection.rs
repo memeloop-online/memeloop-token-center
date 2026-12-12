@@ -4,10 +4,46 @@ use super::terminal_timings::{ProjectionStage, TerminalProjectionTimings};
 pub(super) const TERMINAL_CLAIM_TTL_MILLIS: i64 = 300_000;
 
 // Bind positions are selected by the two in-process callers, never input SQL.
-pub(super) fn terminal_claim_eligibility(owner_parameter: usize, now_parameter: usize) -> String {
+pub(super) fn terminal_claim_eligibility(
+    owner_parameter: usize,
+    now_parameter: usize,
+    deferred_operational_events: bool,
+) -> String {
+    let operational_gate = if deferred_operational_events {
+        " AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=terminal_projection_outbox.request_id AND o.request_created_at=terminal_projection_outbox.created_at AND o.tenant_id=terminal_projection_outbox.tenant_id AND o.key_id=terminal_projection_outbox.key_id AND o.finished_event_pending=1)"
+    } else {
+        ""
+    };
     format!(
-        "projected_at IS NULL AND (lease_owner IS NULL OR lease_owner <> ${owner_parameter}) AND (lease_expires_at IS NULL OR lease_expires_at <= ${now_parameter})"
+        "projected_at IS NULL AND (lease_owner IS NULL OR lease_owner <> ${owner_parameter}) AND (lease_expires_at IS NULL OR lease_expires_at <= ${now_parameter}){operational_gate}"
     )
+}
+
+// The event cursor serializes the publication attempt. A durable obligation
+// visible at this boundary takes priority over projected. A producer
+// concurrent with the publication can register later without waiting on
+// projection; the original drain still serializes its actual receipt and ACK.
+pub(super) async fn terminal_events_are_delivered_in_transaction(
+    transaction: &mut Transaction<'_, Any>,
+    request_id: &str,
+    archives: bool,
+) -> Result<bool, AppError> {
+    let locator_pending = if archives {
+        "(finished_event_envelope_json IS NOT NULL OR archive_event_envelope_json IS NOT NULL)"
+    } else {
+        "finished_event_envelope_json IS NOT NULL"
+    };
+    let clear: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT CAST(CASE WHEN EXISTS (
+            SELECT 1 FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1
+         ) OR EXISTS (
+            SELECT 1 FROM request_record_locators WHERE id=$1 AND {locator_pending}
+         ) THEN 0 ELSE 1 END AS BIGINT)",
+    )))
+    .bind(request_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    Ok(clear == 1)
 }
 
 pub(super) async fn enqueue_unknown_terminal_projection_in_transaction(
@@ -69,21 +105,437 @@ pub(super) async fn statistics_pruned_in_transaction(
 }
 
 impl Database {
+    pub(crate) fn can_drain_archive_events(&self) -> bool {
+        self.can_drain_deferred_terminal_events()
+            && self
+                .schema_track
+                .get()
+                .is_some_and(|track| track.linear_generation() >= 175)
+    }
+
+    pub(crate) fn should_defer_archive_events(&self) -> bool {
+        self.can_drain_archive_events()
+            && self.should_defer_terminal_events()
+            && (self.deferred_request_events
+                == crate::config::DeferredRequestEvents::TerminalAndArchive
+                || (cfg!(test)
+                    && self.deferred_request_events == crate::config::DeferredRequestEvents::Off))
+    }
+
+    pub(in crate::db) async fn defer_terminal_events_for_request(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        request_id: &str,
+    ) -> Result<bool, AppError> {
+        if self.should_defer_terminal_events() {
+            return Ok(true);
+        }
+        if !self.can_drain_deferred_terminal_events() {
+            return Ok(false);
+        }
+        self.has_pending_request_events(tx, request_id).await
+    }
+
+    pub(in crate::db) async fn has_pending_request_events(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        request_id: &str,
+    ) -> Result<bool, AppError> {
+        // Only the verified 175 catalog has the archive carrier. Both producer
+        // modes must honor every receipt accepted before a rollout rollback.
+        let statement = if self.can_drain_archive_events() {
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.archive_event_envelope_json IS NOT NULL OR l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1))"
+        } else {
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1))"
+        };
+        let pending: i64 = sqlx::query_scalar(statement)
+            .bind(request_id)
+            .fetch_one(&mut **tx)
+            .await?;
+        Ok(pending != 0)
+    }
+
+    pub(crate) async fn publish_or_defer_archive_event_in_transaction(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        purpose: crate::response_archive_spool::BufferedArchivePurpose,
+        previous_state: &str,
+        transition: crate::db::history_immutable_outbox::ArchiveEventTransition,
+        prepared: Option<crate::db::history_immutable_outbox::PreparedEventCapture>,
+        now: i64,
+    ) -> Result<u64, AppError> {
+        use crate::db::history_immutable_outbox::PreparedEventCapture;
+        let Some(prepared) = prepared else {
+            return Ok(0);
+        };
+        let mut deferred = self.should_defer_archive_events();
+        if !deferred && self.can_drain_archive_events() {
+            let (_, _, request) = prepared.request_identity();
+            deferred = self.has_pending_request_events(tx, request).await?;
+        }
+        if !deferred {
+            let (_, _, request) = prepared.request_identity();
+            // A 174 consumer may drain historical terminal receipts, but has no
+            // archive carrier to preserve their order. Never overtake them.
+            if self.can_drain_deferred_terminal_events()
+                && !self.can_drain_archive_events()
+                && self.has_pending_request_events(tx, request).await?
+            {
+                return Err(AppError::storage("archive_event_predecessor_requires_175"));
+            }
+            let started = if self.can_drain_deferred_terminal_events() {
+                super::lifecycle::prepare_pending_started_in_transaction(tx, request, true).await?
+            } else {
+                None
+            };
+            let (_, inserted) =
+                PreparedEventCapture::publish_pair(tx, started, Some(prepared), now, now).await?;
+            return Ok(inserted);
+        }
+        self.defer_archive_event_in_transaction(tx, purpose, previous_state, transition, prepared)
+            .await?;
+        Ok(1)
+    }
+
+    pub(in crate::db) async fn defer_archive_event_in_transaction(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        purpose: crate::response_archive_spool::BufferedArchivePurpose,
+        previous_state: &str,
+        transition: crate::db::history_immutable_outbox::ArchiveEventTransition,
+        prepared: crate::db::history_immutable_outbox::PreparedEventCapture,
+    ) -> Result<(), AppError> {
+        use crate::db::history_immutable_outbox::{ArchiveEventAcceptance, FrozenArchiveEvents};
+        let (tenant, key, request) = prepared.request_identity();
+        let (tenant, key, request) = (tenant.to_owned(), key.to_owned(), request.to_owned());
+        // Producers have already locked the exact request row. The locator serializes
+        // receipt acceptance and survives retirement of the source partition.
+        let pg = matches!(self.backend, DatabaseBackend::PostgreSql);
+        let locator_sql = if pg {
+            "SELECT created_at,finished_event_envelope_json,archive_event_envelope_json FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3 FOR UPDATE"
+        } else {
+            "SELECT created_at,finished_event_envelope_json,archive_event_envelope_json FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3"
+        };
+        let locator = sqlx::query(sqlx::AssertSqlSafe(locator_sql))
+            .bind(&request)
+            .bind(&tenant)
+            .bind(&key)
+            .fetch_one(&mut **tx)
+            .await?;
+        let created_at: i64 = locator.try_get("created_at")?;
+        let archive: Option<String> = locator.try_get("archive_event_envelope_json")?;
+        let settled: Option<String> = locator.try_get("finished_event_envelope_json")?;
+        let operational: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1",
+        ).bind(&request).bind(created_at).bind(&tenant).bind(&key).fetch_one(&mut **tx).await?;
+        let started =
+            super::lifecycle::prepare_pending_started_in_transaction(tx, &request, true).await?;
+        let envelope = FrozenArchiveEvents::append(
+            tx,
+            archive.as_deref(),
+            (&tenant, &key, &request),
+            ArchiveEventAcceptance {
+                purpose,
+                previous_state,
+                transition,
+                predecessors: (operational != 0, settled.is_some()),
+            },
+            started,
+            prepared,
+        )
+        .await?;
+        let written = sqlx::query("UPDATE request_record_locators SET archive_event_envelope_json=$1 WHERE id=$2 AND created_at=$3 AND tenant_id=$4 AND key_id=$5")
+            .bind(envelope).bind(&request).bind(created_at).bind(&tenant).bind(&key).execute(&mut **tx).await?;
+        if written.rows_affected() != 1 {
+            return Err(AppError::storage("history_archive_event_enqueue"));
+        }
+        Ok(())
+    }
+}
+
+impl Database {
     pub(crate) async fn publish_pending_proxy_started_events(&self) -> Result<(), AppError> {
+        self.publish_pending_request_events(self.can_drain_archive_events())
+            .await
+    }
+
+    pub(in crate::db) async fn publish_pending_request_events(
+        &self,
+        archives: bool,
+    ) -> Result<(), AppError> {
         if self.legacy163_mode()? {
             return Ok(());
         }
-        let rows = sqlx::query("SELECT id FROM request_records WHERE started_event_pending = 1 ORDER BY created_at, id LIMIT 32")
-            .fetch_all(&self.pool).await?;
+        let deferred = self.can_drain_deferred_terminal_events();
+        let started = match self.backend {
+            DatabaseBackend::PostgreSql => {
+                "SELECT request_id AS id,created_at,tenant_id,key_id,CAST(-1 AS BIGINT) AS generation FROM request_started_event_duties ORDER BY created_at,request_id LIMIT 32"
+            }
+            DatabaseBackend::Sqlite => {
+                "SELECT id,created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM request_records WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32"
+            }
+        };
+        let candidates = if deferred {
+            format!("SELECT id,created_at,tenant_id,key_id,generation FROM ({started}) starts
+             UNION
+             SELECT request_id,request_created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM (
+                SELECT request_id,request_created_at,tenant_id,key_id FROM proxy_operational_terminals
+                WHERE finished_event_pending=1 ORDER BY request_created_at,request_id LIMIT 32
+             ) finishes
+             UNION
+             SELECT id,created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM (
+                SELECT id,created_at,tenant_id,key_id FROM request_record_locators
+                WHERE finished_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
+             ) settled
+             UNION
+             SELECT id,created_at,tenant_id,key_id,CAST(1 AS BIGINT) AS generation FROM (
+                SELECT id,created_at,tenant_id,key_id FROM generation_jobs
+                WHERE request_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
+             ) jobs")
+        } else {
+            format!("SELECT id,created_at,tenant_id,key_id,generation FROM ({started}) starts")
+        };
+        let candidates = if archives {
+            format!(
+                "{candidates} UNION
+             SELECT id, created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
+                SELECT id, created_at, tenant_id, key_id FROM request_record_locators
+                WHERE archive_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
+             ) archive ORDER BY created_at,id LIMIT 32"
+            )
+        } else if deferred {
+            format!("{candidates} ORDER BY created_at,id LIMIT 32")
+        } else {
+            candidates.to_owned()
+        };
+        let rows = sqlx::query(sqlx::AssertSqlSafe(candidates))
+            .fetch_all(&self.pool)
+            .await?;
         for row in rows {
             let id: String = row.try_get("id")?;
+            let created_at: i64 = row.try_get("created_at")?;
+            let tenant_id: String = row.try_get("tenant_id")?;
+            let key_id: String = row.try_get("key_id")?;
             let mut transaction = self.begin_write_transaction().await?;
+            if row.try_get::<i64, _>("generation")? == -1 {
+                let prepared = super::lifecycle::prepare_pending_started_in_transaction(
+                    &mut transaction,
+                    &id,
+                    true,
+                )
+                .await?;
+                if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
+                    transaction.rollback().await?;
+                    continue;
+                }
+                crate::db::history_immutable_outbox::PreparedEventCapture::publish(
+                    &mut transaction,
+                    prepared,
+                    unix_millis(),
+                )
+                .await?;
+                transaction.commit().await?;
+                continue;
+            }
+            if row.try_get::<i64, _>("generation")? != 0 {
+                use crate::db::history_immutable_outbox::{
+                    FrozenGenerationEvents, FrozenOperationalEvents,
+                };
+                let query = match self.backend {
+                    DatabaseBackend::PostgreSql => {
+                        "SELECT request_event_envelope_json FROM generation_jobs WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND request_event_envelope_json IS NOT NULL FOR UPDATE SKIP LOCKED"
+                    }
+                    DatabaseBackend::Sqlite => {
+                        "SELECT request_event_envelope_json FROM generation_jobs WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND request_event_envelope_json IS NOT NULL"
+                    }
+                };
+                let envelope = sqlx::query_scalar::<_, String>(query)
+                    .bind(&id)
+                    .bind(created_at)
+                    .bind(&tenant_id)
+                    .bind(&key_id)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
+                let Some(envelope) = envelope else {
+                    continue;
+                };
+                if !FrozenOperationalEvents::try_lock_mode(&mut transaction).await? {
+                    transaction.rollback().await?;
+                    continue;
+                }
+                if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
+                    transaction.rollback().await?;
+                    continue;
+                }
+                FrozenGenerationEvents::publish(
+                    &mut transaction,
+                    &envelope,
+                    (&tenant_id, &key_id, &id),
+                )
+                .await?;
+                let ack = sqlx::query("UPDATE generation_jobs SET request_event_envelope_json=NULL WHERE id=$1 AND request_event_envelope_json=$2")
+                    .bind(&id).bind(&envelope).execute(&mut *transaction).await?;
+                if ack.rows_affected() != 1 {
+                    return Err(AppError::storage("history_generation_event_ack"));
+                }
+                transaction.commit().await?;
+                continue;
+            }
             if matches!(self.backend, DatabaseBackend::PostgreSql) {
-                // Never wait behind a terminal owner, or hold its row while
+                // Never wait behind a terminal owner or hold its row while
                 // waiting for the global observation cursor.
-                let locked = sqlx::query("SELECT id FROM request_records WHERE id = $1 AND started_event_pending = 1 FOR UPDATE SKIP LOCKED")
-                    .bind(&id).fetch_optional(&mut *transaction).await?;
+                let locked = sqlx::query("SELECT id FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE SKIP LOCKED")
+                    .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
+                    .fetch_optional(&mut *transaction).await?;
                 if locked.is_none() {
+                    // A frozen receipt survives pruning of its request partition.
+                    // Keep skipping a busy live row; a missing row has no writer
+                    // to serialize with and the receipt CAS protects publication.
+                    if !deferred {
+                        continue;
+                    }
+                    let still_live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4")
+                        .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
+                        .fetch_one(&mut *transaction).await?;
+                    if still_live != 0 {
+                        continue;
+                    }
+                }
+            }
+            if deferred {
+                use crate::db::history_immutable_outbox::{
+                    FrozenOperationalEvents, TerminalEventAuthority,
+                };
+                if archives && !FrozenOperationalEvents::try_lock_mode(&mut transaction).await? {
+                    transaction.rollback().await?;
+                    continue;
+                }
+                let archive_column = if archives {
+                    "archive_event_envelope_json"
+                } else {
+                    "CAST(NULL AS TEXT) AS archive_event_envelope_json"
+                };
+                let row_lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+                    " FOR UPDATE SKIP LOCKED"
+                } else {
+                    ""
+                };
+                let locator_query = format!(
+                    "SELECT finished_event_envelope_json,{archive_column} FROM request_record_locators WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4{row_lock}"
+                );
+                let locator = sqlx::query(sqlx::AssertSqlSafe(locator_query))
+                    .bind(&id)
+                    .bind(created_at)
+                    .bind(&tenant_id)
+                    .bind(&key_id)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
+                if locator.is_none() && matches!(self.backend, DatabaseBackend::PostgreSql) {
+                    let found: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_record_locators WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4")
+                        .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
+                        .fetch_one(&mut *transaction).await?;
+                    if found != 0 {
+                        continue;
+                    }
+                }
+                let (settled, archive): (Option<String>, Option<String>) = match locator {
+                    Some(row) => (
+                        row.try_get("finished_event_envelope_json")?,
+                        row.try_get("archive_event_envelope_json")?,
+                    ),
+                    None => (None, None),
+                };
+                let operational = sqlx::query_scalar::<_, String>(
+                    "SELECT finished_event_envelope_json FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1",
+                )
+                    .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
+                    .fetch_optional(&mut *transaction).await?;
+                let selected = match (settled, operational) {
+                    (Some(settled), Some(operational)) => {
+                        if FrozenOperationalEvents::follows_operational(&settled)? {
+                            Some((operational, TerminalEventAuthority::Operational))
+                        } else {
+                            Some((settled, TerminalEventAuthority::Settled))
+                        }
+                    }
+                    (Some(settled), None) => Some((settled, TerminalEventAuthority::Settled)),
+                    (None, Some(operational)) => {
+                        Some((operational, TerminalEventAuthority::Operational))
+                    }
+                    (None, None) => None,
+                };
+                if let Some(archive) = archive {
+                    use crate::db::history_immutable_outbox::FrozenArchiveEvents;
+                    let batch = FrozenArchiveEvents::read(&archive)?;
+                    let waits_for_terminal = selected
+                        .as_ref()
+                        .map(|(_, authority)| batch.waits_for(*authority))
+                        .transpose()?
+                        .unwrap_or(false);
+                    if !waits_for_terminal {
+                        if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
+                            transaction.rollback().await?;
+                            continue;
+                        }
+                        let rest = batch
+                            .publish_first(&mut transaction, (&tenant_id, &key_id, &id))
+                            .await?;
+                        let ack = sqlx::query("UPDATE request_record_locators SET archive_event_envelope_json=$1 WHERE id=$2 AND archive_event_envelope_json=$3")
+                            .bind(rest).bind(&id).bind(archive).execute(&mut *transaction).await?;
+                        if ack.rows_affected() != 1 {
+                            return Err(AppError::storage("history_archive_event_ack"));
+                        }
+                        transaction.commit().await?;
+                        continue;
+                    }
+                }
+                if let Some((envelope, authority)) = selected {
+                    if authority == TerminalEventAuthority::Operational
+                        && matches!(self.backend, DatabaseBackend::PostgreSql)
+                        && sqlx::query("SELECT request_id FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1 FOR UPDATE SKIP LOCKED")
+                            .bind(&id).fetch_optional(&mut *transaction).await?.is_none()
+                    {
+                        continue;
+                    }
+                    let identity = (tenant_id.as_str(), key_id.as_str(), id.as_str());
+                    if !archives
+                        && !FrozenOperationalEvents::try_lock_mode(&mut transaction).await?
+                    {
+                        transaction.rollback().await?;
+                        continue;
+                    }
+                    if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
+                        transaction.rollback().await?;
+                        continue;
+                    }
+                    let ack_sql = match authority {
+                        TerminalEventAuthority::Operational => {
+                            FrozenOperationalEvents::publish(&mut transaction, &envelope, identity)
+                                .await?;
+                            "UPDATE proxy_operational_terminals SET finished_event_pending=0,finished_event_envelope_json=NULL WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1"
+                        }
+                        TerminalEventAuthority::Settled => {
+                            FrozenOperationalEvents::publish_as(
+                                &mut transaction,
+                                &envelope,
+                                identity,
+                                authority,
+                            )
+                            .await?;
+                            "UPDATE request_record_locators SET finished_event_envelope_json=NULL WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_envelope_json IS NOT NULL"
+                        }
+                    };
+                    let acknowledged = sqlx::query(ack_sql)
+                        .bind(&id)
+                        .bind(created_at)
+                        .bind(&tenant_id)
+                        .bind(&key_id)
+                        .execute(&mut *transaction)
+                        .await?;
+                    if acknowledged.rows_affected() != 1 {
+                        return Err(AppError::storage("history_operational_event_ack_conflict"));
+                    }
+                    transaction.commit().await?;
                     continue;
                 }
             }
@@ -105,6 +557,7 @@ impl Database {
             .await?;
             transaction.commit().await?;
         }
+        self.recover_legacy_started_duty_page().await?;
         Ok(())
     }
 
@@ -156,7 +609,8 @@ impl Database {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
             DatabaseBackend::Sqlite => "",
         };
-        let eligibility = terminal_claim_eligibility(1, 3);
+        let eligibility =
+            terminal_claim_eligibility(1, 3, self.can_drain_deferred_terminal_events());
         let statement = format!(
             "UPDATE terminal_projection_outbox SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE {eligibility} ORDER BY completed_at, request_id LIMIT $4{suffix}) RETURNING request_id"
         );
@@ -210,10 +664,10 @@ impl Database {
         let mut transaction = self.begin_write_transaction().await?;
         timings.enter(ProjectionStage::StatsGate);
         lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
-        timings.enter(ProjectionStage::OutboxClaim);
-        let now = unix_millis();
         let request_id = request_id.to_string();
         let owner = lease_owner.to_string();
+        timings.enter(ProjectionStage::OutboxClaim);
+        let now = unix_millis();
         let claimed = sqlx::query(
             "UPDATE terminal_projection_outbox SET lease_owner = lease_owner WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 RETURNING tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at",
         )
@@ -332,6 +786,14 @@ impl Database {
             ),
             None => None,
         };
+        if self.can_drain_deferred_terminal_events()
+            && (!super::lifecycle::try_request_event_cursor(&mut transaction).await?
+                || !terminal_events_are_delivered_in_transaction(&mut transaction, &request_id, self.can_drain_archive_events()).await?)
+        {
+            transaction.rollback().await?;
+            self.release_terminal_projection_lease(&request_id, &owner).await?;
+            return Ok(false);
+        }
         timings.enter(ProjectionStage::EventPublish);
         crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
             &mut transaction, pending_started, prepared, now, task.try_get("completed_at")?,
@@ -342,6 +804,19 @@ impl Database {
         }.await;
         timings.finish(result.is_err());
         (result, timings)
+    }
+
+    async fn release_terminal_projection_lease(
+        &self,
+        request_id: &str,
+        owner: &str,
+    ) -> Result<(), AppError> {
+        sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=NULL,lease_expires_at=NULL WHERE request_id=$1 AND lease_owner=$2 AND projected_at IS NULL")
+            .bind(request_id)
+            .bind(owner)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn project_terminal_account_receipt(

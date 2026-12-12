@@ -7,10 +7,15 @@ export async function revealWindowedTableRow(table: Locator, target: Locator): P
   await eventually(async () => assert.equal(await table.evaluate(element =>
     element.closest('[aria-busy]')?.getAttribute('aria-busy') !== 'true'), true), 30_000);
   const show = async () => {
-    if (!await target.count()) return false;
-    await target.scrollIntoViewIfNeeded();
-    await target.waitFor({ state: 'visible' });
-    return true;
+    // Measurement or sorting can evict a resident row between a count and
+    // Playwright's stability check. Resolve and scroll in one browser turn.
+    const found = await target.evaluateAll(rows => {
+      if (rows.length > 1) throw new Error('Ambiguous windowed table row');
+      if (!rows.length) return false;
+      rows[0].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      return true;
+    });
+    return found && await target.isVisible();
   };
   if (await show()) return;
   const first = table.locator('tbody tr[data-window-key]').first();

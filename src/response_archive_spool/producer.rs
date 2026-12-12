@@ -1507,7 +1507,7 @@ async fn stage_captured_response(
     state: &AppState,
     source: &Arc<crate::gateway_body::carrier::BodyCarrier>,
     staging: crate::archive_staging::ArchiveStagingKey,
-    workspace: Option<Arc<CaptureQueueMemory>>,
+    memory: &CaptureQueueMemory,
 ) -> Result<
     (
         crate::archive::StagedArchiveObject,
@@ -1515,9 +1515,20 @@ async fn stage_captured_response(
     ),
     AppError,
 > {
+    // A single acknowledged spill is already the complete staged body. It
+    // needs neither multipart credit nor an upload slot to proceed to CAS.
     if let Some(staged) = source.sealed_staged_reference() {
         return Ok((staged.clone(), None));
     }
+    let workspace = if memory._archive_permit.is_none() {
+        Some(response_upload_workspace(state).await?)
+    } else {
+        None
+    };
+    let _upload_metrics = state.metrics.memory_usage(
+        crate::metrics::MemoryComponent::StreamCapture,
+        super::CAPTURE_MEMORY_BYTES,
+    );
     let locator = format!(
         "{}/carrier-{}",
         staging.canonical_prefix(),
@@ -1707,19 +1718,8 @@ async fn publish_captured_response(
             }
         };
     let (staged, staging_owner) = loop {
-        let staged_attempt = async {
-            let _upload_memory = if memory._archive_permit.is_none() {
-                Some(response_upload_workspace(&state).await?)
-            } else {
-                None
-            };
-            let _upload_metrics = state.metrics.memory_usage(
-                crate::metrics::MemoryComponent::StreamCapture,
-                super::CAPTURE_MEMORY_BYTES,
-            );
-            stage_captured_response(&state, &source, captured.staging, _upload_memory).await
-        }
-        .await;
+        let staged_attempt =
+            stage_captured_response(&state, &source, captured.staging, &memory).await;
         match staged_attempt {
             Ok(staged) => break staged,
             Err(error @ AppError::Storage { .. }) => {

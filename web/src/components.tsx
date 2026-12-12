@@ -463,6 +463,7 @@ export function DrawerFrame({
     for (const { parent } of branches) backgroundObserver.observe(parent, { childList: true });
     const keydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (event.defaultPrevented) return;
         event.preventDefault();
         onCloseRef.current();
         return;

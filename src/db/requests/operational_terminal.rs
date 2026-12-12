@@ -94,33 +94,45 @@ impl Database {
         .await
     }
 
-    async fn record_pending_proxy_operational_terminal_inner(
-        &self,
-        claim: &PendingProxySettlementClaim,
+    // Construct this terminal future outside its caller's poll frame. Keep
+    // synchronous and deferred receipt branches in the same implementation.
+    #[inline(never)]
+    fn record_pending_proxy_operational_terminal_inner<'a>(
+        &'a self,
+        claim: &'a PendingProxySettlementClaim,
         receipt_id: Uuid,
-        terminal: &PendingProxyOperationalTerminal,
+        terminal: &'a PendingProxyOperationalTerminal,
         upstream_attribution: ProxyRequestUpstreamAttribution,
         require_expired: bool,
-    ) -> Result<PendingProxyOperationalTerminalAck, AppError> {
-        validate(terminal)?;
-        let attribution = match upstream_attribution {
-            ProxyRequestUpstreamAttribution::KeepSelected => {
-                serde_json::json!({"kind": "keep_selected"})
-            }
-            ProxyRequestUpstreamAttribution::LastDispatched(ids) => {
-                serde_json::json!({"kind": "last_dispatched", "ids": ids})
-            }
-        };
-        let bytes = serde_json::to_vec(&serde_json::json!({
-            "version": 1, "claim": claim, "receipt_id": receipt_id,
-            "terminal": terminal, "attribution": attribution,
-        }))
-        .map_err(|_| {
-            AppError::internal("operational_terminal_record_pending_proxy_operational_terminal_1")
-        })?;
-        let operational_digest = blake3::hash(&bytes).to_hex().to_string();
-        let mut tx = self.begin_write_transaction().await?;
-        let locator = sqlx::query(
+    ) -> std::pin::Pin<
+        Box<
+            impl std::future::Future<Output = Result<PendingProxyOperationalTerminalAck, AppError>>
+            + Send
+            + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            validate(terminal)?;
+            let attribution = match upstream_attribution {
+                ProxyRequestUpstreamAttribution::KeepSelected => {
+                    serde_json::json!({"kind": "keep_selected"})
+                }
+                ProxyRequestUpstreamAttribution::LastDispatched(ids) => {
+                    serde_json::json!({"kind": "last_dispatched", "ids": ids})
+                }
+            };
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "version": 1, "claim": claim, "receipt_id": receipt_id,
+                "terminal": terminal, "attribution": attribution,
+            }))
+            .map_err(|_| {
+                AppError::internal(
+                    "operational_terminal_record_pending_proxy_operational_terminal_1",
+                )
+            })?;
+            let operational_digest = blake3::hash(&bytes).to_hex().to_string();
+            let mut tx = self.begin_write_transaction().await?;
+            let locator = sqlx::query(
             "SELECT created_at FROM request_record_locators WHERE id = $1 AND tenant_id = $2 AND key_id = $3",
         )
         .bind(claim.request_id.to_string())
@@ -129,77 +141,81 @@ impl Database {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(conflict)?;
-        let created_at: i64 = locator.try_get("created_at")?;
-        if terminal.completed_at < created_at {
-            return Err(conflict());
-        }
-        // Same private request row first as claim/finalizer. No completed_at
-        // predicate: an exact operational receipt may arrive after accounting.
-        let (owned, _) = self
-            .lock_request_terminal_owner(
-                &mut tx,
-                claim.request_id,
-                claim.tenant_id,
-                claim.key_id,
-                claim.reservation_id,
-                (Some(created_at), super::owner::TerminalLockScope::Any),
-            )
-            .await?;
-        if owned != 1 {
-            return Err(conflict());
-        }
-        if require_expired {
-            let now = self.request_owner_now(&mut tx).await?;
-            let eligible = sqlx::query("SELECT 1 FROM request_records q WHERE q.id = $1 AND q.created_at = $2 AND q.tenant_id = $3 AND q.key_id = $4 AND q.reservation_id = $5 AND q.proxy_owner_token = $7 AND q.completed_at IS NULL AND q.proxy_owner_expires_at IS NOT NULL AND q.proxy_owner_expires_at <= $6 AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id = q.id)")
-                .bind(claim.request_id.to_string()).bind(created_at).bind(claim.tenant_id.to_string()).bind(claim.key_id.to_string()).bind(claim.reservation_id.to_string()).bind(now).bind(claim.owner_token.to_string())
-                .fetch_optional(&mut *tx).await?;
-            if eligible.is_none() {
+            let created_at: i64 = locator.try_get("created_at")?;
+            if terminal.completed_at < created_at {
                 return Err(conflict());
             }
-        }
-        let authority = sqlx::query(
+            // Same private request row first as claim/finalizer. No completed_at
+            // predicate: an exact operational receipt may arrive after accounting.
+            let (owned, _) = self
+                .lock_request_terminal_owner(
+                    &mut tx,
+                    claim.request_id,
+                    claim.tenant_id,
+                    claim.key_id,
+                    claim.reservation_id,
+                    (Some(created_at), super::owner::TerminalLockScope::Any),
+                )
+                .await?;
+            if owned != 1 {
+                return Err(conflict());
+            }
+            if require_expired {
+                let now = self.request_owner_now(&mut tx).await?;
+                let eligible = sqlx::query("SELECT 1 FROM request_records q WHERE q.id = $1 AND q.created_at = $2 AND q.tenant_id = $3 AND q.key_id = $4 AND q.reservation_id = $5 AND q.proxy_owner_token = $7 AND q.completed_at IS NULL AND q.proxy_owner_expires_at IS NOT NULL AND q.proxy_owner_expires_at <= $6 AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id = q.id)")
+                .bind(claim.request_id.to_string()).bind(created_at).bind(claim.tenant_id.to_string()).bind(claim.key_id.to_string()).bind(claim.reservation_id.to_string()).bind(now).bind(claim.owner_token.to_string())
+                .fetch_optional(&mut *tx).await?;
+                if eligible.is_none() {
+                    return Err(conflict());
+                }
+            }
+            let authority = sqlx::query(
             "SELECT tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,state FROM pending_proxy_settlements WHERE request_id = $1",
         )
         .bind(claim.request_id.to_string())
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(conflict)?;
-        for (column, expected) in [
-            ("tenant_id", claim.tenant_id.to_string()),
-            ("key_id", claim.key_id.to_string()),
-            ("account_id", claim.account_id.to_string()),
-            ("reservation_id", claim.reservation_id.to_string()),
-            ("owner_token", claim.owner_token.to_string()),
-            ("fence", claim.fence.to_string()),
-            ("contract_digest", claim.contract_digest.clone()),
-        ] {
-            if authority.try_get::<String, _>(column)? != expected {
+            for (column, expected) in [
+                ("tenant_id", claim.tenant_id.to_string()),
+                ("key_id", claim.key_id.to_string()),
+                ("account_id", claim.account_id.to_string()),
+                ("reservation_id", claim.reservation_id.to_string()),
+                ("owner_token", claim.owner_token.to_string()),
+                ("fence", claim.fence.to_string()),
+                ("contract_digest", claim.contract_digest.clone()),
+            ] {
+                if authority.try_get::<String, _>(column)? != expected {
+                    return Err(conflict());
+                }
+            }
+            let contract: Value = serde_json::from_str(
+                &authority.try_get::<String, _>("contract_json")?,
+            )
+            .map_err(|_| {
+                AppError::internal(
+                    "operational_terminal_record_pending_proxy_operational_terminal_2",
+                )
+            })?;
+            let contract_bytes = serde_json::to_vec(&contract).map_err(|_| {
+                AppError::internal(
+                    "operational_terminal_record_pending_proxy_operational_terminal_3",
+                )
+            })?;
+            if blake3::hash(&contract_bytes).to_hex().as_str() != claim.contract_digest {
                 return Err(conflict());
             }
-        }
-        let contract: Value = serde_json::from_str(
-            &authority.try_get::<String, _>("contract_json")?,
-        )
-        .map_err(|_| {
-            AppError::internal("operational_terminal_record_pending_proxy_operational_terminal_2")
-        })?;
-        let contract_bytes = serde_json::to_vec(&contract).map_err(|_| {
-            AppError::internal("operational_terminal_record_pending_proxy_operational_terminal_3")
-        })?;
-        if blake3::hash(&contract_bytes).to_hex().as_str() != claim.contract_digest {
-            return Err(conflict());
-        }
-        if contract["input_ceiling"].as_i64() != Some(claim.input_token_ceiling)
-            || contract["output_ceiling"].as_i64() != Some(claim.output_token_ceiling)
-            || contract["tier"].as_str() != Some(claim.requested_service_tier.as_str())
-            || !matches!(
-                authority.try_get::<String, _>("state")?.as_str(),
-                "pending" | "applied"
-            )
-        {
-            return Err(conflict());
-        }
-        if let Some(existing) = sqlx::query(
+            if contract["input_ceiling"].as_i64() != Some(claim.input_token_ceiling)
+                || contract["output_ceiling"].as_i64() != Some(claim.output_token_ceiling)
+                || contract["tier"].as_str() != Some(claim.requested_service_tier.as_str())
+                || !matches!(
+                    authority.try_get::<String, _>("state")?.as_str(),
+                    "pending" | "applied"
+                )
+            {
+                return Err(conflict());
+            }
+            if let Some(existing) = sqlx::query(
             "SELECT receipt_id, operational_digest FROM proxy_operational_terminals WHERE request_id = $1",
         )
         .bind(claim.request_id.to_string())
@@ -276,15 +292,41 @@ impl Database {
                 Some(row) => Some(crate::db::history_immutable_outbox::EventDraft::from_row(row)?.prepare(&mut tx).await?),
                 None => None,
             };
+            if self.defer_terminal_events_for_request(&mut tx, &claim.request_id.to_string()).await? {
+                let finished = prepared.ok_or_else(conflict)?;
+                let envelope = crate::db::history_immutable_outbox::FrozenOperationalEvents::freeze(
+                    &mut tx, pending_started, finished,
+                )
+                .await?;
+                // The exact owner row already serializes with ordinary request
+                // settlement. The locator also fences archive acceptance.
+                if self.should_defer_archive_events() && matches!(self.backend, DatabaseBackend::PostgreSql) {
+                    sqlx::query("SELECT id FROM request_record_locators WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE")
+                        .bind(claim.request_id.to_string()).bind(created_at)
+                        .bind(claim.tenant_id.to_string()).bind(claim.key_id.to_string())
+                        .fetch_one(&mut *tx).await?;
+                }
+                let queued = sqlx::query("UPDATE proxy_operational_terminals SET finished_event_pending=1, finished_event_envelope_json=$1 WHERE request_id=$2 AND receipt_id=$3 AND finished_event_pending IS NULL")
+                    .bind(envelope)
+                    .bind(claim.request_id.to_string())
+                    .bind(receipt_id.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+                if queued.rows_affected() != 1 {
+                    return Err(conflict());
+                }
+            } else {
             crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(&mut tx, pending_started, prepared, terminal.completed_at, terminal.completed_at).await?;
+            }
         }
-        tx.commit().await?;
-        Ok(PendingProxyOperationalTerminalAck {
-            request_id: claim.request_id,
-            reservation_id: claim.reservation_id,
-            fence: claim.fence,
-            receipt_id,
-            operational_digest,
+            tx.commit().await?;
+            Ok(PendingProxyOperationalTerminalAck {
+                request_id: claim.request_id,
+                reservation_id: claim.reservation_id,
+                fence: claim.fence,
+                receipt_id,
+                operational_digest,
+            })
         })
     }
 

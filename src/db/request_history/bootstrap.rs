@@ -286,6 +286,8 @@ impl Database {
         if activated.is_none() {
             return Err(HistoryError::Changed);
         }
+        self.require_operational_events_drained(&mut transaction)
+            .await?;
         Self::history_mark_activation(&mut transaction).await?;
         transaction.commit().await?;
         Ok(())
@@ -293,7 +295,10 @@ impl Database {
 }
 
 impl CaptureDefinition {
-    async fn matches(&self, transaction: &mut Transaction<'_, Any>) -> Result<bool, HistoryError> {
+    pub(super) async fn matches(
+        &self,
+        transaction: &mut Transaction<'_, Any>,
+    ) -> Result<bool, HistoryError> {
         let trigger_type = match self.event {
             "INSERT" => 5_i64,
             "UPDATE" => 17,

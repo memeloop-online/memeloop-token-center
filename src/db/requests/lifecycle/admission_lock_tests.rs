@@ -565,7 +565,7 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     assert_eq!(owner.request_id, request_id);
     assert_eq!(owner.reservation_id, started.reservation.id);
     let committed: (String, String, i64, i64) = sqlx::query_as(
-        "SELECT reservation_id,proxy_owner_token,proxy_owner_expires_at,started_event_pending FROM request_records WHERE id=$1",
+        "SELECT reservation_id,proxy_owner_token,proxy_owner_expires_at,(SELECT COUNT(*) FROM request_started_event_duties d WHERE d.request_id=r.id AND d.created_at=r.created_at) FROM request_records r WHERE id=$1",
     ).bind(request_id.to_string()).fetch_one(&fixture.contender.pool).await.unwrap();
     assert_eq!(committed.0, owner.reservation_id.to_string());
     assert_eq!(committed.1, owner.token.to_string());
@@ -642,5 +642,219 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         (Some("upstream_response_headers".to_owned()), None)
     );
     assert_eq!(fixture.amounts().await, (999_970, 30, 0, 30));
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes_once() {
+    let fixture = Fixture::postgres()
+        .await
+        .expect("PostgreSQL fixture required");
+    let request_id = Uuid::now_v7();
+    let mut cursor = fixture.contender.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+        .bind(REQUEST_EVENT_CURSOR_LOCK_NAMESPACE)
+        .bind(REQUEST_EVENT_CURSOR_LOCK_KEY)
+        .execute(&mut *cursor)
+        .await
+        .unwrap();
+    let admission = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.database.start_proxy_forwarding_admission(
+            StartProxyRequest {
+                request_id,
+                key: &fixture.key,
+                price: &fixture.price,
+                input_token_ceiling: 10,
+                output_token_ceiling: 20,
+                protocol: "openai",
+                model: "admission-model",
+                request_object: "gap://synthetic-thin/request",
+                upstream_account_id: None,
+                model_route_id: None,
+            },
+            None,
+            None,
+            true,
+        ),
+    )
+    .await
+    .expect("admission must not acquire the event cursor")
+    .unwrap();
+    assert!(admission.initial_owner.is_some());
+    assert_eq!(fixture.amounts().await, (999_970, 30, 0, 30));
+    let absent:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('request_records') AND attname='started_event_pending' AND NOT attisdropped)").fetch_one(&fixture.contender.pool).await.unwrap();
+    assert!(
+        absent,
+        "fresh PostgreSQL requires neither legacy column nor partition index"
+    );
+    let pending = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM request_started_event_duties WHERE request_id=$1",
+        )
+        .bind(request_id.to_string())
+        .fetch_one(&fixture.contender.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(pending().await, 1);
+    sqlx::query("DELETE FROM request_records WHERE id=$1")
+        .bind(request_id.to_string())
+        .execute(&fixture.contender.pool)
+        .await
+        .unwrap();
+    fixture
+        .database
+        .publish_pending_proxy_started_events()
+        .await
+        .unwrap();
+    assert_eq!(
+        pending().await,
+        1,
+        "cursor contention must roll back the claim"
+    );
+    cursor.rollback().await.unwrap();
+    fixture
+        .database
+        .publish_pending_proxy_started_events()
+        .await
+        .unwrap();
+    fixture
+        .database
+        .publish_pending_proxy_started_events()
+        .await
+        .unwrap();
+    assert_eq!(pending().await, 0);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='started'",
+    )
+    .bind(request_id.to_string())
+    .fetch_one(&fixture.contender.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(
+        fixture
+            .database
+            .settle_usage(&admission.reservation, 3, 5)
+            .await
+            .unwrap(),
+        8
+    );
+    assert_eq!(
+        fixture
+            .database
+            .settle_usage(&admission.reservation, 3, 5)
+            .await
+            .unwrap(),
+        8
+    );
+    assert_eq!(fixture.amounts().await, (999_992, 0, 8, 0));
+
+    // An old column may remain after all old publishers stop. Physical column
+    // existence must not force new markers or an endless compatibility sweep.
+    sqlx::query(
+        "ALTER TABLE request_records ADD COLUMN started_event_pending BIGINT NOT NULL DEFAULT 0",
+    )
+    .execute(&fixture.database.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE request_started_duty_receipt SET legacy_column=true,legacy_writers_active=true,legacy_sweep_complete=false")
+        .execute(&fixture.database.pool).await.unwrap();
+    fixture
+        .database
+        .retire_legacy_started_publishers()
+        .await
+        .unwrap();
+    for _ in 0..256 {
+        fixture
+            .database
+            .recover_legacy_started_duty_page()
+            .await
+            .unwrap();
+        let complete: bool = sqlx::query_scalar(
+            "SELECT legacy_sweep_complete FROM request_started_duty_receipt WHERE singleton=1",
+        )
+        .fetch_one(&fixture.database.pool)
+        .await
+        .unwrap();
+        if complete {
+            break;
+        }
+    }
+    let complete: bool = sqlx::query_scalar(
+        "SELECT legacy_sweep_complete FROM request_started_duty_receipt WHERE singleton=1",
+    )
+    .fetch_one(&fixture.database.pool)
+    .await
+    .unwrap();
+    assert!(complete);
+    let second_id = Uuid::now_v7();
+    fixture
+        .database
+        .start_proxy_forwarding_admission(
+            StartProxyRequest {
+                request_id: second_id,
+                key: &fixture.key,
+                price: &fixture.price,
+                input_token_ceiling: 10,
+                output_token_ceiling: 20,
+                protocol: "openai",
+                model: "admission-model",
+                request_object: "gap://synthetic-thin/second",
+                upstream_account_id: None,
+                model_route_id: None,
+            },
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let old_marker: i64 =
+        sqlx::query_scalar("SELECT started_event_pending FROM request_records WHERE id=$1")
+            .bind(second_id.to_string())
+            .fetch_one(&fixture.database.pool)
+            .await
+            .unwrap();
+    assert_eq!(old_marker, 0);
+    let legacy: bool = sqlx::query_scalar(
+        "SELECT legacy_marker FROM request_started_event_duties WHERE request_id=$1",
+    )
+    .bind(second_id.to_string())
+    .fetch_one(&fixture.database.pool)
+    .await
+    .unwrap();
+    assert!(!legacy);
+    // Make an accidental rescan fail deterministically instead of inferring it
+    // from unchanged row counts. A completed handoff never locks this checkpoint.
+    let mut checkpoint = fixture.contender.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE request_started_duty_scan IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *checkpoint)
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.database.recover_legacy_started_duty_page(),
+    )
+    .await
+    .expect("completed handoff must not rescan")
+    .unwrap();
+    checkpoint.rollback().await.unwrap();
+    fixture
+        .database
+        .retire_legacy_started_publishers()
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT legacy_sweep_complete FROM request_started_duty_receipt WHERE singleton=1"
+        )
+        .fetch_one(&fixture.database.pool)
+        .await
+        .unwrap(),
+        "handoff replay must not restart the sweep"
+    );
     fixture.close().await;
 }

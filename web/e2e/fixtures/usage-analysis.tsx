@@ -1,3 +1,4 @@
+import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 
 import { I18nProvider } from '../../src/i18n';
@@ -100,6 +101,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   return json([]);
 };
 
+activateOperatorFixtureSession('mts_usage_fixture');
 createRoot(document.getElementById('root')!).render(
   <I18nProvider><MtcFluentProvider><UsageAnalysis token="mts_usage_fixture" tenant="fixture-tenant" upstreams={[]} onOpenSession={() => undefined} /></MtcFluentProvider></I18nProvider>,
 );

@@ -174,11 +174,16 @@ impl Write for Sink<'_> {
     }
 }
 
+pub(crate) fn same_raw_bytes(expected: &CasArchiveObject, observed: &CasArchiveObject) -> bool {
+    expected.size_bytes == observed.size_bytes && expected.blake3_digest == observed.blake3_digest
+}
+
 struct Context {
     archive: ArchiveStore,
     runtime: tokio::runtime::Handle,
     tenant: Uuid,
     scratch: Option<ScratchScope>,
+    exact_sources: Option<[CasArchiveObject; 2]>,
     scratch_key: tokio::sync::OnceCell<ArchiveStagingKey>,
     temporary: std::sync::Mutex<Vec<(Option<ArchiveStagingKey>, String)>>,
 }
@@ -637,6 +642,7 @@ pub(crate) struct PreparedSessionBody {
     pub request_digest: [u8; 32],
     pub publication: super::SemanticPublication,
     pub coverage_complete: bool,
+    pub exact_raw_objects: Option<[CasArchiveObject; 2]>,
 }
 
 impl Context {
@@ -727,9 +733,16 @@ impl Context {
             request,
             side,
         ))?;
+        let expected = self
+            .exact_sources
+            .as_ref()
+            .map(|sources| &sources[usize::from(side == "response")]);
         if let Some(object) = &published
             && object.object_locator == locator
         {
+            if expected.is_some_and(|expected| !same_raw_bytes(expected, object)) {
+                return Err(AppError::storage("exact_session_body_source_changed"));
+            }
             return Ok(object.clone());
         }
         let mut reader = self.reader(locator)?;
@@ -745,6 +758,11 @@ impl Context {
             digest.update(&buffer[..count]);
         }
         let digest = digest.finalize().to_hex().to_string();
+        if expected
+            .is_some_and(|expected| expected.size_bytes != size || expected.blake3_digest != digest)
+        {
+            return Err(AppError::storage("exact_session_body_source_changed"));
+        }
         if let Some(object) = published {
             if object.size_bytes != size || object.blake3_digest != digest {
                 return Err(AppError::Conflict(
@@ -953,17 +971,6 @@ impl Context {
     }
 }
 
-struct HashWriter(blake3::Hasher);
-impl Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn substitute_media(
     document: &mut Value,
     media: &[super::ConversationMedia],
@@ -1088,6 +1095,7 @@ impl ArchiveStore {
         .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_session_body_streamed_with_database(
         &self,
@@ -1098,6 +1106,31 @@ impl ArchiveStore {
         request_locator: String,
         response_locator: Option<String>,
         response_complete: bool,
+    ) -> Result<Option<PreparedSessionBody>, AppError> {
+        self.prepare_session_body_with_exact_sources(
+            database,
+            tenant,
+            request,
+            hints,
+            request_locator,
+            response_locator,
+            response_complete,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_session_body_with_exact_sources(
+        &self,
+        database: Option<Database>,
+        tenant: Uuid,
+        request: Uuid,
+        hints: crate::conversation::ConversationHints,
+        request_locator: String,
+        response_locator: Option<String>,
+        response_complete: bool,
+        exact_sources: Option<[CasArchiveObject; 2]>,
     ) -> Result<Option<PreparedSessionBody>, AppError> {
         let scratch = self
             .cas_backend_identity()?
@@ -1122,6 +1155,7 @@ impl ArchiveStore {
             runtime: tokio::runtime::Handle::current(),
             tenant,
             scratch,
+            exact_sources,
             scratch_key: tokio::sync::OnceCell::new(),
             temporary: std::sync::Mutex::new(Vec::new()),
         };
@@ -1369,10 +1403,6 @@ impl Context {
         for atom in &mut atoms {
             let old_hash = atom.content_hash.clone();
             let origin = atom.content.as_object_mut().unwrap().remove("origin");
-            let mut digest = HashWriter(blake3::Hasher::new());
-            encode(self, &references, &atom.content, &mut digest)?;
-            atom.content_hash = digest.0.finalize().to_hex().to_string();
-            atom.instance_hash = atom.content_hash.clone();
             origins.push(
                 origin
                     .and_then(|origin| origin.as_str().map(str::to_owned))
@@ -1392,7 +1422,9 @@ impl Context {
             }
             let mut sink = Sink::new(self);
             encode(self, &references, &atom.content, &mut sink)?;
-            let (object, chars, _) = sink.finish()?;
+            let (object, chars, digest) = sink.finish()?;
+            atom.content_hash = digest;
+            atom.instance_hash = atom.content_hash.clone();
             atom.content = serde_json::to_value(ConversationBodyReference {
                 conversation_body_v1: object,
                 chars,
@@ -1415,6 +1447,9 @@ impl Context {
             && !protocol_incomplete
             && response_valid
             && gaps.is_empty();
+        if self.exact_sources.is_some() && !coverage_complete {
+            return Err(AppError::storage("exact_session_body_coverage_incomplete"));
+        }
         // Metadata is published into the current CAS target. Historical atom
         // bodies retain their own qualified locators and may live elsewhere.
         let backend_identity = self.archive.cas_backend_identity()?.map(str::to_owned);
@@ -1452,21 +1487,28 @@ impl Context {
                 gaps,
             },
         };
-        for node in &nodes {
+        const PAGE_SIZE: usize = 64;
+        for page in nodes.chunks(PAGE_SIZE) {
             self.runtime
-                .block_on(self.archive.put_semantic_prefix_node(
-                    &manifest,
-                    &super::SemanticNode {
-                        node_hash: node.node_hash.clone(),
-                        parent_hash: node.parent_hash.clone(),
-                        atom_hash: node.atom_hash.clone(),
-                        depth: node.depth as u64,
+                .block_on(futures_util::future::try_join_all(page.iter().map(
+                    |node| async {
+                        self.archive
+                            .put_semantic_prefix_node(
+                                &manifest,
+                                &super::SemanticNode {
+                                    node_hash: node.node_hash.clone(),
+                                    parent_hash: node.parent_hash.clone(),
+                                    atom_hash: node.atom_hash.clone(),
+                                    depth: node.depth as u64,
+                                },
+                            )
+                            .await
                     },
-                ))?;
+                )))?;
         }
-        for start in (0..atoms.len()).step_by(64) {
+        for start in (0..atoms.len()).step_by(PAGE_SIZE) {
             let mut instances = Vec::new();
-            for ordinal in start..(start + 64).min(atoms.len()) {
+            for ordinal in start..(start + PAGE_SIZE).min(atoms.len()) {
                 let atom = &atoms[ordinal];
                 let node = &nodes[ordinal];
                 let reference: ConversationBodyReference =
@@ -1519,6 +1561,15 @@ impl Context {
                 .map_err(|_| invalid())?,
         )
         .max(1);
+        let exact_raw_objects = if self.exact_sources.is_some() {
+            let raw = manifest.raw_sources.as_ref().ok_or_else(invalid)?;
+            Some([
+                raw.request.clone(),
+                raw.response.clone().ok_or_else(invalid)?,
+            ])
+        } else {
+            None
+        };
         let publication = self
             .runtime
             .block_on(self.archive.publish_semantic_manifest(&manifest))?;
@@ -1530,6 +1581,7 @@ impl Context {
             request_digest,
             publication,
             coverage_complete,
+            exact_raw_objects,
         }))
     }
 }

@@ -29,11 +29,13 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(modern.track, SchemaTrack::Linear169);
+    assert_eq!(modern.track, SchemaTrack::StartedDuty { generation: 176 });
     for mutation in [
+        "ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement",
         "ALTER TABLE existing_session_archive_anchors DROP COLUMN publication_json",
-        "ALTER TABLE request_records ALTER COLUMN started_event_pending SET DEFAULT 2",
-        "DROP INDEX request_records_started_pending",
+        "ALTER TABLE request_started_event_duties DROP COLUMN event_envelope_json",
+        "ALTER TABLE request_started_event_duties DROP CONSTRAINT request_started_event_duties_request_id_key",
+        "DROP TABLE operator_identity_links",
         "DELETE FROM schema_migrations WHERE version=100",
     ] {
         let mut tx = db.pool.begin().await.unwrap();
@@ -50,8 +52,20 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
         tx.rollback().await.unwrap();
     }
 
-    sqlx::raw_sql("DROP TABLE existing_session_archive_anchors; DELETE FROM schema_migrations WHERE version=169; DROP TRIGGER request_locator_exact_import_guard ON request_record_locators; DROP TRIGGER unlinked_exact_import_insert_guard ON session_archive_unlinked_requests; DROP TRIGGER unlinked_exact_import_update_guard ON session_archive_unlinked_requests; DROP FUNCTION guard_native_exact_import_identity(); DROP FUNCTION guard_unlinked_exact_import_identity(); DROP TABLE exact_import_receipts; DROP TABLE request_identity_claims; DELETE FROM schema_migrations WHERE version=168; DROP INDEX session_routing_terminals_key_pair_idx; ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session,DROP COLUMN key_pair_signal,DROP COLUMN key_credential_generation,DROP COLUMN upstream_credential_generation,DROP COLUMN upstream_transport_revision,DROP COLUMN upstream_model,DROP COLUMN key_endpoint; DELETE FROM schema_migrations WHERE version=167; DROP TABLE upstream_oauth_rejected_generations; DELETE FROM schema_migrations WHERE version=166; ALTER TABLE request_history_baseline_runs DROP COLUMN read_model_version,DROP COLUMN activation_epoch,DROP COLUMN chunk_count,DROP COLUMN manifest_hash,DROP COLUMN sources_complete,DROP COLUMN parity_json,DROP COLUMN target_identity; DELETE FROM schema_migrations WHERE version=165;")
+    sqlx::raw_sql("DROP INDEX request_record_locators_created_tenant_id_idx; ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement; DELETE FROM schema_migrations WHERE version IN (173,174,175,176); DROP TABLE operator_human_grants; DROP TABLE operator_browser_sessions; DROP TABLE operator_identity_links; DELETE FROM schema_migrations WHERE version IN (170,171,172); DROP TABLE existing_session_archive_anchors; DELETE FROM schema_migrations WHERE version=169; DROP TRIGGER request_locator_exact_import_guard ON request_record_locators; DROP TRIGGER unlinked_exact_import_insert_guard ON session_archive_unlinked_requests; DROP TRIGGER unlinked_exact_import_update_guard ON session_archive_unlinked_requests; DROP FUNCTION guard_native_exact_import_identity(); DROP FUNCTION guard_unlinked_exact_import_identity(); DROP TABLE exact_import_receipts; DROP TABLE request_identity_claims; DELETE FROM schema_migrations WHERE version=168; DROP INDEX session_routing_terminals_key_pair_idx; ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session,DROP COLUMN key_pair_signal,DROP COLUMN key_credential_generation,DROP COLUMN upstream_credential_generation,DROP COLUMN upstream_transport_revision,DROP COLUMN upstream_model,DROP COLUMN key_endpoint; DELETE FROM schema_migrations WHERE version=167; DROP TABLE upstream_oauth_rejected_generations; DELETE FROM schema_migrations WHERE version=166; ALTER TABLE request_history_baseline_runs DROP COLUMN read_model_version,DROP COLUMN activation_epoch,DROP COLUMN chunk_count,DROP COLUMN manifest_hash,DROP COLUMN sources_complete,DROP COLUMN parity_json,DROP COLUMN target_identity; DELETE FROM schema_migrations WHERE version=165;")
         .execute(&db.pool).await.unwrap();
+    sqlx::raw_sql("DROP TABLE request_started_event_duties; DROP TABLE request_started_duty_receipt; DROP TABLE request_started_duty_scan;")
+        .execute(&db.pool).await.unwrap();
+    let mut historical = db.pool.begin().await.unwrap();
+    crate::db::migrations::apply_migration_range(
+        &mut historical,
+        crate::db::migrations::POSTGRES_MIGRATIONS,
+        164,
+        164,
+    )
+    .await
+    .unwrap();
+    historical.commit().await.unwrap();
     let db = Database::connect_with_max(isolated.url(), 6).await.unwrap();
     assert_eq!(
         db.verify_capabilities(CapabilityRole::Worker)
@@ -129,7 +143,7 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
             .unwrap()
             .unwrap()
             .track,
-        SchemaTrack::Linear169
+        SchemaTrack::StartedDuty { generation: 176 }
     );
 }
 
@@ -185,7 +199,10 @@ async fn postgres_capability_reader_permissions_do_not_authorize_gateway_writes(
         .execute(&db.pool)
         .await
         .unwrap();
-        let requirements = super::permissions::requirements_at(capability_role, 169);
+        let mut requirements = super::permissions::requirements_at(capability_role, 172);
+        requirements.extend(super::permissions::started_duty_requirements(
+            capability_role,
+        ));
         for requirement in &requirements {
             let operations = requirement.operations.join(",");
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -250,5 +267,76 @@ async fn postgres_capability_startup_rejects_absent_and_below_floor_ledger() {
         db.verify_startup_capabilities(CapabilityRole::Gateway)
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn postgres_operator_grant_upgrade_preserves_worker_171_compatibility() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("PG contract requires PostgreSQL");
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
+    db.migrate().await.unwrap();
+    sqlx::raw_sql(
+        "DROP INDEX request_record_locators_created_tenant_id_idx; ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement; DELETE FROM schema_migrations WHERE version IN (173,174,175,176); DROP TABLE operator_human_grants; DELETE FROM schema_migrations WHERE version = 172",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    db.close().await;
+
+    let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
+    let outcome = db
+        .verify_startup_capabilities(CapabilityRole::Control)
+        .await
+        .unwrap_err();
+    assert!(
+        outcome
+            .to_string()
+            .contains("requires verified operator human grants schema 172")
+    );
+    assert_eq!(
+        db.verify_startup_capabilities(CapabilityRole::Worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .track,
+        SchemaTrack::StartedDuty { generation: 171 }
+    );
+    let ledger = sqlx::query_scalar::<_, String>(
+        "SELECT version || ':' || name || ':' || applied_at FROM schema_migrations ORDER BY version",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    db.close().await;
+
+    let db = Database::connect_for_migration(isolated.url(), 4)
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    db.migrate().await.unwrap();
+    assert_eq!(
+        ledger,
+        sqlx::query_scalar::<_, String>(
+            "SELECT version || ':' || name || ':' || applied_at FROM schema_migrations WHERE version < 172 ORDER BY version",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    );
+    for role in [CapabilityRole::Control, CapabilityRole::Worker] {
+        let report = db.verify_startup_capabilities(role).await.unwrap().unwrap();
+        assert_eq!(report.track, SchemaTrack::StartedDuty { generation: 176 });
+        assert!(
+            report
+                .available_capabilities
+                .iter()
+                .any(|id| id == "operator.human_grants.v1")
+        );
+    }
+    assert!(
+        !permissions::requirements_at(CapabilityRole::Worker, 172)
+            .iter()
+            .any(|requirement| requirement.table == "operator_human_grants")
     );
 }

@@ -27,7 +27,11 @@ impl Database {
         &self,
         scope: &SessionContextScope,
     ) -> Result<Option<SemanticPublication>, AppError> {
-        if self.schema_track.get() != Some(&capability::SchemaTrack::Linear169) {
+        if self
+            .schema_track
+            .get()
+            .is_none_or(|track| track.linear_generation() < 169)
+        {
             return Ok(None);
         }
         let sql = verified_rows!(
@@ -62,7 +66,11 @@ impl Database {
     ) -> Result<(), AppError> {
         let scope = &a.scope;
         let mismatch = || AppError::Conflict("existing session archive identity changed".into());
-        if self.schema_track.get() != Some(&capability::SchemaTrack::Linear169) {
+        if self
+            .schema_track
+            .get()
+            .is_none_or(|track| track.linear_generation() < 169)
+        {
             return Err(mismatch());
         }
         let leaf = scope.leaf.as_deref().ok_or_else(mismatch)?;

@@ -65,7 +65,7 @@ impl CarrierObjectOwner {
         Ok(value)
     }
 
-    fn key(&self) -> Result<ArchiveStagingKey, AppError> {
+    pub(crate) fn key(&self) -> Result<ArchiveStagingKey, AppError> {
         if self.version != 1
             || self.blake3_digest.len() != 64
             || blake3::Hash::from_hex(&self.blake3_digest).is_err()
@@ -79,17 +79,21 @@ impl CarrierObjectOwner {
             &self.attempt_id,
         )?
         .with_backend_identity(self.backend_identity.as_deref())?;
-        let prefix = format!("{}/carrier-", key.canonical_prefix());
-        let suffix = self
-            .object_locator
-            .strip_prefix(&prefix)
-            .ok_or_else(invalid)?;
-        let id = uuid::Uuid::parse_str(suffix).map_err(|_| invalid())?;
-        if id.to_string() != suffix {
+        if !Self::is_exact_carrier_locator(key, &self.object_locator) {
             return Err(invalid());
         }
         crate::archive_staging::validate_bound_locator(key, &self.object_locator)?;
         Ok(key)
+    }
+
+    /// Both the carrier release capability and historical binding use this
+    /// same physical discriminator. A carrier-owned object is never an
+    /// authoritative old staging candidate for historical replacement.
+    pub(crate) fn is_exact_carrier_locator(key: ArchiveStagingKey, locator: &str) -> bool {
+        let prefix = format!("{}/carrier-", key.canonical_prefix());
+        locator.strip_prefix(&prefix).is_some_and(|suffix| {
+            uuid::Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix)
+        })
     }
 
     fn path(&self, prefix: &str) -> Result<Path, AppError> {
@@ -222,7 +226,10 @@ impl ArchiveStore {
 
     /// The existing reaper resumes released objects without depending on RAM
     /// Drop tasks. Active receipts remain protected pending real release proof.
-    pub(crate) async fn reap_released_carrier_objects(&self) -> Result<u64, AppError> {
+    pub(crate) async fn reap_released_carrier_objects(
+        &self,
+        database: Option<&crate::db::Database>,
+    ) -> Result<u64, AppError> {
         let prefix = archive_path(RELEASES)?;
         let mut stores = vec![(self.inner.clone(), None)];
         if let Some(backend) = &self.bound_objects {
@@ -241,9 +248,14 @@ impl ArchiveStore {
                 let bytes = read_metadata(&store, &meta.location).await?;
                 let owner: CarrierObjectOwner =
                     serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-                owner.key()?;
+                let key = owner.key()?;
                 if owner.backend_identity != identity || owner.path(RELEASES)? != meta.location {
                     return Err(invalid());
+                }
+                if let Some(database) = database
+                    && database.historical_staging_retirement_held(key).await?
+                {
+                    continue;
                 }
                 match self.finish_carrier_release(&store, &owner).await {
                     Ok(()) => cleaned += 1,
@@ -287,7 +299,10 @@ mod tests {
             uuid::Uuid::now_v7()
         );
         archive.put(&neighbor, bytes.clone()).await.unwrap();
-        assert_eq!(archive.reap_released_carrier_objects().await.unwrap(), 0);
+        assert_eq!(
+            archive.reap_released_carrier_objects(None).await.unwrap(),
+            0
+        );
         assert_eq!(archive.get(&locator).await.unwrap(), bytes);
         // Model a crash after release intent, before body deletion. A fresh
         // pass recovers from remote metadata without the original RAM owner.
@@ -301,7 +316,7 @@ mod tests {
         assert_eq!(
             archive
                 .clone()
-                .reap_released_carrier_objects()
+                .reap_released_carrier_objects(None)
                 .await
                 .unwrap(),
             1
@@ -314,6 +329,9 @@ mod tests {
                 .is_err()
         );
         assert_eq!(archive.get(&neighbor).await.unwrap(), bytes);
-        assert_eq!(archive.reap_released_carrier_objects().await.unwrap(), 0);
+        assert_eq!(
+            archive.reap_released_carrier_objects(None).await.unwrap(),
+            0
+        );
     }
 }

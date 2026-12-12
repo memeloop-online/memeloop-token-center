@@ -467,7 +467,20 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
       assert.equal((await details.locator('.provider-detail-heading').innerText()).includes(firstId), false);
       await details.getByRole('button', { name: chinese ? '技术详情' : 'Technical details', exact: true }).click();
       await details.locator('code').filter({ hasText: firstId }).waitFor();
-      assert.equal(await details.getByRole('button', { name: chinese ? '复制账号 ID' : 'Copy account ID', exact: true }).count(), 1);
+      const copyAccountId = details.getByRole('button', { name: chinese ? '复制账号 ID' : 'Copy account ID', exact: true });
+      await page.evaluate(`Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { async writeText(value) { document.documentElement.dataset.copiedAccountId = String(value === ${JSON.stringify(firstId)}); } },
+      })`);
+      const credentialWrites: string[] = [];
+      const observeWrite = (request: import('playwright').Request) => {
+        if (request.method() !== 'GET') credentialWrites.push(new URL(request.url()).pathname);
+      };
+      page.on('request', observeWrite);
+      await copyAccountId.click();
+      await page.waitForFunction(() => document.documentElement.dataset.copiedAccountId === 'true');
+      page.off('request', observeWrite);
+      assert.deepEqual(credentialWrites, [], 'copying a visible identifier only uses the local clipboard');
       await details.getByRole('button', { name: chinese ? '危险操作' : 'Danger zone', exact: true }).click();
       const remove = details.getByRole('button', { name: chinese ? '删除' : 'Remove', exact: true });
       const proceed = page.getByRole('dialog').getByRole('button', { name: chinese ? '确认继续' : 'Confirm and continue', exact: true });

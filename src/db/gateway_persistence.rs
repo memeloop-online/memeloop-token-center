@@ -736,8 +736,14 @@ impl Database {
         let archive = self.body_archive()?;
         let receipt = archive.read_source_recovery(key).await?;
         // Verified immutable bytes let the replay worker retire only its private scratch.
+        let mut held_carrier = false;
         if let Some(owner) = receipt.cleanup_owner()? {
-            archive.release_carrier_object(&owner).await?;
+            held_carrier = self
+                .historical_staging_retirement_held(owner.key()?)
+                .await?;
+            if !held_carrier {
+                archive.release_carrier_object(&owner).await?;
+            }
         }
         if let Some(target) = receipt.response {
             let id = ArchiveSpoolIdentity {
@@ -748,7 +754,11 @@ impl Database {
             target.publish(archive, id, &receipt.object).await?;
             // The canonical root feeds the existing relational projection;
             // discarded attempts own their exact attempt root and no SQL row.
-            return archive.clear_source_recovery(&receipt).await;
+            return if held_carrier {
+                Ok(())
+            } else {
+                archive.clear_source_recovery(&receipt).await
+            };
         }
         // Source CAS integrity is already verified. Retire only the private
         // scratch copy, even when canonical settlement below stays in conflict.
@@ -800,7 +810,7 @@ impl Database {
                     .await?
             }
         };
-        if completed {
+        if completed && !held_carrier {
             archive.clear_source_recovery(&receipt).await?;
         }
         Ok(())
@@ -971,8 +981,15 @@ impl Database {
                 ),
                 None => None,
             };
-            crate::db::history_immutable_outbox::PreparedEventCapture::publish(
+            self.publish_or_defer_archive_event_in_transaction(
                 &mut transaction,
+                crate::response_archive_spool::BufferedArchivePurpose::Request,
+                existing.as_deref().unwrap_or("absent"),
+                if success {
+                    crate::db::history_immutable_outbox::ArchiveEventTransition::Bound
+                } else {
+                    crate::db::history_immutable_outbox::ArchiveEventTransition::Gap
+                },
                 prepared,
                 now,
             )
