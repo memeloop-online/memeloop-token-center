@@ -244,12 +244,21 @@ fn is_empty_agent_notification(item: &Value) -> bool {
         })
 }
 
+pub(super) fn remove_host_part_fields(part: &mut Value) {
+    if let Some(object) = part.as_object_mut() {
+        for key in [
+            "encrypted_content",
+            "internal_chat_message_metadata_passthrough",
+        ] {
+            object.remove(key);
+        }
+    }
+}
+
 fn rewrite_agent_message(item: &mut Value) -> Result<bool, AppError> {
-    let content = item
-        .get("content")
-        .and_then(Value::as_array)
-        .cloned()
-        .ok_or_else(malformed_agent_message)?;
+    let Some(Value::Array(content)) = item.get_mut("content") else {
+        return Err(malformed_agent_message());
+    };
     if content.is_empty() {
         return Err(malformed_agent_message());
     }
@@ -258,12 +267,13 @@ fn rewrite_agent_message(item: &mut Value) -> Result<bool, AppError> {
         .iter()
         .any(|part| part.get("type").and_then(Value::as_str) == Some("encrypted_content"));
     let mut sanitized_content = Vec::with_capacity(content.len());
-    for part in content {
+    for mut part in std::mem::take(content) {
         if part.get("type").and_then(Value::as_str) == Some("encrypted_content") {
             continue;
         }
 
-        let sanitized = match part.get("type").and_then(Value::as_str) {
+        remove_host_part_fields(&mut part);
+        match part.get("type").and_then(Value::as_str) {
             Some("input_text" | "output_text" | "text") => {
                 let text = part
                     .get("text")
@@ -275,26 +285,19 @@ fn rewrite_agent_message(item: &mut Value) -> Result<bool, AppError> {
                 if carries_encrypted_content && agent_envelope_has_empty_payload(text) {
                     continue;
                 }
-                serde_json::json!({"type":"input_text", "text":text})
+                part["type"] = serde_json::json!("input_text");
             }
-            Some("input_image") => {
-                let image_url = part
-                    .get("image_url")
+            Some("input_image") if part.get("file_id").is_none() => {
+                part.get("image_url")
                     .and_then(Value::as_str)
                     .filter(|image_url| !image_url.trim().is_empty())
                     .ok_or_else(malformed_agent_message)?;
-                let mut sanitized = serde_json::json!({
-                    "type": "input_image",
-                    "image_url": image_url,
-                });
-                if let Some(detail) = part.get("detail").filter(|detail| detail.is_string()) {
-                    sanitized["detail"] = detail.clone();
-                }
-                sanitized
             }
+            Some(kind)
+                if !kind.is_empty() && part.as_object().is_some_and(|object| object.len() > 1) => {}
             _ => return Err(malformed_agent_message()),
         };
-        sanitized_content.push(sanitized);
+        sanitized_content.push(part);
     }
 
     if sanitized_content.is_empty() {
@@ -307,7 +310,7 @@ fn rewrite_agent_message(item: &mut Value) -> Result<bool, AppError> {
 
     // An agent envelope is an internal transport shape.  Once it becomes a
     // normal user message, retain only the standard message fields and the
-    // allow-listed content fields above; author/recipient and passthrough
+    // sanitized public content above; author/recipient and passthrough
     // metadata must never reach a strict third-party upstream.
     if let Some(item) = item.as_object_mut() {
         item.clear();
