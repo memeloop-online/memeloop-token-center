@@ -133,7 +133,8 @@ async fn dispatch(
     let Ok(mut request) = parse_unique_json(text) else {
         return error(writer, 400, "invalid_json").await;
     };
-    let turn = match session.prepare(&mut request) {
+    let (_live, downstream) = tokio::sync::watch::channel(());
+    let turn = match session.prepare(&mut request, downstream) {
         Ok(turn) => turn,
         Err(code) => return error(writer, 400, code).await,
     };

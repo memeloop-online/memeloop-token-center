@@ -45,13 +45,18 @@ pub(in crate::api) struct Turn {
     previous: Option<String>,
     pending: Arc<Mutex<Option<Idle>>>,
     failure: Arc<OnceLock<(u16, &'static str)>>,
+    downstream: tokio::sync::watch::Receiver<()>,
     pin: Option<(Uuid, Uuid)>,
 }
 
 const MISSING: &str = "previous_response_not_found";
 
 impl Session {
-    pub(in crate::api) fn prepare(&self, request: &mut Value) -> Result<Turn, &'static str> {
+    pub(in crate::api) fn prepare(
+        &self,
+        request: &mut Value,
+        downstream: tokio::sync::watch::Receiver<()>,
+    ) -> Result<Turn, &'static str> {
         let object = request.as_object_mut().ok_or("invalid_websocket_message")?;
         if object.remove("type").as_ref().and_then(Value::as_str) != Some("response.create") {
             return Err("invalid_websocket_message");
@@ -83,6 +88,7 @@ impl Session {
             previous,
             pending: Arc::default(),
             failure: Arc::default(),
+            downstream,
             pin,
         })
     }
@@ -176,12 +182,19 @@ impl Turn {
         };
         upstream::send(&mut socket, body.clone()).await?;
         let turn = self.clone();
-        let stream =
-            futures_util::stream::try_unfold(Some((socket, identity, turn)), |state| async move {
-                let Some((mut socket, identity, turn)) = state else {
+        let stream = futures_util::stream::try_unfold(
+            Some((socket, identity, turn)),
+            |state| async move {
+                let Some((mut socket, identity, mut turn)) = state else {
                     return Ok::<_, std::io::Error>(None);
                 };
-                let event = upstream::read(&mut socket).await?;
+                // The archive owns a separate drain task, so dropping just
+                // the delivery body cannot interrupt a silent generation.
+                let event = tokio::select! {
+                    biased;
+                    event = upstream::read(&mut socket) => event?,
+                    _ = turn.downstream.changed() => return Err(std::io::Error::other("downstream_disconnected")),
+                };
                 if event.pointer("/error/code").and_then(Value::as_str) == Some(MISSING)
                     || event
                         .pointer("/response/error/code")
@@ -212,7 +225,8 @@ impl Turn {
                     bytes::Bytes::from(format!("data: {event}\n\n")),
                     next,
                 )))
-            });
+            },
+        );
         Ok(http::Response::builder()
             .header(http::header::CONTENT_TYPE, "text/event-stream")
             .body(reqwest::Body::wrap_stream(stream))
