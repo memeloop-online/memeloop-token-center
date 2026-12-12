@@ -126,7 +126,8 @@ async fn dispatch(
     reader: &mut SplitStream<WebSocket>,
 ) -> Result<(), ()> {
     let memory = state.proxy_memory_budget.reservation();
-    if !memory.try_grow(text.len(), 1) || !memory.try_reserve_json(text) {
+    let envelope_memory = state.proxy_memory_budget.reservation();
+    if !memory.try_grow(text.len(), 1) || !envelope_memory.try_reserve_json(text) {
         return error(writer, 503, "proxy_memory_json").await;
     }
     let Ok(mut request) = parse_unique_json(text) else {
@@ -138,6 +139,7 @@ async fn dispatch(
     };
     let body = Bytes::from(serde_json::to_vec(&request).map_err(|_| ())?);
     drop(request);
+    drop(envelope_memory);
     let proxy = TURN.scope(
         turn.clone(),
         proxy::proxy(
@@ -166,8 +168,15 @@ async fn dispatch(
     let mut framer = BoundedSseFramer::default();
     let mut terminal = false;
     loop {
-        let Some(chunk) = with_controls(stream.next(), writer, reader).await? else {
-            return Ok(());
+        // After a delivered terminal the next create belongs to the next
+        // turn. Leave it in the socket while the metered body reaches EOF.
+        let chunk = if terminal {
+            stream.next().await
+        } else {
+            let Some(chunk) = with_controls(stream.next(), writer, reader).await? else {
+                return Ok(());
+            };
+            chunk
         };
         let Some(chunk) = chunk else { break };
         let batch = framer.push(&chunk.map_err(|_| ())?);

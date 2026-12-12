@@ -59,9 +59,9 @@ pub(in crate::api) async fn connect(
                 .split(|c| *c == b',')
                 .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
         })
-        || !headers
+        || headers
             .get(header::SEC_WEBSOCKET_ACCEPT)
-            .is_some_and(|v| v.as_bytes() == expected.as_bytes())
+            .is_none_or(|v| v.as_bytes() != expected.as_bytes())
         || headers.contains_key(header::SEC_WEBSOCKET_EXTENSIONS)
         || headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL)
     {
