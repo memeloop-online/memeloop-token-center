@@ -25,6 +25,9 @@ use crate::{
     error::AppError, oauth::managed::codex::account_header_value, provider::UpstreamCredential,
 };
 
+#[path = "codex_transport/audio.rs"]
+mod audio;
+pub(in crate::api) use audio::input_modalities;
 #[path = "codex_transport/bad_request.rs"]
 mod bad_request;
 #[path = "codex_transport/chat_digest.rs"]
@@ -440,6 +443,7 @@ pub(super) fn prepare_request_with_id(
         });
     }
     object.insert("store".to_owned(), Value::Bool(false));
+    audio::normalize_responses_input(object)?;
     if matches!(protocol, Protocol::OpenAiResponses) {
         ensure_image_generation_tool(object, upstream_model);
     }
@@ -598,7 +602,10 @@ fn translate_chat_request(
     };
     let messages = object
         .remove("messages")
-        .and_then(|messages| messages.as_array().cloned())
+        .and_then(|messages| match messages {
+            Value::Array(messages) => Some(messages),
+            _ => None,
+        })
         .ok_or_else(|| AppError::BadRequest("Codex text Chat messages must be an array".into()))?;
     if messages.is_empty() {
         return Err(AppError::BadRequest(

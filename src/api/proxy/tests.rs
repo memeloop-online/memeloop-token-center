@@ -3508,6 +3508,51 @@ fn assert_codex_chat_wire(request: &wiremock::Request, upstream_model: &str) {
 }
 
 #[tokio::test]
+async fn codex_audio_inputs_reach_responses_without_transcription() {
+    let fixture = codex_route_fixture("audio-input").await;
+    let upstream = MockServer::start().await;
+    let native = json!({"type":"input_audio","audio_url":"data:audio/wav;base64,QQ=="});
+    let sdk = json!({"type":"input_audio","input_audio":{"data":"QQ==","format":"wav"}});
+    Mock::given(method("POST"))
+        .and(path(codex_transport::RESPONSES_PATH))
+        .and(body_partial_json(json!({
+            "input": [{"role":"user","content":[{"type":"input_text","text":"Listen"},native]}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            completed_codex_sse("heard").into_bytes(),
+            "text/event-stream",
+        ))
+        .expect(3)
+        .mount(&upstream)
+        .await;
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model":fixture.model,"messages":[
+                {"role":"user","content":[{"type":"text","text":"Listen"},sdk]}
+            ]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model":fixture.model,"input":[
+                {"role":"user","content":[{"type":"input_text","text":"Listen"},sdk]}
+            ]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model":fixture.model,"input":[
+                {"role":"user","content":[{"type":"input_text","text":"Listen"},native]}
+            ]}),
+        ),
+    ] {
+        let response = send_codex_route(&fixture, &upstream, path, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("heard"));
+    }
+}
+
+#[tokio::test]
 async fn unsupported_codex_protocol_and_chat_shapes_fail_before_side_effects() {
     let fixture = codex_route_fixture("preadmission").await;
     set_codex_chat_control_policy(&fixture, "strict").await;

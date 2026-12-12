@@ -15,9 +15,29 @@ pub(in crate::api) struct ModelsQuery {
 #[derive(Default)]
 struct ModelCapabilities {
     modalities: std::collections::BTreeSet<String>,
+    openai_inputs: Option<&'static [&'static str]>,
+    openai_inputs_unknown: bool,
     generation_schema: Option<Value>,
     generation_schema_initialized: bool,
     generation_schema_conflicted: bool,
+}
+
+impl ModelCapabilities {
+    fn observe_openai_inputs(&mut self, driver: &str, upstream_model: &str) {
+        let inputs = crate::api::proxy::codex_transport::input_modalities(driver, upstream_model);
+        if inputs.is_none()
+            || self
+                .openai_inputs
+                .is_some_and(|known| Some(known) != inputs)
+        {
+            self.openai_inputs_unknown = true;
+        }
+        self.openai_inputs = inputs;
+    }
+
+    fn input_modalities(&self) -> Option<&'static [&'static str]> {
+        self.openai_inputs.filter(|_| !self.openai_inputs_unknown)
+    }
 }
 
 pub(in crate::api) async fn list_models(
@@ -53,6 +73,9 @@ pub(in crate::api) async fn list_models(
             continue;
         };
         let capabilities = models.entry(source.public_model).or_default();
+        if source.protocol == "openai" {
+            capabilities.observe_openai_inputs(&source.driver, &source.upstream_model);
+        }
         capabilities.modalities.extend(
             downstream_modalities(
                 &source.protocol,
@@ -89,6 +112,9 @@ pub(in crate::api) async fn list_models(
                 ("owned_by".to_owned(), Value::String("memeloop".to_owned())),
                 ("modalities".to_owned(), json!(capabilities.modalities)),
             ]);
+            if let Some(inputs) = capabilities.input_modalities() {
+                model.insert("input_modalities".to_owned(), json!(inputs));
+            }
             if !capabilities.generation_schema_conflicted
                 && let Some(schema) = capabilities.generation_schema
             {
@@ -556,6 +582,22 @@ fn generation_parameter_schema(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_audio_discovery_requires_unambiguous_authorized_upstreams() {
+        let mut model = ModelCapabilities::default();
+        model.observe_openai_inputs("openai-codex", "gpt-6.3-astra");
+        assert_eq!(
+            json!(model.input_modalities()),
+            json!(["text", "image", "audio"])
+        );
+        model.observe_openai_inputs("openai-codex", "gpt-6.2-astra");
+        assert_eq!(model.input_modalities(), None);
+        let mut other = ModelCapabilities::default();
+        other.observe_openai_inputs("http-json", "gpt-6.3-astra");
+        other.observe_openai_inputs("openai-codex", "gpt-6.3-astra");
+        assert_eq!(other.input_modalities(), None);
+    }
 
     #[test]
     fn anthropic_discovery_lists_only_authorized_anthropic_routes() {
