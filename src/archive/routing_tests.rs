@@ -500,6 +500,75 @@ async fn typed_staging_keeps_durable_backend_through_writer_promotion_and_cleanu
 }
 
 #[tokio::test]
+async fn rotated_staging_cleanup_requires_exact_opt_in_and_keeps_active_twins() {
+    use super::ArchiveStagingObjectStore;
+    use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
+    let mut archive = super::ArchiveStore::bound_staging_memory_for_test();
+    let bare = ArchiveStagingKey::new(
+        ArchiveStagingOwner::ProxyRequest(Uuid::now_v7()),
+        ArchiveStagingPurpose::Request,
+        Uuid::now_v7(),
+    )
+    .unwrap();
+    let key = archive.select_staging_key(bare).unwrap();
+    let old = format!("{}/body", key.canonical_prefix());
+    let sibling = format!("{}/other", key.canonical_prefix());
+    archive
+        .put(&old, Bytes::from_static(b"former"))
+        .await
+        .unwrap();
+    archive
+        .put(&sibling, Bytes::from_static(b"sibling"))
+        .await
+        .unwrap();
+    archive.historical_objects = archive.bound_objects.replace(BoundObjectBackend {
+        store: Arc::new(InMemory::new()),
+        identity: "b".repeat(64),
+    });
+    let active = bare.with_backend_identity(Some(&"b".repeat(64))).unwrap();
+    let current = format!("{}/body", active.canonical_prefix());
+    archive
+        .put(&current, Bytes::from_static(b"current"))
+        .await
+        .unwrap();
+    assert!(archive.delete_archive_staging_segment(key).await.is_err());
+    let rules = |id: &str| {
+        serde_json::json!({
+            "version":1,"rules":[],"historical_staging_cleanup_identity":id.repeat(64)
+        })
+        .to_string()
+    };
+    assert!(
+        archive
+            .set_response_write_rules_for_test(Some(&rules("b")))
+            .is_err()
+    );
+    archive
+        .set_response_write_rules_for_test(Some(&rules("a")))
+        .unwrap();
+    assert!(archive.resolve(&old).is_err());
+    assert!(archive.validate_staging_key(key).is_err());
+    assert!(
+        archive
+            .delete_and_verify_archive_staging_object(active, &old)
+            .await
+            .is_err()
+    );
+    assert!(
+        archive
+            .delete_and_verify_archive_staging_object(key, &old)
+            .await
+            .unwrap()
+    );
+    assert!(!archive.archive_staging_segment_is_empty(key).await.unwrap());
+    archive.delete_archive_staging_segment(key).await.unwrap();
+    assert!(archive.archive_staging_segment_is_empty(key).await.unwrap());
+    assert_eq!(archive.get(&current).await.unwrap(), "current");
+    archive.historical_objects = None;
+    assert!(archive.archive_staging_segment_is_empty(key).await.is_err());
+}
+
+#[tokio::test]
 async fn staging_identity_and_typed_segments_are_fail_closed() {
     use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
     let archive = super::ArchiveStore::bound_staging_memory_for_test();
