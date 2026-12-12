@@ -414,17 +414,21 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             }
             let exact =
                 serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?;
-            let (db, _) = worker::connect_reviewed_session_archive(&config)
+            let (db, archive) = worker::connect_reviewed_session_archive(&config)
                 .await
                 .map_err(|_| "session_body_recovery_initialization_failed")?;
             if let Some(attempt) = retire_staging_attempt {
-                let authorized = worker::authorize_request_copy_retirement(&db, &exact, attempt)
+                let owner = memeloop_token_center::archive_staging::ArchiveStagingLeaseOwner::new(
+                    "reviewed-request-copy",
+                )
+                .map_err(|_| "invalid_cleanup_owner")?;
+                let reaper =
+                    memeloop_token_center::archive_reaper::ArchiveReaper::new(db, archive, owner);
+                let cleanup = reaper
+                    .reap_reviewed_request_copy(&exact, attempt)
                     .await
                     .map_err(|_| "exact_request_archive_retirement_failed")?;
-                println!(
-                    "{}",
-                    serde_json::json!({"retirement_authorized": authorized})
-                );
+                println!("{}", serde_json::json!({"cleanup": cleanup}));
             } else if deliver_history {
                 let acknowledged = worker::deliver_exact_request_archive_copy(&db, &exact)
                     .await

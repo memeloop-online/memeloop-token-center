@@ -4561,18 +4561,56 @@ async fn exact_request_archive_case(url: String, competing: bool, terminal: bool
         expected.authority = Uuid::now_v7().to_string();
         exact.expected_history_target = Some(expected);
         assert!(
-            !db.confirm_request_copy_readback(&exact, &reader)
+            db.confirm_request_copy_readback(&exact, &reader)
                 .await
                 .unwrap()
+                .is_none()
         );
         exact.expected_history_target = Some(reader.target_identity().await.unwrap());
-        for _ in 0..2 {
-            assert!(
-                db.confirm_request_copy_readback(&exact, &reader)
-                    .await
-                    .unwrap()
-            );
-        }
+        let mut tx = db.begin_write_transaction().await.unwrap();
+        sqlx::query("INSERT INTO request_history_baseline_runs (owner,epoch,ceiling,source_snapshot,status,created_at,updated_at,read_model_version,activation_epoch) VALUES ($1,1,1,'pending','active',1,1,$2,1)")
+            .bind(Uuid::now_v7().to_string()).bind(crate::request_history::READ_MODEL_VERSION).execute(&mut *tx).await.unwrap();
+        assert!(
+            db.lock_request_copy_authority(
+                &mut tx,
+                exact.expected_history_target.as_ref().unwrap()
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        tx.rollback().await.unwrap();
+        let marker = db
+            .confirm_request_copy_readback(&exact, &reader)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.confirm_request_copy_readback(&exact, &reader)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&marker)
+        );
+        let mut frozen = db.request_archive_refs(exact.key_id, rid).await.unwrap();
+        frozen.request_object = old.clone();
+        frozen.response_object = Some(gap.clone());
+        let claimed = db
+            .claim_reviewed_staging_cleanup(
+                ArchiveStagingLeaseOwner::new("request-only-proof").unwrap(),
+                staging,
+                &marker,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let crate::archive_staging::ArchiveStagingReferenceProof::Unreferenced(proof) = db
+            .prove_archive_staging_unreferenced(claimed)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a provisional proof")
+        };
         let reaper = crate::archive_reaper::ArchiveReaper::new(
             db.clone(),
             archive.clone(),
@@ -4585,7 +4623,7 @@ async fn exact_request_archive_case(url: String, competing: bool, terminal: bool
             .execute(&db.pool)
             .await
             .unwrap();
-        reaper.reap_once().await.unwrap();
+        assert!(!db.reviewed_staging_root_is_readable(&proof).await.unwrap());
         assert!(
             archive.source_object_exists(&old).await.unwrap(),
             "a new reference fences an already-authorized cleanup"
@@ -4602,8 +4640,35 @@ async fn exact_request_archive_case(url: String, competing: bool, terminal: bool
             .execute(&db.pool)
             .await
             .unwrap();
-        reaper.reap_once().await.unwrap();
+        assert_eq!(
+            reaper
+                .reap_reviewed_request_copy(&exact, rid)
+                .await
+                .unwrap(),
+            crate::archive_reaper::ReviewedStagingCleanup::FirstEmpty
+        );
         assert!(!archive.source_object_exists(&old).await.unwrap());
+        let resolved = db
+            .resolve_history_raw_archive_roots(tenant, exact.key_id, frozen.clone())
+            .await
+            .unwrap();
+        assert_eq!(resolved.request_object, candidate.object_locator);
+        assert_eq!(resolved.response_object.as_deref(), Some(gap.as_str()));
+        assert_eq!(
+            db.resolve_history_raw_archive_roots(tenant, Uuid::now_v7(), frozen.clone())
+                .await
+                .unwrap()
+                .request_object,
+            old
+        );
+        frozen.view.created_at += 1;
+        assert_eq!(
+            db.resolve_history_raw_archive_roots(tenant, exact.key_id, frozen)
+                .await
+                .unwrap()
+                .request_object,
+            old
+        );
         assert!(
             db.exact_request_archive_root_is_readable(&exact)
                 .await

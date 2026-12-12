@@ -776,31 +776,31 @@ impl Database {
         &self,
         exact: &ExactRequestArchiveCopy,
         reader: &crate::request_history::ClickHouse,
-    ) -> Result<bool, AppError> {
+    ) -> Result<Option<String>, AppError> {
         let Some((revision, hash)) = sqlx::query_as::<_,(i64,String)>(
             "SELECT head_revision, acknowledged_hash FROM request_history_identities
              WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4
                AND head_revision=acknowledged_revision AND head_revision>0 AND acknowledged_hash IS NOT NULL")
             .bind(exact.request_id.to_string()).bind(exact.tenant_id.to_string()).bind(exact.key_id.to_string())
-            .bind(exact.created_at).fetch_optional(&self.pool).await? else { return Ok(false) };
+            .bind(exact.created_at).fetch_optional(&self.pool).await? else { return Ok(None) };
         let Some(expected) = &exact.expected_history_target else {
-            return Ok(false);
+            return Ok(None);
         };
         if !self
             .request_copy_readable(exact, reader, revision, &hash)
             .await?
         {
-            return Ok(false);
+            return Ok(None);
         }
         let mut tx = self.begin_write_transaction().await?;
         let Some(target) = self.lock_request_copy_authority(&mut tx, expected).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         if !self
             .request_copy_ack_current(&mut tx, exact, revision, &hash)
             .await?
         {
-            return Ok(false);
+            return Ok(None);
         }
         let key = crate::archive_staging::ArchiveStagingKey::from_database(
             "proxy_request",
@@ -812,7 +812,7 @@ impl Database {
             .await?
             .is_some()
         {
-            return Ok(false);
+            return Ok(None);
         }
         let marker = exact.receipt(Some((revision, &hash, &target)))?;
         let id = exact.request_id.to_string();
@@ -831,12 +831,12 @@ impl Database {
              AND historical_retirement=$2 AND state IN ('cleanup_pending','cleaned')",
             )
             .bind(id)
-            .bind(marker)
+            .bind(&marker)
             .fetch_optional(&mut *tx)
             .await?
             .is_some();
         tx.commit().await?;
-        Ok(verified)
+        Ok(verified.then_some(marker))
     }
 
     async fn request_copy_readable(
@@ -846,7 +846,17 @@ impl Database {
         revision: i64,
         hash: &str,
     ) -> Result<bool, AppError> {
-        if Some(reader.target_identity().await?) != exact.expected_history_target {
+        let Some(writer) = crate::request_history::ClickHouse::from_env_role(
+            self.http_clients
+                .handle(crate::http_settings::HttpPurpose::General),
+            "WRITER",
+        )?
+        else {
+            return Ok(false);
+        };
+        if Some(reader.target_identity().await?) != exact.expected_history_target
+            || Some(writer.target_identity().await?) != exact.expected_history_target
+        {
             return Ok(false);
         }
         let identity = crate::request_history::HistoryIdentity {
@@ -891,8 +901,20 @@ impl Database {
                 else {
                     return Ok(false);
                 };
-                self.request_copy_readable(&ack.exact, &reader, ack.revision, &ack.hash)
-                    .await
+                if !self
+                    .request_copy_readable(&ack.exact, &reader, ack.revision, &ack.hash)
+                    .await?
+                {
+                    return Ok(false);
+                }
+                // The persisted hold is cleanup_pending, never writing or
+                // bindable. Re-fence the cleanup lease and all DB authorities
+                // after remote reads, immediately before the idempotent delete.
+                Ok(
+                    matches!(self.prove_archive_staging_unreferenced(proof.lease.clone()).await?,
+                    crate::archive_staging::ArchiveStagingReferenceProof::Unreferenced(current)
+                        if current.historical_marker == proof.historical_marker),
+                )
             }
             None => Ok(true),
         }

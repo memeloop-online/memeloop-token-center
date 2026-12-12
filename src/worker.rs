@@ -1567,25 +1567,6 @@ pub async fn deliver_exact_request_archive_copy(
     db.exact_request_archive_copy_is_bound(exact).await
 }
 
-pub async fn authorize_request_copy_retirement(
-    db: &crate::db::Database,
-    exact: &crate::db::ExactRequestArchiveCopy,
-    attempt: Uuid,
-) -> Result<bool, AppError> {
-    if attempt != exact.request_id
-        || exact.lease_owner.is_some()
-        || !db.exact_request_archive_copy_is_bound(exact).await?
-    {
-        return Ok(false);
-    }
-    let reader = crate::request_history::ClickHouse::reader_from_env(
-        db.http_clients
-            .handle(crate::http_settings::HttpPurpose::General),
-    )?
-    .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
-    db.confirm_request_copy_readback(exact, &reader).await
-}
-
 /// Open only the stores needed for this reviewed archive recovery.
 pub async fn connect_reviewed_session_archive(
     config: &crate::config::Config,
