@@ -20,6 +20,9 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
             let request: Value = serde_json::from_str(&frame).unwrap();
             assert_eq!(request["model"], upstream_model);
             assert_eq!(request["type"], "response.create");
+            assert_eq!(request["parallel_tool_calls"], false);
+            assert_eq!(request["context_management"][0]["type"], "compaction");
+            assert!(request.get("tools").is_none());
             if index == 0 {
                 assert!(request.get("previous_response_id").is_none());
                 assert_eq!(request["input"][0]["content"], "first");
@@ -54,6 +57,7 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
     let (mut client, response) = connect_async(handshake.clone()).await.unwrap();
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
     let mut frame = json!({"type":"response.create","model":fixture.model,
+        "parallel_tool_calls":false,"context_management":[{"type":"compaction","compact_threshold":10000}],
         "input":[{"role":"user","content":"first"}]});
     for index in 0..2 {
         client
@@ -104,4 +108,112 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
         assert_eq!((row.input_tokens, row.output_tokens), (3, 7));
     }
     gateway.abort();
+}
+
+#[tokio::test]
+async fn websocket_warmup_busy_and_cancel_do_not_replay() {
+    let fixture = codex_route_fixture("websocket-controls").await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", upstream.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (stream, _) = upstream.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        let request: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(request["generate"], false);
+        assert_eq!(request["input"], json!([]));
+        let mut response = completed_response_with_usage(0, 0);
+        response["output"] = json!([]);
+        socket
+            .send(Message::Text(
+                json!({"type":"response.completed","response":response})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        let request: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(request["previous_response_id"], "resp-usage-contract");
+        socket
+            .send(Message::Text(
+                json!({"type":"response.created","response":{"id":"resp-cancel"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+    });
+    let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway).layer(axum::Extension(
+        crate::api::responses_ws::TestEndpoint(endpoint),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut handshake = url.into_client_request().unwrap();
+    handshake.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", fixture.key).parse().unwrap(),
+    );
+    let (mut client, _) = connect_async(handshake).await.unwrap();
+    let create = json!({"type":"response.create","model":fixture.model,
+        "previous_response_id":"resp-usage-contract","input":[{"role":"user","content":"new"}]});
+    for (request, expected) in [
+        (
+            json!({"type":"response.create","model":fixture.model,"input":[],"generate":false}),
+            "response.completed",
+        ),
+        (create.clone(), "response.created"),
+        (create, "response_in_progress"),
+        (json!({"type":"response.cancel"}), "response_cancelled"),
+    ] {
+        client
+            .send(Message::Text(request.to_string().into()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(10), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let event: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(
+            event.pointer("/error/code").unwrap_or(&event["type"]),
+            expected,
+            "{event}"
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(10), peer)
+        .await
+        .unwrap()
+        .unwrap();
+    gateway.abort();
+}
+
+#[tokio::test]
+async fn websocket_handshake_keeps_account_rejections_for_normal_classification() {
+    use crate::api::responses_ws::upstream::{Handshake, connect};
+    let server = MockServer::start().await;
+    for status in [401, 403, 429] {
+        let endpoint = format!("/{status}");
+        Mock::given(method("GET"))
+            .and(path(endpoint.clone()))
+            .respond_with(ResponseTemplate::new(status).insert_header("retry-after", "42"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let request = client
+            .post(format!("{}{endpoint}", server.uri()))
+            .build()
+            .unwrap();
+        let Handshake::Rejected(response) = connect(&client, request).await.unwrap() else {
+            panic!("unexpected upgrade")
+        };
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(response.headers()["retry-after"], "42");
+    }
 }

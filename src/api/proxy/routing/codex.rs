@@ -587,7 +587,11 @@ async fn send_codex_attempt_once(
             let send_observation = proxy_diagnostics::UpstreamSend::start(proxy_diagnostics::Context::for_request(context.request_id), context.outbound_attempt, transport_identity.connect_attempt);
             let response = if let Some(turn) = websocket {
                 turn.execute(&client, request, &route.route, transport_identity.client_instance_id, session_id, &route.forwarded_body)
-                    .await.map_err(ProxySendError::AmbiguousResponse)?
+                    .await.map_err(|code| if turn.send_failure(code) {
+                        ProxySendError::AmbiguousResponse(code)
+                    } else {
+                        ProxySendError::CandidateUnavailable
+                    })?
             } else {
                 client.execute(request).await.map_err(|error| {
                     http2_evidence.observe_error(&error, true);

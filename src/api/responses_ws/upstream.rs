@@ -11,11 +11,15 @@ use tokio_tungstenite::{
 };
 
 pub(in crate::api) type Socket = WebSocketStream<reqwest::Upgraded>;
+pub(in crate::api) enum Handshake {
+    Connected(Box<Socket>),
+    Rejected(reqwest::Response),
+}
 
 pub(in crate::api) async fn connect(
     client: &reqwest::Client,
     mut request: reqwest::Request,
-) -> Result<Socket, &'static str> {
+) -> Result<Handshake, &'static str> {
     let key = generate_key();
     let expected = derive_accept_key(key.as_bytes());
     *request.method_mut() = http::Method::GET;
@@ -42,6 +46,9 @@ pub(in crate::api) async fn connect(
         .execute(request)
         .await
         .map_err(|_| "websocket_connect")?;
+    if response.status().is_client_error() || response.status().is_server_error() {
+        return Ok(Handshake::Rejected(response));
+    }
     let headers = response.headers();
     if response.status() != StatusCode::SWITCHING_PROTOCOLS
         || !headers
@@ -64,15 +71,17 @@ pub(in crate::api) async fn connect(
         .upgrade()
         .await
         .map_err(|_| "websocket_upgrade_failed")?;
-    Ok(WebSocketStream::from_raw_socket(
-        upgraded,
-        Role::Client,
-        Some(
-            WebSocketConfig::default()
-                .max_message_size(Some(crate::provider::SseFramingLimits::DEFAULT_EVENT_BYTES)),
-        ),
-    )
-    .await)
+    Ok(Handshake::Connected(Box::new(
+        WebSocketStream::from_raw_socket(
+            upgraded,
+            Role::Client,
+            Some(
+                WebSocketConfig::default()
+                    .max_message_size(Some(crate::provider::SseFramingLimits::DEFAULT_EVENT_BYTES)),
+            ),
+        )
+        .await,
+    )))
 }
 
 pub(in crate::api) async fn send(

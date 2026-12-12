@@ -5,7 +5,7 @@ use crate::{
     provider::ResolvedUpstream,
 };
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -43,7 +43,8 @@ struct Identity {
 pub(in crate::api) struct Turn {
     session: Session,
     previous: Option<String>,
-    generate: Option<bool>,
+    pending: Arc<Mutex<Option<Idle>>>,
+    failure: Arc<OnceLock<(u16, &'static str)>>,
     pin: Option<(Uuid, Uuid)>,
 }
 
@@ -60,10 +61,9 @@ impl Session {
             Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
             _ => return Err("invalid_previous_response_id"),
         };
-        let generate = object
-            .get("generate")
-            .map(|v| v.as_bool().ok_or("invalid_generate"))
-            .transpose()?;
+        if object.get("generate").is_some_and(|v| !v.is_boolean()) {
+            return Err("invalid_generate");
+        }
         let pin = if let Some(id) = &previous {
             let guard = self.idle.lock().map_err(|_| MISSING)?;
             let idle = guard
@@ -81,20 +81,42 @@ impl Session {
         Ok(Turn {
             session: self.clone(),
             previous,
-            generate,
+            pending: Arc::default(),
+            failure: Arc::default(),
             pin,
         })
     }
 }
 
 impl Turn {
-    pub(super) fn apply_wire_fields(&self, object: &mut serde_json::Map<String, Value>) {
-        object.insert("type".into(), "response.create".into());
-        if let Some(id) = &self.previous {
-            object.insert("previous_response_id".into(), id.clone().into());
+    pub(in crate::api) fn failure(&self) -> Option<(u16, &'static str)> {
+        self.failure.get().copied()
+    }
+
+    pub(in crate::api) fn send_failure(&self, code: &'static str) -> bool {
+        let _ = self
+            .failure
+            .set((if code == MISSING { 400 } else { 502 }, code));
+        code == "websocket_delivery_unknown"
+    }
+    pub(super) fn apply_wire_fields(
+        &self,
+        object: &mut serde_json::Map<String, Value>,
+    ) -> Result<(), crate::error::AppError> {
+        if object.get("previous_response_id").and_then(Value::as_str) != self.previous.as_deref() {
+            return Err(crate::error::AppError::BadRequest(
+                "WebSocket continuation changed during routing".into(),
+            ));
         }
-        if let Some(generate) = self.generate {
-            object.insert("generate".into(), generate.into());
+        object.insert("type".into(), "response.create".into());
+        Ok(())
+    }
+
+    pub(in crate::api) fn commit(&self) {
+        if let Ok(mut pending) = self.pending.lock()
+            && let Ok(mut idle) = self.session.idle.lock()
+        {
+            *idle = pending.take();
         }
     }
 
@@ -146,7 +168,10 @@ impl Turn {
                     "openai-beta",
                     http::HeaderValue::from_static("responses_websockets=2026-02-06"),
                 );
-                upstream::connect(client, request).await?
+                match upstream::connect(client, request).await? {
+                    upstream::Handshake::Connected(socket) => *socket,
+                    upstream::Handshake::Rejected(response) => return Ok(response),
+                }
             }
         };
         upstream::send(&mut socket, body.clone()).await?;
@@ -157,13 +182,21 @@ impl Turn {
                     return Ok::<_, std::io::Error>(None);
                 };
                 let event = upstream::read(&mut socket).await?;
+                if event.pointer("/error/code").and_then(Value::as_str) == Some(MISSING)
+                    || event
+                        .pointer("/response/error/code")
+                        .and_then(Value::as_str)
+                        == Some(MISSING)
+                {
+                    let _ = turn.failure.set((400, MISSING));
+                }
                 let next = if turn.observe(&event) {
                     if event["type"] == "response.completed"
                         && let Some(id) = event
                             .pointer("/response/id")
                             .and_then(Value::as_str)
                             .filter(|id| !id.is_empty())
-                        && let Ok(mut idle) = turn.session.idle.lock()
+                        && let Ok(mut idle) = turn.pending.lock()
                     {
                         *idle = Some(Idle {
                             socket,
