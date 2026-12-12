@@ -143,9 +143,9 @@ async fn proxy_openai_image_generation(
         .await?;
         let signed_wire = state.plugins.image_wire(&route.driver);
         let image_wire = signed_wire.or_else(|| state.plugins.legacy_image_wire(&route.driver));
-        if signed_wire.is_none() && image_wire.is_some() {
-            crate::provider::antigravity::Config::from_account(&route.config)?;
-        }
+        let legacy_config = (signed_wire.is_none() && image_wire.is_some())
+            .then(|| crate::provider::antigravity::Config::from_account(&route.config))
+            .transpose()?;
         let native_codex = route.driver == crate::api::proxy::codex_transport::DRIVER;
         if image_wire.is_none()
             && !native_codex
@@ -237,11 +237,16 @@ async fn proxy_openai_image_generation(
             if let Some(upstream_idempotency) = upstream_idempotency.as_deref() {
                 request = request.header("idempotency-key", upstream_idempotency);
             }
-            request = route.credential.apply(request, unix_millis())?;
-            if image_wire.is_some() {
-                request =
-                    request.headers(crate::provider::configured_request_headers(&route.config)?);
-            }
+            request = if let Some(config) = legacy_config {
+                config.authorize_request(&route.credential, request)?
+            } else {
+                let request = route.credential.apply(request, unix_millis())?;
+                if signed_wire.is_some() {
+                    request.headers(crate::provider::configured_request_headers(&route.config)?)
+                } else {
+                    request
+                }
+            };
             SynchronousImageUpstreamRequest::Reqwest(request)
         };
         Ok::<_, AppError>((
@@ -529,9 +534,13 @@ mod tests {
             .expect("register image provider alongside built-ins");
         let state = AppState::initialize(config).await.unwrap();
         let tenant = "native-image-fixture";
+        let mut request_headers = json!({"x-custom-client": "fixture-client"});
+        if legacy {
+            request_headers["cookie"] = json!("legacy=synthetic");
+        }
         let upstream_account = state.db.create_upstream_account(CreateUpstreamAccountInput {
             tenant_external_id: tenant.into(), name: "fixture images".into(), driver: driver.into(),
-            config: json!({"base_url": upstream.uri(), "network_scope": "public", "project_id": "fixture-project", "request_headers": {"x-custom-client": "fixture-client"}}),
+            config: json!({"base_url": upstream.uri(), "network_scope": "public", "project_id": "fixture-project", "request_headers": request_headers}),
             credential: UpstreamCredential::OAuth { access_token: "fixture-access".into(), refresh_token: None, expires_at: None, header: "authorization".into(), prefix: "Bearer ".into(), adapter_state: None, proxy_url: None, proxy_network_scope: None },
             oauth_session_id: None, oauth_driver: None, oauth_refresh_url: None,
         }, state.config.key_pepper.as_bytes()).await.unwrap();
