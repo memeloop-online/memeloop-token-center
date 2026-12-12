@@ -109,11 +109,23 @@ static LEGACY_IMAGE_WIRE: LazyLock<ImageWire> = LazyLock::new(|| {
     .expect("valid legacy image mapping")
 });
 
+pub(super) const ASSET: &str = "image-wire.json";
+pub(super) const MAX_BYTES: u64 = 64 * 1024;
+
+pub(super) fn read_asset(directory: &Path) -> Result<Option<Vec<u8>>, AppError> {
+    match fs::symlink_metadata(directory.join(ASSET)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(AppError::BadRequest(
+            "image mapping asset is unavailable".into(),
+        )),
+        Ok(_) => read_identity_bytes(&safe_child(directory, ASSET)?, MAX_BYTES).map(Some),
+    }
+}
+
 pub(super) fn load_contributions(
-    directory: &Path,
+    bytes: Option<Vec<u8>>,
     manifest: &mut PluginManifest,
 ) -> Result<(), AppError> {
-    const ASSET: &str = "image-wire.json";
     static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
         serde_json::from_str(include_str!("../../schemas/plugin-image-wire.schema.json"))
             .expect("valid built-in image mapping schema")
@@ -124,18 +136,15 @@ pub(super) fn load_contributions(
         .iter()
         .filter_map(|provider| asset_digest(provider).map(|digest| (provider.id.as_str(), digest)))
         .collect();
-    match fs::symlink_metadata(directory.join(ASSET)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && providers.is_empty() => {
-            return Ok(());
-        }
-        Err(_) => {
-            return Err(AppError::BadRequest(
+    let Some(bytes) = bytes else {
+        return if providers.is_empty() {
+            Ok(())
+        } else {
+            Err(AppError::BadRequest(
                 "image mapping asset is unavailable".into(),
-            ));
-        }
-        Ok(_) => {}
-    }
-    let bytes = read_identity_bytes(&safe_child(directory, ASSET)?, 64 * 1024)?;
+            ))
+        };
+    };
     use sha2::{Digest as _, Sha256};
     let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
     if providers.is_empty()

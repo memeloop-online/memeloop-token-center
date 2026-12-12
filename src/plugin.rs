@@ -27,6 +27,8 @@ use crate::{
 pub mod application;
 pub(crate) mod background_actions;
 mod configuration;
+#[cfg(target_os = "linux")]
+mod descriptor_assets;
 pub(crate) mod image_wire;
 /// Experimental lifecycle primitives; application integration is separately
 /// host-opted-in through `application` and never enabled by the production binary.
@@ -739,6 +741,53 @@ fn read_identity_bytes(path: &Path, maximum: u64) -> Result<Vec<u8>, AppError> {
     Ok(bytes)
 }
 
+#[derive(Default)]
+struct DescriptorDirectories {
+    #[cfg(target_os = "linux")]
+    stamps: Vec<descriptor_assets::DirectoryStamp>,
+}
+
+impl DescriptorDirectories {
+    #[cfg(feature = "experimental-plugin-revisions")]
+    fn len(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.stamps.len()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    fn extend(&mut self, other: Self) {
+        #[cfg(target_os = "linux")]
+        self.stamps.extend(other.stamps);
+        #[cfg(not(target_os = "linux"))]
+        let _ = other;
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    fn verify(&self) -> Result<(), AppError> {
+        #[cfg(target_os = "linux")]
+        for stamp in &self.stamps {
+            stamp.verify()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "experimental-plugin-revisions")]
+fn read_plugin_install_receipt(directory: &Path) -> Result<Option<Vec<u8>>, AppError> {
+    if directory.join(".mtc-oci-install.json").exists() {
+        let path = safe_child(directory, ".mtc-oci-install.json")?;
+        read_identity_bytes(&path, 16 * 1024).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 impl PluginRuntime {
     /// Host `http-request` is the outbound hook a plugin calls. No loaded
     /// package registers a replacement for the core Codex send, so that path
@@ -871,6 +920,15 @@ impl PluginRuntime {
         root: Option<&str>,
         database: Option<Database>,
     ) -> Result<Self, AppError> {
+        Self::load_packages(root, database, None, None)
+    }
+
+    fn load_packages(
+        root: Option<&str>,
+        database: Option<Database>,
+        mut compilation: Option<&mut DescriptorCompilation>,
+        mut descriptor_directories: Option<&mut DescriptorDirectories>,
+    ) -> Result<Self, AppError> {
         let Some(root) = root else {
             return Ok(Self::default());
         };
@@ -881,37 +939,106 @@ impl PluginRuntime {
             ));
         }
 
-        let mut engine_config = WasmtimeConfig::new();
-        engine_config.wasm_component_model(true);
-        engine_config.consume_fuel(true);
-        engine_config.epoch_interruption(true);
-        let engine = Engine::new(&engine_config)
-            .map_err(|_| plugin_runtime_failure("engine_initialization"))?;
-        let epoch_engine = engine.clone();
-        let epoch_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(PLUGIN_EPOCH_TICK);
-            loop {
-                interval.tick().await;
-                epoch_engine.increment_epoch();
-            }
-        });
+        let engine = match compilation.as_deref() {
+            Some(compilation) => compilation.engine.clone(),
+            None => plugin_engine()?,
+        };
         #[cfg(feature = "experimental-plugin-revisions")]
-        let epoch_task = Arc::new(EpochTask(epoch_task));
+        let epoch_task = compilation
+            .is_none()
+            .then(|| Arc::new(EpochTask(spawn_plugin_epoch_timer(&engine))));
         #[cfg(not(feature = "experimental-plugin-revisions"))]
-        drop(epoch_task); // Preserve the default loader's detached epoch timer.
+        drop(spawn_plugin_epoch_timer(&engine)); // Preserve the default loader's detached epoch timer.
         let http = database
             .as_ref()
             .map(|database| database.http_clients.clone())
             .unwrap_or_default()
             .handle(crate::http_settings::HttpPurpose::Plugin);
+        #[cfg(target_os = "linux")]
+        let asset_root = if descriptor_directories.is_some() {
+            descriptor_assets::ExportAssetRoot::try_open(root)?
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let hardened_assets = asset_root.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let hardened_assets = {
+            let _ = &mut descriptor_directories;
+            false
+        };
         let canonical_root =
             fs::canonicalize(root).map_err(|_| plugin_runtime_failure("directory_resolution"))?;
+        #[cfg(target_os = "linux")]
+        let (directories, root_stamp) = if let Some(pinned) = &asset_root {
+            let stamp = pinned.stamp(root)?;
+            stamp.verify()?;
+            if canonical_root != root {
+                pinned.stamp(&canonical_root)?.verify()?;
+            }
+            let pinned_path = pinned.discovery_path();
+            let directories = discover_plugin_directories(&pinned_path, false)?
+                .into_iter()
+                .map(|directory| {
+                    let relative = directory
+                        .strip_prefix(&pinned_path)
+                        .map_err(|_| AppError::Forbidden)?;
+                    Ok(canonical_root.join(relative))
+                })
+                .collect::<Result<Vec<_>, AppError>>()?;
+            (directories, Some(stamp))
+        } else {
+            (plugin_directories(&canonical_root)?, None)
+        };
+        #[cfg(not(target_os = "linux"))]
         let directories = plugin_directories(&canonical_root)?;
 
         let mut plugins = Vec::new();
         let mut providers = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut pinned_packages = Vec::new();
         for directory in directories {
-            let mut manifest = validate_plugin_package(&directory)?;
+            #[cfg(target_os = "linux")]
+            let checked_assets = asset_root
+                .as_ref()
+                .map(|root| {
+                    let relative = directory
+                        .strip_prefix(&canonical_root)
+                        .map_err(|_| AppError::Forbidden)?;
+                    let assets = root.package(relative)?;
+                    let stamp = assets.stamp(&directory)?;
+                    Ok::<_, AppError>((assets, stamp))
+                })
+                .transpose()?;
+            #[cfg(all(test, target_os = "linux"))]
+            if checked_assets.is_some() {
+                descriptor_assets::test_hooks::path_checkpoint(&directory);
+            }
+            let read_asset = |child: &str, maximum: u64, label: &'static str| {
+                #[cfg(target_os = "linux")]
+                if let Some((assets, _)) = &checked_assets {
+                    return assets.read(&directory, child, maximum);
+                }
+                let path = safe_child(&directory, child)?;
+                require_file_size(&path, maximum, label)?;
+                read_identity_bytes(&path, maximum)
+            };
+            let mut manifest = if hardened_assets {
+                let bytes = read_asset("plugin.json", PLUGIN_MANIFEST_BYTES, "plugin manifest")?;
+                let mut manifest = parse_plugin_manifest(&bytes)?;
+                #[cfg(target_os = "linux")]
+                let mapping = if let Some((assets, _)) = &checked_assets {
+                    assets.read_optional(&directory, image_wire::ASSET, image_wire::MAX_BYTES)?
+                } else {
+                    image_wire::read_asset(&directory)?
+                };
+                #[cfg(not(target_os = "linux"))]
+                let mapping = image_wire::read_asset(&directory)?;
+                image_wire::load_contributions(mapping, &mut manifest)?;
+                manifest
+            } else {
+                validate_plugin_package(&directory)?
+            };
             if plugins
                 .iter()
                 .any(|loaded: &LoadedPlugin| loaded.manifest.id == manifest.id)
@@ -935,30 +1062,25 @@ impl PluginRuntime {
                 }
                 providers.push(provider);
             }
-            let ui_modules = load_operator_ui_modules(&directory, &mut manifest)?;
+            let ui_modules = load_operator_ui_modules(&mut manifest, read_asset)?;
             let (component, component_sha256) = {
                 let component_bytes = manifest
                     .wasm
                     .as_deref()
-                    .map(|wasm| {
-                        let wasm_path = safe_child(&directory, wasm)?;
-                        require_file_size(&wasm_path, PLUGIN_COMPONENT_BYTES, "plugin component")?;
-                        read_identity_bytes(&wasm_path, PLUGIN_COMPONENT_BYTES)
-                    })
+                    .map(|wasm| read_asset(wasm, PLUGIN_COMPONENT_BYTES, "plugin component"))
                     .transpose()?;
                 use sha2::{Digest, Sha256};
                 let component_sha256 = component_bytes
                     .as_ref()
                     .map(|bytes| format!("sha256:{:x}", Sha256::digest(bytes)));
                 // Compile exactly the bytes that were hashed, never reopen a path.
-                let component = component_bytes
-                    .as_ref()
-                    .map(|bytes| {
-                        Component::new(&engine, bytes).map_err(|_| {
-                            AppError::BadRequest("plugin component cannot be compiled".into())
-                        })
-                    })
-                    .transpose()?;
+                let component = match (component_bytes, component_sha256.as_deref()) {
+                    (Some(bytes), Some(digest)) => Some(match compilation.as_deref_mut() {
+                        Some(compilation) => compilation.compile(digest, bytes)?,
+                        None => compile_plugin_component(&engine, &bytes)?,
+                    }),
+                    _ => None,
+                };
                 (component, component_sha256)
             };
             let routing_fingerprint = plugin_configuration_schema_digest(&serde_json::json!({
@@ -1031,17 +1153,22 @@ impl PluginRuntime {
             };
             #[cfg(feature = "experimental-plugin-revisions")]
             let identity = {
-                let receipt_path = directory.join(".mtc-oci-install.json");
-                let provenance = if receipt_path.exists() {
-                    let path = safe_child(&directory, ".mtc-oci-install.json")?;
-                    Some(
-                        serde_json::from_slice(&read_identity_bytes(&path, 16 * 1024)?).map_err(
-                            |_| AppError::BadRequest("invalid plugin install receipt".into()),
-                        )?,
-                    )
+                #[cfg(target_os = "linux")]
+                let receipt = if let Some((assets, _)) = &checked_assets {
+                    assets.read_install_receipt(&directory)?
                 } else {
-                    None
+                    read_plugin_install_receipt(&directory)?
                 };
+                #[cfg(not(target_os = "linux"))]
+                let receipt = read_plugin_install_receipt(&directory)?;
+                let provenance = receipt
+                    .as_deref()
+                    .map(|receipt| {
+                        serde_json::from_slice(receipt).map_err(|_| {
+                            AppError::BadRequest("invalid plugin install receipt".into())
+                        })
+                    })
+                    .transpose()?;
                 PluginPackageIdentity {
                     component_sha256,
                     provenance,
@@ -1073,6 +1200,11 @@ impl PluginRuntime {
                 #[cfg(feature = "experimental-plugin-revisions")]
                 identity,
             });
+            #[cfg(target_os = "linux")]
+            if let Some((_assets, stamp)) = checked_assets {
+                stamp.verify()?;
+                pinned_packages.push(stamp);
+            }
         }
         validate_loaded_operator_ui_contributions(&plugins)?;
         // Manifest ordering belongs only to the explicit revision contract.
@@ -1080,6 +1212,14 @@ impl PluginRuntime {
         #[cfg(feature = "experimental-plugin-revisions")]
         plugins.sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
 
+        #[cfg(target_os = "linux")]
+        if let (Some(stamp), Some(directories)) = (root_stamp, descriptor_directories.take()) {
+            // Check while the original handles are still live; keep only
+            // compact directory evidence across inventory loads.
+            directories.stamps.extend(pinned_packages);
+            stamp.verify()?;
+            directories.stamps.push(stamp);
+        }
         Ok(Self {
             engine: Some(engine),
             http: Some(http),
@@ -1091,8 +1231,18 @@ impl PluginRuntime {
             execution_timeout: PLUGIN_EXECUTION_TIMEOUT,
             fuel: PLUGIN_FUEL,
             #[cfg(feature = "experimental-plugin-revisions")]
-            _epoch_task: Some(epoch_task),
+            _epoch_task: epoch_task,
         })
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    fn load_for_descriptor(
+        root: &str,
+        database: Database,
+        compilation: Option<&mut DescriptorCompilation>,
+        directories: &mut DescriptorDirectories,
+    ) -> Result<Self, AppError> {
+        Self::load_packages(Some(root), Some(database), compilation, Some(directories))
     }
 
     pub fn provider_types(&self) -> Vec<ProviderType> {
@@ -1965,6 +2115,100 @@ fn validate_plugin_http_headers(
     Ok(validated)
 }
 
+fn plugin_engine() -> Result<Engine, AppError> {
+    let mut config = WasmtimeConfig::new();
+    config.wasm_component_model(true);
+    config.consume_fuel(true);
+    config.epoch_interruption(true);
+    Engine::new(&config).map_err(|_| plugin_runtime_failure("engine_initialization"))
+}
+
+fn spawn_plugin_epoch_timer(engine: &Engine) -> tokio::task::JoinHandle<()> {
+    let engine = engine.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(PLUGIN_EPOCH_TICK);
+        loop {
+            interval.tick().await;
+            engine.increment_epoch();
+        }
+    })
+}
+
+fn compile_plugin_component(engine: &Engine, bytes: &[u8]) -> Result<Component, AppError> {
+    Component::new(engine, bytes)
+        .map_err(|_| AppError::BadRequest("plugin component cannot be compiled".into()))
+}
+
+/// Only descriptor generation uses this pool. No guest runs on this engine.
+struct DescriptorCompilation {
+    engine: Engine,
+    entries: BTreeMap<String, CachedDescriptorComponent>,
+    charged_retained_bytes: usize,
+    retention: Arc<tokio::sync::Semaphore>,
+    stats: DescriptorCompilationStats,
+}
+
+struct CachedDescriptorComponent {
+    bytes: Vec<u8>,
+    component: Component,
+    _retention: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DescriptorCompilationStats {
+    compiled: usize,
+    reused: usize,
+    compile_time: Duration,
+}
+
+impl DescriptorCompilation {
+    #[cfg(feature = "experimental-plugin-revisions")]
+    fn new(retention: Arc<tokio::sync::Semaphore>) -> Result<Self, AppError> {
+        Ok(Self {
+            engine: plugin_engine()?,
+            entries: BTreeMap::new(),
+            charged_retained_bytes: 0,
+            retention,
+            stats: DescriptorCompilationStats::default(),
+        })
+    }
+
+    fn compile(&mut self, digest: &str, bytes: Vec<u8>) -> Result<Component, AppError> {
+        const MAX_ENTRIES: usize = 16;
+        if let Some(previous) = self.entries.get(digest)
+            && previous.bytes == bytes
+        {
+            self.stats.reused += 1;
+            return Ok(previous.component.clone());
+        }
+        let started = Instant::now();
+        let component = compile_plugin_component(&self.engine, &bytes);
+        self.stats.compile_time += started.elapsed();
+        self.stats.compiled += 1;
+        let component = component?;
+        let image = component.image_range();
+        let cost = bytes
+            .capacity()
+            .saturating_add(image.end.addr() - image.start.addr());
+        if self.entries.len() < MAX_ENTRIES
+            && !self.entries.contains_key(digest)
+            && let Ok(cost) = u32::try_from(cost)
+            && let Ok(retention) = self.retention.clone().try_acquire_many_owned(cost)
+        {
+            self.charged_retained_bytes += cost as usize;
+            self.entries.insert(
+                digest.to_owned(),
+                CachedDescriptorComponent {
+                    bytes,
+                    component: component.clone(),
+                    _retention: retention,
+                },
+            );
+        }
+        Ok(component)
+    }
+}
+
 fn forbidden_plugin_transport_header(normalized: &str) -> bool {
     matches!(
         normalized,
@@ -2002,6 +2246,13 @@ fn epoch_deadline_ticks(timeout: Duration) -> u64 {
 }
 
 fn plugin_directories(root: &Path) -> Result<Vec<PathBuf>, AppError> {
+    discover_plugin_directories(root, true)
+}
+
+fn discover_plugin_directories(
+    root: &Path,
+    canonicalize_entries: bool,
+) -> Result<Vec<PathBuf>, AppError> {
     if root.join("plugin.json").is_file() {
         return Ok(vec![root.to_path_buf()]);
     }
@@ -2023,10 +2274,13 @@ fn plugin_directories(root: &Path) -> Result<Vec<PathBuf>, AppError> {
             ));
         }
         if file_type.is_dir() {
-            directories.push(
-                fs::canonicalize(entry.path())
-                    .map_err(|_| plugin_runtime_failure("package_directory_resolution"))?,
-            );
+            let path = entry.path();
+            directories.push(if canonicalize_entries {
+                fs::canonicalize(path)
+                    .map_err(|_| plugin_runtime_failure("package_directory_resolution"))?
+            } else {
+                path
+            });
         }
     }
     directories.sort();
@@ -2303,23 +2557,8 @@ pub fn validate_plugin_package(directory: &Path) -> Result<PluginManifest, AppEr
     require_file_size(&manifest_path, PLUGIN_MANIFEST_BYTES, "plugin manifest")?;
     let manifest_bytes =
         fs::read(&manifest_path).map_err(|_| plugin_runtime_failure("manifest_read"))?;
-    let manifest_value: Value = serde_json::from_slice(&manifest_bytes)
-        .map_err(|_| AppError::BadRequest("plugin manifest is invalid JSON".into()))?;
-    let manifest_schema: Value =
-        serde_json::from_str(include_str!("../schemas/plugin-manifest.schema.json"))
-            .map_err(|_| AppError::internal("plugin_validate_plugin_package_1"))?;
-    // Validate the source document before Serde applies defaults. The checked-in
-    // schema is authoritative for required and unknown fields.
-    crate::schema::validate_instance(&manifest_schema, &manifest_value)?;
-    let mut manifest: PluginManifest = serde_json::from_value(manifest_value)
-        .map_err(|_| AppError::BadRequest("plugin manifest shape is invalid".into()))?;
-    image_wire::load_contributions(directory, &mut manifest)?;
-    validate_manifest(&manifest)?;
-    for provider in &manifest.contributions.providers {
-        let mut provider = provider.clone();
-        provider.source = format!("plugin:{}@{}", manifest.id, manifest.version);
-        validate_provider_contribution(&manifest.id, &provider)?;
-    }
+    let mut manifest = parse_plugin_manifest(&manifest_bytes)?;
+    image_wire::load_contributions(image_wire::read_asset(directory)?, &mut manifest)?;
     if let Some(wasm) = manifest.wasm.as_deref() {
         let wasm_path = safe_child(directory, wasm)?;
         require_file_size(&wasm_path, PLUGIN_COMPONENT_BYTES, "plugin component")?;
@@ -2337,6 +2576,27 @@ pub fn validate_plugin_package(directory: &Path) -> Result<PluginManifest, AppEr
             "plugin operator UI module",
         )?;
     }
+    Ok(manifest)
+}
+
+fn parse_plugin_manifest(manifest_bytes: &[u8]) -> Result<PluginManifest, AppError> {
+    let manifest_value: Value = serde_json::from_slice(manifest_bytes)
+        .map_err(|_| AppError::BadRequest("plugin manifest is invalid JSON".into()))?;
+    let manifest_schema: Value =
+        serde_json::from_str(include_str!("../schemas/plugin-manifest.schema.json"))
+            .map_err(|_| AppError::internal("plugin_validate_plugin_package_1"))?;
+    // Validate the source document before Serde applies defaults. The checked-in
+    // schema is authoritative for required and unknown fields.
+    crate::schema::validate_instance(&manifest_schema, &manifest_value)?;
+    let manifest: PluginManifest = serde_json::from_value(manifest_value)
+        .map_err(|_| AppError::BadRequest("plugin manifest shape is invalid".into()))?;
+    validate_manifest(&manifest)?;
+    for provider in &manifest.contributions.providers {
+        let mut provider = provider.clone();
+        provider.source = format!("plugin:{}@{}", manifest.id, manifest.version);
+        validate_provider_contribution(&manifest.id, &provider)?;
+    }
+
     Ok(manifest)
 }
 
@@ -2824,8 +3084,8 @@ fn validate_loaded_operator_ui_contributions(plugins: &[LoadedPlugin]) -> Result
 }
 
 fn load_operator_ui_modules(
-    directory: &Path,
     manifest: &mut PluginManifest,
+    read_asset: impl Fn(&str, u64, &'static str) -> Result<Vec<u8>, AppError>,
 ) -> Result<BTreeMap<String, Arc<[u8]>>, AppError> {
     use sha2::{Digest, Sha256};
 
@@ -2837,9 +3097,8 @@ fn load_operator_ui_modules(
         let bytes = if let Some(bytes) = modules.get(entry) {
             bytes.clone()
         } else {
-            let path = safe_child(directory, entry)?;
-            require_file_size(&path, PLUGIN_UI_MODULE_BYTES, "plugin operator UI module")?;
-            let bytes: Arc<[u8]> = read_identity_bytes(&path, PLUGIN_UI_MODULE_BYTES)?.into();
+            let bytes: Arc<[u8]> =
+                read_asset(entry, PLUGIN_UI_MODULE_BYTES, "plugin operator UI module")?.into();
             modules.insert(entry.to_owned(), bytes.clone());
             bytes
         };
