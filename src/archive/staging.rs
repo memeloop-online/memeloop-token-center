@@ -63,7 +63,7 @@ impl ArchiveStore {
         key: ArchiveStagingKey,
     ) -> Result<(), AppError> {
         let locator = key.canonical_prefix();
-        let (store, prefix) = self.resolve(&locator)?;
+        let (store, prefix) = self.resolve_staging_cleanup(&locator)?;
         let mut observation = self
             .write_context(&locator)
             .start(super::write_observation::Operation::Cleanup, None);
@@ -79,7 +79,7 @@ impl ArchiveStore {
         locator: &str,
     ) -> Result<(), AppError> {
         crate::archive_staging::validate_bound_locator(key, locator)?;
-        let (store, path) = self.resolve(locator)?;
+        let (store, path) = self.resolve_staging_cleanup(locator)?;
         let mut observation = self
             .write_context(locator)
             .start(super::write_observation::Operation::Cleanup, None);
@@ -96,7 +96,7 @@ impl ArchiveStore {
         key: ArchiveStagingKey,
     ) -> Result<bool, AppError> {
         let locator = key.canonical_prefix();
-        let (store, prefix) = self.resolve(&locator)?;
+        let (store, prefix) = self.resolve_staging_cleanup(&locator)?;
         match store.head(&prefix).await {
             Ok(_) => return Ok(false),
             Err(object_store::Error::NotFound { .. }) => {}
@@ -163,8 +163,9 @@ impl ArchiveStagingObjectStore for ArchiveStore {
         key: ArchiveStagingKey,
         locator: &str,
     ) -> Result<bool, AppError> {
+        crate::archive_staging::validate_bound_locator(key, locator)?;
         let deletion = self.delete_archive_staging_object(key, locator).await;
-        let (store, path) = self.resolve(locator)?;
+        let (store, path) = self.resolve_staging_cleanup(locator)?;
         match store.head(&path).await {
             Err(object_store::Error::NotFound { .. }) => Ok(true),
             Ok(_) => deletion.map(|_| false),

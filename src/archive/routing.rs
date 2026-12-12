@@ -66,6 +66,29 @@ fn invalid() -> AppError {
 }
 
 impl ArchiveStore {
+    /// Only the typed cleanup path may opt into deleting historical staging.
+    /// Raw writes, CAS and generic locator resolution remain active-only.
+    pub(super) fn resolve_staging_cleanup(
+        &self,
+        location: &str,
+    ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
+        if let Some((identity, key)) = split_staging(location)?
+            && self
+                .write_rules
+                .historical_staging_cleanup_identity
+                .as_deref()
+                == Some(identity)
+        {
+            let backend = self
+                .historical_objects
+                .as_ref()
+                .filter(|backend| backend.identity == identity)
+                .ok_or_else(invalid)?;
+            return Ok((&backend.store, path::archive_path(key)?));
+        }
+        self.resolve(location)
+    }
+
     pub(super) fn resolve(
         &self,
         location: &str,
@@ -82,7 +105,9 @@ impl ArchiveStore {
         &self,
         location: &str,
     ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
-        if let Some((identity, key)) = split(location)? {
+        // Historical SQL pointers can still own typed staging after rotation.
+        // This read route never authorizes writes or retirement.
+        if let Some((identity, key)) = split(location)?.or(split_staging(location)?) {
             return Ok((
                 &self.bound_backend_for_read(identity)?.store,
                 path::archive_path(key)?,
@@ -193,6 +218,8 @@ pub(crate) struct ArchiveWriteRules {
     version: u32,
     rules: Vec<ArchiveWriteRule>,
     #[serde(default)]
+    historical_staging_cleanup_identity: Option<String>,
+    #[serde(default)]
     defaults: ArchivePlacementDefaults,
 }
 #[derive(Clone, Default, serde::Deserialize)]
@@ -214,11 +241,24 @@ impl Default for ArchiveWriteRules {
         Self {
             version: 1,
             rules: Vec::new(),
+            historical_staging_cleanup_identity: None,
             defaults: ArchivePlacementDefaults::default(),
         }
     }
 }
 impl ArchiveWriteRules {
+    pub(super) fn validate_cleanup_backend(
+        &self,
+        historical: Option<&BoundObjectBackend>,
+    ) -> Result<(), AppError> {
+        if let Some(identity) = &self.historical_staging_cleanup_identity
+            && historical.map(|backend| &backend.identity) != Some(identity)
+        {
+            return Err(AppError::storage("archive_write_rules_invalid"));
+        }
+        Ok(())
+    }
+
     pub(super) fn parse(input: Option<&str>, identity: Option<&str>) -> Result<Self, AppError> {
         let rules: Self = match input {
             Some(input) => serde_json::from_str(input)
