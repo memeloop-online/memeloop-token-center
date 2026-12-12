@@ -162,8 +162,10 @@ impl HistoryQuery {
 
     pub(crate) fn latest(&self) -> Result<BoundQuery, HistoryError> {
         self.validate()?;
+        // Explicit PREWHERE keeps automatic movement from filtering revisions
+        // before FINAL. Only immutable sorting-key columns belong here.
         let mut query =
-            BoundQuery::new("SELECT * FROM (SELECT * FROM request_history_v1 FINAL WHERE ");
+            BoundQuery::new("SELECT * FROM (SELECT * FROM request_history_v1 FINAL PREWHERE ");
         match self.scope {
             HistoryScope::Key { tenant_id, key_id } => {
                 let tenant = query.bind(tenant_id, "UUID");
@@ -338,18 +340,29 @@ impl HistoryPredicate {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DailyBucket {
+    #[serde(deserialize_with = "super::clickhouse::integer")]
     pub day_bucket: i64,
     pub outcome: String,
     pub currency: Option<String>,
     pub billing_unit: Option<String>,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
     pub requests: u64,
+    #[serde(default, deserialize_with = "super::clickhouse::nullable_integer")]
     pub input_tokens: Option<i64>,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
     pub input_known_requests: u64,
+    #[serde(default, deserialize_with = "super::clickhouse::nullable_integer")]
     pub output_tokens: Option<i64>,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
     pub output_known_requests: u64,
+    #[serde(default, deserialize_with = "super::clickhouse::nullable_integer")]
     pub cached_input_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "super::clickhouse::nullable_integer")]
     pub cache_write_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "super::clickhouse::nullable_integer")]
     pub generation_units: Option<i64>,
+    #[serde(default, deserialize_with = "super::clickhouse::nullable_integer")]
     pub cost_micros: Option<i64>,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
     pub cost_known_requests: u64,
 }

@@ -10,11 +10,16 @@ pub(crate) struct AllocationContribution {
     pub tenant_id: Uuid,
     pub source: String,
     pub request_id: Uuid,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
     pub revision: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
     pub created_at: i64,
     pub account_id: String,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
     pub requests: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
     pub tokens: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
     pub covered: i64,
 }
 

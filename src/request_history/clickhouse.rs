@@ -1,5 +1,5 @@
 use crate::http_settings::{ClientOptions, HttpClientSource};
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -7,6 +7,40 @@ use super::{
     DailyBucket, HistoryCursor, HistoryError, HistoryPage, HistoryQuery, HistoryScope,
     HistorySnapshot, query::BoundQuery,
 };
+
+// JSONEachRow may quote 64-bit integers. Parse only declared integer fields;
+// numeric-looking identities and snapshot strings must remain byte-for-byte intact.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Integer<T> {
+    Number(T),
+    Quoted(String),
+}
+
+impl<T: std::str::FromStr> Integer<T> {
+    fn decode<E: serde::de::Error>(self) -> Result<T, E> {
+        match self {
+            Self::Number(value) => Ok(value),
+            Self::Quoted(value) => value.parse().map_err(|_| E::custom("invalid integer")),
+        }
+    }
+}
+
+pub(super) fn integer<'de, D, T>(input: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + std::str::FromStr,
+{
+    Integer::<T>::deserialize(input)?.decode()
+}
+
+pub(super) fn nullable_integer<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<i64>, D::Error> {
+    Option::<Integer<i64>>::deserialize(input)?
+        .map(Integer::decode)
+        .transpose()
+}
 
 #[derive(Clone)]
 pub struct ClickHouse {
@@ -82,12 +116,8 @@ impl ClickHouse {
         data: Option<String>,
     ) -> Result<reqwest::Response, HistoryError> {
         let mut parameters = query.parameters;
-        parameters.extend([
-            ("wait_end_of_query".into(), "1".into()),
-            ("optimize_move_to_prewhere".into(), "0".into()),
-            ("optimize_move_to_prewhere_if_final".into(), "0".into()),
-            ("output_format_json_quote_64bit_integers".into(), "0".into()),
-        ]);
+        // HTTP buffering is independent of the settings locked by readonly=1.
+        parameters.push(("wait_end_of_query".into(), "1".into()));
         let body = match data {
             Some(data) => {
                 parameters.extend([
