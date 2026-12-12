@@ -6,7 +6,42 @@ use crate::plugin::{
 };
 use std::collections::BTreeMap;
 
-pub(super) async fn bind(mut fixture: CodexRouteFixture) -> CodexRouteFixture {
+#[tokio::test]
+async fn missing_forward_snapshot_does_not_send_or_fall_back_to_native() {
+    let fixture = codex_route_fixture("forward-snapshot").await;
+    let original = fixture.state.clone();
+    let (mut fixture, preparations) = bind(fixture).await;
+    let verified = std::mem::replace(&mut fixture.state, original);
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(codex_transport::RESPONSES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            completed_codex_sse("bound").into_bytes(),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let body = json!({"model":fixture.model,"input":[{"role":"user","content":"hello"}]});
+    let denied = send_codex_route(&fixture, &upstream, "/v1/responses", body.clone()).await;
+    assert!(denied.status().is_server_error());
+    drop(denied);
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+    fixture.state = verified;
+    let accepted = send_codex_route(&fixture, &upstream, "/v1/responses", body).await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let bytes = to_bytes(accepted.into_body(), 64 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("bound"));
+    assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 1);
+    upstream.verify().await;
+}
+
+pub(super) async fn bind(
+    mut fixture: CodexRouteFixture,
+) -> (
+    CodexRouteFixture,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
     let id = "codex-provider";
     let digest = format!("sha256:{}", "a".repeat(64));
     let root = fixture._directory.path().join(id);
@@ -125,6 +160,14 @@ pub(super) async fn bind(mut fixture: CodexRouteFixture) -> CodexRouteFixture {
         .unwrap();
     assert_eq!(bound.credential_generation, account.credential_generation);
     assert_eq!(bound.config, config);
+    let preparations = state
+        .providers
+        .bound_forward_plan(&bound.driver, &bound.config)
+        .unwrap()
+        .unwrap()
+        .preparations
+        .clone();
+    assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 0);
     fixture.state = state;
-    fixture
+    (fixture, preparations)
 }

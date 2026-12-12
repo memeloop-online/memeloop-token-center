@@ -86,6 +86,8 @@ enum ForwardPath {
 
 #[derive(Clone)]
 pub(crate) struct ProviderForwardPlan {
+    #[cfg(all(test, feature = "experimental-plugin-revisions"))]
+    pub(crate) preparations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     method: ForwardMethod,
     decision: ForwardDecision,
     path: ForwardPath,
@@ -141,6 +143,8 @@ impl ProviderForwardContribution {
             matcher.validate()?;
         }
         let plan = ProviderForwardPlan {
+            #[cfg(all(test, feature = "experimental-plugin-revisions"))]
+            preparations: Default::default(),
             method: self.method,
             decision: self.decision,
             path: self.path,
@@ -197,6 +201,9 @@ impl ProviderForwardPlan {
             ));
         }
         self.validate_header_ownership()?;
+        #[cfg(all(test, feature = "experimental-plugin-revisions"))]
+        self.preparations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match (self.decision, self.path) {
             (ForwardDecision::Forward, ForwardPath::Host) => Ok(ForwardRequest {
                 path: request.path,
