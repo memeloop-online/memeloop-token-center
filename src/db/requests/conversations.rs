@@ -1652,9 +1652,24 @@ impl Database {
             (snapshot, paths)
         };
 
-        let mut transaction = self.begin_write_transaction().await?;
+        // Exact replay has already streamed both objects. Keep the prepared
+        // content across contention, releasing the connection between tries.
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(CONVERSATION_PROJECTION_LEASE_MILLIS as u64);
+        let (mut transaction, acquired) = loop {
+            let mut tx = self.begin_write_transaction().await?;
+            let acquired = super::super::projection_lock::try_lock_request_stats_projection_rebuild_in_transaction(&mut tx).await;
+            if !matches!(acquired, Ok(false))
+                || exact.is_none()
+                || tokio::time::Instant::now() >= deadline
+            {
+                break (tx, acquired);
+            }
+            tx.rollback().await?;
+            tokio::time::sleep(crate::worker::PROJECTION_INTERVAL).await;
+        };
         let result: Result<bool, ConversationContentError> = async {
-        if !super::super::projection_lock::try_lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await? {
+        if !acquired? {
             return Err(ConversationContentError::ProjectionBusy);
         }
         let now = unix_millis();

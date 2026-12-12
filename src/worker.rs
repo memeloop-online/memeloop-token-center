@@ -28,7 +28,7 @@ const ORPHANED_RESERVATION_REAPER_INTERVAL: Duration = Duration::from_secs(5 * 6
 // 必须在后台持续回收，否则会把存储 IO 拖垮。
 const PROJECTION_OUTBOX_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const GENERATION_INTERVAL: Duration = Duration::from_millis(500);
-const PROJECTION_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const PROJECTION_INTERVAL: Duration = Duration::from_secs(1);
 const OAUTH_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const CODEX_MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PLUGIN_SERVICE_DATA_INTERVAL: Duration = Duration::from_secs(5);
