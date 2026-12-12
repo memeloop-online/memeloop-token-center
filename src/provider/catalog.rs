@@ -962,6 +962,9 @@ impl ProviderCatalog {
             },
         ));
         let cursor = types.last_mut().expect("Cursor provider was just inserted");
+        // Native source imports persist this empty compatibility field.
+        cursor.config_schema["properties"]["reservation_token_bounds"] =
+            json!({"type":"object","const":{},"readOnly":true});
         let package_binding = json!({
             "type": ["object", "null"],
             "additionalProperties": false,

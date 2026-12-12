@@ -1685,6 +1685,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the external Cursor component built by the example repository"]
     async fn cursor_catalog_external_component_projection() {
+        use crate::plugin::{
+            application::{ApplicationPlugins, PreinstalledInventory, PublishApplicationPlugin},
+            lifecycle::{PluginGrant, manifest_digest},
+        };
         let path = std::env::var("MTC_CURSOR_READ_PACKAGE").expect("external component path");
         let directory = tempfile::tempdir().unwrap();
         let state = AppState::initialize(crate::config::Config::for_test(format!(
@@ -1709,22 +1713,57 @@ mod tests {
         )
         .unwrap();
         let plugins = crate::plugin::PluginRuntime::load(root.to_str(), state.db.clone()).unwrap();
-        let mut providers = state.providers.clone();
         let driver = crate::cursor_native::DRIVER;
         let mut config = json!({"model_catalog_binding":{"package_id":"mtc-cursor-read","package_digest":digest}});
-        assert!(providers.bound_model_catalog(driver, &config).is_err());
-        providers
-            .extend_verified_provider_contracts(&plugins)
+        assert!(
+            state
+                .providers
+                .bound_model_catalog(driver, &config)
+                .is_err()
+        );
+        let manifest = plugins.manifests().pop().unwrap();
+        let grant = PluginGrant {
+            version: manifest.version.clone(),
+            capabilities: Vec::new(),
+            manifest_digest: manifest_digest(&manifest).unwrap(),
+            identity: plugins.package_identities().remove(&manifest.id).unwrap(),
+        };
+        let inventory = BTreeMap::from([(
+            "cursor".into(),
+            PreinstalledInventory {
+                root,
+                grants: BTreeMap::from([(manifest.id, vec![grant])]),
+            },
+        )]);
+        let cold = || {
+            std::sync::Arc::new(
+                ApplicationPlugins::new(state.db.clone(), inventory.clone(), &state.plugins)
+                    .unwrap(),
+            )
+        };
+        cold()
+            .publish(
+                PublishApplicationPlugin {
+                    inventory_id: "cursor".into(),
+                    expected_revision: 0,
+                },
+                "cursor-catalog-binding",
+            )
+            .await
             .unwrap();
+        let snapshot = cold().request_snapshot().await.unwrap().unwrap();
+        let pinned = state.with_pinned_application_plugins(snapshot);
+        let providers = &pinned.providers;
+        let plugins = &pinned.plugins;
         assert!(providers.bound_model_catalog("other", &config).is_err());
         let pin = providers.bound_model_catalog(driver, &config).unwrap();
         let body = [
             10, 3, 10, 1, b'z', 10, 6, 10, 1, b'a', 66, 1, b'k', 10, 3, 10, 1, b'z',
         ];
         let ids = crate::cursor_native::models::project_public_ids(&body).unwrap();
-        let (source, models) = cursor_catalog(&plugins, pin, &body, None).await.unwrap();
+        let (source, models) = cursor_catalog(plugins, pin, &body, None).await.unwrap();
         assert_eq!(source, "component");
-        let (source, native) = cursor_catalog(&plugins, None, &body, None).await.unwrap();
+        let (source, native) = cursor_catalog(plugins, None, &body, None).await.unwrap();
         assert_eq!(source, "cursor_native");
         assert!(
             models

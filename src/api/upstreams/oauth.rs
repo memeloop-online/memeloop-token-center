@@ -49,6 +49,15 @@ async fn reauthorization_target_from_public_config(
     oauth_driver: &str,
 ) -> Result<Option<OAuthReauthorizationTarget>, AppError> {
     let Some(account_id) = account_id else {
+        if provider_driver == crate::cursor_native::DRIVER
+            && provider_config
+                .get(crate::plugin::upstream_read::CONFIG_KEY)
+                .is_some()
+        {
+            return Err(AppError::BadRequest(
+                "bind a model catalog after connecting the account".into(),
+            ));
+        }
         return Ok(None);
     };
     let snapshot = state
@@ -602,16 +611,6 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
             "provider {} uses an unsupported OAuth adapter contract",
             body.provider_driver
         )));
-    }
-    if body.upstream_account_id.is_none()
-        && body
-            .provider_config
-            .get(crate::plugin::upstream_read::CONFIG_KEY)
-            .is_some()
-    {
-        return Err(AppError::BadRequest(
-            "bind a model catalog after connecting the account".into(),
-        ));
     }
     let reauthorize = reauthorization_target_from_public_config(
         &state,
@@ -1341,6 +1340,106 @@ fn supports_oauth_refresh_proxy(driver: &str) -> bool {
 #[cfg(test)]
 mod oauth_proxy_tests {
     use super::supports_oauth_refresh_proxy;
+
+    #[tokio::test]
+    async fn cursor_login_cannot_inject_or_replace_a_catalog_binding() {
+        use super::*;
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let (state, _directory) = crate::api::tests::test_state().await;
+        let key = state.config.key_pepper.as_bytes();
+        let tenant = "catalog-tenant";
+        let driver = crate::cursor_native::DRIVER;
+        let mut config = json!({
+            "base_url": "https://api2.cursor.sh", "network_scope": "public",
+            "reservation_token_bounds": {},
+            "model_catalog_binding": {"package_id":"mtc-cursor-read","package_digest":format!("sha256:{}", "a".repeat(64))}
+        });
+        let account = state
+            .db
+            .create_upstream_account(
+                CreateUpstreamAccountInput {
+                    tenant_external_id: tenant.into(),
+                    name: "catalog-fixture".into(),
+                    driver: driver.into(),
+                    config: config.clone(),
+                    credential: UpstreamCredential::OAuth {
+                        access_token: "fixture-access".into(),
+                        refresh_token: Some("fixture-refresh".into()),
+                        expires_at: Some(i64::MAX),
+                        header: "authorization".into(),
+                        prefix: "Bearer ".into(),
+                        adapter_state: Some(
+                            json!({"schema":"cursor-oauth-v1","account_id":"catalog-fixture"}),
+                        ),
+                        proxy_url: None,
+                        proxy_network_scope: None,
+                    },
+                    oauth_session_id: Some(Uuid::now_v7()),
+                    oauth_driver: Some("cursor".into()),
+                    oauth_refresh_url: Some(crate::oauth::DEFAULT_CURSOR_REFRESH_URL.into()),
+                },
+                key,
+            )
+            .await
+            .unwrap();
+        let token = state
+            .db
+            .create_service_token(
+                crate::db::CreateServiceTokenInput {
+                    name: "catalog-login".into(),
+                    scopes: vec!["oauth:write".into()],
+                    tenant_external_id: Some(tenant.into()),
+                },
+                key,
+            )
+            .await
+            .unwrap()
+            .token;
+        let router =
+            crate::api::router_for_role(state.clone(), crate::config::RuntimeRole::Control);
+        for endpoint in ["cursor", "provider-adapter"] {
+            let request = Request::post(format!("/internal/v1/oauth/{endpoint}/start"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({
+                    "tenant_external_id":tenant, "account_name":"another", "provider_driver":driver,
+                    "provider_config":config
+                }).to_string())).unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let original = config.clone();
+        assert!(
+            reauthorization_target_from_public_config(
+                &state,
+                Some(account.id),
+                tenant,
+                &account.name,
+                driver,
+                &mut config,
+                "cursor"
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        assert_eq!(config, original);
+        config["model_catalog_binding"] = Value::Null;
+        assert!(matches!(
+            reauthorization_target_from_public_config(
+                &state,
+                Some(account.id),
+                tenant,
+                &account.name,
+                driver,
+                &mut config,
+                "cursor"
+            )
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+    }
 
     #[test]
     fn only_proxy_aware_managed_refresh_lifecycles_accept_private_proxy_credentials() {

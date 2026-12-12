@@ -37,7 +37,9 @@ jobs:
             sha256:077c2cdbffebe09fadc9164874ed03d87534d92f864fa0950f3b1959e52535ba \
             "$RUNNER_TEMP/cursor-package"
       - name: Verify the package with the host runtime
+        shell: bash
         run: |
+          set -euo pipefail
           MTC_CURSOR_READ_PACKAGE="$RUNNER_TEMP/cursor-package" cargo test --locked --all-features --lib cursor_catalog_external_component -- --ignored | tee "$RUNNER_TEMP/cursor-contract.log"
           grep -F 'cursor_catalog_external_component_projection ... ok' "$RUNNER_TEMP/cursor-contract.log"
           cargo test --locked --all-features --lib cursor_native::models::tests
