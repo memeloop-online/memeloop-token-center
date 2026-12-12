@@ -362,13 +362,25 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             }
             let exact =
                 serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?;
-            let mut config = config;
-            config.run_migrations_on_start = false;
-            let state = AppState::initialize_for_maintenance(config)
+            let (db, archive) = worker::connect_reviewed_session_archive(&config)
                 .await
                 .map_err(|_| "session_body_recovery_initialization_failed")?;
+            if let Some(attempt) = retire_staging_attempt {
+                let owner = memeloop_token_center::archive_staging::ArchiveStagingLeaseOwner::new(
+                    "reviewed-session-body",
+                )
+                .map_err(|_| "session_body_recovery_initialization_failed")?;
+                let reaper =
+                    memeloop_token_center::archive_reaper::ArchiveReaper::new(db, archive, owner);
+                let status = reaper
+                    .reap_reviewed_staging(&exact, attempt)
+                    .await
+                    .map_err(|_| "session_body_retirement_failed")?;
+                println!("{}", serde_json::json!({"staging_retirement": status}));
+                return Ok(());
+            }
             if deliver_history {
-                let acknowledged = worker::deliver_exact_secondary_session_history(&state, &exact)
+                let acknowledged = worker::deliver_exact_secondary_session_history(&db, &exact)
                     .await
                     .map_err(|_| "session_body_history_delivery_failed")?;
                 println!(
@@ -377,26 +389,10 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 );
                 return Ok(());
             }
-            if let Some(attempt) = retire_staging_attempt {
-                let owner = memeloop_token_center::archive_staging::ArchiveStagingLeaseOwner::new(
-                    "reviewed-session-body",
-                )
-                .map_err(|_| "session_body_recovery_initialization_failed")?;
-                let reaper = memeloop_token_center::archive_reaper::ArchiveReaper::new(
-                    state.db.clone(),
-                    state.archive.clone(),
-                    owner,
-                );
-                let status = reaper
-                    .reap_reviewed_staging(&exact, attempt)
+            let (claimed, projected) =
+                worker::recover_exact_secondary_session_body(&db, &archive, &exact)
                     .await
-                    .map_err(|_| "session_body_retirement_failed")?;
-                println!("{}", serde_json::json!({"staging_retirement": status}));
-                return Ok(());
-            }
-            let (claimed, projected) = worker::recover_exact_secondary_session_body(&state, &exact)
-                .await
-                .map_err(|_| "session_body_recovery_failed")?;
+                    .map_err(|_| "session_body_recovery_failed")?;
             println!(
                 "{}",
                 serde_json::json!({ "claimed": claimed, "projected": projected })
@@ -414,13 +410,11 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             }
             let exact =
                 serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?;
-            let mut config = config;
-            config.run_migrations_on_start = false;
-            let state = AppState::initialize_for_maintenance(config)
+            let (db, _) = worker::connect_reviewed_session_archive(&config)
                 .await
                 .map_err(|_| "session_body_recovery_initialization_failed")?;
             if deliver_history {
-                let acknowledged = worker::deliver_exact_request_archive_copy(&state, &exact)
+                let acknowledged = worker::deliver_exact_request_archive_copy(&db, &exact)
                     .await
                     .map_err(|_| "exact_request_archive_history_delivery_failed")?;
                 println!(
@@ -428,8 +422,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                     serde_json::json!({"history_acknowledged": acknowledged})
                 );
             } else {
-                let bound = state
-                    .db
+                let bound = db
                     .bind_exact_request_archive_copy(&exact)
                     .await
                     .map_err(|_| "exact_request_archive_binding_failed")?;
@@ -547,10 +540,63 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             )
             .await
             .map_err(|_| "database_connect_failed")?;
-            database
+            if let Err(error) = database
                 .migrate_with_started_column_wait(wait_for_started_column)
                 .await
-                .map_err(|_| "database_migration_failed")?;
+            {
+                let database_error = match &error {
+                    sqlx::Error::Database(database_error) => Some(database_error.as_ref()),
+                    sqlx::Error::Migrate(migration_error) => {
+                        let mut source = std::error::Error::source(migration_error.as_ref());
+                        let mut database_error = None;
+                        while let Some(cause) = source {
+                            if let Some(error) =
+                                cause.downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                            {
+                                database_error = Some(error as &dyn sqlx::error::DatabaseError);
+                                break;
+                            }
+                            source = cause.source();
+                        }
+                        database_error
+                    }
+                    _ => None,
+                };
+                let postgres_error = match &error {
+                    sqlx::Error::Database(database_error) => {
+                        database_error.try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                    }
+                    sqlx::Error::Migrate(migration_error) => {
+                        let mut source = std::error::Error::source(migration_error.as_ref());
+                        let mut postgres_error = None;
+                        while let Some(cause) = source {
+                            if let Some(error) =
+                                cause.downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                            {
+                                postgres_error = Some(error);
+                                break;
+                            }
+                            source = cause.source();
+                        }
+                        postgres_error
+                    }
+                    _ => None,
+                };
+                if let Some(database_error) = database_error {
+                    error!(
+                        sqlstate = database_error.code().as_deref().unwrap_or("unknown"),
+                        constraint = database_error.constraint().unwrap_or(""),
+                        table = database_error.table().unwrap_or(""),
+                        column = postgres_error
+                            .and_then(|error| error.column())
+                            .unwrap_or(""),
+                        "database migration failed"
+                    );
+                } else {
+                    error!("database migration failed outside a database response");
+                }
+                return Err("database_migration_failed");
+            }
             if retire_legacy_started_publishers {
                 database
                     .retire_legacy_started_publishers()

@@ -28,7 +28,7 @@ const ORPHANED_RESERVATION_REAPER_INTERVAL: Duration = Duration::from_secs(5 * 6
 // 必须在后台持续回收，否则会把存储 IO 拖垮。
 const PROJECTION_OUTBOX_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const GENERATION_INTERVAL: Duration = Duration::from_millis(500);
-const PROJECTION_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const PROJECTION_INTERVAL: Duration = Duration::from_secs(1);
 const OAUTH_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const CODEX_MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PLUGIN_SERVICE_DATA_INTERVAL: Duration = Duration::from_secs(5);
@@ -1489,7 +1489,15 @@ pub async fn archive_session_body(
     lease_owner: Uuid,
     request_id: Uuid,
 ) -> Result<bool, AppError> {
-    archive_session_body_with_lease(state, lease_owner, request_id, false, None).await
+    archive_session_body_with_lease(
+        &state.db,
+        &state.archive,
+        lease_owner,
+        request_id,
+        false,
+        None,
+    )
+    .await
 }
 
 /// Exact repair keeps the same durable retry transition while returning its
@@ -1499,28 +1507,33 @@ pub async fn recover_claimed_session_body(
     lease_owner: Uuid,
     request_id: Uuid,
 ) -> Result<bool, AppError> {
-    archive_session_body_with_lease(state, lease_owner, request_id, true, None).await
+    archive_session_body_with_lease(
+        &state.db,
+        &state.archive,
+        lease_owner,
+        request_id,
+        true,
+        None,
+    )
+    .await
 }
 
 /// Claim a single reviewed historical row, then use the normal projection writer.
 pub async fn recover_exact_secondary_session_body(
-    state: &AppState,
+    db: &crate::db::Database,
+    archive: &crate::archive::ArchiveStore,
     exact: &crate::db::ExactSecondaryBodyClaim,
 ) -> Result<(bool, bool), AppError> {
+    db.verify_reviewed_session_projection_schema().await?;
     let owner = Uuid::now_v7();
-    if !state
-        .db
-        .claim_exact_secondary_session_body(exact, owner)
-        .await?
-    {
+    if !db.claim_exact_secondary_session_body(exact, owner).await? {
         return Ok((false, false));
     }
     let projected =
-        archive_session_body_with_lease(state, owner, exact.request_id, true, Some(exact)).await;
+        archive_session_body_with_lease(db, archive, owner, exact.request_id, true, Some(exact))
+            .await;
     if !matches!(projected, Ok(true)) {
-        state
-            .db
-            .release_exact_secondary_session_body(exact, owner)
+        db.release_exact_secondary_session_body(exact, owner)
             .await?;
     }
     Ok((true, projected?))
@@ -1528,25 +1541,14 @@ pub async fn recover_exact_secondary_session_body(
 
 /// Finish the verified request copy and identify its exact native snapshot.
 pub async fn deliver_exact_request_archive_copy(
-    state: &AppState,
+    db: &crate::db::Database,
     exact: &crate::db::ExactRequestArchiveCopy,
 ) -> Result<bool, AppError> {
-    if !state.db.exact_request_archive_copy_is_bound(exact).await? {
-        return Ok(false);
-    }
-    if !state
-        .db
-        .exact_request_archive_root_is_readable(exact)
-        .await?
+    if !db.exact_request_archive_copy_is_bound(exact).await?
+        || !db.exact_request_archive_root_is_readable(exact).await?
     {
         return Ok(false);
     }
-
-    let writer =
-        crate::request_history::ClickHouse::from_env_role(state.http.clone(), "WRITER")?
-            .ok_or_else(|| AppError::storage("exact_session_body_history_target_unavailable"))?;
-    let reader = crate::request_history::ClickHouse::reader_from_env(state.http.clone())?
-        .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
     let identity = crate::request_history::HistoryIdentity {
         source: "native".into(),
         tenant_id: exact.tenant_id,
@@ -1554,35 +1556,39 @@ pub async fn deliver_exact_request_archive_copy(
         request_id: exact.request_id,
         created_at: exact.created_at,
     };
-    let snapshot =
-        crate::request_history::exact_native::deliver(&state.db, &writer, &reader, &identity)
-            .await
-            .map_err(|_| AppError::storage("exact_request_archive_history_changed"))?;
-    let archive = &snapshot.read_model["archive"];
-    Ok(
-        archive["request_object"].as_str() == Some(exact.request.object_locator.as_str())
-            && archive["response_object"].as_str() == exact.response_gap.as_deref()
-            && state.db.exact_request_archive_copy_is_bound(exact).await?,
+    deliver_reviewed_archive_history(
+        db,
+        &identity,
+        &exact.request.object_locator,
+        exact.response_gap.as_deref(),
     )
+    .await?;
+    db.exact_request_archive_copy_is_bound(exact).await
+}
+
+/// Open only the stores needed for this reviewed archive recovery.
+pub async fn connect_reviewed_session_archive(
+    config: &crate::config::Config,
+) -> Result<(crate::db::Database, crate::archive::ArchiveStore), AppError> {
+    let db = crate::db::Database::connect_for_conversation_projector(
+        &config.database_url,
+        config.database_max_connections,
+        config.database_aux_pool_max_connections,
+    )
+    .await?;
+    db.refresh_http_settings().await?;
+    let archive = crate::archive::ArchiveStore::from_config(config).await?;
+    Ok((db.with_archive(archive.clone()), archive))
 }
 
 /// Deliver the current native history only for the reviewed and readable body.
 pub async fn deliver_exact_secondary_session_history(
-    state: &AppState,
+    db: &crate::db::Database,
     exact: &crate::db::ExactSecondaryBodyClaim,
 ) -> Result<bool, AppError> {
-    let Some(sources) = state
-        .db
-        .reviewed_session_body_history_sources(exact)
-        .await?
-    else {
+    let Some(sources) = db.reviewed_session_body_history_sources(exact).await? else {
         return Ok(false);
     };
-    let writer =
-        crate::request_history::ClickHouse::from_env_role(state.http.clone(), "WRITER")?
-            .ok_or_else(|| AppError::storage("exact_session_body_history_target_unavailable"))?;
-    let reader = crate::request_history::ClickHouse::reader_from_env(state.http.clone())?
-        .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
     let identity = crate::request_history::HistoryIdentity {
         source: "native".into(),
         tenant_id: exact.tenant_id,
@@ -1590,41 +1596,64 @@ pub async fn deliver_exact_secondary_session_history(
         request_id: exact.request_id,
         created_at: exact.created_at,
     };
-    let history =
-        crate::request_history::exact_native::deliver(&state.db, &writer, &reader, &identity)
-            .await?;
-    let archive = &history.read_model["archive"];
-    if archive["request_object"].as_str() != Some(sources[0].object_locator.as_str())
-        || archive["response_object"].as_str() != Some(sources[1].object_locator.as_str())
-    {
-        return Err(AppError::storage("exact_session_body_history_changed"));
-    }
+    deliver_reviewed_archive_history(
+        db,
+        &identity,
+        &sources[0].object_locator,
+        Some(&sources[1].object_locator),
+    )
+    .await?;
     Ok(true)
 }
 
+async fn deliver_reviewed_archive_history(
+    db: &crate::db::Database,
+    identity: &crate::request_history::HistoryIdentity,
+    request: &str,
+    response: Option<&str>,
+) -> Result<(), AppError> {
+    let http = db
+        .http_clients
+        .handle(crate::http_settings::HttpPurpose::General);
+    let writer = crate::request_history::ClickHouse::from_env_role(http.clone(), "WRITER")?
+        .ok_or_else(|| AppError::storage("exact_session_body_history_target_unavailable"))?;
+    let reader = crate::request_history::ClickHouse::reader_from_env(http)?
+        .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
+    let history =
+        crate::request_history::exact_native::deliver(db, &writer, &reader, identity).await?;
+    let archive = &history.read_model["archive"];
+    if archive["request_object"].as_str() != Some(request)
+        || archive["response_object"].as_str() != response
+    {
+        return Err(AppError::storage("exact_session_body_history_changed"));
+    }
+    Ok(())
+}
+
 async fn archive_session_body_with_lease(
-    state: &AppState,
+    db: &crate::db::Database,
+    archive: &crate::archive::ArchiveStore,
     lease_owner: Uuid,
     request_id: Uuid,
     report_deferred_error: bool,
     exact: Option<&crate::db::ExactSecondaryBodyClaim>,
 ) -> Result<bool, AppError> {
-    if !state
-        .db
+    if !db
         .renew_session_body_archive(lease_owner, request_id)
         .await?
     {
         return Ok(false);
     }
-    let archive = Box::pin(archive_session_body_with_result(
-        state,
+    let projection = Box::pin(archive_session_body_with_result(
+        db,
+        archive,
         lease_owner,
         request_id,
         report_deferred_error,
         exact,
     ));
-    drive_archive_with_heartbeat(lease_owner, request_id, archive, || {
-        state.db.renew_session_body_archive(lease_owner, request_id)
+    drive_archive_with_heartbeat(lease_owner, request_id, projection, || {
+        db.renew_session_body_archive(lease_owner, request_id)
     })
     .await
 }
@@ -1666,21 +1695,21 @@ where
 }
 
 async fn archive_session_body_with_result(
-    state: &AppState,
+    db: &crate::db::Database,
+    archive: &crate::archive::ArchiveStore,
     lease_owner: Uuid,
     request_id: Uuid,
     report_deferred_error: bool,
     exact: Option<&crate::db::ExactSecondaryBodyClaim>,
 ) -> Result<bool, AppError> {
     tracing::debug!(%request_id, %lease_owner, stage = "context_start", "conversation projection stage");
-    let (tenant_id, hints, response_complete) =
-        state.db.conversation_object_context(request_id).await?;
-    let Some(mut locators) = state.db.session_body_locators(request_id).await? else {
+    let (tenant_id, hints, response_complete) = db.conversation_object_context(request_id).await?;
+    let Some(mut locators) = db.session_body_locators(request_id).await? else {
         if exact.is_some() {
             return Err(AppError::storage("exact_session_body_source_changed"));
         }
         return skip_session_body(
-            state,
+            db,
             lease_owner,
             request_id,
             "session_body_skipped_missing_request_locator",
@@ -1699,24 +1728,21 @@ async fn archive_session_body_with_result(
     #[cfg(test)]
     crate::db::Database::wait_raw_projection_gate_for_test(request_id).await;
     tracing::debug!(%request_id, %lease_owner, stage = "raw_response_reference_start", "conversation projection stage");
-    if let Some(response) = state
-        .archive
+    if let Some(response) = archive
         .raw_capture_reference(tenant_id, request_id, "response")
         .await?
     {
         if exact.is_some_and(|exact| !crate::archive::same_raw_bytes(&exact.response, &response)) {
             return Err(AppError::storage("exact_session_body_source_changed"));
         }
-        if !state
-            .db
+        if !db
             .renew_session_body_archive(lease_owner, request_id)
             .await?
         {
             return Ok(false);
         }
         if exact.is_none()
-            && !state
-                .db
+            && !db
                 .bind_raw_capture_for_projection(
                     tenant_id,
                     request_id,
@@ -1730,8 +1756,7 @@ async fn archive_session_body_with_result(
         }
         locators.response = Some(response.object_locator);
         locators.pending = false;
-    } else if state
-        .archive
+    } else if archive
         .raw_capture_failed(tenant_id, request_id, "response")
         .await?
     {
@@ -1742,24 +1767,21 @@ async fn archive_session_body_with_result(
         locators.pending = false;
     }
     tracing::debug!(%request_id, %lease_owner, stage = "raw_request_reference_start", "conversation projection stage");
-    if let Some(request) = state
-        .archive
+    if let Some(request) = archive
         .raw_capture_reference(tenant_id, request_id, "request")
         .await?
     {
         if exact.is_some_and(|exact| !crate::archive::same_raw_bytes(&exact.request, &request)) {
             return Err(AppError::storage("exact_session_body_source_changed"));
         }
-        if !state
-            .db
+        if !db
             .renew_session_body_archive(lease_owner, request_id)
             .await?
         {
             return Ok(false);
         }
         if exact.is_none()
-            && !state
-                .db
+            && !db
                 .bind_raw_capture_for_projection(
                     tenant_id,
                     request_id,
@@ -1775,8 +1797,7 @@ async fn archive_session_body_with_result(
         locators.source_identity = None;
     }
     let request_capture_pending = locators.request == format!("gap://{request_id}/request")
-        && !state
-            .archive
+        && !archive
             .raw_capture_failed(tenant_id, request_id, "request")
             .await?;
     if exact.is_some()
@@ -1792,19 +1813,15 @@ async fn archive_session_body_with_result(
     }
     if locators.pending || request_capture_pending {
         tracing::debug!(%request_id, %lease_owner, raw_pending = locators.pending, request_capture_pending, stage = "raw_pending_defer", "conversation projection stage");
-        state
-            .db
-            .project_claimed_conversation_identity(lease_owner, request_id)
+        db.project_claimed_conversation_identity(lease_owner, request_id)
             .await?;
-        state
-            .db
-            .defer_pending_session_body_archive(lease_owner, request_id)
+        db.defer_pending_session_body_archive(lease_owner, request_id)
             .await?;
         return Ok(false);
     }
     if missing_raw_document(&locators.request) {
         return skip_session_body(
-            state,
+            db,
             lease_owner,
             request_id,
             "session_body_skipped_missing_request_locator",
@@ -1812,10 +1829,9 @@ async fn archive_session_body_with_result(
         .await;
     }
     tracing::debug!(%request_id, %lease_owner, stage = "source_stream_start", "conversation projection stage");
-    let prepared = state
-        .archive
+    let prepared = archive
         .prepare_session_body_with_exact_sources(
-            Some(state.db.clone()),
+            Some(db.clone()),
             tenant_id,
             request_id,
             hints,
@@ -1836,7 +1852,7 @@ async fn archive_session_body_with_result(
         }
         Ok(None) => {
             return skip_session_body(
-                state,
+                db,
                 lease_owner,
                 request_id,
                 "session_body_skipped_archive_unreadable",
@@ -1848,26 +1864,18 @@ async fn archive_session_body_with_result(
                 return Err(error);
             }
             let retry = if let Some(identity) = locators.source_identity {
-                state
-                    .archive
-                    .source_object_exists(&locators.request)
-                    .await?
+                archive.source_object_exists(&locators.request).await?
                     || (!locators.source_failed
-                        && !state
-                            .db
+                        && !db
                             .recover_request_source(identity, &locators.request)
                             .await?)
             } else {
                 !missing_raw_document(&locators.request)
             };
             if retry {
-                state
-                    .db
-                    .project_claimed_conversation_identity(lease_owner, request_id)
+                db.project_claimed_conversation_identity(lease_owner, request_id)
                     .await?;
-                state
-                    .db
-                    .defer_session_body_archive(lease_owner, request_id)
+                db.defer_session_body_archive(lease_owner, request_id)
                     .await?;
                 return if report_deferred_error {
                     Err(error)
@@ -1879,12 +1887,11 @@ async fn archive_session_body_with_result(
                 // The writer's lease has been fenced and its actual source is
                 // absent. Keep explicit loss evidence; SQL snapshots are not
                 // substitutes for the missing original request.
-                state
-                    .archive
+                archive
                     .publish_raw_capture_failure(tenant_id, request_id, "request")
                     .await?;
                 return skip_session_body(
-                    state,
+                    db,
                     lease_owner,
                     request_id,
                     "session_body_skipped_missing_source",
@@ -1901,25 +1908,21 @@ async fn archive_session_body_with_result(
         && let Some(identity) = locators.source_identity
         && !locators.source_recorded
     {
-        state
-            .db
-            .record_request_source(
-                identity,
-                &locators.request,
-                prepared.request_size,
-                prepared.request_digest,
-                true,
-            )
-            .await?;
+        db.record_request_source(
+            identity,
+            &locators.request,
+            prepared.request_size,
+            prepared.request_digest,
+            true,
+        )
+        .await?;
     }
     if exact.is_none() {
         for side in ["request", "response"] {
-            if let Some(object) = state
-                .archive
+            if let Some(object) = archive
                 .raw_capture_reference(tenant_id, request_id, side)
                 .await?
-                && !state
-                    .db
+                && !db
                     .bind_raw_capture_for_projection(
                         tenant_id,
                         request_id,
@@ -1946,37 +1949,31 @@ async fn archive_session_body_with_result(
     let result = if let Some(exact) = exact {
         let objects = exact_raw_objects
             .ok_or_else(|| AppError::storage("exact_session_body_coverage_incomplete"))?;
-        state
-            .db
-            .project_exact_secondary_session_body(
-                lease_owner,
-                exact,
-                atoms,
-                &nodes,
-                &media,
-                &publication,
-                &objects,
-            )
-            .await
+        db.project_exact_secondary_session_body(
+            lease_owner,
+            exact,
+            atoms,
+            &nodes,
+            &media,
+            &publication,
+            &objects,
+        )
+        .await
     } else {
-        if !state
-            .db
+        if !db
             .prepare_archived_session_body_archive(lease_owner, request_id, atoms, &nodes, &media)
             .await?
         {
             return Ok(false);
         }
         if coverage_complete
-            && !state
-                .db
+            && !db
                 .retain_semantic_coverage_obligation(lease_owner, request_id, &publication)
                 .await?
         {
             return Ok(false);
         }
-        state
-            .db
-            .project_claimed_conversation_projection_task(lease_owner, request_id)
+        db.project_claimed_conversation_projection_task(lease_owner, request_id)
             .await
     };
     tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), stage = "semantic_projection_done", "conversation projection stage");
@@ -1991,13 +1988,11 @@ async fn archive_session_body_with_result(
         && coverage_complete
         && let Some(head) = nodes.last()
     {
-        let binding = state
-            .db
+        let binding = db
             .semantic_archive_binding(tenant_id, request_id, &head.node_hash)
             .await?
             .ok_or_else(|| AppError::storage("semantic_sql_binding_not_committed"))?;
-        state
-            .archive
+        archive
             .confirm_semantic_coverage(&publication, &binding)
             .await?;
     }
@@ -2007,19 +2002,15 @@ async fn archive_session_body_with_result(
 }
 
 async fn skip_session_body(
-    state: &AppState,
+    db: &crate::db::Database,
     lease_owner: Uuid,
     request_id: Uuid,
     reason: &'static str,
 ) -> Result<bool, AppError> {
-    state
-        .db
-        .project_claimed_conversation_identity(lease_owner, request_id)
+    db.project_claimed_conversation_identity(lease_owner, request_id)
         .await?;
     tracing::warn!(%request_id, reason, "会话正文归档跳过这条请求");
-    state
-        .db
-        .skip_session_body_archive(lease_owner, request_id, reason)
+    db.skip_session_body_archive(lease_owner, request_id, reason)
         .await?;
     Ok(false)
 }

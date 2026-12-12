@@ -42,6 +42,7 @@ mod codex_output_limits;
 mod codex_protocol_contract;
 mod codex_proxy_groups;
 mod codex_quota;
+mod codex_websocket;
 mod codex_wire_delivery;
 mod codex_workbuddy;
 mod cursor;
@@ -3503,6 +3504,51 @@ fn assert_codex_chat_wire(request: &wiremock::Request, upstream_model: &str) {
         "response_format",
     ] {
         assert!(body.get(field).is_none(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn codex_audio_inputs_reach_responses_without_transcription() {
+    let fixture = codex_route_fixture("audio-input").await;
+    let upstream = MockServer::start().await;
+    let native = json!({"type":"input_audio","audio_url":"data:audio/wav;base64,QQ=="});
+    let sdk = json!({"type":"input_audio","input_audio":{"data":"QQ==","format":"wav"}});
+    Mock::given(method("POST"))
+        .and(path(codex_transport::RESPONSES_PATH))
+        .and(body_partial_json(json!({
+            "input": [{"role":"user","content":[{"type":"input_text","text":"Listen"},native]}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            completed_codex_sse("heard").into_bytes(),
+            "text/event-stream",
+        ))
+        .expect(3)
+        .mount(&upstream)
+        .await;
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model":fixture.model,"messages":[
+                {"role":"user","content":[{"type":"text","text":"Listen"},sdk]}
+            ]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model":fixture.model,"input":[
+                {"role":"user","content":[{"type":"input_text","text":"Listen"},sdk]}
+            ]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model":fixture.model,"input":[
+                {"role":"user","content":[{"type":"input_text","text":"Listen"},native]}
+            ]}),
+        ),
+    ] {
+        let response = send_codex_route(&fixture, &upstream, path, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("heard"));
     }
 }
 
