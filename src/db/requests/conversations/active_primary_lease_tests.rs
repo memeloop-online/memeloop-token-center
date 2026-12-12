@@ -22,6 +22,7 @@ async fn active_primary_contract(database_url: String) {
         None,
         None,
         ArchiveBeforeTerminal::Bound,
+        true,
     )
     .await;
     let db = &fixture.state.db;

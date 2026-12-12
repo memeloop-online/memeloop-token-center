@@ -187,6 +187,15 @@ export async function streamSse<T>(
   onOpen?: () => void,
 ): Promise<void> {
   const response = await fetch(path, apiRequestInit(path, credential, { signal }));
+  await consumeSseResponse(response, signal, onEvent, onOpen);
+}
+
+export async function consumeSseResponse<T>(
+  response: Response,
+  signal: AbortSignal,
+  onEvent: (message: SseMessage<T>) => void,
+  onOpen?: () => void,
+): Promise<void> {
   if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status, undefined, responseRequestId(response));
   if (!response.body) throw new Error('浏览器不支持流式响应');
   onOpen?.();

@@ -4,8 +4,8 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
-import { operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
 import { fixtureAssets } from './support/fixture-assets.js';
+import { operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
 
 type Rgba = [number, number, number, number];
 function parseColor(value: string): Rgba {
@@ -89,7 +89,7 @@ test('production generations table code keeps AA contrast, stays monospace and i
     await page.addInitScript(() => {
       if (!localStorage.getItem('mtc-locale')) localStorage.setItem('mtc-locale', 'zh-CN');
     });
-    await page.goto(`${origin}/?view=generations`);
+    await page.goto(`${origin}/generations`);
     const code = page.locator('.operator-generations td code', { hasText: 'fixture-code-contrast-model' });
     await code.waitFor();
     for (const theme of ['light', 'dark']) {

@@ -15,7 +15,7 @@ use memeloop_token_center::{
         CreateKeyInput, CreateModelRouteInput, CreateUpstreamAccountInput,
         ReplaceCredentialRoutingInput, StatsFilter, unix_millis,
     },
-    model::KeyPolicy,
+    model::{KeyPolicy, RequestFinancialState},
     provider::UpstreamCredential,
     worker,
 };
@@ -443,16 +443,27 @@ async fn real_component_provider_normalizes_non_openai_upstream_and_core_owns_se
         .iter()
         .map(|request| request.request_id)
         .collect::<Vec<_>>();
-    wait_for_bound_plugin_archives(&state, &request_ids).await;
+    wait_for_bound_plugin_archives(&state, &request_ids, Some(key.key_id)).await;
     let requests = state.db.list_requests(key.key_id, 10).await.unwrap();
     assert_eq!(requests.len(), 2);
-    assert!(requests.iter().all(|request| {
-        request.model == "example-rewritten"
-            && request.status_code == Some(200)
-            && request.input_tokens == 7
-            && request.output_tokens == 3
-            && request.cost != "0"
-    }));
+    for request in &requests {
+        assert!(
+            request.model == "example-rewritten",
+            "rewritten request model"
+        );
+        assert_eq!(request.status_code, Some(200), "recorded HTTP status");
+        assert_eq!(request.input_tokens, 7, "settled input tokens");
+        assert_eq!(request.output_tokens, 3, "settled output tokens");
+        assert!(
+            request
+                .billing
+                .cost
+                .as_deref()
+                .and_then(|cost| cost.parse::<Decimal>().ok())
+                .is_some_and(|cost| cost > Decimal::ZERO),
+            "settled request must have a positive cost"
+        );
+    }
     let exact_account = state
         .db
         .stats_filtered(
@@ -562,7 +573,7 @@ async fn component_provider_forwards_and_archives_the_supplier_http_error() {
     let requests = state.db.list_requests(identity.key_id, 10).await.unwrap();
     assert_eq!(requests.len(), 1);
     let request_id = requests[0].request_id;
-    wait_for_bound_plugin_archives(&state, &[request_id]).await;
+    wait_for_bound_plugin_archives(&state, &[request_id], None).await;
     let refs = state
         .db
         .request_archive_refs(identity.key_id, request_id)
@@ -655,7 +666,11 @@ async fn component_provider_does_not_replay_after_the_server_accepts_the_prepare
     );
 }
 
-async fn wait_for_bound_plugin_archives(state: &AppState, request_ids: &[Uuid]) {
+async fn wait_for_bound_plugin_archives(
+    state: &AppState,
+    request_ids: &[Uuid],
+    settled_key_id: Option<Uuid>,
+) {
     assert!(!request_ids.is_empty());
     let (shutdown, receiver) = watch::channel(false);
     let worker = tokio::spawn(worker::run_until_shutdown(state.clone(), receiver));
@@ -675,12 +690,13 @@ async fn wait_for_bound_plugin_archives(state: &AppState, request_ids: &[Uuid]) 
 
     let mut pending = request_ids.to_vec();
     let mut archive_events_pending = request_ids.to_vec();
-    let mut financial_pending = request_ids.to_vec();
+    let mut finished_pending = request_ids.to_vec();
+    let mut settlement_pending = settled_key_id.map_or_else(Vec::new, |_| request_ids.to_vec());
     let mut observed = Vec::new();
     let mut stream = response.into_body().into_data_stream();
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut buffered = String::new();
-        while let Some(chunk) = stream.next().await {
+        'events: while let Some(chunk) = stream.next().await {
             buffered.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
             while let Some(end) = buffered.find("\n\n") {
                 let frame = buffered[..end].to_owned();
@@ -716,13 +732,36 @@ async fn wait_for_bound_plugin_archives(state: &AppState, request_ids: &[Uuid]) 
                     pending.retain(|candidate| *candidate != request_id);
                 }
                 if event["event_kind"] == "finished" {
-                    financial_pending.retain(|candidate| *candidate != request_id);
+                    finished_pending.retain(|candidate| *candidate != request_id);
                 }
                 if pending.is_empty()
                     && archive_events_pending.is_empty()
-                    && financial_pending.is_empty()
+                    && finished_pending.is_empty()
                 {
-                    return;
+                    break 'events;
+                }
+            }
+        }
+        // A live finished event acknowledges execution and can precede finance.
+        // Check the same requests' financial authority while the worker is active.
+        if let Some(key_id) = settled_key_id {
+            while !settlement_pending.is_empty() {
+                let mut unapplied = Vec::new();
+                for &request_id in &settlement_pending {
+                    let refs = state
+                        .db
+                        .request_archive_refs(key_id, request_id)
+                        .await
+                        .unwrap();
+                    if !refs.view.operational_terminal.is_some_and(|terminal| {
+                        terminal.financial_state == RequestFinancialState::Applied
+                    }) {
+                        unapplied.push(request_id);
+                    }
+                }
+                settlement_pending = unapplied;
+                if !settlement_pending.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             }
         }
@@ -764,7 +803,8 @@ async fn wait_for_bound_plugin_archives(state: &AppState, request_ids: &[Uuid]) 
     }
     assert!(
         result.is_ok(),
-        "plugin completion barrier: unbound={pending:?}, missing_archive_events={archive_events_pending:?}, missing_financial_events={financial_pending:?}"
+        "plugin completion barrier: unbound={pending:?}, missing_archive_events={archive_events_pending:?}, missing_finished_events={finished_pending:?}, unsettled_count={}",
+        settlement_pending.len()
     );
     assert!(pending.is_empty(), "missing archive bindings: {pending:?}");
     assert!(
@@ -772,8 +812,8 @@ async fn wait_for_bound_plugin_archives(state: &AppState, request_ids: &[Uuid]) 
         "missing archive events: {archive_events_pending:?}"
     );
     assert!(
-        financial_pending.is_empty(),
-        "missing financial completions: {financial_pending:?}"
+        finished_pending.is_empty(),
+        "missing execution completions: {finished_pending:?}"
     );
     shutdown.send(true).unwrap();
     worker.await.unwrap();

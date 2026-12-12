@@ -1,13 +1,12 @@
 use reqwest::header::HeaderValue;
-use serde::Deserialize;
 use serde_json::Value;
 #[cfg(test)]
 use std::time::Duration;
 
 #[cfg(test)]
 use crate::network::OutboundScope;
-use crate::oauth::{OAuthRefreshFailure, OAuthRefreshFailureKind, OAuthRefreshRequestGuard};
-use crate::{error::AppError, network, provider::UpstreamCredential};
+use crate::oauth::OAuthRefreshRequestGuard;
+use crate::{error::AppError, provider::UpstreamCredential};
 
 pub const TOKEN_ENDPOINT: &str = "https://auth.openai.com/oauth/token";
 /// Fixed native Codex catalog protocol profile. This is independent from the
@@ -16,18 +15,9 @@ pub(crate) const CLIENT_VERSION: &str = "0.160.0";
 pub(crate) const ORIGINATOR: &str = "codex-tui";
 pub(crate) const USER_AGENT: &str =
     "codex-tui/0.160.0 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.160.0)";
+#[cfg(test)]
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-const NATIVE_ADAPTER_SCHEMA: &str = "openai-codex-oauth-v1";
-const MAX_EXPIRES_IN_SECONDS: i64 = 365 * 24 * 60 * 60;
-
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    expires_in: i64,
-}
-
+pub(crate) const NATIVE_ADAPTER_SCHEMA: &str = "openai-codex-oauth-v1";
 pub async fn refresh(
     http: &dyn crate::http_settings::HttpClientSource,
     credential: &UpstreamCredential,
@@ -51,84 +41,18 @@ async fn refresh_at(
     endpoint: &str,
     request_guard: &dyn OAuthRefreshRequestGuard,
 ) -> Result<UpstreamCredential, AppError> {
-    let UpstreamCredential::OAuth {
-        refresh_token: Some(refresh_token),
-        adapter_state,
-        ..
-    } = credential
-    else {
-        return Err(AppError::BadRequest(
-            "OpenAI Codex OAuth credential has no refresh token".into(),
-        ));
-    };
-    super::required_secret(refresh_token, "OpenAI Codex")
-        .map_err(|_| AppError::BadRequest("OpenAI Codex OAuth credential is invalid".into()))?;
-    validate_adapter_state(adapter_state.as_ref())?;
-
-    let client = network::client_for_codex_oauth_url(
+    super::super::form_refresh::refresh(
         http,
-        endpoint,
-        credential.proxy(),
+        credential,
+        &crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe::legacy_codex(),
         allow_test_loopback,
+        endpoint,
+        request_guard,
     )
     .await
-    .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
-    let form = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("grant_type", "refresh_token")
-        .append_pair("client_id", CLIENT_ID)
-        .append_pair("refresh_token", refresh_token)
-        .append_pair("scope", "openid profile email")
-        .finish();
-    let request = client
-        .post(endpoint)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .body(form)
-        .build()
-        .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
-    let (status, body) =
-        super::super::refresh_exchange::execute(&client, request, request_guard).await?;
-    if !(200..300).contains(&status) {
-        return Err(super::super::refresh_exchange::rejected(status, &body));
-    }
-    let response: TokenResponse = serde_json::from_slice(&body)
-        .map_err(|_| refresh_failure(OAuthRefreshFailureKind::ResponseDecode, Some(status)))?;
-    super::bearer_token(&response.access_token, "OpenAI Codex").map_err(|_| refresh_failed())?;
-    if response.refresh_token.as_deref().is_some_and(str::is_empty) {
-        return Err(refresh_failed());
-    }
-    super::optional_secret(response.refresh_token.as_deref(), "OpenAI Codex")
-        .map_err(|_| refresh_failed())?;
-    if !(1..=MAX_EXPIRES_IN_SECONDS).contains(&response.expires_in) {
-        return Err(refresh_failed());
-    }
-    let expires_at = crate::db::unix_millis()
-        .checked_add(
-            response
-                .expires_in
-                .checked_mul(1_000)
-                .ok_or_else(refresh_failed)?,
-        )
-        .ok_or_else(refresh_failed)?;
-
-    Ok(UpstreamCredential::OAuth {
-        access_token: response.access_token,
-        refresh_token: response
-            .refresh_token
-            .or_else(|| Some(refresh_token.to_owned())),
-        expires_at: Some(expires_at),
-        header: "authorization".to_owned(),
-        prefix: "Bearer ".to_owned(),
-        adapter_state: adapter_state.clone(),
-        proxy_url: credential.proxy().map(|(url, _)| url.to_owned()),
-        proxy_network_scope: credential.proxy().map(|(_, scope)| scope),
-    })
 }
 
-fn validate_adapter_state(state: Option<&Value>) -> Result<(), AppError> {
+pub(crate) fn validate_adapter_state(state: Option<&Value>) -> Result<(), AppError> {
     let Some(state) = state else {
         return Err(AppError::BadRequest(
             "OpenAI Codex OAuth credential has invalid adapter state".into(),
@@ -139,7 +63,10 @@ fn validate_adapter_state(state: Option<&Value>) -> Result<(), AppError> {
             "OpenAI Codex OAuth credential has invalid adapter state".into(),
         ));
     };
-    if object.len() != 2
+    // Refresh resolves the optional binding on the control plane. Inference
+    // only needs the provider account identity.
+    let fields = 2 + usize::from(object.contains_key("refresh_binding"));
+    if object.len() != fields
         || !matches!(
             object.get("schema").and_then(Value::as_str),
             Some(NATIVE_ADAPTER_SCHEMA)
@@ -186,14 +113,6 @@ pub(crate) fn account_header_value(
 
 fn invalid_adapter_state() -> AppError {
     AppError::BadRequest("OpenAI Codex OAuth credential has invalid adapter state".into())
-}
-
-fn refresh_failure(kind: OAuthRefreshFailureKind, status: Option<u16>) -> AppError {
-    AppError::OAuthRefresh(OAuthRefreshFailure::new(kind, status))
-}
-
-fn refresh_failed() -> AppError {
-    refresh_failure(OAuthRefreshFailureKind::ResponseValidation, Some(200))
 }
 
 #[cfg(test)]

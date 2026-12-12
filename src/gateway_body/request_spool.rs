@@ -12,6 +12,7 @@ use axum::body::Body;
 use bytes::Bytes;
 use futures_util::StreamExt;
 
+#[cfg(test)]
 pub(crate) const REQUEST_SPOOL_CHUNK_BYTES: usize = 64 * 1024;
 
 /// The background upload has not decided whether the object should stay.
@@ -42,7 +43,8 @@ pub(crate) fn request_body_staging_key(
     locator: &str,
 ) -> Option<crate::archive_staging::ArchiveStagingKey> {
     use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
-    let (identity, bare) = match locator.strip_prefix("stores/staging/") {
+    let (identity, bare) = match locator.strip_prefix(crate::archive_staging::LEGACY_STAGING_PREFIX)
+    {
         Some(qualified) => {
             let (identity, bare) = qualified.split_once('/')?;
             (Some(identity), bare)
@@ -64,6 +66,16 @@ pub(crate) fn request_body_staging_key(
 
 pub(crate) fn source_request_id(locator: &str) -> Option<uuid::Uuid> {
     request_body_staging_key(locator).map(|key| key.owner.id())
+}
+
+pub(crate) fn source_retry_delay(id: uuid::Uuid, failures: &mut u32) -> std::time::Duration {
+    *failures = failures.saturating_add(1);
+    // Mix all UUID bits (including a v7 ID's random suffix), and cap the
+    // base before jitter so long-running retries continue to stagger.
+    let hash = blake3::hash(id.as_bytes());
+    let sample = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap());
+    let base = crate::archive_staging::cleanup_backoff_millis(*failures).min(24_000) as u64;
+    std::time::Duration::from_millis(base + sample % (base / 4 + 1))
 }
 
 #[derive(Clone)]
@@ -118,6 +130,18 @@ impl MemoryObjectStore {
 }
 
 impl DurableRequestBodies {
+    #[cfg(test)]
+    async fn wait_failed_retry_fixture(&self) -> bool {
+        let archive = match self {
+            Self::Archive(archive) => Some(archive.clone()),
+            Self::Memory(store) => store.backing.lock().unwrap().clone(),
+        };
+        match archive {
+            Some(archive) => crate::archive::retry_test_gate::failed(&archive, false).await,
+            None => false,
+        }
+    }
+
     async fn put(&self, key: &str, body: Bytes) -> Result<(), ()> {
         match self {
             Self::Archive(archive) => archive.put(key, body).await.map_err(|_| ()),
@@ -206,7 +230,7 @@ impl DurableRequestBodies {
     async fn delete(&self, key: &str) {
         match self {
             Self::Archive(archive) => {
-                if key.starts_with("stores/staging/") {
+                if key.starts_with(crate::archive_staging::LEGACY_STAGING_PREFIX) {
                     if let Some(typed) = request_body_staging_key(key) {
                         let _ = archive.delete_archive_staging_object(typed, key).await;
                     }
@@ -225,6 +249,7 @@ impl DurableRequestBodies {
 }
 
 struct CapturedBody {
+    parsed_json: Option<super::capture_json::CapturedJson>,
     body: Option<Bytes>,
     carrier: Option<Arc<BodyCarrier>>,
     length: usize,
@@ -430,6 +455,7 @@ impl RequestSpoolAdmission {
             timing.scan(scan_elapsed, chunk.len());
             Ok(chunk)
         });
+        let mut parsed_json = None;
         let (body, carrier) = if let Some(memory) = memory {
             let archive = match &durable {
                 Some(DurableRequestBodies::Archive(archive)) => Some(archive.clone()),
@@ -450,10 +476,20 @@ impl RequestSpoolAdmission {
                     )
                     .expect("server-generated request staging identity")
                 });
+            // Late archival recapture already has a paid parsed request. Do
+            // not build a second optional tree that can never be adopted.
+            let (observer, parsed) = if memory.request_json_reserved_bytes() == 0 {
+                let (observer, parsed) =
+                    super::capture_json::CaptureJson::for_request(memory.shared_budget());
+                (Some(observer), Some(parsed))
+            } else {
+                (None, None)
+            };
             let result = BodyCarrier::capture(
                 input,
                 CarrierCapture::new(memory.shared_budget(), archive, staging)
-                    .with_background_spill(self.usage.upload_memory.clone()),
+                    .with_background_spill(self.usage.upload_memory.clone())
+                    .with_capture_json(observer),
             )
             .await;
             let carrier = match result {
@@ -463,6 +499,9 @@ impl RequestSpoolAdmission {
                     return Err(rejected.unwrap_or(RequestSpoolCaptureError::BodyReadRejected));
                 }
             };
+            if let Some(parsed) = parsed {
+                parsed_json = parsed.await.ok();
+            }
             (None, Some(carrier))
         } else {
             // Only callers without a production admission budget use this path.
@@ -478,6 +517,7 @@ impl RequestSpoolAdmission {
         let publish = durable.is_some() && object_key.is_some();
         Ok(self
             .finished_spool(CapturedBody {
+                parsed_json,
                 body,
                 carrier,
                 length,
@@ -498,6 +538,7 @@ impl RequestSpoolAdmission {
         let durable_ok = captured.durable_settled && captured.durable.is_some();
         RequestSpool {
             shared: Arc::new(SharedBody {
+                parsed_json: Mutex::new(captured.parsed_json),
                 body: Mutex::new(captured.body),
                 carrier: captured.carrier,
                 length: captured.length,
@@ -511,7 +552,10 @@ impl RequestSpoolAdmission {
                     carrier_backed,
                 }),
                 lease: captured.lease,
-                durable: captured.durable,
+                durable: captured
+                    .durable
+                    .map(std::sync::OnceLock::from)
+                    .unwrap_or_default(),
                 object_key: captured.object_key,
                 durable_ok: Arc::new(AtomicBool::new(durable_ok)),
                 durable_phase: Arc::new(AtomicU8::new(if durable_ok {
@@ -531,6 +575,7 @@ impl RequestSpoolAdmission {
                 background_upload: !captured.durable_settled,
                 archive_ready: tokio::sync::Notify::new(),
                 source_dropped: AtomicBool::new(false),
+                stop_upload_retry: tokio::sync::Notify::new(),
             }),
             #[cfg(test)]
             read_count: self.read_count.clone(),
@@ -619,6 +664,7 @@ impl Drop for RequestSpoolLease {
 }
 
 struct SharedBody {
+    parsed_json: Mutex<Option<super::capture_json::CapturedJson>>,
     body: Mutex<Option<Bytes>>,
     carrier: Option<Arc<BodyCarrier>>,
     length: usize,
@@ -626,7 +672,7 @@ struct SharedBody {
     digest: [u8; 32],
     residency: Arc<BodyResidency>,
     lease: Arc<Mutex<RequestSpoolLease>>,
-    durable: Option<DurableRequestBodies>,
+    durable: std::sync::OnceLock<DurableRequestBodies>,
     object_key: Option<String>,
     durable_ok: Arc<AtomicBool>,
     durable_phase: Arc<AtomicU8>,
@@ -637,6 +683,7 @@ struct SharedBody {
     background_upload: bool,
     archive_ready: tokio::sync::Notify,
     source_dropped: AtomicBool,
+    stop_upload_retry: tokio::sync::Notify,
 }
 
 pub(crate) struct RequestSpool {
@@ -646,6 +693,20 @@ pub(crate) struct RequestSpool {
 }
 
 impl RequestSpool {
+    pub(crate) fn take_captured_json(
+        &self,
+        memory: &super::memory::ProxyMemoryReservation,
+        required_bytes: usize,
+        required_nodes: usize,
+    ) -> Option<Result<serde_json::Value, serde_json::Error>> {
+        self.shared.parsed_json.lock().ok()?.take()?.into_value(
+            memory,
+            self.len(),
+            self.shared.digest,
+            required_bytes,
+            required_nodes,
+        )
+    }
     #[cfg(test)]
     pub(crate) async fn abort_writer_for_test(&self) {
         let handle = self.shared.durable_write.lock().unwrap().take().unwrap();
@@ -668,16 +729,25 @@ impl RequestSpool {
             .archive_owner
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        *owner = Some((database, identity));
         if !self.shared.background_upload {
-            let success = self.shared.outcome.borrow().unwrap_or(false);
-            let (database, identity) = owner.take().unwrap();
-            let locator = self.shared.object_key.clone().unwrap();
-            let length = self.shared.length;
-            let digest = self.shared.digest;
-            release_resident_memory(&self.shared);
-            database.schedule_request_source_completion(identity, locator, length, digest, success);
+            if let Ok(archive) = database.body_archive() {
+                let _ = self
+                    .shared
+                    .durable
+                    .set(DurableRequestBodies::Archive(archive.clone()));
+            }
+            // There was no upload backend at capture. Do not discard the only
+            // original or pretend that a failed-metadata task owns its bytes.
+            // Join the same tracked writer as normal captures; it retains the
+            // source until storage and typed publication/recovery acknowledge.
+            self.shared.outcome.send_replace(None);
+            self.shared
+                .residency
+                .durable_settled
+                .store(false, Ordering::Release);
+            publish_durable(&self.shared);
         }
+        *owner = Some((database, identity));
         self.shared.archive_ready.notify_one();
     }
 
@@ -776,7 +846,7 @@ impl RequestSpool {
                 return Err(RequestSpoolReadError);
             }
             let key = self.object_locator().ok_or(RequestSpoolReadError)?;
-            match self.shared.durable.as_ref().ok_or(RequestSpoolReadError)? {
+            match self.shared.durable.get().ok_or(RequestSpoolReadError)? {
                 DurableRequestBodies::Archive(archive) => archive
                     .open_stream(key, None)
                     .await
@@ -842,7 +912,7 @@ impl RequestSpool {
     }
 
     fn arm(self) -> Self {
-        let publish = self.shared.durable.is_some()
+        let publish = self.shared.durable.get().is_some()
             && self.shared.object_key.is_some()
             && !self
                 .shared
@@ -851,7 +921,11 @@ impl RequestSpool {
                 .load(Ordering::Acquire);
         if publish {
             publish_durable(&self.shared);
-            if let Ok(lease) = self.shared.lease.lock()
+            // The eviction queue can only evict SharedBody::body. Production
+            // carriers store their allocations separately; enqueuing a Weak
+            // here only pins the backing Arc allocation after the last owner.
+            if self.shared.carrier.is_none()
+                && let Ok(lease) = self.shared.lease.lock()
                 && let Ok(mut residents) = lease.usage.residents.lock()
             {
                 residents.push_back(Arc::downgrade(&self.shared));
@@ -926,7 +1000,7 @@ impl RequestSpool {
         if !self.shared.durable_ok.load(Ordering::Acquire) && !self.upload_outcome().await {
             return Err(RequestSpoolReadError);
         }
-        let Some(store) = self.shared.durable.as_ref() else {
+        let Some(store) = self.shared.durable.get() else {
             return Err(RequestSpoolReadError);
         };
         let Some(key) = self.shared.object_key.as_deref() else {
@@ -942,6 +1016,11 @@ impl RequestSpool {
 
 impl Drop for RequestSpool {
     fn drop(&mut self) {
+        // The detached archive writer needs only the original source. A
+        // request that never consumes its optional parse must not pin its tree.
+        if let Ok(mut parsed) = self.shared.parsed_json.lock() {
+            parsed.take();
+        }
         release_resident_memory(&self.shared);
         self.shared.source_dropped.store(true, Ordering::Release);
         self.shared.archive_ready.notify_one();
@@ -957,6 +1036,7 @@ impl Drop for RequestSpool {
         if self.shared.archived.load(Ordering::Acquire) {
             return;
         }
+        self.shared.stop_upload_retry.notify_one();
         // Detach the writer. Aborting it lets a late PutObject land after the
         // delete and leave a body no request still owns.
         drop(
@@ -975,7 +1055,7 @@ impl Drop for RequestSpool {
         if !matches!(claimed, Err(DURABLE_COMMITTED)) {
             return;
         }
-        let Some(store) = self.shared.durable.clone() else {
+        let Some(store) = self.shared.durable.get().cloned() else {
             return;
         };
         let Some(key) = self.shared.object_key.clone() else {
@@ -1071,10 +1151,92 @@ fn evict_oldest_settled(usage: &RequestSpoolUsage) -> bool {
     false
 }
 
+async fn recover_fenced_source(
+    database: &crate::db::Database,
+    identity: crate::db::ArchiveSpoolIdentity,
+    source: &Arc<SharedBody>,
+    key: &str,
+    bytes: Option<&Bytes>,
+    carrier: Option<&Arc<BodyCarrier>>,
+    memory: &crate::api::proxy::persistence::Persistence,
+) {
+    // Never reopen the fenced writer. The new temporary carrier has its own
+    // attempt and immutable ownership record. Retain the original across all
+    // failure points until its independent CAS receipt has been read back.
+    let attempt_id = uuid::Uuid::now_v7();
+    let mut failures = 0;
+    loop {
+        let attempt = async {
+            let archive = database.body_archive()?;
+            let mut temporary_owner = None;
+            let object = if let Some(bytes) = bytes {
+                archive
+                    .put_tenant_content(identity.tenant_id, bytes.clone())
+                    .await?
+            } else {
+                let carrier = carrier.ok_or_else(|| {
+                    crate::error::AppError::storage("request_recovery_source_missing")
+                })?;
+                let mut staging = request_body_staging_key(key)
+                    .ok_or_else(|| crate::error::AppError::storage("request_recovery_identity"))?;
+                staging.attempt_id = attempt_id;
+                let locator = format!("{}/carrier-{attempt_id}", staging.canonical_prefix());
+                let owner = crate::archive::CarrierObjectOwner::from_identity(
+                    staging,
+                    locator.clone(),
+                    carrier.len(),
+                    carrier.digest().to_string(),
+                )?;
+                archive.begin_carrier_object(&owner).await?;
+                let workspace = memory
+                    .multipart_workspace(crate::api::proxy::persistence::WorkspaceRole::RequestRaw)
+                    .await?;
+                let staged = carrier.pump_to_staged(archive, &locator, workspace).await?;
+                let object = archive
+                    .promote_staged_text_to_cas(identity.tenant_id, &staged)
+                    .await?;
+                temporary_owner = Some(owner);
+                object
+            };
+            let receipt = crate::archive::request_source_recovery::SourceReceipt {
+                version: 1,
+                tenant_id: identity.tenant_id,
+                request_id: identity.request_id,
+                reservation_id: identity.reservation_id,
+                staged_locator: key.to_owned(),
+                object: object.clone(),
+                cleanup_attempt: temporary_owner.as_ref().map(|_| attempt_id),
+                response: None,
+            };
+            archive.acknowledge_source_receipt(&receipt).await?;
+            handoff_verified_request_source(source, database, &object)?;
+            release_resident_memory(source);
+            source
+                .residency
+                .durable_settled
+                .store(true, Ordering::Release);
+            source.residency.release_if_idle();
+            Ok::<_, crate::error::AppError>(())
+        }
+        .await;
+        match attempt {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(), "fenced staging writer retains original for independent recovery");
+                #[cfg(test)]
+                if matches!(error, crate::error::AppError::Storage { .. })
+                    && let Ok(archive) = database.body_archive()
+                    && crate::archive::retry_test_gate::failed(archive, false).await
+                {
+                    continue;
+                }
+            }
+        }
+        tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
+    }
+}
+
 fn publish_durable(shared: &Arc<SharedBody>) {
-    let Some(store) = shared.durable.clone() else {
-        return;
-    };
     let Some(key) = shared.object_key.clone() else {
         return;
     };
@@ -1110,13 +1272,18 @@ fn publish_durable(shared: &Arc<SharedBody>) {
         .start();
     let handle = tokio::spawn(async move {
         let _activity = activity;
-        let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let (cancel, cancelled) = tokio::sync::oneshot::channel::<(
+            crate::db::Database,
+            crate::db::ArchiveSpoolIdentity,
+        )>();
         let upload = async {
             let retry_upload = async {
+                let id = source_request_id(&key).unwrap_or_else(uuid::Uuid::now_v7);
+                let mut failures = 0;
                 loop {
-                    let result = match (&bytes, &carrier) {
-                        (Some(bytes), _) => store.put(&key, bytes.clone()).await,
-                        (_, Some(carrier)) => {
+                    let result = match (&bytes, &carrier, source.durable.get()) {
+                        (Some(bytes), _, Some(store)) => store.put(&key, bytes.clone()).await,
+                        (_, Some(carrier), Some(store)) => {
                             store.put_carrier(&key, carrier, &upload_memory).await
                         }
                         _ => Err(()),
@@ -1129,12 +1296,27 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                     {
                         break false;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    #[cfg(test)]
+                    if let Some(store) = source.durable.get()
+                        && store.wait_failed_retry_fixture().await
+                    {
+                        continue;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = source.stop_upload_retry.notified() => break false,
+                        _ = tokio::time::sleep(source_retry_delay(id, &mut failures)) => {}
+                    }
                 }
             };
             let wrote = tokio::select! {
                 biased;
-                _ = cancelled => false,
+                fence = cancelled => {
+                    if let Ok((database, identity)) = fence {
+                        recover_fenced_source(&database, identity, &source, &key, bytes.as_ref(), carrier.as_ref(), &upload_memory).await;
+                    }
+                    false
+                },
                 result = retry_upload => result,
             };
             drop(bytes);
@@ -1149,7 +1331,9 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                         ok.store(true, Ordering::Release);
                     }
                     Err(DURABLE_DROPPED) => {
-                        store.delete(&key).await;
+                        if let Some(store) = source.durable.get() {
+                            store.delete(&key).await;
+                        }
                     }
                     Err(_) => {}
                 }
@@ -1184,7 +1368,7 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                             )
                             .await;
                         if wrote.is_none() {
-                            let _ = cancel.send(());
+                            let _ = cancel.send((database.clone(), identity));
                         }
                         wrote
                     };
@@ -1199,14 +1383,19 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                             }
                         };
                         let settlement = if success {
-                            let (object, settlement) = database
-                                .publish_request_source(
+                            let (object, settlement) = tokio::select! {
+                                biased;
+                                publication = database.publish_request_source(
                                     identity,
                                     &key,
                                     source.length,
                                     source.digest,
-                                )
-                                .await;
+                                ) => publication,
+                                _ = database.source_shutdown_requested() => {
+                                    let object = database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, None).await;
+                                    (object, None)
+                                }
+                            };
                             // The publication owns these exact bytes before resident
                             // credit can move to lightweight completion metadata.
                             let mut attempt = 0_u32;
@@ -1214,18 +1403,12 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                                 match handoff_verified_request_source(&source, &database, &object) {
                                     Ok(()) => break,
                                     Err(error) => {
-                                        attempt = attempt.saturating_add(1);
                                         tracing::error!(request_id = %identity.request_id,
                                             error_category = error.diagnostic_category(),
                                             "request source durable handoff retains original owner");
-                                        let delay =
-                                            crate::archive_staging::cleanup_backoff_with_jitter(
-                                                identity.request_id,
-                                                attempt,
-                                            )
-                                            .min(30_000);
-                                        tokio::time::sleep(std::time::Duration::from_millis(
-                                            delay as u64,
+                                        tokio::time::sleep(source_retry_delay(
+                                            identity.request_id,
+                                            &mut attempt,
                                         ))
                                         .await;
                                     }
@@ -1234,44 +1417,61 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                             release_resident_memory(&source);
                             residency.durable_settled.store(true, Ordering::Release);
                             residency.release_if_idle();
-                            Some(settlement)
+                            if settlement.is_none() {
+                                return (None, None);
+                            }
+                            Some((settlement.unwrap(), object))
                         } else {
                             None
                         };
-                        let permit = if matches!(
-                            settlement.as_ref(),
-                            Some(crate::archive::RawPublicationSettlement::Retired { .. })
-                        ) {
-                            Some(database.request_source_completion().await)
-                        } else if success {
-                            database.try_request_source_completion()
+                        let acquire_permit = async {
+                            if matches!(
+                                settlement.as_ref().map(|(settlement, _)| settlement),
+                                Some(crate::archive::RawPublicationSettlement::Retired { .. })
+                            ) {
+                                Some(database.request_source_completion().await)
+                            } else if success {
+                                database.try_request_source_completion()
+                            } else {
+                                Some(database.request_source_completion().await)
+                            }
+                        };
+                        let permit = if let Some((_, object)) = &settlement {
+                            tokio::select! {
+                                biased;
+                                permit = acquire_permit => permit,
+                                _ = database.source_shutdown_requested() => {
+                                    database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, Some(object)).await;
+                                    return (None, None);
+                                }
+                            }
                         } else {
-                            Some(database.request_source_completion().await)
+                            acquire_permit.await
                         };
                         (permit, settlement)
                     };
                     let (wrote, (permit, settlement)) = tokio::join!(lease, handoff);
-                    if let (Some(_permit), Some(wrote)) = (permit, wrote) {
-                        if wrote {
-                            database
-                                .complete_uploaded_request_source(
-                                    identity,
-                                    &key,
-                                    source.length,
-                                    source.digest,
-                                    settlement.expect("uploaded source has a publication outcome"),
-                                )
-                                .await;
+                    if let (Some(permit), Some(wrote)) = (permit, wrote) {
+                        debug_assert_eq!(wrote, settlement.is_some());
+                        let (settlement, object) = settlement.unzip();
+                        let finish = database.finish_request_source_metadata(
+                            identity,
+                            &key,
+                            source.length,
+                            source.digest,
+                            settlement,
+                            permit,
+                        );
+                        if let Some(object) = object {
+                            tokio::select! {
+                                biased;
+                                _ = finish => {},
+                                _ = database.source_shutdown_requested() => {
+                                    database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, Some(&object)).await;
+                                }
+                            }
                         } else {
-                            database
-                                .complete_request_source(
-                                    identity,
-                                    &key,
-                                    source.length,
-                                    source.digest,
-                                    false,
-                                )
-                                .await;
+                            finish.await;
                         }
                     }
                     break;
@@ -1291,6 +1491,12 @@ fn publish_durable(shared: &Arc<SharedBody>) {
             }
         };
         tokio::join!(upload, completion);
+        // A drained writer must no longer own the original carrier or its
+        // allocation credit. Keep the activity registered through those drops.
+        drop(carrier);
+        drop(source);
+        drop(residency);
+        drop(_activity);
     });
     *shared
         .durable_write
@@ -1327,6 +1533,30 @@ mod tests {
     use futures_util::stream;
 
     use super::*;
+
+    #[test]
+    fn source_retry_grows_and_stays_staggered_at_the_ceiling() {
+        let id = uuid::Uuid::from_u128(1);
+        let mut failures = 0;
+        let first = source_retry_delay(id, &mut failures);
+        let second = source_retry_delay(id, &mut failures);
+        assert!(first < second);
+        let spread = |failures: u32| {
+            (0..64)
+                .map(|suffix| {
+                    let mut count = failures;
+                    source_retry_delay(uuid::Uuid::from_u128(id.as_u128() + suffix), &mut count)
+                })
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        };
+        assert!(spread(0) > 32);
+        assert!(spread(u32::MAX) > 32);
+        let mut failures = u32::MAX;
+        let capped = source_retry_delay(id, &mut failures);
+        assert!(second < capped && capped <= std::time::Duration::from_secs(30));
+        assert_eq!(failures, u32::MAX);
+    }
 
     fn file_count(directory: &Path) -> usize {
         std::fs::read_dir(directory).map_or(0, |entries| entries.count())
@@ -1501,7 +1731,7 @@ mod tests {
     #[tokio::test]
     async fn pressure_spills_to_typed_objects_without_touching_the_body_directory() {
         let directory = tempfile::tempdir().unwrap();
-        let archive = crate::archive::ArchiveStore::memory_for_test();
+        let archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
         let admission = RequestSpoolAdmission::new(directory.path().join("must-not-exist"))
             .with_archive(archive);
         let budget = crate::gateway_body::memory::ProxyMemoryBudget::new(128 * 1024);
@@ -1604,7 +1834,7 @@ mod tests {
         assert!(!spool.shared.durable_ok.load(Ordering::Acquire));
         store.fail_writes.store(false, Ordering::Release);
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), spool.upload_outcome())
+            tokio::time::timeout(std::time::Duration::from_secs(10), spool.upload_outcome())
                 .await
                 .unwrap()
         );
@@ -1659,6 +1889,27 @@ mod tests {
         assert_eq!(spool.read_all().await.unwrap(), body);
         assert_eq!(store.reads.load(Ordering::Acquire), 1);
         assert_eq!(file_count(directory.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn carrier_uploads_never_accumulate_unreclaimable_resident_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let admission = RequestSpoolAdmission::new(directory.path().to_owned())
+            .with_memory_store(MemoryObjectStore::new());
+        let budget = crate::gateway_body::memory::ProxyMemoryBudget::new(512 * 1024);
+        for _ in 0..64 {
+            let memory = budget.reservation();
+            let source = admission
+                .capture_with_memory(Body::from("small"), 5, Some(5), Some(&memory), 0, None)
+                .await
+                .unwrap();
+            assert!(source.carrier().is_some());
+            assert_eq!(source.read_all().await.unwrap().as_ref(), b"small");
+            assert!(source.upload_outcome().await);
+            drop(source);
+        }
+        admission.drain_uploads().await;
+        assert!(admission.usage.residents.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

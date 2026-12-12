@@ -21,7 +21,8 @@ import { resolvePluginNavigationContext, type PluginNavigationContext } from './
 import { IdentityPage } from './pages/IdentityPage';
 import { identityCopy } from './identityCopy';
 import { transportProxyGroupCopy } from './transportProxyGroupCopy';
-import { currentProxyGroupNavigationContext, type ProxyGroupNavigationContext } from '../app/proxyGroupNavigation';
+import { operatorLoginHref } from '../app/routes';
+import type { ProxyGroupNavigationContext } from '../app/proxyGroupNavigation';
 import { Button, LoadingState, PageLoadingRegion } from '../design-system';
 import {
   PluginContributionPage,
@@ -85,7 +86,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   const { t, locale } = useI18n();
   const scope = useOperatorScope();
   const guardedNavigation = useGuardedNavigation();
-  const [proxyContext, setProxyContext] = useState<ProxyGroupNavigationContext>(currentProxyGroupNavigationContext);
+  const [proxyContext, setProxyContext] = useState<ProxyGroupNavigationContext>(() => navigationContext ?? {});
   const restoredProxyContext = useRef<string | undefined>(undefined);
   const [internalRoute, setInternalRoute] = useState<OperatorApplicationRoute>('requests');
   const [sessionFocus, setSessionFocus] = useState<SessionFocus>();
@@ -167,8 +168,8 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
   }, [onPluginNavigation, pluginRegistry]);
 
   useEffect(() => {
-    setProxyContext(navigationContext ?? currentProxyGroupNavigationContext());
-  }, [activeRoute, navigationContext]);
+    if (route) setProxyContext(navigationContext ?? {});
+  }, [route, navigationContext]);
 
   useEffect(() => {
     if (activeRoute !== 'proxy-groups' || !proxyContext.tenant || !scope.validated) return;
@@ -286,8 +287,10 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
     ? requestDrilldown
     : undefined;
 
-  const accessSettings = scope.status.kind === 'disconnected' ? (
-    <Button as="a" appearance="secondary" href="/operator/auth/login">{t('operator.signIn')}</Button>
+  const loginHref = operatorLoginHref(activeRoute, navigationContext ?? proxyContext);
+  const sessionDisplay = scope.status.kind === 'ready' && !scope.revalidating ? scope.sessionDisplay : undefined;
+  const accessSettings = scope.status.kind === 'disconnected' && loginHref ? (
+    <Button as="a" appearance="secondary" href={loginHref}>{t('operator.signIn')}</Button>
   ) : null;
 
   const emptyTenantScope = Boolean(scope.activeSessionKey && scope.validated
@@ -315,9 +318,9 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
         case 'proxy-groups': page = <ProxyGroupsPage token={scope.activeSessionKey} tenant={scope.tenant} initialAccountId={!proxyContext.tenant || proxyContext.tenant === scope.tenant ? proxyContext.accountId : undefined} onBack={() => navigate('providers')} />; break;
         case 'routes': page = <RoutesPage {...pageProps} renderModelRouteActions={(modelRoute) => <PluginModelRouteActions actions={pluginRegistry.modelRouteActions} modelRoute={modelRoute} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />} />; break;
         case 'pricing': page = <PricingPage {...pageProps} />; break;
-        case 'tenants': page = <IdentityPage tab="tenants" onNavigate={navigateIdentityTab}><TenantManager token={scope.activeSessionKey} onChanged={scope.refreshTenants} /></IdentityPage>; break;
+        case 'tenants': page = <IdentityPage session={sessionDisplay} tab="tenants" onNavigate={navigateIdentityTab}><TenantManager token={scope.activeSessionKey} onChanged={scope.refreshTenants} /></IdentityPage>; break;
         case 'credentials': page = <CredentialsPage {...pageProps} />; break;
-        case 'service-credentials': page = <IdentityPage tab="service-credentials" onNavigate={navigateIdentityTab}><ServiceCredentialsPage {...pageProps} /></IdentityPage>; break;
+        case 'service-credentials': page = <IdentityPage session={sessionDisplay} tab="service-credentials" onNavigate={navigateIdentityTab}><ServiceCredentialsPage {...pageProps} /></IdentityPage>; break;
         case 'plugins': page = <PluginsPage {...pageProps} catalog={pluginCatalog.state} reloadCatalog={pluginCatalog.reload} />; break;
         case 'system-settings': page = <>{accessSettings}<SystemSettingsPage {...pageProps} /></>; break;
       }
@@ -351,7 +354,13 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
       const selected = activeRoute === item.route || activeRoute === 'service-credentials' && item.route === 'tenants' || activeRoute === 'generations' && item.route === 'requests';
       return <button id={`operator-tab-${item.domId}`} role="tab" aria-selected={selected} aria-controls={`operator-panel-${item.domId}`} tabIndex={selected ? 0 : -1} key={item.route} className={selected ? 'active' : ''} onClick={() => navigate(item.route)} onKeyDown={(event) => changeRouteByKeyboard(event, item.route)}>{item.route === 'tenants' ? identityCopy(locale).title : item.route === 'proxy-groups' ? transportProxyGroupCopy(locale).pageTitle : t(item.label)}</button>;
     })}</nav>}
-    {scope.sessionKey && <div className="console-context"><Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button></div>}
+    {scope.sessionKey && <div className="console-context">
+      {sessionDisplay && <div className="operator-session-display">
+        <b>{sessionDisplay.displayName}</b>
+        <span>{t(sessionDisplay.authorizationScope === 'global' ? 'operator.sessionScopeGlobal' : 'operator.sessionScopeTenant')}</span>
+      </div>}
+      <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>
+    </div>}
     {scope.revalidating && scope.validated && <div className="notice" role="status">{t('operator.sessionRevalidating')}</div>}
     {scope.error && <div className="notice error" role="alert">{scope.error}</div>}
     {scope.serviceFault && <div className="notice error" role="alert">{scope.serviceFault}<Button appearance="secondary" onClick={scope.retry} disabled={scope.authenticating || scope.signingOut}>{t('common.retry')}</Button></div>}

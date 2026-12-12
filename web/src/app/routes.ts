@@ -1,3 +1,5 @@
+import { operatorRouteKeys } from './operatorRouteKeys.js';
+export { operatorRouteKeys };
 import { readProxyGroupNavigationContext, withProxyGroupNavigationContext, type ProxyGroupNavigationContext } from './proxyGroupNavigation.js';
 
 export const portalRouteKeys = [
@@ -7,23 +9,6 @@ export const portalRouteKeys = [
   'usage',
   'generations',
   'generate',
-] as const;
-
-export const operatorRouteKeys = [
-  'overview',
-  'requests',
-  'sessions',
-  'usage',
-  'generations',
-  'providers',
-  'proxy-groups',
-  'routes',
-  'pricing',
-  'tenants',
-  'credentials',
-  'service-credentials',
-  'plugins',
-  'system-settings',
 ] as const;
 
 export type PortalRouteKey = (typeof portalRouteKeys)[number];
@@ -72,29 +57,40 @@ export function configureAppRouting(operatorOrigin: string | null, currentOrigin
   operatorAtRoot = configured.origin === currentOrigin;
 }
 
+function operatorSlug(pathname: string): OperatorRouteKey | PluginRouteKey | undefined {
+  const slug = pathname.slice(1);
+  if (routeSets.operator.has(slug) || isPluginRouteKey(slug)) return slug as OperatorRouteKey | PluginRouteKey;
+}
+
 export function surfaceFromPathname(pathname: string): AppSurface {
-  return (operatorAtRoot && pathname === '/') || pathname === '/operator' || pathname.startsWith('/operator/') ? 'operator' : 'portal';
+  return operatorAtRoot && (pathname === '/' || pathname === '/operator' || operatorSlug(pathname) !== undefined)
+    ? 'operator' : 'portal';
 }
 
 export function readAppLocation(url: Pick<URL, 'pathname' | 'searchParams'>): AppLocation {
   const surface = surfaceFromPathname(url.pathname);
+  const slug = operatorAtRoot && surface === 'operator' ? operatorSlug(url.pathname) : undefined;
   const candidate = url.searchParams.get('view');
-  const route = candidate && (routeSets[surface].has(candidate) || (surface === 'operator' && isPluginRouteKey(candidate)))
+  const route = slug ?? (candidate && (routeSets[surface].has(candidate) || (surface === 'operator' && isPluginRouteKey(candidate)))
     ? candidate as AppRouteKey
-    : defaultRoutes[surface];
-  const context = surface === 'operator' && route === 'proxy-groups' ? readProxyGroupNavigationContext(url.searchParams.toString()) : {};
+    : defaultRoutes[surface]);
+  const context = surface === 'operator' && route === 'proxy-groups' ? readProxyGroupNavigationContext(url.searchParams) : {};
   return { surface, route, ...(context.accountId || context.tenant ? { context } : {}) };
 }
 
-/**
- * The configured operator origin uses `/`; other origins retain portal routes.
- * A `view` query preserves refresh and deep links without placing authentication
- * data in browser history.
- */
 export function appHref(surface: AppSurface, route: AppRouteKey, context: ProxyGroupNavigationContext = {}): string {
   if (!routeSets[surface].has(route) && !(surface === 'operator' && isPluginRouteKey(route))) throw new Error(`${route} is not a ${surface} route`);
-  const path = surface === 'operator' && operatorAtRoot ? '/' : `/${surface}`;
-  return withProxyGroupNavigationContext(`${path}?${new URLSearchParams({ view: route }).toString()}`, context);
+  const href = surface === 'operator'
+    ? route === 'overview' ? '/' : `/${route}`
+    : `/portal?${new URLSearchParams({ view: route })}`;
+  return surface === 'operator' && route === 'proxy-groups' ? withProxyGroupNavigationContext(href, context) : href;
+}
+
+export function operatorLoginHref(route: OperatorRouteKey | PluginRouteKey, context?: ProxyGroupNavigationContext): string | undefined {
+  if (!operatorAtRoot) return;
+  const login = '/operator/auth/login';
+  if (route === 'overview') return login;
+  return `${login}?${new URLSearchParams({ return_to: appHref('operator', route, context) })}`;
 }
 
 export function isSameAppLocation(left: AppLocation, right: AppLocation): boolean {

@@ -28,6 +28,23 @@ fn snapshot(
     }
 }
 
+// Model the exact durable delivery consumed by the public ACK path.
+async fn deliver(db: &Database, snapshots: &[HistorySnapshot]) {
+    for value in snapshots {
+        sqlx::query("INSERT INTO request_history_export (revision,source,request_id,tenant_id,key_id,created_at,snapshot) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+            .bind(value.revision).bind(&value.identity.source)
+            .bind(value.identity.request_id.to_string()).bind(value.identity.tenant_id.to_string())
+            .bind(value.identity.key_id.to_string()).bind(value.identity.created_at)
+            .bind(serde_json::to_string(value).unwrap()).execute(&db.pool).await.unwrap();
+        assert_eq!(
+            db.history_acknowledge_count(std::slice::from_ref(value))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+}
+
 async fn register(db: &Database, tenant: Uuid, now: i64, scanned: i64) {
     sqlx::query("UPDATE request_history_state SET mode='clickhouse' WHERE id=1")
         .execute(&db.pool)
@@ -79,9 +96,14 @@ async fn exercise_coverage(url: &str) {
     let original = snapshot(tenant, request, a, now, 1);
     let mut pending = snapshot(tenant, unfinished, a, now, 2);
     pending.read_model = json!({});
-    db.history_acknowledge(&[original.clone(), pending.clone()])
-        .await
-        .unwrap();
+    assert_eq!(
+        db.history_acknowledge_count(std::slice::from_ref(&original))
+            .await
+            .unwrap(),
+        0,
+        "an unqueued snapshot cannot publish an allocation contribution"
+    );
+    deliver(&db, &[original.clone(), pending.clone()]).await;
     db.apply_allocation_history(tenant, "fixture", now)
         .await
         .unwrap();
@@ -106,6 +128,7 @@ async fn exercise_coverage(url: &str) {
     correction.revision = 3;
     correction.read_model["fact"]["upstream_account_id"] = json!(b);
     correction.read_model["fact"]["output_tokens"] = json!(16);
+    deliver(&db, std::slice::from_ref(&correction)).await;
     db.history_acknowledge(&[correction.clone(), original.clone(), correction.clone()])
         .await
         .unwrap();
@@ -171,9 +194,7 @@ async fn exercise_coverage(url: &str) {
     generation.identity.source = "generation".into();
     let mut other = snapshot(Uuid::now_v7(), Uuid::now_v7(), b, now, 7);
     other.identity.source = "archive".into();
-    db.history_acknowledge(&[deleted, generation, pending, other])
-        .await
-        .unwrap();
+    deliver(&db, &[deleted, generation, pending, other]).await;
     renew(&db, tenant, now).await;
     db.apply_allocation_history(tenant, "fixture", now)
         .await
@@ -235,9 +256,7 @@ async fn exercise_coverage(url: &str) {
         .await
         .unwrap()
     );
-    db.history_acknowledge(&[snapshot(switch_tenant, switch_request, b, now, 100)])
-        .await
-        .unwrap();
+    deliver(&db, &[snapshot(switch_tenant, switch_request, b, now, 100)]).await;
     sqlx::query("UPDATE request_history_state SET mode='shadow' WHERE id=1")
         .execute(&db.pool)
         .await
@@ -286,7 +305,7 @@ async fn exercise_coverage(url: &str) {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    db.history_acknowledge(&low).await.unwrap();
+    deliver(&db, &low).await;
     assert!(
         db.apply_allocation_history(paged, "fixture", now)
             .await
@@ -305,7 +324,7 @@ async fn exercise_coverage(url: &str) {
     assert!(!paged_counts.contains_key(&a.to_string()));
     assert_eq!(paged_counts.get(&b.to_string()), Some(&(1, 20)));
     high.identity.source = "generation".into();
-    db.history_acknowledge(&[high]).await.unwrap();
+    deliver(&db, &[high]).await;
     renew(&db, paged, now).await;
     db.apply_allocation_history(paged, "fixture", now)
         .await
@@ -316,9 +335,7 @@ async fn exercise_coverage(url: &str) {
         "source is part of the contribution identity"
     );
     let skipped = Uuid::now_v7();
-    db.history_acknowledge(&[snapshot(skipped, Uuid::now_v7(), a, now, 1)])
-        .await
-        .unwrap();
+    deliver(&db, &[snapshot(skipped, Uuid::now_v7(), a, now, 1)]).await;
     let skipped_receipts: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM group_allocation_history_receipts WHERE tenant_id=$1",
     )
@@ -342,6 +359,27 @@ async fn exercise_coverage(url: &str) {
             .await
             .unwrap();
     }
+    renew(&db, fresh, sweep_at).await;
+    assert!(
+        !db.apply_allocation_history(fresh, "fixture", sweep_at)
+            .await
+            .unwrap()
+    );
+    let before_prune: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_allocation_history_contributions WHERE tenant_id=$1",
+    )
+    .bind(fresh.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        before_prune > 0,
+        "apply leaves expired physical rows to the shared prune"
+    );
+    assert!(
+        counts(&db, fresh, &accounts, sweep_at).await.is_empty(),
+        "expired hours cannot re-enter current allocation usage"
+    );
     db.prune_allocation_history(sweep_at).await.unwrap();
     let session_tenants: Vec<String> = sqlx::query_scalar(
         "SELECT tenant_id FROM group_allocation_sessions WHERE session_key='shared-session'",
@@ -455,13 +493,88 @@ async fn allocation_history_real_services_acceptance() {
         .unwrap();
     let request = values[0].identity.request_id;
     assert!(
-        db.allocation_reserve(tenant, None, request, None, (&a.to_string(), 1), now - 1000)
+        db.allocation_reserve(
+            tenant,
+            Some(0),
+            request,
+            None,
+            (&a.to_string(), 1),
+            now - 1000
+        )
+        .await
+        .unwrap()
+    );
+    // The foreground and history consumer fence the same tenant revision.
+    // A failed background apply must leave its committed exact receipts intact.
+    let mut foreground = db.begin_write_transaction().await.unwrap();
+    sqlx::query("UPDATE group_allocation_revisions SET revision=revision WHERE tenant_id=$1")
+        .bind(tenant.to_string())
+        .execute(&mut *foreground)
+        .await
+        .unwrap();
+    let contested_request = Uuid::now_v7();
+    assert!(
+        !db.allocation_reserve(
+            tenant,
+            Some(1),
+            contested_request,
+            None,
+            (&a.to_string(), 1),
+            now
+        )
+        .await
+        .unwrap(),
+        "foreground contention must return without an uncommitted reservation"
+    );
+    assert!(
+        db.refresh_allocation_clickhouse_batches(&client, tenant, now - 2000, 1)
+            .await
+            .is_err()
+    );
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_allocation_history_receipts WHERE tenant_id=$1",
+    )
+    .bind(tenant.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retained, ALLOCATION_PAGE as i64,
+        "failed revision acquisition retains every exact bootstrap receipt"
+    );
+    let applied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_allocation_history_contributions WHERE tenant_id=$1",
+    )
+    .bind(tenant.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(applied, 0);
+    foreground.rollback().await.unwrap();
+    let lease: String =
+        sqlx::query_scalar("SELECT lease FROM group_allocation_history_state WHERE tenant_id=$1")
+            .bind(tenant.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(
+        db.apply_allocation_history(tenant, &lease, now - 2000)
             .await
             .unwrap()
     );
-    db.refresh_allocation_clickhouse_batches(&client, tenant, now - 2000, 1)
+    assert!(
+        !db.allocation_reserve(
+            tenant,
+            Some(1),
+            contested_request,
+            None,
+            (&a.to_string(), 1),
+            now
+        )
         .await
-        .unwrap();
+        .unwrap(),
+        "the stale foreground revision must not overwrite the committed history batch"
+    );
     let ready: i64 =
         sqlx::query_scalar("SELECT ready FROM group_allocation_history_state WHERE tenant_id=$1")
             .bind(tenant.to_string())
@@ -496,14 +609,24 @@ async fn allocation_history_real_services_acceptance() {
     assert_eq!(correction_pending, 0);
     client.append(&[values[0].clone()]).await.unwrap();
     db.history_acknowledge(&[values[0].clone()]).await.unwrap();
+    // The interrupted owner keeps its real lease until expiry. Advance the
+    // fixture clock to that persisted boundary so restart takes over normally.
+    let resume_at: i64 = sqlx::query_scalar(
+        "SELECT lease_until FROM group_allocation_history_state WHERE tenant_id=$1",
+    )
+    .bind(tenant.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(resume_at > now);
     db.close().await;
     let db = Database::connect(isolated.as_str()).await.unwrap();
     for _ in 0..4 {
-        db.refresh_allocation_clickhouse(&client, tenant, now)
+        db.refresh_allocation_clickhouse(&client, tenant, resume_at)
             .await
             .unwrap();
     }
-    let result = counts(&db, tenant, &[a.to_string(), b.to_string()], now).await;
+    let result = counts(&db, tenant, &[a.to_string(), b.to_string()], resume_at).await;
     assert_eq!(
         result.get(&a.to_string()),
         Some(&(

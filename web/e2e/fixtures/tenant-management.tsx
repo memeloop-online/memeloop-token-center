@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 
 import { AppShell } from '../../src/app/AppShell';
 import { useAppLocation } from '../../src/app/useAppLocation';
-import { isPluginRouteKey } from '../../src/app/routes';
+import { configureAppRouting, isPluginRouteKey } from '../../src/app/routes';
 import { isOperatorRouteKey } from '../../src/operator/scope/operatorRoutes';
 import { I18nProvider } from '../../src/i18n';
 import { Operator } from '../../src/operator/Operator';
@@ -46,7 +46,7 @@ function managementTenant(pathname: string) {
 
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
-  if (url.pathname === '/operator/auth/session') return Response.json(operatorFixtureSession);
+  if (url.pathname === '/operator/auth/session') return Response.json(scenario === 'multiple' ? { ...operatorFixtureSession, scopes: ['fixture:unlisted'] } : operatorFixtureSession);
   const method = init?.method ?? 'GET';
   const call = `${method} ${url.pathname}${url.search}`;
   window.tenantFixture.calls.push(call);
@@ -90,6 +90,8 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   return json([]);
 };
+
+configureAppRouting(location.origin, location.origin);
 
 function Fixture() {
   const { route, context, navigate } = useAppLocation();

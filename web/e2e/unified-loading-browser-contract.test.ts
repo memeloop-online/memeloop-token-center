@@ -174,7 +174,7 @@ test('shared loading retains coordinates, one announcement and scoped data acros
       let initialError = false;
       page.on('pageerror', (error) => errors.push(error.message));
       await initializePage(page, locale);
-      await page.route('**/fixture/loading?*', async (route) => {
+      await page.route('**/internal/v1/fixture/loading?*', async (route) => {
         const url = new URL(route.request().url());
         const tenant = url.searchParams.get('tenant');
         const credential = url.searchParams.get('credential');
@@ -275,7 +275,7 @@ test('shared loading retains coordinates, one announcement and scoped data acros
         await screenshot('tenant-switch-slow', ['old-scope-and-draft-synchronously-hidden']);
         const oldResponse = page.waitForResponse((response) => {
           const url = new URL(response.url());
-          return url.pathname === '/fixture/loading' && url.searchParams.get('tenant') === 'alpha'
+          return url.pathname === '/internal/v1/fixture/loading' && url.searchParams.get('tenant') === 'alpha'
             && url.searchParams.get('resource') === 'primary' && url.searchParams.get('revision') === '4';
         });
         lateAlpha.release();
@@ -420,7 +420,7 @@ test('concurrent page reads share one announcement without gating a completed re
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await initializePage(page, 'en');
-  await page.route('**/fixture/loading?*', async (route) => {
+  await page.route('**/internal/v1/fixture/loading?*', async (route) => {
     const url = new URL(route.request().url());
     const resource = url.searchParams.get('resource');
     assert.ok(resource === 'primary' || resource === 'secondary' || resource === 'tertiary');

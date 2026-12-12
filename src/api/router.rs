@@ -25,6 +25,7 @@ pub fn router_for_role(mut state: AppState, role: RuntimeRole) -> Router {
     }
     if matches!(role, RuntimeRole::Control | RuntimeRole::All) {
         application = application
+            .route("/{operator_slug}", get(super::web::operator_page))
             .route(
                 "/version",
                 get(version).with_state::<AppState>(operator_state),

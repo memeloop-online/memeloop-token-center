@@ -782,9 +782,29 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
         .unwrap();
     }
     if change_roots {
-        sqlx::query("UPDATE conversation_projection_outbox SET attempts=1, lease_owner='terminal-v118', lease_expires_at=9223372036854775807, terminal_lease_owner=$2, terminal_lease_expires_at=$3 WHERE request_id=$1")
-            .bind(request.to_string()).bind(owner.to_string()).bind(now+300000)
-            .execute(&database.pool).await.unwrap();
+        sqlx::query("UPDATE conversation_projection_outbox SET lease_owner='terminal-v118', lease_expires_at=9223372036854775807, terminal_lease_owner=NULL, terminal_lease_expires_at=NULL WHERE request_id=$1")
+            .bind(request.to_string()).execute(&database.pool).await.unwrap();
+        // Prior raw-capture passes use the real claim path. Their cumulative
+        // attempts must not turn one changed candidate graph into a long delay.
+        for _ in 0..7 {
+            sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_expires_at=$2 WHERE request_id=$1")
+                .bind(request.to_string()).bind(unix_millis()-1)
+                .execute(&database.pool).await.unwrap();
+            let claimed = database
+                .claim_conversation_projection_tasks(owner, 1)
+                .await
+                .unwrap();
+            assert_eq!(claimed.len(), 1);
+            assert_eq!(claimed[0].request_id, request);
+        }
+        let attempts: i64 = sqlx::query_scalar(
+            "SELECT attempts FROM conversation_projection_outbox WHERE request_id=$1",
+        )
+        .bind(request.to_string())
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(attempts, 7);
     }
     if pruned_reopened {
         // Preserve a real non-empty historical observation and exercise the
@@ -872,6 +892,7 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
             .unwrap();
     }
     probe.commit().await.unwrap();
+    let rollback_ready_at = unix_millis();
     blocker.rollback().await.unwrap();
     let result = task.await.unwrap();
     if pruned_reopened {
@@ -911,17 +932,22 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
     }
     if change_roots {
         assert!(matches!(result, Err(AppError::Conflict(_))));
-        let row = sqlx::query("SELECT terminal_lease_owner, terminal_lease_expires_at, projected_at FROM conversation_projection_outbox WHERE request_id=$1")
+        let row = sqlx::query("SELECT terminal_lease_owner, terminal_lease_expires_at, projected_at, attempts FROM conversation_projection_outbox WHERE request_id=$1")
             .bind(request.to_string()).fetch_one(&database.pool).await.unwrap();
         assert_eq!(
             row.get::<Option<String>, _>("terminal_lease_owner"),
             Some(owner.to_string())
         );
         assert!(row.get::<Option<i64>, _>("projected_at").is_none());
+        assert_eq!(
+            row.get::<i64, _>("attempts"),
+            7,
+            "retry scheduling must preserve claim history"
+        );
         let expiry = row.get::<i64, _>("terminal_lease_expires_at");
         assert!(
-            expiry <= unix_millis() + 1000,
-            "changed roots must not retain the five-minute lease"
+            expiry >= rollback_ready_at + 1000 && expiry <= unix_millis() + 1000,
+            "changed roots reuse the first retry tier despite prior capture claims"
         );
         // Advance only this fixture's retry clock, then use the real claim
         // path to re-read fresh candidates under a new owner.
@@ -937,7 +963,11 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
             .bind(request.to_string()).fetch_one(&database.pool).await.unwrap();
         assert!(
             !database
-                .schedule_rolled_back_conversation_retry(request, owner)
+                .schedule_rolled_back_conversation_retry_for_cause(
+                    request,
+                    owner,
+                    Some(&ConversationContentError::CandidatesChanged),
+                )
                 .await
                 .unwrap()
         );
@@ -971,6 +1001,15 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
             .await
             .unwrap()
     );
+    if change_roots {
+        let committed: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM conversation_observations WHERE request_id=$1), (SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='projected')")
+            .bind(request.to_string()).fetch_one(&database.pool).await.unwrap();
+        assert_eq!(
+            committed,
+            (1, 1),
+            "fresh retry and replay publish one observation and semantic ACK"
+        );
+    }
     let cluster: String =
         sqlx::query_scalar("SELECT cluster_id FROM conversation_observations WHERE request_id=$1")
             .bind(request.to_string())

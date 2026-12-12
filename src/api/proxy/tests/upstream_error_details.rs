@@ -1,5 +1,31 @@
 use super::*;
 
+// An operational receipt may precede the independently published diagnostic.
+// Observe only this authorized request; absence remains a bounded test failure.
+pub(super) async fn wait_for_rejection_summary(
+    fixture: &CodexRouteFixture,
+    request_id: Uuid,
+) -> crate::model::RequestArchiveRefs {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let refs = fixture
+                .state
+                .db
+                .request_archive_refs(fixture.key_id, request_id)
+                .await
+                .unwrap();
+            if refs.view.supplier_error.is_some() {
+                return refs;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect(
+        "same-request supplier summary must become visible independently of its terminal receipt",
+    )
+}
+
 async fn restored_rejection(fixture: &CodexRouteFixture, request_id: Uuid) -> Bytes {
     let key = fixture
         .state
@@ -241,12 +267,18 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
         });
         assert_eq!(stored.as_ref(), serde_json::to_vec(&original).unwrap());
         assert_eq!(bytes, stored);
-        let refs = fixture
-            .state
-            .db
-            .request_archive_refs(fixture.key_id, record.request_id)
-            .await
-            .unwrap();
+        let expected_reason =
+            crate::supplier_error::SafeReason::from_supplier(Some(code), Some(message));
+        let refs = if expected_reason.is_some() {
+            wait_for_rejection_summary(&fixture, record.request_id).await
+        } else {
+            fixture
+                .state
+                .db
+                .request_archive_refs(fixture.key_id, record.request_id)
+                .await
+                .unwrap()
+        };
         assert!(
             !refs
                 .response_object
@@ -254,10 +286,10 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
                 .unwrap()
                 .starts_with("inline-json:")
         );
-        let projected = record.supplier_error.as_ref();
-        if let Some(reason) =
-            crate::supplier_error::SafeReason::from_supplier(Some(code), Some(message))
-        {
+        // Raw-object locators are not parsed by overview readers.
+        assert!(record.supplier_error.is_none());
+        let projected = refs.view.supplier_error.as_ref();
+        if let Some(reason) = expected_reason {
             assert_eq!(
                 projected.map(|summary| summary.code.as_str()),
                 Some(reason.code())
@@ -268,7 +300,7 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
                 .unwrap()
                 .contains("must-not-retain")
         );
-        assert_eq!(refs.view.supplier_error.as_ref(), projected);
+        let expected_detail_supplier = projected.cloned();
         let download = crate::api::request_detail::request_archive_content_response(
             &fixture.state,
             &http::HeaderMap::new(),
@@ -283,7 +315,7 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
             .unwrap();
         assert_eq!(downloaded, stored);
         let detail = crate::api::request_detail::request_detail(&fixture.state, refs).await;
-        assert_eq!(detail.view.supplier_error.as_ref(), projected);
+        assert_eq!(detail.view.supplier_error, expected_detail_supplier);
         assert_eq!(detail.response_body, original);
         assert!(detail.archive.response.complete);
         let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
@@ -512,13 +544,17 @@ async fn compatible_http_rejection_keeps_status_when_the_supplier_body_is_trunca
 
 #[tokio::test]
 async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_replay_or_success() {
+    const CREDENTIAL: &str = "private-token-canary";
+    const REQUEST_MARKER: &str = "client-input-only-canary";
+    const SUPPLIER_MARKER: &str = "ordinary supplier extension";
     for (label, suffix) in [("tpm-eof", ""), ("tpm-done", "data: [DONE]\n\n")] {
         let upstream = MockServer::start().await;
         let event = json!({"error": {
             "type": "TooManyRequests",
             "code": "ModelAccountTpmRateLimitExceeded",
-            "message": "TPM limit deepseek-v4-1-flash; Authorization: Bearer private-token-canary; private-body-canary",
-            "debug": "private-debug-canary"
+            "message": format!("TPM limit deepseek-v4-1-flash; Authorization: Bearer {CREDENTIAL}"),
+            "debug": SUPPLIER_MARKER,
+            "echo": format!("credential echo: {CREDENTIAL}")
         }});
         let sse = format!("data: {event}\n\n{suffix}");
         Mock::given(method("POST"))
@@ -532,7 +568,7 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
             &fixture,
             &json!({
                 "model": fixture.model,
-                "messages": [{"role": "user", "content": "private-body-canary"}],
+                "messages": [{"role": "user", "content": REQUEST_MARKER}],
                 "max_tokens": 64, "stream": true
             }),
         )
@@ -543,11 +579,26 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
             .await
             .unwrap();
         let delivered = String::from_utf8(body.to_vec()).unwrap();
-        assert!(delivered.contains("rate_limit_exceeded"));
-        assert!(delivered.contains("ModelAccountTpmRateLimitExceeded"));
-        assert!(delivered.contains("private-token-canary"));
-        assert!(delivered.contains("private-body-canary"));
-        for forbidden in ["private-debug-canary", "[DONE]", "response.completed"] {
+        let mut data = delivered
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "));
+        let payload: Value =
+            serde_json::from_str(data.next().expect("supplier failure frame")).unwrap();
+        assert!(data.next().is_none());
+        let error = &payload["error"];
+        assert_eq!(error["code"], "rate_limit_exceeded");
+        assert_eq!(
+            error["mtc_provider_code"],
+            "ModelAccountTpmRateLimitExceeded"
+        );
+        assert_eq!(
+            error["message"],
+            "TPM limit deepseek-v4-1-flash; Authorization: Bearer [redacted]"
+        );
+        let provider = &error["mtc_provider_details"]["error"];
+        assert_eq!(provider["debug"], SUPPLIER_MARKER);
+        assert_eq!(provider["echo"], "credential echo: [redacted]");
+        for forbidden in [CREDENTIAL, REQUEST_MARKER, "[DONE]", "response.completed"] {
             assert!(!delivered.contains(forbidden));
         }
         cancellation::assert_single_unknown_receipt(&fixture, 502, Some("rate_limited")).await;
@@ -574,12 +625,7 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
         );
         let stored = restored_rejection(&fixture, record.request_id).await;
         assert_eq!(stored.as_ref(), sse.as_bytes());
-        let refs = fixture
-            .state
-            .db
-            .request_archive_refs(fixture.key_id, record.request_id)
-            .await
-            .unwrap();
+        let refs = wait_for_rejection_summary(&fixture, record.request_id).await;
         assert_eq!(refs.view.supplier_error, record.supplier_error);
         let detail = crate::api::request_detail::request_detail(&fixture.state, refs).await;
         assert_eq!(detail.view.supplier_error, record.supplier_error);
@@ -591,15 +637,30 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
 #[tokio::test]
 async fn supplier_overload_sse_after_http_200_has_safe_record_and_detail_without_replay_or_success()
 {
-    for (label, suffix) in [("overload-eof", ""), ("overload-done", "data: [DONE]\n\n")] {
+    for (label, code, suffix, output) in [
+        ("overload-eof", "server_is_overloaded", "", false),
+        (
+            "overload-done",
+            "server_is_overloaded",
+            "data: [DONE]\n\n",
+            false,
+        ),
+        ("overload-observation-alias", "server_overloaded", "", false),
+        ("overload-alias-after-output", "server_overloaded", "", true),
+    ] {
         let upstream = MockServer::start().await;
         let event = json!({"error": {
             "type": "server_error",
-            "code": "server_is_overloaded",
+            "code": code,
             "message": "at capacity; Authorization: Bearer private-token-canary; private-body-canary",
             "debug": "private-debug-canary"
         }});
-        let sse = format!("data: {event}\n\n{suffix}");
+        let prefix = if output {
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial output\"}}]}\n\n"
+        } else {
+            ""
+        };
+        let sse = format!("{prefix}data: {event}\n\n{suffix}");
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_raw(sse.clone(), "text/event-stream"))
@@ -622,8 +683,8 @@ async fn supplier_overload_sse_after_http_200_has_safe_record_and_detail_without
             .await
             .unwrap();
         let delivered = String::from_utf8(body.to_vec()).unwrap();
-        assert!(delivered.contains("server_is_overloaded"));
-        assert!(delivered.contains("private-token-canary"));
+        assert!(delivered.contains(code));
+        assert!(!delivered.contains("private-token-canary"));
         assert!(delivered.contains("private-body-canary"));
         // The shared projection preserves provider details; this diagnostic
         // must not introduce a different client error projection.
@@ -722,6 +783,7 @@ fn exact_overload_evidence_requires_structured_code_not_message_or_alias() {
         json!({"error":{"message":"server_is_overloaded"}}),
         json!({"error":{"type":"server_is_overloaded"}}),
         json!({"error":{"code":"slow_down"}}),
+        json!({"error":{"code":"server_overloaded"}}),
         json!({"error":{"code":"server_is_overloaded_suffix"}}),
         json!({"error":{"code":"server_is_overloaded","message":"Quota exhausted"}}),
     ] {
@@ -1259,4 +1321,36 @@ async fn key_overload_pair_is_scoped_expires_and_recovers_without_changing_autho
         upstream.verify().await;
     }
     pool.close().await;
+}
+
+#[tokio::test]
+async fn overload_alias_in_ordinary_delta_does_not_classify_a_supplier_error() {
+    let upstream = MockServer::start().await;
+    let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"server_overloaded\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let fixture =
+        response_usage_fixture_with_uri("ordinary-overload-word", upstream.uri(), 0).await;
+    let response = send_chat_usage_request(&fixture, &json!({"model":fixture.model,"messages":[{"role":"user","content":"hello"}],"max_tokens":64,"stream":true})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("server_overloaded"));
+    wait_for_request_settlement(&fixture, 1).await;
+    let records = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].status_code, Some(200));
+    assert!(records[0].supplier_error.is_none());
+    assert!(records[0].error_code.is_none());
+    upstream.verify().await;
 }

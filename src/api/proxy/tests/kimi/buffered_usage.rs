@@ -40,7 +40,7 @@ async fn native_kimi_buffered_usage_with_route(output_tokens: i64, route: Option
         .await
         .unwrap();
     if let Some((matches, _)) = route {
-        fixture.state.archive = crate::archive::ArchiveStore::training_memory_for_test();
+        fixture.state.archive = crate::archive::ArchiveStore::bound_object_memory_for_test();
         let rule_key = if matches { key.key_id } else { Uuid::now_v7() };
         let rules = json!({"version":1,"rules":[{"tenant":key.tenant_id,"key":rule_key,"purpose":"response","backend_identity":"a".repeat(64)}]}).to_string();
         fixture

@@ -33,10 +33,10 @@ test('SQLx SQLite fork preserves authenticated release sources and licenses', ()
   assert.ok(omittedLockHash, 'omitted lockfile retains its upstream hash');
   assert.match(omittedLockHash, /^[0-9a-f]{64}$/);
   assert.equal(existsSync(resolve(vendor, 'Cargo.lock')), false);
-  const auditFiles = ['MEMELOOP-FORK.md', 'MEMELOOP-MANIFEST.patch', 'MEMELOOP-UPSTREAM.json'];
+  const auditFiles = ['MEMELOOP-FORK.md', 'MEMELOOP-MANIFEST.patch', 'MEMELOOP-MEMORY-STATUS.patch', 'MEMELOOP-UPSTREAM.json'];
   assert.deepEqual(files(vendor), [...Object.keys(upstream.files).filter(path => path !== 'Cargo.lock'), ...auditFiles].sort());
   for (const [path, digest] of Object.entries(upstream.files)) {
-    if (path !== 'Cargo.lock' && path !== 'Cargo.toml') assert.equal(fileSha(resolve(vendor, path)), digest, path);
+    if (path !== 'Cargo.lock' && path !== 'Cargo.toml' && path !== 'src/lib.rs') assert.equal(fileSha(resolve(vendor, path)), digest, path);
   }
   assert.equal(fileSha(resolve(vendor, 'Cargo.toml')), '493aa99eb2ebe598420db7dcd523ba8ce61f2d0f0c0439cb200baf8f1b73a2aa');
   assert.equal(fileSha(resolve(vendor, 'MEMELOOP-MANIFEST.patch')), '7e8055ee2058bc909a40bf335e998d91876260e03e1e7d97fe64b2063628ceb7');
@@ -45,6 +45,19 @@ test('SQLx SQLite fork preserves authenticated release sources and licenses', ()
   });
   assert.equal(reversed.status, 0, 'manifest patch must reverse cleanly');
   assert.equal(sha256(reversed.stdout), upstream.files['Cargo.toml']);
+  assert.equal(fileSha(resolve(vendor, 'src/lib.rs')), '15e0479546d963a540180f5fb2b61c37b07f34dd48a63b1e5528acebec98f6dc');
+  const memoryPatch = readFileSync(resolve(vendor, 'MEMELOOP-MEMORY-STATUS.patch'));
+  assert.equal(sha256(memoryPatch), '2c2a1c9a9f6440522f8896835fefd240a90031a6b03dc38da47d30c8c59acbcd');
+  const originalSource = spawnSync('patch', ['--reverse', '--silent', '--output=-', resolve(vendor, 'src/lib.rs')], {
+    cwd: repository, encoding: 'buffer', input: memoryPatch, shell: false,
+  });
+  assert.equal(originalSource.status, 0, 'memory status patch must reverse cleanly');
+  assert.equal(sha256(originalSource.stdout), upstream.files['src/lib.rs']);
+  const source = readFileSync(resolve(vendor, 'src/lib.rs'));
+  assert.ok(source.subarray(0, originalSource.stdout.length).equals(originalSource.stdout));
+  const addition = source.subarray(originalSource.stdout.length).toString('utf8');
+  const addedLines = memoryPatch.toString('utf8').split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).map(line => line.slice(1));
+  assert.equal(addition, `${addedLines.join('\n')}\n`, 'forward append exactly reproduces the authenticated local source');
   contains('vendor/sqlx-sqlite/Cargo.toml', 'version = ">=0.39.1, <0.40.0"');
   contains('vendor/sqlx-sqlite/MEMELOOP-FORK.md', upstream.archive_sha256);
   contains('vendor/sqlx-sqlite/MEMELOOP-FORK.md', '10462fa4414c6c7f1ed1d39bb31678e3b726878c');

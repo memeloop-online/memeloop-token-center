@@ -2,9 +2,17 @@ use super::*;
 use sqlx::Connection;
 
 #[cfg(test)]
+tokio::task_local! {
+    static MIGRATION_LOCK_WAIT_ATTEMPTS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
+
+#[cfg(test)]
 mod archive_numbering_tests;
 #[cfg(test)]
 mod execution_lock_tests;
+pub(crate) mod forward_114;
+#[cfg(test)]
+mod legacy_identity169_tests;
 mod observation_prefix;
 mod online147;
 #[cfg(test)]
@@ -12,7 +20,18 @@ mod online147_tests;
 mod online164;
 #[cfg(test)]
 mod online164_tests;
+mod online165;
+mod online173;
+#[cfg(test)]
+mod online173_tests;
+mod online174;
+mod online175;
+mod operator_identity170;
+#[cfg(test)]
+mod operator_identity170_tests;
+mod operator_identity_convergence;
 mod plaintext_sweep;
+pub(crate) mod started_duty;
 #[cfg(test)]
 mod transport_policy_tests;
 
@@ -897,11 +916,7 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         name: "exact_import_receipt",
         sql: include_str!("../../../migrations/sqlite/0168_exact_import_receipt.sql"),
     },
-    Migration {
-        version: 169,
-        name: "existing_session_archive_anchor",
-        sql: include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql"),
-    },
+    EXISTING_SESSION_ANCHOR,
     Migration {
         version: 170,
         name: "operator_identity_links",
@@ -912,7 +927,46 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         name: "operator_browser_sessions",
         sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
     },
+    Migration {
+        version: 172,
+        name: "operator_human_grants",
+        sql: include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
+    },
+    Migration {
+        version: 173,
+        name: "request locator window index",
+        sql: include_str!("../../../migrations/common/0173_request_locator_window.sql"),
+    },
+    Migration {
+        version: 174,
+        name: "deferred request event receipts",
+        sql: concat!(
+            include_str!("../../../migrations/common/0174_deferred_request_events.sql"),
+            include_str!("../../../migrations/sqlite/0174_deferred_request_events_guard.sql"),
+        ),
+    },
+    Migration {
+        version: 175,
+        name: "deferred archive event receipts",
+        sql: concat!(
+            include_str!("../../../migrations/common/0175_deferred_archive_events.sql"),
+            include_str!("../../../migrations/sqlite/0175_deferred_archive_events_guard.sql"),
+        ),
+    },
+    HISTORICAL_STAGING_RETIREMENT,
 ];
+
+const EXISTING_SESSION_ANCHOR: Migration = Migration {
+    version: 169,
+    name: "existing_session_archive_anchor",
+    sql: include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql"),
+};
+
+const HISTORICAL_STAGING_RETIREMENT: Migration = Migration {
+    version: 176,
+    name: "historical_staging_retirement",
+    sql: include_str!("../../../migrations/common/0176_historical_staging_retirement.sql"),
+};
 
 pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1775,11 +1829,7 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         name: "exact_import_receipt",
         sql: include_str!("../../../migrations/postgres/0168_exact_import_receipt.sql"),
     },
-    Migration {
-        version: 169,
-        name: "existing_session_archive_anchor",
-        sql: include_str!("../../../migrations/common/0169_existing_session_archive_anchor.sql"),
-    },
+    EXISTING_SESSION_ANCHOR,
     Migration {
         version: 170,
         name: "operator_identity_links",
@@ -1790,11 +1840,57 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         name: "operator_browser_sessions",
         sql: include_str!("../../../migrations/common/0171_operator_browser_sessions.sql"),
     },
+    Migration {
+        version: 172,
+        name: "operator_human_grants",
+        sql: include_str!("../../../migrations/common/0172_operator_human_grants.sql"),
+    },
+    Migration {
+        version: 173,
+        name: "request locator window index",
+        sql: include_str!("../../../migrations/common/0173_request_locator_window.sql"),
+    },
+    Migration {
+        version: 174,
+        name: "deferred request event receipts",
+        sql: concat!(
+            include_str!("../../../migrations/common/0174_deferred_request_events.sql"),
+            include_str!("../../../migrations/postgres/0174_deferred_request_events_guard.sql"),
+        ),
+    },
+    Migration {
+        version: 175,
+        name: "deferred archive event receipts",
+        sql: concat!(
+            include_str!("../../../migrations/common/0175_deferred_archive_events.sql"),
+            include_str!("../../../migrations/postgres/0175_deferred_archive_events_guard.sql"),
+        ),
+    },
+    HISTORICAL_STAGING_RETIREMENT,
 ];
+
+pub(super) use online174::{
+    verify as validate_deferred_event_capability,
+    verify_sqlite as validate_sqlite_deferred_event_capability,
+};
+
+pub(super) use online175::{
+    verify as validate_archive_event_capability,
+    verify_sqlite as validate_sqlite_archive_event_capability,
+};
+
+pub(super) async fn validate_locator_window_capability(
+    connection: &mut AnyConnection,
+) -> Result<(), sqlx::Error> {
+    online173::verify(connection).await
+}
 
 pub(super) async fn validate_started_capability(
     connection: &mut AnyConnection,
 ) -> Result<(), sqlx::Error> {
+    if started_duty::verified(connection).await? {
+        return Ok(());
+    }
     online164::verify(connection).await
 }
 
@@ -1819,7 +1915,7 @@ impl Database {
             )
             .await?;
             snapshot.commit().await?;
-            if report.is_some_and(|r| r.track == super::capability::SchemaTrack::Legacy163) {
+            if report.is_some_and(|r| r.track.linear_generation() == 163) {
                 return Ok(DatabaseSchemaStatus {
                     required_version: 163,
                     latest_applied_version: Some(163),
@@ -1844,8 +1940,11 @@ impl Database {
             sqlx::query_scalar::<_, i64>("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&mut *connection)
                 .await?;
+        let replacement = matches!(self.backend, DatabaseBackend::PostgreSql)
+            && started_duty::verified(connection).await?;
         let missing_migration_count = migrations
             .iter()
+            .filter(|migration| !(replacement && migration.version == 164))
             .filter(|migration| applied_versions.binary_search(&migration.version).is_err())
             .count();
         Ok(DatabaseSchemaStatus {
@@ -1856,15 +1955,80 @@ impl Database {
     }
 
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
+        self.migrate_with_started_column_wait(false).await
+    }
+
+    /// Compatibility entry for the former bounded-column migration option.
+    /// PostgreSQL now installs the forward duty catalog without parent DDL;
+    /// the legacy flag never reintroduces the partition-index prerequisite.
+    pub async fn migrate_with_started_column_wait(
+        &self,
+        _wait_for_parent: bool,
+    ) -> Result<(), sqlx::Error> {
         let mut connection = self.pool.acquire().await?;
-        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+        let initial_identity_ledger = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             connection.close_on_drop();
-            sqlx::query("SELECT pg_advisory_lock(734627102948311)")
-                .execute(&mut *connection)
-                .await?;
+            // A blocking advisory-lock query keeps its statement snapshot alive.
+            // A concurrent index built by the lock holder can wait for that
+            // snapshot, so finish each unsuccessful autocommit query before
+            // waiting on the client. Keep this same session through migration.
+            let mut lock_backoff = std::time::Duration::from_millis(1);
+            while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(734627102948311)")
+                .fetch_one(&mut *connection)
+                .await?
+            {
+                #[cfg(test)]
+                let _ = MIGRATION_LOCK_WAIT_ATTEMPTS.try_with(|attempts| {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                });
+                tokio::time::sleep(lock_backoff).await;
+                lock_backoff = (lock_backoff * 2).min(std::time::Duration::from_millis(100));
+            }
+            // Reject an unknown old branch before even committed online DDL.
+            // The same session lock remains held through prepare and commit.
+            let mut inspection = connection.begin().await?;
+            let rows =
+                operator_identity_convergence::read_ledger(&mut inspection, self.backend).await?;
+            let identity = match rows.iter().find(|(version, _)| *version == 169) {
+                Some((_, name)) if name == "operator_identity_links" => Some(
+                    operator_identity_convergence::inspect_locked(
+                        &mut inspection,
+                        self.backend,
+                        POSTGRES_MIGRATIONS,
+                    )
+                    .await?,
+                ),
+                Some((_, name))
+                    if POSTGRES_MIGRATIONS
+                        .iter()
+                        .any(|migration| migration.version == 169 && migration.name == name) =>
+                {
+                    None
+                }
+                Some(_) => {
+                    return Err(sqlx::Error::Protocol(
+                        "unrecognized migration 169 identity".into(),
+                    ));
+                }
+                None => None,
+            };
+            if identity.is_none() {
+                operator_identity170::inspect(&mut inspection, POSTGRES_MIGRATIONS).await?;
+            }
+            inspection.rollback().await?;
             online147::prepare(&mut connection).await?;
-            online164::prepare(&mut connection).await?;
-        }
+            // The forward catalog has no partition-wide pending index. Install
+            // and authenticate its own receipt, under the same migration lock.
+            let mut replacement = connection.begin().await?;
+            started_duty::install(&mut replacement).await?;
+            replacement.commit().await?;
+            online173::prepare(&mut connection).await?;
+            online174::prepare(&mut connection).await?;
+            online175::prepare(&mut connection).await?;
+            identity
+        } else {
+            None
+        };
         let mut transaction = connection.begin().await?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             sqlx::query("SELECT pg_advisory_xact_lock(734627102948311)")
@@ -1880,6 +2044,45 @@ impl Database {
             DatabaseBackend::PostgreSql => POSTGRES_MIGRATIONS,
             DatabaseBackend::Sqlite => SQLITE_MIGRATIONS,
         };
+        if let Some(initial_identity) = initial_identity_ledger {
+            let identity = operator_identity_convergence::inspect_locked(
+                &mut transaction,
+                self.backend,
+                migrations,
+            )
+            .await?;
+            if identity != initial_identity {
+                return Err(sqlx::Error::Protocol(
+                    "operator identity ledger changed during online migration preparation".into(),
+                ));
+            }
+            if identity == operator_identity_convergence::IdentityLedger::LegacyIdentity169 {
+                operator_identity_convergence::preserve_legacy_receipt(
+                    &mut transaction,
+                    self.backend,
+                )
+                .await?;
+                // Preserve the old tuple in its audit relation before freeing
+                // 169 for the actual canonical DDL. Both receipts and all
+                // missing 164..169 operations commit or roll back together.
+                let removed = sqlx::query(
+                    "DELETE FROM schema_migrations WHERE version=169 AND name='operator_identity_links' AND applied_at=(SELECT source_applied_at FROM operator_identity_convergence_receipts WHERE source_version=169 AND source_name='operator_identity_links')",
+                )
+                .execute(&mut *transaction)
+                .await?;
+                if removed.rows_affected() != 1 {
+                    return Err(sqlx::Error::Protocol(
+                        "released operator identity receipt changed during convergence".into(),
+                    ));
+                }
+            }
+        }
+        if matches!(self.backend, DatabaseBackend::PostgreSql) && initial_identity_ledger.is_none()
+        {
+            // Hold the validated registered170 catalog through successor DDL,
+            // not only during the earlier read-only online-preparation preflight.
+            operator_identity170::inspect(&mut transaction, migrations).await?;
+        }
         apply_migration_range(&mut transaction, migrations, i64::MIN, 1).await?;
         // The legacy `*` policy is a snapshot of routes that existed at the
         // upgrade boundary, not a standing grant for routes created later.
@@ -1952,8 +2155,27 @@ impl Database {
         }
         apply_migration_range(&mut transaction, migrations, 44, 109).await?;
         apply_migration_range(&mut transaction, migrations, 110, i64::MAX).await?;
+        self.upgrade_generation_receipt_capture(&mut transaction)
+            .await
+            .map_err(|error| match error {
+                crate::request_history::HistoryError::Sql(error) => error,
+                other => sqlx::Error::Protocol(other.to_string()),
+            })?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             maintain_postgres_partitions(&mut transaction).await?;
+            if initial_identity_ledger.is_some() {
+                let identity = operator_identity_convergence::inspect_locked(
+                    &mut transaction,
+                    self.backend,
+                    migrations,
+                )
+                .await?;
+                if identity != operator_identity_convergence::IdentityLedger::Canonical {
+                    return Err(sqlx::Error::Protocol(
+                        "migration did not establish the canonical identity ledger".into(),
+                    ));
+                }
+            }
         }
         transaction.commit().await?;
         if matches!(self.backend, DatabaseBackend::Sqlite) {
@@ -1966,7 +2188,12 @@ impl Database {
                 ));
             }
         } else {
-            self.install_schema_track(super::capability::SchemaTrack::Linear171)?;
+            online173::verify(&mut connection).await?;
+            online174::verify(&mut connection).await?;
+            online175::verify(&mut connection).await?;
+            self.install_schema_track(super::capability::SchemaTrack::StartedDuty {
+                generation: 176,
+            })?;
         }
         Ok(())
     }
@@ -2074,6 +2301,14 @@ pub(super) async fn apply_migration_range(
         if applied {
             continue;
         }
+        if migration.version == 164
+            && transaction.as_mut().backend_name() == "PostgreSQL"
+            && started_duty::verified(&mut *transaction).await?
+        {
+            // Explicitly bypass the generic ledger INSERT below. The original
+            // 164 SQL has not run, so its historical receipt must remain absent.
+            continue;
+        }
         if migration.version == 143 && transaction.as_mut().backend_name() == "PostgreSQL" {
             if last >= 146 && migrations.iter().any(|pending| pending.version == 146) {
                 sqlx::query(
@@ -2094,6 +2329,23 @@ pub(super) async fn apply_migration_range(
             online147::apply(&mut *transaction, migration.sql).await
         } else if migration.version == 164 && transaction.as_mut().backend_name() == "PostgreSQL" {
             online164::apply(&mut *transaction, migration.sql).await
+        } else if migration.version == 165 && transaction.as_mut().backend_name() == "PostgreSQL" {
+            online165::apply(transaction, migration.sql).await
+        } else if migration.version == 170 && transaction.as_mut().backend_name() == "PostgreSQL" {
+            if operator_identity170::adopt(transaction, migrations).await? {
+                Ok(())
+            } else {
+                sqlx::raw_sql(migration.sql)
+                    .execute(&mut **transaction)
+                    .await
+                    .map(|_| ())
+            }
+        } else if migration.version == 173 && transaction.as_mut().backend_name() == "PostgreSQL" {
+            online173::apply(&mut *transaction, migration.sql).await
+        } else if migration.version == 174 && transaction.as_mut().backend_name() == "PostgreSQL" {
+            online174::apply(&mut *transaction, migration.sql).await
+        } else if migration.version == 175 && transaction.as_mut().backend_name() == "PostgreSQL" {
+            online175::apply(&mut *transaction, migration.sql).await
         } else {
             sqlx::raw_sql(migration.sql)
                 .execute(&mut **transaction)
@@ -2262,11 +2514,206 @@ fn is_default_partition_overlap(error: &sqlx::Error) -> bool {
 }
 
 #[cfg(test)]
+async fn remove_post172_fixture_schema(database: &Database) {
+    // Restore the real pre173 catalog before replaying its ledger in isolated fixtures.
+    sqlx::query("ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let archive_guard = if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        "DROP TRIGGER request_locator_archive_event_delete_guard ON request_record_locators; DROP FUNCTION guard_request_locator_archive_event();"
+    } else {
+        "DROP TRIGGER request_locator_archive_event_delete_guard;"
+    };
+    sqlx::raw_sql(archive_guard)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP INDEX request_record_locators_archive_event_pending_idx")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE request_record_locators DROP COLUMN archive_event_envelope_json")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let guard = if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        "DROP TRIGGER request_locator_finished_event_delete_guard ON request_record_locators; DROP FUNCTION guard_request_locator_finished_event();"
+    } else {
+        "DROP TRIGGER request_locator_finished_event_delete_guard;"
+    };
+    sqlx::raw_sql(guard).execute(&database.pool).await.unwrap();
+    for statement in [
+        "DROP INDEX proxy_operational_terminals_finished_pending_idx",
+        "DROP INDEX request_record_locators_finished_pending_idx",
+        "DROP INDEX generation_jobs_request_event_pending_idx",
+        "ALTER TABLE proxy_operational_terminals DROP COLUMN finished_event_envelope_json",
+        "ALTER TABLE proxy_operational_terminals DROP COLUMN finished_event_pending",
+        "ALTER TABLE request_record_locators DROP COLUMN finished_event_envelope_json",
+        "ALTER TABLE generation_jobs DROP COLUMN request_event_envelope_json",
+        "DROP INDEX request_record_locators_created_tenant_id_idx",
+    ] {
+        sqlx::query(statement)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+async fn remove_post153_fixture_schema(database: &Database) {
+    remove_post172_fixture_schema(database).await;
+    // These isolated fixtures replay migrations after deleting their ledger.
+    // Remove later schema in dependency order, preserving real migration DDL.
+    for table in [
+        "operator_human_grants",
+        "operator_browser_sessions",
+        "operator_identity_links",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DROP TABLE existing_session_archive_anchors")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let import_guards: &[&'static str] = if matches!(database.backend, DatabaseBackend::PostgreSql)
+    {
+        &[
+            "DROP TRIGGER request_locator_exact_import_guard ON request_record_locators",
+            "DROP TRIGGER unlinked_exact_import_insert_guard ON session_archive_unlinked_requests",
+            "DROP TRIGGER unlinked_exact_import_update_guard ON session_archive_unlinked_requests",
+            "DROP FUNCTION guard_native_exact_import_identity()",
+            "DROP FUNCTION guard_unlinked_exact_import_identity()",
+        ]
+    } else {
+        &[
+            "DROP TRIGGER request_locator_exact_import_guard",
+            "DROP TRIGGER unlinked_exact_import_insert_guard",
+            "DROP TRIGGER unlinked_exact_import_update_guard",
+        ]
+    };
+    for &statement in import_guards {
+        sqlx::query(statement)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
+    let started_schema: &[&'static str] = if matches!(database.backend, DatabaseBackend::PostgreSql)
+    {
+        &[
+            "DROP TABLE request_started_event_duties",
+            "DROP TABLE request_started_duty_scan",
+            "DROP TABLE request_started_duty_receipt",
+        ]
+    } else {
+        &[
+            "DROP INDEX request_records_started_pending",
+            "ALTER TABLE request_records DROP COLUMN started_event_pending",
+        ]
+    };
+    for &statement in started_schema {
+        sqlx::query(statement)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
+    for statement in [
+        "DROP TABLE exact_import_receipts",
+        "DROP TABLE request_identity_claims",
+        "DROP INDEX session_routing_terminals_key_pair_idx",
+        "ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session",
+        "ALTER TABLE session_routing_terminals DROP COLUMN key_pair_signal",
+        "ALTER TABLE session_routing_terminals DROP COLUMN key_credential_generation",
+        "ALTER TABLE session_routing_terminals DROP COLUMN upstream_credential_generation",
+        "ALTER TABLE session_routing_terminals DROP COLUMN upstream_transport_revision",
+        "ALTER TABLE session_routing_terminals DROP COLUMN upstream_model",
+        "ALTER TABLE session_routing_terminals DROP COLUMN key_endpoint",
+        "DROP TABLE upstream_oauth_rejected_generations",
+        "DROP TABLE request_history_activation",
+        "DROP TABLE request_history_baseline_chunks",
+        "DROP TABLE request_history_baseline_runs",
+        "DROP INDEX request_records_orphan_settled_candidates",
+        "ALTER TABLE upstream_supplier_availability DROP COLUMN capacity_scope",
+        "ALTER TABLE upstream_quota_observations DROP COLUMN observed_at",
+        "ALTER TABLE upstream_quota_observations DROP COLUMN started_at",
+        "ALTER TABLE request_history_backfill DROP COLUMN after_created_at",
+        "ALTER TABLE request_history_backfill DROP COLUMN legacy_after_id",
+        "DROP TABLE request_history_delivery_control",
+        "DROP TABLE request_history_identities",
+        "DROP TABLE request_history_immutable_outbox",
+        "ALTER TABLE archive_staging_attempts DROP COLUMN backend_identity",
+        "DROP TABLE group_allocation_history_hours",
+        "DROP TABLE group_allocation_history_contributions",
+        "DROP TABLE group_allocation_history_receipts",
+        "DROP TABLE group_allocation_history_state",
+    ] {
+        sqlx::query(statement)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
 mod proxy_group_tests;
 
 #[cfg(test)]
 mod tests {
     use super::{Database, Migration, apply_migration_range};
+
+    // Used only after the migration-smoke CLI failed. This opens its own empty
+    // synthetic catalog, never the caller's configured database or user rows.
+    #[tokio::test]
+    #[ignore = "migration-smoke failure report"]
+    async fn sqlite_empty_catalog_migration_failure_report() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory
+                .path()
+                .join("migration-failure-report.db")
+                .display()
+        );
+        let database = Database::connect_for_migration(&url, 8).await.unwrap();
+        let result = database.migrate().await;
+        if let Err(error) = &result {
+            match error {
+                sqlx::Error::Database(error) => {
+                    let code = error.code();
+                    let code = code
+                        .as_deref()
+                        .filter(|value| {
+                            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                        .unwrap_or("unknown");
+                    let reason = match error.message() {
+                        message if message.contains("duplicate column name") => "duplicate_column",
+                        message if message.contains("already exists") => "object_already_exists",
+                        message if message.contains("no such column") => "missing_column",
+                        message if message.contains("no such table") => "missing_table",
+                        message if message.contains("syntax error") => "syntax_error",
+                        message if message.contains("constraint failed") => "constraint_failed",
+                        _ => "unclassified",
+                    };
+                    eprintln!(
+                        "sqlite_empty_catalog_migration type=database code={code} reason={reason}"
+                    );
+                }
+                sqlx::Error::Protocol(_) => {
+                    eprintln!("sqlite_empty_catalog_migration type=protocol code=none");
+                }
+                _ => eprintln!("sqlite_empty_catalog_migration type=other code=none"),
+            }
+        }
+        database.close().await;
+        assert!(
+            result.is_ok(),
+            "empty SQLite catalog migration failed; see safe report"
+        );
+    }
 
     #[tokio::test]
     async fn raw_sql_migrations_accept_semicolons_in_comments_and_literals() {

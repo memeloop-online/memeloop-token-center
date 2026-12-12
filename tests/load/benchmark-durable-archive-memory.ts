@@ -12,13 +12,13 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { apiRequest, MIB, processMemory, seed } from "./benchmark-memory.ts";
+import { apiRequest, MIB, nativeAllocatorEnvironment, processMemory, seed } from "./benchmark-memory.ts";
+export { nativeAllocatorEnvironment, NATIVE_MMAP_THRESHOLD_BYTES } from "./benchmark-memory.ts";
 
 // This gate measures an independent process, not a cgroup. Keep 64MiB of
 // explicit pod/runtime headroom within the declared 512MiB deployment budget.
 const LIMIT_MIB = 448;
 const CHUNK = 64 * 1024;
-export const NATIVE_MMAP_THRESHOLD_BYTES = 64 * 1024;
 type Result = { status: number; bytes: number; sha256: string; requestId?: string; retryAfter?: string; transportClosed?: boolean };
 type Plan = { prefix: Buffer; fillBytes: number; suffix: Buffer; bytes: number; path?: string };
 type PendingReceipt = {
@@ -156,10 +156,6 @@ function pendingReceipt(directory: string, receiptId: string): PendingReceipt | 
     }
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   return undefined;
-}
-
-export function nativeAllocatorEnvironment(): NodeJS.ProcessEnv {
-  return { GLIBC_TUNABLES: `glibc.malloc.mmap_threshold=${NATIVE_MMAP_THRESHOLD_BYTES}` };
 }
 
 export function responsesInputPlan(bytes: number): Plan {
@@ -530,7 +526,9 @@ export async function run(binary: string, output: string): Promise<boolean> {
     report.idle_allocator_bytes = allocatorEvidence(idleMetrics.body.toString("utf8"));
     report.idle_native_allocator_bytes = nativeAllocatorEvidence(idleMetrics.body.toString("utf8"));
 
-    const drain = async (unknownRequestId?: string, previousSemantics?: Record<string, unknown>, archiveGapBaseline?: ArchiveGapBaseline): Promise<Record<string, unknown>> => {
+    let archiveDrainDeadline = 0;
+    const drain = async (unknownRequestId?: string, previousSemantics?: Record<string, unknown>, archiveGapBaseline?: ArchiveGapBaseline, expiresAt?: number): Promise<Record<string, unknown>> => {
+      archiveDrainDeadline = expiresAt ?? performance.now() + 30_000;
       const reader = new DatabaseSync(database, { readOnly: true });
       reader.exec("PRAGMA busy_timeout = 1000");
       const recordArchiveEvidence = (): void => {
@@ -682,7 +680,7 @@ export async function run(binary: string, output: string): Promise<boolean> {
             }
             await delay(100);
           }
-        })(), 30_000, "archive drain");
+        })(), Math.max(1, archiveDrainDeadline - performance.now()), "archive drain");
       } catch (error) {
         recordArchiveEvidence();
         throw error;
@@ -692,8 +690,60 @@ export async function run(binary: string, output: string): Promise<boolean> {
       assert(result.requestId, "complete original verification requires the delivered request id");
       const reader = new DatabaseSync(database, { readOnly: true });
       try {
-        const row = reader.prepare("SELECT tenant_id, request_object, response_object, (SELECT COUNT(*) FROM ledger_entries WHERE source = r.reservation_id AND kind = 'usage') AS usage_entries FROM request_records r WHERE id = ?").get(result.requestId);
-        const evidence: Record<string, any> = { request_id: result.requestId, usage_entries: row?.usage_entries, sides: [] };
+        const expiresAt = archiveDrainDeadline;
+        const snapshot = reader.prepare(`SELECT r.tenant_id, r.request_object, r.response_object,
+          (SELECT COUNT(*) FROM ledger_entries WHERE source = r.reservation_id AND kind = 'usage') AS usage_entries,
+          s.body_byte_count, s.body_blake3, a.backend_identity, a.attempt_id AS source_attempt_id
+          FROM request_records r LEFT JOIN request_archive_spools s
+            ON s.request_id = r.id AND s.tenant_id = r.tenant_id AND s.reservation_id = r.reservation_id
+              AND s.state = 'bound' AND s.bound_locator = r.request_object
+          LEFT JOIN archive_staging_attempts a ON a.attempt_id = r.id
+            AND a.owner_kind = 'proxy_request' AND a.owner_id = r.id AND a.purpose = 'request'
+            AND a.writer_owner = 'gateway-source' AND a.writer_token = r.id
+            AND a.state IN ('cleanup_pending', 'cleaned')
+            AND a.lease_owner IS NULL AND a.lease_token IS NULL AND a.lease_expires_at IS NULL
+            AND a.intent_digest = s.body_blake3
+          WHERE r.id = ?`);
+        let row: Record<string, any> | undefined;
+        let pending: string[] = [];
+        while (true) {
+          reader.exec(`PRAGMA busy_timeout = ${Math.max(1, Math.min(1000, Math.floor(expiresAt - performance.now())))}`);
+          row = snapshot.get(result.requestId);
+          pending = [];
+          if (!row) pending.push("request_record_missing");
+          else {
+            if (row.usage_entries !== 1) pending.push("usage_entries_not_one");
+            for (const side of ["request", "response"] as const) {
+              const root = join(archive, "tenants", String(row.tenant_id), "raw", "v1", result.requestId, `${side}.json`);
+              if (!existsSync(root)) { pending.push(`${side}_root_missing`); continue; }
+              if (existsSync(`${root}.failed`)) { pending.push(`${side}_failure_marker`); continue; }
+              if (statSync(root).size > 4096) { pending.push(`${side}_root_oversize`); continue; }
+              const reference = JSON.parse(readFileSync(root, "utf8"));
+              const plan = side === "request" ? requestPlan : responsePlan;
+              if (reference.size_bytes !== plan.bytes || typeof reference.blake3_digest !== "string" || !/^[a-f0-9]{64}$/.test(reference.blake3_digest)) {
+                pending.push(`${side}_root_identity_invalid`); continue;
+              }
+              const sourceKey = `staging/proxy/${result.requestId}/request/${result.requestId}/body.json`;
+              const sourceLocator = row.backend_identity === null ? sourceKey
+                : typeof row.backend_identity === "string" ? `stores/staging/${row.backend_identity}/${sourceKey}` : undefined;
+              if (reference.object_locator !== row[`${side}_object`]) {
+                if (side !== "request") pending.push("response_sql_locator_mismatch");
+                else {
+                  if (row.source_attempt_id !== result.requestId) pending.push("source_attempt_missing");
+                  if (sourceLocator !== row.request_object) pending.push("source_locator_mismatch");
+                  if (row.body_byte_count !== plan.bytes) pending.push("source_length_mismatch");
+                  if (row.body_blake3 !== reference.blake3_digest) pending.push("source_digest_mismatch");
+                }
+              }
+            }
+          }
+          report.phases.at(-1).archive_originals_pending = { sampled_at: new Date().toISOString(), predicates: pending };
+          if (pending.length === 0) break;
+          if (performance.now() >= expiresAt) break; // Keep the original per-side HTTP/hash diagnostics below.
+          await delay(Math.min(100, Math.max(1, expiresAt - performance.now())));
+        }
+        assert(row, "complete original snapshot must exist");
+        const evidence: Record<string, any> = { request_id: result.requestId, usage_entries: row.usage_entries, sides: [] };
         report.phases.at(-1).archive_originals = evidence;
         assert(row && row.usage_entries === 1, "chunked reference request must settle exactly once");
         const failures: string[] = [];
@@ -712,16 +762,7 @@ export async function run(binary: string, output: string): Promise<boolean> {
             if (sideEvidence.sql_binding !== "exact_cas" && side === "request") {
               // The completed spool receipt binds the SQL source to this exact
               // request. The public read below independently verifies root content.
-              const receipt = reader.prepare(`SELECT s.body_byte_count, s.body_blake3, a.backend_identity
-                FROM request_records r JOIN request_archive_spools s
-                  ON s.request_id = r.id AND s.tenant_id = r.tenant_id AND s.reservation_id = r.reservation_id
-                JOIN archive_staging_attempts a ON a.attempt_id = r.id
-                  AND a.owner_kind = 'proxy_request' AND a.owner_id = r.id AND a.purpose = 'request'
-                  AND a.writer_owner = 'gateway-source' AND a.writer_token = r.id
-                  AND a.state IN ('cleanup_pending', 'cleaned')
-                  AND a.lease_owner IS NULL AND a.lease_token IS NULL AND a.lease_expires_at IS NULL
-                WHERE r.id = ? AND s.state = 'bound' AND s.bound_locator = r.request_object
-                  AND a.intent_digest = s.body_blake3`).get(result.requestId);
+              const receipt = row.source_attempt_id === result.requestId ? row : undefined;
               const sourceKey = `staging/proxy/${result.requestId}/request/${result.requestId}/body.json`;
               const sourceLocator = receipt?.backend_identity === null ? sourceKey
                 : typeof receipt?.backend_identity === "string" ? `stores/staging/${receipt.backend_identity}/${sourceKey}` : undefined;
@@ -741,9 +782,9 @@ export async function run(binary: string, output: string): Promise<boolean> {
             failures.push(String(error));
           }
         }
-        assert(failures.length === 0, failures.join("; "));
+        assert(failures.length === 0 && pending.length === 0, [...pending, ...failures].join("; "));
       } finally { reader.close(); }
-      const completed = await drain();
+      const completed = await drain(undefined, undefined, undefined, archiveDrainDeadline);
       assert(completed.successful_request_archive_gaps === 0 && completed.successful_response_archive_gaps === 0, "reference workload must retain both originals without an archive gap");
     };
     const phase = async (name: string, operation: () => Promise<unknown>, expectUnknown = false): Promise<void> => {

@@ -280,11 +280,14 @@ pub(super) fn user_content(content: Option<&Value>) -> Result<Value, AppError> {
     let parts = parts
         .iter()
         .map(|part| match part.get("type").and_then(Value::as_str) {
-            Some("text") => part
-                .get("text")
-                .and_then(Value::as_str)
-                .map(|text| json!({"type": "input_text", "text": text}))
-                .ok_or_else(|| invalid("text content part requires text")),
+            Some("text") => {
+                if !part["text"].is_string() {
+                    return Err(invalid("text content part requires text"));
+                }
+                let mut result = part.clone();
+                result["type"] = json!("input_text");
+                Ok(result)
+            }
             Some("image_url") => {
                 let image = part
                     .get("image_url")
@@ -292,14 +295,16 @@ pub(super) fn user_content(content: Option<&Value>) -> Result<Value, AppError> {
                     .ok_or_else(|| invalid("image_url content part requires an object"))?;
                 let url = required_string(image, "url")?;
                 let detail = non_null(image, "detail").cloned().unwrap_or(json!("auto"));
-                if !matches!(detail.as_str(), Some("auto" | "low" | "high" | "original")) {
-                    return Err(invalid("image_url.detail is unsupported"));
-                }
-                Ok(json!({"type": "input_image", "image_url": url, "detail": detail}))
+                let mut result = part.clone();
+                result["type"] = json!("input_image");
+                result["image_url"] = json!(url);
+                result["detail"] = detail;
+                Ok(result)
             }
-            _ => Err(invalid(
-                "user content part type cannot be represented on this route",
-            )),
+            // Native parts, including input_audio, are already Responses-shaped.
+            // The common audio adapter handles the nested public SDK variant.
+            Some(_) => Ok(part.clone()),
+            None => Err(invalid("user content part requires a type")),
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Value::Array(parts))

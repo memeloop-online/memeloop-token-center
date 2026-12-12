@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { I18nProvider } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system';
 import { Operator } from '../../src/operator/Operator';
+import { AppBootstrap } from '../../src/app/AppBootstrap';
 import type { OperatorMonitoringSnapshot, OperatorUsageAnalysis, OperatorUsageAnalysisTrends, RequestDetail, RequestView, UsageAnalysisMetrics } from '../../src/types';
 import type { OperatorRouteKey } from '../../src/operator/scope/operatorRoutes';
 import '../../src/styles.css';
@@ -106,6 +107,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const source = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const url = new URL(source, location.origin);
   if (new Headers(init?.headers).has('Authorization')) throw new Error('Operator fixture received an authorization header');
+  if (url.pathname === '/ui-assets/operator-login-mode') return Response.json({ unified: true, operator_origin: location.origin });
   if (url.pathname === '/operator/auth/session') return Response.json({ session_epoch: currentSessionEpoch() });
   if (url.pathname === '/operator/auth/logout' && init?.method === 'POST') return new Response(null, { status: 204 });
   const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
@@ -217,4 +219,4 @@ function Fixture() {
 }
 
 localStorage.setItem('mtc.operator.service-credential.v1', credential);
-createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><Fixture /></MtcFluentProvider></I18nProvider>);
+createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><AppBootstrap><Fixture /></AppBootstrap></MtcFluentProvider></I18nProvider>);

@@ -68,6 +68,53 @@ pub struct FinishGenerationJobInput<'a> {
 }
 
 impl Database {
+    async fn publish_or_defer_generation_event(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        job_id: Uuid,
+        prepared: Option<crate::db::history_immutable_outbox::PreparedEventCapture>,
+        now: i64,
+    ) -> Result<u64, AppError> {
+        use crate::db::history_immutable_outbox::{FrozenGenerationEvents, PreparedEventCapture};
+        let Some(prepared) = prepared else {
+            return Ok(0);
+        };
+        if !self.should_defer_terminal_events() {
+            let pending: i64 = if self.can_drain_deferred_terminal_events() {
+                sqlx::query_scalar("SELECT CAST(COUNT(*) AS BIGINT) FROM generation_jobs WHERE id=$1 AND request_event_envelope_json IS NOT NULL")
+                    .bind(job_id.to_string()).fetch_one(&mut **tx).await?
+            } else {
+                0
+            };
+            if pending == 0 {
+                return PreparedEventCapture::publish(tx, Some(prepared), now).await;
+            }
+        }
+        // The caller has just inserted or changed this job in the same
+        // transaction. The consumer takes the same row before reading the batch.
+        let id = job_id.to_string();
+        let row = sqlx::query("SELECT tenant_id, key_id, request_event_envelope_json FROM generation_jobs WHERE id=$1")
+            .bind(&id).fetch_one(&mut **tx).await?;
+        let tenant: String = row.try_get("tenant_id")?;
+        let key: String = row.try_get("key_id")?;
+        let previous: Option<String> = row.try_get("request_event_envelope_json")?;
+        let envelope =
+            FrozenGenerationEvents::append(tx, previous.as_deref(), prepared, (&tenant, &key, &id))
+                .await?;
+        let written =
+            sqlx::query("UPDATE generation_jobs SET request_event_envelope_json=$1 WHERE id=$2")
+                .bind(envelope)
+                .bind(&id)
+                .execute(&mut **tx)
+                .await?;
+        if written.rows_affected() != 1 {
+            return Err(AppError::storage("history_generation_event_enqueue"));
+        }
+        Ok(1)
+    }
+}
+
+impl Database {
     pub async fn create_generation_job(
         &self,
         input: CreateGenerationJobInput,
@@ -311,12 +358,8 @@ impl Database {
             ),
             None => None,
         };
-        crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-            &mut transaction,
-            prepared,
-            now,
-        )
-        .await?;
+        self.publish_or_defer_generation_event(&mut transaction, input.job_id, prepared, now)
+            .await?;
 
         transaction.commit().await?;
         Ok(CreateGenerationJobResult::Created(GenerationJobView {
@@ -616,12 +659,8 @@ impl Database {
             ArchiveStagingPurpose::Request,
         )
         .await?;
-        crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-            &mut transaction,
-            prepared,
-            now,
-        )
-        .await?;
+        self.publish_or_defer_generation_event(&mut transaction, job_id, prepared, now)
+            .await?;
         transaction.commit().await?;
         self.generation_job(key_id, job_id).await
     }
@@ -663,17 +702,13 @@ impl Database {
                     ArchiveStagingPurpose::Request,
                 )
                 .await?;
-                prepared_events.push(prepared);
+                prepared_events.push((job_id, prepared));
                 expired += 1;
             }
         }
-        for prepared in prepared_events {
-            crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-                &mut transaction,
-                Some(prepared),
-                now,
-            )
-            .await?;
+        for (job_id, prepared) in prepared_events {
+            self.publish_or_defer_generation_event(&mut transaction, job_id, Some(prepared), now)
+                .await?;
         }
         transaction.commit().await?;
         Ok(expired)
@@ -765,12 +800,8 @@ impl Database {
             ),
             None => None,
         };
-        crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-            &mut transaction,
-            prepared,
-            now,
-        )
-        .await?;
+        self.publish_or_defer_generation_event(&mut transaction, input.job_id, prepared, now)
+            .await?;
 
         transaction.commit().await?;
         Ok(CreateGenerationJobResult::Created(GenerationJobView {
@@ -1071,12 +1102,8 @@ impl Database {
             ),
             None => None,
         };
-        crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-            &mut transaction,
-            prepared,
-            now,
-        )
-        .await?;
+        self.publish_or_defer_generation_event(&mut transaction, job_id, prepared, now)
+            .await?;
 
         transaction.commit().await?;
         self.generation_job(key_id, job_id).await
@@ -1624,10 +1651,12 @@ async fn fail_preparing_generation_in_transaction(
             "generation request archive owner changed during failure settlement".into(),
         ));
     }
-    publish_generation_terminal_effects(tx, &job_id.to_string(), now).await?;
+    let request_id = job_id.to_string();
+    publish_generation_terminal_effects(tx, &request_id, now).await?;
+    super::super::history_immutable_outbox::capture_generation_in_transaction(tx, &request_id)
+        .await?;
     let tenant_id: String = row.try_get("tenant_id")?;
     let key_id = key_id.to_string();
-    let request_id = job_id.to_string();
     let draft_cursor = crate::db::RequestEventCursor {
         event_id: Uuid::nil().to_string(),
         event_at: now,

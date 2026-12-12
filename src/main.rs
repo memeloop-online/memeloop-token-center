@@ -66,7 +66,28 @@ enum Command {
         #[command(subcommand)]
         command: TerminalProjectionCommand,
     },
-    Migrate,
+    Migrate {
+        /// Compatibility flag; forward started duties require no parent-column DDL.
+        #[arg(long, default_value_t = false)]
+        wait_for_started_column: bool,
+        /// Confirm every legacy started-event producer and publisher has stopped;
+        /// request the bounded final marker sweep, then remain thin-table-only.
+        #[arg(long, default_value_t = false)]
+        retire_legacy_started_publishers: bool,
+    },
+    /// Recover one reviewed pending session body through the normal projector.
+    RecoverSessionBody {
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long)]
+        manifest_sha256: String,
+        /// Continue verified retirement for this one old staging attempt.
+        #[arg(long)]
+        retire_staging_attempt: Option<uuid::Uuid>,
+        /// Verify body readback and deliver this exact native history head before retirement.
+        #[arg(long, conflicts_with = "retire_staging_attempt")]
+        deliver_history: bool,
+    },
     /// Bind one pre-verified archive to an existing observation in this database.
     ActivateExistingSessionArchive {
         #[arg(long)]
@@ -163,8 +184,97 @@ enum TerminalProjectionCommand {
     },
 }
 
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if matches!(
+        &cli.command,
+        Command::Serve {
+            role: RuntimeRole::Gateway,
+            ..
+        }
+    ) {
+        apply_gateway_glibc_default();
+    }
+    run_main(cli)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn apply_gateway_glibc_default() {
+    use std::{env, os::unix::process::CommandExt, process};
+
+    const REEXEC_PID: &str = "_MTC_GATEWAY_ALLOCATOR_REEXEC_PID";
+    let pid = process::id().to_string();
+    let Some(tunables) = gateway_glibc_tunables(
+        env::var_os("GLIBC_TUNABLES").unwrap_or_default(),
+        env::var_os("MALLOC_ARENA_MAX").is_some(),
+        env::var_os(REEXEC_PID).as_deref() == Some(std::ffi::OsStr::new(&pid)),
+    ) else {
+        return;
+    };
+    let mut argv = env::args_os();
+    let Some(argv0) = argv.next() else { return };
+    let error = process::Command::new("/proc/self/exe")
+        .arg0(argv0)
+        .args(argv)
+        .env("GLIBC_TUNABLES", tunables)
+        .env(REEXEC_PID, pid)
+        .exec();
+    eprintln!("gateway allocator tuning unavailable: {error}");
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn gateway_glibc_tunables(
+    mut tunables: std::ffi::OsString,
+    legacy_arena_override: bool,
+    already_restarted: bool,
+) -> Option<std::ffi::OsString> {
+    const ARENA_MAX: &str = "glibc.malloc.arena_max=";
+    if already_restarted
+        || legacy_arena_override
+        || tunables
+            .as_encoded_bytes()
+            .split(|byte| *byte == b':')
+            .any(|setting| setting.starts_with(ARENA_MAX.as_bytes()))
+    {
+        return None;
+    }
+
+    // glibc reads this before main. Keep the existing mmap threshold and any
+    // other tunables when restarting before Tokio starts.
+    if !tunables.is_empty() {
+        tunables.push(":");
+    }
+    tunables.push(ARENA_MAX);
+    tunables.push("2");
+    Some(tunables)
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[test]
+fn gateway_glibc_default_respects_overrides_and_restarts_only_once() {
+    use std::ffi::OsString;
+
+    for (input, expected) in [
+        ("", "glibc.malloc.arena_max=2"),
+        (
+            "glibc.malloc.mmap_threshold=65536",
+            "glibc.malloc.mmap_threshold=65536:glibc.malloc.arena_max=2",
+        ),
+    ] {
+        assert_eq!(
+            gateway_glibc_tunables(input.into(), false, false),
+            Some(expected.into())
+        );
+    }
+    assert!(gateway_glibc_tunables("glibc.malloc.arena_max=0".into(), false, false).is_none());
+    assert!(gateway_glibc_tunables(OsString::new(), true, false).is_none());
+    // Even if a loader strips GLIBC_TUNABLES, the exec keeps the same PID.
+    assert!(gateway_glibc_tunables(OsString::new(), false, true).is_none());
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run_main(cli: Cli) -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .json()
@@ -178,7 +288,7 @@ async fn main() -> ExitCode {
         "token center build"
     );
 
-    match run().await {
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error_code) => {
             error!(
@@ -190,8 +300,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), &'static str> {
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> Result<(), &'static str> {
     if let Command::ArchiveCache { command } = cli.command {
         return memeloop_token_center::archive::cache_command::run(command)
             .await
@@ -231,6 +340,55 @@ async fn run() -> Result<(), &'static str> {
     let config = Config::from_env().map_err(|_| "configuration_invalid")?;
 
     match cli.command {
+        Command::RecoverSessionBody {
+            manifest,
+            manifest_sha256,
+            retire_staging_attempt,
+            deliver_history,
+        } => {
+            use sha2::{Digest, Sha256};
+            let bytes = std::fs::read(manifest).map_err(|_| "session_body_manifest_unreadable")?;
+            if format!("{:x}", Sha256::digest(&bytes)) != manifest_sha256 {
+                return Err("session_body_manifest_digest_mismatch");
+            }
+            let exact =
+                serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?;
+            let (db, archive) = worker::connect_reviewed_session_archive(&config)
+                .await
+                .map_err(|_| "session_body_recovery_initialization_failed")?;
+            if let Some(attempt) = retire_staging_attempt {
+                let owner = memeloop_token_center::archive_staging::ArchiveStagingLeaseOwner::new(
+                    "reviewed-session-body",
+                )
+                .map_err(|_| "session_body_recovery_initialization_failed")?;
+                let reaper =
+                    memeloop_token_center::archive_reaper::ArchiveReaper::new(db, archive, owner);
+                let status = reaper
+                    .reap_reviewed_staging(&exact, attempt)
+                    .await
+                    .map_err(|_| "session_body_retirement_failed")?;
+                println!("{}", serde_json::json!({"staging_retirement": status}));
+                return Ok(());
+            }
+            if deliver_history {
+                let acknowledged = worker::deliver_exact_secondary_session_history(&db, &exact)
+                    .await
+                    .map_err(|_| "session_body_history_delivery_failed")?;
+                println!(
+                    "{}",
+                    serde_json::json!({"history_acknowledged": acknowledged})
+                );
+                return Ok(());
+            }
+            let (claimed, projected) =
+                worker::recover_exact_secondary_session_body(&db, &archive, &exact)
+                    .await
+                    .map_err(|_| "session_body_recovery_failed")?;
+            println!(
+                "{}",
+                serde_json::json!({ "claimed": claimed, "projected": projected })
+            );
+        }
         Command::ActivateExistingSessionArchive {
             manifest,
             manifest_sha256,
@@ -332,17 +490,79 @@ async fn run() -> Result<(), &'static str> {
         Command::VerifyPluginRuntime => {
             unreachable!("handled before configuration loading")
         }
-        Command::Migrate => {
+        Command::Migrate {
+            wait_for_started_column,
+            retire_legacy_started_publishers,
+        } => {
             let database = Database::connect_for_migration(
                 &config.database_url,
                 config.database_max_connections,
             )
             .await
             .map_err(|_| "database_connect_failed")?;
-            database
-                .migrate()
+            if let Err(error) = database
+                .migrate_with_started_column_wait(wait_for_started_column)
                 .await
-                .map_err(|_| "database_migration_failed")?;
+            {
+                let database_error = match &error {
+                    sqlx::Error::Database(database_error) => Some(database_error.as_ref()),
+                    sqlx::Error::Migrate(migration_error) => {
+                        let mut source = std::error::Error::source(migration_error.as_ref());
+                        let mut database_error = None;
+                        while let Some(cause) = source {
+                            if let Some(error) =
+                                cause.downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                            {
+                                database_error = Some(error as &dyn sqlx::error::DatabaseError);
+                                break;
+                            }
+                            source = cause.source();
+                        }
+                        database_error
+                    }
+                    _ => None,
+                };
+                let postgres_error = match &error {
+                    sqlx::Error::Database(database_error) => {
+                        database_error.try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                    }
+                    sqlx::Error::Migrate(migration_error) => {
+                        let mut source = std::error::Error::source(migration_error.as_ref());
+                        let mut postgres_error = None;
+                        while let Some(cause) = source {
+                            if let Some(error) =
+                                cause.downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                            {
+                                postgres_error = Some(error);
+                                break;
+                            }
+                            source = cause.source();
+                        }
+                        postgres_error
+                    }
+                    _ => None,
+                };
+                if let Some(database_error) = database_error {
+                    error!(
+                        sqlstate = database_error.code().as_deref().unwrap_or("unknown"),
+                        constraint = database_error.constraint().unwrap_or(""),
+                        table = database_error.table().unwrap_or(""),
+                        column = postgres_error
+                            .and_then(|error| error.column())
+                            .unwrap_or(""),
+                        "database migration failed"
+                    );
+                } else {
+                    error!("database migration failed outside a database response");
+                }
+                return Err("database_migration_failed");
+            }
+            if retire_legacy_started_publishers {
+                database
+                    .retire_legacy_started_publishers()
+                    .await
+                    .map_err(|_| "started_duty_handoff_failed")?;
+            }
             if let Err(error) = database
                 .convert_sealed_state(config.key_pepper.as_bytes())
                 .await
@@ -457,6 +677,9 @@ async fn run() -> Result<(), &'static str> {
                             startup.install(api::router_for_role(state.clone(), role));
                             #[cfg(feature = "experimental-plugin-revisions")]
                             let refresh = async {
+                                if role == RuntimeRole::ConversationProjector {
+                                    std::future::pending::<()>().await;
+                                }
                                 let mut ticks =
                                     tokio::time::interval(std::time::Duration::from_secs(5));
                                 ticks.set_missed_tick_behavior(

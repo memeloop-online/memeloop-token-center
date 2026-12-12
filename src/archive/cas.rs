@@ -107,19 +107,10 @@ impl ArchiveStore {
         tenant_id: Uuid,
         staged: &StagedArchiveObject,
     ) -> Result<CasArchiveObject, AppError> {
-        if super::routing::split(&staged.object_locator)?.is_some() {
-            return Err(AppError::storage("archive_staging_backend_mismatch"));
-        }
-        let compressed = staged.object_locator.ends_with(super::compressed::SUFFIX);
-        let key = path::tenant_cas_location(tenant_id, &staged.blake3_digest, compressed)?;
-        // Promotion follows the durable staged identity, never the current
-        // default for new CAS writes. Cross-backend copy is not promotion.
-        let locator = match super::routing::split_staging(&staged.object_locator)? {
-            Some((identity, _)) => format!("{}{identity}/{key}", super::routing::PREFIX),
-            None => key,
-        };
+        let object = self.staged_cas_reference(tenant_id, staged)?;
+        let locator = &object.object_locator;
         let (store, source) = self.resolve(&staged.object_locator)?;
-        let (_, destination) = self.resolve(&locator)?;
+        let (_, destination) = self.resolve(locator)?;
 
         self.verify_exact_object(
             &staged.object_locator,
@@ -129,7 +120,7 @@ impl ArchiveStore {
         .await?;
         // Decoded size is not the encoded copy size, so leave bytes unknown.
         let mut observation = self
-            .write_context(&locator)
+            .write_context(locator)
             .start(super::write_observation::Operation::Copy, None);
         let result = store.copy_if_not_exists(&source, &destination).await;
         observation.result(&result);
@@ -138,8 +129,86 @@ impl ArchiveStore {
             Err(error) => return Err(error.into()),
         }
 
-        self.verify_exact_object(&locator, staged.size_bytes, &staged.blake3_digest)
+        self.verify_exact_object(locator, staged.size_bytes, &staged.blake3_digest)
             .await?;
+        Ok(object)
+    }
+
+    pub(super) fn projection_source_needs_restaging(&self, source: &str) -> Result<bool, AppError> {
+        let Some(identity) = self.cas_backend_identity()? else {
+            return Ok(false);
+        };
+        let (source, _) = self.resolve(source)?;
+        Ok(!std::sync::Arc::ptr_eq(
+            source,
+            &self.bound_backend(identity)?.store,
+        ))
+    }
+
+    /// Projection uses an exact source locator and a fresh typed target.
+    /// Reading to EOF also validates the source's framing when compressed.
+    pub(super) async fn restage_projection_source(
+        &self,
+        source: &StagedArchiveObject,
+        target: &str,
+    ) -> Result<StagedArchiveObject, AppError> {
+        let integrity = || AppError::storage("archive_cas_object_integrity_failure");
+        let (store, path) = self.resolve(&source.object_locator)?;
+        let before = store.head(&path).await?;
+        if before.e_tag.is_none() && before.version.is_none() {
+            return Err(integrity());
+        }
+        let download = self.open_stream(&source.object_locator, None).await?;
+        if download.object_size != source.size_bytes {
+            return Err(integrity());
+        }
+        let mut writer = if source.object_locator.ends_with(super::compressed::SUFFIX) {
+            self.start_compressed_writer(target).await?
+        } else {
+            self.start_writer(target).await?
+        };
+        let mut stream = download.stream;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| integrity())?;
+            if chunk.len() as u64 > source.size_bytes.saturating_sub(writer.size_bytes) {
+                return Err(integrity());
+            }
+            writer.write(chunk).await?;
+        }
+        if writer.size_bytes != source.size_bytes
+            || writer.hasher.finalize().to_hex().as_str() != source.blake3_digest
+        {
+            return Err(integrity());
+        }
+        let after = store.head(&path).await?;
+        if before.e_tag != after.e_tag
+            || before.version != after.version
+            || before.size != after.size
+            || before.last_modified != after.last_modified
+        {
+            return Err(integrity());
+        }
+        writer.finish_staged().await
+    }
+
+    /// Expected destination only: callers must verify contents before handoff.
+    pub(crate) fn staged_cas_reference(
+        &self,
+        tenant_id: Uuid,
+        staged: &StagedArchiveObject,
+    ) -> Result<CasArchiveObject, AppError> {
+        if super::routing::split(&staged.object_locator)?.is_some() {
+            return Err(AppError::storage("archive_staging_backend_mismatch"));
+        }
+        let compressed = staged.object_locator.ends_with(super::compressed::SUFFIX);
+        let key = path::tenant_cas_location(tenant_id, &staged.blake3_digest, compressed)?;
+        let locator = match super::routing::split_staging(&staged.object_locator)? {
+            Some((identity, _)) => format!(
+                "{}{identity}/{key}",
+                super::routing::LEGACY_QUALIFIED_CAS_PREFIX
+            ),
+            None => key,
+        };
         Ok(CasArchiveObject {
             object_locator: locator,
             blake3_digest: staged.blake3_digest.clone(),
@@ -154,7 +223,7 @@ impl ArchiveStore {
         locator: &str,
         object: &CasArchiveObject,
     ) -> Result<bool, AppError> {
-        let (store, path) = self.resolve(locator)?;
+        let (store, path) = self.resolve_read(locator)?;
         let before = store.head(&path).await?;
         if before.e_tag.is_none() && before.version.is_none() {
             return Ok(false);

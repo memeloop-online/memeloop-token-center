@@ -70,7 +70,7 @@ impl ArchiveStore {
         // Validate caller-authorized tenant and configured backend before even
         // reading the fixed publication metadata, never after following its ref.
         expected.manifest.validate_tenant(expected.tenant_id)?;
-        self.resolve(&expected.manifest.object_locator)?;
+        self.resolve_read(&expected.manifest.object_locator)?;
         let (publication, manifest) = self
             .semantic_publication_manifest(
                 expected.tenant_id,
@@ -100,10 +100,8 @@ impl ArchiveStore {
             None => &self.inner,
             Some(identity) => {
                 &self
-                    .training
-                    .as_ref()
-                    .filter(|training| training.identity == identity)
-                    .ok_or_else(|| AppError::storage("semantic_manifest_backend_mismatch"))?
+                    .bound_backend(identity)
+                    .map_err(|_| AppError::storage("semantic_manifest_backend_mismatch"))?
                     .store
             }
         };

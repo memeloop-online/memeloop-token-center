@@ -144,7 +144,7 @@ test('HTTP settings save full documents, preserve inheritance and drafts, and ex
     await page.evaluate(() => { (window as FixtureWindow).requestConfigFixture.forbidden = true; });
     await page.getByRole('button', { name: 'Reload settings' }).click();
     await card.getByRole('button', { name: '查看 HTTP 设置', exact: true }).click();
-    await card.getByText(/需要具有对应读取或写入权限的全局服务凭据/).waitFor();
+    await card.getByText(translationCatalogs['zh-CN']['settings.requestConfigPermission'], { exact: true }).waitFor();
     await page.screenshot({ path: `${artifacts}/permission-zh-390.png`, fullPage: true });
     await page.evaluate(() => { const fixture = (window as FixtureWindow).requestConfigFixture; fixture.forbidden = false; fixture.failLoad = true; });
     await card.getByRole('button', { name: '重试', exact: true }).click();

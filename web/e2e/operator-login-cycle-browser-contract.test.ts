@@ -15,7 +15,8 @@ declare global {
       publishedCounts: number[];
       pageCalls: Array<{ cursor: string | null; authorization: boolean; signal: AbortSignal | null }>;
       release: (status: number) => void;
-      invoke: (action: 'refresh' | 'logout' | 'remount') => void;
+      previousRelease: (status: number) => void;
+      invoke: (action: 'refresh' | 'logout' | 'remount' | 'replace') => void;
       state: { sessionKey: string; validated: boolean; status: string; cycle?: string; tenant: string; count: number };
     };
   }
@@ -34,7 +35,7 @@ test('cookie session discovery commits all 101 tenants only after the last page 
   const fixturePort = address.port;
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
-    for (const outcome of ['success', 'failure', 'cancel', 'changed'] as const) {
+    for (const outcome of ['success', 'failure', 'cancel', 'changed', 'replacement'] as const) {
       const page = await browser.newPage();
       await page.addInitScript(() => {
         localStorage.setItem('mtc.operator.service-credential.v1', 'synthetic-retired-secret');
@@ -48,6 +49,23 @@ test('cookie session discovery commits all 101 tenants only after the last page 
         { cursor: null, authorization: false }, { cursor: 'tenant-099', authorization: false },
       ]);
       assert.equal(await page.evaluate(() => window.loginCycleFixture.pageCalls[0].signal === window.loginCycleFixture.pageCalls[1].signal), true);
+      if (outcome === 'replacement') {
+        await page.evaluate(() => window.loginCycleFixture.invoke('replace'));
+        await page.waitForFunction(() => window.loginCycleFixture.calls === 4);
+        assert.equal(await page.evaluate(() => window.loginCycleFixture.pageCalls[1].signal?.aborted), true);
+        await page.evaluate(() => window.loginCycleFixture.release(200));
+        await page.waitForFunction(() => window.loginCycleFixture.state.status === 'ready');
+        const replacement = await page.evaluate(() => window.loginCycleFixture.state);
+        assert.equal(replacement.cycle, '00000000-0000-4000-8000-000000000002');
+        assert.equal(replacement.tenant, 'new-tenant-000');
+        assert.equal(replacement.count, 101);
+        await page.evaluate(() => window.loginCycleFixture.previousRelease(200));
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        assert.deepEqual(await page.evaluate(() => window.loginCycleFixture.state), replacement,
+          'a late old cookie-session directory cannot replace the new identity or tenant selection');
+        await page.close();
+        continue;
+      }
       if (outcome === 'cancel') {
         await page.evaluate(() => window.loginCycleFixture.invoke('logout'));
         await page.waitForFunction(() => window.loginCycleFixture.state.status === 'disconnected');

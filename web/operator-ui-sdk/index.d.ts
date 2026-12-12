@@ -40,7 +40,7 @@ export interface OperatorUiServiceDataResponseV1 {
 }
 
 export interface OperatorUiApiRequestV1 {
-  /** Same-origin /internal/v1/ control path; the host supplies cookie authentication and tenant scope. */
+  /** Absolute same-origin API path; the host supplies authentication and tenant scope. */
   path: string;
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS';
   body?: unknown;

@@ -218,13 +218,23 @@ async fn lifecycle_count_does_not_bypass_real_byte_admission() {
     let mut waiting = Box::pin(send_response_usage_request(&fixture, &payload));
     futures_util::future::poll_fn(|context| {
         assert!(std::future::Future::poll(waiting.as_mut(), context).is_pending());
-        if fixture.state.proxy_lifecycles.active() == 1 {
+        if fixture
+            .state
+            .proxy_memory_budget
+            .required_waiters_for_test()
+            > 0
+        {
             std::task::Poll::Ready(())
         } else {
             std::task::Poll::Pending
         }
     })
     .await;
+    assert_eq!(
+        fixture.state.proxy_lifecycles.active(),
+        0,
+        "body admission precedes the handler lifecycle"
+    );
     assert!(upstream.received_requests().await.unwrap().is_empty());
     assert_eq!(
         fixture.state.proxy_memory_budget.snapshot().0,
@@ -242,6 +252,13 @@ async fn lifecycle_count_does_not_bypass_real_byte_admission() {
         "lifecycle activity does not bypass byte credits"
     );
     drop(waiting);
+    assert_eq!(
+        fixture
+            .state
+            .proxy_memory_budget
+            .required_waiters_for_test(),
+        0
+    );
     assert_eq!(fixture.state.proxy_lifecycles.active(), 0);
     assert!(
         fixture

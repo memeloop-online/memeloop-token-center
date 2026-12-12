@@ -8,6 +8,8 @@ import { createServer } from 'node:https';
 import { join } from 'node:path';
 
 export const fixtureSubject = 'synthetic-operator-subject';
+export const fixtureGroup = 'synthetic-stable-operator-group-id';
+const managementScopes = ['requests:read', 'providers:read', 'providers:write', 'plugins:read', 'plugins:write', 'schemas:read', 'keys:read', 'keys:write', 'routes:read', 'routes:write', 'prices:read', 'prices:write', 'oauth:write', 'credits:read'];
 const clientId = 'synthetic-operator-client';
 const clientSecret = 'synthetic-operator-client-secret';
 const opaque = () => randomBytes(32).toString('base64url');
@@ -67,7 +69,9 @@ export async function startOidcHttpsFixture({ directory, controlPort, operatorPo
         assert.ok(p.get('scope')?.split(' ').includes('openid'));
         assert.ok(p.get('state')); assert.ok(p.get('nonce')); assert.ok(p.get('code_challenge'));
         const code = opaque();
-        codes.set(code, { nonce: p.get('nonce'), challenge: p.get('code_challenge'), expires: Date.now() + 60_000 });
+        const identity = request.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith('synthetic_identity='))?.split('=')[1] ?? 'reader';
+        assert.ok(['reader', 'tenant-admin', 'global-admin'].includes(identity));
+        codes.set(code, { identity, nonce: p.get('nonce'), challenge: p.get('code_challenge'), expires: Date.now() + 60_000 });
         const target = new URL(callback); target.searchParams.set('code', code); target.searchParams.set('state', p.get('state'));
         response.writeHead(302, { location: target.href, 'cache-control': 'no-store' }); return response.end();
       }
@@ -80,7 +84,7 @@ export async function startOidcHttpsFixture({ directory, controlPort, operatorPo
         const flow = codes.get(p.get('code')); codes.delete(p.get('code'));
         assert.ok(flow && flow.expires > Date.now()); assert.equal(sha256(p.get('code_verifier') ?? ''), flow.challenge);
         const now = Math.floor(Date.now() / 1000);
-        const claims = { iss: issuer, aud: clientId, sub: fixtureSubject, nonce: flow.nonce, iat: now, exp: now + 300 };
+        const claims = { iss: issuer, aud: clientId, sub: flow.identity === 'reader' ? fixtureSubject : `${fixtureSubject}-${flow.identity}`, nonce: flow.nonce, iat: now, exp: now + 300, mtc_group_ids: [flow.identity === 'reader' ? fixtureGroup : `${fixtureGroup}-${flow.identity}`], mtc_role_ids: [] };
         const unsigned = `${encoded({ alg: 'RS256', kid: jwk.kid, typ: 'JWT' })}.${encoded(claims)}`;
         const idToken = `${unsigned}.${sign('RSA-SHA256', Buffer.from(unsigned), privateKey).toString('base64url')}`;
         return json(response, 200, { token_type: 'Bearer', expires_in: 300, id_token: idToken, access_token: opaque() });
@@ -99,7 +103,7 @@ export async function startOidcHttpsFixture({ directory, controlPort, operatorPo
   try { await listen(operator, operatorPort); } catch (error) { await close(idp); throw error; }
   return {
     origin, issuer, chromiumHome, ca, receipts,
-    environment: { MTC_OPERATOR_ORIGIN: `${origin}/`, MTC_OPERATOR_OIDC_ISSUER: issuer, MTC_OPERATOR_OIDC_CLIENT_ID: clientId, MTC_OPERATOR_OIDC_CLIENT_SECRET: clientSecret, SSL_CERT_FILE: ca, NODE_EXTRA_CA_CERTS: ca },
+    environment: { MTC_OPERATOR_ORIGIN: `${origin}/`, MTC_OPERATOR_OIDC_ISSUER: issuer, MTC_OPERATOR_OIDC_CLIENT_ID: clientId, MTC_OPERATOR_OIDC_CLIENT_SECRET: clientSecret, MTC_OPERATOR_OIDC_GROUP_IDS_CLAIM: 'mtc_group_ids', MTC_OPERATOR_OIDC_ROLE_IDS_CLAIM: 'mtc_role_ids', SSL_CERT_FILE: ca, NODE_EXTRA_CA_CERTS: ca },
     async close() { await Promise.all([close(operator), close(idp)]); },
   };
 }
@@ -111,7 +115,13 @@ export async function seedOidcIdentity({ controlOrigin, bootstrapToken, tenant }
     assert.ok(response.ok, `synthetic identity setup ${method} ${path}: ${response.status}`);
     return response.status === 204 ? undefined : response.json();
   };
-  const principal = await call('/internal/v1/service-tokens', 'POST', { name: 'Synthetic OIDC tenant operator', tenant_external_id: tenant, scopes: ['requests:read', 'providers:read', 'plugins:read', 'schemas:read', 'oauth:write'] });
-  await call('/internal/v1/operator/identity-link', 'PUT', { subject: fixtureSubject, service_principal_id: principal.service_id });
+  const scopes = ['requests:read', 'providers:read', 'plugins:read', 'schemas:read', 'oauth:write', 'credits:read'];
+  const principal = await call('/internal/v1/service-tokens', 'POST', { name: 'Synthetic OIDC tenant operator', tenant_external_id: tenant, scopes: ['requests:read'] });
+  await call('/internal/v1/operator/identity-link', 'PUT', { subject: fixtureGroup, kind: 'group', service_principal_id: principal.service_id, tenant_external_id: tenant, scopes });
+  for (const identity of ['tenant-admin', 'global-admin']) {
+    const tenantScope = identity === 'tenant-admin' ? { tenant_external_id: tenant } : {};
+    const anchor = await call('/internal/v1/service-tokens', 'POST', { name: `Synthetic OIDC ${identity}`, ...tenantScope, scopes: ['requests:read'] });
+    await call('/internal/v1/operator/identity-link', 'PUT', { subject: `${fixtureGroup}-${identity}`, kind: 'group', service_principal_id: anchor.service_id, ...tenantScope, scopes: managementScopes });
+  }
   return { subject: fixtureSubject, tenant };
 }

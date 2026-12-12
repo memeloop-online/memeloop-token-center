@@ -1,4 +1,5 @@
 //! Native Kimi OAuth refresh and request identity handling.
+#[cfg(test)]
 use std::time::Duration;
 
 #[cfg(test)]
@@ -17,7 +18,7 @@ pub const PROVIDER_DRIVER: &str = "kimi-oauth";
 pub const BASE_URL: &str = "https://api.kimi.com/coding";
 pub const TOKEN_ENDPOINT: &str = "https://auth.kimi.com/api/oauth/token";
 pub(crate) const CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
-const SCHEMA: &str = "kimi-oauth-v1";
+pub(crate) const SCHEMA: &str = "kimi-oauth-v1";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -151,9 +152,12 @@ pub(crate) fn validate_credential(credential: &UpstreamCredential) -> Result<(),
     super::bearer_token(access_token, "Kimi")?;
     super::required_secret(refresh_token, "Kimi")?;
     let object = state.as_object().ok_or_else(invalid)?;
+    // Inference needs only the existing credential shape; attaching,
+    // refreshing, or replacing a binding verifies the complete pin.
+    let has_refresh_binding = object.contains_key(super::super::refresh_recipe::BINDING_KEY);
     if header != "authorization"
         || prefix != "Bearer "
-        || object.len() != 4
+        || object.len() != 4 + usize::from(has_refresh_binding)
         || state["schema"].as_str() != Some(SCHEMA)
         || !state["token_type"]
             .as_str()
@@ -177,19 +181,38 @@ pub(crate) fn apply_headers(
     request: reqwest::RequestBuilder,
     credential: &UpstreamCredential,
 ) -> Result<reqwest::RequestBuilder, AppError> {
-    validate_credential(credential)?;
-    let device = credential
+    Ok(apply_client_headers(apply_account_device_header(
+        request, credential,
+    )?))
+}
+
+pub(crate) const DEVICE_ID_HEADER: &str = "x-msh-device-id";
+
+pub(crate) fn account_device_id(credential: &UpstreamCredential) -> Option<&str> {
+    credential
         .adapter_state()
-        .and_then(|v| v["device_id"].as_str())
-        .filter(|v| !v.is_empty())
-        .unwrap_or("cli-proxy-api-device");
-    Ok(apply_device_headers(request, device))
+        .and_then(|state| state.get("device_id"))
+        .and_then(Value::as_str)
+        .filter(|device| !device.is_empty())
+}
+
+pub(crate) fn apply_account_device_header(
+    request: reqwest::RequestBuilder,
+    credential: &UpstreamCredential,
+) -> Result<reqwest::RequestBuilder, AppError> {
+    validate_credential(credential)?;
+    let device = account_device_id(credential).unwrap_or("cli-proxy-api-device");
+    Ok(request.header(DEVICE_ID_HEADER, device))
 }
 
 pub(crate) fn apply_device_headers(
     request: reqwest::RequestBuilder,
     device: &str,
 ) -> reqwest::RequestBuilder {
+    apply_client_headers(request.header(DEVICE_ID_HEADER, device))
+}
+
+fn apply_client_headers(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     request
         .header(
             "User-Agent",
@@ -199,7 +222,6 @@ pub(crate) fn apply_device_headers(
         .header("X-Msh-Version", env!("CARGO_PKG_VERSION"))
         .header("X-Msh-Device-Name", "memeloop-token-center")
         .header("X-Msh-Device-Model", "Linux")
-        .header("X-Msh-Device-Id", device)
 }
 
 #[derive(Deserialize)]
@@ -238,6 +260,62 @@ async fn refresh_at(
     endpoint: &str,
     request_guard: &dyn OAuthRefreshRequestGuard,
 ) -> Result<UpstreamCredential, AppError> {
+    refresh_at_with_wire(
+        http,
+        credential,
+        allow_test_loopback,
+        endpoint,
+        RefreshWire::legacy(),
+        request_guard,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+struct RefreshWire<'a> {
+    client_id: &'a str,
+    static_headers: Option<&'a reqwest::header::HeaderMap>,
+}
+
+impl RefreshWire<'_> {
+    fn legacy() -> Self {
+        Self {
+            client_id: CLIENT_ID,
+            static_headers: None,
+        }
+    }
+}
+
+pub(in crate::oauth) async fn refresh_signed(
+    http: &dyn crate::http_settings::HttpClientSource,
+    credential: &UpstreamCredential,
+    recipe: &super::super::refresh_recipe::ManagedOAuthRefreshRecipe,
+    static_headers: &reqwest::header::HeaderMap,
+    allow_test_loopback: bool,
+    request_guard: &dyn OAuthRefreshRequestGuard,
+) -> Result<UpstreamCredential, AppError> {
+    refresh_at_with_wire(
+        http,
+        credential,
+        allow_test_loopback,
+        &recipe.token_endpoint,
+        RefreshWire {
+            client_id: &recipe.client_id,
+            static_headers: Some(static_headers),
+        },
+        request_guard,
+    )
+    .await
+}
+
+async fn refresh_at_with_wire(
+    http: &dyn crate::http_settings::HttpClientSource,
+    credential: &UpstreamCredential,
+    allow_test_loopback: bool,
+    endpoint: &str,
+    wire: RefreshWire<'_>,
+    request_guard: &dyn OAuthRefreshRequestGuard,
+) -> Result<UpstreamCredential, AppError> {
     validate_credential(credential)
         .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
     let client = network::client_for_config_url_no_retry(
@@ -249,13 +327,31 @@ async fn refresh_at(
     )
     .await
     .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
-    refresh_with_client(&client, credential, endpoint, request_guard).await
+    refresh_with_wire_client(&client, credential, endpoint, wire, request_guard).await
 }
 
+#[cfg(test)]
 async fn refresh_with_client(
     client: &reqwest::Client,
     credential: &UpstreamCredential,
     endpoint: &str,
+    request_guard: &dyn OAuthRefreshRequestGuard,
+) -> Result<UpstreamCredential, AppError> {
+    refresh_with_wire_client(
+        client,
+        credential,
+        endpoint,
+        RefreshWire::legacy(),
+        request_guard,
+    )
+    .await
+}
+
+async fn refresh_with_wire_client(
+    client: &reqwest::Client,
+    credential: &UpstreamCredential,
+    endpoint: &str,
+    wire: RefreshWire<'_>,
     request_guard: &dyn OAuthRefreshRequestGuard,
 ) -> Result<UpstreamCredential, AppError> {
     let UpstreamCredential::OAuth {
@@ -271,45 +367,30 @@ async fn refresh_with_client(
         ));
     };
     let form = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("client_id", CLIENT_ID)
+        .append_pair("client_id", wire.client_id)
         .append_pair("grant_type", "refresh_token")
         .append_pair("refresh_token", refresh_token)
         .finish();
-    let request = apply_headers(client.post(endpoint), credential)
-        .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(form)
-        .build()
-        .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
-    // Match the official Kimi CLI's bounded refresh policy. All attempts belong
-    // to the same claimed operation and retain its fence until the result is
-    // durably installed or recorded as a completed failure.
+    let request = client.post(endpoint);
+    let request = match wire.static_headers {
+        Some(headers) => apply_account_device_header(request.headers(headers.clone()), credential),
+        None => apply_headers(request, credential),
+    }
+    .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?
+    .header("Accept", "application/json")
+    .header("Content-Type", "application/x-www-form-urlencoded")
+    .body(form)
+    .build()
+    .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
+    // A dispatched refresh may rotate the token even when its response is lost.
+    // Only the shared connector boundary can prove that no request was sent.
     request_guard.mark_request_started().await?;
-    let mut attempt = 0;
-    let bytes = loop {
-        let attempt_request = request
-            .try_clone()
-            .ok_or_else(|| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?;
-        let result =
-            super::super::refresh_exchange::execute_started(client, attempt_request, None, true)
-                .await
-                .and_then(|(status, bytes)| {
-                    if status == 200 {
-                        Ok(bytes)
-                    } else {
-                        Err(super::super::refresh_exchange::rejected(status, &bytes))
-                    }
-                });
-        match result {
-            Ok(bytes) => break bytes,
-            Err(AppError::OAuthRefresh(failure)) if failure.kimi_retryable() && attempt < 2 => {
-                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
-                attempt += 1;
-            }
-            Err(error) => return Err(error),
-        }
-    };
+    let (status, bytes) =
+        super::super::refresh_exchange::execute_started(client, request, request_guard, true)
+            .await?;
+    if status != 200 {
+        return Err(super::super::refresh_exchange::rejected(status, &bytes));
+    }
     let response: TokenResponse = serde_json::from_slice(&bytes)
         .map_err(|_| refresh_failure(OAuthRefreshFailureKind::ResponseDecode, Some(200)))?;
     super::bearer_token(&response.access_token, "Kimi").map_err(|_| failed())?;
@@ -531,7 +612,114 @@ mod tests {
         }
     }
 
-    async fn assert_disconnected_refresh_retries(status: Option<u16>) {
+    #[tokio::test]
+    async fn signed_refresh_wire_keeps_device_and_pin_without_bearer_or_scope() {
+        struct OnlyOnce(AtomicBool);
+        #[async_trait::async_trait]
+        impl OAuthRefreshRequestGuard for OnlyOnce {
+            async fn mark_request_started(&self) -> Result<(), AppError> {
+                if self.0.swap(true, Ordering::SeqCst) {
+                    return Err(AppError::Conflict(
+                        "fixture exchange already started".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        for rotated in [false, true] {
+            let server = MockServer::start().await;
+            let mut response = if rotated {
+                json!({"access_token":"next-access","refresh_token":"next-refresh",
+                    "expires_in":3600.5,"token_type":"Bearer","scope":"coding-next"})
+            } else {
+                json!({"access_token":"next-access","refresh_token":""})
+            };
+            // Zero TTL and a missing TTL use the same existing account expiry.
+            if !rotated {
+                response["expires_in"] = json!(0);
+            }
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .and(header("x-msh-device-id", "signed-device"))
+                .and(header("x-fixture-signed-refresh", "chosen"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let pin = json!({
+                "package_id":"kimi-refresh-fixture", "recipe_id":"kimi-refresh-v1",
+                "package_digest":format!("sha256:{}", "a".repeat(64)),
+                "account_id":uuid::Uuid::new_v4()
+            });
+            let mut credential = credential("signed-device");
+            let UpstreamCredential::OAuth {
+                adapter_state: Some(state),
+                ..
+            } = &mut credential
+            else {
+                unreachable!()
+            };
+            state["refresh_binding"] = pin.clone();
+            let endpoint = format!("{}/token", server.uri());
+            let client = crate::build_http_client().unwrap();
+            let guard = OnlyOnce(AtomicBool::new(false));
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert("x-fixture-signed-refresh", "chosen".parse().unwrap());
+            let wire = RefreshWire {
+                client_id: "selected-client",
+                static_headers: Some(&headers),
+            };
+            let start = crate::db::unix_millis();
+            let result = refresh_at_with_wire(&client, &credential, true, &endpoint, wire, &guard)
+                .await
+                .unwrap();
+            assert!(
+                refresh_at_with_wire(&client, &credential, true, &endpoint, wire, &guard)
+                    .await
+                    .is_err()
+            );
+            let value = serde_json::to_value(result).unwrap();
+            assert_eq!(value["adapter_state"]["refresh_binding"], pin);
+            assert_eq!(value["adapter_state"]["device_id"], "signed-device");
+            assert_eq!(
+                value["adapter_state"]["scope"],
+                if rotated { "coding-next" } else { "coding" }
+            );
+            assert_eq!(
+                value["refresh_token"],
+                if rotated {
+                    "next-refresh"
+                } else {
+                    "fixture-refresh"
+                }
+            );
+            let expiry = value["expires_at"].as_i64().unwrap();
+            if rotated {
+                assert!(
+                    (start + 3_600_500..=crate::db::unix_millis() + 3_600_500).contains(&expiry)
+                );
+            } else {
+                assert_eq!(expiry, 1);
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let request = &requests[0];
+            assert!(!request.headers.contains_key("authorization"));
+            assert!(!request.headers.contains_key("x-msh-platform"));
+            assert_eq!(
+                request.headers.get("content-type").unwrap(),
+                "application/x-www-form-urlencoded"
+            );
+            assert_eq!(
+                request.body.as_slice(),
+                b"client_id=selected-client&grant_type=refresh_token&refresh_token=fixture-refresh"
+            );
+            server.verify().await;
+        }
+    }
+
+    async fn assert_disconnected_refresh_is_not_replayed(status: Option<u16>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -598,16 +786,16 @@ mod tests {
         server.await.unwrap();
         assert_eq!(
             attempts.load(Ordering::SeqCst),
-            3,
-            "Kimi retries a transient failure three times within its single fenced operation"
+            1,
+            "a possibly consumed refresh must not be replayed"
         );
     }
 
     #[tokio::test]
-    async fn refresh_retries_transient_disconnects_before_and_after_headers() {
-        assert_disconnected_refresh_retries(None).await;
-        assert_disconnected_refresh_retries(Some(200)).await;
-        assert_disconnected_refresh_retries(Some(503)).await;
+    async fn refresh_disconnects_before_and_after_headers_are_not_replayed() {
+        assert_disconnected_refresh_is_not_replayed(None).await;
+        assert_disconnected_refresh_is_not_replayed(Some(200)).await;
+        assert_disconnected_refresh_is_not_replayed(Some(503)).await;
     }
 
     async fn assert_stalled_refresh_preserves_observed_status(status: Option<u16>) {
@@ -681,18 +869,11 @@ mod tests {
         assert!(!failure.requires_reauthorization());
         assert!(guard.started.load(Ordering::SeqCst));
         assert!(!guard.not_sent.load(Ordering::SeqCst));
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            if matches!(status, Some(401 | 403)) {
-                1
-            } else {
-                3
-            }
-        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn refresh_timeout_before_headers_preserves_status_and_bounds_retries() {
+    async fn refresh_timeout_before_headers_preserves_status_without_replay() {
         assert_stalled_refresh_preserves_observed_status(None).await;
     }
 
@@ -748,7 +929,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_timeout_after_headers_preserves_status_with_bounded_retries() {
+    async fn refresh_timeout_after_headers_preserves_status_without_replay() {
         assert_stalled_refresh_preserves_observed_status(Some(200)).await;
         assert_stalled_refresh_preserves_observed_status(Some(503)).await;
         assert_stalled_refresh_preserves_observed_status(Some(401)).await;
@@ -909,7 +1090,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_connector_failures_keep_one_operation_fenced_through_three_attempts() {
+    async fn refresh_connector_failure_releases_only_proven_unsent_fence() {
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = proxy.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -938,7 +1119,7 @@ mod tests {
             .unwrap();
         assert!(matches!(result, Err(AppError::OAuthRefresh(_))));
         assert!(guard.started.load(Ordering::SeqCst));
-        assert!(!guard.not_sent.load(Ordering::SeqCst));
+        assert!(guard.not_sent.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -1133,7 +1314,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn transient_kimi_rejection_retries_with_one_fence_and_original_token() {
+    async fn transient_kimi_rejection_is_not_replayed_with_the_same_token() {
         struct CountFence(AtomicUsize);
         #[async_trait::async_trait]
         impl OAuthRefreshRequestGuard for CountFence {
@@ -1149,35 +1330,35 @@ mod tests {
             .and(body_string_contains("refresh_token=fixture-refresh"))
             .respond_with(move |_: &wiremock::Request| {
                 if seen.fetch_add(1, Ordering::SeqCst) == 0 {
-                    ResponseTemplate::new(503).set_body_json(json!({"error":"temporarily_unavailable"}))
+                    ResponseTemplate::new(503).insert_header("Retry-After", "60").set_body_json(json!({"error":"temporarily_unavailable"}))
                 } else {
                     ResponseTemplate::new(200).set_body_json(json!({
                         "access_token":"retry-access", "refresh_token":"retry-refresh", "expires_in":600
                     }))
                 }
-            }).expect(2).mount(&server).await;
+            }).expect(1).mount(&server).await;
         let guard = CountFence(AtomicUsize::new(0));
-        let refreshed = refresh_at(
+        let result = refresh_at(
             &crate::build_http_client().unwrap(),
             &credential("fixture-device"),
             true,
             &format!("{}/token", server.uri()),
             &guard,
         )
-        .await
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(refreshed).unwrap()["refresh_token"],
-            "retry-refresh"
-        );
+        .await;
+        let Err(AppError::OAuthRefresh(failure)) = result else {
+            panic!("typed rejection required");
+        };
+        assert_eq!(failure.kind, OAuthRefreshFailureKind::HttpRejected);
+        assert_eq!(failure.http_status, Some(503));
         assert_eq!(guard.0.load(Ordering::SeqCst), 1);
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
         server.verify().await;
     }
 
     #[tokio::test]
-    async fn authorization_rejection_is_terminal_and_transient_retries_are_bounded() {
-        for (status, attempts) in [(401, 1), (403, 1), (400, 1), (200, 1), (429, 3), (503, 3)] {
+    async fn refresh_responses_never_trigger_another_exchange() {
+        for (status, attempts) in [(401, 1), (403, 1), (400, 1), (200, 1), (429, 1), (503, 1)] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .respond_with(

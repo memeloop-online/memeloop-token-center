@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { mkdir } from 'node:fs/promises';
 import test from 'node:test';
+import { revealWindowedTableRow } from './support/windowed-table.js';
 import { chromium, type Locator } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
 
-declare global { interface Window { routeListWrites: number } }
+declare global { interface Window {
+  routeListWrites: number;
+  tableScale: { count: number; kind: string; startedAt: number; pageReads: number; longTasks: number; longTaskMs: number; longestTaskMs: number };
+} }
 
 test('route list exposes group-only candidate scope and readable models without changing routing', { timeout: 45_000 }, async () => {
   const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
@@ -40,7 +44,8 @@ test('route list exposes group-only candidate scope and readable models without 
     for (const locale of ['zh-CN', 'en']) {
       await page.addInitScript(value => localStorage.setItem('mtc-locale', value), locale);
       await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-list-scope.html`);
-      const rows = page.locator('.model-route-list tbody tr');
+      const table = page.locator('.model-route-list');
+      const rows = table.locator('tbody tr');
       const group = rows.filter({ hasText: 'Kimi group-only' });
       await group.getByText('Kimi 模型组', { exact: true }).waitFor();
       const range = group.getByRole('button', { name: locale === 'en' ? '2 candidate accounts' : '2 个候选账号', exact: true });
@@ -50,18 +55,24 @@ test('route list exposes group-only candidate scope and readable models without 
       assert.match(await rows.filter({ hasText: 'Kimi direct' }).locator('.route-list-source-name').innerText(), /Kimi personal account/);
       const kimiDuplicate = rows.filter({ hasText: 'terra-model-7770' });
       const otherDuplicate = rows.filter({ hasText: 'terra-model-other' });
+      await revealWindowedTableRow(table, kimiDuplicate);
       assert.match(await kimiDuplicate.locator('.route-list-source-name').innerText(), /Shared subscription · Kimi Coding · kimi.example.invalid/);
+      await revealWindowedTableRow(table, otherDuplicate);
       assert.match(await otherDuplicate.locator('.route-list-source-name').innerText(), /Shared subscription · Other provider · provider.example.invalid/);
+      await revealWindowedTableRow(table, kimiDuplicate);
       assert.equal(await kimiDuplicate.locator('.route-model-name').first().innerText(), 'terra-model-7770', 'the exact client model name remains usable');
       const missingSource = rows.filter({ hasText: 'Missing source' });
+      await revealWindowedTableRow(table, missingSource);
       assert.equal(await missingSource.locator('.route-list-source-name').innerText(), locale === 'en' ? 'Unknown account' : '未知账号');
       assert.doesNotMatch(await missingSource.locator('.route-list-source-name').innerText(), /333333/);
+      await revealWindowedTableRow(table, kimiDuplicate);
       const diagnostics = kimiDuplicate.locator('.route-source-diagnostics');
       await diagnostics.locator('summary').click();
       const accountId = '11111111-1111-4111-8111-111111111111';
       await diagnostics.getByRole('button', { name: new RegExp(locale === 'en' ? 'Copy ID: Shared subscription' : '复制 ID: Shared subscription') }).click();
       assert.equal(await page.evaluate(() => navigator.clipboard.readText()), accountId);
       await diagnostics.locator('summary').click();
+      await revealWindowedTableRow(table, rows.filter({ hasText: 'Kimi mixed' }));
       const mixedRange = rows.filter({ hasText: 'Kimi mixed' }).getByRole('button', { name: locale === 'en' ? '1 candidate accounts' : '1 个候选账号', exact: true });
       await mixedRange.click();
       const mixedTip = await describedTooltip(mixedRange, /团队排除组/);
@@ -70,6 +81,7 @@ test('route list exposes group-only candidate scope and readable models without 
       await page.keyboard.press('Escape');
       await mixedTip.waitFor({ state: 'hidden' });
       for (const [width, theme] of [[390, 'light'], [1440, 'dark']] as const) {
+        await revealWindowedTableRow(table, group);
         await page.setViewportSize({ width, height: 900 }); await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
         const anchor = page.locator('[data-tooltip-keyboard-anchor]');
         await anchor.click();
@@ -83,6 +95,8 @@ test('route list exposes group-only candidate scope and readable models without 
         assert.match(await tip.innerText(), /Kimi personal account/); assert.match(await tip.innerText(), /Kimi team account/);
         assert.doesNotMatch(await tip.innerText(), /\(personal\)|\(team\)|\(kimi-group\)/, 'ordinary source tooltips show names; IDs belong to the diagnostics');
         await page.keyboard.press('Escape'); await tip.waitFor({ state: 'hidden' });
+        await page.keyboard.press('Tab');
+        assert.equal(await range.evaluate(element => element === document.activeElement), false);
         await range.tap(); await describedTooltip(range, /Kimi personal account/);
         const bounds = await tip.boundingBox(); assert.ok(bounds && bounds.x >= -1 && bounds.x + bounds.width <= width + 1);
         const model = group.locator('.route-model-name').first();
@@ -98,4 +112,117 @@ test('route list exposes group-only candidate scope and readable models without 
     }
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await server.close(); }
+});
+
+test('large route and request tables retain stable actions with a viewport-sized DOM', { timeout: 180_000 }, async () => {
+  const baseline = process.env.MTC_TABLE_BASELINE === '1';
+  const sizes = (process.env.MTC_TABLE_SCALE_SIZES ?? '1000,10000,100004').split(',').map(Number);
+  assert.ok(sizes.every(size => Number.isSafeInteger(size) && size > 0));
+  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen(); const address = server.httpServer!.address(); assert.ok(address && typeof address !== 'string');
+  const fixturePort = address.port;
+  const browser = await chromium.launch({ headless: true });
+  const results: Array<Record<string, unknown>> = [];
+  const artifacts = fileURLToPath(new URL('../e2e-artifacts/route-list-scale/', import.meta.url));
+  await mkdir(artifacts, { recursive: true });
+  try {
+    for (const kind of ['routes', 'requests'] as const) for (const size of sizes) {
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      const failures: string[] = [];
+      page.on('pageerror', error => failures.push(error.message));
+      await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+      const id = (index: number) => `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`;
+      const attribute = kind === 'routes' ? 'data-route-id' : 'data-request-id';
+      const table = page.locator(kind === 'routes' ? '.model-route-list' : '.request-table');
+      const result: Record<string, unknown> = { kind, size, phase: baseline ? 'baseline' : 'windowed', outcome: 'started' };
+      results.push(result);
+      try {
+        await page.goto(`http://127.0.0.1:${fixturePort}/e2e/fixtures/route-list-scope.html?scale=${size}&kind=${kind}`);
+        await table.locator(`[${attribute}="${id(0)}"]`).waitFor();
+        if (!baseline) await page.waitForFunction(({ selector, count }) => document.querySelector(selector)?.getAttribute('aria-rowcount') === String(count + 1), { selector: kind === 'routes' ? '.model-route-list' : '.request-table', count: size });
+        else assert.equal(await table.locator(`tbody tr[${attribute}]`).count(), size);
+        const initial = await page.evaluate(({ selector, attribute }) => {
+          const table = document.querySelector(selector)!;
+          const viewport = table.closest('.table-scroll') as HTMLElement;
+          const rows = [...table.querySelectorAll<HTMLElement>(`tbody tr[${attribute}]`)];
+          const memory = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
+          return { ...window.tableScale, readyMs: performance.now() - window.tableScale.startedAt,
+            mountedRows: rows.length, documentNodes: document.querySelectorAll('*').length,
+            viewportHeight: viewport.clientHeight, mountedHeight: rows.reduce((sum, row) => sum + row.getBoundingClientRect().height, 0),
+            largestRow: rows.reduce((max, row) => Math.max(max, row.getBoundingClientRect().height), 0), heapBytes: memory?.usedJSHeapSize ?? null };
+        }, { selector: kind === 'routes' ? '.model-route-list' : '.request-table', attribute });
+        if (!baseline) {
+          assert.ok(initial.mountedRows < size, 'complete metadata must not mount the complete table');
+          assert.ok(initial.mountedHeight <= initial.viewportHeight * 3 + initial.largestRow * 3, 'resident DOM follows the viewport and measured boundary/focus rows');
+        }
+        assert.equal(initial.pageReads, kind === 'routes' ? Math.floor(size / 100) + 1 : 0);
+        let filterMs: number | null = null;
+        const scrollStarted = performance.now();
+        await table.evaluate(element => { const viewport = element.closest('.table-scroll')!; viewport.scrollTop = viewport.scrollHeight; });
+        const last = table.locator(`[${attribute}="${id(size - 1)}"]`);
+        await last.waitFor();
+        const scrollMs = performance.now() - scrollStarted;
+        if (kind === 'requests') {
+          await last.getByRole('button', { name: /^Open details for / }).click();
+          assert.equal(await page.locator('[data-table-selection]').innerText(), id(size - 1));
+        } else {
+          await last.getByRole('button', { name: 'Edit', exact: true }).click();
+          const editorName = `Edit Scale model ${String(size - 1).padStart(6, '0')}`;
+          const editor = page.getByRole('region', { name: editorName, exact: true });
+          await editor.waitFor();
+          assert.equal(await editor.getByRole('textbox', { name: /^Public model/ }).inputValue(), `Scale model ${String(size - 1).padStart(6, '0')}`);
+          await page.locator('.create-journey[data-open="true"]').getByRole('button', { name: 'Close', exact: true }).click();
+          await editor.waitFor({ state: 'hidden' });
+          const filterStarted = performance.now();
+          await page.getByRole('textbox', { name: 'Search model names', exact: true }).fill(`Scale model ${String(size - 1).padStart(6, '0')}`);
+          await page.waitForFunction(({ selector, expected }) => {
+            const rows = document.querySelectorAll(`${selector} tbody tr[data-route-id]`);
+            return rows.length === 1 && rows[0].getAttribute('data-route-id') === expected;
+          }, { selector: '.model-route-list', expected: id(size - 1) });
+          filterMs = performance.now() - filterStarted;
+          await page.getByRole('textbox', { name: 'Search model names', exact: true }).fill('');
+          await page.waitForFunction(({ count, baseline }) => {
+            const table = document.querySelector('.model-route-list');
+            return baseline ? table?.querySelectorAll('tbody tr[data-route-id]').length === count : table?.getAttribute('aria-rowcount') === String(count + 1);
+          }, { count: size, baseline });
+          await table.evaluate(element => { element.closest('.table-scroll')!.scrollTop = 0; });
+          await table.locator(`[${attribute}="${id(0)}"]`).waitFor();
+        }
+        if (!baseline) {
+          const modelLabel = kind === 'routes' ? 'Public model' : 'Model';
+          const sortHeader = table.locator('th').filter({ has: page.getByRole('button', { name: modelLabel, exact: true }) });
+          const columnFilter = sortHeader.getByRole('textbox', { name: `Filter: ${modelLabel}`, exact: true });
+          await columnFilter.fill(`Scale model ${String(size - 1).padStart(6, '0')}`);
+          await page.waitForFunction(({ selector, attribute, expected }) => {
+            const rows = document.querySelectorAll(`${selector} tbody tr[${attribute}]`);
+            return rows.length === 1 && rows[0].getAttribute(attribute) === expected;
+          }, { selector: kind === 'routes' ? '.model-route-list' : '.request-table', attribute, expected: id(size - 1) });
+          await columnFilter.fill('');
+          await sortHeader.getByRole('button').click();
+          assert.equal(await sortHeader.getAttribute('aria-sort'), 'ascending');
+          await sortHeader.getByRole('button').click();
+          assert.equal(await sortHeader.getAttribute('aria-sort'), 'descending');
+          await table.evaluate(element => { element.closest('.table-scroll')!.scrollTop = 0; });
+          await table.locator(`[${attribute}="${id(size - 1)}"]`).waitFor();
+          await last.evaluate(row => row.focus());
+          await page.keyboard.press('End');
+          await page.waitForFunction(({ attribute, expected }) => document.activeElement?.getAttribute(attribute) === expected, { attribute, expected: id(0) });
+          await page.keyboard.press('Home');
+          await page.waitForFunction(({ attribute, expected }) => document.activeElement?.getAttribute(attribute) === expected, { attribute, expected: id(size - 1) });
+        }
+        assert.equal(await page.evaluate(() => window.routeListWrites), 0);
+        assert.deepEqual(failures, []);
+        Object.assign(result, initial, { kind, scrollMs, filterMs, outcome: 'passed' });
+      } catch (reason) {
+        Object.assign(result, { outcome: 'failed', failureType: reason instanceof Error ? reason.name : 'Unknown' });
+        throw reason;
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(`${artifacts}/${baseline ? 'baseline' : 'windowed'}.json`, JSON.stringify(results, null, 2));
+    await browser.close(); await server.close();
+  }
 });

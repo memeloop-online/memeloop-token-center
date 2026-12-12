@@ -508,8 +508,7 @@ impl Database {
         .await?;
         publish_generation_terminal_effects(&mut transaction, &input.job_id.to_string(), now)
             .await?;
-        let tenant_id: String = job.try_get("tenant_id")?;
-        let key_id = key_id.to_string();
+        let _: String = job.try_get("tenant_id")?;
         let request_id = input.job_id.to_string();
         super::super::super::history_immutable_outbox::capture_generation_in_transaction(
             &mut transaction,
@@ -537,12 +536,9 @@ impl Database {
             ),
             None => None,
         };
-        let inserted = crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-            &mut transaction,
-            prepared,
-            now,
-        )
-        .await?;
+        let inserted = self
+            .publish_or_defer_generation_event(&mut transaction, input.job_id, prepared, now)
+            .await?;
         if inserted != 1 {
             return Err(AppError::internal("finish_site_5"));
         }

@@ -55,6 +55,7 @@ async fn delivery_preserves_results_and_records_cancelled_capacity_waits() {
                 },
                 SseDeliveryFrame {
                     bytes: bytes.clone(),
+                    output_charged: false,
                     billable,
                     terminal: false,
                 },
@@ -75,6 +76,7 @@ async fn delivery_preserves_results_and_records_cancelled_capacity_waits() {
             },
             SseDeliveryFrame {
                 bytes,
+                output_charged: false,
                 billable: true,
                 terminal: true,
             },
@@ -185,6 +187,7 @@ async fn delivery_failure_log_uses_only_fixed_safe_fields() {
             },
             SseDeliveryFrame {
                 bytes: Bytes::from_static(CANARY.as_bytes()),
+                output_charged: false,
                 billable: true,
                 terminal: true,
             },

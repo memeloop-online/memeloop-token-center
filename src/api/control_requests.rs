@@ -79,7 +79,9 @@ pub(super) async fn plugin_manifests(
 ) -> Result<impl IntoResponse, AppError> {
     let (_, epoch) = require_directory_service(&headers, &state, "plugins:read").await?;
     let state = state.pin_application_plugins().await?;
-    directory_response(Json(state.plugins.manifests()), epoch)
+    let manifests = state.plugins.manifests();
+    super::web::prewarm_plugin_encodings(&state.plugins, &manifests);
+    directory_response(Json(manifests), epoch)
 }
 
 pub(super) async fn configuration_schemas(

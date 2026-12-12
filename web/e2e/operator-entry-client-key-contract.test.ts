@@ -14,7 +14,8 @@ test('operator browser authentication has no credential candidate, bearer marker
 });
 
 test('operator sign-in is a same-origin user action and logout requires a confirmed server response', () => {
-  assert.match(operator, /href="\/operator\/auth\/login"/);
+  assert.match(operator, /const loginHref = operatorLoginHref\(activeRoute,/);
+  assert.match(operator, /href=\{loginHref\}/);
   assert.doesNotMatch(operator, /location\.(assign|replace)|history\.back/);
   assert.match(scope, /fetch\('\/operator\/auth\/logout'/);
   assert.match(scope, /method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error'/);

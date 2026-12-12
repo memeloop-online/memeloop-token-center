@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { readWindowedTableColumn, revealWindowedTableRow } from './support/windowed-table.js';
 import { chromium, type Route } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
 import { createServer } from 'vite';
@@ -46,6 +47,21 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/self-request-refresh.html`);
     const credential = page.getByLabel('Client credential', { exact: true });
     await credential.fill('first');
+    // Keep the clipboard mock in the browser realm without Node-side
+    // transpilation of its accessor and async method.
+    await page.evaluate(`(() => {
+      let writes = 0;
+      Object.defineProperty(window, 'fixtureCopyWrites', { get: () => writes });
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: async () => { writes += 1; throw new DOMException('Clipboard denied', 'NotAllowedError'); },
+      } });
+    })()`);
+    await page.getByRole('button', { name: 'Copy credential', exact: true }).click();
+    const copyFailure = page.getByRole('status').filter({ hasText: /^Request failed$/ });
+    await copyFailure.waitFor({ state: 'visible' });
+    assert.equal(await copyFailure.getAttribute('aria-live'), 'polite');
+    assert.equal(await page.evaluate(() => (window as Window & { fixtureCopyWrites?: number }).fixtureCopyWrites), 1, 'clipboard refusal does not repeat the secret write');
+    assert.equal(await copyFailure.textContent(), 'Request failed', 'visible copy feedback never includes the credential');
     await page.getByRole('button', { name: 'Continue', exact: true }).click();
     await page.getByRole('button', { name: 'Clear credential', exact: true }).click();
     await credential.fill('second');
@@ -88,8 +104,11 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await cadence.press('Home');
     await waitForCadenceText('Manual');
     await page.getByRole('button', { name: 'Load older requests', exact: true }).click();
+    await revealWindowedTableRow(page.locator('.request-table'), page.locator('.request-model-cell code').filter({ hasText: /^older-second$/ }));
     await page.locator('.request-model-cell code').filter({ hasText: /^older-second$/ }).waitFor();
-    const loaded = await page.locator('.request-id-control.compact code').allTextContents();
+    const table = page.locator('.request-table');
+    const loaded = await readWindowedTableColumn(table, '.request-id-control.compact code');
+    assert.deepEqual(loaded, [...firstPage.map(row => row.request_id), 'older-second']);
     historyRefresh = true;
     const refreshStarted = page.waitForRequest(request => new URL(request.url()).pathname === '/self/v1/requests', { timeout: 5_000 });
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
@@ -97,7 +116,9 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await page.locator('[role="status"][data-refresh-state="refreshing"]').waitFor();
     await heldHistoryRefresh!.fulfill({ json: [request('new-injected', 2_000), ...firstPage.slice(0, 49)] });
     await waitForCadenceText('Manual');
-    assert.deepEqual(await page.locator('.request-id-control.compact code').allTextContents(), loaded, 'refresh cannot inject or reorder an explicit history window');
+    const refreshed = await readWindowedTableColumn(table, '.request-id-control.compact code');
+    assert.deepEqual(refreshed, loaded, 'refresh cannot inject or reorder an explicit history window');
+    assert.equal(refreshed.includes('new-injected'), false);
     assert.equal(await page.getByText('new-injected', { exact: true }).count(), 0);
 
     historyRefresh = false;

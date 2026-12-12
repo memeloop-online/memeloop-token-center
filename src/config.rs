@@ -9,8 +9,6 @@ pub const DEFAULT_PRICING_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/m
 pub const DEFAULT_GATEWAY_BODY_READ_CONCURRENCY: u32 = 1_024;
 pub const MAX_GATEWAY_BODY_READ_CONCURRENCY: u32 = 8_192;
 pub const DEFAULT_RESPONSES_BODY_MAX_BYTES: u32 = 64 * 1024 * 1024;
-pub const MIN_RESPONSES_BODY_MAX_BYTES: u32 = 4 * 1024 * 1024;
-pub const MAX_RESPONSES_BODY_MAX_BYTES: u32 = 256 * 1024 * 1024;
 pub const DEFAULT_RESPONSES_BODY_READ_CONCURRENCY: u32 = DEFAULT_GATEWAY_BODY_READ_CONCURRENCY;
 pub const DEFAULT_RESPONSES_REQUEST_SPOOL_PATH: &str =
     "/var/lib/memeloop-token-center/request-spool";
@@ -21,6 +19,28 @@ pub const DEFAULT_UPSTREAM_SHARED_PROBE_ATTEMPTS: u32 = 1;
 pub const MAX_UPSTREAM_SHARED_PROBE_ATTEMPTS: u32 = 4;
 pub const DEFAULT_ARCHIVE_SPOOL_COMPRESSION_ENABLED: bool = false;
 pub const DEFAULT_TERMINAL_PROJECTION_ENABLED: bool = true;
+
+/// Deployment-controlled activation after compatible publishers and consumers
+/// have been verified on the same catalog. Off still drains accepted work.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeferredRequestEvents {
+    #[default]
+    Off,
+    Terminal,
+    TerminalAndArchive,
+}
+
+impl DeferredRequestEvents {
+    fn from_setting(value: &str) -> Result<Self, ConfigError> {
+        match value {
+            "off" => Ok(Self::Off),
+            "terminal" => Ok(Self::Terminal),
+            "terminal_and_archive" => Ok(Self::TerminalAndArchive),
+            _ => Err(ConfigError::InvalidDeferredRequestEvents),
+        }
+    }
+}
 
 const fn default_terminal_projection_enabled() -> bool {
     DEFAULT_TERMINAL_PROJECTION_ENABLED
@@ -132,6 +152,8 @@ pub enum RuntimeRole {
     Gateway,
     Control,
     Worker,
+    /// Bounded durable conversation projection without other worker lanes.
+    ConversationProjector,
     #[default]
     All,
 }
@@ -151,7 +173,7 @@ impl RuntimeRole {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct TrainingS3Config {
+pub struct ArchiveObjectS3Config {
     pub endpoint: String,
     pub bucket: String,
     pub region: String,
@@ -171,6 +193,8 @@ pub struct Config {
     pub database_aux_pool_max_connections: u32,
     #[serde(default = "default_terminal_projection_enabled")]
     pub terminal_projection_enabled: bool,
+    #[serde(default)]
+    pub deferred_request_events: DeferredRequestEvents,
     /// Weighted raw body/JSON/ciphertext memory admission, shared by all text routes.
     pub proxy_memory_budget_bytes: u64,
     /// Maximum concurrent readers without complete shared byte admission.
@@ -217,13 +241,12 @@ pub struct Config {
     pub s3_allow_http: bool,
     #[serde(default)]
     pub s3_timeouts: S3Timeouts,
-    /// Independent immutable training CAS. Legacy S3 settings retain their meaning.
+    /// Optional object backend. Primary S3 settings retain their meaning.
     #[serde(default)]
-    pub training_s3: Option<TrainingS3Config>,
+    pub archive_object_s3: Option<ArchiveObjectS3Config>,
+    /// Optional read-only binding for existing qualified archive objects.
     #[serde(default)]
-    pub training_cas_writes: bool,
-    #[serde(default)]
-    pub training_staging_writes: bool,
+    pub archive_historical_object_s3: Option<ArchiveObjectS3Config>,
     #[serde(default)]
     pub archive_response_write_rules: Option<String>,
     pub upstream_openai_url: Option<String>,
@@ -459,6 +482,10 @@ impl Config {
                 "MTC_TERMINAL_PROJECTION_ENABLED",
                 DEFAULT_TERMINAL_PROJECTION_ENABLED,
             ),
+            deferred_request_events: DeferredRequestEvents::from_setting(&env_string(
+                "MTC_DEFERRED_REQUEST_EVENTS",
+                "off",
+            ))?,
             proxy_memory_budget_bytes: env_u64(
                 "MTC_PROXY_MEMORY_BUDGET_BYTES",
                 DEFAULT_PROXY_MEMORY_BUDGET_BYTES,
@@ -467,10 +494,10 @@ impl Config {
                 "MTC_GATEWAY_BODY_READ_CONCURRENCY",
                 DEFAULT_GATEWAY_BODY_READ_CONCURRENCY,
             )?),
-            responses_body_max_bytes: responses_body_max_bytes(env_u32(
+            responses_body_max_bytes: env_u32(
                 "MTC_RESPONSES_BODY_MAX_BYTES",
                 DEFAULT_RESPONSES_BODY_MAX_BYTES,
-            )?),
+            )?,
             responses_request_spool_path: env_string(
                 "MTC_RESPONSES_REQUEST_SPOOL_PATH",
                 DEFAULT_RESPONSES_REQUEST_SPOOL_PATH,
@@ -514,19 +541,32 @@ impl Config {
             s3_secret_key: env::var("MTC_S3_SECRET_KEY").ok(),
             s3_allow_http: env_bool("MTC_S3_ALLOW_HTTP", false),
             s3_timeouts: S3Timeouts::from_env()?,
-            training_s3: match env::var("MTC_TRAINING_S3_ENDPOINT").ok() {
-                Some(endpoint) => Some(TrainingS3Config {
+            archive_object_s3: match env::var("MTC_ARCHIVE_OBJECT_S3_ENDPOINT").ok() {
+                Some(endpoint) => Some(ArchiveObjectS3Config {
                     endpoint,
-                    bucket: required("MTC_TRAINING_S3_BUCKET")?,
-                    region: env_string("MTC_TRAINING_S3_REGION", "us-east-1"),
-                    access_key: required("MTC_TRAINING_S3_ACCESS_KEY")?,
-                    secret_key: required("MTC_TRAINING_S3_SECRET_KEY")?,
-                    allow_http: env_bool("MTC_TRAINING_S3_ALLOW_HTTP", false),
+                    bucket: required("MTC_ARCHIVE_OBJECT_S3_BUCKET")?,
+                    region: env_string("MTC_ARCHIVE_OBJECT_S3_REGION", "us-east-1"),
+                    access_key: required("MTC_ARCHIVE_OBJECT_S3_ACCESS_KEY")?,
+                    secret_key: required("MTC_ARCHIVE_OBJECT_S3_SECRET_KEY")?,
+                    allow_http: env_bool("MTC_ARCHIVE_OBJECT_S3_ALLOW_HTTP", false),
                 }),
                 None => None,
             },
-            training_cas_writes: env_bool("MTC_TRAINING_CAS_WRITES", false),
-            training_staging_writes: env_bool("MTC_TRAINING_STAGING_WRITES", false),
+            archive_historical_object_s3: match env::var(
+                "MTC_ARCHIVE_HISTORICAL_OBJECT_S3_ENDPOINT",
+            )
+            .ok()
+            {
+                Some(endpoint) => Some(ArchiveObjectS3Config {
+                    endpoint,
+                    bucket: required("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_BUCKET")?,
+                    region: env_string("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_REGION", "us-east-1"),
+                    access_key: required("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_ACCESS_KEY")?,
+                    secret_key: required("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_SECRET_KEY")?,
+                    allow_http: env_bool("MTC_ARCHIVE_HISTORICAL_OBJECT_S3_ALLOW_HTTP", false),
+                }),
+                None => None,
+            },
             archive_response_write_rules: env::var("MTC_ARCHIVE_RESPONSE_WRITE_RULES").ok(),
             upstream_openai_url: env::var("MTC_UPSTREAM_OPENAI_URL").ok(),
             upstream_openai_key: env::var("MTC_UPSTREAM_OPENAI_KEY").ok(),
@@ -583,6 +623,7 @@ impl Config {
             database_max_connections: 8,
             database_aux_pool_max_connections: 2,
             terminal_projection_enabled: false,
+            deferred_request_events: DeferredRequestEvents::Off,
             proxy_memory_budget_bytes: DEFAULT_PROXY_MEMORY_BUDGET_BYTES,
             gateway_body_read_concurrency: DEFAULT_GATEWAY_BODY_READ_CONCURRENCY,
             responses_body_max_bytes: DEFAULT_RESPONSES_BODY_MAX_BYTES,
@@ -613,9 +654,8 @@ impl Config {
             s3_secret_key: None,
             s3_allow_http: true,
             s3_timeouts: S3Timeouts::default(),
-            training_s3: None,
-            training_cas_writes: false,
-            training_staging_writes: false,
+            archive_object_s3: None,
+            archive_historical_object_s3: None,
             archive_response_write_rules: None,
             upstream_openai_url: None,
             upstream_openai_key: None,
@@ -762,10 +802,6 @@ fn gateway_body_read_concurrency(value: u32) -> u32 {
     value
 }
 
-fn responses_body_max_bytes(value: u32) -> u32 {
-    value
-}
-
 fn default_responses_request_spool_path() -> String {
     DEFAULT_RESPONSES_REQUEST_SPOOL_PATH.to_owned()
 }
@@ -780,6 +816,8 @@ fn responses_body_read_concurrency(value: u32) -> u32 {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("MTC_DEFERRED_REQUEST_EVENTS must be off, terminal, or terminal_and_archive")]
+    InvalidDeferredRequestEvents,
     #[error(
         "MTC_PROXY_MEMORY_BUDGET_BYTES must be at least 256 MiB, fit the process memory counter, and be at least three times MTC_AUDIO_BODY_MAX_BYTES; pod memory must cover this budget plus 256 MiB"
     )]
@@ -843,9 +881,32 @@ mod tests {
             .remove("terminal_projection_enabled");
         let defaulted: Config = serde_json::from_value(document.clone()).unwrap();
         assert!(defaulted.terminal_projection_enabled);
+        assert_eq!(
+            defaulted.deferred_request_events,
+            DeferredRequestEvents::Off
+        );
+        for (value, expected) in [
+            ("off", DeferredRequestEvents::Off),
+            ("terminal", DeferredRequestEvents::Terminal),
+            (
+                "terminal_and_archive",
+                DeferredRequestEvents::TerminalAndArchive,
+            ),
+        ] {
+            assert_eq!(
+                DeferredRequestEvents::from_setting(value).unwrap(),
+                expected
+            );
+        }
+        assert!(DeferredRequestEvents::from_setting("true").is_err());
         document["terminal_projection_enabled"] = serde_json::json!(false);
+        document["deferred_request_events"] = serde_json::json!("terminal_and_archive");
         let rollback: Config = serde_json::from_value(document).unwrap();
         assert!(!rollback.terminal_projection_enabled);
+        assert_eq!(
+            rollback.deferred_request_events,
+            DeferredRequestEvents::TerminalAndArchive
+        );
     }
 
     #[test]
@@ -863,7 +924,7 @@ mod tests {
         config.proxy_memory_budget_bytes = 192 * 1024 * 1024;
         assert!(config.validate_proxy_memory_budget().is_err());
         config.proxy_memory_budget_bytes = DEFAULT_PROXY_MEMORY_BUDGET_BYTES;
-        config.responses_body_max_bytes = MAX_RESPONSES_BODY_MAX_BYTES;
+        config.responses_body_max_bytes = u32::MAX;
         assert!(config.validate_proxy_memory_budget().is_ok());
         config.proxy_memory_budget_bytes = 2 * 1024 * 1024 * 1024 + 1;
         assert!(config.validate_proxy_memory_budget().is_ok());
@@ -1049,13 +1110,13 @@ mod tests {
     }
 
     #[test]
-    fn gateway_body_read_concurrency_defaults_to_a_thousand_and_clamps() {
+    fn gateway_body_read_concurrency_defaults_and_preserves_explicit_values() {
         assert_eq!(DEFAULT_GATEWAY_BODY_READ_CONCURRENCY, 1_024);
-        assert_eq!(gateway_body_read_concurrency(0), 1);
+        assert_eq!(gateway_body_read_concurrency(0), 0);
         assert_eq!(gateway_body_read_concurrency(1_024), 1_024);
         assert_eq!(
             gateway_body_read_concurrency(MAX_GATEWAY_BODY_READ_CONCURRENCY + 1),
-            MAX_GATEWAY_BODY_READ_CONCURRENCY
+            MAX_GATEWAY_BODY_READ_CONCURRENCY + 1
         );
         assert_eq!(
             Config::for_test("sqlite::memory:".to_owned()).gateway_body_read_concurrency,
@@ -1069,16 +1130,8 @@ mod tests {
         assert_eq!(responses_body_read_concurrency(1_024), 1_024);
         assert_eq!(DEFAULT_RESPONSES_BODY_MAX_BYTES, 64 * 1024 * 1024);
         assert_eq!(
-            responses_body_max_bytes(MIN_RESPONSES_BODY_MAX_BYTES - 1),
-            MIN_RESPONSES_BODY_MAX_BYTES
-        );
-        assert_eq!(
-            responses_body_max_bytes(MAX_RESPONSES_BODY_MAX_BYTES + 1),
-            MAX_RESPONSES_BODY_MAX_BYTES
-        );
-        assert_eq!(
             responses_body_read_concurrency(MAX_RESPONSES_BODY_READ_CONCURRENCY + 1),
-            MAX_RESPONSES_BODY_READ_CONCURRENCY
+            MAX_RESPONSES_BODY_READ_CONCURRENCY + 1
         );
         assert_eq!(DEFAULT_AUDIO_BODY_MAX_BYTES, 25 * 1024 * 1024);
         let mut config = Config::for_test("sqlite::memory:".to_owned());
