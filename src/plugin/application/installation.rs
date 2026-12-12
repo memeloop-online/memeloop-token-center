@@ -1538,7 +1538,7 @@ fn read_package_checkpoint(
     let (source, digest) = reference.rsplit_once('@').ok_or(AppError::Forbidden)?;
     let mut found = None;
     let mut count = 0;
-    for entry in std::fs::read_dir(&root)
+    for entry in std::fs::read_dir(root)
         .map_err(|_| AppError::internal("installation_package_checkpoint_2"))?
     {
         control.check()?;
