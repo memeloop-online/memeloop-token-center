@@ -43,7 +43,7 @@ const baseState = required('MTC_MIXED_STATE');
 for (const [direction, firstHost, secondHost, database] of [
   ['old-submit-new-observe', 'MTC_OLD_HOST', 'MTC_NEW_HOST', 'mixed_old_submit'],
   ['new-submit-old-observe', 'MTC_NEW_HOST', 'MTC_OLD_HOST', 'mixed_new_submit'],
-]) {
+] as const) {
   const entered = event(), release = event(), done = event(), bootstrap = event();
   let posts = 0;
   const state = join(baseState, direction);
