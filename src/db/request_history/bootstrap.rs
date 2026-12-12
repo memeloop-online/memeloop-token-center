@@ -473,6 +473,24 @@ mod tests {
             .fetch_one(&mut *short_writer)
             .await
             .unwrap();
+        // Prepare and exercise the exact PID probe before taking the short
+        // writer lock. Connection checkout and a full pg_stat_activity scan
+        // must not compete with the production 100 ms lock budget.
+        let mut observer = admin.acquire().await.unwrap();
+        let queued_behind_writer = || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT $3 = ANY(pg_blocking_pids($1)) OR $3 = ANY(pg_blocking_pids($2))",
+            )
+            .bind(first_pid)
+            .bind(second_pid)
+            .bind(writer_pid)
+        };
+        assert!(
+            !queued_behind_writer()
+                .fetch_one(&mut *observer)
+                .await
+                .unwrap()
+        );
         sqlx::query("SELECT id FROM request_history_state WHERE id=1 FOR SHARE")
             .execute(&mut *short_writer)
             .await
@@ -480,13 +498,18 @@ mod tests {
         let release_writer = async {
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    let queued: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid IN ($1,$2) AND $3=ANY(pg_blocking_pids(pid)))")
-                        .bind(first_pid).bind(second_pid).bind(writer_pid)
-                        .fetch_one(&admin).await.unwrap();
-                    if queued { break; }
+                    if queued_behind_writer()
+                        .fetch_one(&mut *observer)
+                        .await
+                        .unwrap()
+                    {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-            }).await.expect("one activation must queue behind the short writer");
+            })
+            .await
+            .expect("one activation must queue behind the short writer");
             // A failed maintenance attempt never aborts a source transaction.
             sqlx::query("SELECT 1")
                 .execute(&mut *short_writer)
@@ -499,6 +522,7 @@ mod tests {
             database.history_activate_capture(),
             release_writer,
         );
+        drop(observer);
         assert_ne!(
             first_activation.is_ok(),
             second_activation.is_ok(),
