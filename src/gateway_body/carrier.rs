@@ -446,6 +446,7 @@ impl BodyCarrier {
         let mut page: Option<CapturePage> = None;
         let mut hash = blake3::Hasher::new();
         let mut pending_spill: Option<CaptureSpill> = None;
+        let mut groups = spill::ResponseGroups::default();
         let mut spill_error = None;
         let mut pressure = false;
         futures_util::pin_mut!(input);
@@ -465,7 +466,7 @@ impl BodyCarrier {
                         if response_spill_groups && pressure && spill_error.is_none()
                             && let Some(persistence) = &background_spill
                         {
-                            match source.prepare_spill(None, true, response_spill_groups) {
+                            match groups.prepare(&source) {
                                 Ok(Some(attempt)) => pending_spill = Some(CaptureSpill::start(attempt, persistence)),
                                 Ok(None) => pressure = false,
                                 Err(error) => { spill::observe_failure(&error); spill_error = Some(error); }
@@ -525,17 +526,34 @@ impl BodyCarrier {
                     .segments
                     .push(Arc::new(Mutex::new(Segment::Ram(bytes))));
                 spill_observation.accepted(length);
-                if needs_spill
-                    && pending_spill.is_none()
+                if response_spill_groups {
+                    groups.queued_bytes += length;
+                }
+                let full_group = response_spill_groups
+                    && groups.queued_bytes >= crate::archive::ARCHIVE_MULTIPART_PART_BYTES;
+                if (full_group || (needs_spill && pending_spill.is_none()))
                     && spill_error.is_none()
                     && let Some(persistence) = &background_spill
                 {
                     // The accepted allocation already owns its ingress credit.
                     // Submit one existing spill without waiting for its PUT ACK;
                     // later input and EOF keep the same source responsibility.
-                    match source.prepare_spill(None, true, response_spill_groups) {
+                    let attempt = if response_spill_groups {
+                        groups.prepare(&source)
+                    } else {
+                        source.prepare_spill(None, true, false)
+                    };
+                    match attempt {
                         Ok(Some(attempt)) => {
-                            pending_spill = Some(CaptureSpill::start(attempt, persistence));
+                            let writer = CaptureSpill::start(attempt, persistence);
+                            if pending_spill.is_some() {
+                                // Only full, prepaid groups can overlap. Each
+                                // writer returns credit on its own verified ACK.
+                                groups.writers.retain(|spill| !spill.writer_finished());
+                                groups.writers.push(writer);
+                            } else {
+                                pending_spill = Some(writer);
+                            }
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -698,9 +716,11 @@ impl BodyCarrier {
         // No reader can see a partially attached group. Under the same ledger
         // lock as ACK attachment, freeze any still-running group to cleanup-only.
         // Its real PUT continues; EOF keeps the original RAM without joining I/O.
-        if let Some(spill) = &pending_spill {
+        if pending_spill.is_some() || !groups.writers.is_empty() {
             let _ledger = source.owned_objects.lock().unwrap();
-            spill.freeze_group_attachment();
+            for spill in pending_spill.iter().chain(&groups.writers) {
+                spill.freeze_group_attachment();
+            }
         }
         source.segments.retain(
             |slot| !matches!(&*slot.lock().unwrap(), Segment::Ram(bytes) if bytes.is_empty()),
@@ -719,6 +739,9 @@ impl BodyCarrier {
             _ => None,
         };
         let source = Arc::new(source);
+        for spill in groups.writers {
+            spill.handoff(source.clone());
+        }
         if let Some(spill) = pending_spill {
             // EOF is complete in RAM. The same submitted task applies its ACK
             // later; neither forwarding nor EOF joins optional object I/O.
@@ -827,9 +850,6 @@ impl BodyCarrier {
                 return Err(AppError::storage("carrier_spill_in_progress"));
             }
         };
-        let Some(archive) = &self.archive else {
-            return Ok(None);
-        };
         let candidates = self
             .segments
             .iter()
@@ -852,6 +872,19 @@ impl BodyCarrier {
             candidates.into_iter().next()
         };
         let Some((index, _, _)) = selected else {
+            return Ok(None);
+        };
+        self.prepare_at(index, prepaid, capture_only, Arc::new(_owner))
+    }
+
+    fn prepare_at(
+        &self,
+        index: usize,
+        prepaid: Option<Arc<crate::api::proxy::persistence::WorkspaceGuard>>,
+        capture_only: bool,
+        guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<Option<PreparedSpill>, AppError> {
+        let Some(archive) = &self.archive else {
             return Ok(None);
         };
         let Segment::Ram(bytes) = self.segments[index].lock().unwrap().clone() else {
@@ -929,7 +962,7 @@ impl BodyCarrier {
             owner,
             locator,
             transport,
-            guard: _owner,
+            guard,
         }))
     }
 
@@ -1589,6 +1622,51 @@ mod tests {
         drop(source);
         assert_eq!(memory.snapshot().0, 0);
         assert_eq!(memory.snapshot().2, 0);
+    }
+
+    #[tokio::test]
+    async fn response_groups_return_credit_out_of_order_without_reordering_replay() {
+        const PART: usize = crate::archive::ARCHIVE_MULTIPART_PART_BYTES;
+        let memory = Arc::new(ProxyMemoryBudget::new((12 * PART) as u64));
+        let archive = ArchiveStore::single_put_memory_transport_for_test();
+        let chunks = (0..4u8).map(|tag| {
+            Ok::<_, std::io::Error>((
+                Bytes::from(vec![tag; PART / 2]),
+                Some(memory.try_reserve_ingress_bytes(PART / 2 + 256).unwrap()),
+            ))
+        });
+        let mut source = BodyCarrier::capture_owned(
+            stream::iter(chunks),
+            CarrierCapture::new(memory.clone(), Some(archive), key()),
+        )
+        .await
+        .unwrap();
+        let mut groups = spill::ResponseGroups::default();
+        groups.queued_bytes = PART * 2;
+        let first = groups.prepare(&source).unwrap().unwrap();
+        let second = groups.prepare(&source).unwrap().unwrap();
+        assert_eq!(groups.queued_bytes, 0);
+        assert!(groups.prepare(&source).unwrap().is_none());
+        let before = memory.snapshot().0;
+        assert_eq!(second.execute().await.unwrap().bytes, PART);
+        assert!(memory.snapshot().0 <= before - PART);
+        assert!(source.offload.try_lock().is_err());
+        assert_eq!(first.execute().await.unwrap().bytes, PART);
+        drop(groups);
+        assert_eq!(memory.snapshot().0, 0);
+        Arc::get_mut(&mut source).unwrap().segments.retain(
+            |slot| !matches!(&*slot.lock().unwrap(), Segment::Ram(bytes) if bytes.is_empty()),
+        );
+        let mut replay = source.open_stream();
+        let mut offset = 0;
+        while let Some(chunk) = replay.next().await {
+            let bytes = chunk.unwrap();
+            for byte in bytes {
+                assert_eq!(byte, (offset / (PART / 2)) as u8);
+                offset += 1;
+            }
+        }
+        assert_eq!(offset, PART * 2);
     }
 
     #[tokio::test]
