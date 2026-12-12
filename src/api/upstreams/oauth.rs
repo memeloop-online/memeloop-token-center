@@ -603,6 +603,16 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
             body.provider_driver
         )));
     }
+    if body.upstream_account_id.is_none()
+        && body
+            .provider_config
+            .get(crate::plugin::upstream_read::CONFIG_KEY)
+            .is_some()
+    {
+        return Err(AppError::BadRequest(
+            "bind a model catalog after connecting the account".into(),
+        ));
+    }
     let reauthorize = reauthorization_target_from_public_config(
         &state,
         body.upstream_account_id,

@@ -36,6 +36,7 @@ pub mod provider_forward;
 pub mod routing;
 pub(crate) mod service_data;
 mod ui_projection;
+pub(crate) mod upstream_read;
 pub use configuration::{
     ConfigurationSource, ResolvedConfigurationRevision, ResolvedTrafficSnapshot,
 };
@@ -181,6 +182,8 @@ pub struct PluginContributions {
     pub background_actions: Option<background_actions::BackgroundActionContribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_shim: Option<WireShimContribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_read: Option<upstream_read::UpstreamReadContribution>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -425,6 +428,8 @@ struct LoadedPlugin {
     background_action_component:
         Option<background_actions::bindings::BackgroundActionsPluginPre<HostState>>,
     wire_shim_component: Option<wire_shim_component::WireShimPluginPre<HostState>>,
+    // Retained for component acceptance until signed activation is available.
+    upstream_read_component: Option<upstream_read::Prepared>,
     ui_modules: BTreeMap<String, Arc<[u8]>>,
     configuration_validator: Option<crate::schema::CompiledSchema>,
     routing_validator: Option<crate::schema::CompiledSchema>,
@@ -1055,6 +1060,8 @@ impl PluginRuntime {
                 .as_ref()
                 .map(|routing| crate::schema::compile(&routing.schema))
                 .transpose()?;
+            let upstream_read_component =
+                upstream_read::prepare(&engine, &manifest, component.as_ref())?;
             plugins.push(LoadedPlugin {
                 manifest,
                 component,
@@ -1062,6 +1069,7 @@ impl PluginRuntime {
                 background_action_component,
                 routing_component,
                 wire_shim_component,
+                upstream_read_component,
                 ui_modules,
                 configuration_validator,
                 routing_validator,
@@ -2339,6 +2347,7 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
     network_proxy_strategy::validate_contribution(manifest)?;
     routing::validate_contribution(manifest)?;
     background_actions::validate_contribution(manifest)?;
+    upstream_read::validate(manifest)?;
     if manifest.id.is_empty()
         || manifest.id.len() > MAX_PLUGIN_ID_BYTES
         || !manifest
@@ -2408,9 +2417,11 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
                 manifest.id
             )));
         }
-    } else if manifest.wit_version.starts_with("0.3.") {
+    } else if manifest.wit_version.starts_with("0.3.")
+        && manifest.contributions.upstream_read.is_none()
+    {
         return Err(AppError::BadRequest(format!(
-            "plugin {} needs a wire shim contribution for WIT 0.3",
+            "plugin {} needs a wire shim or upstream read contribution for WIT 0.3",
             manifest.id
         )));
     }
@@ -3476,6 +3487,7 @@ mod tests {
                 background_action_component: None,
                 routing_component: None,
                 wire_shim_component: None,
+                upstream_read_component: None,
                 ui_modules: BTreeMap::new(),
                 configuration_validator: None,
                 routing_validator: None,

@@ -32,6 +32,16 @@ pub(in crate::api) async fn create_upstream(
     let state = state.pin_application_plugins().await?;
     require_service_tenant(&service, &body.tenant_external_id)?;
     let driver = canonicalize_provider_driver(&body.driver).to_owned();
+    if driver == crate::cursor_native::DRIVER
+        && body
+            .config
+            .get(crate::plugin::upstream_read::CONFIG_KEY)
+            .is_some()
+    {
+        return Err(AppError::BadRequest(
+            "bind a model catalog after connecting the account".into(),
+        ));
+    }
     if !state.providers.is_public(&driver) {
         return Err(AppError::BadRequest("unknown provider driver".into()));
     }
@@ -715,7 +725,14 @@ pub(in crate::api) async fn update_upstream(
     } else {
         super::config_secrets::preserve(&provider.config_schema, &previous_config, &mut config)?;
     }
-    if driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
+    let managed_binding = match driver.as_str() {
+        crate::oauth::managed::kimi::PROVIDER_DRIVER => {
+            Some(crate::plugin::provider_forward::CONFIG_KEY)
+        }
+        crate::cursor_native::DRIVER => Some(crate::plugin::upstream_read::CONFIG_KEY),
+        _ => None,
+    };
+    if let Some(key) = managed_binding
         && let Some(config) = config.as_object_mut()
     {
         // Authorize against the same revision the database will compare and
@@ -725,7 +742,6 @@ pub(in crate::api) async fn update_upstream(
                 "reload the upstream provider before saving it again".into(),
             ));
         }
-        let key = crate::plugin::provider_forward::CONFIG_KEY;
         let previous = current.config.get(key);
         if let Some(requested) = config.get(key) {
             if previous != (!requested.is_null()).then_some(requested) {
@@ -741,6 +757,8 @@ pub(in crate::api) async fn update_upstream(
     validate_provider_config_schema(&state, &driver, &config)?;
     if driver == crate::oauth::managed::kimi::PROVIDER_DRIVER {
         state.providers.bound_forward_plan(&driver, &config)?;
+    } else if driver == crate::cursor_native::DRIVER {
+        state.providers.bound_model_catalog(&driver, &config)?;
     }
     validate_upstream_destination(&driver, &config, &service, &state).await?;
     let model_sync_irrelevant_field = match driver.as_str() {
