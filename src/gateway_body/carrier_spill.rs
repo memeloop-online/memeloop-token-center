@@ -43,7 +43,6 @@ impl CaptureSpill {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn writer_finished(&self) -> bool {
         self.task.as_ref().is_some_and(|task| task.is_finished())
     }
@@ -107,7 +106,49 @@ pub(super) struct PreparedSpill {
     pub(super) owner: CarrierObjectOwner,
     pub(super) locator: String,
     pub(super) transport: SpillTransport,
-    pub(super) guard: tokio::sync::OwnedMutexGuard<()>,
+    pub(super) guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// One exclusive owner for disjoint, already paid groups of an unexposed
+/// response. Only the capture loop advances the cursor, never a PUT task.
+#[derive(Default)]
+pub(super) struct ResponseGroups {
+    owner: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
+    next: usize,
+    pub(super) queued_bytes: usize,
+    pub(super) writers: Vec<CaptureSpill>,
+}
+
+impl ResponseGroups {
+    pub(super) fn prepare(
+        &mut self,
+        source: &BodyCarrier,
+    ) -> Result<Option<PreparedSpill>, AppError> {
+        if self.next == source.segments.len() {
+            return Ok(None);
+        }
+        let owner = match &self.owner {
+            Some(owner) => owner,
+            None => self.owner.insert(Arc::new(
+                source
+                    .offload
+                    .clone()
+                    .try_lock_owned()
+                    .map_err(|_| AppError::storage("carrier_spill_in_progress"))?,
+            )),
+        };
+        let attempt = source.prepare_at(self.next, None, true, owner.clone())?;
+        if let Some(group) = &attempt {
+            self.next += 1 + group.following.len();
+            self.queued_bytes -= group.bytes.len()
+                + group
+                    .following
+                    .iter()
+                    .map(|(_, bytes)| bytes.len())
+                    .sum::<usize>();
+        }
+        Ok(attempt)
+    }
 }
 
 pub(super) enum SpillTransport {
