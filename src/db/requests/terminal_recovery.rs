@@ -177,11 +177,15 @@ impl Database {
             return Ok(current);
         }
         let applied = self
-            .project_claimed_terminal_projection_task(owner, identity.request_id)
-            .await?;
-        let replay_applied = self
-            .project_claimed_terminal_projection_task(owner, identity.request_id)
-            .await?;
+            .project_terminal_with_recovery(owner, identity.request_id, Some(identity))
+            .await
+            .0?;
+        // A deferred or changed source is not authorization to try the writer
+        // again. Verify idempotency only after a confirmed publication.
+        let replay_applied = applied
+            && self
+                .project_claimed_terminal_projection_task(owner, identity.request_id)
+                .await?;
         let mut after = self.inspect_terminal_recovery(identity).await?;
         after.applied = applied;
         after.replay_applied = replay_applied;
