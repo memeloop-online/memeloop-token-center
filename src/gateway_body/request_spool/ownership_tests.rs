@@ -61,8 +61,16 @@ async fn empty_carrier_has_no_fabricated_body_credit() {
         let admitted = admit(path, Body::empty(), None, &budget, &spool)
             .await
             .unwrap();
-        assert_eq!(budget.snapshot().0, 0);
+        let source = admitted
+            .extensions()
+            .get::<Arc<super::RequestSpool>>()
+            .unwrap();
+        assert_eq!(source.len(), 0);
+        assert_eq!(source.read_all().await.unwrap(), Bytes::new());
+        assert_eq!(budget.snapshot().0, REQUEST_SPOOL_CHUNK_BYTES);
+
         drop(admitted);
+        assert_eq!(budget.snapshot().0, 0);
         assert_eq!(spool.snapshot().active_files, 0);
         assert!(!directory.path().join("unused-body-path").exists());
     }
@@ -119,7 +127,10 @@ async fn responses_transport_sized_first_frame_and_false_length_at_byte_boundary
                     let spool = RequestSpoolAdmission::new(directory.path().to_owned());
                     let budget = Arc::new(ProxyMemoryBudget::new(BUDGET_BYTES));
                     let held = budget.reservation();
-                    let held_bytes = BUDGET_BYTES as usize - frame_allowance;
+                    // Leave one quantum for request metadata in both cases.
+                    // The separate frame allowance is the only body credit.
+                    let metadata_credit = REQUEST_SPOOL_CHUNK_BYTES;
+                    let held_bytes = BUDGET_BYTES as usize - metadata_credit - frame_allowance;
                     assert!(held.try_grow(held_bytes, 1));
                     let observed = budget.clone();
                     let (polled, first_poll) = tokio::sync::oneshot::channel();
@@ -132,7 +143,7 @@ async fn responses_transport_sized_first_frame_and_false_length_at_byte_boundary
                     let capture = tokio::spawn(async move {
                         admit(path, body, declared, &active_budget, &active_spool).await
                     });
-                    assert_eq!(first_poll.await.unwrap(), held_bytes);
+                    assert_eq!(first_poll.await.unwrap(), held_bytes + metadata_credit);
                     if declared == Some(1) {
                         assert!(matches!(
                             capture.await.unwrap(),
@@ -158,7 +169,7 @@ async fn responses_transport_sized_first_frame_and_false_length_at_byte_boundary
                         );
                         assert!(!owner.upload_outcome().await);
                         let competing = if frame_allowance == 0 { 0 } else { held_bytes };
-                        assert!(budget.snapshot().0 >= competing + frame_bytes);
+                        assert!(budget.snapshot().0 >= competing + metadata_credit + frame_bytes);
                         assert_eq!(spool.snapshot().active_files, 1);
                         drop(admitted);
                     }

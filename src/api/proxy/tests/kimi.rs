@@ -152,12 +152,24 @@ async fn kimi_error_envelopes_preserve_original_bytes_and_safe_internal_classifi
             assert_eq!(record.route_id, Some(fixture.route_id));
             assert_eq!((record.input_tokens, record.output_tokens), (0, 0));
             assert_eq!(record.cost, "0");
-            let refs = fixture
-                .state
-                .db
-                .request_archive_refs(fixture.key_id, request_id)
-                .await
-                .unwrap();
+            let refs = if expected_reason.is_some() {
+                upstream_error_details::wait_for_rejection_summary(&fixture, request_id).await
+            } else {
+                fixture
+                    .state
+                    .db
+                    .request_archive_refs(fixture.key_id, request_id)
+                    .await
+                    .unwrap()
+            };
+            assert!(
+                !refs
+                    .response_object
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("inline-json:"),
+                "{label}"
+            );
             assert_eq!(
                 fixture
                     .state
@@ -192,7 +204,13 @@ async fn kimi_error_envelopes_preserve_original_bytes_and_safe_internal_classifi
                     assert_eq!(detail.response_body, original);
                 } else {
                     assert_eq!(detail.response_body, Value::Null);
-                    assert!(!detail.archive.response.complete);
+                    assert!(detail.archive.response.complete);
+                    assert_eq!(
+                        detail.archive.response.preview,
+                        Some(crate::model::RequestArchivePreviewView::Stream {
+                            bytes: body.len() as u64,
+                        })
+                    );
                 }
             } else {
                 assert_eq!(detail.response_body, Value::String(body.clone()));
@@ -207,9 +225,11 @@ async fn kimi_error_envelopes_preserve_original_bytes_and_safe_internal_classifi
                     .unwrap()
                     .contains(canary)
             );
-            assert_eq!(record.supplier_error, detail.view.supplier_error);
+            // Overview readers never fetch the separately archived supplier summary.
+            assert!(record.supplier_error.is_none(), "{label}");
             assert_eq!(
-                record
+                detail
+                    .view
                     .supplier_error
                     .as_ref()
                     .filter(|summary| summary.category != "upstream")

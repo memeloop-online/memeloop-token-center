@@ -148,6 +148,15 @@ impl CodexClients {
         route: &ResolvedUpstream,
         selection_generation: i64,
     ) -> Result<ClientSnapshot, &'static str> {
+        self.transport_snapshot_for_protocol(route, selection_generation, false)
+    }
+
+    pub(crate) fn transport_snapshot_for_protocol(
+        &self,
+        route: &ResolvedUpstream,
+        selection_generation: i64,
+        websocket: bool,
+    ) -> Result<ClientSnapshot, &'static str> {
         #[cfg(test)]
         if let Some(client) = self
             .test_client
@@ -162,7 +171,10 @@ impl CodexClients {
                 proxy_fingerprint: None,
             });
         }
-        let policy = CodexTransportPolicy::parse(route.config.get("transport_policy"))?;
+        let mut policy = CodexTransportPolicy::parse(route.config.get("transport_policy"))?;
+        if websocket {
+            policy.http_protocol = crate::provider::CodexHttpProtocol::Http1Only;
+        }
         let mut key = ClientKey::new(route, policy);
         key.selection_generation = selection_generation;
         self.client_snapshot(key, policy, route.credential.proxy().map(|(url, _)| url))

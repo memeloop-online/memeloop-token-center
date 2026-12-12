@@ -1,4 +1,4 @@
-//! Shared deterministic projection, executed by the CI-built real Rust guest.
+//! Shared deterministic projection, executed by the prebuilt real Rust guest.
 use memeloop_token_center::{
     db::Database,
     plugin::{PluginRuntime, routing::GroupRoutingInput},
@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 #[tokio::test]
-#[ignore = "requires MTC_SOONEST_RESET_PACKAGE built in CI"]
+#[ignore = "requires MTC_SOONEST_RESET_PACKAGE supplied to CI"]
 async fn soonest_reset_real_component_orders_only_fresh_eligible_slots() {
     let source =
         PathBuf::from(std::env::var("MTC_SOONEST_RESET_PACKAGE").expect("real package required"));

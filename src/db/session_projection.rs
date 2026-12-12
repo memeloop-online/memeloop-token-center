@@ -31,6 +31,15 @@ pub(crate) async fn add_request_fact_to_session_projection_in_transaction(
     direction: i64,
 ) -> Result<(), AppError> {
     lock_request_stats_projection_writer_in_transaction(tx).await?;
+    add_request_fact_to_session_projection_with_stats_gate_held(tx, request_id, direction).await
+}
+
+// The caller joined the writer cohort before taking request/financial locks.
+pub(super) async fn add_request_fact_to_session_projection_with_stats_gate_held(
+    tx: &mut Transaction<'_, Any>,
+    request_id: &str,
+    direction: i64,
+) -> Result<(), AppError> {
     sqlx::query(
         r#"INSERT INTO session_usage_totals (
                tenant_id, key_id, session_id, currency, last_activity_at,

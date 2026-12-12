@@ -21,6 +21,20 @@ pub(crate) struct AllocationUsage {
     pub tokens: u64,
 }
 
+fn allocation_usage_select(account_count: usize) -> String {
+    let accounts = if account_count == 0 {
+        "NULL".to_owned()
+    } else {
+        (3..account_count + 3)
+            .map(|index| format!("${index}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "SELECT account_id,hour_bucket,CAST(SUM(requests) AS BIGINT) AS requests,CAST(SUM(tokens) AS BIGINT) AS tokens FROM (SELECT account_id,hour_bucket,requests,tokens FROM group_allocation_usage WHERE tenant_id=$1 AND hour_bucket>=$2 AND account_id IN ({accounts}) UNION ALL SELECT account_id,hour_bucket,requests,CAST(0 AS BIGINT) AS tokens FROM group_allocation_pending WHERE tenant_id=$1 AND hour_bucket>=$2 AND account_id IN ({accounts})) AS history GROUP BY account_id,hour_bucket"
+    )
+}
+
 fn allocation_refresh_error(stage: &'static str, error: sqlx::Error) -> AppError {
     let code = error.as_database_error().and_then(|error| error.code());
     tracing::warn!(
@@ -34,6 +48,7 @@ fn allocation_refresh_error(stage: &'static str, error: sqlx::Error) -> AppError
 }
 
 impl Database {
+    #[cfg(test)]
     pub(crate) async fn allocation_revision(&self, tenant: Uuid) -> Result<i64, AppError> {
         Ok(
             sqlx::query_scalar(
@@ -264,6 +279,44 @@ impl Database {
         Ok(())
     }
 
+    /// Read the revision fence and its usage input from one statement snapshot.
+    /// Preference selection stays separate so an established session does not
+    /// acquire history relations or change its existing reservation path.
+    pub(crate) async fn allocation_revision_and_usage(
+        &self,
+        tenant: Uuid,
+        accounts: &[String],
+        now: i64,
+    ) -> Result<(i64, Vec<AllocationUsage>), AppError> {
+        let usage = allocation_usage_select(accounts.len());
+        let sql = format!(
+            "SELECT fence.revision,usage.account_id,usage.hour_bucket,usage.requests,usage.tokens FROM (SELECT COALESCE((SELECT revision FROM group_allocation_revisions WHERE tenant_id=$1),CAST(0 AS BIGINT)) AS revision) AS fence LEFT JOIN ({usage}) AS usage ON 1=1"
+        );
+        // Only parameter indices are generated; all scope/account values bind.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(tenant.to_string())
+            .bind(now / HOUR_MS - 23);
+        for account in accounts {
+            query = query.bind(account);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let revision = rows[0].get("revision");
+        let usage = rows
+            .into_iter()
+            .filter_map(|row| {
+                let account = row.get::<Option<String>, _>("account_id")?;
+                Some(AllocationUsage {
+                    account,
+                    hour: row.get("hour_bucket"),
+                    requests: row.get::<i64, _>("requests").max(0) as u64,
+                    tokens: row.get::<i64, _>("tokens").max(0) as u64,
+                })
+            })
+            .collect();
+        Ok((revision, usage))
+    }
+
+    #[cfg(test)]
     pub(crate) async fn allocation_usage(
         &self,
         tenant: Uuid,
@@ -273,13 +326,7 @@ impl Database {
         if accounts.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = (3..accounts.len() + 3)
-            .map(|index| format!("${index}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT account_id,hour_bucket,CAST(SUM(requests) AS BIGINT) AS requests,CAST(SUM(tokens) AS BIGINT) AS tokens FROM (SELECT account_id,hour_bucket,requests,tokens FROM group_allocation_usage WHERE tenant_id=$1 AND hour_bucket>=$2 AND account_id IN ({placeholders}) UNION ALL SELECT account_id,hour_bucket,requests,CAST(0 AS BIGINT) AS tokens FROM group_allocation_pending WHERE tenant_id=$1 AND hour_bucket>=$2 AND account_id IN ({placeholders})) AS history GROUP BY account_id,hour_bucket"
-        );
+        let sql = allocation_usage_select(accounts.len());
         // SQL interpolation contains only generated parameter indices; account values are bound.
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(tenant.to_string())
@@ -314,7 +361,20 @@ mod tests {
         let now = unix_millis();
         let accounts = vec!["a".to_owned(), "b".to_owned()];
         let session = Uuid::now_v7();
+        let (empty_revision, empty_usage) = first
+            .allocation_revision_and_usage(tenant, &accounts, now)
+            .await
+            .unwrap();
+        assert_eq!(empty_revision, 0);
+        assert!(empty_usage.is_empty());
+        let (empty_revision, empty_usage) = first
+            .allocation_revision_and_usage(tenant, &[], now)
+            .await
+            .unwrap();
+        assert_eq!(empty_revision, 0);
+        assert!(empty_usage.is_empty());
         let mut retries = 0;
+        let mut expected_session_account = "a";
         for index in 0..32 {
             let revision = first.allocation_revision(tenant).await.unwrap();
             let left_request = Uuid::now_v7();
@@ -342,8 +402,8 @@ mod tests {
             assert_ne!(left, right, "exactly one revision holder reserves first");
             let loser = if left { &second } else { &first };
             let request = if left { right_request } else { left_request };
-            let usage = loser
-                .allocation_usage(tenant, &accounts, now)
+            let (revision, usage) = loser
+                .allocation_revision_and_usage(tenant, &accounts, now)
                 .await
                 .unwrap();
             let a: u64 = usage
@@ -361,20 +421,32 @@ mod tests {
                 b + 1,
                 "the second gateway sees the first reservation immediately"
             );
-            let revision = loser.allocation_revision(tenant).await.unwrap();
             assert!(
                 loser
                     .allocation_reserve(
                         tenant,
                         Some(revision),
                         request,
-                        None,
+                        if left { None } else { Some(session) },
                         ("b", 1),
                         now + index
                     )
                     .await
                     .unwrap()
             );
+            expected_session_account = if left { "a" } else { "b" };
+            assert_eq!(
+                loser
+                    .allocation_session(tenant, session, now + index)
+                    .await
+                    .unwrap(),
+                Some((expected_session_account.to_owned(), 1)),
+                "the session-bearing request keeps its identity when retrying the revision fence"
+            );
+            let bound_request: String = sqlx::query_scalar(
+                "SELECT request_id FROM group_allocation_sessions WHERE tenant_id=$1 AND session_key=$2"
+            ).bind(tenant.to_string()).bind(session.to_string()).fetch_one(&loser.pool).await.unwrap();
+            assert_eq!(bound_request, left_request.to_string());
             retries += 1;
         }
         assert_eq!(retries, 32);
@@ -403,7 +475,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(persisted.0, "a");
+        assert_eq!(persisted, (expected_session_account.to_owned(), 1));
         let request = Uuid::now_v7();
         let revision = first.allocation_revision(tenant).await.unwrap();
         assert!(
@@ -714,9 +786,9 @@ mod tests {
             .bind(backlog_tenant.to_string()).bind(now/HOUR_MS).execute(&restarted.pool).await.unwrap();
         let started = std::time::Instant::now();
         for _ in 0..32 {
-            let usage = tokio::time::timeout(
+            let (_, usage) = tokio::time::timeout(
                 std::time::Duration::from_millis(25),
-                restarted.allocation_usage(backlog_tenant, &accounts, now),
+                restarted.allocation_revision_and_usage(backlog_tenant, &accounts, now),
             )
             .await
             .expect("compact history stays inside allocation budget with 25000 pending requests")

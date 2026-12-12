@@ -47,7 +47,9 @@ pub(crate) struct KeyPairTerminalInput<'a> {
 
 impl Database {
     pub(crate) fn key_pair_signals_enabled(&self) -> bool {
-        self.schema_track.get() == Some(&super::super::capability::SchemaTrack::Linear167)
+        self.schema_track
+            .get()
+            .is_some_and(|track| track.linear_generation() >= 167)
     }
 
     /// Makes a streaming terminal visible to every gateway replica before the

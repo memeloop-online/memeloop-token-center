@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { Then } from '@cucumber/cucumber';
 import { baseURL } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
-import { operatorCredentialEntryForm } from './dogfood.support.js';
 
 const immutable = 'public, max-age=31536000, immutable';
 const operatorChunk = /^\/ui-assets\/assets\/Operator-[A-Za-z0-9_-]{8}\.js$/;
@@ -22,7 +21,7 @@ Then('the operator document stays fresh while Chromium reuses fingerprinted asse
     }),
   );
 
-  const document = await page.goto('/operator?asset-cache=cold');
+  const document = await page.goto('/?asset-cache=cold');
   assert.equal(document?.status(), 200);
   assert.equal(document?.headers()['cache-control'], 'no-store');
   const entries = await page.locator('script[type="module"][src], link[rel="stylesheet"][href]').evaluateAll((elements) =>
@@ -30,7 +29,7 @@ Then('the operator document stays fresh while Chromium reuses fingerprinted asse
   );
   assert.ok(entries.some((path) => path.endsWith('.js')), 'expected an operator entry script');
   assert.ok(entries.some((path) => path.endsWith('.css')), 'expected an operator stylesheet');
-  await operatorCredentialEntryForm(page).waitFor({ state: 'visible' });
+  await page.getByRole('link', { name: /^(登录|Sign in)$/, exact: true }).waitFor();
   const cold = await resourceTimings();
   const coldOperator = cold.find((entry) => operatorChunk.test(entry.path) && entry.transfer > 0 && entry.decoded > 0);
   assert.ok(coldOperator, 'expected a cold transfer for the lazy Operator chunk');
@@ -40,10 +39,10 @@ Then('the operator document stays fresh while Chromium reuses fingerprinted asse
   }
 
   // Changing only the document query makes this an ordinary navigation rather than a reload.
-  const secondDocument = await page.goto('/operator?asset-cache=warm');
+  const secondDocument = await page.goto('/?asset-cache=warm');
   assert.equal(secondDocument?.status(), 200);
   assert.equal(secondDocument?.headers()['cache-control'], 'no-store');
-  await operatorCredentialEntryForm(page).waitFor({ state: 'visible' });
+  await page.getByRole('link', { name: /^(登录|Sign in)$/, exact: true }).waitFor();
   const warm = await resourceTimings();
   assert.ok(warm.some((entry) => entry.url === coldOperator.url && entry.transfer === 0 && entry.decoded > 0),
     `expected cached bytes for ${coldOperator.path}`);

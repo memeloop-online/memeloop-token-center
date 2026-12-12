@@ -1,6 +1,6 @@
 import { useConfirmDialog } from '../useConfirmDialog';
 import { useEffect, useRef, useState } from 'react';
-import { ApiError, api } from '../api';
+import { ApiError, api, apiRequestInit } from '../api';
 import { DrawerFrame } from '../components';
 import { Button, DetailTooltip, LoadingProgress, LoadingState } from '../design-system';
 import { formatCurrency, formatNumber } from '../format';
@@ -97,9 +97,8 @@ export function GenerationWorkspace({ token, tenant, writeTenant = tenant }: { t
   const download = async (job: OperatorGenerationJob, asset: GenerationAsset) => {
     const downloadToken = token.trim(); const downloadTenant = tenant;
     try {
-      const response = await fetch('/internal/v1/generations/' + job.job_id + '/assets/' + asset.asset_id + tenantQuery(job.tenant_external_id), {
-        headers: { Authorization: 'Bearer ' + downloadToken },
-      });
+      const path = '/internal/v1/generations/' + job.job_id + '/assets/' + asset.asset_id + tenantQuery(job.tenant_external_id);
+      const response = await fetch(path, apiRequestInit(path, downloadToken));
       if (scope.current.token.trim() !== downloadToken || scope.current.tenant !== downloadTenant) return;
       if (!response.ok) throw new ApiError('HTTP ' + response.status, response.status);
       const objectUrl = URL.createObjectURL(await response.blob());

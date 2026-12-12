@@ -49,15 +49,36 @@ impl ArchiveStore {
             return Err(AppError::storage("semantic_publication_identity_mismatch"));
         }
         let manifest = self
-            .get_semantic_manifest_streamed(tenant, &publication.manifest)
+            .semantic_manifest_at_verified_reference(&publication)
             .await?;
-        if manifest.request_id != request
-            || manifest.revision != revision
+        Ok((publication, manifest))
+    }
+
+    /// The caller must authorize this anchor against the active SQL receipt.
+    /// Unlike discovery, this does not read or require a normal publication root.
+    pub(crate) async fn semantic_manifest_at_verified_reference(
+        &self,
+        publication: &SemanticPublication,
+    ) -> Result<SemanticManifestV2, AppError> {
+        if publication.format_version != 2
+            || publication.revision == 0
+            || publication.projection_version == 0
+        {
+            return Err(AppError::storage("semantic_publication_identity_mismatch"));
+        }
+        publication
+            .manifest
+            .validate_tenant(publication.tenant_id)?;
+        let manifest = self
+            .get_semantic_manifest_streamed(publication.tenant_id, &publication.manifest)
+            .await?;
+        if manifest.request_id != publication.request_id
+            || manifest.revision != publication.revision
             || manifest.projection_version != publication.projection_version
         {
             return Err(AppError::storage("semantic_publication_identity_mismatch"));
         }
-        Ok((publication, manifest))
+        Ok(manifest)
     }
 
     pub(crate) async fn published_semantic_revision(
@@ -115,6 +136,36 @@ impl ArchiveStore {
         let manifest = self
             .semantic_view_manifest(tenant, request, revision)
             .await?;
+        self.page_in_verified_manifest(manifest, requested).await
+    }
+
+    /// Internal only: the caller must bind both arguments to the same authorized
+    /// active receipt. A prepared manifest alone never grants API visibility.
+    pub(crate) async fn read_semantic_page_at_receipt(
+        &self,
+        publication: &SemanticPublication,
+        leaf: &str,
+        requested: Option<&CasArchiveObject>,
+    ) -> Result<SemanticViewPage, AppError> {
+        let manifest = self
+            .semantic_manifest_at_verified_reference(publication)
+            .await?;
+        if manifest
+            .semantic_head
+            .as_ref()
+            .is_none_or(|head| head.node_hash != leaf)
+        {
+            return Err(AppError::storage("semantic_publication_identity_mismatch"));
+        }
+        self.page_in_verified_manifest(manifest, requested).await
+    }
+
+    async fn page_in_verified_manifest(
+        &self,
+        manifest: SemanticManifestV2,
+        requested: Option<&CasArchiveObject>,
+    ) -> Result<SemanticViewPage, AppError> {
+        let revision = manifest.revision;
         let mut cursor = manifest.instances_head.clone();
         let mut expected_end = manifest.semantic_head.as_ref().map(|head| head.depth);
         while let Some(reference) = cursor {
@@ -152,24 +203,5 @@ impl ArchiveStore {
             instances: Vec::new(),
             previous: None,
         })
-    }
-
-    pub(crate) async fn open_semantic_view_atom(
-        &self,
-        tenant: Uuid,
-        request: Uuid,
-        revision: u64,
-        page: Option<&CasArchiveObject>,
-        instance_id: &str,
-    ) -> Result<super::ArchiveDownload, AppError> {
-        let page = self
-            .read_semantic_view_page(tenant, request, revision, page)
-            .await?;
-        let instance = page
-            .instances
-            .iter()
-            .find(|instance| instance.instance_id == instance_id)
-            .ok_or_else(|| AppError::BadRequest("semantic instance is not in this page".into()))?;
-        self.open_semantic_atom(tenant, instance).await
     }
 }

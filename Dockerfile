@@ -4,7 +4,7 @@ ARG GO_IMAGE=golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c781504
 ARG RUNTIME_IMAGE=gcr.io/distroless/base-nossl-debian13:nonroot
 
 FROM ${GO_IMAGE} AS cosign-builder
-# Pin the upstream source and authenticate the single security module update
+# Pin the upstream source and authenticate the security module updates
 # against the public Go checksum database before compiling the reviewed graph.
 ADD --checksum=sha256:04215e967f12c2388c9179b0f18097626a4f1d370cf315f404bebe16218f4cb1 \
     https://api.github.com/repos/sigstore/cosign/tarball/0e48502cf5ef34e2e60bbd3617aa19945712f705 /tmp/cosign.tar.gz
@@ -17,14 +17,16 @@ RUN git apply --unidiff-zero --check /tmp/cosign-security.patch \
     && cd /tmp/module-auth \
     && GOWORK=off GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go mod download -json golang.org/x/net@v0.62.0 \
     && cd /build/cosign \
+    && go mod edit -require=github.com/klauspost/compress@v1.20.2 \
+    && GOWORK=off GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go mod download github.com/klauspost/compress \
     && CGO_ENABLED=0 go build -mod=readonly -trimpath -tags=netgo,osusergo \
-      -ldflags '-buildid= -X sigs.k8s.io/release-utils/version.gitVersion=v3.1.4-mtc.1 -X sigs.k8s.io/release-utils/version.gitCommit=0e48502cf5ef34e2e60bbd3617aa19945712f705 -X sigs.k8s.io/release-utils/version.gitTreeState=modified' \
+      -ldflags '-buildid= -X sigs.k8s.io/release-utils/version.gitVersion=v3.1.4-mtc.2 -X sigs.k8s.io/release-utils/version.gitCommit=0e48502cf5ef34e2e60bbd3617aa19945712f705 -X sigs.k8s.io/release-utils/version.gitTreeState=modified' \
       -o /tmp/cosign ./cmd/cosign \
     && go version -m /tmp/cosign | grep -Eq 'go1\.27\.4$' \
     && go version -m /tmp/cosign | grep -Eq '[[:space:]]dep[[:space:]]+golang.org/x/net[[:space:]]+v0\.62\.0[[:space:]]' \
-    && go version -m /tmp/cosign | grep -Eq '[[:space:]]dep[[:space:]]+github.com/klauspost/compress[[:space:]]+v1\.20\.1[[:space:]]' \
+    && go version -m /tmp/cosign | grep -Eq '[[:space:]]dep[[:space:]]+github.com/klauspost/compress[[:space:]]+v1\.20\.2[[:space:]]' \
     && /tmp/cosign version --json \
-      | grep -Eq '"gitVersion"[[:space:]]*:[[:space:]]*"v3\.1\.4-mtc\.1"'
+      | grep -Eq '"gitVersion"[[:space:]]*:[[:space:]]*"v3\.1\.4-mtc\.2"'
 WORKDIR /
 
 FROM ${NODE_IMAGE} AS web-builder
@@ -57,6 +59,7 @@ RUN mkdir -p src/bin tests \
     && rm -rf src
 COPY build.rs ./build.rs
 COPY src ./src
+COPY web/src/app/operatorRouteKeys.ts ./web/src/app/operatorRouteKeys.ts
 COPY migrations ./migrations
 COPY schemas ./schemas
 COPY openapi/openapi.json ./openapi/openapi.json

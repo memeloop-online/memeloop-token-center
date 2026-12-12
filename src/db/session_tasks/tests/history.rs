@@ -104,19 +104,11 @@ async fn post(app: &axum::Router, path: &str, token: &str, body: Value) -> (Stat
 async fn session_tasks_history_real_services_acceptance() {
     let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
     let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
-    let admin = sqlx::PgPool::connect(&postgres).await.unwrap();
-    let schema = format!("session_history_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut isolated = url::Url::parse(&postgres).unwrap();
-    isolated
-        .query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
-    let state = crate::AppState::initialize(crate::config::Config::for_test(isolated.to_string()))
-        .await
-        .unwrap();
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+    let state =
+        crate::AppState::initialize(crate::config::Config::for_test(fixture.url().to_owned()))
+            .await
+            .unwrap();
     let db = &state.db;
     let tenant = format!("session-history-{}", Uuid::now_v7());
     let (owner, token) = credential(&state, &tenant).await;
@@ -350,8 +342,5 @@ async fn session_tasks_history_real_services_acceptance() {
     assert_eq!(corrected["totals"]["input_tokens"], 10019);
     db.close().await;
     drop(app);
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture.cleanup().await;
 }

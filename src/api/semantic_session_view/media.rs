@@ -6,7 +6,7 @@ use crate::archive::semantic_reader::Selection;
 
 pub(super) async fn read(
     state: &AppState,
-    scope: &SessionContextScope,
+    scope: &BoundSession,
     position: &Continuation,
 ) -> Result<Response, AppError> {
     let Some(Position::Media {

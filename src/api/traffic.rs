@@ -140,17 +140,36 @@ pub(super) async fn proxy_openai_alpha_search(
     .await
 }
 
-/// Temporary transport negotiation for clients that probe the Responses
-/// WebSocket endpoint before falling back to the supported HTTP POST flow.
-/// Keep this separate from the POST handler so native WebSocket support can
-/// replace only this GET handler without changing authentication or routing.
-pub(super) async fn negotiate_openai_responses_websocket() -> Response {
+pub(super) async fn negotiate_openai_responses_websocket(
+    State(state): State<AppState>,
+    #[cfg(test)] endpoint: Option<axum::Extension<super::responses_ws::TestEndpoint>>,
+    headers: HeaderMap,
+    upgrade: Result<
+        axum::extract::WebSocketUpgrade,
+        axum::extract::ws::rejection::WebSocketUpgradeRejection,
+    >,
+) -> Response {
+    if let Ok(upgrade) = upgrade {
+        let limit = state.proxy_memory_budget.snapshot().1;
+        return upgrade
+            .max_message_size(limit)
+            .max_frame_size(limit)
+            .on_upgrade(move |socket| async move {
+                let serve = super::responses_ws::serve(socket, state, headers);
+                #[cfg(test)]
+                if let Some(axum::Extension(endpoint)) = endpoint {
+                    return super::proxy::codex_transport::with_test_endpoint(endpoint.0, serve)
+                        .await;
+                }
+                serve.await
+            });
+    }
     let mut response = (
         StatusCode::UPGRADE_REQUIRED,
         Json(serde_json::json!({
             "error": {
                 "code": "websocket_upgrade_required",
-                "message": "Responses WebSocket transport is not available in this release; retry with HTTP POST"
+                "message": "A WebSocket upgrade is required for GET; use POST for HTTP Responses"
             }
         })),
     )

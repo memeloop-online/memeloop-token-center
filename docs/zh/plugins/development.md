@@ -1,9 +1,6 @@
 # 插件开发
 
-插件示例源码和可安装样例统一维护在 [memeloop-token-center-example-plugins](https://github.com/memeloop-online/memeloop-token-center-example-plugins)。宿主 CI 将已审查的固定提交检出到 `.plugin-examples`；生产构建不携带这些示例。
-
-在 CI 之外运行宿主测试前，先将 `.github/actions/checkout-plugin-examples/action.yml` 中记录的同一提交检出到 `.plugin-examples`。示例源码已从宿主仓库移出。
-
+[插件仓库](https://github.com/memeloop-online/memeloop-token-center-example-plugins)负责示例插件的源码、构建、打包和签章。宿主 CI 按 `.github/workflows/ci.yml` 固定的 OCI 摘要拉取预制插件并运行兼容性测试，并按 `.github/actions/checkout-plugin-examples/action.yml` 中记录的提交和路径读取其他夹具。宿主使用本仓 `tests/fixtures/host-policy-abi.wat` 生成合成 ABI 夹具；实际组件由插件 CI 验证和发布。
 
 本文覆盖开发一个 MTC 插件的最小闭环：实现 WIT 导出 → 编写 `plugin.json` → OCI 打包与签名 → 提交到部署的发布流程。接口的权威定义是 [token-center.wit](https://github.com/memeloop-online/memeloop-token-center/blob/master/wit/token-center.wit)（当前包版本 `memeloop:token-center@0.2.0`）与[清单 Schema](https://github.com/memeloop-online/memeloop-token-center/blob/master/schemas/plugin-manifest.schema.json)。
 

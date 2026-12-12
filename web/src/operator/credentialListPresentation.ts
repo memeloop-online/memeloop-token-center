@@ -18,7 +18,7 @@ function compactCurrency(value: string, currency: string, locale: Locale) {
  * whether a credential is unlimited. */
 export function credentialBudgetPresentation(value: KeyView, locale: Locale, t: Translate) {
   if (value.policy.enforcement_mode === 'metered_unlimited') {
-    return { text: t('credentials.meteredUnlimited'), title: t('credentials.meteredUnlimitedHint') };
+    return { text: t('policy.unlimited'), title: t('credentials.meteredUnlimitedHint') };
   }
   const exact = formatCurrency(value.available_balance, value.currency, locale);
   return { text: t('credentials.availableBalance', { amount: compactCurrency(value.available_balance, value.currency, locale) }), title: t('credentials.availableBalanceDetail', { amount: exact }) };

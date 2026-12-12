@@ -79,7 +79,7 @@ async fn object_capture_replays_large_body_under_pressure_with_one_upstream_pass
     let budget = Arc::new(crate::gateway_body::memory::ProxyMemoryBudget::new(
         2 * 1024 * 1024,
     ));
-    let archive = crate::archive::ArchiveStore::memory_for_test();
+    let archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
     let memory = budget.reservation();
     let expected = Bytes::from(format!("{{\"output\":\"{}\"}}", "x".repeat(256 * 1024)));
     let polls = Arc::new(AtomicUsize::new(0));
@@ -132,7 +132,7 @@ async fn cancelled_conversion_wait_releases_capture_without_repolling_upstream()
             ResponseCaptureContext {
                 memory: &memory,
                 budget: task_budget,
-                archive: crate::archive::ArchiveStore::memory_for_test(),
+                archive: crate::archive::ArchiveStore::single_put_memory_transport_for_test(),
                 request_id: Uuid::now_v7(),
                 conversation: None,
                 wait: Duration::from_secs(60),
@@ -407,4 +407,218 @@ async fn ram_credit_delivers_small_response_with_unreachable_object_backend() {
     drop(actual);
     drop(memory);
     assert_eq!(budget.snapshot().0, 0);
+}
+
+#[tokio::test]
+async fn buffered_original_shares_raw_carrier_without_waiting_for_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut state = AppState::initialize(crate::config::Config::for_test(format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("shared-original.db").display()
+    )))
+    .await
+    .unwrap();
+    state.archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
+    state.db = state.db.clone().with_archive(state.archive.clone());
+    state.persistence_db = state
+        .persistence_db
+        .clone()
+        .with_archive(state.archive.clone());
+    let identity = crate::db::ArchiveSpoolIdentity {
+        tenant_id: Uuid::now_v7(),
+        request_id: Uuid::now_v7(),
+        reservation_id: Uuid::now_v7(),
+    };
+    let expected = Bytes::from(format!("{{\"raw\":\"{}\"}}", "x".repeat(256 * 1024)));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (entered, release) = crate::response_archive_spool::pause_next_begin_ack_for_test(&state);
+    let memory = state.proxy_memory_budget.reservation();
+    let actual = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_captured(
+            response(expected.clone(), polls.clone())
+                .with_scoped_original_archive_capture(&state, identity, None),
+            64 * 1024 * 1024,
+            ResponseCaptureContext {
+                memory: &memory,
+                budget: state.proxy_memory_budget.clone(),
+                archive: state.archive.clone(),
+                request_id: identity.request_id,
+                conversation: None,
+                wait: Duration::from_secs(10),
+                adapter_envelope: 0,
+                conversion_ready: None,
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    entered.await.unwrap();
+    assert_eq!(actual.as_slice(), expected.as_ref());
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        expected.len().div_ceil(16 * 1024)
+    );
+    assert_eq!(
+        state.persistence.stream_memory.snapshot().0,
+        0,
+        "the raw carrier must not be offered to a second ingress queue"
+    );
+    assert!(
+        state
+            .archive
+            .raw_capture_reference(identity.tenant_id, identity.request_id, "response")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !state
+            .archive
+            .raw_capture_failed(identity.tenant_id, identity.request_id, "response")
+            .await
+            .unwrap()
+    );
+    release.send(()).unwrap();
+    state.persistence.drain_for_test().await;
+    let object = state
+        .archive
+        .raw_capture_reference(identity.tenant_id, identity.request_id, "response")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(object.size_bytes, expected.len() as u64);
+    assert_eq!(
+        object.blake3_digest,
+        blake3::hash(&expected).to_hex().to_string()
+    );
+    assert_eq!(
+        state
+            .archive
+            .get_tenant_content(identity.tenant_id, &object, expected.len())
+            .await
+            .unwrap(),
+        expected
+    );
+    drop(actual);
+    drop(memory);
+    assert_eq!(state.proxy_memory_budget.snapshot().0, 0);
+}
+
+#[tokio::test]
+async fn buffered_original_owner_drains_cancelled_and_oversized_clients_but_never_seals_read_errors()
+ {
+    for mode in ["cancel", "oversize", "read_error", "before_selection"] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = AppState::initialize(crate::config::Config::for_test(format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("owned-original.db").display()
+        )))
+        .await
+        .unwrap();
+        state.archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
+        state.db = state.db.clone().with_archive(state.archive.clone());
+        state.persistence_db = state
+            .persistence_db
+            .clone()
+            .with_archive(state.archive.clone());
+        let identity = crate::db::ArchiveSpoolIdentity {
+            tenant_id: Uuid::now_v7(),
+            request_id: Uuid::now_v7(),
+            reservation_id: Uuid::now_v7(),
+        };
+        let expected = Bytes::from_static(b"{\"raw\":\"original-before-any-conversion\"}");
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (send, receive) = tokio::sync::mpsc::channel(1);
+        let mut response = UpstreamResponse::Prefetched {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            version: http::Version::HTTP_11,
+            content_length: None,
+            stream: Box::pin(futures_util::stream::unfold(
+                (receive, observed.clone(), polls.clone()),
+                |(mut receive, observed, polls)| async move {
+                    receive.recv().await.map(|chunk| {
+                        polls.fetch_add(1, Ordering::SeqCst);
+                        observed.notify_one();
+                        (chunk, (receive, observed, polls))
+                    })
+                },
+            )),
+        }
+        .with_scoped_original_archive_capture(&state, identity, None);
+        let receive = if mode == "before_selection" {
+            None
+        } else {
+            Some(
+                response
+                    .start_buffered_original(if mode == "oversize" { 4 } else { 1024 })
+                    .unwrap(),
+            )
+        };
+        drop(response);
+        send.send(Ok(expected.slice(..8))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), observed.notified())
+            .await
+            .unwrap();
+        if mode == "oversize" {
+            assert!(matches!(
+                receive.unwrap().await.unwrap(),
+                Err(BoundedUpstreamError::ResponseTooLarge)
+            ));
+        } else {
+            drop(receive);
+        }
+        send.send(if mode == "read_error" {
+            Err(super::super::upstream_response::UPSTREAM_STREAM_ERROR)
+        } else {
+            Ok(expected.slice(8..))
+        })
+        .await
+        .unwrap();
+        drop(send);
+        state.persistence.drain_for_test().await;
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        let object = state
+            .archive
+            .raw_capture_reference(identity.tenant_id, identity.request_id, "response")
+            .await
+            .unwrap();
+        if mode == "read_error" {
+            assert!(object.is_none(), "a prefix is not a complete original");
+            assert!(
+                state
+                    .archive
+                    .raw_capture_failed(identity.tenant_id, identity.request_id, "response")
+                    .await
+                    .unwrap()
+            );
+        } else {
+            let object = object.unwrap();
+            assert_eq!(object.size_bytes, expected.len() as u64);
+            assert_eq!(
+                object.blake3_digest,
+                blake3::hash(&expected).to_hex().to_string()
+            );
+            assert_eq!(
+                state
+                    .archive
+                    .get_tenant_content(identity.tenant_id, &object, expected.len())
+                    .await
+                    .unwrap(),
+                expected
+            );
+            assert!(
+                !state
+                    .archive
+                    .raw_capture_failed(identity.tenant_id, identity.request_id, "response")
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(state.proxy_memory_budget.snapshot().0, 0);
+        assert_eq!(state.persistence.stream_memory.snapshot().0, 0);
+    }
 }

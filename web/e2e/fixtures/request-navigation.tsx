@@ -1,3 +1,4 @@
+import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 import { useState } from 'react';
 import { MtcFluentProvider } from '../../src/design-system';
@@ -185,4 +186,5 @@ function Fixture() {
   </main>;
 }
 
+activateOperatorFixtureSession('fixture-token');
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><Fixture /></MtcFluentProvider></I18nProvider>);

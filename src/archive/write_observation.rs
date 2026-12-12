@@ -147,8 +147,8 @@ impl ArchiveStore {
     /// not a claim that aliases refer to different physical namespaces.
     pub(super) fn write_context(&self, location: &str) -> Context {
         let (backend, key) = if let Some(rest) = location
-            .strip_prefix(super::routing::PREFIX)
-            .or_else(|| location.strip_prefix(super::routing::STAGING_PREFIX))
+            .strip_prefix(super::routing::LEGACY_QUALIFIED_CAS_PREFIX)
+            .or_else(|| location.strip_prefix(super::routing::LEGACY_STAGING_PREFIX))
         {
             (1, rest.split_once('/').map(|(_, key)| key).unwrap_or(rest))
         } else {
@@ -184,7 +184,7 @@ mod tests {
             .await
             .unwrap();
         let tenant = uuid::Uuid::now_v7();
-        let archive = ArchiveStore::training_memory_for_test();
+        let archive = ArchiveStore::bound_object_memory_for_test();
         archive
             .put_tenant_content(tenant, Bytes::from_static(b"abc"))
             .await

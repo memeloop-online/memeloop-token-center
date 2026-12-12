@@ -18,6 +18,7 @@ fn isolated_gateway_persistence(
         crate::db::gateway_persistence::GatewayPersistence::new(
             url.as_str(),
             DatabaseBackend::PostgreSql,
+            2,
         )
         .unwrap(),
     )
@@ -462,8 +463,10 @@ async fn postgres_request_admission_lost_commit_ack_never_dispatches_and_orphan_
         connection_profile: crate::db::ConnectionProfile::Serve,
         backend: DatabaseBackend::PostgreSql,
         terminal_projection_enabled: false,
+        deferred_request_events: crate::config::DeferredRequestEvents::Off,
         // Reopening the same mapped schema preserves its migration-verified track.
         schema_track: fixture.db.schema_track.clone(),
+        deferred_operational_events_test: fixture.db.deferred_operational_events_test,
         gateway_persistence: isolated_gateway_persistence(&fixture.url, &fixture.schema),
         oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
     };
@@ -778,6 +781,7 @@ use crate::archive_staging::{
 static PG_SPOOL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct PgFixture {
+    database: crate::db::test_support::PostgresTestDatabase,
     db: Database,
     admin: AnyPool,
     url: String,
@@ -833,6 +837,10 @@ impl PgFixture {
         };
         let serial = PG_SPOOL_TEST_LOCK.lock().await;
         sqlx::any::install_default_drivers();
+        // Advisory migration locks are database-scoped, not search_path-scoped.
+        // Keep every pool and reopen in this fixture on the same private database.
+        let database = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+        let url = database.url().to_owned();
         let admin = AnyPoolOptions::new()
             .max_connections(3)
             .connect(&url)
@@ -853,7 +861,9 @@ impl PgFixture {
             connection_profile: crate::db::ConnectionProfile::Serve,
             backend: DatabaseBackend::PostgreSql,
             terminal_projection_enabled: false,
+            deferred_request_events: crate::config::DeferredRequestEvents::Off,
             schema_track: std::sync::Arc::new(std::sync::OnceLock::new()),
+            deferred_operational_events_test: (false, false),
             gateway_persistence: isolated_gateway_persistence(&url, &schema),
             oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         };
@@ -885,6 +895,7 @@ impl PgFixture {
             nonce.as_bytes()[0..4].try_into().unwrap(),
         ));
         Some(Self {
+            database,
             db,
             admin,
             url,
@@ -982,6 +993,7 @@ impl PgFixture {
         .await
         .unwrap();
         self.admin.close().await;
+        self.database.cleanup().await;
     }
 }
 
@@ -1032,8 +1044,10 @@ async fn postgres_seal_precedes_terminal_delivery_and_survives_producer_loss() {
         connection_profile: crate::db::ConnectionProfile::Serve,
         backend: DatabaseBackend::PostgreSql,
         terminal_projection_enabled: false,
+        deferred_request_events: crate::config::DeferredRequestEvents::Off,
         // Reopening the same mapped schema preserves its migration-verified track.
         schema_track: fixture.db.schema_track.clone(),
+        deferred_operational_events_test: fixture.db.deferred_operational_events_test,
         gateway_persistence: isolated_gateway_persistence(&fixture.url, &fixture.schema),
         oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
     };
@@ -1109,8 +1123,10 @@ async fn postgres_seal_cancelled_inside_commit_remains_recoverable_after_reconne
         connection_profile: crate::db::ConnectionProfile::Serve,
         backend: DatabaseBackend::PostgreSql,
         terminal_projection_enabled: false,
+        deferred_request_events: crate::config::DeferredRequestEvents::Off,
         // Reopening the same mapped schema preserves its migration-verified track.
         schema_track: fixture.db.schema_track.clone(),
+        deferred_operational_events_test: fixture.db.deferred_operational_events_test,
         gateway_persistence: isolated_gateway_persistence(&fixture.url, &fixture.schema),
         oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
     };

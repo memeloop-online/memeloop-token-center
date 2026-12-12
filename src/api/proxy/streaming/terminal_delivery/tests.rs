@@ -50,24 +50,25 @@ async fn eof_pending_and_slow_receiver_preserve_live_terminal_charge() {
     sanitizer
         .push(b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-held\"}}\n\n")
         .unwrap();
+    assert!(allocation.reconcile_retained(sanitizer.retained_capacity()));
+    // Fill every unowned permit before EOF. The existing held terminal can
+    // still move downstream without acquiring another rounded unit.
+    let blocker = budget.reservation();
+    assert!(blocker.try_grow(1024 * 1024 - budget.snapshot().0, 1));
     let mut delivery = ResponsesTerminalDelivery::default();
     assert_eq!(
         delivery.finish_at_eof(Some(&mut sanitizer)),
         TerminalEof::Flush
     );
-    assert!(delivery.retained_bytes() > 0);
-    assert!(
-        allocation.reconcile_retained(sanitizer.retained_capacity() + delivery.retained_bytes())
-    );
+    assert!(allocation.reconcile_retained(sanitizer.retained_capacity()));
     assert!(budget.snapshot().0 > 0);
-    let terminal = allocation
-        .retain_output(delivery.take_pending().unwrap())
-        .unwrap();
+    let terminal = delivery.take_pending().unwrap();
     let last_clone = terminal.clone();
     let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
     sender.send(terminal).await.unwrap();
     drop(sanitizer);
     drop(allocation);
+    drop(blocker);
     assert!(budget.snapshot().0 > 0);
     let received = receiver.recv().await.unwrap();
     assert!(

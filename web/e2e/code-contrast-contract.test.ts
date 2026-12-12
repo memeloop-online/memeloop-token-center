@@ -5,6 +5,7 @@ import test from 'node:test';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
 import { fixtureAssets } from './support/fixture-assets.js';
+import { operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
 
 type Rgba = [number, number, number, number];
 function parseColor(value: string): Rgba {
@@ -80,16 +81,15 @@ test('production generations table code keeps AA contrast, stays monospace and i
       if (!url.pathname.startsWith('/internal/')) return route.continue();
       const json = (data: unknown) => route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) });
       if (request.method() !== 'GET') { unexpected.push(`${request.method()} ${url.pathname}`); return route.abort(); }
-      if (url.pathname === '/internal/v1/tenants') return json([{ id: 'synthetic', external_id: 'default', name: 'Design acceptance', created_at: 1, updated_at: 1 }]);
+      if (url.pathname === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [{ id: 'synthetic', external_id: 'default', name: 'Design acceptance', created_at: 1, updated_at: 1 }] });
       if (url.pathname === '/internal/v1/generations') return json([job]);
       if (url.pathname === '/internal/v1/plugins') return json([]);
       unexpected.push(url.pathname); return route.abort();
     });
     await page.addInitScript(() => {
       if (!localStorage.getItem('mtc-locale')) localStorage.setItem('mtc-locale', 'zh-CN');
-      localStorage.setItem('mtc.operator.service-credential.v1', 'synthetic-browser-only');
     });
-    await page.goto(`${origin}/operator?view=generations`);
+    await page.goto(`${origin}/generations`);
     const code = page.locator('.operator-generations td code', { hasText: 'fixture-code-contrast-model' });
     await code.waitFor();
     for (const theme of ['light', 'dark']) {

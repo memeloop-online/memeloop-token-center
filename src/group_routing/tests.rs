@@ -557,20 +557,15 @@ async fn strategy_wait_never_replenishes_elapsed_time_or_extends_core_deadline()
 async fn recheck_is_bounded_independently_of_guest_values() {
     let snapshot = snapshot();
     let mut policy = policy(snapshot.tenant_id, Uuid::now_v7(), Uuid::now_v7());
-    policy.directive.recheck_ms = 0;
-    assert_eq!(
-        policy
-            .recovery_timing(&snapshot, snapshot.deadline, Duration::from_secs(2))
-            .1,
-        Duration::from_millis(25)
-    );
-    policy.directive.recheck_ms = u64::MAX;
-    assert_eq!(
-        policy
-            .recovery_timing(&snapshot, snapshot.deadline, Duration::from_secs(2))
-            .1,
-        Duration::from_secs(5)
-    );
+    let core = snapshot.started + Duration::from_millis(250);
+    // Guest recheck values are preserved; none may replenish the core deadline.
+    for recheck_ms in [0, 1, u64::MAX] {
+        policy.directive.recheck_ms = recheck_ms;
+        assert_eq!(
+            policy.recovery_timing(&snapshot, core, Duration::from_secs(2)),
+            (core, Duration::from_millis(recheck_ms))
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -601,7 +596,7 @@ async fn shadow_v2_health_directives_do_not_change_native_wait_recheck_or_probe_
         shadow.recovery_timing(&snapshot, snapshot.deadline, native_recheck),
         (
             snapshot.started + Duration::from_millis(1),
-            Duration::from_millis(25)
+            Duration::from_millis(1)
         )
     );
     assert_eq!(shadow.transient_probe_controls(), Some((true, 1)));

@@ -21,7 +21,8 @@ const stage = job('mtc-pg-local-stage-20261004');
 const restore = job('mtc-pg-restore-verification-20261004');
 const stageContainer = stage.spec.template.spec.containers[0];
 const restoreContainer = restore.spec.template.spec.containers[0];
-const image = 'ghcr.io/cloudnative-pg/postgresql:17.5';
+import { cnpgIndex, fixtureImage } from '../../../scripts/ci/fixture-image.ts';
+const image = await fixtureImage(cnpgIndex);
 const containers: string[] = [];
 const docker = (args: string[], input?: Buffer | string) => execFileSync('docker', args, { input, timeout: 180_000, maxBuffer: 20 * 1024 * 1024 });
 const execute = (container: string, command: string[], input?: Buffer | string) => docker(['exec', ...(input === undefined ? [] : ['-i']), container, ...command], input);
@@ -189,7 +190,6 @@ function stageArgs(container: string): string[] {
 
 test('real PostgreSQL export, byte bounds, disk abort, resumable copy and full restore in isolated containers', { timeout: 600_000 }, async context => {
   context.after(() => { for (const container of containers) docker(['rm', '-f', container]); });
-  docker(['pull', image]);
   console.log(docker(['image', 'inspect', image, '--format', '{{json .RepoDigests}}']).toString());
   const source = createContainer();
   initializeSource(source);

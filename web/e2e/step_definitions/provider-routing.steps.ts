@@ -1,41 +1,68 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Given, Then, When } from '@cucumber/cucumber';
-import type { Locator, Page, Request } from 'playwright';
+import type { Locator, Page, Request, Response } from 'playwright';
 import type { RequestListResponse } from '../../src/types.js';
 import { baseURL, eventually, model, requestJson, runtime, tenant } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
+import { assertWindowedRequestCount } from '../support/windowed-table.js';
 import { appPreferenceControls, openAppRoute } from './app-route.support.js';
 import { openIndividualAuthorization } from './form-disclosure.support.js';
 
 import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, connectOperator, credentialGroupObservations, groupedModel, metric, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, uuidPattern } from './dogfood.support.js';
 When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示产品接入方式', async function (this: DogfoodWorld) {
   const page = this.requirePage();
+  await connectOperator(this, 'dark');
+  // Let Chromium send the original request so its own Fetch Metadata reaches
+  // the real session guard. APIRequestContext forwarding cannot supply it.
+  const providerTypesResponse = page.waitForResponse(response =>
+    response.url() === new URL('/internal/v1/provider-types', runtime.oidc!.origin).toString()
+    && response.request().method() === 'GET'
+    && response.request().frame() === page.mainFrame());
+  await page.evaluate(`fetch('/internal/v1/provider-types', {
+    credentials: 'same-origin', cache: 'no-store', redirect: 'error'
+  }).then(response => response.arrayBuffer()).then(() => undefined)`);
+  const response = await providerTypesResponse;
+  const originalRequest = response.request();
+  const originalHeaders = await originalRequest.allHeaders();
+  assert.equal(new URL(originalRequest.frame().url()).origin, runtime.oidc!.origin);
+  assert.equal(originalRequest.resourceType(), 'fetch');
+  assert.equal(originalHeaders.authorization, undefined);
+  assert.ok(originalHeaders.cookie, 'authenticated browser request must carry its session cookie');
+  assert.equal(response.status(), 200, 'native authenticated provider-types response must succeed');
+  const providerTypes: unknown = await response.json();
+  assert.ok(Array.isArray(providerTypes), 'provider-types success DTO must be an array');
+  providerTypes.push({
+    id: 'browser-dual-method',
+    display_name: 'Browser dual method',
+    protocols: ['openai'],
+    modalities: ['text'],
+    config_schema: { type: 'object', additionalProperties: false, properties: {} },
+    credential_schema: {
+      oneOf: [
+        { title: 'API key', type: 'object', properties: { type: { const: 'api_key' }, value: { type: 'string' } } },
+        { title: 'OAuth', type: 'object', properties: { type: { const: 'oauth' }, access_token: { type: 'string' } } },
+      ],
+    },
+    oauth_adapter: {
+      api_version: 'oauth-adapter-v1',
+      flow_kind: 'openai_device',
+      login_url: 'https://authorization.example.test/start',
+      poll_url: 'https://authorization.example.test/poll',
+      refresh_url: 'https://authorization.example.test/refresh',
+    },
+    source: 'browser-contract',
+  });
   await page.route('**/internal/v1/provider-types', async (route) => {
-    const response = await route.fetch();
-    const providerTypes = await response.json() as Array<Record<string, unknown>>;
-    providerTypes.push({
-      id: 'browser-dual-method',
-      display_name: 'Browser dual method',
-      protocols: ['openai'],
-      modalities: ['text'],
-      config_schema: { type: 'object', additionalProperties: false, properties: {} },
-      credential_schema: {
-        oneOf: [
-          { title: 'API key', type: 'object', properties: { type: { const: 'api_key' }, value: { type: 'string' } } },
-          { title: 'OAuth', type: 'object', properties: { type: { const: 'oauth' }, access_token: { type: 'string' } } },
-        ],
-      },
-      oauth_adapter: {
-        api_version: 'oauth-adapter-v1',
-        flow_kind: 'openai_device',
-        login_url: 'https://authorization.example.test/start',
-        poll_url: 'https://authorization.example.test/poll',
-        refresh_url: 'https://authorization.example.test/refresh',
-      },
-      source: 'browser-contract',
-    });
-    await route.fulfill({ response, json: providerTypes });
+    const request = route.request();
+    const headers = await request.allHeaders();
+    assert.equal(new URL(request.url()).origin, runtime.oidc!.origin);
+    assert.equal(new URL(request.frame().url()).origin, runtime.oidc!.origin);
+    assert.equal(request.method(), 'GET');
+    assert.equal(request.resourceType(), 'fetch');
+    assert.equal(headers.authorization, undefined);
+    assert.ok(headers.cookie, 'enhanced provider-types request must retain its session cookie');
+    await route.fulfill({ status: 200, json: providerTypes });
   });
   await page.route('**/internal/v1/oauth/codex/start', async (route) => {
     assert.equal(route.request().method(), 'POST');
@@ -54,7 +81,6 @@ When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示�
     assert.deepEqual(route.request().postDataJSON(), { session_token: 'browser-codex-session' });
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 'pending' }) });
   });
-  await connectOperator(this, 'dark');
 });
 Then('控制台提供有效 favicon', async function (this: DogfoodWorld) {
   const page = this.requirePage();
@@ -70,10 +96,34 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   const page = this.requirePage();
   const seed = runtime.requireSeed();
 
-  const usageResponse = page.waitForResponse((response) => response.url().includes('/internal/v1/usage-analysis?')
-    && new URL(response.url()).searchParams.get('projection') === 'overview');
+  const usageOrigin = new URL(page.url()).origin;
+  const isUsageProjection = (response: Response, projection: string) => {
+    const url = new URL(response.url());
+    return url.origin === usageOrigin && url.pathname === '/internal/v1/usage-analysis'
+      && response.request().method() === 'GET' && url.searchParams.get('projection') === projection;
+  };
+  const usageResponse = page.waitForResponse(response => isUsageProjection(response, 'overview'));
+  // The overview starts its precise rate read only after becoming usable.
+  // Finish both real reads before this scenario leaves Usage for Requests.
+  const outputRateResponse = page.waitForResponse(response => isUsageProjection(response, 'output_rate'));
   await openAppRoute(page, 'operator', 'usage');
-  await assertUsageTotalTokens(page, await usageResponse);
+  const overview = await usageResponse;
+  assert.equal(overview.status(), 200);
+  await assertUsageTotalTokens(page, overview);
+  const outputRate = await outputRateResponse;
+  assert.equal(outputRate.status(), 200);
+  const scope = (url: string) => {
+    const params = new URL(url).searchParams;
+    params.delete('projection');
+    params.sort();
+    return params.toString();
+  };
+  assert.equal(scope(outputRate.url()), scope(overview.url()), 'rate and overview must use the same tenant, period and filters');
+  assert.equal(await outputRate.finished(), null, 'the precise rate response body must finish before navigation');
+  await outputRate.json();
+  await assertVisible(page.locator('.usage-metrics'));
+  await assertNoCount(page.locator('.usage-metrics [role="status"]'));
+  await assertNoCount(page.locator('#usage-panel-overview .notice.warning[role="status"]'));
   await assertNoCount(page.locator('.notice.error'));
 
   await openAppRoute(page, 'operator', 'requests');
@@ -85,7 +135,7 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   assert.deepEqual(requestMetricLabels, ['总词元', '本地结算 ⓘ', '缓存率', '平均延迟']);
   assert.ok(!requestMetricLabels.includes('失败') && !requestMetricLabels.includes('请求数'), 'request metrics must not retain obsolete failure or request-count cards');
   const builder = requestPanel.locator('.typed-filter-builder');
-  await assertCount(requestPanel.locator('tbody tr'), 51);
+  await assertWindowedRequestCount(requestPanel.locator('.request-table'), 51);
   const dialog = await openTypedFilterDialog(builder);
 
   const protocol = await addTypedFilterCondition(dialog, 'protocol');
@@ -139,7 +189,7 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   assert.equal(priced.next_cursor, null);
   assert.ok(priced.requests.every((request) => request.status_code === 200 && request.cost !== null),
     'numeric cost bounds must include only the fifty financially known requests');
-  await assertCount(requestPanel.locator('tbody tr'), 50);
+  assert.deepEqual(await assertWindowedRequestCount(requestPanel.locator('.request-table'), 50), priced.requests.map(request => request.request_id));
 
   const errorDialog = await openTypedFilterDialog(builder);
   const costConditions = errorDialog.locator('.typed-filter-row').filter({
@@ -169,7 +219,7 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   assert.equal(rejected.requests[0].operational_terminal?.financial_state, 'unknown');
   assert.ok(!priced.requests.some((request) => request.request_id === rejected.requests[0].request_id),
     'unknown cost must not have matched a minimum cost of zero');
-  await assertCount(requestPanel.locator('tbody tr'), 1);
+  assert.deepEqual(await assertWindowedRequestCount(requestPanel.locator('.request-table'), 1), rejected.requests.map(request => request.request_id));
   await assertContains(requestPanel.locator('tbody'), '429');
   await assertContains(requestPanel.locator('tbody'), '已记录原因: 上游服务在响应开始时返回了错误状态');
   assert.doesNotMatch(await requestPanel.locator('tbody').innerText(), /http_429/);
@@ -180,8 +230,21 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   await assertContains(requestDrawer, 'mock observable rate limit');
   await requestDrawer.getByRole('button', { name: '关闭', exact: true }).click();
 
+  const clearedResponse = page.waitForResponse((response) => {
+    const request = response.request();
+    const url = new URL(response.url());
+    return url.origin === (runtime.oidc?.origin ?? baseURL.origin) && url.pathname === '/internal/v1/requests/query'
+      && request.method() === 'POST' && request.postDataJSON()?.tenant_external_id === tenant
+      && request.postDataJSON()?.ast?.conditions?.length === 0;
+  });
   await builder.getByRole('button', { name: '清除', exact: true }).click();
-  await assertCount(requestPanel.locator('tbody tr'), 51);
+  const cleared = await clearedResponse;
+  assert.equal(cleared.status(), 200);
+  assert.equal(await cleared.finished(), null);
+  const restored = await cleared.json() as RequestListResponse;
+  assert.equal(restored.requests.length, 51);
+  assert.equal(restored.next_cursor, null);
+  assert.deepEqual(await assertWindowedRequestCount(requestPanel.locator('.request-table'), 51), restored.requests.map(request => request.request_id));
 });
 
 Then('租户边界和未认证请求在解析正文前生效', async function () {
@@ -202,6 +265,52 @@ Then('租户边界和未认证请求在解析正文前生效', async function ()
 When('管理员维护统一上游和模型路由', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const seed = runtime.requireSeed();
+  const bulkQuotaReads = new Set<Promise<void>>();
+  const accountIds = [seed.upstreamId, seed.otherUpstreamId];
+  if (runtime.oidcOAuthAccount) accountIds.push(runtime.oidcOAuthAccount.id);
+  const quotaPaths = accountIds.map(id => `/internal/v1/upstreams/${id}/quota`);
+  const startedQuotaReads = new Map(quotaPaths.map(path => [path, 0]));
+  const trackBulkQuotaRead = (request: Request) => {
+    const url = new URL(request.url());
+    if (request.method() !== 'GET' || url.origin !== (runtime.oidc?.origin ?? baseURL.origin) || !startedQuotaReads.has(url.pathname)
+      || url.searchParams.get('tenant_external_id') !== tenant
+      || url.searchParams.get('fresh') !== 'true' || url.searchParams.get('trigger') !== 'bulk') return;
+    startedQuotaReads.set(url.pathname, startedQuotaReads.get(url.pathname)! + 1);
+    const completed = (async () => {
+      const response = await request.response();
+      assert.ok(response, 'an initiated bulk quota read must return before leaving the account page');
+      assert.equal(response.status(), 200);
+      assert.equal(await response.finished(), null, 'bulk quota response must complete before navigation');
+    })();
+    void completed.catch(() => undefined);
+    bulkQuotaReads.add(completed);
+  };
+  page.on('request', trackBulkQuotaRead);
+  const expectQuotaBatch = (expectedPaths: readonly string[]) => {
+    const before = new Map(startedQuotaReads);
+    return async () => {
+      await eventually(() => {
+        for (const path of expectedPaths) assert.ok(startedQuotaReads.get(path)! > before.get(path)!,
+          'each expected seeded account must start its own quota read');
+      });
+      while (bulkQuotaReads.size) {
+        const batch = [...bulkQuotaReads];
+        for (const completed of batch) bulkQuotaReads.delete(completed);
+        await Promise.all(batch);
+      }
+      const count = [...startedQuotaReads.values()].reduce((sum, value) => sum + value, 0);
+      const toolbar = page.locator('.quota-read-toolbar');
+      await assertExactText(toolbar.getByRole('status'), `已完成 ${expectedPaths.length} / ${expectedPaths.length}，结果见各账号`);
+      assert.equal(await toolbar.getByRole('button', { name: '刷新全部上游额度', exact: true }).isEnabled(), true);
+      assert.equal([...startedQuotaReads.values()].reduce((sum, value) => sum + value, 0), count,
+        'the completed UI batch must not start another read while sealing navigation');
+      return count;
+    };
+  };
+  const assertQuotaBatchClosed = (count: number) => assert.equal(
+    [...startedQuotaReads.values()].reduce((sum, value) => sum + value, 0), count,
+    'navigation must not leave an unobserved new quota batch behind');
+  const firstQuotaBatch = expectQuotaBatch(quotaPaths);
   const groupListRequests: string[] = [];
   const trackGroupList = (request: Request) => {
     const url = new URL(request.url());
@@ -220,20 +329,24 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
     const menu = page.locator('.app-mobile-menu');
     if (await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
   }
-  const proxyGroupsLink = page.locator('.app-navigation a[href="/operator?view=proxy-groups"]');
+  const proxyGroupsLink = page.locator('.app-navigation a[href="/proxy-groups"]');
+  const firstQuotaCount = await firstQuotaBatch();
   await proxyGroupsLink.click();
+  assertQuotaBatchClosed(firstQuotaCount);
   const proxyGroups = page.locator('.proxy-groups-page');
   const proxyGroupDenial = proxyGroups.getByRole('alert');
   await assertVisible(proxyGroupDenial);
   await assertExactText(proxyGroupDenial, '你没有管理代理组的权限，请联系管理员开通。');
   assert.equal(await proxyGroupsLink.getAttribute('aria-current'), 'page');
-  assert.equal(new URL(page.url()).searchParams.get('view'), 'proxy-groups');
+  assert.equal(new URL(page.url()).pathname, '/proxy-groups');
   await assertNoCount(proxyGroups.getByRole('button', { name: '新建代理组', exact: true }));
   await assertNoCount(proxyGroups.locator('form'));
   assert.deepEqual(groupListRequests, []);
+  const returnedQuotaBatch = expectQuotaBatch(quotaPaths);
   await proxyGroups.getByRole('button', { name: '返回上游账号', exact: true }).click();
   await assertVisible(page.locator('.provider-list'));
-  assert.equal(new URL(page.url()).searchParams.get('view'), 'providers');
+  assert.equal(new URL(page.url()).pathname, '/providers');
+  await returnedQuotaBatch();
   const onboarding = page.locator('.create-journey');
   await onboarding.locator('[data-workspace-toggle]').click();
   await assertVisible(onboarding.getByRole('button', { name: 'API 凭据', exact: true }));
@@ -279,6 +392,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
       && url.pathname === `/internal/v1/upstreams/${seed.upstreamId}`;
   });
   await providerWorkspace.getByRole('button', { name: '危险操作', exact: true }).click();
+  const disabledQuotaBatch = expectQuotaBatch(quotaPaths.filter(path => path !== quotaPaths[0]));
   await providerWorkspace.getByRole('button', { name: '停用', exact: true }).click();
   assert.equal((await disabledProvider).status(), 200);
   await assertContains(providerWorkspace, '已停用');
@@ -288,8 +402,10 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await page.locator('[data-resource-list-status-filter]').getByRole('button', { name: /显示非正常状态/ }).click();
   await assertContains(providerAccount, '已停用');
   await assertNotContains(providerAccount, '上游限流中');
+  await disabledQuotaBatch();
   await providerAccount.getByRole('button', { name: '管理账号', exact: true }).click();
   await providerWorkspace.getByRole('button', { name: '危险操作', exact: true }).click();
+  const enabledQuotaBatch = expectQuotaBatch(quotaPaths);
   await providerWorkspace.getByRole('button', { name: '启用', exact: true }).click();
   await assertContains(providerWorkspace, '正常');
   await providerWorkspace.getByRole('button', { name: '返回账号列表', exact: true }).click();
@@ -297,21 +413,25 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   const enabledAccountStatus = providerAccount.locator('.provider-directory-summary > .status');
   await assertVisible(enabledAccountStatus);
   await assertExactText(enabledAccountStatus, '已启用');
+  const finalQuotaCount = await enabledQuotaBatch();
   await onboarding.locator('[data-workspace-toggle]').click();
   await onboarding.getByRole('button', { name: '账户授权', exact: true }).click();
   await assertContains(onboarding.getByLabel('服务提供商'), 'OpenAI Codex');
 
   const leaveAuthorization = page.getByRole('dialog', { name: '请确认操作', exact: true });
+  assertQuotaBatchClosed(finalQuotaCount);
   await Promise.all([
     openAppRoute(page, 'operator', 'routes'),
     (async () => {
       await assertVisible(leaveAuthorization);
       await assertExactText(leaveAuthorization.locator('p'), '离开授权页？授权可能尚未完成。已提交的请求会继续处理，结果可能仍未确认。返回后先检查账号状态。结果未确认时，先不要再提交一次。');
-      assert.equal(new URL(page.url()).searchParams.get('view'), 'providers');
+      assert.equal(new URL(page.url()).pathname, '/providers');
       await leaveAuthorization.getByRole('button', { name: '确认继续', exact: true }).click();
     })(),
   ]);
   await assertNoCount(leaveAuthorization);
+  assertQuotaBatchClosed(finalQuotaCount);
+  page.off('request', trackBulkQuotaRead);
   page.off('request', trackGroupList);
   assert.deepEqual(groupListRequests, [], 'tenant operator must never probe the global-only group list');
   const routeRow = page.locator('tbody tr').filter({ hasText: model });
@@ -500,8 +620,7 @@ When('管理员用键盘创建提供商组和路由组', { timeout: 120_000 }, a
       });
       return;
     }
-    const response = await route.fetch();
-    await route.fulfill({ response });
+    await route.continue();
   });
 
   const existingRoute = page.locator('tbody tr').filter({ hasText: model });

@@ -2,7 +2,17 @@ use super::*;
 use crate::api::proxy::persistence::{Persistence, WorkspaceRole};
 
 async fn fixture() -> (Arc<BodyCarrier>, Arc<ProxyMemoryBudget>, Arc<Persistence>) {
-    let memory = Arc::new(ProxyMemoryBudget::new(256 * 1024));
+    fixture_sized(128 * 1024).await
+}
+
+const MULTIPART_FIXTURE_BYTES: usize = crate::archive::ARCHIVE_MULTIPART_PART_BYTES + 1;
+
+async fn fixture_sized(
+    size: usize,
+) -> (Arc<BodyCarrier>, Arc<ProxyMemoryBudget>, Arc<Persistence>) {
+    let memory = Arc::new(ProxyMemoryBudget::new(
+        (size.next_multiple_of(64 * 1024) * 2) as u64,
+    ));
     let workspace = Arc::new(Persistence::default());
     let key = ArchiveStagingKey::new(
         crate::archive_staging::ArchiveStagingOwner::ProxyRequest(uuid::Uuid::now_v7()),
@@ -10,10 +20,10 @@ async fn fixture() -> (Arc<BodyCarrier>, Arc<ProxyMemoryBudget>, Arc<Persistence
         uuid::Uuid::now_v7(),
     )
     .unwrap();
-    let credit = memory.try_reserve_ingress_bytes(128 * 1024).unwrap();
+    let credit = memory.try_reserve_ingress_bytes(size).unwrap();
     let mut source = BodyCarrier::capture_owned(
         stream::iter([Ok::<_, std::io::Error>((
-            Bytes::from(vec![b'x'; 128 * 1024]),
+            Bytes::from(vec![b'x'; size]),
             Some(credit),
         ))]),
         CarrierCapture::new(memory.clone(), None, key),
@@ -38,7 +48,13 @@ async fn real_archive_at(endpoint: &str) -> ArchiveStore {
 }
 
 async fn real_fixture() -> (Arc<BodyCarrier>, Arc<ProxyMemoryBudget>, Arc<Persistence>) {
-    let (mut source, memory, workspace) = fixture().await;
+    real_fixture_sized(128 * 1024).await
+}
+
+async fn real_fixture_sized(
+    size: usize,
+) -> (Arc<BodyCarrier>, Arc<ProxyMemoryBudget>, Arc<Persistence>) {
+    let (mut source, memory, workspace) = fixture_sized(size).await;
     Arc::get_mut(&mut source).unwrap().archive =
         Some(real_archive_at(&std::env::var("MTC_RUSTFS_TEST_ENDPOINT").unwrap()).await);
     (source, memory, workspace)
@@ -46,8 +62,10 @@ async fn real_fixture() -> (Arc<BodyCarrier>, Arc<ProxyMemoryBudget>, Arc<Persis
 
 #[tokio::test(start_paused = true)]
 async fn resource_wait_wakes_immediately_after_source_ram_is_released() {
-    let (source, memory, workspace) = fixture().await;
-    let outside = memory.try_reserve_ingress_bytes(128 * 1024).unwrap();
+    let (source, memory, workspace) = fixture_sized(MULTIPART_FIXTURE_BYTES).await;
+    let outside = memory
+        .try_reserve_ingress_bytes(MULTIPART_FIXTURE_BYTES)
+        .unwrap();
     let a = workspace
         .multipart_workspace(WorkspaceRole::RequestRaw)
         .await
@@ -75,8 +93,10 @@ async fn resource_wait_wakes_immediately_after_source_ram_is_released() {
 #[tokio::test]
 #[ignore = "requires isolated RustFS fixture"]
 async fn workspace_release_offloads_self_owned_source_without_waiting_for_its_own_ram() {
-    let (source, memory, workspace) = real_fixture().await;
-    let outside = memory.try_reserve_ingress_bytes(128 * 1024).unwrap();
+    let (source, memory, workspace) = real_fixture_sized(MULTIPART_FIXTURE_BYTES).await;
+    let outside = memory
+        .try_reserve_ingress_bytes(MULTIPART_FIXTURE_BYTES)
+        .unwrap();
     let a = workspace
         .multipart_workspace(WorkspaceRole::RequestRaw)
         .await
@@ -96,7 +116,7 @@ async fn workspace_release_offloads_self_owned_source_without_waiting_for_its_ow
         &*source.segments[0].lock().unwrap(),
         Segment::Object(_)
     ));
-    assert_eq!(source.len(), 128 * 1024);
+    assert_eq!(source.len(), MULTIPART_FIXTURE_BYTES as u64);
     drop(lease);
     drop(outside);
     drop(b);
@@ -118,8 +138,10 @@ async fn workspace_release_offloads_self_owned_source_without_waiting_for_its_ow
 
 #[tokio::test(start_paused = true)]
 async fn cancelled_resource_race_drops_both_fifo_waiters_and_keeps_original() {
-    let (source, memory, workspace) = fixture().await;
-    let outside = memory.try_reserve_ingress_bytes(128 * 1024).unwrap();
+    let (source, memory, workspace) = fixture_sized(MULTIPART_FIXTURE_BYTES).await;
+    let outside = memory
+        .try_reserve_ingress_bytes(MULTIPART_FIXTURE_BYTES)
+        .unwrap();
     let a = workspace
         .multipart_workspace(WorkspaceRole::RequestRaw)
         .await
@@ -147,7 +169,7 @@ async fn cancelled_resource_race_drops_both_fifo_waiters_and_keeps_original() {
     ));
     drop(outside);
     let free = memory
-        .try_reserve_ingress_bytes(128 * 1024)
+        .try_reserve_ingress_bytes(MULTIPART_FIXTURE_BYTES)
         .expect("cancelled acquisition cannot retain free credit");
     drop(free);
     drop(a);
@@ -160,14 +182,16 @@ async fn cancelled_resource_race_drops_both_fifo_waiters_and_keeps_original() {
 #[tokio::test]
 #[ignore = "requires isolated RustFS fixture"]
 async fn derived_source_can_spill_its_parent_after_workspace_wakes() {
-    let (source, memory, workspace) = real_fixture().await;
+    let (source, memory, workspace) = real_fixture_sized(MULTIPART_FIXTURE_BYTES).await;
     let child = BodyCarrier::capture_owned(
         stream::empty::<Result<(Bytes, Option<OwnedSemaphorePermit>), std::io::Error>>(),
         CarrierCapture::derived_from(&source, source.staging),
     )
     .await
     .unwrap();
-    let outside = memory.try_reserve_ingress_bytes(128 * 1024).unwrap();
+    let outside = memory
+        .try_reserve_ingress_bytes(MULTIPART_FIXTURE_BYTES)
+        .unwrap();
     let a = workspace
         .multipart_workspace(WorkspaceRole::RequestRaw)
         .await
@@ -225,18 +249,13 @@ async fn actual_put_is_not_cancelled_when_ram_wakes_and_lost_ack_keeps_source() 
             let source = source.clone();
             async move { source.reserve_workspace(64 * 1024).await }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !workspace
-                .render()
-                .contains("archive_workspace_waiting{operation=\"carrier_spill\"} 1")
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        drop(a);
-        put.entered().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), put.entered())
+            .await
+            .expect("paid PUT must start while both multipart workspaces are occupied");
+        assert_eq!(
+            workspace.upload_workspace.snapshot().0,
+            workspace.upload_workspace.snapshot().1
+        );
         drop(outside);
         tokio::task::yield_now().await;
         assert!(
@@ -271,6 +290,7 @@ async fn actual_put_is_not_cancelled_when_ram_wakes_and_lost_ack_keeps_source() 
             assert_eq!(proxy.counts().get("body_put"), Some(&1));
         }
         drop(lease);
+        drop(a);
         drop(b);
         proxy.lose_body_put_ack(false);
         let mut replay = source.open_stream();
@@ -288,6 +308,7 @@ async fn actual_put_is_not_cancelled_when_ram_wakes_and_lost_ack_keeps_source() 
         assert_eq!(memory.snapshot().0, 0);
         assert_eq!(workspace.upload_workspace.snapshot().0, 0);
     }
+    paid_capture_group_uses_one_owner_and_keeps_all_frames_on_unknown_ack().await;
 }
 
 #[tokio::test]
@@ -371,27 +392,35 @@ async fn credited_spill_observation_distinguishes_workspace_pressure_from_put_ac
             .multipart_workspace(WorkspaceRole::RequestRaw)
             .await
             .unwrap();
-        let mut observation =
-            SpillObservation::new(memory.clone(), Some(workspace.clone()), source.staging);
-        observation.accepted(128 * 1024);
-        observation.begin(64 * 1024);
-        let result = source.offload_one_bytes(None).await;
+        let (multipart, _, _) = fixture_sized(MULTIPART_FIXTURE_BYTES).await;
+        let mut multipart = multipart;
+        Arc::get_mut(&mut multipart).unwrap().workspace = Some(workspace.clone());
+        let mut pressure = SpillObservation::new(
+            multipart.memory.clone(),
+            Some(workspace.clone()),
+            multipart.staging,
+        );
+        pressure.accepted(MULTIPART_FIXTURE_BYTES);
+        pressure.begin(64 * 1024);
+        let rejected = multipart.offload_one_bytes(None).await;
         assert!(matches!(
-            &result,
+            &rejected,
             Err(AppError::Storage {
                 code: "carrier_workspace_unavailable",
                 ..
             })
         ));
-        observation.finish(&result);
-        assert_eq!(observation.workspace_rejections, 1);
-        assert_eq!(observation.ram_bytes, Some(128 * 1024));
-        assert_eq!(observation.offloaded_bytes, 0);
-        assert_eq!(
-            workspace.upload_workspace.snapshot().0,
-            workspace.upload_workspace.snapshot().1
-        );
-        drop(a);
+        pressure.finish(&rejected);
+        assert_eq!(pressure.workspace_rejections, 1);
+        assert_eq!(pressure.offloaded_bytes, 0);
+        assert_eq!(pressure.ram_bytes, Some(MULTIPART_FIXTURE_BYTES as u64));
+        assert!(matches!(
+            &*multipart.segments[0].lock().unwrap(),
+            Segment::Ram(_)
+        ));
+        let mut observation =
+            SpillObservation::new(memory.clone(), Some(workspace.clone()), source.staging);
+        observation.accepted(128 * 1024);
         let gate = proxy.gate_body_put();
         proxy.lose_body_put_ack(lose_ack);
         observation.begin(64 * 1024);
@@ -415,6 +444,7 @@ async fn credited_spill_observation_distinguishes_workspace_pressure_from_put_ac
             .unwrap()
             .unwrap();
         observation.finish(&result);
+        assert_eq!(observation.workspace_rejections, 0);
         if lose_ack {
             assert!(result.is_err());
             assert_eq!(observation.other_errors, 1);
@@ -432,6 +462,7 @@ async fn credited_spill_observation_distinguishes_workspace_pressure_from_put_ac
             assert_eq!(observation.no_ram, 1);
         }
         proxy.lose_body_put_ack(false);
+        drop(a);
         drop(b);
         let mut replay = source.open_stream();
         let mut restored = Vec::new();
@@ -538,7 +569,13 @@ async fn credited_mixed_grains_replace_bytes_without_releasing_external_clones()
 #[ignore = "requires isolated RustFS fixture"]
 async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes() {
     use crate::recovery_object_proxy::RecoveryObjectProxy;
-    for (lose_ack, cancel_capture) in [(false, false), (true, false), (false, true)] {
+    for (lose_ack, cancel_capture, prepaid) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
         let proxy =
             RecoveryObjectProxy::start(&std::env::var("MTC_RUSTFS_TEST_ENDPOINT").unwrap()).await;
         let mut config = crate::config::Config::for_test("sqlite::memory:".into());
@@ -555,7 +592,11 @@ async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes(
         let outside = memory.try_reserve_carrier_ingress(64 * 1024).unwrap();
         let staging = ArchiveStagingKey::new(
             crate::archive_staging::ArchiveStagingOwner::ProxyRequest(uuid::Uuid::now_v7()),
-            crate::archive_staging::ArchiveStagingPurpose::Request,
+            if prepaid {
+                crate::archive_staging::ArchiveStagingPurpose::Response
+            } else {
+                crate::archive_staging::ArchiveStagingPurpose::Request
+            },
             uuid::Uuid::now_v7(),
         )
         .unwrap();
@@ -566,11 +607,16 @@ async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes(
             let memory = memory.clone();
             let persistence = persistence.clone();
             async move {
+                let input = stream::iter([b'a', b'b']).map({
+                    let memory = memory.clone();
+                    move |byte| {
+                        let credit =
+                            prepaid.then(|| memory.try_reserve_ingress_bytes(64 * 1024).unwrap());
+                        Ok::<_, std::io::Error>((Bytes::from(vec![byte; 64 * 1024]), credit))
+                    }
+                });
                 BodyCarrier::capture_owned(
-                    stream::iter([
-                        Ok::<_, std::io::Error>((Bytes::from(vec![b'a'; 64 * 1024]), None)),
-                        Ok((Bytes::from(vec![b'b'; 64 * 1024]), None)),
-                    ]),
+                    input,
                     CarrierCapture::new(memory, Some(archive), staging)
                         .with_background_spill(persistence),
                 )
@@ -580,7 +626,9 @@ async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes(
         tokio::time::timeout(std::time::Duration::from_secs(10), put.entered())
             .await
             .unwrap();
-        assert!(!capture.is_finished());
+        if !prepaid {
+            assert!(!capture.is_finished());
+        }
         assert_eq!(persistence.pending_archives_for_test(), 1);
         if cancel_capture {
             capture.abort();
@@ -645,9 +693,10 @@ async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes(
         put.release();
         persistence.drain_for_test().await;
         assert_eq!(persistence.pending_archives_for_test(), 0);
+        let spilled_index = usize::from(prepaid);
         if lose_ack {
             assert!(matches!(
-                &*source.segments[0].lock().unwrap(),
+                &*source.segments[spilled_index].lock().unwrap(),
                 Segment::Ram(_)
             ));
             assert!(
@@ -677,7 +726,7 @@ async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes(
             );
         } else {
             assert!(matches!(
-                &*source.segments[0].lock().unwrap(),
+                &*source.segments[spilled_index].lock().unwrap(),
                 Segment::Object(_)
             ));
         }
@@ -696,7 +745,7 @@ async fn request_capture_eof_does_not_join_owned_put_when_retained_credit_wakes(
 }
 
 #[tokio::test(start_paused = true)]
-async fn first_request_segment_waits_for_retained_credit_despite_free_global_ram() {
+async fn request_spills_and_replays_while_all_retained_credit_is_held() {
     let memory = Arc::new(ProxyMemoryBudget::new(512 * 1024));
     let persistence = Arc::new(Persistence::default());
     let outside = memory.try_reserve_carrier_ingress(128 * 1024).unwrap();
@@ -706,26 +755,45 @@ async fn first_request_segment_waits_for_retained_credit_despite_free_global_ram
         uuid::Uuid::now_v7(),
     )
     .unwrap();
-    let mut capture = Box::pin(BodyCarrier::capture_owned(
+    let expected = vec![b's'; 192 * 1024];
+    let capture = BodyCarrier::capture_owned(
         stream::iter([Ok::<_, std::io::Error>((
-            Bytes::from_static(b"first"),
+            Bytes::from(expected.clone()),
             None,
         ))]),
         CarrierCapture::new(
             memory.clone(),
-            Some(ArchiveStore::memory_for_test()),
+            Some(ArchiveStore::single_put_memory_transport_for_test()),
             staging,
         )
         .with_background_spill(persistence.clone()),
-    ));
-    assert!(futures_util::poll!(&mut capture).is_pending());
+    );
+    let source = tokio::time::timeout(std::time::Duration::from_secs(5), capture)
+        .await
+        .expect("full retained pool cannot block paid spill")
+        .unwrap();
+    assert_eq!(memory.snapshot().2, 128 * 1024);
+    assert_eq!(memory.snapshot().0, 192 * 1024);
+    assert_eq!(
+        source
+            .segments
+            .iter()
+            .filter(|segment| { matches!(&*segment.lock().unwrap(), Segment::Object(_)) })
+            .count(),
+        2
+    );
+    assert_eq!(source.digest(), blake3::hash(&expected).to_hex().as_str());
+    let mut replay = source.open_stream();
+    let mut actual = Vec::new();
+    while let Some(chunk) = replay.next().await {
+        actual.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(actual, expected);
+    drop(replay);
+    drop(source);
     assert_eq!(memory.snapshot().0, 128 * 1024);
     assert_eq!(persistence.pending_archives_for_test(), 0);
     drop(outside);
-    let source = capture.await.unwrap();
-    assert_eq!(source.len(), 5);
-    assert_eq!(source.digest(), blake3::hash(b"first").to_hex().as_str());
-    drop(source);
     assert_eq!(memory.snapshot().0, 0);
 }
 
@@ -801,4 +869,203 @@ async fn sub_quantum_retained_window_preserves_existing_archive_spill() {
     assert_eq!(persistence.pending_archives_for_test(), 0);
     drop(source);
     assert_eq!(memory.snapshot().0, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated RustFS fixture"]
+async fn prepaid_response_spill_failure_does_not_retry_on_later_ingress() {
+    let proxy = crate::recovery_object_proxy::RecoveryObjectProxy::start(
+        &std::env::var("MTC_RUSTFS_TEST_ENDPOINT").unwrap(),
+    )
+    .await;
+    let archive = real_archive_at(proxy.endpoint()).await;
+    let memory = Arc::new(ProxyMemoryBudget::new(1024 * 1024));
+    let persistence = Arc::new(Persistence::default());
+    let outside = memory.try_reserve_carrier_ingress(256 * 1024).unwrap();
+    let staging = ArchiveStagingKey::new(
+        crate::archive_staging::ArchiveStagingOwner::ProxyRequest(uuid::Uuid::now_v7()),
+        crate::archive_staging::ArchiveStagingPurpose::Response,
+        uuid::Uuid::now_v7(),
+    )
+    .unwrap();
+    let put = proxy.gate_body_put();
+    proxy.lose_body_put_ack(true);
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let capture = tokio::spawn({
+        let memory = memory.clone();
+        let persistence = persistence.clone();
+        async move {
+            BodyCarrier::capture_owned(
+                stream::unfold(receiver, |mut receiver| async move {
+                    receiver.recv().await.map(|chunk| (chunk, receiver))
+                }),
+                CarrierCapture::new(memory, Some(archive), staging)
+                    .with_background_spill(persistence),
+            )
+            .await
+        }
+    });
+    let chunk = |byte| {
+        Ok::<_, std::io::Error>((
+            Bytes::from(vec![byte; 64 * 1024]),
+            Some(memory.try_reserve_ingress_bytes(64 * 1024 + 256).unwrap()),
+        ))
+    };
+    sender.send(chunk(b'a')).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), put.entered())
+        .await
+        .unwrap();
+    sender.send(chunk(b'b')).await.unwrap();
+    put.release();
+    // The capture is still receiving. A settled failed spill must not turn
+    // subsequent fragments into new PUT attempts or discard the paid source.
+    persistence.drain_for_test().await;
+    assert!(!capture.is_finished());
+    let failed_attempts = proxy.counts()["body_put"];
+    assert!(failed_attempts > 0);
+    sender.send(chunk(b'c')).await.unwrap();
+    sender.send(chunk(b'd')).await.unwrap();
+    drop(sender);
+    let source = tokio::time::timeout(std::time::Duration::from_secs(5), capture)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    persistence.drain_for_test().await;
+    assert_eq!(proxy.counts()["body_put"], failed_attempts);
+    assert!(
+        source
+            .segments
+            .iter()
+            .all(|segment| matches!(&*segment.lock().unwrap(), Segment::Ram(_)))
+    );
+    assert!(
+        source
+            .owned_objects
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, settled)| !settled)
+    );
+    let expected = [b'a', b'b', b'c', b'd']
+        .into_iter()
+        .flat_map(|byte| std::iter::repeat_n(byte, 64 * 1024))
+        .collect::<Vec<_>>();
+    let mut input = source.open_stream();
+    let mut actual = Vec::new();
+    while let Some(chunk) = input.next().await {
+        actual.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(source.digest(), blake3::hash(&expected).to_hex().as_str());
+    drop(input);
+    drop(source);
+    drop(outside);
+    assert_eq!(memory.snapshot().0, 0);
+    assert_eq!(persistence.pending_archives_for_test(), 0);
+    assert_eq!(persistence.upload_workspace.snapshot().0, 0);
+}
+
+// Reuse the existing paid-carrier RustFS entry so its successful result also
+// proves all three grouped ACK/EOF arms completed, without a second dispatch.
+async fn paid_capture_group_uses_one_owner_and_keeps_all_frames_on_unknown_ack() {
+    for (lose_ack, expose_before_ack) in [(false, false), (true, false), (false, true)] {
+        let proxy = crate::recovery_object_proxy::RecoveryObjectProxy::start(
+            &std::env::var("MTC_RUSTFS_TEST_ENDPOINT").unwrap(),
+        )
+        .await;
+        let archive = real_archive_at(proxy.endpoint()).await;
+        let memory = Arc::new(ProxyMemoryBudget::new(8 * 1024 * 1024));
+        let persistence = Arc::new(Persistence::default());
+        let expected = (0..256 * 1024).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+        let staging = archive
+            .new_response_staging_key(uuid::Uuid::now_v7(), None)
+            .unwrap();
+        let chunks = expected
+            .chunks(16 * 1024)
+            .map(|part| {
+                Ok::<_, std::io::Error>((
+                    Bytes::copy_from_slice(part),
+                    Some(memory.try_reserve_ingress_bytes(part.len() + 256).unwrap()),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let source = BodyCarrier::capture_owned(
+            stream::iter(chunks),
+            CarrierCapture::new(memory.clone(), Some(archive), staging),
+        )
+        .await
+        .unwrap();
+        // Exercise the capture-only grouped representation before creating a
+        // reader. No aggregate body allocation or synthetic object identity.
+        let attempt = source.prepare_spill(None, true, true).unwrap().unwrap();
+        assert_eq!(attempt.following.len(), 15);
+        let put = proxy.gate_body_put();
+        proxy.lose_body_put_ack(lose_ack);
+        let mut spill = CaptureSpill::start(attempt, &persistence);
+        tokio::time::timeout(std::time::Duration::from_secs(10), put.entered())
+            .await
+            .unwrap();
+        assert!(
+            source
+                .segments
+                .iter()
+                .all(|slot| matches!(&*slot.lock().unwrap(), Segment::Ram(_)))
+        );
+        if expose_before_ack {
+            {
+                let _ledger = source.owned_objects.lock().unwrap();
+                spill.freeze_group_attachment();
+            }
+            // The original ordered RAM is readable while PUT is still gated.
+            let mut replay = source.open_stream();
+            let mut before_ack = Vec::new();
+            while let Some(chunk) = replay.next().await {
+                before_ack.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(before_ack, expected);
+            drop(replay);
+            spill.handoff(source.clone());
+            put.release();
+            persistence.drain_for_test().await;
+        } else {
+            put.release();
+            let result = spill.completed().await;
+            if lose_ack {
+                assert!(result.is_err());
+                assert!(
+                    source
+                        .segments
+                        .iter()
+                        .all(|slot| matches!(&*slot.lock().unwrap(), Segment::Ram(_)))
+                );
+            } else {
+                assert_eq!(result.unwrap().bytes, expected.len());
+                assert_eq!(proxy.counts()["body_put"], 1);
+                assert_eq!(source.object_segments_for_test().len(), 1);
+            }
+            drop(spill);
+        }
+        {
+            let ledger = source.owned_objects.lock().unwrap();
+            assert_eq!(
+                ledger.len(),
+                1,
+                "one typed owner covers the complete ordered group"
+            );
+            assert_eq!(ledger[0].1, !lose_ack && !expose_before_ack);
+        }
+        let mut replay = source.open_stream();
+        let mut actual = Vec::new();
+        while let Some(chunk) = replay.next().await {
+            actual.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(source.digest(), blake3::hash(&expected).to_hex().as_str());
+        drop(replay);
+        drop(source);
+        persistence.drain_for_test().await;
+        assert_eq!(memory.snapshot().0, 0);
+        assert_eq!(persistence.upload_workspace.snapshot().0, 0);
+    }
 }

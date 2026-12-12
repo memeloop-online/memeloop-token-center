@@ -10,6 +10,12 @@ pub(super) async fn read(
     state: &AppState,
     component_response: bool,
 ) -> Result<Vec<u8>, BoundedUpstreamError> {
+    // Component adapters retain their original streaming capture policy.
+    let response = if component_response {
+        response.activate_original_capture()
+    } else {
+        response
+    };
     read_captured(
         response,
         maximum,
@@ -41,7 +47,7 @@ struct ResponseCaptureContext<'a> {
 }
 
 async fn read_captured(
-    response: UpstreamResponse,
+    mut response: UpstreamResponse,
     maximum: usize,
     context: ResponseCaptureContext<'_>,
 ) -> Result<Vec<u8>, BoundedUpstreamError> {
@@ -59,36 +65,46 @@ async fn read_captured(
     {
         return Err(BoundedUpstreamError::ResponseTooLarge);
     }
-    let staging = crate::archive_staging::ArchiveStagingKey::new(
-        crate::archive_staging::ArchiveStagingOwner::ProxyRequest(context.request_id),
-        crate::archive_staging::ArchiveStagingPurpose::Response,
-        Uuid::now_v7(),
-    )
-    .map_err(|_| BoundedUpstreamError::Stream)?;
-    let mut scanner = crate::gateway_body::memory::JsonMemoryScanner::default();
-    let mut length = 0usize;
-    let mut failure = None;
-    let stream = response.bytes_stream().map(|chunk| {
-        let chunk = chunk.map_err(|code| {
-            failure = Some(BoundedUpstreamError::from_stream_error(code));
-            "upstream_stream"
-        })?;
-        length = length.saturating_add(chunk.len());
-        if length > maximum {
-            failure = Some(BoundedUpstreamError::ResponseTooLarge);
-            return Err("upstream_response_too_large");
+    let (source, length, nodes) = match response.start_buffered_original(maximum) {
+        Some(captured) => {
+            drop(response);
+            let captured = captured.await.map_err(|_| BoundedUpstreamError::Stream)??;
+            (captured.source, captured.length, captured.nodes)
         }
-        scanner.observe(&chunk);
-        Ok(chunk)
-    });
-    let source = BodyCarrier::capture(
-        stream,
-        CarrierCapture::new(context.budget, Some(context.archive), staging),
-    )
-    .await;
-    let source = source.map_err(|_| failure.unwrap_or(BoundedUpstreamError::ObjectStore))?;
+        None => {
+            let staging = crate::archive_staging::ArchiveStagingKey::new(
+                crate::archive_staging::ArchiveStagingOwner::ProxyRequest(context.request_id),
+                crate::archive_staging::ArchiveStagingPurpose::Response,
+                Uuid::now_v7(),
+            )
+            .map_err(|_| BoundedUpstreamError::Stream)?;
+            let mut scanner = crate::gateway_body::memory::JsonMemoryScanner::default();
+            let mut length = 0usize;
+            let mut failure = None;
+            let stream = response.bytes_stream().map(|chunk| {
+                let chunk = chunk.map_err(|code| {
+                    failure = Some(BoundedUpstreamError::from_stream_error(code));
+                    "upstream_stream"
+                })?;
+                length = length.saturating_add(chunk.len());
+                if length > maximum {
+                    failure = Some(BoundedUpstreamError::ResponseTooLarge);
+                    return Err("upstream_response_too_large");
+                }
+                scanner.observe(&chunk);
+                Ok(chunk)
+            });
+            let source = BodyCarrier::capture(
+                stream,
+                CarrierCapture::new(context.budget, Some(context.archive), staging),
+            )
+            .await;
+            let source =
+                source.map_err(|_| failure.unwrap_or(BoundedUpstreamError::ObjectStore))?;
+            (source, length, scanner.observe(&[]))
+        }
+    };
     let memory = context.memory;
-    let nodes = scanner.observe(&[]);
     let mut reserved = if let Some(conversation) = context.conversation {
         conversation
             .reserve_for_buffered_shape(memory, length, nodes, context.adapter_envelope, None)

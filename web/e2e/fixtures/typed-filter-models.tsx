@@ -1,3 +1,4 @@
+import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 import { useState } from 'react';
 import { I18nProvider } from '../../src/i18n';
@@ -51,4 +52,5 @@ function Fixture() {
     <output id="applied-filter">{JSON.stringify(ast)}</output>
   </main>;
 }
+activateOperatorFixtureSession('synthetic-filter-token');
 createRoot(document.getElementById('root')!).render(<I18nProvider><Fixture /></I18nProvider>);
