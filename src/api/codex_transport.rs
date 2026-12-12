@@ -34,6 +34,8 @@ mod chat_request;
 #[cfg(test)]
 #[path = "codex_transport/chat_tests.rs"]
 mod chat_tests;
+#[path = "codex_transport/websocket.rs"]
+pub(in crate::api) mod websocket;
 use chat_digest::EmittedText;
 #[path = "codex_transport/chat_tools.rs"]
 mod chat_tools;

@@ -1,0 +1,188 @@
+//! Codex v2 continuation state is per downstream connection. Never retain the
+//! conversation here: Codex sends either a full first input or the exact delta.
+use crate::{
+    api::responses_ws::upstream::{self, Socket},
+    provider::ResolvedUpstream,
+};
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub(in crate::api) struct Session {
+    key: String,
+    idle: Arc<Mutex<Option<Idle>>>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            key: Uuid::now_v7().to_string(),
+            idle: Arc::default(),
+        }
+    }
+}
+
+struct Idle {
+    socket: Socket,
+    identity: Identity,
+    response: String,
+}
+
+#[derive(PartialEq)]
+struct Identity {
+    account: Uuid,
+    route: Uuid,
+    credential: i64,
+    transport: Uuid,
+    session: String,
+    model: String,
+}
+
+#[derive(Clone)]
+pub(in crate::api) struct Turn {
+    session: Session,
+    previous: Option<String>,
+    generate: Option<bool>,
+    pin: Option<(Uuid, Uuid)>,
+}
+
+const MISSING: &str = "previous_response_not_found";
+
+impl Session {
+    pub(in crate::api) fn prepare(&self, request: &mut Value) -> Result<Turn, &'static str> {
+        let object = request.as_object_mut().ok_or("invalid_websocket_message")?;
+        if object.remove("type").as_ref().and_then(Value::as_str) != Some("response.create") {
+            return Err("invalid_websocket_message");
+        }
+        let previous = match object.get("previous_response_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+            _ => return Err("invalid_previous_response_id"),
+        };
+        let generate = object
+            .get("generate")
+            .map(|v| v.as_bool().ok_or("invalid_generate"))
+            .transpose()?;
+        let pin = if let Some(id) = &previous {
+            let guard = self.idle.lock().map_err(|_| MISSING)?;
+            let idle = guard
+                .as_ref()
+                .filter(|s| s.response == *id)
+                .ok_or(MISSING)?;
+            Some((idle.identity.account, idle.identity.route))
+        } else {
+            None
+        };
+        object.insert("stream".into(), Value::Bool(true));
+        if object.get("prompt_cache_key").is_none_or(Value::is_null) {
+            object.insert("prompt_cache_key".into(), Value::String(self.key.clone()));
+        }
+        Ok(Turn {
+            session: self.clone(),
+            previous,
+            generate,
+            pin,
+        })
+    }
+}
+
+impl Turn {
+    pub(in crate::api) fn allows(&self, account: Uuid, route: Uuid) -> bool {
+        self.pin.is_none_or(|pin| pin == (account, route))
+    }
+
+    pub(in crate::api) fn observe(&self, value: &Value) -> bool {
+        matches!(
+            value.get("type").and_then(Value::as_str),
+            Some(
+                "response.completed"
+                    | "response.failed"
+                    | "response.incomplete"
+                    | "error"
+                    | "response.error"
+            )
+        )
+    }
+
+    pub(in crate::api) async fn execute(
+        &self,
+        client: &reqwest::Client,
+        mut request: reqwest::Request,
+        route: &ResolvedUpstream,
+        transport: Uuid,
+        session_id: &str,
+        body: &[u8],
+    ) -> Result<reqwest::Response, &'static str> {
+        let identity = Identity {
+            account: route.account_id,
+            route: route.route_id,
+            credential: route.credential_generation,
+            transport,
+            session: session_id.to_owned(),
+            model: route.upstream_model.clone(),
+        };
+        let idle = self.session.idle.lock().map_err(|_| MISSING)?.take();
+        let mut socket = match idle {
+            Some(idle)
+                if idle.identity == identity
+                    && self.previous.as_ref().is_none_or(|id| id == &idle.response) =>
+            {
+                idle.socket
+            }
+            _ if self.previous.is_some() => return Err(MISSING),
+            _ => {
+                request.headers_mut().insert(
+                    "openai-beta",
+                    http::HeaderValue::from_static("responses_websockets=2026-02-06"),
+                );
+                upstream::connect(client, request).await?
+            }
+        };
+        let mut frame: Value =
+            serde_json::from_slice(body).map_err(|_| "invalid_websocket_message")?;
+        frame["type"] = "response.create".into();
+        if let Some(id) = &self.previous {
+            frame["previous_response_id"] = id.clone().into();
+        }
+        if let Some(generate) = self.generate {
+            frame["generate"] = generate.into();
+        }
+        upstream::send(&mut socket, frame.to_string()).await?;
+        let turn = self.clone();
+        let stream =
+            futures_util::stream::try_unfold(Some((socket, identity, turn)), |state| async move {
+                let Some((mut socket, identity, turn)) = state else {
+                    return Ok::<_, std::io::Error>(None);
+                };
+                let event = upstream::read(&mut socket).await?;
+                let next = if turn.observe(&event) {
+                    if event["type"] == "response.completed"
+                        && let Some(id) = event
+                            .pointer("/response/id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                        && let Ok(mut idle) = turn.session.idle.lock()
+                    {
+                        *idle = Some(Idle {
+                            socket,
+                            identity,
+                            response: id.to_owned(),
+                        });
+                    }
+                    None
+                } else {
+                    Some((socket, identity, turn))
+                };
+                Ok(Some((
+                    bytes::Bytes::from(format!("data: {event}\n\n")),
+                    next,
+                )))
+            });
+        Ok(http::Response::builder()
+            .header(http::header::CONTENT_TYPE, "text/event-stream")
+            .body(reqwest::Body::wrap_stream(stream))
+            .map_err(|_| "websocket_stream")?
+            .into())
+    }
+}
