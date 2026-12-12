@@ -376,7 +376,7 @@ mod exact_read_tests {
     };
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     #[derive(Debug, Default)]
@@ -384,6 +384,9 @@ mod exact_read_tests {
         inner: InMemory,
         gets: Mutex<Vec<String>>,
         lists: AtomicUsize,
+        puts: AtomicUsize,
+        miss_once: AtomicBool,
+        fail_once: AtomicBool,
     }
     impl std::fmt::Display for ObservedStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -398,6 +401,7 @@ mod exact_read_tests {
             payload: PutPayload,
             opts: PutOptions,
         ) -> object_store::Result<PutResult> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
             self.inner.put_opts(path, payload, opts).await
         }
         async fn put_multipart_opts(
@@ -412,6 +416,18 @@ mod exact_read_tests {
             // Count payload GETs separately from metadata HEAD operations.
             if !opts.head {
                 self.gets.lock().unwrap().push(path.to_string());
+            }
+            if self.fail_once.swap(false, Ordering::SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "synthetic",
+                    source: "read failed".into(),
+                });
+            }
+            if self.miss_once.swap(false, Ordering::SeqCst) {
+                return Err(object_store::Error::NotFound {
+                    path: path.to_string(),
+                    source: "synthetic race".into(),
+                });
             }
             self.inner.get_opts(path, opts).await
         }
@@ -443,6 +459,48 @@ mod exact_read_tests {
         ) -> object_store::Result<()> {
             self.inner.copy_opts(from, to, opts).await
         }
+    }
+
+    #[tokio::test]
+    async fn small_atom_counts_verified_hits_creates_races_and_read_errors() {
+        let store = Arc::new(ObservedStore::default());
+        let mut archive = super::super::tests::memory_store();
+        archive.inner = store.clone();
+        let tenant = Uuid::now_v7();
+        let publish = || archive.publish_small_atom(tenant, Bytes::from_static(b"synthetic body"));
+        let counts = || {
+            (
+                std::mem::take(&mut *store.gets.lock().unwrap()).len(),
+                store.puts.swap(0, Ordering::SeqCst),
+            )
+        };
+        let first = publish().await.unwrap();
+        assert_eq!(counts(), (2, 1));
+        assert_eq!(publish().await.unwrap(), first);
+        assert_eq!(counts(), (1, 0));
+        store.miss_once.store(true, Ordering::SeqCst);
+        assert_eq!(publish().await.unwrap(), first);
+        assert_eq!(counts(), (2, 1));
+        store.fail_once.store(true, Ordering::SeqCst);
+        assert!(publish().await.is_err());
+        assert_eq!(counts(), (1, 0));
+
+        // A well-framed object for the wrong plaintext must not be accepted
+        // even if the conditional create lost a race with its writer.
+        let wrong = archive
+            .publish_small_atom(tenant, Bytes::from_static(b"synthetic typo"))
+            .await
+            .unwrap();
+        assert_eq!(wrong.size_bytes, first.size_bytes);
+        let (_, from) = archive.resolve(&wrong.object_locator).unwrap();
+        let (_, to) = archive.resolve(&first.object_locator).unwrap();
+        store.inner.copy(&from, &to).await.unwrap();
+        assert_eq!(counts(), (2, 1));
+        store.miss_once.store(true, Ordering::SeqCst);
+        assert!(publish().await.is_err());
+        assert_eq!(counts(), (2, 1));
+        assert!(publish().await.is_err());
+        assert_eq!(counts(), (1, 0));
     }
 
     #[tokio::test]
