@@ -576,6 +576,77 @@ async fn rotated_staging_cleanup_requires_exact_opt_in_and_keeps_active_twins() 
 }
 
 #[tokio::test]
+async fn reaper_keeps_rotated_staging_while_request_points_to_it() {
+    use crate::archive_staging::{
+        ArchiveStagingIntentDigest, ArchiveStagingKey, ArchiveStagingLeaseOwner,
+        ArchiveStagingOwner, ArchiveStagingPurpose, BeginArchiveStagingInput,
+        BeginArchiveStagingResult,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("rotation.db").display()
+    );
+    let db = crate::db::Database::connect_with_max(&url, 4)
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    let pool = sqlx::AnyPool::connect(&url).await.unwrap();
+    let mut archive = super::ArchiveStore::bound_staging_memory_for_test();
+    let id = Uuid::now_v7();
+    let key = archive
+        .select_staging_key(
+            ArchiveStagingKey::new(
+                ArchiveStagingOwner::ProxyRequest(id),
+                ArchiveStagingPurpose::Request,
+                Uuid::now_v7(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let locator = format!("{}/body", key.canonical_prefix());
+    let BeginArchiveStagingResult::Created(lease) = db
+        .begin_archive_staging_attempt(BeginArchiveStagingInput {
+            key,
+            intent_digest: ArchiveStagingIntentDigest::new("a".repeat(64)).unwrap(),
+            lease_token: Uuid::now_v7(),
+            lease_owner: ArchiveStagingLeaseOwner::new("writer").unwrap(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("fresh attempt expected")
+    };
+    archive
+        .put(&locator, Bytes::from_static(b"referenced"))
+        .await
+        .unwrap();
+    db.abandon_archive_staging_attempt(&lease).await.unwrap();
+    sqlx::query("INSERT INTO request_records (id, tenant_id, key_id, created_at, protocol, model, input_tokens, output_tokens, cost_micros, request_object, reservation_id) VALUES ($1,$2,$3,1,'openai','test',0,0,0,$4,$5)")
+        .bind(id.to_string()).bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string()).bind(&locator).bind(Uuid::now_v7().to_string()).execute(&pool).await.unwrap();
+    archive.historical_objects = archive.bound_objects.replace(BoundObjectBackend {
+        store: Arc::new(InMemory::new()),
+        identity: "b".repeat(64),
+    });
+    let rules = serde_json::json!({"version":1,"rules":[],"historical_staging_cleanup_identity":"a".repeat(64)});
+    archive
+        .set_response_write_rules_for_test(Some(&rules.to_string()))
+        .unwrap();
+    let pass = crate::archive_reaper::ArchiveReaper::new(
+        db,
+        archive.clone(),
+        ArchiveStagingLeaseOwner::new("reaper").unwrap(),
+    )
+    .reap_once()
+    .await
+    .unwrap();
+    assert_eq!((pass.claimed, pass.cleaned), (1, 0));
+    let reason:String=sqlx::query_scalar("SELECT last_error_code FROM archive_staging_attempts WHERE attempt_id=$1 AND state='cleanup_pending'").bind(key.attempt_id.to_string()).fetch_one(&pool).await.unwrap();
+    assert_eq!(reason, "reference_present");
+    assert_eq!(archive.get(&locator).await.unwrap(), "referenced");
+}
+
+#[tokio::test]
 async fn staging_identity_and_typed_segments_are_fail_closed() {
     use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
     let archive = super::ArchiveStore::bound_staging_memory_for_test();
