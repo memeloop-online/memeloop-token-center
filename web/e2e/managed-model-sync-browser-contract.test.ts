@@ -536,6 +536,7 @@ async function stubProvidersPage(page: Page, options: { denySync?: boolean; deny
       return route.fulfill({ status: 403, json: { error: { message: 'write denied' } } });
     }
     reads.push(url);
+    if (path === '/internal/v1/plugins') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [] });
     if (path === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [
       { external_id: 'fixture-a', name: 'Tenant A' }, { external_id: 'fixture-b', name: 'Tenant B' },
     ] });
