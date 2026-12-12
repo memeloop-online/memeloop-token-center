@@ -588,6 +588,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_executor_observes_close_while_only_slot_remains_held() {
+        let (pool, mut held) = held_test_pool().await;
+        let mut waiter = std::pin::pin!(pool.acquire_for_executor());
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        let mut closing = std::pin::pin!(pool.close());
+        assert!(futures_util::poll!(&mut closing).is_pending());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), waiter).await,
+            Ok(Err(sqlx::Error::PoolClosed))
+        ));
+        assert_eq!(pool.diagnostics.snapshot().0, 0);
+        held.return_to_pool().await;
+        closing.await;
+    }
+
+    #[tokio::test]
     async fn queued_executor_keeps_fifo_position_across_observation_deadlines() {
         let (pool, mut held) = held_test_pool().await;
         let mut first = std::pin::pin!(pool.acquire_for_executor());

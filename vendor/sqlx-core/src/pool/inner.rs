@@ -124,8 +124,11 @@ impl<DB: Database> PoolInner<DB> {
     }
 
     pub(crate) fn close_event(&self) -> CloseEvent {
+        // Register before checking the flag: an unbounded slot wait must not
+        // miss the one-shot notification between the check and registration.
+        let listener = self.on_closed.listen();
         CloseEvent {
-            listener: (!self.is_closed()).then(|| self.on_closed.listen()),
+            listener: (!self.is_closed()).then_some(listener),
         }
     }
 
@@ -280,6 +283,9 @@ impl<DB: Database> PoolInner<DB> {
                         Some(permit) => permit,
                         None => self.acquire_permit().await?,
                     };
+                    if self.is_closed() {
+                        return Err(Error::PoolClosed);
+                    }
 
                     // First attempt to pop a connection from the idle queue.
                     let guard = match self.pop_idle(permit) {
