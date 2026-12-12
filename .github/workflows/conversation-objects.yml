@@ -23,6 +23,7 @@ on:
       - src/api/proxy/tests/gateway_persistence.rs
       - src/response_archive_spool/**
       - .github/workflows/conversation-objects.yml
+      - .github/rustfs-contract/**
   workflow_dispatch:
 
 permissions:
@@ -35,7 +36,7 @@ concurrency:
 jobs:
   archive-contract:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     env:
       MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
     services:
@@ -61,18 +62,80 @@ jobs:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - uses: ./.github/actions/checkout-plugin-examples
+      - name: Build the fixed RustFS source with the reviewed scanner patch
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.0
+          CARGO_TARGET_DIR: ${{ runner.temp }}/rustfs-contract-target
+        run: |
+          set -euo pipefail
+          source_dir="$RUNNER_TEMP/rustfs-contract-source"
+          evidence_dir="$RUNNER_TEMP/rustfs-contract-evidence"
+          patch="$RUNNER_TEMP/rustfs-contract-source.patch"
+          gzip -dc "$GITHUB_WORKSPACE/.github/rustfs-contract/rustfs-46337942.patch.gz" > "$patch"
+          test ! -e "$source_dir"
+          mkdir -p "$source_dir" "$evidence_dir"
+          df -h "$RUNNER_TEMP" | tee "$evidence_dir/disk-before.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools protobuf-compiler
+          rustup toolchain install 1.99.0 --profile minimal --target x86_64-unknown-linux-musl
+          git -C "$source_dir" init -q
+          git -C "$source_dir" remote add origin https://github.com/rustfs/rustfs.git
+          git -C "$source_dir" fetch --depth=1 origin 46337942d55f3a8e6a97b147ca98d9ea8115555d
+          git -C "$source_dir" checkout --detach FETCH_HEAD
+          test "$(git -C "$source_dir" rev-parse HEAD)" = 46337942d55f3a8e6a97b147ca98d9ea8115555d
+          echo 'ee2953c90a02d74937cbc11ea70cecb5c919048474ee9a3299bcaf094a880925  '"$patch" | sha256sum -c -
+          git -C "$source_dir" apply --check "$patch"
+          git -C "$source_dir" apply "$patch"
+          printf '%s\n' '46337942d55f3a8e6a97b147ca98d9ea8115555d' > "$evidence_dir/source-revision.txt"
+          sha256sum "$patch" > "$evidence_dir/source-patch.sha256"
+          cat "$GITHUB_WORKSPACE/.github/rustfs-contract/read-bootstrap-marker.rs" >> "$source_dir/crates/scanner/src/scanner/tests.rs"
+          node "$GITHUB_WORKSPACE/.github/rustfs-contract/seed.mjs" "$source_dir"
+          cargo build --manifest-path "$source_dir/Cargo.toml" --locked --release \
+            --target x86_64-unknown-linux-musl -p rustfs --bin rustfs
+          binary="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/rustfs"
+          test -x "$binary"
+          build_dir="$RUNNER_TEMP/rustfs-contract-image"
+          mkdir -p "$build_dir"
+          cp "$binary" "$build_dir/rustfs"
+          sha256sum "$binary" | tee "$evidence_dir/binary.sha256"
+          cat > "$build_dir/Dockerfile" <<'DOCKERFILE'
+          FROM rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2
+          COPY --chmod=0555 rustfs /usr/bin/rustfs
+          DOCKERFILE
+          docker build --tag rustfs-contract-reviewed:local "$build_dir"
+          image_hash="$(docker run --rm --entrypoint sha256sum rustfs-contract-reviewed:local /usr/bin/rustfs | cut -d ' ' -f 1)"
+          test "$image_hash" = "$(cut -d ' ' -f 1 "$evidence_dir/binary.sha256")"
+          docker image inspect rustfs-contract-reviewed:local --format '{{.Id}} {{.Config.User}}' | tee "$evidence_dir/image.txt"
+          uid="$(docker run --rm --entrypoint id rustfs-contract-reviewed:local -u)"
+          gid="$(docker run --rm --entrypoint id rustfs-contract-reviewed:local -g)"
+          test "$uid:$gid" = 10001:10001
+          volume="$RUNNER_TEMP/rustfs-contract-native-volume/pool0/disk0"
+          test -d "$volume"
+          sudo chown -R "$uid:$gid" "$RUNNER_TEMP/rustfs-contract-native-volume"
+          docker run --rm --mount "type=bind,source=$volume,target=/data" \
+            --entrypoint /bin/sh rustfs-contract-reviewed:local -c \
+            'test "$(id -u):$(id -g)" = 10001:10001 && test -w /data'
+          printf '%s:%s\n' "$uid" "$gid" > "$evidence_dir/runtime-uid-gid.txt"
+          df -h "$RUNNER_TEMP" | tee "$evidence_dir/disk-after.txt"
       - name: Start isolated RustFS TEST fixture
         env:
           RUSTFS_ACCESS_KEY: rustfs-test-fixture
           RUSTFS_SECRET_KEY: synthetic-test-only-secret-707
         run: |
           docker run --detach --name rustfs-contract --publish 127.0.0.1:19000:9000 \
+            --mount "type=bind,source=$RUNNER_TEMP/rustfs-contract-native-volume/pool0/disk0,target=/data" \
             --memory 1g --cpus 2 \
             --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY \
             --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false \
             --env RUSTFS_OBS_LOG_DIRECTORY= --env RUSTFS_OBS_LOGGER_LEVEL=warn \
             --entrypoint /usr/bin/rustfs \
-            rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2 /data
+            rustfs-contract-reviewed:local /data
+          MTC_RUSTFS_TEST_ENDPOINT=http://127.0.0.1:19000 \
+          MTC_RUSTFS_TEST_BUCKET=conversation-contract-test \
+          MTC_RUSTFS_TEST_ACCESS_KEY="$RUSTFS_ACCESS_KEY" MTC_RUSTFS_TEST_SECRET_KEY="$RUSTFS_SECRET_KEY" \
+          RUSTFS_REVIEW_IMAGE_ID="$(docker image inspect rustfs-contract-reviewed:local --format '{{.Id}}')" \
+          RECEIPTS="$RUNNER_TEMP/rustfs-contract-evidence/cold-start" STARTUP_ONLY=1 \
+            bash .github/rustfs-contract/observe-review-image.sh
           for attempt in $(seq 1 60); do
             if curl --fail --silent --aws-sigv4 'aws:amz:us-east-1:s3' \
               --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" \
@@ -138,7 +201,103 @@ jobs:
           cargo test --locked --lib training_cas_real_s3_configuration_and_reader -- --ignored
           MTC_RUSTFS_TEST_CANONICAL_BUCKET=conversation-canonical-test cargo test --locked --lib rustfs_projection_writes_canonical_cas_and_preserves_old_sources -- --ignored
           cargo test --locked --lib rustfs_multipart_cas_promotion_and_restart_reconstruction -- --ignored
-          docker restart rustfs-contract
+          # Stop the normal scanner leader before the one-shot admin reset. Both
+          # fixture containers use the same tested image and disposable data volume.
+          start_marker_fixture() {
+            local scanner_enabled="$1"
+            docker run --detach --name rustfs-contract --publish 127.0.0.1:19000:9000 \
+              --mount "type=bind,source=$RUNNER_TEMP/rustfs-contract-native-volume/pool0/disk0,target=/data" \
+              --memory 1g --cpus 2 \
+              --env RUSTFS_ACCESS_KEY="$MTC_RUSTFS_TEST_ACCESS_KEY" \
+              --env RUSTFS_SECRET_KEY="$MTC_RUSTFS_TEST_SECRET_KEY" \
+              --env RUSTFS_SCANNER_ENABLED="$scanner_enabled" \
+              --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false \
+              --env RUSTFS_OBS_LOG_DIRECTORY= --env RUSTFS_OBS_LOGGER_LEVEL=warn \
+              --entrypoint /usr/bin/rustfs rustfs-contract-reviewed:local /data >/dev/null
+            test "$(docker inspect -f '{{.Image}}' rustfs-contract)" = "$(docker image inspect rustfs-contract-reviewed:local --format '{{.Id}}')"
+            # Observe the enabled scanner immediately, including its cold start.
+            if [ "$scanner_enabled" = true ]; then return; fi
+            local ready=false
+            for attempt in $(seq 1 60); do
+              if curl --fail --silent --aws-sigv4 'aws:amz:us-east-1:s3' \
+                --user "$MTC_RUSTFS_TEST_ACCESS_KEY:$MTC_RUSTFS_TEST_SECRET_KEY" \
+                "$MTC_RUSTFS_TEST_ENDPOINT/conversation-contract-test" >/dev/null; then
+                ready=true
+                break
+              fi
+              sleep 2
+            done
+            test "$ready" = true
+          }
+          docker stop rustfs-contract >/dev/null
+          docker rm rustfs-contract >/dev/null
+          start_marker_fixture false
+          # This reset is restricted to the disposable fixture; its response contains
+          # the persisted marker epoch, not a synthetic expected value.
+          curl --fail --silent --show-error --aws-sigv4 'aws:amz:us-east-1:s3' \
+            --user "$MTC_RUSTFS_TEST_ACCESS_KEY:$MTC_RUSTFS_TEST_SECRET_KEY" \
+            -H 'content-type: application/json' --data '{"mode":"full-rebuild"}' \
+            "$MTC_RUSTFS_TEST_ENDPOINT/rustfs/admin/v3/scanner/usage-state/reset" \
+            > "$RUNNER_TEMP/rustfs-contract-evidence/bootstrap-reset.json"
+          jq -e '.status == "reset" and .usage_state == "bootstrap-pending" and (.leader_epoch | type == "number" and . > 0 and floor == .)' \
+            "$RUNNER_TEMP/rustfs-contract-evidence/bootstrap-reset.json" >/dev/null
+          marker_epoch="$(jq -r .leader_epoch "$RUNNER_TEMP/rustfs-contract-evidence/bootstrap-reset.json")"
+          marker_next="$(jq -er ' .next_cycle | select(type == "number" and . >= 0 and floor == .)' "$RUNNER_TEMP/rustfs-contract-evidence/bootstrap-reset.json")"
+          read_marker() {
+            local result=0 label="$1"
+            docker stop rustfs-contract >/dev/null
+            sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/rustfs-contract-native-volume"
+            RUSTUP_TOOLCHAIN=1.99.0 CARGO_TARGET_DIR="$RUNNER_TEMP/rustfs-contract-target" \
+            RUSTFS_CONTRACT_VOLUME_ROOT="$RUNNER_TEMP/rustfs-contract-native-volume" \
+            RUSTFS_CONTRACT_EXPECT_EPOCH="$marker_epoch" RUSTFS_CONTRACT_EXPECT_NEXT_CYCLE="$marker_next" \
+            RUSTFS_CONTRACT_MARKER_STAGE="$label" \
+              cargo test --manifest-path "$RUNNER_TEMP/rustfs-contract-source/Cargo.toml" --locked \
+                -p rustfs-scanner --lib scanner::tests::scanner_archive_contract_reads_actual_bootstrap_marker \
+                -- --exact --ignored --test-threads=1 \
+                | tee "$RUNNER_TEMP/rustfs-contract-evidence/marker-$label.log" || result=$?
+            sudo chown -R 10001:10001 "$RUNNER_TEMP/rustfs-contract-native-volume"
+            test "$result" -eq 0
+            grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/rustfs-contract-evidence/marker-$label.log"
+          }
+          read_marker before-restart
+          docker rm rustfs-contract >/dev/null
+          start_marker_fixture true
+          RUSTFS_REVIEW_IMAGE_ID="$(docker image inspect rustfs-contract-reviewed:local --format '{{.Id}}')" \
+          RECEIPTS="$RUNNER_TEMP/rustfs-contract-evidence/marker-restart-startup" STARTUP_ONLY=1 \
+            bash .github/rustfs-contract/observe-review-image.sh
+          ready=false
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent --aws-sigv4 'aws:amz:us-east-1:s3' \
+              --user "$MTC_RUSTFS_TEST_ACCESS_KEY:$MTC_RUSTFS_TEST_SECRET_KEY" \
+              "$MTC_RUSTFS_TEST_ENDPOINT/conversation-contract-test" >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          # Keep the startup observation tied to the exact process stopped for
+          # the post-restart native marker read, including its final cgroup state.
+          expected_identity="$(tail -n 1 "$RUNNER_TEMP/rustfs-contract-evidence/marker-restart-startup/startup.jsonl" | jq -c .identity)"
+          current_identity="$(docker inspect -f '{"id":{{json .Id}},"pid":{{json .State.Pid}},"started":{{json .State.StartedAt}},"oom":{{json .State.OOMKilled}},"running":{{json .State.Running}}}' rustfs-contract | jq -ce 'select(.running==true and .oom==false and .pid>1)')"
+          test "$expected_identity" = "$current_identity"
+          marker_pid="$(jq -r .pid <<< "$current_identity")"
+          marker_cgroup="$(awk -F: '$1=="0"{print "/sys/fs/cgroup"$3}' "/proc/$marker_pid/cgroup")"
+          [[ "$marker_cgroup" == /sys/fs/cgroup/* ]]
+          test "$(cat "$marker_cgroup/memory.max")" = 1073741824
+          awk '$1=="oom" || $1=="oom_kill" { if ($2 != 0) exit 1; seen++ } END { if (seen != 2) exit 1 }' "$marker_cgroup/memory.events"
+          jq -n --argjson identity "$current_identity" \
+            --argjson limit "$(cat "$marker_cgroup/memory.max")" \
+            --argjson current "$(cat "$marker_cgroup/memory.current")" \
+            --argjson peak "$(cat "$marker_cgroup/memory.peak")" \
+            '{identity:$identity,memory:{limit:$limit,current:$current,peak:$peak,oom:0,oom_kill:0}}' \
+            > "$RUNNER_TEMP/rustfs-contract-evidence/marker-restart-final.json"
+          test "$current_identity" = "$(docker inspect -f '{"id":{{json .Id}},"pid":{{json .State.Pid}},"started":{{json .State.StartedAt}},"oom":{{json .State.OOMKilled}},"running":{{json .State.Running}}}' rustfs-contract | jq -ce 'select(.running==true and .oom==false and .pid>1)')"
+          read_marker after-restart
+          docker start rustfs-contract >/dev/null
+          RUSTFS_REVIEW_IMAGE_ID="$(docker image inspect rustfs-contract-reviewed:local --format '{{.Id}}')" \
+          RECEIPTS="$RUNNER_TEMP/rustfs-contract-evidence/warm-start" STARTUP_ONLY=1 \
+            bash .github/rustfs-contract/observe-review-image.sh
           ready=false
           for attempt in $(seq 1 60); do
             if curl --fail --silent --aws-sigv4 'aws:amz:us-east-1:s3' \
@@ -151,6 +310,15 @@ jobs:
           done
           test "$ready" = true
           MTC_RUSTFS_RESTORE_ONLY=1 cargo test --locked --lib rustfs_multipart_cas_promotion_and_restart_reconstruction -- --ignored
+          printf 'x' > "$RUNNER_TEMP/rustfs-contract-marker"
+          curl --fail --silent --show-error --aws-sigv4 'aws:amz:us-east-1:s3' \
+            --user "$MTC_RUSTFS_TEST_ACCESS_KEY:$MTC_RUSTFS_TEST_SECRET_KEY" \
+            --upload-file "$RUNNER_TEMP/rustfs-contract-marker" \
+            "$MTC_RUSTFS_TEST_ENDPOINT/conversation-contract-test/contract-positive-control"
+          RUSTFS_EXISTING_OBJECT_PATH=/conversation-contract-test/contract-positive-control \
+          RUSTFS_REVIEW_IMAGE_ID="$(docker image inspect rustfs-contract-reviewed:local --format '{{.Id}}')" \
+          RECEIPTS="$RUNNER_TEMP/rustfs-contract-evidence/warm-quiet" \
+            bash .github/rustfs-contract/observe-review-image.sh
       - run: cargo test --locked --lib api::proxy::tests::archive_terminal
       - run: cargo test --locked --lib failover_dispatch_overload_preserves_response_archive_and_releases_old_lane
       - run: cargo test --locked --lib sixty_five_small_streams_keep_activity_and_settle_once
@@ -173,9 +341,46 @@ jobs:
       - run: cargo test --locked --lib api::audio::tests
       - run: cargo test --locked --lib api::proxy::tests::kimi
       - run: cargo test --locked --lib saturated_request_archive_does_not_change_sse_or_exactly_once_settlement
+      - name: Preserve the validated local RustFS image as OCI
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends skopeo
+          archive="$RUNNER_TEMP/rustfs-contract-validated.oci.tar"
+          image_id="$(docker image inspect rustfs-contract-reviewed:local --format '{{.Id}}')"
+          test "$image_id" = "$(docker inspect rustfs-contract --format '{{.Image}}')"
+          skopeo copy docker-daemon:rustfs-contract-reviewed:local "oci-archive:$archive:reviewed"
+          python3 .github/rustfs-contract/verify-oci-archive.py "$archive" "$image_id" "$RUNNER_TEMP/rustfs-contract-evidence"
+          sha256sum "$archive" > "$RUNNER_TEMP/rustfs-contract-evidence/oci-archive.sha256"
+          df -h "$RUNNER_TEMP" > "$RUNNER_TEMP/rustfs-contract-evidence/disk-after-oci.txt"
+      - name: Upload the validated RustFS OCI archive
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: rustfs-contract-validated-oci-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rustfs-contract-validated.oci.tar
+          if-no-files-found: error
+          retention-days: 7
       - name: RustFS fixture diagnostics
         if: always()
         run: |
           docker inspect rustfs-contract --format 'OOMKilled={{.State.OOMKilled}}'
           docker stats --no-stream rustfs-contract
           docker logs --tail 100 rustfs-contract
+      - name: Preserve RustFS build provenance and disk observations
+        if: always()
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: rustfs-contract-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rustfs-contract-evidence
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove disposable RustFS fixture resources
+        if: always()
+        run: |
+          set -u
+          docker rm -f rustfs-contract 2>/dev/null || true
+          docker image rm rustfs-contract-reviewed:local 2>/dev/null || true
+          sudo rm -rf -- "$RUNNER_TEMP/rustfs-contract-native-volume" \
+            "$RUNNER_TEMP/rustfs-contract-usage-inputs" "$RUNNER_TEMP/rustfs-contract-source" \
+            "$RUNNER_TEMP/rustfs-contract-target" "$RUNNER_TEMP/rustfs-contract-image" \
+            "$RUNNER_TEMP/rustfs-contract-source.patch" "$RUNNER_TEMP/rustfs-contract-marker" \
+            "$RUNNER_TEMP/rustfs-contract-validated.oci.tar"
