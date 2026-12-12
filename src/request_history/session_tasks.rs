@@ -93,6 +93,7 @@ impl ClickHouse {
                     snapshot: String,
                     snapshot_hash: String,
                     local_date: String,
+                    #[serde(deserialize_with = "super::clickhouse::integer")]
                     day_start_at: i64,
                 }
                 let mut sql = query.list_sql()?;
