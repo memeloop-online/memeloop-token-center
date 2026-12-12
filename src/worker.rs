@@ -1982,7 +1982,7 @@ async fn archive_session_body_with_result(
         db.project_claimed_conversation_projection_task(lease_owner, request_id)
             .await
     };
-    tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), stage = "semantic_projection_done", "conversation projection stage");
+    tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), projected = result.as_ref().ok().copied(), stage = "semantic_projection_done", "conversation projection stage");
     let projected = result?;
     #[cfg(test)]
     if projected && coverage_complete {

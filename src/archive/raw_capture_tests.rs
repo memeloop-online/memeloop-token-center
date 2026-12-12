@@ -134,6 +134,7 @@ async fn relocated_raw_root_replays_and_binds_published_body_without_retired_cop
     sqlx::query("INSERT INTO request_records (id, tenant_id, key_id, created_at, protocol, model, input_tokens, output_tokens, cost_micros, request_object, response_object, reservation_id) VALUES ($1, $2, $3, 1, 'openai', 'test', 0, 0, 0, 'gap://' || $1 || '/request', 'gap://' || $1 || '/response', $4)")
         .bind(request.to_string()).bind(tenant.to_string()).bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string()).execute(&pool).await.unwrap();
     let db = state.db.clone().with_archive(archive.clone());
+    db.history_start().await.unwrap();
     assert!(
         db.bind_raw_capture(tenant, request, "request", &legacy)
             .await
@@ -146,6 +147,35 @@ async fn relocated_raw_root_replays_and_binds_published_body_without_retired_cop
             .await
             .unwrap();
     assert_eq!(actual, published.object_locator);
+    let revision = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT revision FROM request_history_export WHERE source='native' AND request_id=$1",
+        )
+        .bind(request.to_string())
+        .fetch_one(&pool)
+    };
+    let bound = revision().await.unwrap();
+    for _ in 0..3 {
+        assert!(
+            db.bind_raw_capture(tenant, request, "request", &legacy)
+                .await
+                .unwrap()
+        );
+        assert_eq!(revision().await.unwrap(), bound);
+    }
+    assert!(
+        db.bind_raw_capture(tenant, request, "response", &published)
+            .await
+            .unwrap()
+    );
+    let both = revision().await.unwrap();
+    assert!(both > bound);
+    assert!(
+        db.bind_raw_capture(tenant, request, "response", &published)
+            .await
+            .unwrap()
+    );
+    assert_eq!(revision().await.unwrap(), both);
 
     let mut changed = legacy.clone();
     changed.size_bytes += 1;

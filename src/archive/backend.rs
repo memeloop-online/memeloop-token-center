@@ -119,12 +119,14 @@ impl ArchiveStore {
         &mut self,
         input: Option<&str>,
     ) -> Result<(), AppError> {
-        self.write_rules = Arc::new(super::routing::ArchiveWriteRules::parse(
+        let rules = super::routing::ArchiveWriteRules::parse(
             input,
             self.bound_objects
                 .as_ref()
                 .map(|store| store.identity.as_str()),
-        )?);
+        )?;
+        rules.validate_cleanup_backend(self.historical_objects.as_ref())?;
+        self.write_rules = Arc::new(rules);
         Ok(())
     }
 
@@ -211,6 +213,7 @@ impl ArchiveStore {
             config.archive_response_write_rules.as_deref(),
             bound_objects.as_ref().map(|s| s.identity.as_str()),
         )?;
+        write_rules.validate_cleanup_backend(historical_objects.as_ref())?;
         let readiness_path = archive_path(&format!("readiness/{}.bin", uuid::Uuid::now_v7()))?;
         Ok(Self {
             inner,

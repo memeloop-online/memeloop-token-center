@@ -446,10 +446,10 @@ impl Database {
         }
         let statement = match side {
             "request" => {
-                "UPDATE request_records SET request_object = $1 WHERE id = $2 AND tenant_id = $3 AND (($7 = 0 AND (request_object IS NULL OR request_object = '' OR request_object = $1 OR request_object = 'gap://' || id || '/request')) OR ($7 = 1 AND request_object = $4 AND created_at = $5 AND key_id = $6))"
+                "UPDATE request_records SET request_object = $1 WHERE id = $2 AND tenant_id = $3 AND (($7 = 0 AND (request_object IS NULL OR request_object = '' OR request_object = 'gap://' || id || '/request')) OR ($7 = 1 AND request_object = $4 AND created_at = $5 AND key_id = $6))"
             }
             "response" => {
-                "UPDATE request_records SET response_object = $1 WHERE id = $2 AND tenant_id = $3 AND (($7 = 0 AND (response_object IS NULL OR response_object = '' OR response_object = $1 OR response_object = 'gap://' || id || '/response')) OR ($7 = 1 AND response_object = $4 AND created_at = $5 AND key_id = $6))"
+                "UPDATE request_records SET response_object = $1 WHERE id = $2 AND tenant_id = $3 AND (($7 = 0 AND (response_object IS NULL OR response_object = '' OR response_object = 'gap://' || id || '/response')) OR ($7 = 1 AND response_object = $4 AND created_at = $5 AND key_id = $6))"
             }
             _ => return Err(AppError::BadRequest("invalid raw archive side".into())),
         };
@@ -484,19 +484,43 @@ impl Database {
             .bind(if legacy.is_some() { 1_i64 } else { 0_i64 })
             .execute(&mut *transaction)
             .await?;
-        if changed.rows_affected() == 0 {
+        let bound = if changed.rows_affected() == 0 && legacy.is_none() {
+            // A retry waiting for the other side must not fire the native and
+            // event history triggers again. Preserve the old row lock through
+            // commit (SQLite already holds BEGIN IMMEDIATE) and the owner fence.
+            let column = if side == "request" {
+                "request_object"
+            } else {
+                "response_object"
+            };
+            let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+                " FOR UPDATE"
+            } else {
+                ""
+            };
+            let matching = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND {column}=$3{lock}"
+            )))
+            .bind(request_id.to_string())
+            .bind(tenant_id.to_string())
+            .bind(&effective.object_locator)
+            .fetch_all(&mut *transaction)
+            .await?;
+            matching.len() == 1
+        } else {
+            changed.rows_affected() == 1
+        };
+        if !bound {
             transaction.rollback().await?;
             return Ok(false);
         }
-        if changed.rows_affected() == 1 {
-            super::requests::conversations::wake_session_body_archive_in_transaction(
-                &mut transaction,
-                request_id,
-            )
-            .await?;
-        }
+        super::requests::conversations::wake_session_body_archive_in_transaction(
+            &mut transaction,
+            request_id,
+        )
+        .await?;
         transaction.commit().await?;
-        Ok(changed.rows_affected() == 1)
+        Ok(true)
     }
 
     /// Rebind only the reviewed request after independently checking both

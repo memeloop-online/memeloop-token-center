@@ -11,13 +11,21 @@ import '../../src/operator/operator.css';
 
 declare global { interface Window {
   routeListWrites: number;
+  dailyModelReads: Array<{ tenant: string | null; from: number; to: number; bearer: boolean; credentials?: RequestCredentials }>;
+  releaseDailyModelCounts: () => void;
+  dailyModelForbidden: boolean;
   tableScale: { count: number; kind: string; startedAt: number; pageReads: number; longTasks: number; longTaskMs: number; longestTaskMs: number };
 } }
 window.routeListWrites = 0;
+window.dailyModelReads = [];
+window.dailyModelForbidden = true;
 const params = new URLSearchParams(location.search);
 const size = Number(params.get('scale'));
 const scale = Number.isSafeInteger(size) && size > 0 ? size : 0;
 const requestMode = params.get('kind') === 'requests';
+const dailyMode = params.has('daily');
+const dailyTenantId = '00000000-0000-4000-8000-aaaaaaaaaaaa';
+const otherTenantId = '00000000-0000-4000-8000-bbbbbbbbbbbb';
 window.tableScale = { count: scale, kind: requestMode ? 'requests' : 'routes', startedAt: performance.now(), pageReads: 0, longTasks: 0, longTaskMs: 0, longestTaskMs: 0 };
 if (PerformanceObserver.supportedEntryTypes.includes('longtask')) new PerformanceObserver(list => {
   for (const entry of list.getEntries()) { window.tableScale.longTasks++; window.tableScale.longTaskMs += entry.duration; window.tableScale.longestTaskMs = Math.max(window.tableScale.longestTaskMs, entry.duration); }
@@ -48,18 +56,38 @@ const scaleRoutes = Array.from({ length: scale }, (_, index) => ({ ...common, id
 window.fetch = async (input, init) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, location.origin);
   const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+  if (url.pathname === '/internal/v1/stats/model-requests') {
+    const tenant = url.searchParams.get('tenant_external_id');
+    const from = Number(url.searchParams.get('from_created_at')); const to = Number(url.searchParams.get('to_created_at'));
+    window.dailyModelReads.push({ tenant, from, to, bearer: new Headers(init?.headers).has('Authorization'), credentials: init?.credentials });
+    if (dailyMode && tenant === 'fixture') await new Promise<void>(resolve => { window.releaseDailyModelCounts = resolve; });
+    if (dailyMode && tenant === 'fixture-b' && window.dailyModelForbidden) return Response.json({ error: { message: 'Synthetic count permission denied' } }, { status: 403 });
+    const complete = dailyMode && tenant === 'fixture';
+    return Response.json({ authority: 'native_admission_snapshot', dimension: 'tenant_model', tenant_external_id: tenant,
+      from_created_at: from, to_created_at: to, coverage: complete ? 'complete' : 'unknown', coverage_reason: complete ? 'complete' : 'source_unavailable',
+      as_of: Date.now(), missing_model_requests: complete ? 0 : null,
+      observed_model_counts: dailyMode ? [
+        { tenant_id: dailyTenantId, model: 'Shared daily model', requests: complete ? 42 : null, observed_requests: 42 },
+        { tenant_id: otherTenantId, model: 'Shared daily model', requests: complete ? 9999 : null, observed_requests: 9999 },
+        { tenant_id: dailyTenantId, model: scaleName(0), requests: complete ? 0 : null, observed_requests: 0 },
+      ] : [],
+    });
+  }
   if (method !== 'GET') { window.routeListWrites++; throw new Error('Route list fixture is read-only'); }
   if (scale && url.pathname === '/internal/v1/model-routes') {
-    if (url.searchParams.get('tenant_external_id') !== 'fixture') throw new Error('Scale route scope mismatch');
+    if (!['fixture', ...(dailyMode ? ['fixture-b'] : [])].includes(url.searchParams.get('tenant_external_id') ?? '')) throw new Error('Scale route scope mismatch');
     const before = url.searchParams.get('before_created_at');
     const offset = before === null ? 0 : scale - Number(before) + 1;
     if (before !== null && url.searchParams.get('before_id') !== scaleId(offset - 1)) throw new Error('Scale route cursor mismatch');
     const limit = Number(url.searchParams.get('limit') ?? '100');
     window.tableScale.pageReads++;
-    return Response.json(scaleRoutes.slice(offset, offset + limit));
+    return Response.json(scaleRoutes.slice(offset, offset + limit).map((route, index) => !dailyMode ? route : ({ ...route,
+      tenant_id: offset + index === 2 ? undefined : url.searchParams.get('tenant_external_id') === 'fixture-b' ? otherTenantId : dailyTenantId,
+      tenant_external_id: url.searchParams.get('tenant_external_id')!, public_model: offset + index >= scale - 2 ? 'Shared daily model' : route.public_model,
+    })));
   }
   if (scale && (url.pathname === '/internal/v1/keys' || url.pathname === '/internal/v1/upstream-models')) {
-    if (url.searchParams.get('tenant_external_id') !== 'fixture') throw new Error('Scale editor scope mismatch');
+    if (!['fixture', ...(dailyMode ? ['fixture-b'] : [])].includes(url.searchParams.get('tenant_external_id') ?? '')) throw new Error('Scale editor scope mismatch');
     return Response.json(url.pathname.endsWith('/keys') ? [] : {
       data: [{ id: 'kimi-k2.5', protocol: 'openai', supported_account_count: 1, eligible_account_count: 1, complete_coverage: true }],
       eligible_account_count: 1, unknown_account_count: 0, stale_account_count: 0,
@@ -79,4 +107,8 @@ function ScaleRequests() {
   })), []);
   return <><RequestTable requests={rows} onSelect={request => setSelected(request.request_id)} /><output data-table-selection>{selected}</output></>;
 }
-createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><main style={{ padding: 16 }}><button type="button" data-tooltip-keyboard-anchor>Keyboard traversal anchor</button>{requestMode ? <ScaleRequests /> : <RoutesPage token="mock" tenant="fixture" />}</main></MtcFluentProvider></I18nProvider>);
+function DailyRoutes() {
+  const [tenant, setTenant] = useState('fixture');
+  return <><button type="button" onClick={() => setTenant('fixture-b')}>Switch daily tenant</button><RoutesPage token="mock" tenant={tenant} /></>;
+}
+createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><main style={{ padding: 16 }}><button type="button" data-tooltip-keyboard-anchor>Keyboard traversal anchor</button>{dailyMode ? <DailyRoutes /> : requestMode ? <ScaleRequests /> : <RoutesPage token="mock" tenant="fixture" />}</main></MtcFluentProvider></I18nProvider>);
