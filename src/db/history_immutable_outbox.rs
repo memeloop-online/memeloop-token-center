@@ -664,7 +664,19 @@ impl Database {
                     .clone()
                     .ok_or(HistoryError::Invalid("immutable native payload"))?,
             )?;
-            let mut archive = if identity.source == "native" {
+            // A successful frozen pair already carries both raw roots. Resolve
+            // only committed retirement metadata, as on historical reads.
+            let mut archive = if archive
+                .view
+                .status_code
+                .is_some_and(|s| (200..300).contains(&s))
+                && archive.request_archive_state == crate::model::RequestArchiveState::Bound
+                && archive.response_archive_state == crate::model::RequestArchiveState::Bound
+                && archive.response_object.is_some()
+            {
+                self.resolve_history_snapshot_archive(&identity, archive)
+                    .await?
+            } else if identity.source == "native" {
                 self.resolve_raw_archive_roots(identity.tenant_id, archive)
                     .await?
             } else {
