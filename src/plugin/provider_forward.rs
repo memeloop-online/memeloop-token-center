@@ -130,6 +130,10 @@ impl ProviderForwardContribution {
             );
         }
         let native_kimi = self.provider_id == crate::oauth::managed::kimi::PROVIDER_DRIVER;
+        // Codex HTTP and WebSocket requests share a host-owned wire identity.
+        if self.provider_id == crate::oauth::codex_device::PROVIDER_DRIVER && !headers.is_empty() {
+            return Err(invalid_contribution());
+        }
         if let Some(matcher) = &self.concurrency_refusal {
             if !native_kimi {
                 return Err(invalid_contribution());

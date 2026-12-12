@@ -83,6 +83,8 @@ async fn workbuddy_agent_authentication_and_credit_admission_are_required() {
 async fn workbuddy_agent_tool_round_trip_streaming_and_buffered_settles_once_per_turn() {
     for stream in [false, true] {
         let fixture = codex_route_fixture(&format!("workbuddy-{stream}")).await;
+        #[cfg(feature = "experimental-plugin-revisions")]
+        let fixture = super::codex_forward::bind(fixture).await;
         codex_output_limits::enable_provider_default_limits(&fixture).await;
         let upstream = MockServer::start().await;
         Mock::given(method("POST"))

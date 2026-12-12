@@ -9,6 +9,8 @@ use tokio_tungstenite::{
 #[tokio::test]
 async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn() {
     let fixture = codex_route_fixture("websocket").await;
+    #[cfg(feature = "experimental-plugin-revisions")]
+    let fixture = super::codex_forward::bind(fixture).await;
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", upstream.local_addr().unwrap());
     let upstream_model = fixture.upstream_model.clone();
