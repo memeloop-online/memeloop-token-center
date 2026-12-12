@@ -633,6 +633,10 @@ mod tests {
             "image_result_not_retained"
         );
         let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(
+            requests[0].headers.get("cookie").map(|v| v.as_bytes()),
+            legacy.then_some(b"legacy=synthetic".as_slice())
+        );
         let request: Value = requests[0].body_json().unwrap();
         assert_eq!(request["project"], "fixture-project");
         assert_eq!(request["model"], upstream_model);
