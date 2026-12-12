@@ -593,6 +593,7 @@ async fn reaper_keeps_rotated_staging_while_request_points_to_it() {
     db.migrate().await.unwrap();
     let pool = sqlx::AnyPool::connect(&url).await.unwrap();
     let mut archive = super::ArchiveStore::bound_staging_memory_for_test();
+    let db = db.with_archive(archive.clone());
     let id = Uuid::now_v7();
     let key = archive
         .select_staging_key(
@@ -633,7 +634,7 @@ async fn reaper_keeps_rotated_staging_while_request_points_to_it() {
         .set_response_write_rules_for_test(Some(&rules.to_string()))
         .unwrap();
     let pass = crate::archive_reaper::ArchiveReaper::new(
-        db,
+        db.with_archive(archive.clone()),
         archive.clone(),
         ArchiveStagingLeaseOwner::new("reaper").unwrap(),
     )
