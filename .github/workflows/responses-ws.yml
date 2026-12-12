@@ -1,0 +1,16 @@
+name: Responses WS
+on:
+  push:
+    branches: [feat/responses-ws-incremental]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo metadata --format-version 1 > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ws-lock
+          path: Cargo.lock
