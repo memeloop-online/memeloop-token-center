@@ -106,6 +106,7 @@ jobs:
       - run: cargo test --locked --lib api::proxy::tests::early_terminal
       - run: cargo test --locked --lib archive::conversation
       - run: cargo test --locked --lib archive::session_projection -- --test-threads=1
+      - run: cargo test --locked --lib archive::semantic_publication::exact_read_tests
       - name: Verify committed semantic coverage recovery on SQLite and PostgreSQL
         run: |
           set -o pipefail

@@ -5,7 +5,7 @@ use std::{ops::Range, pin::Pin};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, stream};
-use object_store::{GetOptions, GetRange};
+use object_store::{GetOptions, GetRange, GetResult};
 
 use super::{ArchiveDownload, ArchiveStore};
 use crate::error::AppError;
@@ -112,7 +112,39 @@ impl ArchiveStore {
                 },
             )
             .await?;
-        if result.meta.size != metadata.physical || result.range != (0..metadata.physical) {
+        Self::decode_compressed(result, metadata, requested)
+    }
+
+    // A CAS candidate already has an independently known plaintext length and
+    // digest. Verify the trailer against those, without a separate suffix GET.
+    pub(super) async fn verify_compressed_candidate(
+        result: GetResult,
+        logical: u64,
+        digest: blake3::Hash,
+    ) -> Result<(), AppError> {
+        let metadata = Metadata {
+            physical: result.meta.size,
+            logical,
+            digest: *digest.as_bytes(),
+            etag: None,
+            version: None,
+        };
+        let mut download = Self::decode_compressed(result, metadata, 0..logical)?;
+        while let Some(chunk) = download.stream.next().await {
+            chunk.map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    fn decode_compressed(
+        result: GetResult,
+        metadata: Metadata,
+        requested: Range<u64>,
+    ) -> Result<ArchiveDownload, AppError> {
+        if metadata.physical < 8 + FOOTER
+            || result.meta.size != metadata.physical
+            || result.range != (0..metadata.physical)
+        {
             return Err(storage(()));
         }
         let state = Decoder {
