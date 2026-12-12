@@ -141,7 +141,11 @@ async fn proxy_openai_image_generation(
             request_id,
         )
         .await?;
-        let image_wire = state.plugins.image_wire(&route.driver);
+        let signed_wire = state.plugins.image_wire(&route.driver);
+        let image_wire = signed_wire.or_else(|| state.plugins.legacy_image_wire(&route.driver));
+        if signed_wire.is_none() && image_wire.is_some() {
+            crate::provider::antigravity::Config::from_account(&route.config)?;
+        }
         let native_codex = route.driver == crate::api::proxy::codex_transport::DRIVER;
         if image_wire.is_none()
             && !native_codex
@@ -224,7 +228,7 @@ async fn proxy_openai_image_generation(
                 state.config.allow_oauth_loopback,
             )
             .await?;
-            let target_url = if image_wire.is_some() {
+            let target_url = if signed_wire.is_some() {
                 format!("{}{upstream_path}", route.base_url.trim_end_matches('/'))
             } else {
                 network::upstream_api_url(&route.base_url, upstream_path)
@@ -454,19 +458,43 @@ mod tests {
 
     #[tokio::test]
     async fn plugin_image_uses_shared_submission_without_retained_replay() {
+        verify_image_submission(false).await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_image_uses_shared_submission_without_retained_replay() {
+        verify_image_submission(true).await;
+    }
+
+    async fn verify_image_submission(legacy: bool) {
         let (manifest, image_wire, driver, upstream_path, upstream_model, request_type) =
-            match std::env::var_os("MTC_IMAGE_WIRE_PACKAGE") {
-                Some(package) => (
+            match (legacy, std::env::var_os("MTC_IMAGE_WIRE_PACKAGE")) {
+                (true, _) => (
+                    std::fs::read(".plugin-examples/plugins/google-antigravity/plugin.json")
+                        .unwrap(),
+                    None,
+                    "google-antigravity",
+                    "/v1internal:generateContent",
+                    "gemini-3-pro-image",
+                    "image_gen",
+                ),
+                (false, Some(package)) => (
                     std::fs::read(std::path::Path::new(&package).join("plugin.json")).unwrap(),
-                    std::fs::read(std::path::Path::new(&package).join("image-wire.json")).unwrap(),
+                    Some(
+                        std::fs::read(std::path::Path::new(&package).join("image-wire.json"))
+                            .unwrap(),
+                    ),
                     "google-antigravity",
                     "/v1internal:generateContent",
                     "fixture-google-image",
                     "image_gen",
                 ),
-                None => (
+                (false, None) => (
                     include_bytes!("../../../tests/fixtures/projected-image-plugin.json").to_vec(),
-                    include_bytes!("../../../tests/fixtures/projected-image-wire.json").to_vec(),
+                    Some(
+                        include_bytes!("../../../tests/fixtures/projected-image-wire.json")
+                            .to_vec(),
+                    ),
                     "fixture-image-wire",
                     "/v1/image",
                     "fixture-image-v1",
@@ -482,7 +510,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let plugin = directory.path().join("plugin.json");
         std::fs::write(plugin, manifest).unwrap();
-        std::fs::write(directory.path().join("image-wire.json"), image_wire).unwrap();
+        if let Some(bytes) = image_wire {
+            std::fs::write(directory.path().join("image-wire.json"), bytes).unwrap();
+        }
         crate::plugin::validate_plugin_package(directory.path()).expect("valid image package");
         let database_url = format!(
             "sqlite://{}?mode=rwc",
