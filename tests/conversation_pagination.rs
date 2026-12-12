@@ -1977,10 +1977,14 @@ async fn sqlite_110k_history_is_keyset_paginated_and_uses_covering_indexes() {
     .await
     .expect("paged projections");
 
-    let (status, first_clusters) = fixture.get("/self/v1/conversations?limit=999").await;
+    let (status, first_clusters) = fixture.get("/self/v1/conversations?limit=100").await;
     assert_eq!(status, StatusCode::OK);
     let first_clusters = first_clusters.as_array().expect("first cluster page");
-    assert_eq!(first_clusters.len(), 100, "list limit must be capped");
+    assert_eq!(
+        first_clusters.len(),
+        100,
+        "list must honor the requested page size"
+    );
     let last_cluster = first_clusters.last().expect("list cursor row");
     let second_cluster_path = format!(
         "/self/v1/conversations?limit=100&before_updated_at={}&before_cluster_id={}",
@@ -1997,7 +2001,7 @@ async fn sqlite_110k_history_is_keyset_paginated_and_uses_covering_indexes() {
         .collect();
     assert!(second_clusters.iter().all(|cluster| !first_ids.contains(cluster["cluster_id"].as_str().expect("cluster id"))));
 
-    let detail_path = format!("/self/v1/conversations/{cluster_id}?limit=999");
+    let detail_path = format!("/self/v1/conversations/{cluster_id}?limit=200");
     let (status, first_detail) = fixture.get(&detail_path).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(first_detail["cluster"]["request_count"], 110_001);

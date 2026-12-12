@@ -166,15 +166,11 @@ impl RequestAttemptBudget {
         }
     }
 
-    pub(in crate::api::proxy) async fn send<F>(
-        &self,
-        send: F,
-        _wait_for_compaction: bool,
-    ) -> Result<ProxyRouteResponse, ProxySendError>
+    pub(in crate::api::proxy) fn send<F>(&self, send: F, _wait_for_compaction: bool) -> F
     where
         F: std::future::Future<Output = Result<ProxyRouteResponse, ProxySendError>>,
     {
-        send.await
+        send
     }
 }
 

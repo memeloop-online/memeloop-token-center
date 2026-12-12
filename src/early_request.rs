@@ -35,6 +35,7 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
+    #[cfg(test)]
     pub(crate) fn new(directory: PathBuf, database: Database) -> Arc<Self> {
         Self::with_background(directory, database, true)
     }

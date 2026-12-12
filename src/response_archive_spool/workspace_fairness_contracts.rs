@@ -3,6 +3,76 @@ use super::*;
 use crate::api::proxy::persistence::{Persistence, WorkspaceRole};
 
 #[tokio::test]
+async fn sealed_response_reuses_its_object_while_all_upload_resources_are_busy() {
+    use crate::gateway_body::carrier::{BodyCarrier, CarrierCapture};
+
+    let (_directory, state, _pool, identity) =
+        crate::response_archive_spool::tests::fixture().await;
+    let staging = state
+        .archive
+        .new_response_staging_key(identity.request_id, None)
+        .unwrap();
+    let locator = format!("{}/body.json", staging.canonical_prefix());
+    let mut writer = state.archive.start_writer(&locator).await.unwrap();
+    writer.write(Bytes::from_static(b"sealed")).await.unwrap();
+    let staged = writer.finish_staged().await.unwrap();
+    let source = BodyCarrier::from_owned_staged(
+        staged.clone(),
+        staging,
+        CarrierCapture::new(
+            state.proxy_memory_budget.clone(),
+            Some(state.archive.clone()),
+            staging,
+        ),
+        Arc::new(()),
+    )
+    .unwrap();
+    let _slots = state
+        .proxy_archive_stream_permits
+        .clone()
+        .acquire_many_owned(crate::PROXY_ARCHIVE_STREAM_CONCURRENCY as u32)
+        .await
+        .unwrap();
+    let _first = state
+        .persistence
+        .multipart_workspace(WorkspaceRole::RequestRaw)
+        .await
+        .unwrap();
+    let _second = state
+        .persistence
+        .multipart_workspace(WorkspaceRole::RequestRaw)
+        .await
+        .unwrap();
+    let memory = Arc::new(CaptureQueueMemory {
+        _local_metrics: None,
+        _archive_permit: None,
+        reservation: None,
+        _workspace: None,
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        publish_captured_response(
+            state.clone(),
+            identity,
+            CapturedResponse { source, staging },
+            memory,
+            CaptureTarget::Response,
+        ),
+    )
+    .await
+    .expect("a sealed source must not join the multipart upload queue")
+    .unwrap();
+    let published = state
+        .archive
+        .raw_capture_reference(identity.tenant_id, identity.request_id, "response")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(published.size_bytes, staged.size_bytes);
+    assert_eq!(published.blake3_digest, staged.blake3_digest);
+}
+
+#[tokio::test]
 async fn legacy_try_workspace_retries_stay_behind_existing_raw_waiters() {
     let persistence = Persistence::default();
     let held = persistence

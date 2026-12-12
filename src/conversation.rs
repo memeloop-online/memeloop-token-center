@@ -1723,8 +1723,27 @@ fn media_kind(media_type: &str) -> String {
     }
 }
 
+pub(crate) fn input_audio_mime(audio: &Value) -> Option<&'static str> {
+    match audio.get("format")?.as_str()? {
+        "wav" => Some("audio/wav"),
+        "mp3" => Some("audio/mpeg"),
+        _ => None,
+    }
+}
+
 fn media_bytes_from_part(value: &Value) -> Option<(String, Vec<u8>)> {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    if kind == "input_audio" {
+        if let Some(url) = value.get("audio_url").and_then(Value::as_str) {
+            // Only decode inline audio; references must never trigger a fetch.
+            return decode_media_payload(url, None).filter(|(mime, _)| mime.starts_with("audio/"));
+        }
+        if let Some(audio) = value.get("input_audio") {
+            let mime = input_audio_mime(audio)?;
+            let bytes = decode_base64(audio.get("data")?.as_str()?)?;
+            return (!bytes.is_empty()).then(|| (mime.to_owned(), bytes));
+        }
+    }
     let declared = kind_media_type(kind);
     let candidates = [
         value.get("image_url").and_then(Value::as_str),
@@ -2497,6 +2516,30 @@ mod tests {
         assert!(streamed_atoms(b"{").is_err());
         assert!(streamed_atoms(b"{\"messages\":[1,]}").is_err());
         assert!(streamed_atoms(b"{\"messages\":[1}").is_err());
+    }
+
+    #[test]
+    fn native_and_sdk_audio_are_archived_as_media_without_base64_text() {
+        let request = json!({"input":[{"role":"user","content":[
+            {"type":"input_audio","audio_url":"data:audio/ogg;base64,QQ=="},
+            {"type":"input_audio","input_audio":{"format":"mp3","data":"Qg=="}},
+            {"type":"input_audio","input_audio":{"format":"wav","data":"Qw=="}},
+            {"type":"input_audio","file_id":"file-clip"},
+            {"type":"input_audio","audio_url":"https://example.invalid/clip.wav"}
+        ]}]});
+        let mut body = SessionBody::from_request_document(request.clone());
+        assert_eq!(body, session_body_from_documents(&request, &json!({})));
+        let parts = &body.turns[0].parts;
+        assert_eq!(parts.len(), 3);
+        for (index, mime) in ["audio/ogg", "audio/mpeg", "audio/wav"].iter().enumerate() {
+            let part = &parts[index];
+            assert_eq!(part.kind, "audio");
+            assert_eq!(part.media_type.as_deref(), Some(*mime));
+            assert_eq!(part.media_bytes.as_deref(), Some(&b"ABC"[index..=index]));
+            assert!(part.text.is_none());
+        }
+        assert_eq!(body.take_media_bytes().len(), 3);
+        assert!(body.take_media_bytes().is_empty());
     }
 
     #[test]

@@ -55,8 +55,12 @@ impl Database {
                     self.defer_session_body_archive(lease_owner, request_id)
                         .await?;
                 } else if rolled_back && error.retry_after_confirmed_rollback() {
-                    self.try_schedule_rolled_back_conversation_retry(request_id, lease_owner)
-                        .await;
+                    self.try_schedule_rolled_back_conversation_retry(
+                        request_id,
+                        lease_owner,
+                        &error,
+                    )
+                    .await;
                 }
                 Err(error.into())
             }

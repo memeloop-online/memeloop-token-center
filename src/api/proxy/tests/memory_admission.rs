@@ -264,6 +264,14 @@ async fn concurrent_large_streams_dispatch_while_buffered_partition_is_busy() {
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
     }
+    // Aborting the HTTP observer must not cancel a submitted original
+    // upload. Its request-spool writer owns the last carrier segment.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.state.responses_request_spool.drain_uploads(),
+    )
+    .await
+    .expect("both original request writers finish their durable handoff");
     assert_eq!(
         fixture.state.proxy_memory_budget.snapshot().0,
         retained_partition
@@ -403,13 +411,23 @@ async fn exhausted_memory_waits_before_upstream_and_recovers_chunked_request() {
     ));
     futures_util::future::poll_fn(|context| {
         assert!(std::future::Future::poll(waiting.as_mut(), context).is_pending());
-        if fixture.state.proxy_lifecycles.active() == 1 {
+        if fixture
+            .state
+            .proxy_memory_budget
+            .required_waiters_for_test()
+            > 0
+        {
             std::task::Poll::Ready(())
         } else {
             std::task::Poll::Pending
         }
     })
     .await;
+    assert_eq!(
+        fixture.state.proxy_lifecycles.active(),
+        0,
+        "body admission precedes the handler lifecycle"
+    );
     assert!(upstream.received_requests().await.unwrap().is_empty());
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let reservations: i64 =

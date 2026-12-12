@@ -474,7 +474,7 @@ async fn stale_snapshot_refresh_is_request_bounded_and_does_not_restore_revoked_
         avoid_route_account: None,
         selection_seed: request_id,
     };
-    let mut candidates = fixture
+    let candidates = fixture
         .state
         .db
         .list_authorized_upstream_candidates_with_hint(

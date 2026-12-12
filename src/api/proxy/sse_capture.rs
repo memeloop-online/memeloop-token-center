@@ -76,6 +76,7 @@ struct SseDeliveryState {
 
 pub(super) struct SseDeliveryFrame {
     pub(super) bytes: Bytes,
+    pub(super) output_charged: bool,
     pub(super) billable: bool,
     pub(super) terminal: bool,
 }
@@ -128,6 +129,7 @@ impl ResponsesSseCapture {
                     + delivery
                         .frames
                         .iter()
+                        .filter(|frame| !frame.output_charged)
                         .map(|frame| frame.bytes.len())
                         .sum::<usize>()
             })
@@ -240,8 +242,8 @@ impl ResponsesSseCapture {
 
             if self.saw_done {
                 if event.is_line_ending_continuation {
-                    let bytes = self.delivery_event_bytes(&event);
-                    self.finish_delivery_event(bytes, ChatSseDeliveryClass::Control);
+                    let (bytes, charged) = self.delivery_event_bytes(&event)?;
+                    self.finish_delivery_event(bytes, charged, ChatSseDeliveryClass::Control);
                 }
                 continue;
             }
@@ -264,7 +266,7 @@ impl ResponsesSseCapture {
                 {
                     let class = self.dispatch_event(&event);
                     let bytes = Self::strict_chat_named_control_bytes(&event);
-                    self.finish_delivery_event(bytes, class);
+                    self.finish_delivery_event(bytes, false, class);
                     continue;
                 }
                 // Only fixed, redacted heartbeats and field-less framing are
@@ -275,13 +277,13 @@ impl ResponsesSseCapture {
                 {
                     continue;
                 }
-                let bytes = self.delivery_event_bytes(&event);
-                self.finish_delivery_event(bytes, ChatSseDeliveryClass::Control);
+                let (bytes, charged) = self.delivery_event_bytes(&event)?;
+                self.finish_delivery_event(bytes, charged, ChatSseDeliveryClass::Control);
                 continue;
             }
             let class = self.dispatch_event(&event);
-            let bytes = self.delivery_event_bytes(&event);
-            self.finish_delivery_event(bytes, class);
+            let (bytes, charged) = self.delivery_event_bytes(&event)?;
+            self.finish_delivery_event(bytes, charged, class);
         }
         self.observed_protocol_invalid |= self.invalid;
         self.independently_observed_protocol_invalid |= self.invalid;
@@ -388,13 +390,19 @@ impl ResponsesSseCapture {
         self.finish_summary().outcome
     }
 
-    fn finish_delivery_event(&mut self, bytes: Bytes, class: ChatSseDeliveryClass) {
+    fn finish_delivery_event(
+        &mut self,
+        bytes: Bytes,
+        output_charged: bool,
+        class: ChatSseDeliveryClass,
+    ) {
         let Some(delivery) = self.delivery.as_mut() else {
             return;
         };
         if !bytes.is_empty() {
             delivery.frames.push(SseDeliveryFrame {
                 bytes,
+                output_charged,
                 billable: matches!(class, ChatSseDeliveryClass::Billable),
                 terminal: !self.terminal_failure
                     && (self.terminal_success || self.terminal_incomplete || self.saw_done),
@@ -402,16 +410,22 @@ impl ResponsesSseCapture {
         }
     }
 
-    fn delivery_event_bytes(&self, event: &crate::api::sse::BoundedSseEvent) -> Bytes {
+    fn delivery_event_bytes(
+        &self,
+        event: &crate::api::sse::BoundedSseEvent,
+    ) -> Result<(Bytes, bool), crate::api::sse::SseFramerRejection> {
         if let Ok((name, Some(data))) = crate::api::sse::parse_sse_event(event)
             && let Some((_, body, _)) = Self::safe_supplier_failure(&data)
         {
             let prefix = name
                 .filter(|_| Self::strict_chat_safe_event_name(event).is_some())
                 .map_or_else(String::new, |name| format!("event: {name}\n"));
-            return Bytes::from(format!(
-                "{prefix}data: {}\n\n",
-                String::from_utf8_lossy(&body)
+            return Ok((
+                Bytes::from(format!(
+                    "{prefix}data: {}\n\n",
+                    String::from_utf8_lossy(&body)
+                )),
+                false,
             ));
         }
         let metadata_policy = if Self::event_name_matches_payload(event)
@@ -421,7 +435,19 @@ impl ResponsesSseCapture {
         } else {
             crate::api::sse::SseEventMetadataPolicy::DataOnly
         };
-        crate::api::sse::redacted_sse_event_bytes(event, metadata_policy)
+        let output = crate::api::sse::redacted_sse_event_bytes(event, metadata_policy);
+        // The event's existing processing reservation includes one output
+        // allocation of this size. Transfer that backing instead of copying
+        // it again. An unusually expanded redaction uses the normal charge.
+        if let Some(budget) = self.framer.allocation_budget()
+            && output.capacity() <= event.bytes.len()
+        {
+            return budget
+                .transfer_output(output)
+                .map(|bytes| (bytes, true))
+                .ok_or(crate::api::sse::SseFramerRejection::MemoryCapacity);
+        }
+        Ok((Bytes::from(output), false))
     }
 
     fn safe_supplier_failure(

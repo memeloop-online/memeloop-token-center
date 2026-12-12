@@ -8,6 +8,7 @@ async fn column_ok(c: &mut AnyConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid='request_records'::regclass AND a.attname='started_event_pending' AND NOT a.attisdropped AND a.atttypid='bigint'::regtype AND a.attnotnull AND pg_get_expr(d.adbin,d.adrelid) IN ('0','0::bigint'))")
         .fetch_one(c).await
 }
+#[cfg(test)]
 async fn index_definition_ok(
     c: &mut AnyConnection,
     table: &str,
@@ -20,6 +21,7 @@ async fn index_ok(c: &mut AnyConnection, table: &str, name: &str) -> Result<bool
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_index i JOIN pg_class x ON x.oid=i.indexrelid JOIN pg_am am ON am.oid=x.relam WHERE i.indrelid=to_regclass($1) AND i.indexrelid=to_regclass($2) AND i.indisvalid AND i.indisready AND i.indislive AND NOT i.indisunique AND NOT i.indisprimary AND am.amname='btree' AND i.indnkeyatts=2 AND i.indnatts=2 AND i.indexprs IS NULL AND pg_get_indexdef(i.indexrelid,1,true)='created_at' AND pg_get_indexdef(i.indexrelid,2,true)='id' AND pg_get_expr(i.indpred,i.indrelid)='(started_event_pending = 1)')")
         .bind(table).bind(name).fetch_one(c).await
 }
+#[cfg(test)]
 async fn leaves(c: &mut AnyConnection) -> Result<Vec<(String, String)>, sqlx::Error> {
     let rows=sqlx::query("SELECT quote_ident(n.nspname)||'.'||quote_ident(p.relname) AS relation, quote_ident(n.nspname)||'.'||quote_ident('mtc164_'||p.oid::text) AS index_name FROM pg_partition_tree('request_records') t JOIN pg_class p ON p.oid=t.relid JOIN pg_namespace n ON n.oid=p.relnamespace WHERE t.isleaf ORDER BY p.oid")
         .fetch_all(c).await?;
@@ -27,7 +29,34 @@ async fn leaves(c: &mut AnyConnection) -> Result<Vec<(String, String)>, sqlx::Er
         .map(|r| Ok((r.try_get("relation")?, r.try_get("index_name")?)))
         .collect()
 }
+#[cfg(test)]
 pub(super) async fn prepare(c: &mut AnyConnection) -> Result<(), sqlx::Error> {
+    prepare_with_column_wait(c, false).await
+}
+
+#[cfg(test)]
+async fn remaining_column_budget(
+    tx: &mut Transaction<'_, sqlx::Any>,
+    started: std::time::Instant,
+) -> Result<(), sqlx::Error> {
+    let remaining = std::time::Duration::from_secs(2)
+        .checked_sub(started.elapsed())
+        .filter(|remaining| remaining.as_millis() > 0)
+        .ok_or_else(|| sqlx::Error::Protocol("migration164 column lock budget exhausted".into()))?;
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(format!("{}ms", remaining.as_millis()))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+// Only the explicit migrate CLI opts in. All ordinary callers retain NOWAIT.
+// The caller holds the existing migration session advisory lock.
+#[cfg(test)]
+pub(super) async fn prepare_with_column_wait(
+    c: &mut AnyConnection,
+    wait_for_parent: bool,
+) -> Result<(), sqlx::Error> {
     let ledger: bool = sqlx::query_scalar("SELECT to_regclass('schema_migrations') IS NOT NULL")
         .fetch_one(&mut *c)
         .await?;
@@ -39,18 +68,40 @@ pub(super) async fn prepare(c: &mut AnyConnection) -> Result<(), sqlx::Error> {
         return Ok(());
     }
     if !column_ok(c).await? {
+        let column_started = std::time::Instant::now();
         let mut tx = c.begin().await?;
+        if wait_for_parent {
+            remaining_column_budget(&mut tx, column_started).await?;
+            // Queue only the parent, then immediately test all descendant locks.
+            // A reader holding only an independent leaf must never be waited on.
+            sqlx::query("LOCK TABLE ONLY request_records IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await?;
+            remaining_column_budget(&mut tx, column_started).await?;
+        }
         // Recursive lock acquisition is nonblocking, including DEFAULT and every
-        // leaf. An occupied leaf never queues an exclusive parent behind readers.
+        // leaf. Any occupied independent leaf rolls back the parent lock too.
         sqlx::query("LOCK TABLE request_records IN ACCESS EXCLUSIVE MODE NOWAIT")
             .execute(&mut *tx)
             .await?;
+        if wait_for_parent {
+            remaining_column_budget(&mut tx, column_started).await?;
+        }
         let exists: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='request_records'::regclass AND attname='started_event_pending' AND NOT attisdropped)").fetch_one(&mut *tx).await?;
         if !exists {
+            if wait_for_parent {
+                remaining_column_budget(&mut tx, column_started).await?;
+            }
             sqlx::query("ALTER TABLE request_records ADD COLUMN started_event_pending BIGINT NOT NULL DEFAULT 0").execute(&mut *tx).await?;
+        }
+        if wait_for_parent {
+            remaining_column_budget(&mut tx, column_started).await?;
         }
         if !column_ok(&mut tx).await? {
             return Err(conflict());
+        }
+        if wait_for_parent {
+            remaining_column_budget(&mut tx, column_started).await?;
         }
         tx.commit().await?;
     }

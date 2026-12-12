@@ -35,7 +35,7 @@ use tower_http::{
 };
 use uuid::Uuid;
 
-mod anthropic;
+pub(crate) mod anthropic;
 mod api_schema;
 mod audio;
 mod auth;
@@ -60,6 +60,7 @@ mod model_picker;
 mod model_routes;
 mod monitoring_snapshot;
 mod new_api_transport;
+mod operator_identity;
 mod operator_inference;
 mod plugin_background_actions;
 pub(crate) mod plugin_execution;
@@ -92,6 +93,7 @@ mod session_tasks;
 mod session_titles;
 pub(crate) use session_titles::process_one as process_session_title;
 mod network_proxies;
+mod responses_ws;
 mod sessions;
 mod sse;
 pub mod startup;
@@ -201,7 +203,7 @@ use crate::{
             poll_codex_device_login, start_codex_device_login,
         },
         poll_cursor_login, refresh_cursor_credential, refresh_managed_oauth_credential,
-        resolve_managed_oauth_refresh_adapter, start_cursor_login,
+        start_cursor_login,
     },
     plugin::{PreparedProviderRequest, memeloop::token_center::types::RequestContext},
     provider::{ResolvedUpstream, UpstreamCredential, validate_config},

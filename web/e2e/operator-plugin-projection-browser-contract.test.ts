@@ -3,7 +3,8 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
-import { createServer } from 'vite';
+import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
+import { operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
 
 test('real Operator route authenticates projection reads and discards prior tenant data', { timeout: 60_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
@@ -19,7 +20,7 @@ test('real Operator route authenticates projection reads and discards prior tena
     page.on('pageerror', (error) => errors.push(error.message));
     await page.route('**/internal/v1/**', async (route) => {
       const url = new URL(route.request().url());
-      if (url.pathname === '/internal/v1/tenants') return route.fulfill({ json: [{ external_id: 'alpha' }, { external_id: 'beta' }] });
+      if (url.pathname === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [{ external_id: 'alpha' }, { external_id: 'beta' }] });
       if (url.pathname === '/internal/v1/plugins') return route.fulfill({ json: [{
         id: 'dashboard', version: '1.0.0', wit_version: '0.2.0',
         capabilities: [{ kind: 'http', allowed_origins: ['https://example.com'] }],
@@ -49,8 +50,8 @@ test('real Operator route authenticates projection reads and discards prior tena
     assert.equal(await page.getByText('alpha-private-42', { exact: true }).count(), 0);
     assert.equal(await page.getByText('Showing degraded plugin data.', { exact: true }).count(), 0);
     assert.deepEqual(calls, [
-      { tenant: 'alpha', authorization: 'Bearer mts_projection_fixture' },
-      { tenant: 'beta', authorization: 'Bearer mts_projection_fixture' },
+      { tenant: 'alpha', authorization: undefined },
+      { tenant: 'beta', authorization: undefined },
     ]);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await server.close(); }

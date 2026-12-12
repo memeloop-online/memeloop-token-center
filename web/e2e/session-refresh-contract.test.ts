@@ -4,15 +4,16 @@ import test from 'node:test';
 import {
   drainSessionEventIdentities, enqueueSessionEventIdentity, mergeIncrementalSessionSummaries,
   mergeSessionPage, sessionEventsRequireDetailRefresh, sessionEventTargetsSelection,
-  sessionSummaryTargets, sessionEventsStartNewActiveMember,
+  sessionSummaryTargets, sessionEventsStartNewActiveMember, planSessionListRefresh, readSessionListRefresh,
 } from '../src/operator/sessionRefresh.js';
 
 test('session monitor uses bounded summary reads and keeps manual refresh authoritative', async () => {
   const monitor = await readFile(new URL('../src/operator/SessionMonitor.tsx', import.meta.url), 'utf8');
   assert.match(monitor, /api<LogicalSessionSummaryBatchResponse>\('\/internal\/v1\/sessions\/summaries'/);
   assert.match(monitor, /method: 'POST'/);
-  assert.match(monitor, /if \(forceFullList \|\| targets\.requiresFullReload \|\| newActiveMember\)/,
-    'overflow and unknown identities retain the full-list fallback');
+  assert.match(monitor, /const plan = planSessionListRefresh\(/);
+  assert.match(monitor, /await readSessionListRefresh\(plan,/,
+    'the monitor uses the same read callbacks exercised by the deterministic budget contract');
   assert.match(monitor, /if \(merged\.requiresFullReload\)/,
     'first-page membership uncertainty retains the full-list fallback');
   assert.match(monitor, /async function refreshNow\(\)[\s\S]*loadSessions\(false, filtersRef\.current/,
@@ -329,22 +330,90 @@ test('an unseen summary inside a loaded tail is inserted without invalidating it
 });
 
 
-test('only a real new confirmed start can preselect active-page membership', () => {
+test('only a real new resolved start can preselect active-page membership', () => {
+  for (const context of [
+    { association: 'confirmed', session_id: 'new-session' },
+    { association: 'unlinked', session_id: null },
+  ] as const) {
+    const events = new Set<string>();
+    enqueueSessionEventIdentity(events, {
+      key_id: 'key-a', request_id: 'new-request', event_kind: 'started', status_code: null, archive_state: 'pending',
+      session_context: context,
+    });
+    const sessionId = context.association === 'unlinked' ? 'unlinked:key-a' : context.session_id;
+    assert.equal(sessionEventsStartNewActiveMember(events, [], ''), true);
+    assert.equal(sessionEventsStartNewActiveMember(events, [], 'key-a'), true);
+    assert.equal(sessionEventsStartNewActiveMember(events, [], 'other-key'), false);
+    assert.equal(sessionEventsStartNewActiveMember(events, [{ key_id: 'key-a', session_id: sessionId }], ''), false);
+    const input = { events, current: [], firstPageSize: 0, firstPageLimit: 50,
+      filters: { state: 'active' as const, q: '', model: '', keyId: 'key-a' } };
+    assert.equal(planSessionListRefresh(input).requiresFullReload, true);
+    assert.equal(planSessionListRefresh({ ...input, firstPageSize: 50 }).requiresFullReload, false);
+    for (const filters of [
+      { ...input.filters, q: 'qualified' }, { ...input.filters, model: 'other-model' },
+      { ...input.filters, keyId: 'other-key' }, { ...input.filters, state: '' as const },
+    ]) assert.equal(planSessionListRefresh({ ...input, filters }).requiresFullReload, false);
+
+    for (const kind of ['projected', 'finished', 'archive_bound'] as const) {
+      const later = new Set<string>();
+      enqueueSessionEventIdentity(later, {
+        key_id: 'key-a', request_id: 'new-request', event_kind: kind, status_code: 200, archive_state: 'pending',
+        session_context: context,
+      });
+      assert.equal(sessionEventsStartNewActiveMember(later, [], ''), false, kind);
+    }
+  }
+  const unknown = new Set<string>();
+  enqueueSessionEventIdentity(unknown, {
+    key_id: 'key-a', request_id: 'unknown-request', event_kind: 'started', status_code: null, archive_state: 'pending',
+    session_context: null,
+  });
+  assert.equal(sessionEventsStartNewActiveMember(unknown, [], ''), false);
+  assert.equal(sessionSummaryTargets(unknown, 'active').requiresFullReload, true,
+    'unknown ownership retains the authoritative fallback instead of inventing a member');
+});
+
+
+test('a newly visible summary retains its two-read fallback and failed reads remain retryable', async () => {
   const events = new Set<string>();
   enqueueSessionEventIdentity(events, {
-    key_id: 'key-a', request_id: 'new-request', event_kind: 'started', status_code: null, archive_state: 'pending',
-    session_context: { association: 'confirmed', session_id: 'new-session' },
+    key_id: 'key', request_id: 'late-request', event_kind: 'archive_bound', status_code: 200, archive_state: 'bound',
+    session_context: { association: 'confirmed', session_id: 'late-session' },
   });
-  assert.equal(sessionEventsStartNewActiveMember(events, [], ''), true);
-  assert.equal(sessionEventsStartNewActiveMember(events, [], 'key-a'), true);
-  assert.equal(sessionEventsStartNewActiveMember(events, [], 'other-key'), false);
-  assert.equal(sessionEventsStartNewActiveMember(events, [{ key_id: 'key-a', session_id: 'new-session' }], ''), false);
-  for (const kind of ['projected', 'finished', 'archive_bound'] as const) {
-    const projected = new Set<string>();
-    enqueueSessionEventIdentity(projected, {
-      key_id: 'key-a', request_id: 'new-request', event_kind: kind, status_code: 200, archive_state: 'pending',
-      session_context: { association: 'confirmed', session_id: 'new-session' },
-    });
-    assert.equal(sessionEventsStartNewActiveMember(projected, [], ''), false, kind);
-  }
+  const kept = { key_id: 'key', session_id: 'kept-session', last_activity_at: 1 };
+  const added = { key_id: 'key', session_id: 'late-session', last_activity_at: 2 };
+  let current = [kept];
+  const authoritative = [added, kept];
+  const plan = planSessionListRefresh({ events, current,
+    filters: { state: 'active', q: '', model: '', keyId: 'key' }, firstPageSize: 1, firstPageLimit: 50 });
+  assert.equal(plan.requiresFullReload, false, 'an archive event does not prove a new active member');
+  const calls: string[] = [];
+  let summaryReady = false;
+  let listReady = false;
+  const read = () => readSessionListRefresh(plan, {
+    list: async () => {
+      calls.push('list');
+      if (!listReady) return false;
+      current = authoritative;
+      return true;
+    },
+    summaries: async () => { calls.push('summary'); return summaryReady ? { sessions: [added] } : undefined; },
+    applySummaries: response => {
+      const merged = mergeIncrementalSessionSummaries({ current, updates: response.sessions, requested: plan.identities,
+        firstPageSize: 1, firstPageLimit: 50, loadedOlder: false, serverHasMore: false });
+      if (merged.requiresFullReload) return false;
+      current = merged.sessions;
+      return true;
+    },
+  });
+  assert.equal(await read(), false);
+  assert.deepEqual(calls.splice(0), ['summary'], 'a failed summary cannot publish or fall through to a second read');
+  summaryReady = true;
+  assert.equal(await read(), false);
+  assert.deepEqual(calls.splice(0), ['summary', 'list']);
+  assert.deepEqual(current, [kept], 'a failed authoritative fallback must keep the current page');
+  listReady = true;
+  assert.equal(await read(), true);
+  assert.deepEqual(calls, ['summary', 'list'], 'the necessary membership fallback remains explicit on retry');
+  assert.deepEqual(current, authoritative);
 });

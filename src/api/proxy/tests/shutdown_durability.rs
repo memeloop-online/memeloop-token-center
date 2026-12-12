@@ -1,5 +1,396 @@
 use super::*;
 
+#[tokio::test]
+async fn response_writer_transfers_real_cas_without_waiting_for_shutdown() {
+    let fixture = codex_route_fixture("response-writer-real-root-outage").await;
+    let state = &fixture.state;
+    let key = state
+        .db
+        .authenticate_key(&fixture.key, state.config.key_pepper.as_bytes())
+        .await
+        .unwrap();
+    let blocked_root = fixture
+        .archive_path
+        .join(format!("tenants/{}/raw/v1", key.tenant_id));
+    std::fs::create_dir_all(blocked_root.parent().unwrap()).unwrap();
+    std::fs::write(&blocked_root, b"cannot publish response root").unwrap();
+    let upstream = MockServer::start().await;
+    let supplier = completed_codex_sse("exact response original");
+    Mock::given(method("POST"))
+        .and(path(codex_transport::RESPONSES_PATH))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(supplier.clone(), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let input = json!({"model":fixture.model,"input":"exact request original","stream":true});
+    let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+        let response = send_codex_route(&fixture, &upstream, "/v1/responses", input.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("neither root may hold customer EOF");
+    assert!(String::from_utf8_lossy(&delivered).contains("exact response original"));
+    wait_for_request_settlement(&fixture, 1).await;
+    let request = state.db.list_requests(fixture.key_id, 1).await.unwrap()[0].request_id;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if state.archive.source_recovery_keys().await.unwrap().len() == 2
+                && state.persistence.stream_memory.snapshot().0 == 0
+                && state.responses_request_spool.snapshot().used_bytes == 0
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both originals transfer without shutdown or root repair");
+    let archive = crate::archive::ArchiveStore::from_config(&state.config)
+        .await
+        .unwrap();
+    let db = crate::db::Database::connect(&fixture.database_url)
+        .await
+        .unwrap()
+        .with_archive(archive.clone());
+    let keys = archive.source_recovery_keys().await.unwrap();
+    std::fs::remove_file(blocked_root).unwrap();
+    let mut sides = std::collections::BTreeSet::new();
+    for receipt_key in keys {
+        let receipt = archive.read_source_recovery(&receipt_key).await.unwrap();
+        assert_eq!(receipt.request_id, request);
+        let side = if receipt.response.is_some() {
+            "response"
+        } else {
+            "request"
+        };
+        assert!(sides.insert(side));
+        let raw = archive
+            .get_tenant_content(
+                key.tenant_id,
+                &receipt.object,
+                receipt.object.size_bytes as usize,
+            )
+            .await
+            .unwrap();
+        if side == "request" {
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), input);
+        } else {
+            assert_eq!(raw.as_ref(), supplier.as_bytes());
+        }
+        db.replay_source_receipt(&receipt_key).await.unwrap();
+        assert_eq!(
+            archive
+                .raw_capture_reference(key.tenant_id, request, side)
+                .await
+                .unwrap(),
+            Some(receipt.object)
+        );
+    }
+    assert_eq!(sides.len(), 2);
+    assert!(archive.source_recovery_keys().await.unwrap().is_empty());
+    pending_delivery::assert_financial_settled_once(&fixture, request).await;
+    upstream.verify().await;
+}
+
+#[tokio::test]
+async fn response_receipt_replays_only_the_named_attempt_after_reopen() {
+    use crate::response_archive_spool::CaptureTarget;
+    let fixture = codex_route_fixture("response-handoff-reopen").await;
+    let archive = &fixture.state.archive;
+    let tenant = Uuid::now_v7();
+    let request = Uuid::now_v7();
+    let object = archive
+        .put_tenant_content(tenant, bytes::Bytes::from_static(b"exact"))
+        .await
+        .unwrap();
+    let attempt = crate::archive::RawResponseAttempt {
+        outbound_attempt: 2,
+        subattempt: 1,
+        upstream_account_id: Uuid::now_v7(),
+        model_route_id: Uuid::now_v7(),
+        status_code: 502,
+    };
+    let mut receipt = crate::archive::request_source_recovery::SourceReceipt {
+        version: 1,
+        tenant_id: tenant,
+        request_id: request,
+        reservation_id: Uuid::now_v7(),
+        object: object.clone(),
+        staged_locator: String::new(),
+        cleanup_attempt: None,
+        response: Some(CaptureTarget::Response),
+    };
+    let canonical = receipt.location().unwrap();
+    archive.acknowledge_source_receipt(&receipt).await.unwrap();
+    receipt.response = Some(CaptureTarget::DiscardedAttempt(attempt));
+    let discarded = receipt.location().unwrap();
+    assert_ne!(canonical, discarded);
+    archive.acknowledge_source_receipt(&receipt).await.unwrap();
+    let archive = crate::archive::ArchiveStore::from_config(&fixture.state.config)
+        .await
+        .unwrap();
+    let db = crate::db::Database::connect(&fixture.database_url)
+        .await
+        .unwrap()
+        .with_archive(archive.clone());
+    assert!(
+        archive
+            .response_subattempt(tenant, request, 2, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db.replay_source_receipt(&discarded).await.unwrap();
+    assert_eq!(
+        archive
+            .response_subattempt(tenant, request, 2, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .attempt,
+        attempt
+    );
+    assert_eq!(
+        archive.source_recovery_keys().await.unwrap(),
+        vec![canonical.clone()]
+    );
+    db.replay_source_receipt(&canonical).await.unwrap();
+    assert!(archive.source_recovery_keys().await.unwrap().is_empty());
+    assert_eq!(
+        archive
+            .verified_published_raw_capture(tenant, request, "response", &object)
+            .await
+            .unwrap(),
+        Some(object)
+    );
+}
+
+#[tokio::test]
+async fn request_recovery_releases_temporary_owner_only_after_metadata_ack() {
+    let fixture = codex_route_fixture("shutdown-request-recovery-ack").await;
+    let state = &fixture.state;
+    let id = crate::db::ArchiveSpoolIdentity {
+        tenant_id: Uuid::now_v7(),
+        request_id: Uuid::now_v7(),
+        reservation_id: Uuid::now_v7(),
+    };
+    let locator =
+        crate::gateway_body::request_spool::request_body_object_key(&id.request_id.to_string())
+            .unwrap();
+    let body = bytes::Bytes::from_static(br#"{"original":"replay"}"#);
+    let object = state
+        .archive
+        .put_tenant_content(id.tenant_id, body.clone())
+        .await
+        .unwrap();
+    let receipt = crate::archive::request_source_recovery::SourceReceipt {
+        version: 1,
+        tenant_id: id.tenant_id,
+        request_id: id.request_id,
+        reservation_id: id.reservation_id,
+        staged_locator: locator.clone(),
+        object: object.clone(),
+        cleanup_attempt: None,
+        response: None,
+    };
+    state
+        .archive
+        .acknowledge_source_receipt(&receipt)
+        .await
+        .unwrap();
+    let key = receipt.location().unwrap();
+    state.db.replay_source_receipt(&key).await.unwrap();
+    assert_eq!(
+        state
+            .archive
+            .source_recovery_keys()
+            .await
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&key)
+    );
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO request_record_locators (id,tenant_id,key_id,created_at) VALUES ($1,$2,$3,1)",
+    )
+    .bind(id.request_id.to_string())
+    .bind(id.tenant_id.to_string())
+    .bind(fixture.key_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,input_tokens,output_tokens,cost_micros,request_object,reservation_id) VALUES ($1,$2,$3,1,'openai','test',0,0,0,$4,$5)")
+        .bind(id.request_id.to_string()).bind(id.tenant_id.to_string()).bind(fixture.key_id.to_string()).bind(&locator).bind(id.reservation_id.to_string()).execute(&pool).await.unwrap();
+    let wrong = state
+        .archive
+        .put_tenant_content(id.tenant_id, bytes::Bytes::from_static(b"other"))
+        .await
+        .unwrap();
+    for _ in 0..9 {
+        let mut conflict = receipt.clone();
+        conflict.request_id = Uuid::now_v7();
+        conflict.staged_locator = crate::gateway_body::request_spool::request_body_object_key(
+            &conflict.request_id.to_string(),
+        )
+        .unwrap();
+        state
+            .archive
+            .publish_raw_capture(id.tenant_id, conflict.request_id, "request", &wrong)
+            .await
+            .unwrap();
+        state
+            .archive
+            .acknowledge_source_receipt(&conflict)
+            .await
+            .unwrap();
+    }
+    let reaper = crate::archive_reaper::ArchiveReaper::new(
+        state.db.clone(),
+        state.archive.clone(),
+        crate::archive_staging::ArchiveStagingLeaseOwner::new("request-recovery-scan").unwrap(),
+    );
+    for _ in 0..3 {
+        reaper.replay_source_batch().await.unwrap();
+    }
+    let remaining = state.archive.source_recovery_keys().await.unwrap();
+    assert_eq!(remaining.len(), 9);
+    assert!(
+        !remaining.contains(&key),
+        "permanent conflicts cannot starve a recoverable original"
+    );
+    assert_eq!(
+        state
+            .archive
+            .raw_capture_reference(id.tenant_id, id.request_id, "request")
+            .await
+            .unwrap(),
+        Some(object.clone())
+    );
+    assert_eq!(
+        state
+            .archive
+            .get_tenant_content(id.tenant_id, &object, body.len())
+            .await
+            .unwrap(),
+        body
+    );
+}
+
+#[tokio::test]
+async fn conflicting_request_original_exits_via_durable_receipt_and_replays_after_restart() {
+    let fixture = codex_route_fixture("shutdown-conflicting-request").await;
+    let state = &fixture.state;
+    let id = crate::db::ArchiveSpoolIdentity {
+        tenant_id: Uuid::now_v7(),
+        request_id: Uuid::now_v7(),
+        reservation_id: Uuid::now_v7(),
+    };
+    let canonical = state
+        .archive
+        .put_tenant_content(id.tenant_id, bytes::Bytes::from_static(b"canonical"))
+        .await
+        .unwrap();
+    state
+        .archive
+        .publish_raw_capture(id.tenant_id, id.request_id, "request", &canonical)
+        .await
+        .unwrap();
+    let body = bytes::Bytes::from_static(br#"{"original":"conflicting"}"#);
+    let locator =
+        crate::gateway_body::request_spool::request_body_object_key(&id.request_id.to_string())
+            .unwrap();
+    let (entered, release, _gate) = crate::archive::multipart_test_gate::install(&locator);
+    let memory = state.proxy_memory_budget.reservation();
+    let source = std::sync::Arc::new(
+        state
+            .responses_request_spool
+            .capture_with_memory(
+                Body::from(body.clone()),
+                body.len(),
+                Some(body.len()),
+                Some(&memory),
+                0,
+                Some(&id.request_id.to_string()),
+            )
+            .await
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    source.retain_for_archive(state.db.clone(), id);
+    drop(source);
+    drop(memory);
+    tokio::time::timeout(Duration::from_secs(15), state.drain_proxy_tasks())
+        .await
+        .expect("production drain transfers the conflicting original before returning");
+    assert!(
+        release.send(()).is_err(),
+        "SQL fence cancels the old staging writer"
+    );
+    assert!(!state.archive.source_object_exists(&locator).await.unwrap());
+    let archive = crate::archive::ArchiveStore::from_config(&state.config)
+        .await
+        .unwrap();
+    let reopened = crate::db::Database::connect(&fixture.database_url)
+        .await
+        .unwrap()
+        .with_archive(archive.clone());
+    let pending = archive.source_recovery_keys().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let receipt = archive.read_source_recovery(&pending[0]).await.unwrap();
+    let attempt = receipt
+        .cleanup_attempt
+        .expect("fenced carrier cleanup is durable");
+    let mut temporary =
+        crate::gateway_body::request_spool::request_body_staging_key(&locator).unwrap();
+    temporary.attempt_id = attempt;
+    let scratch = format!("{}/carrier-{attempt}", temporary.canonical_prefix());
+    assert!(archive.source_object_exists(&scratch).await.unwrap());
+    // Make the first release marker PUT fail on the actual filesystem backend.
+    let blocked = fixture.archive_path.join("carrier-releases");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&blocked)
+        .unwrap();
+    assert!(reopened.replay_source_receipt(&pending[0]).await.is_err());
+    assert!(archive.source_object_exists(&scratch).await.unwrap());
+    assert_eq!(archive.source_recovery_keys().await.unwrap(), pending);
+    std::fs::remove_file(blocked).unwrap();
+    drop(reopened);
+    let archive = crate::archive::ArchiveStore::from_config(&state.config)
+        .await
+        .unwrap();
+    let reopened = crate::db::Database::connect(&fixture.database_url)
+        .await
+        .unwrap()
+        .with_archive(archive.clone());
+    assert_eq!(
+        archive
+            .get_tenant_content(id.tenant_id, &receipt.object, body.len())
+            .await
+            .unwrap(),
+        body
+    );
+    assert!(reopened.replay_source_receipt(&pending[0]).await.is_err());
+    assert!(!archive.source_object_exists(&scratch).await.unwrap());
+    assert_eq!(archive.source_recovery_keys().await.unwrap(), pending);
+    assert_eq!(
+        archive
+            .raw_capture_reference(id.tenant_id, id.request_id, "request")
+            .await
+            .unwrap(),
+        Some(canonical)
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn buffered_http_200_sigterm_waits_for_durable_capture_before_exit() {

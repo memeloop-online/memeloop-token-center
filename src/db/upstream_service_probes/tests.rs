@@ -240,8 +240,33 @@ async fn scoped_evidence_contract(database: &Database) {
         )
         .await
         .unwrap();
-    assert_eq!(remaining.len(), 1, "quota excludes even a hinted account");
-    assert_eq!(remaining[0].account_id, b);
+    assert_eq!(remaining.len(), 2, "unknown reset remains recoverable");
+    assert_eq!(
+        remaining[0].account_id, a,
+        "authorized hint remains a preference"
+    );
+    assert_eq!(remaining[1].account_id, b);
+    let unhinted = database
+        .list_authorized_upstream_candidates_with_hint(
+            key.key_id,
+            key.tenant_id,
+            "public",
+            "openai",
+            selection(None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unhinted.len(), 2);
+    assert_eq!(
+        unhinted[0].account_id, b,
+        "healthy alternate precedes recoverable evidence without a hint"
+    );
+    assert_eq!(unhinted[1].account_id, a);
+    assert_eq!(
+        database.supplier_quota_recovery_models(a).await.unwrap(),
+        vec!["expensive"],
+        "recoverable eligibility must not fabricate successful recovery"
+    );
     let cheap = database
         .list_authorized_upstream_candidates_with_hint(
             key.key_id,
@@ -379,6 +404,38 @@ async fn scoped_evidence_contract(database: &Database) {
         .store_supplier_quota(&route, Uuid::now_v7(), now + 7, known)
         .await
         .unwrap();
+    let timed = database
+        .list_authorized_upstream_candidates_with_hint(
+            key.key_id,
+            key.tenant_id,
+            "public",
+            "openai",
+            selection(Some(a)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        timed.len(),
+        1,
+        "future reset excludes even a hinted account"
+    );
+    assert_eq!(timed[0].account_id, b);
+    let timed_recovery = database
+        .list_upstream_candidates_for_dispatch(
+            key.key_id,
+            key.tenant_id,
+            "public",
+            "openai",
+            selection(Some(a)),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        timed_recovery.len(),
+        2,
+        "pinned recovery remains reachable during a timed restriction"
+    );
     assert_eq!(
         database
             .supplier_quota_probe_deadline(a, "expensive")

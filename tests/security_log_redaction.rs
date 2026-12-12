@@ -94,7 +94,11 @@ impl LogCapture {
     }
 }
 
-async fn body_text(response: axum::response::Response) -> String {
+async fn body_text(
+    response: axum::response::Response,
+    response_headers: &mut Vec<http::HeaderMap>,
+) -> String {
+    response_headers.push(response.headers().clone());
     let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
         .await
         .expect("bounded security response");
@@ -105,7 +109,8 @@ async fn body_text(response: axum::response::Response) -> String {
 async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
     const QUERY_CANARY: &str = "MTC_CANARY_QUERY_KEY_739c1a";
     const PATH_CANARY: &str = "MTC_CANARY_PATH_SECRET_f1c2e8";
-    const PROXY_CANARY: &str = "MTC_CANARY_PROXY_41c3b7";
+    const PROXY_PUBLIC_BODY: &str = "MTC_CANARY_PROXY_41c3b7";
+    const COOKIE_CANARY: &str = "MTC_CANARY_UPSTREAM_COOKIE_08d279";
     const OAUTH_CANARY: &str = "MTC_CANARY_OAUTH_8fca22";
     const DATABASE_CANARY: &str = "MTC_CANARY_DATABASE_65f33c";
     const OBJECT_CANARY: &str = "MTC_CANARY_OBJECT_STORE_d1c29a";
@@ -119,7 +124,9 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
         .finish();
     let dispatch = tracing::Dispatch::new(subscriber);
 
-    let response_bodies = async {
+    let (response_bodies, other_bodies, response_headers, issued_key) = async {
+        let mut response_headers = Vec::new();
+        let mut other_bodies = Vec::new();
         let directory = tempfile::tempdir().expect("security log directory");
         let database_url = format!(
             "sqlite://{}?mode=rwc",
@@ -128,7 +135,11 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
         let upstream = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(500).set_body_string(PROXY_CANARY))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .insert_header("set-cookie", format!("session={COOKIE_CANARY}"))
+                    .set_body_string(PROXY_PUBLIC_BODY),
+            )
             .mount(&upstream)
             .await;
         Mock::given(method("GET"))
@@ -155,6 +166,7 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
                     || response.status().is_client_error()
                     || response.status().is_server_error()
             );
+            other_bodies.push(body_text(response, &mut response_headers).await);
         }
         let staging_key = ArchiveStagingKey::new(
             // A missing proxy request is protected until its conversation
@@ -309,7 +321,9 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
             .await
             .expect("proxy canary response");
         assert_eq!(proxy_response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let proxy_body = body_text(proxy_response).await;
+        assert!(!proxy_response.headers().contains_key(header::SET_COOKIE));
+        let proxy_body = body_text(proxy_response, &mut response_headers).await;
+        assert_eq!(proxy_body, PROXY_PUBLIC_BODY);
 
         let start_response = api::router_for_role(state.clone(), RuntimeRole::Control)
             .oneshot(
@@ -338,8 +352,9 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
             .await
             .expect("OAuth start response");
         assert_eq!(start_response.status(), StatusCode::OK);
-        let started: Value =
-            serde_json::from_str(&body_text(start_response).await).expect("OAuth start JSON");
+        let start_body = body_text(start_response, &mut response_headers).await;
+        let started: Value = serde_json::from_str(&start_body).expect("OAuth start JSON");
+        other_bodies.push(start_body);
         let oauth_response = api::router_for_role(state.clone(), RuntimeRole::Control)
             .oneshot(
                 Request::post("/internal/v1/oauth/cursor/poll")
@@ -356,7 +371,7 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
             .await
             .expect("OAuth poll response");
         assert_eq!(oauth_response.status(), StatusCode::BAD_GATEWAY);
-        let oauth_body = body_text(oauth_response).await;
+        let oauth_body = body_text(oauth_response, &mut response_headers).await;
 
         let upstream_requests = upstream
             .received_requests()
@@ -386,6 +401,7 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
 
         let database_body = body_text(
             AppError::from(sqlx::Error::Protocol(DATABASE_CANARY.to_owned())).into_response(),
+            &mut response_headers,
         )
         .await;
         let object_body = body_text(
@@ -394,10 +410,16 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
                 source: Box::new(std::io::Error::other(OBJECT_CANARY)),
             })
             .into_response(),
+            &mut response_headers,
         )
         .await;
 
-        vec![proxy_body, oauth_body, database_body, object_body]
+        (
+            vec![proxy_body, oauth_body, database_body, object_body],
+            other_bodies,
+            response_headers,
+            issued.key,
+        )
     }
     .with_subscriber(dispatch)
     .await;
@@ -419,8 +441,32 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
         logs.contains("http_request"),
         "URI redaction probe did not reach the request tracing collector"
     );
+    assert!(
+        !logs.contains(PROXY_PUBLIC_BODY),
+        "tracing logged the upstream body"
+    );
+    for credential in [COOKIE_CANARY, issued_key.as_str()] {
+        assert!(
+            response_bodies
+                .iter()
+                .chain(&other_bodies)
+                .all(|body| !body.contains(credential)),
+            "a response exposed a credential"
+        );
+        assert!(
+            response_headers
+                .iter()
+                .all(|headers| headers.iter().all(|(_, value)| {
+                    !value
+                        .as_bytes()
+                        .windows(credential.len())
+                        .any(|bytes| bytes == credential.as_bytes())
+                })),
+            "a response header exposed a credential"
+        );
+        assert!(!logs.contains(credential), "tracing exposed a credential");
+    }
     for canary in [
-        PROXY_CANARY,
         OAUTH_CANARY,
         QUERY_CANARY,
         PATH_CANARY,

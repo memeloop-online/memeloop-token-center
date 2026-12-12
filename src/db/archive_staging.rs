@@ -391,22 +391,67 @@ impl Database {
         &self,
         owner: ArchiveStagingLeaseOwner,
     ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
+        self.claim_archive_staging_cleanup_scoped(owner, None).await
+    }
+
+    pub(crate) async fn claim_reviewed_staging_cleanup(
+        &self,
+        owner: ArchiveStagingLeaseOwner,
+        key: ArchiveStagingKey,
+        marker: &str,
+    ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
+        self.claim_archive_staging_cleanup_scoped(owner, Some((key, marker)))
+            .await
+    }
+
+    async fn claim_archive_staging_cleanup_scoped(
+        &self,
+        owner: ArchiveStagingLeaseOwner,
+        exact: Option<(ArchiveStagingKey, &str)>,
+    ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
         let mut transaction = self.begin_write_transaction().await?;
         let now = archive_database_now(&mut transaction, self.backend).await?;
         let query = match self.backend {
             DatabaseBackend::PostgreSql => {
-                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, attempt_id FOR UPDATE SKIP LOCKED LIMIT 1"
+                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%') AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, attempt_id FOR UPDATE SKIP LOCKED LIMIT 1"
             }
             DatabaseBackend::Sqlite => {
-                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, attempt_id LIMIT 1"
+                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%') AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, attempt_id LIMIT 1"
             }
         };
-        let Some(row) = sqlx::query(query)
-            .bind(now)
-            .bind(now)
-            .fetch_optional(&mut *transaction)
-            .await?
-        else {
+        let row = if let Some((key, marker)) = exact {
+            if !marker.starts_with("verified:") {
+                return Ok(None);
+            }
+            let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+                " FOR UPDATE SKIP LOCKED"
+            } else {
+                ""
+            };
+            let statement = format!("SELECT * FROM archive_staging_attempts WHERE attempt_id=$3 AND historical_retirement=$4
+                AND state='cleanup_pending' AND next_cleanup_at <= $1
+                AND (lease_expires_at IS NULL OR lease_expires_at <= $2){lock}");
+            let row = sqlx::query(sqlx::AssertSqlSafe(statement))
+                .bind(now)
+                .bind(now)
+                .bind(key.attempt_id.to_string())
+                .bind(marker)
+                .fetch_optional(&mut *transaction)
+                .await?;
+            if let Some(row) = &row
+                && archive_staging_key_from_row(row)? != key
+            {
+                return Ok(None);
+            }
+            row
+        } else {
+            sqlx::query(query)
+                .bind(now)
+                .bind(now)
+                .fetch_optional(&mut *transaction)
+                .await?
+        };
+        let Some(row) = row else {
             transaction.commit().await?;
             return Ok(None);
         };
@@ -477,6 +522,30 @@ impl Database {
         }
     }
 
+    pub(crate) async fn historical_staging_retirement_held(
+        &self,
+        key: ArchiveStagingKey,
+    ) -> Result<bool, AppError> {
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT historical_retirement FROM archive_staging_attempts WHERE attempt_id=$1 AND owner_kind=$2 AND owner_id=$3 AND purpose=$4 AND backend_identity IS NOT DISTINCT FROM $5",
+        )
+        .bind(key.attempt_id.to_string())
+        .bind(key.owner.kind())
+        .bind(key.owner.id().to_string())
+        .bind(key.purpose.as_str())
+        .bind(key.backend_identity_text())
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        match marker.as_deref() {
+            None => Ok(false),
+            Some(marker) => match marker.strip_prefix("verified:") {
+                None => Ok(true),
+                Some(encoded) => verified_historical_staging_locator(key, encoded).map(|_| false),
+            },
+        }
+    }
+
     /// Proves that no normalized application locator references this exact
     /// prefix (or a descendant segment). A discovered reference keeps the row
     /// cleanup-pending with a fixed error and backoff; it is never guessed into
@@ -490,8 +559,22 @@ impl Database {
         let locked =
             lock_and_verify_cleanup_lease(&mut transaction, self.backend, &lease, now).await?;
         let prefix = lease.canonical_prefix();
-        let referenced =
-            archive_staging_reference(&mut transaction, lease.attempt.key, &prefix).await?;
+        let historical: Option<String> = locked.try_get("historical_retirement")?;
+        let historical_locator = historical
+            .as_deref()
+            .and_then(|marker| marker.strip_prefix("verified:"))
+            .map(|encoded| verified_historical_staging_locator(lease.attempt.key, encoded))
+            .transpose()?;
+        let referenced = if historical.is_some() && historical_locator.is_none() {
+            Some(prefix.clone())
+        } else {
+            archive_staging_reference(
+                &mut transaction,
+                lease.attempt.key,
+                historical_locator.as_deref().unwrap_or(&prefix),
+            )
+            .await?
+        };
         if let Some(locator) = referenced {
             let old_failures: i64 = locked.try_get("cleanup_failures")?;
             let failures = old_failures.saturating_add(1).min(63);
@@ -532,6 +615,8 @@ impl Database {
             ArchiveStagingUnreferencedLease {
                 lease,
                 proved_at: now,
+                historical_marker: historical,
+                historical_locator,
             },
         )))
     }
@@ -547,7 +632,11 @@ impl Database {
         let now = archive_database_now(&mut transaction, self.backend).await?;
         let row = lock_and_verify_cleanup_lease(&mut transaction, self.backend, &proof.lease, now)
             .await?;
-        if proof.proved_at > now || proof.proved_at < proof.lease.attempt.updated_at {
+        let current_marker: Option<String> = row.try_get("historical_retirement")?;
+        if proof.proved_at > now
+            || proof.proved_at < proof.lease.attempt.updated_at
+            || current_marker != proof.historical_marker
+        {
             transaction.rollback().await?;
             return Err(AppError::Conflict(
                 "archive staging reference proof is stale".into(),
@@ -799,7 +888,7 @@ pub(super) async fn release_bound_archive_staging_attempt_in_transaction(
     validate_bound_locator(key, locator)?;
     let now = archive_database_now(transaction, backend).await?;
     let updated = sqlx::query(
-        "UPDATE archive_staging_attempts SET state = 'cleanup_pending', bound_locator = NULL, next_cleanup_at = $1, empty_observed_at = NULL, last_error_code = NULL, updated_at = $2 WHERE attempt_id = $3 AND state = 'bound' AND bound_locator = $4",
+        "UPDATE archive_staging_attempts SET state = 'cleanup_pending', bound_locator = NULL, next_cleanup_at = $1, empty_observed_at = NULL, last_error_code = NULL, updated_at = $2 WHERE attempt_id = $3 AND state = 'bound' AND bound_locator = $4 AND historical_retirement IS NULL",
     )
     .bind(now)
     .bind(now)
@@ -818,6 +907,36 @@ pub(super) async fn release_bound_archive_staging_attempt_in_transaction(
     Ok(archive_staging_key_from_row(&existing)? == key
         && matches!(state.as_str(), "cleanup_pending" | "cleaned")
         && existing.try_get::<Option<i64>, _>("bound_at")?.is_some())
+}
+
+/// A deferred historical staging attempt is not claimable by the ordinary
+/// reaper until the matching post-publication verification transaction.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HistoricalStagingHold {
+    pub(super) old_locator: String,
+    pub(super) attempt_id: String,
+    pub(super) backend_identity: Option<String>,
+    pub(super) purpose: String,
+    pub(super) bare: bool,
+}
+
+fn verified_historical_staging_locator(
+    key: ArchiveStagingKey,
+    encoded: &str,
+) -> Result<String, AppError> {
+    let hold: HistoricalStagingHold = serde_json::from_str(encoded)
+        .map_err(|_| AppError::storage("historical_retirement_hold_invalid"))?;
+    if key.owner.kind() != "proxy_request"
+        || hold.attempt_id != key.attempt_id.to_string()
+        || hold.purpose != key.purpose.as_str()
+        || hold.backend_identity != key.backend_identity_text()
+        || crate::archive::CarrierObjectOwner::is_exact_carrier_locator(key, &hold.old_locator)
+    {
+        return Err(AppError::storage("historical_retirement_hold_invalid"));
+    }
+    validate_bound_locator(key, &hold.old_locator)?;
+    Ok(hold.old_locator)
 }
 
 async fn archive_staging_reference(
@@ -941,19 +1060,53 @@ fn request_response_archive_pending(key: ArchiveStagingKey) -> bool {
         )
 }
 
-/// 既有 `conversation_projection_outbox.projected_at` 只作为会话正文归档的提交标记。
-/// 计量用量 projection 和终态 projection 的表与名称保持不动。
-async fn conversation_archive_committed(
+/// Only the existing durable coverage acknowledgement can release raw staging.
+/// A projected skip or an outstanding coverage publication is not that ACK.
+pub(super) async fn conversation_archive_committed(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
 ) -> Result<bool, AppError> {
-    let committed_at: Option<Option<i64>> = sqlx::query_scalar(
-        "SELECT projected_at FROM conversation_projection_outbox WHERE request_id = $1 LIMIT 1",
+    let row = sqlx::query(
+        "SELECT p.tenant_id, SUBSTR(p.semantic_snapshot_json,1,8192) AS semantic_snapshot_json, o.leaf_node_hash, p.projected_at FROM conversation_projection_outbox p
+         JOIN conversation_observations o ON o.request_id = p.request_id AND o.key_id = p.key_id
+         JOIN conversation_clusters c ON c.id = o.cluster_id AND c.tenant_id = p.tenant_id
+         WHERE p.request_id = $1 AND p.projected_at IS NOT NULL
+           AND p.statistics_outcome = 'session_body' AND LENGTH(p.semantic_snapshot_json) <= 8192
+           AND (p.lease_owner IS NULL OR p.lease_owner = 'semantic-raw-retire-v1')
+           AND o.leaf_node_hash IS NOT NULL AND LENGTH(o.leaf_node_hash) > 0 LIMIT 1",
     )
     .bind(request_id)
     .fetch_optional(&mut **transaction)
     .await?;
-    Ok(committed_at.flatten().is_some())
+    let Some(row) = row else { return Ok(false) };
+    let tenant: String = row.try_get("tenant_id")?;
+    let snapshot: Option<String> = row.try_get("semantic_snapshot_json")?;
+    let leaf: String = row.try_get("leaf_node_hash")?;
+    let projected_at: i64 = row.try_get("projected_at")?;
+    let Some(snapshot) =
+        snapshot.and_then(|snapshot| serde_json::from_str::<serde_json::Value>(&snapshot).ok())
+    else {
+        return Ok(false);
+    };
+    let publication = snapshot
+        .get("semantic_coverage_pending")
+        .cloned()
+        .and_then(|publication| {
+            serde_json::from_value::<crate::archive::SemanticPublication>(publication).ok()
+        });
+    // Only receipt-confirmation CAS writes this proof, bound to the immutable
+    // publication and the current authorized SQL observation. No object I/O.
+    Ok(publication.is_some_and(|publication| {
+        publication.format_version == 2
+            && publication.revision > 0
+            && publication.projection_version > 0
+            && Some(publication.tenant_id) == Uuid::parse_str(&tenant).ok()
+            && Some(publication.request_id) == Uuid::parse_str(request_id).ok()
+            && snapshot["semantic_coverage_ack"]["publication"]
+                == snapshot["semantic_coverage_pending"]
+            && snapshot["semantic_coverage_ack"]["leaf_node_hash"].as_str() == Some(leaf.as_str())
+            && snapshot["semantic_coverage_ack"]["projected_at"].as_i64() == Some(projected_at)
+    }))
 }
 
 /// 媒体对象在任一 CNPG part 仍保存其 locator 或 blake3 时继续保留。

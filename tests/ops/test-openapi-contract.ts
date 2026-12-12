@@ -265,6 +265,19 @@ test("route_service fails closed", () => assert.throws(() => sourceRoutes(source
 test("handler comments do not add methods", () => assert.deepEqual(sourceRoutes(sourceWith("", '.route("/v1/comment", post(handler) \/\* get(fake) \*\/)')).filter((route) => route.path === "/v1/comment").map((route) => route.method), ["post"]));
 test("fallback fails closed", () => assert.throws(() => sourceRoutes(sourceWith("", ".fallback(handler)")), /fallback/u));
 test("lifetime apostrophe is not parsed as a character literal", () => assert.equal(sourceRoutes(sourceWith("", "", ".layer(foo::<'static>())")).length, 4));
+test("explicit human and machine control groups preserve source coverage", () => {
+  assert.equal(sourceRoutes(sourceWith(".merge(human_management).merge(machine_integrations)")).length, 4);
+  const actual = sourceRoutes(readRustSource(`${repository}/src/api`));
+  const boundaries = JSON.parse(readFileSync(`${repository}/openapi/route-boundaries.json`, "utf8"));
+  for (const [path, boundary] of [["/", "control-operator-shell"], ["/operator/auth/session", "operator-browser-oidc"]]) {
+    assert.deepEqual(actual.filter((route) => route.path === path), [{ method: "get", path, source_role: "control" }]);
+    const rule = boundaries.rules.find((rule: Obj) => rule.name === boundary);
+    assert.ok(rule.exact_paths.includes(path));
+    assert.deepEqual(rule.runtime_roles, ["control", "all"]);
+    assert.equal(rule.exposure, "private-only");
+    assert.equal(rule.in_openapi, false);
+  }
+});
 test("unknown merged router fails closed", () => assert.throws(() => sourceRoutes(sourceWith(".merge(helper_router())")), /unparsed Router/u));
 
 test("asset and image semantics are complete", () => validateProductContracts(cloneDocument()));

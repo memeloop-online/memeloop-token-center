@@ -315,7 +315,9 @@ async fn ordinary_missing_metadata_cancellation_before_headers_preserves_unknown
         assert_eq!(rows[0].billing.cost, None);
         let terminal: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM ledger_entries l WHERE l.source = q.reservation_id), (SELECT COUNT(*) FROM request_events e WHERE e.request_id = q.id AND e.event_kind = 'finished') FROM request_records q WHERE q.id = $1")
             .bind(rows[0].request_id.to_string()).fetch_one(&pool).await.unwrap();
-        assert_eq!(terminal, (0, 0));
+        // Operational completion is observable before financial settlement.
+        // Unknown usage keeps the original hold and must not create a debit.
+        assert_eq!(terminal, (0, 1));
         let account: (i64, i64) = sqlx::query_as(
             "SELECT available_micros, reserved_micros FROM credit_accounts WHERE id = $1",
         )

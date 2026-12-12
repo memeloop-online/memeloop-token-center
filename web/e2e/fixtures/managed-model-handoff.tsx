@@ -1,3 +1,4 @@
+import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 import { I18nProvider } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system';
@@ -58,4 +59,5 @@ window.fetch = async (input, init) => {
   return json({ error: { message: `unexpected read: ${url.pathname}` } }, 404);
 };
 
+activateOperatorFixtureSession('fixture-token');
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><RoutesPage token="fixture-token" tenant="fixture-a" /></MtcFluentProvider></I18nProvider>);

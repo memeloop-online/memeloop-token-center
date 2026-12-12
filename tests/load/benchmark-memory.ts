@@ -15,6 +15,13 @@ import { StreamStartBarrier } from "./benchmark-stream-barrier.ts";
 import { FirstSoakFailureEvidence, readSoakFailureClassification } from "./benchmark-soak-diagnostics.ts";
 
 export const MIB = 1024 * 1024;
+export const NATIVE_MMAP_THRESHOLD_BYTES = 64 * 1024;
+
+// Match the glibc setting in the production runtime images.
+export function nativeAllocatorEnvironment(): { GLIBC_TUNABLES: string } {
+  return { GLIBC_TUNABLES: `glibc.malloc.mmap_threshold=${NATIVE_MMAP_THRESHOLD_BYTES}` };
+}
+
 export const FORMER_RESPONSE_LIMIT_BYTES = 64 * MIB;
 export const MP4_PREFIX = Buffer.from("000000186674797069736f6d0000020069736f6d69736f32", "hex");
 export const ASSET_RANGE_START = 32;
@@ -474,7 +481,113 @@ function verifyRangeAsset(download: Obj, bytes: number): void { const end = ASSE
 
 async function runAsset(url: string, key: string, assetMib: number, pids: Record<string, number>, archiveRoot: string): Promise<Obj> { const beforeInventory = archiveInventory(archiveRoot); const beforeBytes = Object.values(beforeInventory).reduce((a, b) => a + b, 0); const started = performance.now(); return withSampler(pids, async (sampler) => { const job = await apiJson(url, "POST", "/v1/videos/generations", key, { model: "benchmark-seedance", input: { duration: 1, benchmark_asset_mib: assetMib } }); const jobId = String(job.job_id); const deadline = performance.now() + Math.max(120_000, assetMib * 2000); let final: Obj | undefined; while (performance.now() < deadline) { const candidate = await apiJson(url, "GET", `/self/v1/generations/${jobId}`, key); if (["succeeded", "failed", "cancelled"].includes(candidate.status)) { final = candidate; break; } await delay(100); } if (!final) throw new HarnessFailure("large asset generation did not finish before timeout"); if (!Array.isArray(final.assets) || final.assets.length !== 1) throw new HarnessFailure("large asset generation did not expose exactly one asset"); const assetId = String(final.assets[0]?.asset_id ?? ""); if (!assetId) throw new HarnessFailure("large asset generation omitted its provider asset id"); if (final.assets[0]?.size_bytes !== 0 || final.result?.media_archived !== false) throw new HarnessFailure("large asset generation did not expose the metadata-only media policy"); const expectedBytes = assetMib * MIB; const assetPath = `/self/v1/generations/${jobId}/assets/${assetId}`; const download = await withSampler({ gateway: pids.gateway! }, async (downloadSampler) => { const full = await streamDownloadToHash(url, assetPath, key, undefined, Math.max(180_000, assetMib * 2000), 1); verifyFullAsset(full, expectedBytes); const range = await streamDownloadToHash(url, assetPath, key, `bytes=${ASSET_RANGE_START}-${ASSET_RANGE_START + ASSET_RANGE_BYTES - 1}`); verifyRangeAsset(range, expectedBytes); return { route: assetPath, full, range, gateway_peak_rss_mib: round(downloadSampler.maxCurrentRss("gateway")), gateway_lifetime_high_water: downloadSampler.lifetimeHighWaterEvidence("gateway"), sample_count: downloadSampler.samples.length }; }); const afterInventory = archiveInventory(archiveRoot); const afterBytes = Object.values(afterInventory).reduce((a, b) => a + b, 0); return { job_id: jobId, status: final.status, error_code: final.error_code, asset_id: assetId, asset_mib: assetMib, expected_asset_bytes: expectedBytes, media_archived: final.result?.media_archived, archive_bytes_before: beforeBytes, archive_bytes_after: afterBytes, archive_growth_bytes: afterBytes - beforeBytes, exact_size_asset_objects: Object.entries(afterInventory).filter(([path, size]) => size === expectedBytes && beforeInventory[path] !== size).map(([path]) => path).sort(), duration_seconds: round((performance.now() - started) / 1000), gateway_peak_rss_mib: round(sampler.maxCurrentRss("gateway")), worker_peak_rss_mib: round(sampler.maxCurrentRss("worker")), gateway_lifetime_high_water: sampler.lifetimeHighWaterEvidence("gateway"), worker_lifetime_high_water: sampler.lifetimeHighWaterEvidence("worker"), sample_count: sampler.samples.length, download }; }); }
 
-async function runSoak(url: string, key: string, seconds: number, concurrency: number, targetRps: number, pid: number, firstFailure: () => Obj): Promise<Obj> { const firstFailureEvidence = new FirstSoakFailureEvidence(); const deadline = performance.now() + seconds * 1000; let successes = 0; let failures = 0; const latencies: number[] = []; const failureCounts = new Map<string, number>(); const failureSamples: string[] = []; const pauseMs = concurrency / targetRps * 1000; const started = performance.now(); return withSampler({ gateway: pid }, async (sampler) => { await Promise.all(Array.from({ length: concurrency }, async () => { while (performance.now() < deadline) { const before = performance.now(); try { await smallChat(url, key); successes += 1; latencies.push(performance.now() - before); } catch (error) { failures += 1; firstFailureEvidence.capture(firstFailure); const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error); failureCounts.set(message, (failureCounts.get(message) ?? 0) + 1); if (failureSamples.length < 10) failureSamples.push(message); } const elapsed = performance.now() - before; if (pauseMs > elapsed) await delay(pauseMs - elapsed); } })); const elapsed = (performance.now() - started) / 1000; return { configured_seconds: seconds, duration_seconds: round(elapsed), target_rps: targetRps, concurrency, successes, failures, failure_counts: Object.fromEntries([...failureCounts].sort(([left], [right]) => left.localeCompare(right))), failure_samples: failureSamples, first_failure_evidence: firstFailureEvidence.value, achieved_rps: elapsed ? round(successes / elapsed) : 0, latency_ms_p50: round(percentile(latencies, 0.5)), latency_ms_p95: round(percentile(latencies, 0.95)), latency_ms_p99: round(percentile(latencies, 0.99)), gateway_peak_rss_mib: round(sampler.maxCurrentRss("gateway")), gateway_lifetime_high_water: sampler.lifetimeHighWaterEvidence("gateway"), gateway_rss_slope_mib_per_minute: round(rssSlope(sampler.samples, "gateway")), sample_count: sampler.samples.length }; }, 200); }
+// Diagnostic-only: one bounded request in flight, never awaited by soak workers.
+function soakMetrics(url: string, token: string, complete: (value: Obj) => void, cancellationReason = "soak_finished_before_metrics"): () => void {
+  const startedAt = new Date().toISOString();
+  let settled = false;
+  const finish = (value: Obj): void => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    complete({ started_at: startedAt, sampled_at: new Date().toISOString(), ...value });
+  };
+  const request = requestForURL(new URL("/metrics", url), { method: "GET", headers: { authorization: `Bearer ${token}`, connection: "close" } }, (response) => {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    response.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > MIB) { finish({ status: "unknown", reason: "metrics_size" }); response.destroy(); request.destroy(); return; }
+      chunks.push(chunk);
+    });
+    response.once("error", () => finish({ status: "unknown", reason: "metrics_read" }));
+    response.once("aborted", () => finish({ status: "unknown", reason: "metrics_aborted" }));
+    response.once("end", () => {
+      if (response.statusCode !== 200) { finish({ status: "unknown", reason: "metrics_http" }); return; }
+      const lines = Buffer.concat(chunks).toString("utf8").split("\n");
+      const gauges: Obj = {};
+      for (const [name, series] of Object.entries({
+        archive_activities: 'memeloop_token_center_background_work_items{queue="archive_activities",state="active"}',
+        lifecycle_used_bytes: 'memeloop_token_center_proxy_memory_bytes{pool="lifecycle",measure="used"}',
+        retained_request_used_bytes: 'memeloop_token_center_proxy_memory_bytes{pool="retained_request",measure="used"}',
+        allocator_allocated_bytes: 'memeloop_token_center_allocator_bytes{state="allocated"}',
+        allocator_active_bytes: 'memeloop_token_center_allocator_bytes{state="active"}',
+        allocator_resident_bytes: 'memeloop_token_center_allocator_bytes{state="resident"}',
+        native_allocated_bytes: 'memeloop_token_center_native_allocator_bytes{state="allocated"}',
+        native_free_bytes: 'memeloop_token_center_native_allocator_bytes{state="free"}',
+        native_mmap_bytes: 'memeloop_token_center_native_allocator_bytes{state="mmap"}',
+        native_releasable_bytes: 'memeloop_token_center_native_allocator_bytes{state="releasable"}',
+        sqlite_heap_bytes: 'memeloop_token_center_sqlite_heap_bytes',
+        db_pool_idle_connections: 'memeloop_token_center_db_pool_connections{state="idle"}',
+        db_pool_in_use_connections: 'memeloop_token_center_db_pool_connections{state="in_use"}',
+      })) {
+        const matches = lines.filter((line) => line.startsWith(`${series} `));
+        const rawValue = matches.length === 1 ? matches[0]!.slice(series.length + 1).trim() : "";
+        const value = rawValue ? Number(rawValue) : NaN;
+        gauges[name] = Number.isFinite(value) && value >= 0 ? value : null;
+      }
+      finish({ status: Object.values(gauges).includes(null) ? "unknown" : "ok", gauges });
+    });
+  });
+  const timer = setTimeout(() => { finish({ status: "unknown", reason: "metrics_timeout" }); request.destroy(); }, 2000);
+  request.once("error", () => finish({ status: "unknown", reason: "metrics_request" }));
+  request.end();
+  return () => { finish({ status: "unknown", reason: cancellationReason }); request.destroy(); };
+}
+
+function soakMemoryWindow(samples: Obj[], start: number, end: number, wallStart: number): Obj {
+  const window = samples.filter((sample) => sample.elapsed_seconds >= start && sample.elapsed_seconds <= end);
+  const missing = !window.length || Number(window[0]?.elapsed_seconds) - start > 0.6 || end - Number(window.at(-1)?.elapsed_seconds) > 0.6 || window.some((sample, index) => index > 0 && sample.elapsed_seconds - window[index - 1]!.elapsed_seconds > 0.6);
+  return {
+    status: missing ? "unknown" : "ok", sample_count: window.length,
+    first_sample_at: window.length ? new Date(wallStart + window[0]!.elapsed_seconds * 1000).toISOString() : null,
+    last_sample_at: window.length ? new Date(wallStart + window.at(-1)!.elapsed_seconds * 1000).toISOString() : null,
+    ...Object.fromEntries(["rss_mib", "rss_anon_mib", "rss_file_mib"].map((field) => {
+      const values = window.map((sample) => Number(sample.gateway?.[field]));
+      return [field, values.length && values.every(Number.isFinite) ? { first: round(values[0]!), last: round(values.at(-1)!), median: round(percentile(values, 0.5)), peak: round(Math.max(...values)) } : "unknown"];
+    })),
+  };
+}
+
+async function runSoak(url: string, key: string, seconds: number, concurrency: number, targetRps: number, pid: number, metricsToken: string, firstFailure: () => Obj): Promise<Obj> { const firstFailureEvidence = new FirstSoakFailureEvidence(); const deadline = performance.now() + seconds * 1000; let successes = 0; let failures = 0; const latencies: number[] = []; const failureCounts = new Map<string, number>(); const failureSamples: string[] = []; const pauseMs = concurrency / targetRps * 1000; const started = performance.now(); return withSampler({ gateway: pid }, async (sampler) => {
+    const wallStart = Date.now();
+    const progress: Obj[] = [];
+    let latestCompleted: Obj | undefined;
+    let lastRequestCompletedAt: string | null = null;
+    let cancelMetrics: (() => void) | undefined;
+    const row = (phase: string): Obj => {
+      const elapsed = (performance.now() - started) / 1000;
+      return { phase, process_pid: pid, reported_at: new Date().toISOString(), elapsed_seconds: round(elapsed), successes, failures,
+        memory: soakMemoryWindow(sampler.samples, Math.max(0, elapsed - 60), elapsed, wallStart) };
+    };
+    const emit = (item: Obj): void => { console.log(JSON.stringify({ soak_progress: item })); };
+    const collect = (phase: string): void => {
+      const item = { ...row(phase), metrics: { status: "unknown", reason: "in_flight" } as Obj };
+      progress.push(item);
+      if (cancelMetrics) {
+        item.metrics = { status: "unknown", reason: "previous_collection_in_flight" };
+        emit(item);
+        return;
+      }
+      cancelMetrics = soakMetrics(url, metricsToken, (value) => {
+        item.metrics = value;
+        if (value.reason !== "soak_finished_before_metrics") latestCompleted = value;
+        cancelMetrics = undefined;
+        emit(item);
+      });
+    };
+    collect("initial");
+    const progressTimer = setInterval(() => collect("minute"), 60_000);
+    try { await Promise.all(Array.from({ length: concurrency }, async () => { while (performance.now() < deadline) { const before = performance.now(); try { await smallChat(url, key); successes += 1; latencies.push(performance.now() - before); } catch (error) { failures += 1; firstFailureEvidence.capture(firstFailure); const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error); failureCounts.set(message, (failureCounts.get(message) ?? 0) + 1); if (failureSamples.length < 10) failureSamples.push(message); } lastRequestCompletedAt = new Date().toISOString(); const elapsed = performance.now() - before; if (pauseMs > elapsed) await delay(pauseMs - elapsed); } })); } finally {
+      clearInterval(progressTimer);
+      cancelMetrics?.();
+      const final = { ...row("final"), metrics: { status: "unknown", reason: "not_collected_at_finish", last_completed: latestCompleted ?? null,
+        last_completed_age_ms: latestCompleted ? Math.max(0, Date.now() - Date.parse(String(latestCompleted.sampled_at))) : null } };
+      progress.push(final);
+      emit(final);
+    }
+    const elapsed = (performance.now() - started) / 1000;
+    const finalSample = Number(sampler.samples.at(-1)?.elapsed_seconds ?? 0);
+    return { progress, process_pid: pid, last_request_completed_at: lastRequestCompletedAt, initial_memory_window: soakMemoryWindow(sampler.samples, 0, Math.min(60, finalSample), wallStart), final_memory_window: soakMemoryWindow(sampler.samples, Math.max(0, finalSample - 60), finalSample, wallStart), configured_seconds: seconds, duration_seconds: round(elapsed), target_rps: targetRps, concurrency, successes, failures, failure_counts: Object.fromEntries([...failureCounts].sort(([left], [right]) => left.localeCompare(right))), failure_samples: failureSamples, first_failure_evidence: firstFailureEvidence.value, achieved_rps: elapsed ? round(successes / elapsed) : 0, latency_ms_p50: round(percentile(latencies, 0.5)), latency_ms_p95: round(percentile(latencies, 0.95)), latency_ms_p99: round(percentile(latencies, 0.99)), gateway_peak_rss_mib: round(sampler.maxCurrentRss("gateway")), gateway_lifetime_high_water: sampler.lifetimeHighWaterEvidence("gateway"), gateway_rss_slope_mib_per_minute: round(rssSlope(sampler.samples, "gateway")), sample_count: sampler.samples.length }; }, 200); }
 
 function freePort(): Promise<number> { return new Promise((done, reject) => { const server = createServer(); server.once("error", reject); server.listen(0, "127.0.0.1", () => { const address = server.address(); if (!address || typeof address === "string") { reject(new Error("failed to allocate port")); return; } const port = address.port; server.close((error) => error ? reject(error) : done(port)); }); }); }
 export function createRequestSpool(temporary: string): string {
@@ -521,6 +634,8 @@ export async function execute(args: Arguments): Promise<[number, Obj]> {
     runMigration(binary, environment, `${temporary}/migration.log`); environment.MTC_RUN_MIGRATIONS_ON_START = "false";
     const state = new MockState(); mock = createMockServer(state); await new Promise<void>((done, reject) => { mock!.once("error", reject); mock!.listen(0, "127.0.0.1", done); }); const mockAddress = mock.address(); if (!mockAddress || typeof mockAddress === "string") throw new PrerequisiteFailure("mock server has no port"); const mockUrl = `http://127.0.0.1:${mockAddress.port}`;
     const ports = Object.fromEntries(await Promise.all(["control", "gateway", "worker"].map(async (role) => [role, await freePort()]))) as Record<string, number>; const urls = Object.fromEntries(Object.entries(ports).map(([role, port]) => [role, `http://127.0.0.1:${port}`])) as Record<string, string>;
+    const nativeAllocatorEnv = nativeAllocatorEnvironment();
+    Object.assign(environment, nativeAllocatorEnv);
     for (const role of ["control", "gateway", "worker"]) { const log = `${temporary}/${role}.log`; children[role] = startRole(binary, role, ports[role]!, environment, log); attachLog(children[role]!, log); }
     await Promise.all(["control", "gateway", "worker"].map((role) => waitReady(urls[role]!, children[role]!, `${temporary}/${role}.log`)));
     const key = await seed(urls.control!, urls.gateway!, serviceToken, mockUrl); await smallChat(urls.gateway!, key); await smallChat(urls.gateway!, key); await smallChat(urls.gateway!, key); await delay(1000);
@@ -546,7 +661,23 @@ export async function execute(args: Arguments): Promise<[number, Obj]> {
     const preCooldown = processMemory(children.gateway!.pid!); await delay(2000); const phaseSummary = await memorySummary(children.gateway!.pid!); const phaseStart: Obj = { pre_cooldown_rss_mib: round(preCooldown.rss_mib), cooldown_seconds: 2, sample_duration_seconds: 1, sample_interval_seconds: 0.1, ...phaseSummary };
     const asset = await runAsset(urls.gateway!, key, values.asset_mib, { gateway: children.gateway!.pid!, worker: children.worker!.pid! }, archiveRoot); asset.prior_archive_phase_drain = priorArchiveDrain; asset.gateway_phase_start = phaseStart; Object.assign(asset, assetGatewayRssEvidence(asset.gateway_peak_rss_mib, phaseSummary.rss_mib_median, idleGateway)); asset.gateway_delta_rss_mib = asset.gateway_cumulative_delta_from_original_idle_mib; asset.worker_delta_rss_mib = round(asset.worker_peak_rss_mib - idleWorker);
     const routeRecovery = await waitForTextRouteRecovery(() => smallChat(urls.gateway!, key));
-    const preSoak = processMemory(children.gateway!.pid!).rss_mib as number; const soak = await runSoak(urls.gateway!, key, values.soak_seconds, Math.min(4, values.concurrency), args.targetRps, children.gateway!.pid!, () => ({ classification: readSoakFailureClassification(database, Date.now() - 60_000), diagnostic_log_tails: diagnosticLogTails(temporary) })); await delay(5000); const cooldown = await memorySummary(children.gateway!.pid!); soak.route_recovery_after_response_limit = routeRecovery; soak.pre_soak_gateway_rss_mib = round(preSoak); soak.cooldown_gateway_rss_mib = cooldown.rss_mib_median; soak.retained_delta_from_idle_mib = round(cooldown.rss_mib_median - idleGateway);
+    const preSoak = processMemory(children.gateway!.pid!).rss_mib as number; const soak = await runSoak(urls.gateway!, key, values.soak_seconds, Math.min(4, values.concurrency), args.targetRps, children.gateway!.pid!, metricsToken, () => ({ classification: readSoakFailureClassification(database, Date.now() - 60_000), diagnostic_log_tails: diagnosticLogTails(temporary) }));
+    const cooldownStartedAt = new Date().toISOString();
+    let cooldownMetrics: Obj = { status: "unknown", reason: "not_sampled", process_pid: children.gateway!.pid! };
+    let cancelCooldownMetrics: (() => void) | undefined;
+    // Observe once inside the existing cooldown; never extend it for metrics.
+    const cooldownTimer = setTimeout(() => {
+      cancelCooldownMetrics = soakMetrics(urls.gateway!, metricsToken, (value) => {
+        cooldownMetrics = { ...value, process_pid: children.gateway!.pid!,
+          cooldown_started_at: cooldownStartedAt,
+          since_last_request_ms: soak.last_request_completed_at === null ? null : Math.max(0, Date.parse(String(value.sampled_at)) - Date.parse(String(soak.last_request_completed_at))) };
+      }, "cooldown_finished_before_metrics");
+    }, 4000);
+    let cooldown: Obj;
+    try { await delay(5000); cooldown = await memorySummary(children.gateway!.pid!); }
+    finally { clearTimeout(cooldownTimer); cancelCooldownMetrics?.(); }
+    soak.cooldown_metrics = cooldownMetrics;
+    soak.route_recovery_after_response_limit = routeRecovery; soak.pre_soak_gateway_rss_mib = round(preSoak); soak.cooldown_gateway_rss_mib = cooldown.rss_mib_median; soak.retained_delta_from_idle_mib = round(cooldown.rss_mib_median - idleGateway);
     const checks: Obj[] = [
       check("100k-row control resources remain page bounded", controlScale.maximum_page_rows, "<=", 100, controlScale.maximum_page_rows <= 100), check("bounded control pages remain below 1 MiB", controlScale.maximum_response_bytes, "<=", MIB, controlScale.maximum_response_bytes <= MIB), check("concurrent control list RSS delta", controlScale.control_delta_rss_mib, "<=", args.controlListDeltaMaxMib, controlScale.control_delta_rss_mib <= args.controlListDeltaMaxMib), check("gateway idle RSS", idleGateway, "<=", args.idleMaxMib, idleGateway <= args.idleMaxMib),
       check("concurrent streams reached EOF", stream.bytes_received, "==", values.concurrency * streamBytes, stream.bytes_received === values.concurrency * streamBytes), check("stream start barrier admitted and released every configured stream", stream.start_barrier, "==", { required: values.concurrency, admitted: values.concurrency, released: true, failure: null }, stream.start_barrier.admitted === values.concurrency && stream.start_barrier.released && stream.start_barrier.failure === null), check("mock observed configured stream concurrency", stream.observed_peak_concurrency, ">=", values.concurrency, stream.observed_peak_concurrency >= values.concurrency), check("concurrent stream memory samples", stream.sample_count, ">=", 2, stream.sample_count >= 2), check("concurrent stream RSS delta", stream.gateway_delta_rss_mib, "<=", args.streamDeltaMaxMib, stream.gateway_delta_rss_mib <= args.streamDeltaMaxMib),
@@ -557,7 +688,7 @@ export async function execute(args: Arguments): Promise<[number, Obj]> {
       check("soak request failures", soak.failures, "==", 0, soak.failures === 0), check("soak memory samples", soak.sample_count, ">=", 2, soak.sample_count >= 2), check("post-soak retained RSS delta", soak.retained_delta_from_idle_mib, "<=", args.retainedDeltaMaxMib, soak.retained_delta_from_idle_mib <= args.retainedDeltaMaxMib),
     ]; if (values.soak_seconds >= 900) checks.push(check("15 minute soak RSS slope", soak.gateway_rss_slope_mib_per_minute, "<=", args.soakSlopeMaxMibPerMinute, soak.gateway_rss_slope_mib_per_minute <= args.soakSlopeMaxMibPerMinute));
     const observedPeak = processMemory(children.gateway!.pid!).high_water_mib as number; const comparison = { reference: "operator-supplied reference process", reference_rss_mib: args.comparisonRssMib, gateway_peak_rss_mib: observedPeak, measurement: "process lifetime VmHWM", gateway_to_reference_ratio: round(observedPeak / args.comparisonRssMib, 4) }; checks.push(check("gateway peak versus reference RSS", comparison.gateway_to_reference_ratio, "<=", args.comparisonMaxRatio, comparison.gateway_to_reference_ratio <= args.comparisonMaxRatio)); const rolesAlive = Object.fromEntries(Object.entries(children).map(([role, child]) => [role, child.exitCode === null])); checks.push(check("control, gateway, and worker remained alive", rolesAlive, "==", { control: true, gateway: true, worker: true }, Object.values(rolesAlive).every(Boolean))); const afterSha = fileSha256(binary); checks.push(check("release binary unchanged during the run", afterSha, "==", binarySha, afterSha === binarySha)); checks.push(check("gateway process RSS budget under the 256 MiB deployment limit", observedPeak, "<=", gatewayBudget, observedPeak <= gatewayBudget));
-    const passed = checks.every((item) => item.passed); const report: Obj = { schema_version: 5, benchmark: "memeloop-token-center-memory", profile: args.profile, started_at: startedAt.toISOString(), finished_at: new Date().toISOString(), git_revision: gitValue(repository, ["rev-parse", "HEAD"]), git_dirty: Boolean(gitValue(repository, ["status", "--porcelain"])), binary, binary_sha256: binarySha, binary_sha256_after: afterSha, binary_mtime: binaryMtime, system: { kernel: release(), architecture: arch(), logical_cpu_count: cpus().length, host_memory_mib: round(totalmem() / MIB), cgroup_memory_limit_mib: cgroupMemoryLimitMib(), node: process.version }, runtime_topology: "control/gateway/worker split; SQLite; filesystem archive", configuration: { ...values, target_rps: args.targetRps }, resource_budget: { gateway_limit_mib: args.gatewayLimitMib, required_gateway_headroom_mib: args.gatewayHeadroomMib, maximum_observed_gateway_rss_mib: gatewayBudget, measured_quantity: "gateway process RSS", observed_gateway_lifetime_high_water_rss_mib: round(observedPeak), reserved_for: "container and cgroup-charged overhead outside process RSS" }, idle, control_scale: controlScale, stream, synchronous_images: { standard_openai: standardImage, codex_responses_tool: responsesImage }, disconnect, response_limit: responseLimit, asset, soak, comparison, checks, passed, exit_code: passed ? 0 : 2 }; if (!passed) report.diagnostic_log_tails = diagnosticLogTails(temporary); writeReport(output, report); return [report.exit_code, report];
+    const passed = checks.every((item) => item.passed); const report: Obj = { schema_version: 5, benchmark: "memeloop-token-center-memory", profile: args.profile, started_at: startedAt.toISOString(), finished_at: new Date().toISOString(), git_revision: gitValue(repository, ["rev-parse", "HEAD"]), git_dirty: Boolean(gitValue(repository, ["status", "--porcelain"])), binary, binary_sha256: binarySha, binary_sha256_after: afterSha, binary_mtime: binaryMtime, system: { kernel: release(), architecture: arch(), logical_cpu_count: cpus().length, host_memory_mib: round(totalmem() / MIB), cgroup_memory_limit_mib: cgroupMemoryLimitMib(), node: process.version }, runtime_topology: "control/gateway/worker split; SQLite; filesystem archive", native_allocator_environment: nativeAllocatorEnv, configuration: { ...values, target_rps: args.targetRps }, resource_budget: { gateway_limit_mib: args.gatewayLimitMib, required_gateway_headroom_mib: args.gatewayHeadroomMib, maximum_observed_gateway_rss_mib: gatewayBudget, measured_quantity: "gateway process RSS", observed_gateway_lifetime_high_water_rss_mib: round(observedPeak), reserved_for: "container and cgroup-charged overhead outside process RSS" }, idle, control_scale: controlScale, stream, synchronous_images: { standard_openai: standardImage, codex_responses_tool: responsesImage }, disconnect, response_limit: responseLimit, asset, soak, comparison, checks, passed, exit_code: passed ? 0 : 2 }; if (!passed) report.diagnostic_log_tails = diagnosticLogTails(temporary); writeReport(output, report); return [report.exit_code, report];
   } catch (error) {
     // Capture each role before cleanup removes the temporary directory. The
     // caller serializes this evidence into the same report as the failure.

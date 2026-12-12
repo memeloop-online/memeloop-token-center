@@ -112,25 +112,32 @@ impl Database {
         let mut tx = self.begin_write_transaction().await?;
         // Same first row as finalization and the orphan CAS: a stale orphan
         // selection must recheck our responsibility after acquiring this row.
-        let owned = sqlx::query("UPDATE request_records SET proxy_owner_token = proxy_owner_token WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL RETURNING proxy_owner_expires_at")
+        // Record the dispatch stage with the claim; rejected claims roll it back.
+        let owned = sqlx::query("UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL RETURNING proxy_owner_expires_at")
             .bind(owner.request_id.to_string()).bind(owner.tenant_id.to_string())
             .bind(owner.key_id.to_string()).bind(owner.reservation_id.to_string())
             .bind(owner.token.to_string()).fetch_optional(&mut *tx).await?
             .ok_or_else(conflict)?;
-        let now = self.request_owner_now(&mut tx).await?;
-        if owned
-            .try_get::<Option<i64>, _>("proxy_owner_expires_at")?
-            .is_none_or(|expiry| expiry <= now)
-        {
-            return Err(conflict());
-        }
-        let reservation = sqlx::query(RESERVATION_CONTRACT_SQL)
+        // The private request row is already locked. Read the database clock,
+        // immutable reservation contract and any existing claim in one snapshot.
+        let query = format!(
+            "SELECT r.account_id,r.enforcement_mode,r.reserved_micros,r.reserved_tokens,r.reserved_units,r.price_snapshot_json,q.upstream_account_id,q.model_route_id,q.upstream_model,{} AS owner_now,p.request_id AS existing_request_id,p.owner_token AS existing_owner_token,p.fence AS existing_fence,p.contract_digest AS existing_contract_digest,p.state AS existing_state,p.receipt_id AS existing_receipt_id FROM usage_reservations r JOIN request_records q ON q.reservation_id = r.id LEFT JOIN pending_proxy_settlements p ON p.request_id = q.id WHERE r.id = $1 AND r.key_id = $2 AND q.id = $3 AND r.status = 'reserved'",
+            self.request_owner_clock_sql()
+        );
+        let reservation = sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(owner.reservation_id.to_string())
             .bind(owner.key_id.to_string())
             .bind(owner.request_id.to_string())
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(conflict)?;
+        let now: i64 = reservation.try_get("owner_now")?;
+        if owned
+            .try_get::<Option<i64>, _>("proxy_owner_expires_at")?
+            .is_none_or(|expiry| expiry <= now)
+        {
+            return Err(conflict());
+        }
         let account_id = parse_uuid(reservation.try_get("account_id")?)?;
         let contract = contract(
             owner,
@@ -140,19 +147,20 @@ impl Database {
             tier,
         )?;
         let contract_digest = digest(&contract)?;
-        let existing = sqlx::query("SELECT owner_token, fence, contract_digest, state, receipt_id FROM pending_proxy_settlements WHERE request_id = $1")
-            .bind(owner.request_id.to_string()).fetch_optional(&mut *tx).await?;
-        let fence = if let Some(existing) = existing {
-            if existing.try_get::<String, _>("owner_token")? != owner.token.to_string()
-                || existing.try_get::<String, _>("state")? != "pending"
-                || existing
-                    .try_get::<Option<String>, _>("receipt_id")?
+        let fence = if reservation
+            .try_get::<Option<String>, _>("existing_request_id")?
+            .is_some()
+        {
+            if reservation.try_get::<String, _>("existing_owner_token")? != owner.token.to_string()
+                || reservation.try_get::<String, _>("existing_state")? != "pending"
+                || reservation
+                    .try_get::<Option<String>, _>("existing_receipt_id")?
                     .is_some()
             {
                 return Err(conflict());
             }
-            if existing.try_get::<String, _>("contract_digest")? == contract_digest {
-                parse_uuid(existing.try_get("fence")?)?
+            if reservation.try_get::<String, _>("existing_contract_digest")? == contract_digest {
+                parse_uuid(reservation.try_get("existing_fence")?)?
             } else {
                 // A newly selected candidate has a different immutable contract.
                 // Its old receipt is fenced; this is not another provider send.

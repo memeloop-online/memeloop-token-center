@@ -33,26 +33,19 @@ pub(super) fn response(body: Value) -> Response {
 }
 pub(super) async fn project(
     state: &AppState,
-    scope: &SessionContextScope,
+    scope: &BoundSession,
     position: &Continuation,
     selection: Selection,
 ) -> Result<Projection, AppError> {
     let instance = position.instance_id.as_deref().ok_or_else(invalid)?;
-    let download = state
-        .archive
-        .open_semantic_view_atom(
-            scope.tenant_id,
-            scope.request_id,
-            position.revision,
-            position.page.as_ref(),
-            instance,
-        )
+    let download = scope
+        .open_atom(state, position.revision, position.page.as_ref(), instance)
         .await?;
     semantic_reader::project(download, selection).await
 }
 pub(super) async fn dispatch(
     state: &AppState,
-    scope: &SessionContextScope,
+    scope: &BoundSession,
     revision: u64,
     query: &SemanticViewQuery,
 ) -> Result<Response, AppError> {

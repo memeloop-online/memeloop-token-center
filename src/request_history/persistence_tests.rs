@@ -251,13 +251,40 @@ async fn request_history_real_services_acceptance() {
     isolated
         .query_pairs_mut()
         .append_pair("options", &format!("-csearch_path={schema}"));
-    let database = Database::connect(isolated.as_str()).await.unwrap();
-    database.migrate().await.unwrap();
-    database.history_start().await.unwrap();
-    let (key, request_id, credential) = seed(&database).await;
-    let state = crate::AppState::initialize(crate::config::Config::for_test(isolated.to_string()))
+    // A schema does not isolate activation's database-wide transaction cohort.
+    // Keep an unrelated transaction in the original service database throughout
+    // the full acceptance below, after proving the old schema fixture rejects it.
+    let shared = Database::connect(isolated.as_str()).await.unwrap();
+    shared.migrate().await.unwrap();
+    let mut unrelated = admin.begin().await.unwrap();
+    sqlx::query("SET LOCAL search_path=pg_catalog")
+        .execute(&mut *unrelated)
         .await
         .unwrap();
+    shared.history_start().await.unwrap();
+    assert!(!shared.history_capture_horizon_ready().await.unwrap());
+    assert!(matches!(
+        shared.history_backfill_page(1).await,
+        Err(HistoryError::Changed)
+    ));
+    shared.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+    let database = Database::connect(fixture.url()).await.unwrap();
+    database.migrate().await.unwrap();
+    database.history_start().await.unwrap();
+    // Freeze the empty activation cohort before AppState starts same-database
+    // background work. New transactions are covered by the installed triggers.
+    assert!(database.history_capture_horizon_ready().await.unwrap());
+    let (key, request_id, credential) = seed(&database).await;
+    let state =
+        crate::AppState::initialize(crate::config::Config::for_test(fixture.url().to_owned()))
+            .await
+            .unwrap();
     let client = ClickHouse::new(
         database
             .http_clients
@@ -977,10 +1004,9 @@ async fn request_history_real_services_acceptance() {
         .unwrap();
     database.close().await;
     state.db.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture.cleanup().await;
+    unrelated.rollback().await.unwrap();
+    admin.close().await;
 }
 
 #[tokio::test]
@@ -1624,6 +1650,66 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
         )
         .unwrap();
         client.initialize().await.unwrap();
+        if terminal_case {
+            let (writer, reader) =
+                crate::request_history::exact_native::fixture_roles(&endpoint, &schema).await;
+            // Use the reviewed native head, never the event-only selector or a
+            // page export. Both unrelated work and source cursors must survive.
+            let unrelated_before: Vec<(i64, String, String)> = sqlx::query_as(
+                "SELECT revision,source,request_id FROM request_history_export WHERE NOT(source='native' AND request_id=$1) ORDER BY revision",
+            ).bind(request_id.to_string()).fetch_all(&database.pool).await.unwrap();
+            let checkpoints_before: Vec<String> = sqlx::query_scalar(
+                "SELECT CAST(to_jsonb(b) AS TEXT) FROM request_history_backfill b ORDER BY source",
+            )
+            .fetch_all(&database.pool)
+            .await
+            .unwrap();
+            let delivered = crate::request_history::exact_native::deliver(
+                &database,
+                &writer,
+                &reader,
+                &native.identity,
+            )
+            .await
+            .unwrap();
+            assert_eq!(delivered.identity, native.identity);
+            assert_eq!(delivered.revision, native.revision);
+            assert!(
+                crate::request_history::exact_native::deliver(
+                    &database,
+                    &writer,
+                    &writer,
+                    &native.identity,
+                )
+                .await
+                .is_err(),
+                "INSERT-only credentials cannot substitute for the native FINAL reader"
+            );
+            let replay = crate::request_history::exact_native::deliver(
+                &database,
+                &writer,
+                &reader,
+                &native.identity,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                crate::request_history::canonical_hash(&delivered).unwrap(),
+                crate::request_history::canonical_hash(&replay).unwrap()
+            );
+            let unrelated_after: Vec<(i64, String, String)> = sqlx::query_as(
+                "SELECT revision,source,request_id FROM request_history_export WHERE NOT(source='native' AND request_id=$1) ORDER BY revision",
+            ).bind(request_id.to_string()).fetch_all(&database.pool).await.unwrap();
+            assert_eq!(unrelated_before, unrelated_after);
+            let checkpoints_after: Vec<String> = sqlx::query_scalar(
+                "SELECT CAST(to_jsonb(b) AS TEXT) FROM request_history_backfill b ORDER BY source",
+            )
+            .fetch_all(&database.pool)
+            .await
+            .unwrap();
+            assert_eq!(checkpoints_before, checkpoints_after);
+        }
+
         client.append(&snapshots).await.unwrap();
         client.append(&snapshots).await.unwrap();
         database.history_acknowledge(&snapshots).await.unwrap();
@@ -1754,3 +1840,6 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
     }
     admin.close().await;
 }
+
+#[path = "delivery_acceptance_tests.rs"]
+mod delivery_acceptance_tests;

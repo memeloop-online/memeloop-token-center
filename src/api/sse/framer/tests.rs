@@ -204,8 +204,8 @@ fn delivery_bytes_strip_untrusted_metadata_and_preserve_data_crlf() {
     assert_eq!(batch.rejection, None);
     assert_eq!(batch.events.len(), 1);
     assert_eq!(
-        redacted_sse_event_bytes(&batch.events[0], SseEventMetadataPolicy::DataOnly),
-        Bytes::from_static(b"data: {\"safe\":true}\r\n: heartbeat\r\n\r\n")
+        redacted_sse_event_bytes(&batch.events[0], SseEventMetadataPolicy::DataOnly).as_slice(),
+        b"data: {\"safe\":true}\r\n: heartbeat\r\n\r\n"
     );
 }
 

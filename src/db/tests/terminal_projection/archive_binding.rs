@@ -167,7 +167,15 @@ async fn completion_orders(database: &Database) {
                             .unwrap()
                     );
                 }
-                assert_counts(database, request_id, reservation.id, 1).await;
+                let completion_event_kind = if deferred { "projected" } else { "finished" };
+                assert_counts_for_event(
+                    database,
+                    request_id,
+                    reservation.id,
+                    1,
+                    completion_event_kind,
+                )
+                .await;
                 let row = sqlx::query("SELECT response_object, status_code, error_code, input_tokens, output_tokens, cost_micros FROM request_records WHERE id = $1")
                     .bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
                 assert_eq!(row.get::<String, _>("response_object"), expected);
@@ -180,12 +188,14 @@ async fn completion_orders(database: &Database) {
                     .all_request_events_after(0, None, 500)
                     .await
                     .unwrap();
-                let finished = events
+                let completion = events
                     .iter()
-                    .find(|event| event.request_id == request_id && event.event_kind == "finished")
+                    .find(|event| {
+                        event.request_id == request_id && event.event_kind == completion_event_kind
+                    })
                     .unwrap();
                 assert_eq!(
-                    finished.archive_state,
+                    completion.archive_state,
                     if archive_first.is_some() {
                         crate::model::RequestArchiveState::Bound
                     } else {

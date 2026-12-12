@@ -679,6 +679,7 @@ impl Database {
     /// Clears only the exact quota-exhaustion row captured before a conclusive,
     /// fresh supplier observation. A newer 429 or half-open probe changes the
     /// row and therefore wins over stale management evidence.
+    #[cfg(test)]
     pub(crate) async fn recover_upstream_quota_from_observation(
         &self,
         upstream_account_id: Uuid,

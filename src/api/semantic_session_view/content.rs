@@ -7,7 +7,7 @@ use futures_util::StreamExt;
 
 pub(super) async fn read(
     state: &AppState,
-    scope: &SessionContextScope,
+    scope: &BoundSession,
     position: &Continuation,
 ) -> Result<Response, AppError> {
     let Some(Position::Content {
@@ -30,11 +30,9 @@ pub(super) async fn read(
     if format != expected {
         return Err(invalid());
     }
-    let download = state
-        .archive
-        .open_semantic_view_atom(
-            scope.tenant_id,
-            scope.request_id,
+    let download = scope
+        .open_atom(
+            state,
             position.revision,
             position.page.as_ref(),
             position.instance_id.as_deref().ok_or_else(invalid)?,

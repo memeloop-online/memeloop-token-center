@@ -10,6 +10,7 @@ use super::{ArchiveStore, CasArchiveObject};
 use crate::error::AppError;
 
 const PREFIX: &str = "raw-cache/v1/";
+const LEGACY_BACKEND_SUFFIX: &str = "training-";
 const CANDIDATES: usize = 128;
 
 #[derive(Default, serde::Serialize)]
@@ -40,7 +41,7 @@ fn cached_reference(key: &str) -> Option<(Uuid, CasArchiveObject)> {
         _ => return None,
     };
     let backend_prefix = if parts.len() == 6 {
-        let identity = parts[5].strip_prefix("training-")?;
+        let identity = parts[5].strip_prefix(LEGACY_BACKEND_SUFFIX)?;
         if identity.len() != 64
             || !identity
                 .bytes()
@@ -48,7 +49,7 @@ fn cached_reference(key: &str) -> Option<(Uuid, CasArchiveObject)> {
         {
             return None;
         }
-        format!("{}{identity}/", super::routing::PREFIX)
+        format!("{}{identity}/", super::routing::LEGACY_QUALIFIED_CAS_PREFIX)
     } else {
         String::new()
     };
@@ -82,7 +83,7 @@ impl ArchiveStore {
             "plain"
         };
         let backend_suffix = match super::routing::split(&original.object_locator)? {
-            Some((identity, _)) => format!("/training-{identity}"),
+            Some((identity, _)) => format!("/{LEGACY_BACKEND_SUFFIX}{identity}"),
             None => String::new(),
         };
         let key = format!(

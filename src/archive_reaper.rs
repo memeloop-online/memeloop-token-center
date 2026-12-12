@@ -6,6 +6,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use futures_util::{StreamExt, stream::BoxStream};
 use tokio::sync::watch;
 
 use crate::{
@@ -22,6 +23,7 @@ use crate::{
 pub const ARCHIVE_REAPER_INTERVAL: Duration = Duration::from_secs(10);
 pub const ARCHIVE_REAPER_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 pub const ARCHIVE_REAPER_CLAIM_BATCH: usize = 4;
+type SourceScan = BoxStream<'static, Result<String, AppError>>;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ArchiveReaperPass {
@@ -30,11 +32,21 @@ pub struct ArchiveReaperPass {
     pub cleaned: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewedStagingCleanup {
+    Protected,
+    RetryLater,
+    FirstEmpty,
+    Cleaned,
+}
+
 #[derive(Clone)]
 pub struct ArchiveReaper {
     database: Database,
     archive: Arc<dyn ArchiveStagingObjectStore>,
     owner: ArchiveStagingLeaseOwner,
+    source_cursor: Arc<tokio::sync::Mutex<Option<SourceScan>>>,
 }
 
 impl ArchiveReaper {
@@ -53,15 +65,51 @@ impl ArchiveReaper {
             database,
             archive,
             owner,
+            source_cursor: Arc::default(),
         }
+    }
+
+    pub async fn reap_reviewed_staging(
+        &self,
+        exact: &crate::db::ExactSecondaryBodyClaim,
+        attempt: uuid::Uuid,
+    ) -> Result<ReviewedStagingCleanup, AppError> {
+        let Some((key, marker, cleaned)) = self
+            .database
+            .prepare_reviewed_staging_cleanup(exact, attempt)
+            .await?
+        else {
+            return Ok(ReviewedStagingCleanup::Protected);
+        };
+        if cleaned {
+            return Ok(ReviewedStagingCleanup::Cleaned);
+        }
+        let Some(lease) = self
+            .database
+            .claim_reviewed_staging_cleanup(self.owner.clone(), key, &marker)
+            .await?
+        else {
+            return Ok(ReviewedStagingCleanup::RetryLater);
+        };
+        Ok(match self.cleanup_claim(lease).await {
+            CleanupClaimResult::Cleaned => ReviewedStagingCleanup::Cleaned,
+            CleanupClaimResult::ObservedEmpty => ReviewedStagingCleanup::FirstEmpty,
+            CleanupClaimResult::Protected => ReviewedStagingCleanup::Protected,
+            CleanupClaimResult::Failed => ReviewedStagingCleanup::RetryLater,
+        })
     }
 
     /// Runs one bounded promote-and-claim pass. Per-attempt failures are
     /// persisted and do not prevent another candidate in the batch from being
     /// claimed.
     pub async fn reap_once(&self) -> Result<ArchiveReaperPass, AppError> {
-        // Retry a persisted release even if SQL is temporarily unavailable.
-        if self.archive.reap_released_carrier_objects().await.is_err() {
+        // Retry persisted releases with current historical retention authority.
+        if self
+            .archive
+            .reap_released_carrier_objects(&self.database)
+            .await
+            .is_err()
+        {
             tracing::warn!(
                 stage = "carrier_cleanup",
                 "released carrier cleanup deferred"
@@ -71,11 +119,25 @@ impl ArchiveReaper {
             .database
             .promote_stale_archive_staging_attempts()
             .await?;
-        let mut pass = ArchiveReaperPass {
-            promoted,
-            ..ArchiveReaperPass::default()
-        };
+        let mut pass = self.cleanup_batch().await?;
+        pass.promoted = promoted;
+        if let Err(error) = self.database.recover_semantic_raw_retirement().await {
+            tracing::warn!(
+                error_category = error.diagnostic_category(),
+                "semantic raw retirement remains pending"
+            );
+        }
+        if let Err(error) = self.replay_source_batch().await {
+            tracing::warn!(
+                error_category = error.diagnostic_category(),
+                "request original recovery inbox deferred"
+            );
+        }
+        Ok(pass)
+    }
 
+    async fn cleanup_batch(&self) -> Result<ArchiveReaperPass, AppError> {
+        let mut pass = ArchiveReaperPass::default();
         for _ in 0..ARCHIVE_REAPER_CLAIM_BATCH {
             let Some(lease) = self
                 .database
@@ -89,16 +151,48 @@ impl ArchiveReaper {
                 pass.cleaned = pass.cleaned.saturating_add(1);
             }
         }
-        // Retirement may enumerate durable object owners. Keep that work in
-        // this independent, shutdown-cancellable cleanup loop rather than
-        // delaying the next conversation projection claim.
-        if let Err(error) = self.database.recover_semantic_raw_retirement().await {
-            tracing::warn!(
-                error_category = error.diagnostic_category(),
-                "semantic raw retirement remains pending"
-            );
-        }
         Ok(pass)
+    }
+
+    pub(crate) async fn replay_source_batch(&self) -> Result<(), AppError> {
+        let mut cursor = self.source_cursor.lock().await;
+        let archive = self.database.body_archive()?;
+        for _ in 0..ARCHIVE_REAPER_CLAIM_BATCH {
+            match cursor
+                .get_or_insert_with(|| archive.source_recovery_scan())
+                .next()
+                .await
+            {
+                None => {
+                    *cursor = None;
+                    break;
+                }
+                Some(Err(error)) => {
+                    *cursor = None;
+                    return Err(error);
+                }
+                Some(Ok(key)) => {
+                    match tokio::time::timeout(
+                        ARCHIVE_REAPER_OPERATION_TIMEOUT,
+                        self.database.replay_source_receipt(&key),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::warn!(
+                            error_category = error.diagnostic_category(),
+                            "request original retained for recovery"
+                        ),
+                        Err(_) => {
+                            tracing::warn!(
+                                "request original recovery attempt timed out; inbox retained"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Runs independently from generation processing until shutdown is
@@ -112,26 +206,29 @@ impl ArchiveReaper {
         let mut interval = tokio::time::interval(ARCHIVE_REAPER_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        'reaper: loop {
+        let mut drain = false;
+        loop {
+            let full_pass = tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() { break; }
+                    continue;
+                }
+                _ = interval.tick() => true,
+                _ = std::future::ready(()), if drain => false,
+            };
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
-                _ = interval.tick() => {
-                    tokio::select! {
-                        changed = shutdown.changed() => {
-                            if changed.is_err() || *shutdown.borrow() {
-                                break 'reaper;
-                            }
-                        }
-                        result = self.reap_once() => {
-                            if result.is_err() {
-                                // Do not log database URLs or dynamic object-store errors.
-                                tracing::error!(error_code = "reaper_pass_failed", "archive staging reaper pass failed");
-                            }
-                        }
+                result = async {
+                    if full_pass { self.reap_once().await } else { self.cleanup_batch().await }
+                } => {
+                    drain = matches!(result, Ok(pass) if pass.claimed == ARCHIVE_REAPER_CLAIM_BATCH as u64 && pass.cleaned > 0);
+                    if result.is_err() {
+                        tracing::error!(error_code = "reaper_pass_failed", "archive staging reaper pass failed");
                     }
                 }
             }
@@ -163,6 +260,16 @@ impl ArchiveReaper {
 
         let key = failure_lease.attempt.key;
         let store_result = tokio::time::timeout(ARCHIVE_REAPER_OPERATION_TIMEOUT, async {
+            if let Some(locator) = proof.historical_locator.as_deref() {
+                return match self
+                    .archive
+                    .delete_and_verify_archive_staging_object(key, locator)
+                    .await
+                {
+                    Ok(true) => Ok(()),
+                    Ok(false) | Err(_) => Err(ArchiveStagingCleanupErrorCode::VerificationFailed),
+                };
+            }
             self.archive
                 .delete_archive_staging_segment(key)
                 .await

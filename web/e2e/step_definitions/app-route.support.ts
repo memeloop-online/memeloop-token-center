@@ -29,11 +29,12 @@ export async function openAppRoute(
     await generations.click();
     assert.equal(await generations.getAttribute('aria-selected'), 'true');
     await page.locator('.operator-generations').waitFor();
-    assert.equal(new URL(page.url()).searchParams.get('view'), 'generations');
-    assert.equal(await page.locator('.app-navigation a[href="/operator?view=requests"]').getAttribute('aria-current'), 'page');
+    assert.equal(new URL(page.url()).pathname, '/generations');
+    assert.equal(new URL(page.url()).search, '');
+    assert.equal(await page.locator('.app-navigation a[href="/requests"]').getAttribute('aria-current'), 'page');
     return;
   }
-  const href = `/${surface}?view=${route}`;
+  const href = surface === 'operator' ? (route === 'overview' ? '/' : `/${route}`) : `/portal?view=${route}`;
   const link = page.locator(`.app-navigation a[href="${href}"]`);
   await link.waitFor({ state: 'attached', timeout: 10_000 });
 
@@ -48,8 +49,9 @@ export async function openAppRoute(
   await link.waitFor({ state: 'attached' });
   assert.equal(await link.getAttribute('aria-current'), 'page');
   const url = new URL(page.url());
-  assert.equal(url.pathname, `/${surface}`);
-  assert.equal(url.searchParams.get('view'), route);
+  assert.equal(url.pathname, surface === 'operator' ? (route === 'overview' ? '/' : `/${route}`) : '/portal');
+  if (surface === 'operator') assert.equal(url.search, '');
+  else assert.equal(url.searchParams.get('view'), route);
 }
 
 export async function openUsageDimension(page: Page, label: string): Promise<void> {

@@ -124,7 +124,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn immutable_outcomes_accept_duplicate_and_reject_conflict() {
-        let archive = ArchiveStore::training_memory_for_test();
+        let archive = ArchiveStore::bound_object_memory_for_test();
         let receipt = Receipt {
             version: 1,
             backend_identity: archive.quota_reset_backend_identity(),
