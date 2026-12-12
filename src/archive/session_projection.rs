@@ -971,17 +971,6 @@ impl Context {
     }
 }
 
-struct HashWriter(blake3::Hasher);
-impl Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn substitute_media(
     document: &mut Value,
     media: &[super::ConversationMedia],
@@ -1414,10 +1403,6 @@ impl Context {
         for atom in &mut atoms {
             let old_hash = atom.content_hash.clone();
             let origin = atom.content.as_object_mut().unwrap().remove("origin");
-            let mut digest = HashWriter(blake3::Hasher::new());
-            encode(self, &references, &atom.content, &mut digest)?;
-            atom.content_hash = digest.0.finalize().to_hex().to_string();
-            atom.instance_hash = atom.content_hash.clone();
             origins.push(
                 origin
                     .and_then(|origin| origin.as_str().map(str::to_owned))
@@ -1437,7 +1422,9 @@ impl Context {
             }
             let mut sink = Sink::new(self);
             encode(self, &references, &atom.content, &mut sink)?;
-            let (object, chars, _) = sink.finish()?;
+            let (object, chars, digest) = sink.finish()?;
+            atom.content_hash = digest;
+            atom.instance_hash = atom.content_hash.clone();
             atom.content = serde_json::to_value(ConversationBodyReference {
                 conversation_body_v1: object,
                 chars,
