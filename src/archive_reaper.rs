@@ -119,11 +119,25 @@ impl ArchiveReaper {
             .database
             .promote_stale_archive_staging_attempts()
             .await?;
-        let mut pass = ArchiveReaperPass {
-            promoted,
-            ..ArchiveReaperPass::default()
-        };
+        let mut pass = self.cleanup_batch().await?;
+        pass.promoted = promoted;
+        if let Err(error) = self.database.recover_semantic_raw_retirement().await {
+            tracing::warn!(
+                error_category = error.diagnostic_category(),
+                "semantic raw retirement remains pending"
+            );
+        }
+        if let Err(error) = self.replay_source_batch().await {
+            tracing::warn!(
+                error_category = error.diagnostic_category(),
+                "request original recovery inbox deferred"
+            );
+        }
+        Ok(pass)
+    }
 
+    async fn cleanup_batch(&self) -> Result<ArchiveReaperPass, AppError> {
+        let mut pass = ArchiveReaperPass::default();
         for _ in 0..ARCHIVE_REAPER_CLAIM_BATCH {
             let Some(lease) = self
                 .database
@@ -136,21 +150,6 @@ impl ArchiveReaper {
             if self.cleanup_claim(lease).await == CleanupClaimResult::Cleaned {
                 pass.cleaned = pass.cleaned.saturating_add(1);
             }
-        }
-        // Retirement may enumerate durable object owners. Keep that work in
-        // this independent, shutdown-cancellable cleanup loop rather than
-        // delaying the next conversation projection claim.
-        if let Err(error) = self.database.recover_semantic_raw_retirement().await {
-            tracing::warn!(
-                error_category = error.diagnostic_category(),
-                "semantic raw retirement remains pending"
-            );
-        }
-        if let Err(error) = self.replay_source_batch().await {
-            tracing::warn!(
-                error_category = error.diagnostic_category(),
-                "request original recovery inbox deferred"
-            );
         }
         Ok(pass)
     }
@@ -207,29 +206,29 @@ impl ArchiveReaper {
         let mut interval = tokio::time::interval(ARCHIVE_REAPER_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        'reaper: loop {
+        let mut drain = false;
+        loop {
+            let full_pass = tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() { break; }
+                    continue;
+                }
+                _ = interval.tick() => true,
+                _ = std::future::ready(()), if drain => false,
+            };
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
-                _ = interval.tick() => {
-                    tokio::select! {
-                        changed = shutdown.changed() => {
-                            if changed.is_err() || *shutdown.borrow() {
-                                break 'reaper;
-                            }
-                        }
-                        result = self.reap_once() => {
-                            match result {
-                                Ok(pass) if pass.claimed == ARCHIVE_REAPER_CLAIM_BATCH as u64 && pass.cleaned > 0 => {
-                                    interval.reset_immediately();
-                                }
-                                Ok(_) => {}
-                                Err(_) => tracing::error!(error_code = "reaper_pass_failed", "archive staging reaper pass failed"),
-                            }
-                        }
+                result = async {
+                    if full_pass { self.reap_once().await } else { self.cleanup_batch().await }
+                } => {
+                    drain = matches!(result, Ok(pass) if pass.claimed == ARCHIVE_REAPER_CLAIM_BATCH as u64 && pass.cleaned > 0);
+                    if result.is_err() {
+                        tracing::error!(error_code = "reaper_pass_failed", "archive staging reaper pass failed");
                     }
                 }
             }
