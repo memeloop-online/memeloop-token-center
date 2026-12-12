@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::api::proxy::codex_transport::catalog;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Deserialize, Default)]
@@ -24,7 +25,7 @@ struct ModelCapabilities {
 
 impl ModelCapabilities {
     fn observe_openai_inputs(&mut self, driver: &str, upstream_model: &str) {
-        let inputs = crate::api::proxy::codex_transport::input_modalities(driver, upstream_model);
+        let inputs = catalog::profile(driver, upstream_model).map(|profile| profile.inputs);
         if inputs.is_none()
             || self
                 .openai_inputs
@@ -60,12 +61,17 @@ pub(in crate::api) async fn list_models(
             query.after_id.as_deref(),
         )?));
     }
-    if query
+    if let Some(version) = query
         .client_version
         .as_deref()
-        .is_some_and(|version| !version.trim().is_empty())
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
     {
-        return Ok(Json(codex_models_response(&state.providers, &sources)));
+        return Ok(Json(codex_models_response(
+            &state.providers,
+            &sources,
+            version,
+        )));
     }
     let mut models = std::collections::BTreeMap::<String, ModelCapabilities>::new();
     for source in sources {
@@ -206,30 +212,64 @@ struct CodexModelAvailability {
     codex_model_capabilities: Option<crate::provider::CodexModelCapabilities>,
     third_party_capabilities_invalid: bool,
     native_source_seen: bool,
+    native_alias: Option<catalog::Profile>,
     third_party_source_seen: bool,
 }
 
 fn codex_models_response(
     providers: &crate::provider::ProviderCatalog,
     sources: &[crate::db::GrantedModelCapabilitySource],
+    client_version: &str,
 ) -> Value {
     let models = codex_model_availability(providers, sources);
+    let client = semver::Version::parse(client_version).ok();
     json!({
         "models": models.into_iter()
             // Codex replaces bundled entries by slug when applying this
             // response. Do not let a gateway-owned profile overwrite a
             // native Codex model whose complete bundled metadata we cannot
             // reproduce exactly here.
-            .filter(|(model, availability)| should_advertise_codex_model(model, availability))
-            .map(|(model, availability)| {
-                codex_model_info(
+            .filter_map(|(model, availability)| {
+                if availability.native_source_seen && !availability.third_party_source_seen {
+                    let profile = availability.native_alias?;
+                    if client.as_ref()? < &semver::Version::new(0, profile.min_minor, 0) {
+                        return None;
+                    }
+                    return Some(native_alias_info(&model, profile));
+                }
+                should_advertise_codex_model(&model, &availability).then(|| codex_model_info(
                     &model,
                     availability.openai_source_seen && availability.openai_multi_agent_v2,
                     availability.codex_model_capabilities.as_ref(),
-                )
+                ))
             })
             .collect::<Vec<_>>()
     })
+}
+
+// Use our existing wire envelope and public agent template. Advertise only
+// capabilities shared by the pinned native V2 profiles, not provider-only tools.
+fn native_alias_info(alias: &str, profile: catalog::Profile) -> Value {
+    let mut info = codex_model_info(alias, false, None);
+    let instructions = crate::provider::CODEX_GENERIC_AGENT_INSTRUCTIONS_V1;
+    info["base_instructions"] = json!(instructions);
+    info["model_messages"] = json!({"instructions_template":instructions});
+    info["shell_type"] = json!("shell_command");
+    info["apply_patch_tool_type"] = json!("freeform");
+    info["multi_agent_version"] = json!("v2");
+    info["context_window"] = json!(profile.window);
+    info["max_context_window"] = json!(872_000);
+    info["input_modalities"] = json!(profile.inputs);
+    info["supports_image_detail_original"] = json!(true);
+    info["prefer_websockets"] = json!(true);
+    info["default_reasoning_level"] = json!(profile.default_effort);
+    info["supported_reasoning_levels"] = Value::Array(
+        ["low", "medium", "high", "xhigh"]
+            .into_iter()
+            .map(|effort| json!({"effort":effort,"description":effort}))
+            .collect(),
+    );
+    info
 }
 
 fn should_advertise_codex_model(model: &str, availability: &CodexModelAvailability) -> bool {
@@ -297,12 +337,26 @@ fn codex_model_availability(
             continue;
         }
         let availability = models.entry(source.public_model.clone()).or_default();
-        if source.driver == crate::oauth::codex_device::PROVIDER_DRIVER {
+        let native = source.driver == crate::oauth::codex_device::PROVIDER_DRIVER;
+        if native {
+            // Every source must name the same upstream. A conflicting row
+            // permanently invalidates the alias, independent of row order.
+            let qualified = source
+                .public_model
+                .rsplit_once('/')
+                .is_some_and(|(prefix, slug)| {
+                    !prefix.trim().is_empty() && slug == source.upstream_model
+                });
+            if !qualified || crate::provider::is_bundled_codex_model_slug(&source.public_model) {
+                availability.native_alias = None;
+            } else if !availability.native_source_seen {
+                availability.native_alias =
+                    catalog::profile(&source.driver, &source.upstream_model);
+            }
             availability.native_source_seen = true;
         } else {
             availability.third_party_source_seen = true;
         }
-        let native = source.driver == crate::oauth::codex_device::PROVIDER_DRIVER;
         let config = serde_json::from_str::<Value>(&source.config_json).unwrap_or(Value::Null);
         let compatible =
             providers.supports_codex_multi_agent_v2_model_catalog(&source.driver, &config);
@@ -584,6 +638,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_alias_requires_one_known_profile_and_a_compatible_client() {
+        let providers = crate::provider::ProviderCatalog::builtins();
+        let source =
+            |name: &str, model: &str, driver: &str| crate::db::GrantedModelCapabilitySource {
+                public_model: name.into(),
+                upstream_model: model.into(),
+                protocol: "openai".into(),
+                driver: driver.into(),
+                config_json: "{}".into(),
+            };
+        let name = "team/gpt-6.2-sol";
+        let native = || source(name, "gpt-6.2-sol", "openai-codex");
+        for version in ["0.165.0", "0.166.0-alpha.1", "invalid"] {
+            assert_eq!(
+                codex_models_response(&providers, &[native()], version)["models"],
+                json!([])
+            );
+        }
+        let response = codex_models_response(&providers, &[native(), native()], "0.166.0");
+        assert_eq!(response["models"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            response["models"][0]["input_modalities"],
+            json!(["text", "image"])
+        );
+        for mixed in [
+            [native(), source(name, "gpt-6.2-astra", "openai-codex")],
+            [source(name, "gpt-6.2-astra", "openai-codex"), native()],
+            [source(name, "gpt-6.2-sol", "kimi-oauth"), native()],
+            [native(), source(name, "unverified", "http-json")],
+        ] {
+            assert_eq!(
+                codex_models_response(&providers, &mixed, "0.177.0")["models"],
+                json!([])
+            );
+        }
+        let unknown = source("team/future", "future", "openai-codex");
+        assert_eq!(
+            codex_models_response(&providers, &[unknown], "0.177.0")["models"],
+            json!([])
+        );
+    }
+
+    #[test]
     fn native_audio_discovery_requires_unambiguous_authorized_upstreams() {
         let mut model = ModelCapabilities::default();
         model.observe_openai_inputs("openai-codex", "gpt-6.3-astra");
@@ -832,7 +929,7 @@ mod tests {
                 driver: "kimi-oauth".into(),
                 config_json: "{}".into(),
             });
-        let response = codex_models_response(&providers, &sources);
+        let response = codex_models_response(&providers, &sources, "0.154.0");
         let parsed: ClientCatalog = serde_json::from_value(response.clone()).unwrap();
         assert_eq!(parsed.models.len(), 2);
         for (model, source) in parsed.models.iter().zip(&sources) {
@@ -849,7 +946,7 @@ mod tests {
 
         // Discovery is not an entitlement: never synthesize the 256k alias
         // merely because another Kimi model is granted.
-        let single = codex_models_response(&providers, &sources[..1]);
+        let single = codex_models_response(&providers, &sources[..1], "0.154.0");
         assert_eq!(single["models"].as_array().unwrap().len(), 1);
         assert_eq!(single["models"][0]["slug"], "kimi-k3");
     }
@@ -880,7 +977,11 @@ mod tests {
             None
         );
         assert_eq!(
-            codex_models_response(&providers, &[source("native-only", "openai-codex")])["models"],
+            codex_models_response(
+                &providers,
+                &[source("native-only", "openai-codex")],
+                "0.177.0"
+            )["models"],
             json!([])
         );
 
@@ -898,7 +999,7 @@ mod tests {
             &third_party_bundled_slug["gpt-5.5"]
         ));
         assert_eq!(
-            codex_models_response(&providers, &[source("gpt-5.5", "kimi-oauth")])["models"],
+            codex_models_response(&providers, &[source("gpt-5.5", "kimi-oauth")], "0.177.0")["models"],
             json!([])
         );
         let kimi_info = codex_model_info(
@@ -912,7 +1013,8 @@ mod tests {
         assert_eq!(kimi_info["input_modalities"], json!(["text", "image"]));
         assert_eq!(kimi_info["supports_image_detail_original"], false);
         assert_eq!(
-            codex_models_response(&providers, &[source("kimi-only", "kimi-oauth")])["models"][0]["slug"],
+            codex_models_response(&providers, &[source("kimi-only", "kimi-oauth")], "0.177.0")["models"]
+                [0]["slug"],
             "kimi-only"
         );
 
@@ -941,7 +1043,8 @@ mod tests {
                 &[
                     source("mixed", "openai-codex"),
                     source("mixed", "kimi-oauth"),
-                ]
+                ],
+                "0.177.0"
             )["models"],
             json!([])
         );
@@ -1014,7 +1117,7 @@ mod tests {
                 availability
             ));
             assert_eq!(
-                codex_models_response(&providers, &sources)["models"],
+                codex_models_response(&providers, &sources, "0.177.0")["models"],
                 json!([])
             );
         }

@@ -88,10 +88,10 @@ async fn public_models(state: &AppState, key: &str) -> Value {
     serde_json::from_slice(&body).expect("public models JSON")
 }
 
-async fn codex_models(state: &AppState, key: &str) -> Value {
+async fn codex_models(state: &AppState, key: &str, version: &str) -> Value {
     let response = api::router(state.clone())
         .oneshot(
-            Request::get("/v1/models?client_version=0.154.0")
+            Request::get(format!("/v1/models?client_version={version}"))
                 .header(header::AUTHORIZATION, format!("Bearer {key}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -292,12 +292,41 @@ async fn codex_models_endpoint_isolated_by_key_and_tenant() {
     )
     .await;
 
-    let remote_a = codex_models(&state, key_a_secret).await;
+    for (alias, grants) in [
+        ("team/gpt-6.3-astra", vec![key_a.key_id]),
+        ("hidden/gpt-6.3-astra", vec![]),
+        ("gpt-6.3-astra", vec![key_a.key_id]),
+    ] {
+        catalog_route(
+            &state,
+            "catalog-tenant-a",
+            alias,
+            "gpt-6.3-astra",
+            native_a,
+            grants,
+        )
+        .await;
+    }
+    let remote_a = codex_models(&state, key_a_secret, "0.154.0").await;
     assert_eq!(
         model_ids(&remote_a, "models", "slug"),
         ["kimi-a-owned".to_owned()].into_iter().collect()
     );
-    let remote_b = codex_models(&state, key_b_secret).await;
+    let current = codex_models(&state, key_a_secret, "0.177.0").await;
+    assert_eq!(
+        model_ids(&current, "models", "slug"),
+        ["kimi-a-owned", "team/gpt-6.3-astra"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    );
+    let alias = &current["models"][1];
+    assert_eq!(alias["input_modalities"], json!(["text", "image", "audio"]));
+    assert_eq!(alias["context_window"], 272_000);
+    assert_eq!(alias["multi_agent_version"], "v2");
+    assert_eq!(alias["visibility"], "list");
+    assert_eq!(alias["supported_in_api"], true);
+    let remote_b = codex_models(&state, key_b_secret, "0.177.0").await;
     assert_eq!(
         model_ids(&remote_b, "models", "slug"),
         ["kimi-b-owned".to_owned()].into_iter().collect()
@@ -308,10 +337,17 @@ async fn codex_models_endpoint_isolated_by_key_and_tenant() {
     assert!(ordinary_a.get("models").is_none());
     assert_eq!(
         model_ids(&ordinary_a, "data", "id"),
-        ["gpt-5.5", "kimi-a-owned", "mixed-a-model", "native-a-only",]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        [
+            "gpt-5.5",
+            "kimi-a-owned",
+            "mixed-a-model",
+            "native-a-only",
+            "gpt-6.3-astra",
+            "team/gpt-6.3-astra"
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
     );
 }
 

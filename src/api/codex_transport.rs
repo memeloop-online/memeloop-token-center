@@ -27,9 +27,10 @@ use crate::{
 
 #[path = "codex_transport/audio.rs"]
 mod audio;
-pub(in crate::api) use audio::input_modalities;
 #[path = "codex_transport/bad_request.rs"]
 mod bad_request;
+#[path = "codex_transport/catalog.rs"]
+pub(in crate::api) mod catalog;
 #[path = "codex_transport/chat_digest.rs"]
 mod chat_digest;
 #[path = "codex_transport/chat_request.rs"]

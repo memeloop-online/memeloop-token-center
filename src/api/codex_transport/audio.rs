@@ -1,14 +1,5 @@
 use super::*;
 
-// Match the Codex bundled models catalog. Unknown models are not advertised;
-// the upstream remains authoritative for newly added models and snapshots.
-pub(in crate::api) fn input_modalities(
-    driver: &str,
-    model: &str,
-) -> Option<&'static [&'static str]> {
-    (is_driver(driver) && model == "gpt-6.3-astra").then_some(&["text", "image", "audio"])
-}
-
 // Both public SDKs use nested input_audio; Codex uses an inline audio_url.
 fn inline_part(part: &mut Value) -> Result<(), AppError> {
     let invalid =
