@@ -532,6 +532,13 @@ async fn rotated_staging_cleanup_requires_exact_opt_in_and_keeps_active_twins() 
         .await
         .unwrap();
     assert!(archive.delete_archive_staging_segment(key).await.is_err());
+    assert_eq!(archive.get(&old).await.unwrap(), "former");
+    assert!(
+        archive
+            .put(&old, Bytes::from_static(b"overwrite"))
+            .await
+            .is_err()
+    );
     let rules = |id: &str| {
         serde_json::json!({
             "version":1,"rules":[],"historical_staging_cleanup_identity":id.repeat(64)

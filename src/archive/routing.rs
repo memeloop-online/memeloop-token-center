@@ -105,7 +105,9 @@ impl ArchiveStore {
         &self,
         location: &str,
     ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
-        if let Some((identity, key)) = split(location)? {
+        // Historical SQL pointers can still own typed staging after rotation.
+        // This read route never authorizes writes or retirement.
+        if let Some((identity, key)) = split(location)?.or(split_staging(location)?) {
             return Ok((
                 &self.bound_backend_for_read(identity)?.store,
                 path::archive_path(key)?,
