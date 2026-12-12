@@ -715,6 +715,7 @@ mod tests {
                 &[
                     "keys:write".into(),
                     "requests:read".into(),
+                    "plugins:read".into(),
                     "metrics:read".into(),
                     "upstreams:import:write".into(),
                 ],
@@ -887,6 +888,7 @@ mod tests {
             assert_ne!(new_session.session_epoch, session.session_epoch);
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         }
+        db.create_tenant("route-boundary", None).await.unwrap();
         let limited = state
             .db
             .create_service_token(
@@ -900,14 +902,14 @@ mod tests {
             .await
             .unwrap();
         let limited_subject = "limited-route-boundary";
-        state
-            .db
-            .link_operator_identity(issuer, limited_subject, limited.service_id)
-            .await
-            .unwrap();
-        let limited_identity = state
-            .db
-            .authenticate_operator_identity(issuer, limited_subject)
+        let limited_grant = db
+            .create_operator_human_grant(
+                issuer,
+                crate::db::OperatorGrantSelector::Subject(limited_subject),
+                limited.service_id,
+                &["requests:read".into()],
+                Some("route-boundary"),
+            )
             .await
             .unwrap();
         let limited_session = Session {
@@ -915,12 +917,9 @@ mod tests {
             issuer: issuer.into(),
             subject: limited_subject.into(),
             principal: limited.service_id,
-            generation: limited_identity.credential_generation.unwrap(),
-            link_id: state
-                .db
-                .operator_identity_link_id(issuer, limited_subject)
-                .await
-                .unwrap(),
+            human_grant_id: limited_grant,
+            groups: None,
+            roles: None,
         };
         let limited_token = random().unwrap();
         state
@@ -1135,7 +1134,7 @@ mod tests {
                     "session_epoch": session.session_epoch,
                     "display_name": "interactive and machine boundary fixture",
                     "authorization_scope": "global",
-                    "scopes": ["keys:write", "requests:read", "metrics:read", "upstreams:import:write"],
+                    "scopes": ["keys:write", "requests:read", "plugins:read", "metrics:read", "upstreams:import:write"],
                     "groups": null,
                     "roles": null,
                 })
