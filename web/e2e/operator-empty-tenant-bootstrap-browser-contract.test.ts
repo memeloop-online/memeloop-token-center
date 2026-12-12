@@ -98,10 +98,18 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
         localStorage.setItem('mtc-locale', 'en');
       });
       const calls: string[] = [];
+      const writes: string[] = [];
+      const discovery = ['/internal/v1/plugins', '/internal/v1/tenants'];
+      const assertDiscoveryOnly = () => {
+        assert.deepEqual(writes, [], 'initial discovery must remain read-only');
+        assert.deepEqual([...new Set(calls)].sort(), discovery, 'only session-bound directory reads may overlap tenant discovery');
+      };
       let unavailable = true;
       await page.route('**/internal/v1/**', async route => {
         const path = new URL(route.request().url()).pathname;
         calls.push(path);
+        if (route.request().method() !== 'GET') writes.push(path);
+        if (path === '/internal/v1/plugins') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [] });
         if (path === '/internal/v1/tenants') {
           await gate;
           return unavailable
@@ -110,15 +118,15 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
         }
         return route.fulfill({ json: [] });
       });
-      const discoveryStarted = page.waitForRequest(request => new URL(request.url()).pathname === '/internal/v1/tenants');
+      const discoveryStarted = Promise.all(discovery.map(path => page.waitForRequest(request => new URL(request.url()).pathname === path)));
       await page.goto(`http://127.0.0.1:${address.port}/?view=${view}`);
       await discoveryStarted;
       await page.locator('[id^="operator-panel-"]').waitFor({ state: 'attached' });
-      assert.deepEqual([...new Set(calls)], ['/internal/v1/tenants'], 'StrictMode may repeat discovery, but must never read page resources');
+      assertDiscoveryOnly();
       assert.equal(await page.getByText('No tenants are available to this credential.', { exact: true }).count(), 0, 'loading is not an empty scope');
       release();
       await page.getByRole('alert').filter({ hasText: 'temporarily unavailable' }).waitFor();
-      assert.deepEqual([...new Set(calls)], ['/internal/v1/tenants'], 'StrictMode may repeat discovery, but must never read page resources');
+      assertDiscoveryOnly();
       assert.equal(await page.getByText('No tenants are available to this credential.', { exact: true }).count(), 0, 'failed discovery is not an empty scope');
       unavailable = false;
       await page.getByRole('alert').getByRole('button', { name: 'Retry', exact: true }).click();
