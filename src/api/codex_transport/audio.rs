@@ -17,11 +17,7 @@ fn inline_part(part: &mut Value) -> Result<(), AppError> {
         return Err(invalid());
     }
     let audio = &part["input_audio"];
-    let mime = match audio["format"].as_str() {
-        Some("wav") => "audio/wav",
-        Some("mp3") => "audio/mpeg",
-        _ => return Err(invalid()),
-    };
+    let mime = crate::conversation::input_audio_mime(audio).ok_or_else(invalid)?;
     let data = audio["data"].as_str().ok_or_else(invalid)?;
     // The gateway has admitted the body. Validate encoding without a second
     // decoded recording or an image-specific size limit.
