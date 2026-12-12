@@ -88,6 +88,16 @@ impl Session {
 }
 
 impl Turn {
+    pub(super) fn apply_wire_fields(&self, object: &mut serde_json::Map<String, Value>) {
+        object.insert("type".into(), "response.create".into());
+        if let Some(id) = &self.previous {
+            object.insert("previous_response_id".into(), id.clone().into());
+        }
+        if let Some(generate) = self.generate {
+            object.insert("generate".into(), generate.into());
+        }
+    }
+
     pub(in crate::api) fn allows(&self, account: Uuid, route: Uuid) -> bool {
         self.pin.is_none_or(|pin| pin == (account, route))
     }
@@ -112,7 +122,7 @@ impl Turn {
         route: &ResolvedUpstream,
         transport: Uuid,
         session_id: &str,
-        body: &[u8],
+        body: &bytes::Bytes,
     ) -> Result<reqwest::Response, &'static str> {
         let identity = Identity {
             account: route.account_id,
@@ -139,16 +149,7 @@ impl Turn {
                 upstream::connect(client, request).await?
             }
         };
-        let mut frame: Value =
-            serde_json::from_slice(body).map_err(|_| "invalid_websocket_message")?;
-        frame["type"] = "response.create".into();
-        if let Some(id) = &self.previous {
-            frame["previous_response_id"] = id.clone().into();
-        }
-        if let Some(generate) = self.generate {
-            frame["generate"] = generate.into();
-        }
-        upstream::send(&mut socket, frame.to_string()).await?;
+        upstream::send(&mut socket, body.clone()).await?;
         let turn = self.clone();
         let stream =
             futures_util::stream::try_unfold(Some((socket, identity, turn)), |state| async move {

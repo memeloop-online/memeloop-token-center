@@ -42,6 +42,7 @@ mod codex_output_limits;
 mod codex_protocol_contract;
 mod codex_proxy_groups;
 mod codex_quota;
+mod codex_websocket;
 mod codex_wire_delivery;
 mod codex_workbuddy;
 mod cursor;

@@ -75,9 +75,14 @@ pub(in crate::api) async fn connect(
     .await)
 }
 
-pub(in crate::api) async fn send(socket: &mut Socket, frame: String) -> Result<(), &'static str> {
+pub(in crate::api) async fn send(
+    socket: &mut Socket,
+    frame: bytes::Bytes,
+) -> Result<(), &'static str> {
     socket
-        .send(Message::Text(frame.into()))
+        .send(Message::Text(
+            frame.try_into().map_err(|_| "invalid_websocket_message")?,
+        ))
         .await
         .map_err(|_| "websocket_delivery_unknown")
 }

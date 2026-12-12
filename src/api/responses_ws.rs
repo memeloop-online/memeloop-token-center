@@ -19,6 +19,9 @@ use axum::{
 use futures_util::{SinkExt, StreamExt, stream::SplitSink};
 use serde_json::json;
 pub(super) mod upstream;
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct TestEndpoint(pub(super) String);
 
 tokio::task_local! {
     static TURN: Turn;

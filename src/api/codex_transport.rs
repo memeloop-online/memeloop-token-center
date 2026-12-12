@@ -459,6 +459,9 @@ pub(super) fn prepare_request_with_id(
     for field in UNSUPPORTED_FIELDS {
         object.remove(*field);
     }
+    if let Some(turn) = crate::api::responses_ws::current() {
+        turn.apply_wire_fields(object);
+    }
     normalize_include(object)?;
     let session_id = normalize_prompt_cache_key(object, request_id)?;
     normalize_string_input(object);

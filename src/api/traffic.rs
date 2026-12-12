@@ -142,6 +142,7 @@ pub(super) async fn proxy_openai_alpha_search(
 
 pub(super) async fn negotiate_openai_responses_websocket(
     State(state): State<AppState>,
+    #[cfg(test)] endpoint: Option<axum::Extension<super::responses_ws::TestEndpoint>>,
     headers: HeaderMap,
     upgrade: Result<
         axum::extract::WebSocketUpgrade,
@@ -153,7 +154,15 @@ pub(super) async fn negotiate_openai_responses_websocket(
         return upgrade
             .max_message_size(limit)
             .max_frame_size(limit)
-            .on_upgrade(move |socket| super::responses_ws::serve(socket, state, headers));
+            .on_upgrade(move |socket| async move {
+                let serve = super::responses_ws::serve(socket, state, headers);
+                #[cfg(test)]
+                if let Some(axum::Extension(endpoint)) = endpoint {
+                    return super::proxy::codex_transport::with_test_endpoint(endpoint.0, serve)
+                        .await;
+                }
+                serve.await
+            });
     }
     let mut response = (
         StatusCode::UPGRADE_REQUIRED,
