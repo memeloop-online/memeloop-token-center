@@ -407,7 +407,12 @@ jobs:
           grep -F '2 passed; 0 failed' /tmp/staging-db.log
           cargo test --locked --lib archive::routing_tests 2>&1 | tee /tmp/staging-routing.log
           case "${{ inputs.contract }}" in
-            historical-retirement) grep -F '9 passed; 0 failed; 1 ignored' /tmp/staging-routing.log ;;
+            historical-retirement)
+              grep -F 'test archive::routing_tests::staging_identity_and_typed_segments_are_fail_closed ... ok' /tmp/staging-routing.log
+              grep -F 'test archive::routing_tests::typed_staging_keeps_durable_backend_through_writer_promotion_and_cleanup ... ok' /tmp/staging-routing.log
+              grep -F 'test archive::routing_tests::reaper_keeps_rotated_staging_while_request_points_to_it ... ok' /tmp/staging-routing.log
+              grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed;' /tmp/staging-routing.log
+              ;;
             staging-155) grep -F '6 passed; 0 failed' /tmp/staging-routing.log ;;
           esac
           cargo test --locked --lib training_cas_real_s3_configuration_and_reader -- --ignored 2>&1 | tee /tmp/staging-rustfs.log
@@ -424,9 +429,12 @@ jobs:
           MTC_RUSTFS_TEST_ACCESS_KEY: rustfs-test-fixture
           MTC_RUSTFS_TEST_SECRET_KEY: synthetic-test-only-secret-707
         run: |
+          set -o pipefail
           test -n "$SOURCE_REVISION"
           curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE historical_retirement_acceptance'
-          timeout 240s cargo test --locked --lib historical_retirement_waits_for_current_history_on_real_services -- --ignored --nocapture
+          timeout 240s cargo test --locked --lib historical_retirement_waits_for_current_history_on_real_services -- --ignored --nocapture 2>&1 | tee /tmp/historical-retirement.log
+          grep -F 'test db::requests::conversations::archive_readiness_tests::historical_retirement_waits_for_current_history_on_real_services ... ok' /tmp/historical-retirement.log
+          grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed;' /tmp/historical-retirement.log
   next-release-contract:
     if: inputs.contract == 'next-release'
     runs-on: ubuntu-24.04
