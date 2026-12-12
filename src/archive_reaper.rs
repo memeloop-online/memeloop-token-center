@@ -222,9 +222,12 @@ impl ArchiveReaper {
                             }
                         }
                         result = self.reap_once() => {
-                            if result.is_err() {
-                                // Do not log database URLs or dynamic object-store errors.
-                                tracing::error!(error_code = "reaper_pass_failed", "archive staging reaper pass failed");
+                            match result {
+                                Ok(pass) if pass.claimed == ARCHIVE_REAPER_CLAIM_BATCH as u64 && pass.cleaned > 0 => {
+                                    interval.reset_immediately();
+                                }
+                                Ok(_) => {}
+                                Err(_) => tracing::error!(error_code = "reaper_pass_failed", "archive staging reaper pass failed"),
                             }
                         }
                     }
