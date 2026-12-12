@@ -4,6 +4,7 @@ use std::{
     future::Future,
     io,
     net::IpAddr,
+    num::NonZeroUsize,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -22,10 +23,6 @@ use tokio::{
 };
 
 const MAX_CONNECTIONS: usize = 2_048;
-// Behind the cluster ingress, many independent clients share one socket peer.
-// Credential policy and ingress protections remain authoritative; this limit
-// is only a final per-process connection safety bound.
-const MAX_CONNECTIONS_PER_IP: usize = 512;
 const MAX_HTTP1_HEADERS: usize = 64;
 const MAX_HTTP1_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_HTTP2_CONCURRENT_STREAMS: u32 = 256;
@@ -42,7 +39,7 @@ pub(crate) struct RejectedUpload;
 #[derive(Clone, Copy)]
 pub struct ServerLimits {
     max_connections: usize,
-    max_connections_per_ip: usize,
+    max_connections_per_ip: Option<NonZeroUsize>,
     max_http1_headers: usize,
     max_http1_buffer_bytes: usize,
     max_http2_concurrent_streams: u32,
@@ -54,7 +51,7 @@ impl Default for ServerLimits {
     fn default() -> Self {
         Self {
             max_connections: MAX_CONNECTIONS,
-            max_connections_per_ip: MAX_CONNECTIONS_PER_IP,
+            max_connections_per_ip: None,
             max_http1_headers: MAX_HTTP1_HEADERS,
             max_http1_buffer_bytes: MAX_HTTP1_BUFFER_BYTES,
             max_http2_concurrent_streams: MAX_HTTP2_CONCURRENT_STREAMS,
@@ -70,31 +67,31 @@ impl ServerLimits {
         Ok(Self {
             max_connections: connection_limit_from_env(
                 "MTC_MAX_TCP_CONNECTIONS",
-                defaults.max_connections,
                 Semaphore::MAX_PERMITS,
-            )?,
+            )?
+            .unwrap_or(defaults.max_connections),
             max_connections_per_ip: connection_limit_from_env(
                 "MTC_MAX_TCP_CONNECTIONS_PER_IP",
-                defaults.max_connections_per_ip,
                 Semaphore::MAX_PERMITS,
-            )?,
+            )?
+            .and_then(NonZeroUsize::new),
             max_http2_concurrent_streams: connection_limit_from_env(
                 "MTC_MAX_HTTP2_CONCURRENT_STREAMS",
-                defaults.max_http2_concurrent_streams,
                 u32::MAX,
-            )?,
+            )?
+            .unwrap_or(defaults.max_http2_concurrent_streams),
             ..defaults
         })
     }
 }
 
-fn connection_limit_from_env<T>(name: &'static str, default: T, max: T) -> io::Result<T>
+fn connection_limit_from_env<T>(name: &'static str, max: T) -> io::Result<Option<T>>
 where
     T: std::str::FromStr + From<u8> + PartialOrd + std::fmt::Display,
 {
     match env::var(name) {
-        Err(env::VarError::NotPresent) => Ok(default),
-        value => parse_connection_limit(name, value.as_deref().ok(), max),
+        Err(env::VarError::NotPresent) => Ok(None),
+        value => parse_connection_limit(name, value.as_deref().ok(), max).map(Some),
     }
 }
 
@@ -116,14 +113,12 @@ where
 struct PeerConnectionGuard {
     peer: IpAddr,
     peers: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    _global: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl PeerConnectionGuard {
     fn try_new(
         peer: IpAddr,
         peers: Arc<Mutex<HashMap<IpAddr, usize>>>,
-        global: tokio::sync::OwnedSemaphorePermit,
         per_ip_limit: usize,
     ) -> Option<Self> {
         {
@@ -136,11 +131,7 @@ impl PeerConnectionGuard {
             }
             *count += 1;
         }
-        Some(Self {
-            peer,
-            peers,
-            _global: global,
-        })
+        Some(Self { peer, peers })
     }
 }
 
@@ -194,7 +185,13 @@ where
     F: Future<Output = ()>,
 {
     let permits = Arc::new(Semaphore::new(limits.max_connections));
-    let peers = Arc::new(Mutex::new(HashMap::new()));
+    // An ingress can present many clients as a single TCP peer. Track peers
+    // only when an explicit cap is stricter than the global connection cap.
+    let peer_limit = limits
+        .max_connections_per_ip
+        .map(NonZeroUsize::get)
+        .filter(|&limit| limit < limits.max_connections)
+        .map(|limit| (limit, Arc::new(Mutex::new(HashMap::new()))));
     let (shutdown_sender, _) = watch::channel(false);
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
@@ -219,14 +216,14 @@ where
                     accepted = listener.accept() => accepted,
                 };
                 let (stream, peer) = accepted?;
-                let Some(guard) = PeerConnectionGuard::try_new(
-                    peer.ip(),
-                    peers.clone(),
-                    permit,
-                    limits.max_connections_per_ip,
-                ) else {
-                    drop(stream);
-                    continue;
+                let guard = if let Some((limit, peers)) = &peer_limit {
+                    let Some(guard) = PeerConnectionGuard::try_new(peer.ip(), peers.clone(), *limit)
+                    else {
+                        continue;
+                    };
+                    Some(guard)
+                } else {
+                    None
                 };
                 let (stream, rejection) = rejected_upload::RejectionIo::new(stream);
                 let service = TowerToHyperService::new(app.clone());
@@ -267,6 +264,7 @@ where
                         }
                     };
                     drop(guard);
+                    drop(permit);
                     if result.is_err() {
                         tracing::debug!(error_code = "connection_protocol_error", "HTTP connection closed");
                     }
@@ -502,6 +500,145 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn shared_tcp_peer_serves_http1_connections_and_http2_streams() {
+        const HTTP1_CONNECTIONS: usize = 1_024;
+        const HTTP2_CONNECTIONS: usize = 4;
+        const STREAMS_PER_CONNECTION: usize = 192;
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+            let release = Arc::new(Semaphore::new(0));
+            let handler_release = release.clone();
+            let app = Router::new().route(
+                "/{id}",
+                get(move |axum::extract::Path(id): axum::extract::Path<usize>| {
+                    let entered = entered.clone();
+                    let release = handler_release.clone();
+                    async move {
+                        entered.send(id).unwrap();
+                        release.acquire().await.unwrap().forget();
+                        ([("x-request-id", id.to_string())], shared_peer_response(id))
+                    }
+                }),
+            );
+            let (shutdown, shutdown_received) = oneshot::channel();
+            let server = tokio::spawn(serve(listener, app, async move {
+                shutdown_received.await.unwrap();
+            }));
+
+            let mut clients = JoinSet::new();
+            for id in 0..HTTP1_CONNECTIONS {
+                let mut socket = TcpStream::connect(address).await.unwrap();
+                let request =
+                    format!("GET /{id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                socket.write_all(request.as_bytes()).await.unwrap();
+                clients.spawn(async move {
+                    let mut response = Vec::new();
+                    socket.read_to_end(&mut response).await.unwrap();
+                    let response = std::str::from_utf8(&response).unwrap();
+                    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+                    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+                    let id_header = format!("x-request-id: {id}");
+                    assert!(
+                        headers
+                            .lines()
+                            .any(|line| line.eq_ignore_ascii_case(&id_header))
+                    );
+                    assert_eq!(body, shared_peer_response(id));
+                });
+            }
+            release_arrived_requests(&mut arrivals, &release, 0..HTTP1_CONNECTIONS).await;
+            while let Some(result) = clients.join_next().await {
+                result.unwrap();
+            }
+
+            for index in 0..HTTP2_CONNECTIONS {
+                let socket = TcpStream::connect(address).await.unwrap();
+                clients.spawn(async move {
+                    let (mut sender, connection) = h2::client::Builder::new()
+                        .handshake::<_, axum::body::Bytes>(socket)
+                        .await
+                        .unwrap();
+                    let driver = tokio::spawn(connection);
+                    let first = HTTP1_CONNECTIONS + index * STREAMS_PER_CONNECTION;
+                    let mut responses = Vec::with_capacity(STREAMS_PER_CONNECTION);
+                    for id in first..first + STREAMS_PER_CONNECTION {
+                        sender = sender.ready().await.unwrap();
+                        let request = http::Request::builder()
+                            .uri(format!("http://{address}/{id}"))
+                            .body(())
+                            .unwrap();
+                        let (response, _) = sender.send_request(request, true).unwrap();
+                        responses.push(async move {
+                            let mut response = response.await.unwrap();
+                            assert_eq!(response.status(), http::StatusCode::OK);
+                            assert_eq!(
+                                response.headers()["x-request-id"].to_str().unwrap(),
+                                id.to_string()
+                            );
+                            let mut body = Vec::new();
+                            while let Some(chunk) = response.body_mut().data().await {
+                                let chunk = chunk.unwrap();
+                                response
+                                    .body_mut()
+                                    .flow_control()
+                                    .release_capacity(chunk.len())
+                                    .unwrap();
+                                body.extend_from_slice(&chunk);
+                            }
+                            assert_eq!(body, shared_peer_response(id).into_bytes());
+                        });
+                    }
+                    futures_util::future::join_all(responses).await;
+                    driver.abort();
+                });
+            }
+            release_arrived_requests(
+                &mut arrivals,
+                &release,
+                HTTP1_CONNECTIONS..HTTP1_CONNECTIONS + HTTP2_CONNECTIONS * STREAMS_PER_CONNECTION,
+            )
+            .await;
+            while let Some(result) = clients.join_next().await {
+                result.unwrap();
+            }
+            assert!(
+                arrivals.try_recv().is_err(),
+                "unexpected extra handler call"
+            );
+            shutdown.send(()).unwrap();
+            server.await.unwrap().unwrap();
+        })
+        .await
+        .expect("all requests must enter the handler before their batch is released");
+    }
+
+    fn shared_peer_response(id: usize) -> String {
+        // A single burst of tiny DATA frames can exhaust the h2 client's budget
+        // for unread frames before the client tasks are polled.
+        format!("request-{id} {:0>512}", "")
+    }
+
+    async fn release_arrived_requests(
+        arrivals: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,
+        release: &Semaphore,
+        ids: std::ops::Range<usize>,
+    ) {
+        let mut seen = vec![false; ids.len()];
+        for _ in ids.clone() {
+            let id = arrivals.recv().await.unwrap();
+            assert!(ids.contains(&id), "unexpected request {id}");
+            assert!(
+                !std::mem::replace(&mut seen[id - ids.start], true),
+                "duplicate request {id}"
+            );
+        }
+        release.add_permits(seen.len());
+    }
+
     #[test]
     fn connection_limits_reject_invalid_values() {
         let name = "MTC_MAX_HTTP2_CONCURRENT_STREAMS";
@@ -528,37 +665,15 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn per_ip_connection_limit_releases_on_drop() {
+    #[test]
+    fn per_ip_connection_limit_releases_on_drop() {
         let peers = Arc::new(Mutex::new(HashMap::new()));
-        let permits = Arc::new(Semaphore::new(3));
         let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let first = PeerConnectionGuard::try_new(
-            peer,
-            peers.clone(),
-            permits.clone().acquire_owned().await.unwrap(),
-            1,
-        )
-        .unwrap();
-        for _ in 0..2 {
-            assert!(
-                PeerConnectionGuard::try_new(
-                    peer,
-                    peers.clone(),
-                    permits.clone().acquire_owned().await.unwrap(),
-                    1,
-                )
-                .is_none()
-            );
-            assert_eq!(peers.lock().unwrap().get(&peer), Some(&1));
-            assert_eq!(permits.available_permits(), 2);
-        }
+        let first = PeerConnectionGuard::try_new(peer, peers.clone(), 1).unwrap();
+        assert!(PeerConnectionGuard::try_new(peer, peers.clone(), 1).is_none());
+        assert_eq!(peers.lock().unwrap().get(&peer), Some(&1));
         drop(first);
         assert!(peers.lock().unwrap().is_empty());
-        assert_eq!(permits.available_permits(), 3);
-        assert!(
-            PeerConnectionGuard::try_new(peer, peers, permits.acquire_owned().await.unwrap(), 1,)
-                .is_some()
-        );
+        assert!(PeerConnectionGuard::try_new(peer, peers, 1).is_some());
     }
 }

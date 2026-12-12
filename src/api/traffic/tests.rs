@@ -41,9 +41,8 @@ async fn fixture_with_normalize_log(
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    let mut source =
-        include_str!("../../../.plugin-examples/examples/plugins/policy-rewrite/plugin.wat")
-            .replace("(memory $memory 1)", "(memory $memory 512)");
+    let mut source = include_str!("../../../tests/fixtures/host-policy-abi.wat")
+        .replace("(memory $memory 1)", "(memory $memory 512)");
     if let Some(body) = post_auth {
         let (prefix, remaining) = source.split_once(";; BEGIN POST-AUTH BODY").unwrap();
         let (_, suffix) = remaining.split_once(";; END POST-AUTH BODY").unwrap();
@@ -130,6 +129,7 @@ async fn occupied_budget_keeps_large_real_policy_allow_deny_and_rewrite_semantic
                 let owner = Arc::downgrade(&memory);
                 let content = "x".repeat(24 * 1024 * 1024);
                 let result = apply_traffic_plugin(
+                    state.plugins.clone(),
                     &state,
                     &key,
                     "openai",

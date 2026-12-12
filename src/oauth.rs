@@ -11,8 +11,10 @@ mod cursor;
 pub mod kimi_device;
 pub(crate) use cursor::{credential_from_cursor_auth_store, cursor_login_application_revision};
 mod endpoint;
+mod form_refresh;
 mod refresh_diagnostics;
 mod refresh_exchange;
+pub mod refresh_recipe;
 pub(crate) use refresh_diagnostics::{
     OAuthRefreshDiagnostic, OAuthRefreshMetadata, OAuthRefreshOutcome, OAuthRefreshStatus,
 };
@@ -22,7 +24,10 @@ pub use refresh_diagnostics::{
 };
 pub(crate) mod managed;
 
-pub(crate) use adapter::{refresh_managed_oauth_credential, resolve_managed_oauth_refresh_adapter};
+pub(crate) use adapter::{
+    refresh_managed_oauth_credential, resolve_bound_refresh_for_credential,
+    resolve_managed_oauth_refresh_adapter,
+};
 pub use cursor::{
     CursorOAuthEndpoints, CursorPollAuthority, CursorPollResult, DEFAULT_CURSOR_LOGIN_URL,
     DEFAULT_CURSOR_POLL_URL, DEFAULT_CURSOR_REFRESH_URL, OAuthLoginStart,
@@ -607,7 +612,10 @@ mod tests {
             managed::codex::TOKEN_ENDPOINT,
         )
         .unwrap();
-        assert_eq!(adapter.backend(), &ManagedOAuthAdapterBackend::Codex);
+        assert!(matches!(
+            adapter.backend(),
+            ManagedOAuthAdapterBackend::Codex
+        ));
 
         let stored_secret_url = "https://stored-lifecycle-secret.invalid/token";
         let error =

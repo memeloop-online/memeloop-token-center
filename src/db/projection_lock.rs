@@ -2,6 +2,11 @@ use sqlx::{Any, Transaction};
 
 use crate::error::AppError;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static REQUEST_STATS_WRITER_QUERIES_FOR_TEST: std::cell::Cell<usize>;
+}
+
 async fn lock_projection_source_table_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     statement: &'static str,
@@ -49,6 +54,8 @@ pub(crate) async fn lock_request_stats_projection_writer_in_transaction(
         sqlx::query(REQUEST_STATS_PROJECTION_WRITER_LOCK_SQL)
             .execute(&mut **transaction)
             .await?;
+        #[cfg(test)]
+        let _ = REQUEST_STATS_WRITER_QUERIES_FOR_TEST.try_with(|count| count.set(count.get() + 1));
     }
     Ok(())
 }

@@ -58,14 +58,16 @@ pub(crate) struct ProxyLifecycleActivity {
 }
 
 impl ProxyLifecycleActivity {
-    pub(crate) async fn acquire_owner(
+    pub(crate) fn track_admitted_owner(
         &mut self,
         database: Database,
         identity: crate::db::ProxyRequestOwner,
+        started: tokio::time::Instant,
         lost: tokio::sync::watch::Sender<bool>,
-    ) -> Result<(), AppError> {
-        self.owner = Some(owner::RequestOwnerLease::acquire(database, identity, lost).await?);
-        Ok(())
+    ) {
+        self.owner = Some(owner::RequestOwnerLease::from_admission(
+            database, identity, started, lost,
+        ));
     }
 }
 

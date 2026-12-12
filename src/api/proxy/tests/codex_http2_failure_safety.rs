@@ -1,5 +1,4 @@
 use super::*;
-use futures_util::StreamExt as _;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

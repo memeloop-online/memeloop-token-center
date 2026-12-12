@@ -13,6 +13,7 @@ use wiremock::{
 use super::*;
 use crate::config::{ArchiveBackend, Config};
 
+mod metered_cursor;
 mod optional_limits;
 mod request_event_stream;
 

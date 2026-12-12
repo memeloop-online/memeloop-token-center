@@ -5,17 +5,24 @@ use uuid::Uuid;
 
 #[tokio::test]
 async fn synthetic_scoped_response_route_preserves_binding_and_revert_reads() {
-    let mut archive = ArchiveStore::training_memory_for_test();
-    archive.training_cas_writes = false;
-    archive.training_staging_writes = false;
+    let mut archive = ArchiveStore::bound_object_memory_for_test();
+    archive.set_write_defaults_for_test(Some(false), None);
+    archive.set_write_defaults_for_test(None, Some(false));
     let tenant = Uuid::now_v7();
     let a_key = Uuid::now_v7();
     let a = trusted_scope(tenant, a_key);
     let b = trusted_scope(tenant, Uuid::now_v7());
-    let identity = archive.training.as_ref().unwrap().identity.clone();
+    let identity = archive.bound_objects.as_ref().unwrap().identity.clone();
     let input = serde_json::json!({"version":1,"rules":[{"tenant":tenant,"key":a_key,"purpose":"response","backend_identity":identity}]}).to_string();
-    let rules = routing::ArchiveWriteRules::parse(Some(&input), Some(&identity)).unwrap();
-    let empty = routing::ArchiveWriteRules::parse(None, Some(&identity)).unwrap();
+    let rules = Arc::new(routing::ArchiveWriteRules::parse(Some(&input), Some(&identity)).unwrap());
+    let empty = Arc::new(routing::ArchiveWriteRules::parse(None, Some(&identity)).unwrap());
+    let wrong_default = serde_json::json!({
+        "version": 1, "rules": [], "defaults": { "staging_backend_identity": "b".repeat(64) }
+    });
+    assert!(
+        routing::ArchiveWriteRules::parse(Some(&wrong_default.to_string()), Some(&identity))
+            .is_err()
+    );
     let old_primary = archive
         .new_response_staging_key(Uuid::now_v7(), Some(a))
         .unwrap();
@@ -93,7 +100,7 @@ async fn synthetic_scoped_response_route_preserves_binding_and_revert_reads() {
         let opposite = if qualified {
             &archive.inner
         } else {
-            &archive.training.as_ref().unwrap().store
+            &archive.bound_objects.as_ref().unwrap().store
         };
         assert!(matches!(
             opposite.head(&physical).await,

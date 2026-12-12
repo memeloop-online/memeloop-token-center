@@ -132,7 +132,7 @@ impl QuietUpstream {
 }
 
 async fn fixture(label: &str, pool_idle_timeout_ms: Option<u64>) -> CodexRouteFixture {
-    let fixture = codex_route_fixture(label).await;
+    let fixture = Box::pin(codex_route_fixture(label)).await;
     if let Some(timeout) = pool_idle_timeout_ms {
         fixture.state.db.http_clients.publish(
             serde_json::from_value(json!({
@@ -160,12 +160,12 @@ async fn start_post(
     fixture: &CodexRouteFixture,
     upstream: &mut QuietUpstream,
 ) -> (Body, AcceptedPost) {
-    let response = send_codex_route_to_endpoint(
+    let response = Box::pin(send_codex_route_to_endpoint(
         fixture,
         upstream.endpoint.clone(),
         "/v1/responses",
         json!({"model": fixture.model, "input": "controlled HTTP/2 silence", "stream": true}),
-    )
+    ))
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let accepted = upstream.accepted.recv().await.unwrap();
@@ -287,7 +287,10 @@ async fn complete_post(fixture: &CodexRouteFixture, upstream: &mut QuietUpstream
     (post.connection_id, post.stream_id)
 }
 
-async fn same_http2_client_observes_pool_idle_setting(pool_idle_timeout_ms: Option<u64>) {
+async fn same_http2_client_observes_pool_idle_setting(
+    pool_idle_timeout_ms: Option<u64>,
+    expiry_boundary: Duration,
+) {
     tokio::time::timeout(Duration::from_secs(130), async {
         let fixture = fixture("h2-pool-real-idle", pool_idle_timeout_ms).await;
         let mut upstream = QuietUpstream::start().await;
@@ -305,8 +308,8 @@ async fn same_http2_client_observes_pool_idle_setting(pool_idle_timeout_ms: Opti
         assert_eq!(upstream.connections.load(Ordering::SeqCst), 1);
         assert_settled(&fixture, 2).await;
         let long_idle = Instant::now();
-        tokio::time::sleep(Duration::from_secs(95)).await;
-        assert!(long_idle.elapsed() > Duration::from_secs(90));
+        tokio::time::sleep(expiry_boundary + Duration::from_secs(5)).await;
+        assert!(long_idle.elapsed() > expiry_boundary);
         let idle_seconds = long_idle.elapsed().as_secs_f64();
         let third = complete_post(&fixture, &mut upstream).await;
         let expected_connections = if pool_idle_timeout_ms.is_some() {
@@ -318,30 +321,53 @@ async fn same_http2_client_observes_pool_idle_setting(pool_idle_timeout_ms: Opti
         } else {
             assert_eq!(
                 second.0, third.0,
-                "unlimited default must survive the old 90-second expiry"
+                "unlimited default must survive the comparison expiry"
             );
             assert!(third.1 > second.1, "reuse must open a new HTTP/2 stream");
             1
         };
         upstream.finish(3, expected_connections).await;
         assert_settled(&fixture, 3).await;
-        record_evidence(json!({
-            "case": "same_client_observes_configured_pool_idle",
-            "pool_idle_timeout_ms": pool_idle_timeout_ms,
-            "idle_wall_seconds": idle_seconds,
-            "connection_stream_ids": [first, second, third],
-            "posts": 3, "connections": expected_connections, "terminals": 3, "settlements": 3
-        }));
+        if expiry_boundary == Duration::from_secs(90) {
+            record_evidence(json!({
+                "case": "same_client_observes_configured_pool_idle",
+                "pool_idle_timeout_ms": pool_idle_timeout_ms,
+                "idle_wall_seconds": idle_seconds,
+                "connection_stream_ids": [first, second, third],
+                "posts": 3, "connections": expected_connections, "terminals": 3, "settlements": 3
+            }));
+        }
     })
     .await
     .expect("real idle-pool acceptance must finish within 130 seconds");
 }
 
 #[tokio::test]
-async fn real_http2_long_silence_and_idle_pool_acceptance() {
+async fn real_http2_short_idle_pool_reuses_and_expires_connections() {
+    let boundary = Duration::from_secs(10);
     tokio::join!(
-        created_then_310_seconds_of_real_http2_silence_keeps_progress_and_settles_once(),
-        same_http2_client_observes_pool_idle_setting(None),
-        same_http2_client_observes_pool_idle_setting(Some(90_000)),
+        Box::pin(same_http2_client_observes_pool_idle_setting(None, boundary)),
+        Box::pin(same_http2_client_observes_pool_idle_setting(
+            Some(10_000),
+            boundary
+        )),
+    );
+}
+
+#[tokio::test]
+async fn real_http2_long_silence_and_idle_pool_acceptance() {
+    // Each branch owns a complete gateway fixture and request future. Keep
+    // those independent acceptance phases out of the join's inline frame;
+    // all three still run concurrently on the unchanged default Tokio stack.
+    tokio::join!(
+        Box::pin(created_then_310_seconds_of_real_http2_silence_keeps_progress_and_settles_once()),
+        Box::pin(same_http2_client_observes_pool_idle_setting(
+            None,
+            Duration::from_secs(90)
+        )),
+        Box::pin(same_http2_client_observes_pool_idle_setting(
+            Some(90_000),
+            Duration::from_secs(90)
+        )),
     );
 }

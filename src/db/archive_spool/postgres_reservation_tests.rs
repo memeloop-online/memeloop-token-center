@@ -1,4 +1,4 @@
-use super::*;
+use super::{postgres_load_tests::seed_spool_request, *};
 
 #[tokio::test]
 async fn postgres_concurrent_streams_progress_while_buffered_capture_transaction_is_open() {
@@ -43,6 +43,7 @@ async fn postgres_concurrent_streams_progress_while_buffered_capture_transaction
     // Keep the buffered transaction open, representing compression/account or
     // session contention. 32 streams use a five-connection pool; none requires
     // releasing this transaction, and each commits eight independent appends.
+    let fixture_request_id = fixture.id.request_id;
     let mut streams = tokio::task::JoinSet::new();
     for _ in 0..32 {
         let db = fixture.db.clone();
@@ -51,15 +52,7 @@ async fn postgres_concurrent_streams_progress_while_buffered_capture_transaction
             ..fixture.id
         };
         streams.spawn(async move {
-            sqlx::query(
-                "INSERT INTO request_records (id, tenant_id, reservation_id) VALUES ($1, $2, $3)",
-            )
-            .bind(identity.request_id.to_string())
-            .bind(identity.tenant_id.to_string())
-            .bind(identity.reservation_id.to_string())
-            .execute(&db.pool)
-            .await
-            .unwrap();
+            seed_spool_request(&db.pool, fixture_request_id, identity).await;
             assert!(db.begin_response_archive_spool(identity).await.unwrap());
             for seq in 0..8 {
                 assert!(

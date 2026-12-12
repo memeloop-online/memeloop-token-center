@@ -12,7 +12,7 @@ use tokio::{
 
 // A poll permit covers one check only and is released before the recheck sleep.
 static POLLERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(4)));
-const RECHECK: Duration = Duration::from_millis(250);
+pub(super) const RECHECK: Duration = Duration::from_millis(250);
 
 #[cfg(test)]
 pub(in crate::api::proxy) fn test_checkpoint(account: Uuid) -> Arc<tokio::sync::Notify> {

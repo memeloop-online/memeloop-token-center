@@ -1,6 +1,6 @@
 mod framer;
 mod responses;
-mod unique_json;
+use crate::gateway_body::unique_json;
 
 pub(super) use framer::{
     BoundedSseEvent, BoundedSseFramer, SAFE_SSE_HEARTBEAT_COMMENT, SseEventMetadataPolicy,

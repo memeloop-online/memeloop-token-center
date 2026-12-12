@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
+import { operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
 
 // Exercise the real Operator and lazy pages; only the HTTP boundary is mocked.
 // Real empty-database acceptance remains a separate deployment check.
@@ -21,7 +22,6 @@ test('confirmed empty tenant scope allows global plugin management and first ten
     const page = await browser.newPage();
     await page.addInitScript(() => {
       localStorage.setItem('mtc-locale', 'en');
-      localStorage.setItem('mtc.operator.service-credential.v1', 'bootstrap-test');
     });
     const calls: string[] = [];
     const tenants: { external_id: string; status: string }[] = [];
@@ -29,7 +29,7 @@ test('confirmed empty tenant scope allows global plugin management and first ten
       const url = new URL(route.request().url());
       const method = route.request().method();
       calls.push(`${method} ${url.pathname}${url.search}`);
-      if (url.pathname === '/internal/v1/tenants') return route.fulfill({ json: tenants });
+      if (url.pathname === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: tenants });
       if (url.pathname === '/internal/v1/tenant-management') {
         if (method === 'POST') {
           const tenant = { external_id: route.request().postDataJSON().external_id, status: 'active' };
@@ -46,7 +46,7 @@ test('confirmed empty tenant scope allows global plugin management and first ten
       if (url.pathname === '/internal/v1/plugins/first/configuration') return route.fulfill({ json: { source: 'tenant', scope_version: 1, value: {} } });
       return route.fulfill({ status: 500, json: { error: 'Unexpected tenant resource request' } });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/operator?view=plugins`);
+    await page.goto(`http://127.0.0.1:${address.port}/?view=plugins`);
     await page.getByRole('button', { name: 'Install plugin', exact: true }).click();
     assert.equal(await page.getByRole('heading', { name: 'Plugin settings', exact: true }).count(), 0);
     await page.getByRole('button', { name: 'Download network', exact: true }).click();
@@ -65,8 +65,9 @@ test('confirmed empty tenant scope allows global plugin management and first ten
     await page.getByLabel('Tenant ID', { exact: true }).fill('first-tenant');
     await page.getByRole('button', { name: 'Add tenant', exact: true }).click();
     await page.waitForFunction(() => localStorage.getItem('mtc.operator.tenant.v1') === 'first-tenant');
+    assert.equal(calls.filter(call => call === 'POST /internal/v1/tenant-management').length, 1, 'the first tenant is submitted once');
     // Reload through a real application route after discovery selects the new tenant.
-    await page.goto(`http://127.0.0.1:${address.port}/operator?view=plugins`);
+    await page.goto(`http://127.0.0.1:${address.port}/?view=plugins`);
     const configurationRead = page.waitForResponse(response => new URL(response.url()).pathname === '/internal/v1/plugins/first/configuration');
     await page.getByRole('button', { name: 'View and edit configuration', exact: true }).click();
     await configurationRead;
@@ -95,7 +96,6 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
       const page = await browser.newPage();
       await page.addInitScript(() => {
         localStorage.setItem('mtc-locale', 'en');
-        localStorage.setItem('mtc.operator.service-credential.v1', 'bootstrap-test');
       });
       const calls: string[] = [];
       let unavailable = true;
@@ -106,14 +106,14 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
           await gate;
           return unavailable
             ? route.fulfill({ status: 503, json: { error: 'Discovery unavailable' } })
-            : route.fulfill({ json: [] });
+            : route.fulfill({ headers: operatorFixtureSessionHeaders, json: [] });
         }
         return route.fulfill({ json: [] });
       });
       const discoveryStarted = page.waitForRequest(request => new URL(request.url()).pathname === '/internal/v1/tenants');
-      await page.goto(`http://127.0.0.1:${address.port}/operator?view=${view}`);
+      await page.goto(`http://127.0.0.1:${address.port}/?view=${view}`);
       await discoveryStarted;
-      await page.locator('[id^="operator-panel-"]').waitFor();
+      await page.locator('[id^="operator-panel-"]').waitFor({ state: 'attached' });
       assert.deepEqual([...new Set(calls)], ['/internal/v1/tenants'], 'StrictMode may repeat discovery, but must never read page resources');
       assert.equal(await page.getByText('No tenants are available to this credential.', { exact: true }).count(), 0, 'loading is not an empty scope');
       release();

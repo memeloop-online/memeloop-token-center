@@ -12,6 +12,11 @@ use crate::provider::{
 
 use super::types::{GrantedModelCapabilitySource, RouteSelectionOptions};
 
+struct SnapshotPolicy {
+    recovery_probe: bool,
+    allow_empty_fallback: bool,
+}
+
 impl Database {
     /// Reloads one coherent account/config/credential snapshot immediately
     /// before an outbound attempt. The expected revision and generation bind
@@ -224,8 +229,10 @@ impl Database {
             public_model,
             protocol,
             selection,
-            recovery_probe,
-            true,
+            SnapshotPolicy {
+                recovery_probe,
+                allow_empty_fallback: true,
+            },
         )
         .await
     }
@@ -246,8 +253,10 @@ impl Database {
             public_model,
             protocol,
             selection,
-            false,
-            false,
+            SnapshotPolicy {
+                recovery_probe: false,
+                allow_empty_fallback: false,
+            },
         )
         .await
     }
@@ -259,8 +268,10 @@ impl Database {
         public_model: &str,
         protocol: &str,
         selection: RouteSelectionOptions,
-        recovery_probe: bool,
-        allow_empty_fallback: bool,
+        SnapshotPolicy {
+            recovery_probe,
+            allow_empty_fallback,
+        }: SnapshotPolicy,
     ) -> Result<Vec<AuthorizedUpstreamCandidate>, AppError> {
         let RouteSelectionOptions {
             request_endpoint,

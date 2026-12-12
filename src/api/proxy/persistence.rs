@@ -1,5 +1,6 @@
 mod workspace_observation;
 use super::*;
+use crate::{archive_staging::ArchiveStagingKey, gateway_body::request_spool::source_retry_delay};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -21,6 +22,15 @@ pub(crate) struct Persistence {
     failed: AtomicU64,
     archives: AtomicU64,
     archives_idle: tokio::sync::Notify,
+    #[cfg(test)]
+    buffered_cleanup: BufferedCleanupProbe,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct BufferedCleanupProbe {
+    fail: std::sync::atomic::AtomicBool,
+    attempts: std::sync::Mutex<Vec<ArchiveStagingKey>>,
 }
 
 pub(crate) struct ArchiveActivity(Arc<Persistence>);
@@ -50,6 +60,8 @@ impl Default for Persistence {
             failed: AtomicU64::new(0),
             archives: AtomicU64::new(0),
             archives_idle: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            buffered_cleanup: BufferedCleanupProbe::default(),
         }
     }
 }
@@ -139,6 +151,14 @@ impl Persistence {
     }
 
     #[cfg(test)]
+    pub(crate) fn hold_all_jobs_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.jobs
+            .clone()
+            .try_acquire_many_owned(JOBS as u32)
+            .expect("drained persistence fixture has its full job capacity")
+    }
+
+    #[cfg(test)]
     pub(crate) fn pending_archives_for_test(&self) -> u64 {
         self.archives.load(Ordering::Acquire)
     }
@@ -165,18 +185,30 @@ impl Persistence {
         headroom: u32,
         operation: impl std::future::Future<Output = Result<(), AppError>> + Send + 'static,
     ) -> bool {
-        let permits = u32::try_from(bytes)
-            .ok()
-            .filter(|bytes| *bytes as usize <= BYTES)
-            .and_then(|bytes| {
-                let mut jobs = self
-                    .jobs
-                    .clone()
-                    .try_acquire_many_owned(1 + headroom)
-                    .ok()?;
-                let job = jobs.split(1)?;
-                Some((job, self.bytes.clone().try_acquire_many_owned(bytes).ok()?))
-            });
+        let permits = (bytes <= BYTES).then_some(bytes).and_then(|bytes| {
+            let mut jobs = self
+                .jobs
+                .clone()
+                .try_acquire_many_owned(1 + headroom)
+                .ok()?;
+            let job = jobs.split(1)?;
+            // The exact 4 GiB envelope exceeds one u32 permit request.
+            // Both nonblocking acquisitions belong to this job; a failed
+            // second acquisition returns the first through RAII.
+            let first_bytes = bytes.min(u32::MAX as usize);
+            let first = self
+                .bytes
+                .clone()
+                .try_acquire_many_owned(first_bytes as u32)
+                .ok()?;
+            let remaining = u32::try_from(bytes - first_bytes).ok()?;
+            let second = if remaining == 0 {
+                None
+            } else {
+                Some(self.bytes.clone().try_acquire_many_owned(remaining).ok()?)
+            };
+            Some((job, first, second))
+        });
         let Some(permits) = permits else {
             self.rejected.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
@@ -277,10 +309,14 @@ pub(crate) fn capture(
 ) {
     let background = state.clone();
     state.persistence.accepted.fetch_add(1, Ordering::Relaxed);
-    state.persistence.archives.fetch_add(1, Ordering::Release);
+    let activity = state.persistence.register_archive();
     tokio::spawn(async move {
+        use crate::archive_staging::{ArchiveStagingOwner, ArchiveStagingPurpose};
+        use crate::response_archive_spool::BufferedArchivePurpose;
+
+        let _activity = activity;
         let mut source = Some((body, memory));
-        let _job = background
+        let job = background
             .persistence
             .jobs
             .clone()
@@ -288,62 +324,42 @@ pub(crate) fn capture(
             .await
             .expect("archive capture semaphore stays open");
         let mut durable = None;
-        let mut semantically_retired = false;
+        let mut failures = 0;
         let mut db = background.persistence_db.clone();
         loop {
             db.refresh_closed_persistence_pool();
-            let result: Result<bool, AppError> = async {
-                let reference = match &durable {
-                    Some(reference) => reference,
-                    None => {
-                        durable = Some({
-                            let staging_key = background.archive.select_staging_key(
-                                crate::archive_staging::ArchiveStagingKey::new(
-                                    crate::archive_staging::ArchiveStagingOwner::ProxyRequest(identity.request_id),
-                                    match purpose {
-                                        crate::response_archive_spool::BufferedArchivePurpose::Request => crate::archive_staging::ArchiveStagingPurpose::Request,
-                                        crate::response_archive_spool::BufferedArchivePurpose::Response => crate::archive_staging::ArchiveStagingPurpose::Response,
-                                    },
-                                    Uuid::now_v7(),
-                                )?,
-                            )?;
-                            let staging = format!("{}/body", staging_key.canonical_prefix());
-                            let mut writer = background.archive.start_writer(&staging).await?;
-                            let (body, _) =
-                                source.as_ref().expect("undurable capture retains source");
-                            for chunk in body.chunks(crate::response_archive_spool::CHUNK_BYTES) {
-                                writer.write(Bytes::copy_from_slice(chunk)).await?;
-                            }
-                            let staged = writer.finish_staged().await?;
-                            let reference = background
-                                .archive
-                                .promote_staged_text_to_cas(identity.tenant_id, &staged)
-                                .await?;
-                            let settlement = background
-                                .archive
-                                .settle_raw_capture(
-                                    identity.tenant_id,
-                                    identity.request_id,
-                                    purpose.as_str(),
-                                    &reference,
-                                )
-                                .await?;
-                            semantically_retired = matches!(settlement, crate::archive::RawPublicationSettlement::Retired { .. });
-                            background.archive.delete_archive_staging_segment(staging_key).await?;
-                            reference
-                        });
-                        durable
-                            .as_ref()
-                            .expect("archive reference was just persisted")
+            let result: Result<(), AppError> = async {
+                if durable.is_none() {
+                    let staging_key =
+                        background
+                            .archive
+                            .select_staging_key(ArchiveStagingKey::new(
+                                ArchiveStagingOwner::ProxyRequest(identity.request_id),
+                                match purpose {
+                                    BufferedArchivePurpose::Request => {
+                                        ArchiveStagingPurpose::Request
+                                    }
+                                    BufferedArchivePurpose::Response => {
+                                        ArchiveStagingPurpose::Response
+                                    }
+                                },
+                                Uuid::now_v7(),
+                            )?)?;
+                    let staging = format!("{}/body", staging_key.canonical_prefix());
+                    let mut writer = background.archive.start_writer(&staging).await?;
+                    let (body, _) = source.as_ref().expect("undurable capture retains source");
+                    for chunk in body.chunks(crate::response_archive_spool::CHUNK_BYTES) {
+                        writer.write(Bytes::copy_from_slice(chunk)).await?;
                     }
-                };
-                // CAS bytes and their deterministic raw root are confirmed
-                // durable above. A slow metadata pool only needs the reference:
-                // it must not retain the original body or frontend budget.
-                drop(source.take());
-                if semantically_retired {
-                    return Ok(true);
+                    let staged = writer.finish_staged().await?;
+                    let reference = background
+                        .archive
+                        .promote_staged_text_to_cas(identity.tenant_id, &staged)
+                        .await?;
+                    durable = Some((reference, staging_key));
                 }
+                let (reference, _) = durable.as_ref().expect("archive CAS was just persisted");
+                // Check settlement again on metadata retry to respect retirement.
                 let settlement = background
                     .archive
                     .settle_raw_capture(
@@ -353,43 +369,60 @@ pub(crate) fn capture(
                         reference,
                     )
                     .await?;
-                if matches!(settlement, crate::archive::RawPublicationSettlement::Retired { .. }) {
-                    return Ok(true);
-                }
-                let _ = db
-                    .bind_raw_capture(
+                // The original bytes and admission credit are no longer needed.
+                drop(source.take());
+                if !matches!(
+                    settlement,
+                    crate::archive::RawPublicationSettlement::Retired { .. }
+                ) {
+                    db.bind_raw_capture(
                         identity.tenant_id,
                         identity.request_id,
                         purpose.as_str(),
                         reference,
                     )
                     .await?;
-                Ok(true)
+                }
+                Ok(())
             }
             .await;
             match result {
-                Ok(true) => break,
-                Ok(false) => {}
+                Ok(()) => break,
                 Err(error) => {
-                    background
-                        .persistence
-                        .failed
-                        .fetch_add(1, Ordering::Relaxed);
+                    background.persistence.record_failure_gap();
                     tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(),
                         "buffered archive capture retains source or durable reference for retry");
                 }
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
         }
-        if background
-            .persistence
-            .archives
-            .fetch_sub(1, Ordering::AcqRel)
-            == 1
-        {
-            background.persistence.archives_idle.notify_waiters();
+
+        // The existing archive activity owns cleanup through shutdown, but
+        // cleanup cannot delay metadata binding or hold upload admission.
+        drop(job);
+        let (_, staging_key) = durable.expect("settled archive has an exact staging key");
+        let mut failures = 0;
+        while let Err(error) = delete_buffered_staging(&background, staging_key).await {
+            tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(),
+                "settled buffered archive retains staging cleanup for retry");
+            tokio::time::sleep(source_retry_delay(identity.request_id, &mut failures)).await;
         }
     });
+}
+
+async fn delete_buffered_staging(state: &AppState, key: ArchiveStagingKey) -> Result<(), AppError> {
+    #[cfg(test)]
+    {
+        let probe = &state.persistence.buffered_cleanup;
+        let fail = probe.fail.load(Ordering::Acquire);
+        probe.attempts.lock().unwrap().push(key);
+        if fail {
+            return Err(AppError::storage(
+                "injected_buffered_staging_delete_failure",
+            ));
+        }
+    }
+    state.archive.delete_archive_staging_segment(key).await
 }
 
 #[cfg(test)]
@@ -403,6 +436,18 @@ mod tests {
         }
     }
 
+    async fn advance_buffered_retry(id: Uuid, failed_attempts: u32) {
+        // Keep SQLite operations on real time. Only the already scheduled
+        // archive backoff is driven by the test clock.
+        let mut previous_failures = failed_attempts.saturating_sub(1);
+        tokio::time::pause();
+        tokio::time::advance(
+            source_retry_delay(id, &mut previous_failures) + Duration::from_millis(1),
+        )
+        .await;
+        tokio::time::resume();
+    }
+
     async fn buffered_capture_backend_contract(training: bool) {
         let directory = tempfile::tempdir().unwrap();
         let database_url = format!(
@@ -413,7 +458,7 @@ mod tests {
             .await
             .unwrap();
         if training {
-            state.archive = crate::archive::ArchiveStore::training_staging_memory_for_test();
+            state.archive = crate::archive::ArchiveStore::bound_staging_memory_for_test();
             state.db = state.db.clone().with_archive(state.archive.clone());
             state.persistence_db = state
                 .persistence_db
@@ -460,6 +505,8 @@ mod tests {
         // No await since capture: the writer has not even been polled yet.
         let mut shutdown = Box::pin(state.drain_proxy_tasks());
         assert!(futures_util::poll!(&mut shutdown).is_pending());
+        let cleanup = &state.persistence.buffered_cleanup;
+        cleanup.fail.store(true, Ordering::Release);
         drop(jobs);
         tokio::time::timeout(Duration::from_secs(5), async {
             while state.persistence.failed.load(Ordering::Relaxed) == 0 {
@@ -493,9 +540,62 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        let binding_failures = state.persistence.failed.load(Ordering::Relaxed) as u32;
+        advance_buffered_retry(identity.request_id, binding_failures).await;
+        let staging_key = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(key) = cleanup.attempts.lock().unwrap().first().copied() {
+                    break key;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let bound: String =
+            sqlx::query_scalar("SELECT response_object FROM request_records WHERE id = $1")
+                .bind(identity.request_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(bound, durable.object_locator);
+        assert_eq!(state.persistence.jobs.available_permits(), JOBS);
+        assert!(
+            !state
+                .archive
+                .archive_staging_segment_is_empty(staging_key)
+                .await
+                .unwrap()
+        );
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        cleanup.fail.store(false, Ordering::Release);
+        let cleanup_failures = cleanup.attempts.lock().unwrap().len() as u32;
+        advance_buffered_retry(identity.request_id, cleanup_failures).await;
         tokio::time::timeout(Duration::from_secs(5), shutdown)
             .await
-            .expect("shutdown waits through capture retry until durable handoff");
+            .expect("shutdown waits for the original staging key to be cleaned");
+        {
+            let attempts = cleanup.attempts.lock().unwrap();
+            assert!(attempts.len() >= 2);
+            assert!(attempts.iter().all(|key| *key == staging_key));
+        }
+        let metrics = state.archive.readiness_metrics();
+        let mut copies = metrics.lines().filter(|line| {
+            line.starts_with("memeloop_token_center_archive_logical_operations_total{")
+                && line.contains("operation=\"copy\"")
+        });
+        assert!(copies.next().is_some_and(|line| line.ends_with("} 1")));
+        assert!(
+            copies.next().is_none(),
+            "cleanup retries never copy the body again"
+        );
+        assert!(
+            state
+                .archive
+                .archive_staging_segment_is_empty(staging_key)
+                .await
+                .unwrap()
+        );
         state.persistence.drain_for_test().await;
         let reference = state
             .archive
@@ -573,11 +673,11 @@ mod tests {
     #[tokio::test]
     async fn deferred_persistence_has_no_waiting_jobs_when_saturated() {
         let persistence = Arc::new(Persistence::default());
-        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
         for _ in 0..JOBS {
             let gate = gate.clone();
             assert!(persistence.submit(1024, async move {
-                gate.notified().await;
+                gate.acquire().await.unwrap().forget();
                 Ok(())
             }));
         }
@@ -585,8 +685,7 @@ mod tests {
         assert_eq!(persistence.jobs.available_permits(), 0);
         assert_eq!(persistence.bytes.available_permits(), BYTES - JOBS * 1024);
         assert!(persistence.render().contains("outcome=\"capacity\"} 1"));
-        tokio::task::yield_now().await;
-        gate.notify_waiters();
+        gate.add_permits(JOBS);
         tokio::time::timeout(Duration::from_secs(1), async {
             while persistence.jobs.available_permits() != JOBS {
                 tokio::task::yield_now().await;
@@ -600,11 +699,22 @@ mod tests {
     async fn deferred_persistence_releases_capacity_after_failure_and_rejects_oversize() {
         let persistence = Arc::new(Persistence::default());
         assert!(!persistence.submit(BYTES + 1, async { Ok(()) }));
-        assert!(persistence.submit(BYTES, async {
+        let held = persistence.bytes.clone().try_acquire_owned().unwrap();
+        assert!(!persistence.submit(BYTES, async { panic!("partial acquisition rejects work") }));
+        assert_eq!(persistence.bytes.available_permits(), BYTES - 1);
+        assert_eq!(persistence.jobs.available_permits(), JOBS);
+        drop(held);
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        assert!(persistence.submit(BYTES, async move {
+            wait.await.unwrap();
             Err(AppError::internal(
                 "persistence_deferred_persistence_releases_capacity_after_failure",
             ))
         }));
+        assert_eq!(persistence.bytes.available_permits(), 0);
+        assert!(!persistence.submit(1, async { panic!("full byte envelope rejects work") }));
+        assert_eq!(persistence.jobs.available_permits(), JOBS - 1);
+        release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             while persistence.jobs.available_permits() != JOBS {
                 tokio::task::yield_now().await;

@@ -94,9 +94,9 @@ async fn concurrent_reset(relevant_usage: bool) {
         .mount(&server)
         .await;
     let usage = if relevant_usage {
-        json!({"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0}}})
+        json!({"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000}}})
     } else {
-        json!({"code_review_rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0}},
+        json!({"code_review_rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":18000}},
             "credits":{"has_credits":true}})
     };
     Mock::given(method("GET"))

@@ -18,7 +18,7 @@ import { defaultRequestRefreshInterval } from './traffic/requestRefresh.js';
 import {
   drainSessionEventIdentities, mergeIncrementalSessionSummaries, mergeSessionPage,
   sessionEventsRequireDetailRefresh, sessionEventTargetsSelection, sessionIdentityKey,
-  sessionRefreshDelayMs, sessionSummaryTargets, sessionEventsStartNewActiveMember,
+  sessionRefreshDelayMs, planSessionListRefresh, readSessionListRefresh,
 } from './sessionRefresh.js';
 import { LatestRequestGate } from './latestRequestGate.js';
 import type {
@@ -462,61 +462,50 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       };
       let retryDelay = 0;
       const refresh = async () => {
-        const targets = sessionSummaryTargets(batchEventIdentities, filtersRef.current.state);
-        // A real new start may add a row to this short active page. Read its
-        // authoritative membership once; a summary would still need that page
-        // when the new session matches. Qualified filters keep exact summaries.
-        const newActiveMember = firstPageSize.current < sessionPageLimit
-          && filtersRef.current.state === 'active' && !filtersRef.current.q.trim() && !filtersRef.current.model.trim()
-          && sessionEventsStartNewActiveMember(batchEventIdentities, sessionsRef.current, filtersRef.current.keyId.trim());
-        let listLoaded = false;
-        if (forceFullList || targets.requiresFullReload || newActiveMember) {
-          listLoaded = await loadSessions(false, filtersRef.current, true);
-        } else if (targets.identities.length === 0) {
-          listLoaded = true;
-        } else {
-          const response = await loadSessionSummaries(targets.identities);
-          if (response) {
-            const current = sessionsRef.current;
+        const plan = planSessionListRefresh({
+          events: batchEventIdentities, current: sessionsRef.current, filters: filtersRef.current,
+          firstPageSize: firstPageSize.current, firstPageLimit: sessionPageLimit, forceFullList,
+        });
+        const listLoaded = await readSessionListRefresh(plan, {
+          list: () => loadSessions(false, filtersRef.current, true),
+          summaries: loadSessionSummaries,
+          applySummaries: response => {
             const merged = mergeIncrementalSessionSummaries({
-              current,
+              current: sessionsRef.current,
               updates: response.sessions,
-              requested: targets.identities,
+              requested: plan.identities,
               firstPageSize: firstPageSize.current,
               firstPageLimit: sessionPageLimit,
               loadedOlder: loadedOlderList.current,
               serverHasMore: nextCursorRef.current !== null,
             });
-            if (merged.requiresFullReload) {
-              listLoaded = await loadSessions(false, filtersRef.current, true);
-            } else {
-              sessionsRef.current = merged.sessions;
-              setSessions(merged.sessions);
-              setGeneratedAt(response.generated_at);
-              const latestSelection = selectedRef.current;
-              if (latestSelection) {
-                const selectedUpdate = response.sessions.find((session) => sessionIdentityKey(session) === sessionIdentityKey(latestSelection));
-                if (selectedUpdate) {
-                  selectedRef.current = selectedUpdate;
-                  setSelected(selectedUpdate);
-                }
+            if (merged.requiresFullReload) return false;
+            sessionsRef.current = merged.sessions;
+            setSessions(merged.sessions);
+            setGeneratedAt(response.generated_at);
+            const latestSelection = selectedRef.current;
+            if (latestSelection) {
+              const selectedUpdate = response.sessions.find((session) => sessionIdentityKey(session) === sessionIdentityKey(latestSelection));
+              if (selectedUpdate) {
+                selectedRef.current = selectedUpdate;
+                setSelected(selectedUpdate);
               }
-              if (!loadedOlderList.current && nextCursorRef.current && firstPageSize.current > 0) {
-                const boundary = merged.sessions[firstPageSize.current - 1];
-                if (boundary) {
-                  const cursor = {
-                    before_last_activity_at: boundary.last_activity_at,
-                    before_session_id: boundary.session_id,
-                    before_key_id: boundary.key_id,
-                  };
-                  nextCursorRef.current = cursor;
-                  setNextCursor(cursor);
-                }
-              }
-              listLoaded = true;
             }
-          }
-        }
+            if (!loadedOlderList.current && nextCursorRef.current && firstPageSize.current > 0) {
+              const boundary = merged.sessions[firstPageSize.current - 1];
+              if (boundary) {
+                const cursor = {
+                  before_last_activity_at: boundary.last_activity_at,
+                  before_session_id: boundary.session_id,
+                  before_key_id: boundary.key_id,
+                };
+                nextCursorRef.current = cursor;
+                setNextCursor(cursor);
+              }
+            }
+            return true;
+          },
+        });
         if (generation !== scopeGeneration.current || !autoRefreshRef.current) return;
         if (!listLoaded) { restoreBatch(); retryDelay = sessionRefreshDelayMs(refreshIntervalRef.current); return; }
         const latestSelection = selectedRef.current;

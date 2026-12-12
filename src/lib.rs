@@ -55,7 +55,6 @@ pub mod pricing;
 pub mod provider;
 mod proxy_lifecycle;
 #[cfg(test)]
-#[path = "../tests/support/recovery_object_proxy.rs"]
 mod recovery_object_proxy;
 mod request_event_stream;
 pub mod request_history;
@@ -99,6 +98,8 @@ const PROXY_ARCHIVE_STREAM_CONCURRENCY: usize = 4;
 pub struct AppState {
     pub config: Arc<Config>,
     pub(crate) service_auth_role: Option<config::RuntimeRole>,
+    // Enabled only on explicitly assembled human-facing control routes.
+    pub(crate) operator_browser_auth: bool,
     pub db: Database,
     pub(crate) persistence_db: Database,
     pub(crate) persistence: Arc<api::proxy::persistence::Persistence>,
@@ -170,17 +171,29 @@ impl AppState {
         self.proxy_lifecycles.wait_for_idle().await;
         // Header-only captures may still be waiting for their first body and
         // writer admission. Let them progress before taking every writer slot.
-        self.persistence.drain().await;
-        let _archives = self
-            .proxy_archive_stream_permits
-            .acquire_many(PROXY_ARCHIVE_STREAM_CONCURRENCY as u32)
-            .await
-            .expect("proxy archive admission remains open during shutdown");
-        self.persistence.drain().await;
-        self.pending_terminals.drain().await;
-        self.early_requests.drain().await;
-        self.responses_request_spool.drain_uploads().await;
-        self.db.drain_gateway_persistence().await;
+        let ordinary = async {
+            self.persistence.drain().await;
+            let _archives = self
+                .proxy_archive_stream_permits
+                .acquire_many(PROXY_ARCHIVE_STREAM_CONCURRENCY as u32)
+                .await
+                .expect("proxy archive admission remains open during shutdown");
+            self.persistence.drain().await;
+            self.pending_terminals.drain().await;
+            self.early_requests.drain().await;
+            self.responses_request_spool.drain_uploads().await;
+            self.db.drain_gateway_persistence().await;
+        };
+        tokio::pin!(ordinary);
+        tokio::select! {
+            biased;
+            _ = &mut ordinary => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+        }
+        // The grace interval only starts a durable transfer. It never
+        // cancels an unacknowledged original or bounds waiting for its ACK.
+        self.db.begin_source_shutdown();
+        ordinary.await;
     }
 
     pub async fn initialize(config: Config) -> Result<Self, InitializationError> {
@@ -209,11 +222,21 @@ impl AppState {
     }
 
     async fn initialize_with_background(
-        config: Config,
+        mut config: Config,
         background: bool,
         runtime_role: Option<config::RuntimeRole>,
         legacy163_startup: bool,
     ) -> Result<Self, InitializationError> {
+        let projector = runtime_role == Some(config::RuntimeRole::ConversationProjector);
+        let background = background && !projector;
+        if projector {
+            // Runtime roles validate the existing schema; migrations belong to
+            // the separately authorized maintenance process.
+            config.run_migrations_on_start = false;
+            config.database_max_connections = config.database_max_connections.min(4);
+            config.database_aux_pool_max_connections =
+                config.database_aux_pool_max_connections.min(1);
+        }
         let transport_proxy_groups = db::TransportProxyGroups::parse(
             &config.transport_proxy_groups,
             config.key_pepper.as_bytes(),
@@ -244,15 +267,29 @@ impl AppState {
                 .map_err(|error| InitializationError::Database(error.into()))?;
             migration_db.close().await;
         }
-        let db = Database::connect_with_max(&config.database_url, config.database_max_connections)
+        let db = if projector {
+            Database::connect_for_conversation_projector(
+                &config.database_url,
+                config.database_max_connections,
+                config.database_aux_pool_max_connections,
+            )
             .await
-            .map_err(|error| InitializationError::Database(error.into()))?
-            .with_terminal_projection_enabled(config.terminal_projection_enabled)
-            .with_auxiliary_pool_max_connections(config.database_aux_pool_max_connections);
+        } else {
+            Database::connect_with_max_and_auxiliary(
+                &config.database_url,
+                config.database_max_connections,
+                config.database_aux_pool_max_connections,
+            )
+            .await
+        }
+        .map_err(|error| InitializationError::Database(error.into()))?
+        .with_terminal_projection_enabled(config.terminal_projection_enabled);
         let roles = match runtime_role {
             Some(config::RuntimeRole::Gateway) => vec![db::capability::CapabilityRole::Gateway],
             Some(config::RuntimeRole::Control) => vec![db::capability::CapabilityRole::Control],
-            Some(config::RuntimeRole::Worker) => vec![db::capability::CapabilityRole::Worker],
+            Some(config::RuntimeRole::Worker | config::RuntimeRole::ConversationProjector) => {
+                vec![db::capability::CapabilityRole::Worker]
+            }
             Some(config::RuntimeRole::All) => vec![
                 db::capability::CapabilityRole::Gateway,
                 db::capability::CapabilityRole::Control,
@@ -277,6 +314,9 @@ impl AppState {
                 ));
             }
         }
+        let db = db
+            .with_deferred_request_events(config.deferred_request_events)
+            .map_err(InitializationError::Database)?;
         db.refresh_http_settings()
             .await
             .map_err(InitializationError::Database)?;
@@ -328,8 +368,15 @@ impl AppState {
             archive.clone(),
             background,
         );
-        let plugins = PluginRuntime::load(config.plugin_dir.as_deref(), db.clone())
-            .map_err(|_| InitializationError::Plugin)?;
+        // The projector consumes durable canonical receipts, not application
+        // plugins. A separate process owns plugin activation and refresh.
+        let plugin_dir = if projector {
+            None
+        } else {
+            config.plugin_dir.as_deref()
+        };
+        let plugins =
+            PluginRuntime::load(plugin_dir, db.clone()).map_err(|_| InitializationError::Plugin)?;
         plugins
             .validate_stored_configurations()
             .await
@@ -340,7 +387,11 @@ impl AppState {
             .map_err(|_| InitializationError::Plugin)?;
 
         #[cfg(feature = "experimental-plugin-revisions")]
-        let application_plugins = match config.plugin_inventory_file.as_deref() {
+        let application_plugins = match if projector {
+            None
+        } else {
+            config.plugin_inventory_file.as_deref()
+        } {
             Some(path) => {
                 if !std::path::Path::new(path).is_absolute() {
                     return Err(InitializationError::Plugin);
@@ -389,6 +440,7 @@ impl AppState {
         Ok(Self {
             config: Arc::new(config),
             service_auth_role: None,
+            operator_browser_auth: false,
             db,
             persistence_db,
             persistence,

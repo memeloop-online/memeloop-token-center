@@ -13,6 +13,10 @@ use crate::oauth::claude::OAUTH_BETA_HEADER;
 
 pub(super) const DEFAULT_VERSION: &str = "2023-06-01";
 
+pub(crate) fn owns_request_header(name: &str) -> bool {
+    name.starts_with("anthropic-") || name.starts_with("x-claude-code-")
+}
+
 /// Apply the open-ended Anthropic header surface to an outbound Messages
 /// request. Credentials are intentionally excluded: MTC authenticates the
 /// caller independently and applies the selected upstream credential later.
@@ -30,10 +34,8 @@ pub(super) fn apply_request_headers(
         {
             continue;
         }
-        let forward = (name.starts_with("anthropic-")
-            && name != "anthropic-version"
-            && name != "anthropic-beta")
-            || name.starts_with("x-claude-code-");
+        let forward =
+            owns_request_header(name) && !matches!(name, "anthropic-version" | "anthropic-beta");
         if forward {
             request = request.header(name, value);
         }

@@ -59,14 +59,16 @@ impl Reservation {
         if input.quota_context.is_none() {
             return Err(AppError::internal("allocation_quota_context_unavailable"));
         }
-        let revision = state.db.allocation_revision(tenant).await?;
         let identities: BTreeMap<_, _> = input
             .candidates
             .iter()
             .map(|row| (row.account_id.clone(), row.generation))
             .collect();
         let ids: Vec<_> = identities.keys().cloned().collect();
-        let usage = state.db.allocation_usage(tenant, &ids, now).await?;
+        let (revision, usage) = state
+            .db
+            .allocation_revision_and_usage(tenant, &ids, now)
+            .await?;
         let mut usage_by_account: BTreeMap<&str, Vec<_>> = BTreeMap::new();
         for row in &usage {
             usage_by_account

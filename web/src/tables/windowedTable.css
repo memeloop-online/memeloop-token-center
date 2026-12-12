@@ -1,0 +1,7 @@
+.windowed-table-scroll { contain: inline-size; max-block-size: 70vh; overflow: auto; overflow-anchor: none; position: relative; }
+.windowed-table-scroll thead { position: sticky; inset-block-start: 0; z-index: 1; background: var(--colorNeutralBackground1); }
+.table-column-controls { display: grid; gap: 4px; min-inline-size: 7rem; }
+.table-column-controls > button { justify-content: space-between; text-align: start; }
+.table-column-controls > span { min-inline-size: 0; }
+.windowed-table-spacer > td { padding: 0 !important; border: 0 !important; line-height: 0; }
+.windowed-table-scroll tr:focus-visible { outline: 2px solid var(--colorStrokeFocus2); outline-offset: -2px; }

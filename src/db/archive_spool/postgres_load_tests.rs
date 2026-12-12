@@ -1,5 +1,36 @@
 use super::*;
 
+pub(super) async fn seed_spool_request<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    fixture_request_id: Uuid,
+    id: ArchiveSpoolIdentity,
+) {
+    // Carry the tracked fixture identity into a distinct canonical request and locator.
+    let seeded = sqlx::query(
+        "WITH seeded AS (
+            INSERT INTO request_records (
+                id, tenant_id, key_id, created_at, protocol, model,
+                input_tokens, output_tokens, cost_micros, request_object, reservation_id
+            )
+            SELECT $1, tenant_id, key_id, created_at, protocol, model, 0, 0, 0, $2, reservation_id
+            FROM request_records
+            WHERE id = $3 AND tenant_id = $4 AND reservation_id = $5 AND created_at = 1
+            RETURNING id, tenant_id, key_id, created_at
+        )
+        INSERT INTO request_record_locators (id, tenant_id, key_id, created_at)
+        SELECT id, tenant_id, key_id, created_at FROM seeded",
+    )
+    .bind(id.request_id.to_string())
+    .bind(format!("gap://{}/request", id.request_id))
+    .bind(fixture_request_id.to_string())
+    .bind(id.tenant_id.to_string())
+    .bind(id.reservation_id.to_string())
+    .execute(executor)
+    .await
+    .unwrap();
+    assert_eq!(seeded.rows_affected(), 1);
+}
+
 #[tokio::test]
 async fn postgres_archive_backlog_uses_ready_indexes_and_recovers_unsettled_uploads() {
     let fixture = PgFixture::new()
@@ -147,13 +178,7 @@ async fn postgres_unverified_legacy_retention_allows_live_producer_progress() {
         request_id: Uuid::new_v4(),
         ..fixture.id
     };
-    sqlx::query("INSERT INTO request_records (id, tenant_id, reservation_id) VALUES ($1, $2, $3)")
-        .bind(live.request_id.to_string())
-        .bind(live.tenant_id.to_string())
-        .bind(live.reservation_id.to_string())
-        .execute(&fixture.db.pool)
-        .await
-        .unwrap();
+    seed_spool_request(&fixture.db.pool, fixture.id.request_id, live).await;
     assert!(fixture.db.begin_response_archive_spool(live).await.unwrap());
 
     let before = budget(&fixture.db).await;
@@ -222,16 +247,12 @@ async fn postgres_large_tiny_chunk_and_audit_inventory_has_bounded_indexed_gc() 
         .await
         .unwrap();
     for _ in 0..8 {
-        let request = Uuid::new_v4().to_string();
-        sqlx::query(
-            "INSERT INTO request_records (id, tenant_id, reservation_id) VALUES ($1, $2, $3)",
-        )
-        .bind(&request)
-        .bind(fixture.id.tenant_id.to_string())
-        .bind(fixture.id.reservation_id.to_string())
-        .execute(&mut *seed)
-        .await
-        .unwrap();
+        let id = ArchiveSpoolIdentity {
+            request_id: Uuid::new_v4(),
+            ..fixture.id
+        };
+        seed_spool_request(&mut *seed, fixture.id.request_id, id).await;
+        let request = id.request_id.to_string();
         sqlx::query("INSERT INTO response_archive_spools (request_id, tenant_id, reservation_id, state, chunk_count, byte_count, cipher_bytes, next_attempt_at, created_at, updated_at, expires_at) VALUES ($1, $2, $3, 'capturing', $4, $4, $5, 0, 0, 0, 0)")
             .bind(&request).bind(fixture.id.tenant_id.to_string()).bind(fixture.id.reservation_id.to_string())
             .bind(count).bind(per_spool).execute(&mut *seed).await.unwrap();
@@ -362,13 +383,7 @@ async fn postgres_gc_skips_a_locked_oldest_spool_and_cleans_the_next_one() {
         request_id: Uuid::new_v4(),
         ..fixture.id
     };
-    sqlx::query("INSERT INTO request_records (id, tenant_id, reservation_id) VALUES ($1, $2, $3)")
-        .bind(second.request_id.to_string())
-        .bind(second.tenant_id.to_string())
-        .bind(second.reservation_id.to_string())
-        .execute(&fixture.db.pool)
-        .await
-        .unwrap();
+    seed_spool_request(&fixture.db.pool, fixture.id.request_id, second).await;
     assert!(
         fixture
             .db

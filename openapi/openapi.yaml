@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Memeloop Token Center API
-  version: 0.1.3
+  version: 0.1.6
   summary: Multi-protocol AI gateway, credential, quota, and archive API
   description: |
     Contract for the API surface implemented under `src/api/`.
@@ -206,6 +206,10 @@ paths:
               schema: { type: string }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+
+  /internal/v1/operator/identity-link: {"put":{"tags":["Service credentials"],"security":[{"serviceBearer":[]}],"x-required-scope":"service_tokens:write","description":"Requires a global service administrator. Browser sessions cannot manage identity links.","operationId":"linkOperatorIdentity","summary":"Link an external operator to an existing principal","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["subject","service_principal_id","scopes"],"properties":{"subject":{"type":"string","minLength":1,"maxLength":255},"service_principal_id":{"type":"string","format":"uuid"},"kind":{"type":"string","enum":["subject","group","role"],"default":"subject"},"scopes":{"type":"array","items":{"type":"string"},"minItems":1},"tenant_external_id":{"type":"string","minLength":1}}}}}},"responses":{"204":{"description":"Identity link updated."},"400":{"$ref":"#/components/responses/InvalidRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/Conflict"}}}}
+  /internal/v1/operator/identity-link/{subject}: {"delete":{"tags":["Service credentials"],"security":[{"serviceBearer":[]}],"x-required-scope":"service_tokens:write","description":"Requires a global service administrator. Browser sessions cannot manage identity links.","operationId":"unlinkOperatorIdentity","summary":"Revoke an external operator identity link","parameters":[{"in":"path","name":"subject","required":true,"schema":{"type":"string","minLength":1,"maxLength":255}},{"in":"query","name":"kind","schema":{"type":"string","enum":["subject","group","role"],"default":"subject"}}],"responses":{"204":{"description":"Identity link updated."},"400":{"$ref":"#/components/responses/InvalidRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"},"404":{"$ref":"#/components/responses/NotFound"}}}}
+  /ui-assets/operator-login-mode: {"get":{"tags":["System"],"security":[],"operationId":"getOperatorLoginMode","summary":"Read the operator console login method","responses":{"200":{"description":"Login method for this installation. Does not authenticate the caller.","content":{"application/json":{"schema":{"type":"object","required":["unified"],"properties":{"unified":{"type":"boolean"}}}}}},"503":{"description":"The operator login method is unavailable."}}}}
 
   /version:
     get:
@@ -1934,11 +1938,11 @@ paths:
     put:
       tags: [Upstream providers]
       operationId: replaceUpstreamProviderConfiguration
-      summary: Edit the display name or replace the configuration of one unified upstream
+      summary: Edit one unified upstream account
       description: |
         Keeps the stable upstream identity, provider driver, authentication method,
         routes, and history. `expected_updated_at` provides optimistic concurrency.
-        Omit `config` to edit only the display name. This requires the current
+        Omit both `config` and `oauth_refresh_binding` to edit only the display name. This requires the current
         `expected_updated_at`, updates only name and revision, and works for expired
         or disconnected accounts without decrypting credentials, validating outbound
         destinations, or triggering OAuth or model synchronization. Explicit null
@@ -1948,6 +1952,13 @@ paths:
         With `config` present, repeating an already-applied identical representation
         is safe; a stale, non-identical representation returns 409. Provider JSON
         Schema and outbound destination policy are revalidated before the write.
+        An unscoped provider operator can set or replace a signed refresh recipe
+        on an existing managed Codex or Kimi account with `oauth_refresh_binding`. Omit
+        `config` and keep the current name. Both account revision and credential
+        generation must match, even when confirming an existing binding.
+        An already dispatched refresh or a refresh with a pending local result
+        cannot be replaced. The reply contains public account metadata and the
+        selected package reference. No credentials are returned.
       security: [{ serviceBearer: [] }]
       x-required-scope: providers:write
       parameters: [{ $ref: '#/components/parameters/AccountId' }]
@@ -1965,6 +1976,7 @@ paths:
                 oneOf:
                   - $ref: '#/components/schemas/UpstreamProviderNameUpdate'
                   - $ref: '#/components/schemas/UpstreamProvider'
+                  - $ref: '#/components/schemas/OAuthRefreshBindingReceipt'
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -6860,6 +6872,8 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
+  /internal/v1/stats/model-requests: {"get": {"tags": ["Operator traffic"], "operationId": "getOperatorModelRequestCounts", "summary": "Count accepted native requests for the complete authorized model directory", "description": "Counts committed native admissions once per request, including pending, successful and failed calls; excludes generation jobs and route attempts. Both history presentation modes use the same indexed admission authority. Supply the inclusive UTC millisecond boundaries for the displayed local calendar day, including DST changes; the window must not exceed 93 days. Rows are ordered by request count descending. Missing models are zero only when coverage is complete and missing_model_requests is zero; null counts and uncovered models are unknown. as_of is the admission SQL snapshot, not a ClickHouse delivery watermark. Global results retain tenant and model identity.", "security": [{"serviceBearer": []}], "x-required-scope": "requests:read", "parameters": [{"$ref": "#/components/parameters/TenantFilter"}, {"name": "from_created_at", "in": "query", "required": true, "schema": {"type": "integer", "format": "int64"}}, {"name": "to_created_at", "in": "query", "required": true, "schema": {"type": "integer", "format": "int64"}}], "responses": {"200": {"description": "Admission counts and explicit coverage for the requested window.", "content": {"application/json": {"schema": {"type": "object", "required": ["authority", "tenant_external_id", "from_created_at", "to_created_at", "dimension", "coverage", "coverage_reason", "as_of", "missing_model_requests", "observed_model_counts"], "properties": {"authority": {"type": "string", "const": "native_admission_snapshot"}, "tenant_external_id": {"type": ["string", "null"]}, "from_created_at": {"type": "integer", "format": "int64"}, "to_created_at": {"type": "integer", "format": "int64"}, "dimension": {"type": "string"}, "coverage": {"type": "string"}, "coverage_reason": {"type": "string"}, "as_of": {"type": ["integer", "null"], "format": "int64"}, "missing_model_requests": {"type": ["integer", "null"], "format": "int64"}, "observed_model_counts": {"type": "array", "items": {"type": "object", "required": ["tenant_id", "model", "observed_requests", "requests"], "properties": {"tenant_id": {"type": "string", "format": "uuid"}, "model": {"type": "string"}, "observed_requests": {"type": "integer", "format": "int64"}, "requests": {"type": ["integer", "null"], "format": "int64"}}}}}}}}}, "400": {"$ref": "#/components/responses/InvalidRequest"}, "401": {"$ref": "#/components/responses/Unauthorized"}, "403": {"$ref": "#/components/responses/Forbidden"}}}}
+
   /internal/v1/usage-analysis:
     get:
       tags: [Operator traffic]
@@ -7386,11 +7400,12 @@ paths:
       tags: [Self service]
       operationId: listOwnLogicalConversations
       summary: List inferred logical conversation clusters
+      description: Continue a page by passing the last cluster's updated_at and cluster_id as before_updated_at and before_cluster_id.
       security: [{ clientBearer: [] }]
       parameters:
         - name: limit
           in: query
-          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+          schema: { type: integer, minimum: 1, default: 50 }
         - name: before_updated_at
           in: query
           description: Exclusive descending keyset cursor; must be paired with `before_cluster_id`.
@@ -7446,12 +7461,12 @@ paths:
       tags: [Self service]
       operationId: listOwnLogicalSessions
       summary: List recent and active sessions for the authenticated stable key
-      description: Credential rotation retains the same stable key identity and history.
+      description: Credential rotation retains the same stable key identity and history. Continue a page with the response's next_cursor fields.
       security: [{ clientBearer: [] }]
       parameters:
         - name: limit
           in: query
-          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+          schema: { type: integer, minimum: 1, default: 50 }
         - name: before_last_activity_at
           in: query
           description: Exclusive descending cursor; must be paired with `before_session_id`. New cursors also include `before_key_id`.
@@ -10417,14 +10432,40 @@ components:
       type: object
       additionalProperties: false
       required: [tenant_external_id, name, expected_updated_at]
+      not: { required: [config, oauth_refresh_binding] }
       properties:
         tenant_external_id: { type: string, minLength: 1, maxLength: 200 }
         name: { type: string, minLength: 1, maxLength: 200 }
         config:
           type: object
           additionalProperties: true
-          description: Optional complete provider configuration, validated against the existing driver's JSON Schema when present. Omit for a display-name-only edit; null is invalid. Authentication material is not accepted here.
+          description: Optional complete provider configuration, validated against the existing driver's JSON Schema when present. Null is invalid. Authentication material is not accepted here.
         expected_updated_at: { type: integer, format: int64 }
+        oauth_refresh_binding: { $ref: '#/components/schemas/OAuthRefreshBindingUpdate' }
+    OAuthRefreshBindingUpdate:
+      type: object
+      additionalProperties: false
+      required: [package_id, package_digest, recipe_id, expected_credential_generation]
+      properties:
+        package_id: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
+        package_digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        recipe_id: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
+        expected_credential_generation: { type: integer, format: int64, minimum: 1 }
+    OAuthRefreshBindingReceipt:
+      type: object
+      additionalProperties: false
+      required: [account, oauth_refresh_binding]
+      properties:
+        account: { $ref: '#/components/schemas/UpstreamProvider' }
+        oauth_refresh_binding:
+          type: object
+          additionalProperties: false
+          required: [account_id, package_id, package_digest, recipe_id]
+          properties:
+            account_id: { type: string, format: uuid }
+            package_id: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
+            package_digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+            recipe_id: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
     SetUpstreamProviderStatusRequest:
       type: object
       additionalProperties: false

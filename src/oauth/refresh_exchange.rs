@@ -43,15 +43,15 @@ pub(super) async fn execute(
     guard: &dyn OAuthRefreshRequestGuard,
 ) -> Result<(u16, Vec<u8>), AppError> {
     guard.mark_request_started().await?;
-    execute_started(client, request, Some(guard), false).await
+    execute_started(client, request, guard, false).await
 }
 
-// A provider-owned retry operation keeps its single durable dispatch fence.
-// It must not clear that fence between attempts, including connector failures.
+// Execute one exchange under an already persisted dispatch fence. Only proven
+// connector failure may release it; a missing response never permits replay.
 pub(super) async fn execute_started(
     client: &reqwest::Client,
     request: reqwest::Request,
-    connector_guard: Option<&dyn OAuthRefreshRequestGuard>,
+    connector_guard: &dyn OAuthRefreshRequestGuard,
     preserve_body_transport_error: bool,
 ) -> Result<(u16, Vec<u8>), AppError> {
     let started = tokio::time::Instant::now();
@@ -73,10 +73,8 @@ pub(super) async fn execute_started(
         Err(error) => {
             // Only connector evidence proves that no request reached the
             // authorization server. Every ambiguous dispatch retains its fence.
-            if error.is_connect()
-                && let Some(guard) = connector_guard
-            {
-                guard.mark_request_not_sent(&error).await?;
+            if error.is_connect() {
+                connector_guard.mark_request_not_sent(&error).await?;
             }
             return Err(observed(
                 if error.is_timeout() {

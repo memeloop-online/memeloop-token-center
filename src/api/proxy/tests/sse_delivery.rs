@@ -136,8 +136,8 @@ async fn large_source_backed_conversation_stream_releases_raw_bytes_before_termi
     let finalization_gate = streaming::finalization_test_gate::install(request_id);
     assert_eq!(
         fixture.state.responses_request_spool.read_count_for_test(),
-        spool_reads + 1,
-        "routing reads the source-backed request once"
+        spool_reads,
+        "routing consumes the captured JSON without reopening the request spool"
     );
 
     let tenant_id = fixture
@@ -234,7 +234,7 @@ async fn large_source_backed_conversation_stream_releases_raw_bytes_before_termi
     assert_exactly_once_side_effects(&fixture, request_id, Some("resp-codex")).await;
     assert_eq!(
         fixture.state.responses_request_spool.read_count_for_test(),
-        spool_reads + 1,
+        spool_reads,
         "terminal metadata seeds reuse the archived source without rereading the request spool"
     );
     let mut found_receipt = false;
@@ -306,7 +306,7 @@ async fn large_source_backed_conversation_stream_releases_raw_bytes_before_termi
     );
     assert_eq!(
         fixture.state.responses_request_spool.read_count_for_test(),
-        spool_reads + 1,
+        spool_reads,
         "the source archive worker preserves conversation content without another request-spool read"
     );
     pool.close().await;
@@ -763,7 +763,7 @@ async fn codex_failed_then_bare_secret_event_is_redacted_for_delivery_and_preser
     let upstream = MockServer::start().await;
     let sse = concat!(
         "event: response.failed\n",
-        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-failed\",\"error\":{\"message\":\"provider-payload-secret\"}}}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-failed\",\"error\":{\"message\":\"provider-secret\",\"token\":\"secret-token\"}}}\n\n",
         "event: Authorization-Bearer-bare-event-secret\n\n",
         "data: [DONE]\n\n"
     );
@@ -788,9 +788,8 @@ async fn codex_failed_then_bare_secret_event_is_redacted_for_delivery_and_preser
         .await
         .unwrap();
     let delivered = String::from_utf8(body.to_vec()).unwrap();
-    assert!(delivered.contains("upstream request failed"));
+    assert_codex_supplier_failure_terminal(&delivered);
     assert!(delivered.contains("data: [DONE]"));
-    assert!(!delivered.contains("provider-payload-secret"));
     assert!(!delivered.contains("bare-event-secret"));
 
     let receipt = cancellation::assert_unknown_receipt(

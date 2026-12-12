@@ -187,8 +187,6 @@ impl RuntimeSnapshot {
                 || plugin.manifest.contributions.request_rewrite
         }) {
             let id = &plugin.manifest.id;
-            let (plugin_context, current) = decision
-                .project_context(&context, decision.request_json.as_ref().unwrap_or(request));
             let epoch = {
                 let mut circuits = self.circuits.lock().map_err(|_| {
                     AppError::internal("lifecycle_apply_traffic_with_config_and_memory_1")
@@ -204,9 +202,12 @@ impl RuntimeSnapshot {
             // budgets. Restrict this invocation to exactly one installed plugin.
             let mut runtime = self.runtime.clone();
             runtime.plugins = Arc::new(vec![plugin.clone()]);
-            let result =
-                runtime.apply_traffic_with_config(plugin_context, current.as_ref(), configurations);
-            drop(current);
+            let result = runtime.apply_traffic_with_inherited_model(
+                context.clone(),
+                decision.request_json.as_ref().unwrap_or(request),
+                configurations,
+                decision.model.as_deref(),
+            );
             let mut circuits = self.circuits.lock().map_err(|_| {
                 AppError::internal("lifecycle_apply_traffic_with_config_and_memory_2")
             })?;

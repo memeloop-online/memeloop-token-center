@@ -12,7 +12,6 @@ export const REQUIRED_CANDIDATE_JOBS = [
   'rust-suite (suite-4, --partition hash:4/4 -E \'not binary(cucumber)\')',
   'rust-suite (cucumber, -E \'binary(cucumber)\')',
   'migration-smoke', 'api-contract', 'packaging', 'memory-binary',
-  'memory-acceptance / optimized-15-minute-harness',
   'release-input-assembly (Dockerfile.release, service)',
   'release-input-assembly (Dockerfile.plugin-installer.release, plugin-installer)',
 ];

@@ -1428,6 +1428,10 @@ fn render_allocator(output: &mut String) {
             );
         }
     }
+    if let Some(bytes) = sqlx::sqlite::current_memory_used() {
+        output.push_str("# TYPE memeloop_token_center_sqlite_heap_bytes gauge\n");
+        let _ = writeln!(output, "memeloop_token_center_sqlite_heap_bytes {bytes}");
+    }
     let native = native_allocator_runtime_metrics();
     output.push_str(
         "# HELP memeloop_token_center_native_allocator_bytes glibc main-arena allocator accounting for native dependencies.\n",

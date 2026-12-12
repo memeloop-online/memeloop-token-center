@@ -28,7 +28,7 @@ const ORPHANED_RESERVATION_REAPER_INTERVAL: Duration = Duration::from_secs(5 * 6
 // 必须在后台持续回收，否则会把存储 IO 拖垮。
 const PROJECTION_OUTBOX_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const GENERATION_INTERVAL: Duration = Duration::from_millis(500);
-const PROJECTION_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const PROJECTION_INTERVAL: Duration = Duration::from_secs(1);
 const OAUTH_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const CODEX_MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PLUGIN_SERVICE_DATA_INTERVAL: Duration = Duration::from_secs(5);
@@ -139,9 +139,11 @@ async fn refresh_oauth_batch(
         candidates = accounts.len(),
         "OAuth renewal phase"
     );
-    // A selection page is not an exchange budget. Reuse the existing auxiliary
-    // pool capacity with at most two owned account operations per worker.
-    let concurrency = state.config.database_aux_pool_max_connections.clamp(1, 2) as usize;
+    // Reuse the auxiliary pool budget, bounded by this selection page.
+    let concurrency = (state.config.database_aux_pool_max_connections as usize).min(accounts.len());
+    if concurrency == 0 {
+        return Ok(());
+    }
     let mut candidates = stream::iter(accounts)
         .map(|(account_id, generation)| async move {
             if *shutdown.borrow() {
@@ -245,6 +247,10 @@ pub async fn run_for_role_until_shutdown(
     shutdown: watch::Receiver<bool>,
     oauth_shutdown: watch::Receiver<bool>,
 ) {
+    if role == crate::config::RuntimeRole::ConversationProjector {
+        run_conversation_projector(state, shutdown).await;
+        return;
+    }
     let delivery = async {
         run_periodic(Duration::from_secs(1), shutdown.clone(), || {
             state.upstream_quota.oauth_rejections.flush(&state)
@@ -618,29 +624,12 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         "conversation_identity",
         PROJECTION_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
-            let (live_after, history_before) = identity_projection_cursor.lock().unwrap().clone();
-            tracing::debug!(target: "mtc_identity_projection", stage = "tick_start",
-                ?live_after, ?history_before, "conversation identity progress");
-            match state
-                .db
-                .project_declared_conversation_identity_pages(
-                    live_after.as_deref(),
-                    history_before.as_deref(),
-                    PROJECTION_BATCH_LIMIT,
-                )
-                .await
-            {
-                Ok(next) => {
-                    *identity_projection_cursor.lock().unwrap() = next;
-                    tracing::debug!(target: "mtc_identity_projection", stage = "cursor_committed",
-                        "conversation identity progress");
-                }
-                Err(error) => {
-                    tracing::debug!(target: "mtc_identity_projection", stage = "tick_failed",
-                        "conversation identity progress");
-                    tracing::error!(%error, "worker failed to publish declared conversation identities")
-                }
-            }
+            project_conversation_identity_page(
+                state,
+                &identity_projection_cursor,
+                PROJECTION_BATCH_LIMIT,
+            )
+            .await;
         }
     );
     // Recovery obligations have independent serial lanes: historical object IO
@@ -1226,14 +1215,104 @@ async fn supervise_roles_with_early_oauth_shutdown(
     assert!(!failed, "background worker role failed");
 }
 
+// Dedicated limits are deliberately fixed and separate from Worker defaults.
+const CONVERSATION_PROJECTOR_BATCH: i64 = 4;
+const CONVERSATION_PROJECTOR_PARALLELISM: i64 = 2;
+
+async fn project_conversation_identity_page(
+    state: &AppState,
+    cursor: &Mutex<(Option<String>, Option<String>)>,
+    limit: i64,
+) {
+    let (live_after, history_before) = cursor.lock().unwrap().clone();
+    tracing::debug!(target: "mtc_identity_projection", stage = "tick_start",
+                ?live_after, ?history_before, "conversation identity progress");
+    match state
+        .db
+        .project_declared_conversation_identity_pages(
+            live_after.as_deref(),
+            history_before.as_deref(),
+            limit,
+        )
+        .await
+    {
+        Ok(next) => {
+            *cursor.lock().unwrap() = next;
+            tracing::debug!(target: "mtc_identity_projection", stage = "cursor_committed",
+                        "conversation identity progress");
+        }
+        Err(error) => {
+            tracing::debug!(target: "mtc_identity_projection", stage = "tick_failed",
+                        "conversation identity progress");
+            tracing::error!(%error, "worker failed to publish declared conversation identities")
+        }
+    }
+}
+
+async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<bool>) {
+    let (role_stop, role_shutdown) = watch::channel(false);
+    let (oauth_stop, oauth_shutdown) = watch::channel(false);
+    let mut roles = JoinSet::new();
+    let projection_state = state.clone();
+    let projection_shutdown = role_shutdown.clone();
+    roles.spawn(async move {
+        let cursor = Mutex::new((None, None));
+        run_periodic(PROJECTION_INTERVAL, projection_shutdown, || async {
+            // Each SQL statement uses the dedicated connection deadline. Archive
+            // operations retain their existing individual I/O deadlines and lease
+            // heartbeats; elapsed wall time alone never cancels progressing work.
+            {
+                process_terminal_projection_batch_with_limit(&projection_state, Uuid::now_v7(), CONVERSATION_PROJECTOR_BATCH).await;
+                project_conversation_identity_page(&projection_state, &cursor, CONVERSATION_PROJECTOR_BATCH).await;
+                if let Err(error) = crate::session_response_worker::process_one(&projection_state).await {
+                    tracing::warn!(%error, "conversation projector response reading remains pending");
+                }
+            }
+        }).await;
+        "conversation_projector_identity"
+    });
+    roles.spawn(async move {
+        run_conversation_projection_with_limits(
+            &state,
+            role_shutdown,
+            CONVERSATION_PROJECTOR_PARALLELISM,
+            true,
+        )
+        .await;
+        "conversation_projection"
+    });
+    supervise_roles_with_early_oauth_shutdown(
+        roles,
+        OAuthRefreshRoles {
+            roles: JoinSet::new(),
+            stop: oauth_stop,
+            shutdown: oauth_shutdown,
+            grace: SHUTDOWN_GRACE,
+        },
+        role_stop,
+        shutdown,
+        SHUTDOWN_GRACE,
+        BlockingTasks::new(),
+    )
+    .await;
+}
+
 async fn process_terminal_projection_batch(state: &AppState, lease_owner: Uuid) {
+    process_terminal_projection_batch_with_limit(state, lease_owner, PROJECTION_BATCH_LIMIT).await;
+}
+
+async fn process_terminal_projection_batch_with_limit(
+    state: &AppState,
+    lease_owner: Uuid,
+    limit: i64,
+) {
     let batch_started = std::time::Instant::now();
     let mut batch = crate::db::TerminalProjectionBatchTimings::default();
     let started = std::time::Instant::now();
     tracing::debug!(%lease_owner, stage = "claim_start", "terminal projection stage");
     let tasks = match state
         .db
-        .claim_terminal_projection_tasks(lease_owner, PROJECTION_BATCH_LIMIT)
+        .claim_terminal_projection_tasks(lease_owner, limit)
         .await
     {
         Ok(tasks) => tasks,
@@ -1337,7 +1416,16 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
     );
 }
 
-async fn run_conversation_projection(state: &AppState, mut shutdown: watch::Receiver<bool>) {
+async fn run_conversation_projection(state: &AppState, shutdown: watch::Receiver<bool>) {
+    run_conversation_projection_with_limits(state, shutdown, PROJECTION_BATCH_LIMIT, false).await;
+}
+
+async fn run_conversation_projection_with_limits(
+    state: &AppState,
+    mut shutdown: watch::Receiver<bool>,
+    parallelism: i64,
+    refill_on_tick_only: bool,
+) {
     let mut running = JoinSet::new();
     let mut claim_turn = 0usize;
     let mut ticks = tokio::time::interval(PROJECTION_INTERVAL);
@@ -1352,10 +1440,13 @@ async fn run_conversation_projection(state: &AppState, mut shutdown: watch::Rece
             }
             Some(result) = running.join_next(), if !running.is_empty() => {
                 if let Err(error) = result { tracing::error!(%error, "conversation archive task stopped"); }
+                // Dedicated consumers refill only on a clock tick. Broad Worker
+                // keeps its existing completion-driven throughput.
+                if refill_on_tick_only { continue; }
             }
             _ = ticks.tick() => {}
         }
-        let available = PROJECTION_BATCH_LIMIT - running.len() as i64;
+        let available = parallelism - running.len() as i64;
         if available == 0 {
             continue;
         }
@@ -1370,7 +1461,8 @@ async fn run_conversation_projection(state: &AppState, mut shutdown: watch::Rece
                 for task in tasks {
                     let state = state.clone();
                     running.spawn(async move {
-                    match archive_session_body(&state, owner, task.request_id).await {
+                    let result = archive_session_body(&state, owner, task.request_id).await;
+                    match result {
                         Ok(true) => state.metrics.observe_background_projection(BackgroundProjectionKind::Conversation, true),
                         Ok(false) => {},
                         Err(error) => {
@@ -1397,7 +1489,15 @@ pub async fn archive_session_body(
     lease_owner: Uuid,
     request_id: Uuid,
 ) -> Result<bool, AppError> {
-    archive_session_body_with_lease(state, lease_owner, request_id, false).await
+    archive_session_body_with_lease(
+        &state.db,
+        &state.archive,
+        lease_owner,
+        request_id,
+        false,
+        None,
+    )
+    .await
 }
 
 /// Exact repair keeps the same durable retry transition while returning its
@@ -1407,24 +1507,125 @@ pub async fn recover_claimed_session_body(
     lease_owner: Uuid,
     request_id: Uuid,
 ) -> Result<bool, AppError> {
-    archive_session_body_with_lease(state, lease_owner, request_id, true).await
+    archive_session_body_with_lease(
+        &state.db,
+        &state.archive,
+        lease_owner,
+        request_id,
+        true,
+        None,
+    )
+    .await
+}
+
+/// Claim a single reviewed historical row, then use the normal projection writer.
+pub async fn recover_exact_secondary_session_body(
+    db: &crate::db::Database,
+    archive: &crate::archive::ArchiveStore,
+    exact: &crate::db::ExactSecondaryBodyClaim,
+) -> Result<(bool, bool), AppError> {
+    db.verify_reviewed_session_projection_schema().await?;
+    let owner = Uuid::now_v7();
+    if !db.claim_exact_secondary_session_body(exact, owner).await? {
+        return Ok((false, false));
+    }
+    let projected =
+        archive_session_body_with_lease(db, archive, owner, exact.request_id, true, Some(exact))
+            .await;
+    if !matches!(projected, Ok(true)) {
+        db.release_exact_secondary_session_body(exact, owner)
+            .await?;
+    }
+    Ok((true, projected?))
+}
+
+/// Open only the stores needed for this reviewed archive recovery.
+pub async fn connect_reviewed_session_archive(
+    config: &crate::config::Config,
+) -> Result<(crate::db::Database, crate::archive::ArchiveStore), AppError> {
+    let db = crate::db::Database::connect_for_conversation_projector(
+        &config.database_url,
+        config.database_max_connections,
+        config.database_aux_pool_max_connections,
+    )
+    .await?;
+    db.refresh_http_settings().await?;
+    let archive = crate::archive::ArchiveStore::from_config(config).await?;
+    Ok((db.with_archive(archive.clone()), archive))
+}
+
+/// Deliver the current native history only for the reviewed and readable body.
+pub async fn deliver_exact_secondary_session_history(
+    db: &crate::db::Database,
+    exact: &crate::db::ExactSecondaryBodyClaim,
+) -> Result<bool, AppError> {
+    let Some(sources) = db.reviewed_session_body_history_sources(exact).await? else {
+        return Ok(false);
+    };
+    let http = db
+        .http_clients
+        .handle(crate::http_settings::HttpPurpose::General);
+    let writer = crate::request_history::ClickHouse::from_env_role(http.clone(), "WRITER")?
+        .ok_or_else(|| AppError::storage("exact_session_body_history_target_unavailable"))?;
+    let reader = crate::request_history::ClickHouse::reader_from_env(http)?
+        .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
+    let identity = crate::request_history::HistoryIdentity {
+        source: "native".into(),
+        tenant_id: exact.tenant_id,
+        key_id: exact.key_id,
+        request_id: exact.request_id,
+        created_at: exact.created_at,
+    };
+    let history =
+        crate::request_history::exact_native::deliver(db, &writer, &reader, &identity).await?;
+    let archive = &history.read_model["archive"];
+    if archive["request_object"].as_str() != Some(sources[0].object_locator.as_str())
+        || archive["response_object"].as_str() != Some(sources[1].object_locator.as_str())
+    {
+        return Err(AppError::storage("exact_session_body_history_changed"));
+    }
+    Ok(true)
 }
 
 async fn archive_session_body_with_lease(
-    state: &AppState,
+    db: &crate::db::Database,
+    archive: &crate::archive::ArchiveStore,
     lease_owner: Uuid,
     request_id: Uuid,
     report_deferred_error: bool,
+    exact: Option<&crate::db::ExactSecondaryBodyClaim>,
 ) -> Result<bool, AppError> {
-    if !state
-        .db
+    if !db
         .renew_session_body_archive(lease_owner, request_id)
         .await?
     {
         return Ok(false);
     }
-    let archive =
-        archive_session_body_with_result(state, lease_owner, request_id, report_deferred_error);
+    let projection = Box::pin(archive_session_body_with_result(
+        db,
+        archive,
+        lease_owner,
+        request_id,
+        report_deferred_error,
+        exact,
+    ));
+    drive_archive_with_heartbeat(lease_owner, request_id, projection, || {
+        db.renew_session_body_archive(lease_owner, request_id)
+    })
+    .await
+}
+
+async fn drive_archive_with_heartbeat<A, R, F>(
+    lease_owner: Uuid,
+    request_id: Uuid,
+    archive: A,
+    mut renew: F,
+) -> Result<bool, AppError>
+where
+    A: std::future::Future<Output = Result<bool, AppError>>,
+    R: std::future::Future<Output = Result<bool, AppError>>,
+    F: FnMut() -> R,
+{
     tokio::pin!(archive);
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.tick().await;
@@ -1433,91 +1634,119 @@ async fn archive_session_body_with_lease(
             biased;
             result = &mut archive => return result,
             _ = heartbeat.tick() => {
-                if !state.db.renew_session_body_archive(lease_owner, request_id).await? { return Ok(false); }
+                // The archive may hold the write lock needed by its renewal.
+                // Keep polling it while renewal waits, so it can commit and
+                // release that lock rather than waiting on itself until busy.
+                tracing::debug!(%request_id, %lease_owner, stage = "archive_heartbeat_renew_start", "conversation projection stage");
+                tokio::select! {
+                    biased;
+                    result = &mut archive => return result,
+                    renewed = renew() => {
+                        tracing::debug!(%request_id, %lease_owner, succeeded = renewed.is_ok(), stage = "archive_heartbeat_renew_done", "conversation projection stage");
+                        if !renewed? { return Ok(false); }
+                    }
+                }
             }
         }
     }
 }
 
 async fn archive_session_body_with_result(
-    state: &AppState,
+    db: &crate::db::Database,
+    archive: &crate::archive::ArchiveStore,
     lease_owner: Uuid,
     request_id: Uuid,
     report_deferred_error: bool,
+    exact: Option<&crate::db::ExactSecondaryBodyClaim>,
 ) -> Result<bool, AppError> {
     tracing::debug!(%request_id, %lease_owner, stage = "context_start", "conversation projection stage");
-    let (tenant_id, hints, response_complete) =
-        state.db.conversation_object_context(request_id).await?;
-    let Some(mut locators) = state.db.session_body_locators(request_id).await? else {
+    let (tenant_id, hints, response_complete) = db.conversation_object_context(request_id).await?;
+    let Some(mut locators) = db.session_body_locators(request_id).await? else {
+        if exact.is_some() {
+            return Err(AppError::storage("exact_session_body_source_changed"));
+        }
         return skip_session_body(
-            state,
+            db,
             lease_owner,
             request_id,
             "session_body_skipped_missing_request_locator",
         )
         .await;
     };
+    if let Some(exact) = exact
+        && (tenant_id != exact.tenant_id
+            || !response_complete
+            || locators.pending
+            || locators.request != exact.request.object_locator
+            || locators.response.as_deref() != Some(exact.response.object_locator.as_str()))
+    {
+        return Err(AppError::storage("exact_session_body_source_changed"));
+    }
     #[cfg(test)]
     crate::db::Database::wait_raw_projection_gate_for_test(request_id).await;
     tracing::debug!(%request_id, %lease_owner, stage = "raw_response_reference_start", "conversation projection stage");
-    if let Some(response) = state
-        .archive
+    if let Some(response) = archive
         .raw_capture_reference(tenant_id, request_id, "response")
         .await?
     {
-        if !state
-            .db
+        if exact.is_some_and(|exact| !crate::archive::same_raw_bytes(&exact.response, &response)) {
+            return Err(AppError::storage("exact_session_body_source_changed"));
+        }
+        if !db
             .renew_session_body_archive(lease_owner, request_id)
             .await?
         {
             return Ok(false);
         }
-        if !state
-            .db
-            .bind_raw_capture_for_projection(
-                tenant_id,
-                request_id,
-                "response",
-                &response,
-                lease_owner,
-            )
-            .await?
+        if exact.is_none()
+            && !db
+                .bind_raw_capture_for_projection(
+                    tenant_id,
+                    request_id,
+                    "response",
+                    &response,
+                    lease_owner,
+                )
+                .await?
         {
             return Ok(false);
         }
         locators.response = Some(response.object_locator);
         locators.pending = false;
-    } else if state
-        .archive
+    } else if archive
         .raw_capture_failed(tenant_id, request_id, "response")
         .await?
     {
+        if exact.is_some() {
+            return Err(AppError::storage("exact_session_body_source_changed"));
+        }
         locators.response = None;
         locators.pending = false;
     }
     tracing::debug!(%request_id, %lease_owner, stage = "raw_request_reference_start", "conversation projection stage");
-    if let Some(request) = state
-        .archive
+    if let Some(request) = archive
         .raw_capture_reference(tenant_id, request_id, "request")
         .await?
     {
-        if !state
-            .db
+        if exact.is_some_and(|exact| !crate::archive::same_raw_bytes(&exact.request, &request)) {
+            return Err(AppError::storage("exact_session_body_source_changed"));
+        }
+        if !db
             .renew_session_body_archive(lease_owner, request_id)
             .await?
         {
             return Ok(false);
         }
-        if !state
-            .db
-            .bind_raw_capture_for_projection(
-                tenant_id,
-                request_id,
-                "request",
-                &request,
-                lease_owner,
-            )
-            .await?
+        if exact.is_none()
+            && !db
+                .bind_raw_capture_for_projection(
+                    tenant_id,
+                    request_id,
+                    "request",
+                    &request,
+                    lease_owner,
+                )
+                .await?
         {
             return Ok(false);
         }
@@ -1525,25 +1754,31 @@ async fn archive_session_body_with_result(
         locators.source_identity = None;
     }
     let request_capture_pending = locators.request == format!("gap://{request_id}/request")
-        && !state
-            .archive
+        && !archive
             .raw_capture_failed(tenant_id, request_id, "request")
             .await?;
+    if exact.is_some()
+        && (locators.pending
+            || request_capture_pending
+            || missing_raw_document(&locators.request)
+            || locators
+                .response
+                .as_deref()
+                .is_none_or(missing_raw_document))
+    {
+        return Err(AppError::storage("exact_session_body_source_changed"));
+    }
     if locators.pending || request_capture_pending {
         tracing::debug!(%request_id, %lease_owner, raw_pending = locators.pending, request_capture_pending, stage = "raw_pending_defer", "conversation projection stage");
-        state
-            .db
-            .project_claimed_conversation_identity(lease_owner, request_id)
+        db.project_claimed_conversation_identity(lease_owner, request_id)
             .await?;
-        state
-            .db
-            .defer_pending_session_body_archive(lease_owner, request_id)
+        db.defer_pending_session_body_archive(lease_owner, request_id)
             .await?;
         return Ok(false);
     }
     if missing_raw_document(&locators.request) {
         return skip_session_body(
-            state,
+            db,
             lease_owner,
             request_id,
             "session_body_skipped_missing_request_locator",
@@ -1551,9 +1786,9 @@ async fn archive_session_body_with_result(
         .await;
     }
     tracing::debug!(%request_id, %lease_owner, stage = "source_stream_start", "conversation projection stage");
-    let prepared = state
-        .archive
-        .prepare_session_body_streamed(
+    let prepared = archive
+        .prepare_session_body_with_exact_sources(
+            Some(db.clone()),
             tenant_id,
             request_id,
             hints,
@@ -1563,14 +1798,18 @@ async fn archive_session_body_with_result(
                 .clone()
                 .filter(|locator| !missing_raw_document(locator)),
             response_complete,
+            exact.map(|exact| [exact.request.clone(), exact.response.clone()]),
         )
         .await;
     tracing::debug!(%request_id, %lease_owner, succeeded = prepared.is_ok(), stage = "source_stream_done", "conversation projection stage");
     let prepared = match prepared {
         Ok(Some(prepared)) => prepared,
+        Ok(None) if exact.is_some() => {
+            return Err(AppError::storage("exact_session_body_coverage_incomplete"));
+        }
         Ok(None) => {
             return skip_session_body(
-                state,
+                db,
                 lease_owner,
                 request_id,
                 "session_body_skipped_archive_unreadable",
@@ -1578,27 +1817,22 @@ async fn archive_session_body_with_result(
             .await;
         }
         Err(error) => {
+            if exact.is_some() {
+                return Err(error);
+            }
             let retry = if let Some(identity) = locators.source_identity {
-                state
-                    .archive
-                    .source_object_exists(&locators.request)
-                    .await?
+                archive.source_object_exists(&locators.request).await?
                     || (!locators.source_failed
-                        && !state
-                            .db
+                        && !db
                             .recover_request_source(identity, &locators.request)
                             .await?)
             } else {
                 !missing_raw_document(&locators.request)
             };
             if retry {
-                state
-                    .db
-                    .project_claimed_conversation_identity(lease_owner, request_id)
+                db.project_claimed_conversation_identity(lease_owner, request_id)
                     .await?;
-                state
-                    .db
-                    .defer_session_body_archive(lease_owner, request_id)
+                db.defer_session_body_archive(lease_owner, request_id)
                     .await?;
                 return if report_deferred_error {
                     Err(error)
@@ -1610,12 +1844,11 @@ async fn archive_session_body_with_result(
                 // The writer's lease has been fenced and its actual source is
                 // absent. Keep explicit loss evidence; SQL snapshots are not
                 // substitutes for the missing original request.
-                state
-                    .archive
+                archive
                     .publish_raw_capture_failure(tenant_id, request_id, "request")
                     .await?;
                 return skip_session_body(
-                    state,
+                    db,
                     lease_owner,
                     request_id,
                     "session_body_skipped_missing_source",
@@ -1625,30 +1858,36 @@ async fn archive_session_body_with_result(
             return Err(error);
         }
     };
-    if let Some(identity) = locators.source_identity
+    if exact.is_some() && !prepared.coverage_complete {
+        return Err(AppError::storage("exact_session_body_coverage_incomplete"));
+    }
+    if exact.is_none()
+        && let Some(identity) = locators.source_identity
         && !locators.source_recorded
     {
-        state
-            .db
-            .record_request_source(
-                identity,
-                &locators.request,
-                prepared.request_size,
-                prepared.request_digest,
-                true,
-            )
-            .await?;
+        db.record_request_source(
+            identity,
+            &locators.request,
+            prepared.request_size,
+            prepared.request_digest,
+            true,
+        )
+        .await?;
     }
-    for side in ["request", "response"] {
-        if let Some(object) = state
-            .archive
-            .raw_capture_reference(tenant_id, request_id, side)
-            .await?
-        {
-            if !state
-                .db
-                .bind_raw_capture_for_projection(tenant_id, request_id, side, &object, lease_owner)
+    if exact.is_none() {
+        for side in ["request", "response"] {
+            if let Some(object) = archive
+                .raw_capture_reference(tenant_id, request_id, side)
                 .await?
+                && !db
+                    .bind_raw_capture_for_projection(
+                        tenant_id,
+                        request_id,
+                        side,
+                        &object,
+                        lease_owner,
+                    )
+                    .await?
             {
                 return Ok(false);
             }
@@ -1660,28 +1899,40 @@ async fn archive_session_body_with_result(
         media,
         publication,
         coverage_complete,
+        exact_raw_objects,
         ..
     } = prepared;
-    if !state
-        .db
-        .prepare_archived_session_body_archive(lease_owner, request_id, atoms, &nodes, &media)
-        .await?
-    {
-        return Ok(false);
-    }
-    if coverage_complete
-        && !state
-            .db
-            .retain_semantic_coverage_obligation(lease_owner, request_id, &publication)
-            .await?
-    {
-        return Ok(false);
-    }
     tracing::debug!(%request_id, %lease_owner, stage = "semantic_projection_start", "conversation projection stage");
-    let result = state
-        .db
-        .project_claimed_conversation_projection_task(lease_owner, request_id)
-        .await;
+    let result = if let Some(exact) = exact {
+        let objects = exact_raw_objects
+            .ok_or_else(|| AppError::storage("exact_session_body_coverage_incomplete"))?;
+        db.project_exact_secondary_session_body(
+            lease_owner,
+            exact,
+            atoms,
+            &nodes,
+            &media,
+            &publication,
+            &objects,
+        )
+        .await
+    } else {
+        if !db
+            .prepare_archived_session_body_archive(lease_owner, request_id, atoms, &nodes, &media)
+            .await?
+        {
+            return Ok(false);
+        }
+        if coverage_complete
+            && !db
+                .retain_semantic_coverage_obligation(lease_owner, request_id, &publication)
+                .await?
+        {
+            return Ok(false);
+        }
+        db.project_claimed_conversation_projection_task(lease_owner, request_id)
+            .await
+    };
     tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), stage = "semantic_projection_done", "conversation projection stage");
     let projected = result?;
     #[cfg(test)]
@@ -1694,13 +1945,11 @@ async fn archive_session_body_with_result(
         && coverage_complete
         && let Some(head) = nodes.last()
     {
-        let binding = state
-            .db
+        let binding = db
             .semantic_archive_binding(tenant_id, request_id, &head.node_hash)
             .await?
             .ok_or_else(|| AppError::storage("semantic_sql_binding_not_committed"))?;
-        state
-            .archive
+        archive
             .confirm_semantic_coverage(&publication, &binding)
             .await?;
     }
@@ -1710,19 +1959,15 @@ async fn archive_session_body_with_result(
 }
 
 async fn skip_session_body(
-    state: &AppState,
+    db: &crate::db::Database,
     lease_owner: Uuid,
     request_id: Uuid,
     reason: &'static str,
 ) -> Result<bool, AppError> {
-    state
-        .db
-        .project_claimed_conversation_identity(lease_owner, request_id)
+    db.project_claimed_conversation_identity(lease_owner, request_id)
         .await?;
     tracing::warn!(%request_id, reason, "会话正文归档跳过这条请求");
-    state
-        .db
-        .skip_session_body_archive(lease_owner, request_id, reason)
+    db.skip_session_body_archive(lease_owner, request_id, reason)
         .await?;
     Ok(false)
 }
@@ -1755,6 +2000,101 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn sqlite_archive_commits_while_heartbeat_renewal_is_pending() {
+        use std::{future::Future, sync::Arc};
+
+        let directory = tempfile::tempdir().unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect(&format!(
+                "sqlite://{}?mode=rwc",
+                directory.path().join("heartbeat.db").display()
+            ))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE lease (owner TEXT PRIMARY KEY, archived INTEGER NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let owner = Uuid::now_v7();
+        sqlx::query("INSERT INTO lease VALUES (?, 0)")
+            .bind(owner.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Check out the renewal connection before taking the archive write lock.
+        // Its UPDATE must not report pool acquisition as SQL Pending.
+        let renewal_connection = pool.acquire().await.unwrap();
+        let mut transaction = pool.begin().await.unwrap();
+        assert_eq!(pool.size(), 2);
+        assert_eq!(pool.num_idle(), 0);
+        // Hold the same real SQLite write lock needed by the heartbeat UPDATE.
+        sqlx::query("UPDATE lease SET archived = 1 WHERE owner = ?")
+            .bind(owner.to_string())
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        let pending = Arc::new(tokio::sync::Notify::new());
+        let archive_pending = pending.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let archive = async move {
+            started.send(()).unwrap();
+            archive_pending.notified().await;
+            transaction.commit().await?;
+            eprintln!("archive heartbeat contract: renewal_pending -> archive_committed");
+            Ok(true)
+        };
+        let mut renewal_connection = Some(renewal_connection);
+        let renew_pending = pending.clone();
+        tokio::time::pause();
+        let task = tokio::spawn(drive_archive_with_heartbeat(
+            owner,
+            Uuid::now_v7(),
+            archive,
+            move || {
+                let mut connection = renewal_connection
+                    .take()
+                    .expect("archive completes during its first pending heartbeat");
+                let pending = renew_pending.clone();
+                async move {
+                    let renewal =
+                        sqlx::query("UPDATE lease SET archived = archived WHERE owner = ?")
+                            .bind(owner.to_string())
+                            .execute(&mut *connection);
+                    tokio::pin!(renewal);
+                    std::future::poll_fn(|cx| {
+                        let result = renewal.as_mut().poll(cx);
+                        if result.is_pending() {
+                            // This notification is emitted only after polling the actual SQL.
+                            pending.notify_one();
+                        }
+                        result
+                    })
+                    .await?;
+                    Ok(true)
+                }
+            },
+        ));
+        ready.await.unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("archive must progress while its heartbeat waits")
+                .unwrap()
+                .unwrap()
+        );
+        let archived: i64 = sqlx::query_scalar("SELECT archived FROM lease WHERE owner = ?")
+            .bind(owner.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(archived, 1);
+        pool.close().await;
+    }
 
     #[tokio::test]
     async fn oauth_worker_keeps_durable_refresh_and_continues_after_stalled_price_followup() {

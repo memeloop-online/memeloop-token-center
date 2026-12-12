@@ -1,36 +1,6 @@
 use super::*;
 
-const ROUTE_SWITCH_SQL_PR422_ABA79EFE: &str = r#"
-CREATE TABLE ledger_resource_route_switches (
-    operation_id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL,
-    route_id TEXT NOT NULL,
-    source_upstream_account_id TEXT NOT NULL,
-    target_upstream_account_id TEXT NOT NULL,
-    expected_route_updated_at BIGINT NOT NULL,
-    expected_source_updated_at BIGINT NOT NULL,
-    expected_target_updated_at BIGINT NOT NULL,
-    expected_grant_revision BIGINT NOT NULL,
-    before_snapshot_json TEXT NOT NULL,
-    after_snapshot_json TEXT NOT NULL,
-    status TEXT NOT NULL,
-    actor_service_id TEXT,
-    created_at BIGINT NOT NULL,
-    applied_at BIGINT,
-    rolled_back_at BIGINT,
-    rollback_updated_at BIGINT,
-    FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE RESTRICT,
-    CHECK (source_upstream_account_id <> target_upstream_account_id),
-    CHECK (expected_route_updated_at >= 0),
-    CHECK (expected_source_updated_at >= 0),
-    CHECK (expected_target_updated_at >= 0),
-    CHECK (expected_grant_revision >= 0),
-    CHECK (status IN ('planned', 'applied', 'rolled_back'))
-);
-
-CREATE INDEX ledger_resource_route_switches_tenant_created_idx
-    ON ledger_resource_route_switches (tenant_id, created_at DESC, operation_id);
-"#;
+const ROUTE_SWITCH_SQL_PR422_ABA79EFE: &str = super::forward_114::SQL;
 
 async fn upgrade_contract(database: &Database) {
     database.migrate().await.unwrap();
@@ -83,6 +53,7 @@ async fn upgrade_contract(database: &Database) {
     assert!(versions.contains(&121));
     assert!(versions.contains(&125));
     assert!(versions.contains(&126));
+    crate::db::migrations::remove_post153_fixture_schema(database).await;
     for statement in [
         "DROP TABLE session_relationships",
         "DROP TABLE session_thread_parents",
@@ -237,8 +208,8 @@ async fn upgrade_contract(database: &Database) {
             .unwrap();
     let late = [
         Migration {
-            version: 114,
-            name: "audited ledger resource route switches",
+            version: super::forward_114::VERSION,
+            name: super::forward_114::NAME,
             sql: ROUTE_SWITCH_SQL_PR422_ABA79EFE,
         },
         Migration {
@@ -263,12 +234,32 @@ async fn upgrade_contract(database: &Database) {
             .await
             .unwrap();
     assert_eq!(applied_at, replayed_at);
-    let tail: Vec<i64> = sqlx::query_scalar(
+    let mut tail: Vec<i64> = sqlx::query_scalar(
         "SELECT version FROM schema_migrations WHERE version >= 117 ORDER BY version",
     )
     .fetch_all(&database.pool)
     .await
     .unwrap();
+    if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        // This upgrade installs the authenticated forward replacement, not the
+        // old partition-wide SQL. Verify the real catalog before comparing
+        // coverage; never manufacture an applied migration 164 receipt.
+        let mut transaction = database.pool.begin().await.unwrap();
+        assert!(
+            super::started_duty::verified(&mut transaction)
+                .await
+                .unwrap()
+        );
+        let historical164: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version=164")
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        assert_eq!(historical164, 0);
+        transaction.rollback().await.unwrap();
+        tail.push(164);
+        tail.sort_unstable();
+    }
     assert_eq!(
         tail,
         migrations
@@ -344,6 +335,15 @@ async fn upgrade_contract(database: &Database) {
         .execute(&database.pool)
         .await
         .unwrap();
+    if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        // This second rewind undoes only151, retaining the canonical identity
+        // schema. Replay the real owned step before strict full-catalog startup.
+        let mut transaction = database.pool.begin().await.unwrap();
+        apply_migration_range(&mut transaction, migrations, 151, 151)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+    }
     database.migrate().await.unwrap();
     let saved =
         sqlx::query("SELECT * FROM upstream_transport_proxy_selections WHERE account_id = $1")
@@ -405,7 +405,8 @@ fn terminal_projection_migration_precedes_routing_snapshot_in_both_registries() 
             vec![
                 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132,
                 133, 134, 135, 136, 137, 138, 139, 140, 141, 143, 144, 145, 146, 147, 148, 149,
-                150, 151, 152, 153
+                150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165,
+                166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176
             ]
         );
     }

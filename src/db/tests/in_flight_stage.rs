@@ -133,6 +133,18 @@ async fn assert_in_flight_stage_contract(database_url: &str) {
             .await
             .is_err()
     );
+    // Observation jobs may complete out of order: the older body observation
+    // must not move an open request backwards after delivery has begun.
+    database
+        .record_proxy_in_flight_stage(
+            request_id,
+            key.tenant_id,
+            key.key_id,
+            reservation.id,
+            "upstream_response_body",
+        )
+        .await
+        .unwrap();
     let unchanged: Option<String> =
         sqlx::query_scalar("SELECT in_flight_stage FROM request_records WHERE id = $1")
             .bind(request_id.to_string())
@@ -164,16 +176,22 @@ async fn assert_in_flight_stage_contract(database_url: &str) {
         })
         .await
         .unwrap();
-    database
-        .record_proxy_in_flight_stage(
-            request_id,
-            key.tenant_id,
-            key.key_id,
-            reservation.id,
-            "upstream_response_headers",
-        )
-        .await
-        .unwrap();
+    for stage in [
+        "upstream_response_headers",
+        "upstream_response_body",
+        "response_delivery",
+    ] {
+        database
+            .record_proxy_in_flight_stage(
+                request_id,
+                key.tenant_id,
+                key.key_id,
+                reservation.id,
+                stage,
+            )
+            .await
+            .unwrap();
+    }
     let bind = request_id.to_string();
     let error_code: Option<String> =
         sqlx::query_scalar("SELECT error_code FROM request_records WHERE id = $1")

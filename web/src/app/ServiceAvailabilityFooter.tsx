@@ -5,7 +5,7 @@ import { useI18n } from '../i18n';
 const copy = {
   'zh-CN': {
     title: '服务状态', retry: '重新读取状态',
-    unknown: '无法读取服务状态。数据是否可用尚未确认；无需因此重新填写服务凭据。',
+    unknown: '暂时无法确认服务状态。',
     initializing: '服务正在启动，暂时无法读取数据或验证权限。',
     database_storage_full: '数据库报告存储空间已满，必要的数据库写入不可用。请联系服务运维；无需重新填写服务凭据。',
     database_unavailable: '数据库暂时不可用，无法确认数据和权限。请等待服务恢复；无需重新填写服务凭据。',
@@ -16,7 +16,7 @@ const copy = {
   },
   en: {
     title: 'Service status', retry: 'Read status again',
-    unknown: 'Service status cannot be read. Data availability is unverified; you do not need to re-enter service credentials.',
+    unknown: 'Service status is temporarily unknown.',
     initializing: 'The service is starting. Data and permission checks are temporarily unavailable.',
     database_storage_full: 'The database reported full storage. Required database writes are unavailable. Contact the service operator; you do not need to re-enter service credentials.',
     database_unavailable: 'The database is unavailable. Data and permissions cannot be verified. Wait for service recovery; you do not need to re-enter service credentials.',
@@ -48,7 +48,7 @@ export function ServiceAvailabilityFooter() {
       request = controller;
       try {
         const response = await fetch('/ui-assets/service-status', {
-          cache: 'no-store', credentials: 'omit', signal: controller.signal,
+          cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: controller.signal,
         });
         const value = await response.json() as Health;
         if (![200, 503].includes(response.status) || !['ready', 'degraded', 'not_ready'].includes(value.status)) throw new Error();

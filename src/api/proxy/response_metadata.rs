@@ -95,13 +95,17 @@ pub(super) fn merge_streaming_usage(current: &mut TokenUsage, next: TokenUsage) 
     Ok(())
 }
 
+pub(super) fn extract_usage_from_value_checked(value: &Value) -> ExtractedUsage {
+    match usage_from_value_checked(value) {
+        Ok(Some(usage)) => ExtractedUsage::Valid(usage),
+        Ok(None) => ExtractedUsage::Missing,
+        Err(()) => ExtractedUsage::Invalid,
+    }
+}
+
 pub(super) fn extract_usage_checked(body: &[u8]) -> ExtractedUsage {
     if let Ok(value) = serde_json::from_slice::<Value>(body) {
-        return match usage_from_value_checked(&value) {
-            Ok(Some(usage)) => ExtractedUsage::Valid(usage),
-            Ok(None) => ExtractedUsage::Missing,
-            Err(()) => ExtractedUsage::Invalid,
-        };
+        return extract_usage_from_value_checked(&value);
     }
     let mut result: Option<TokenUsage> = None;
     for line in body.split(|byte| *byte == b'\n') {

@@ -12,6 +12,75 @@ use crate::{
     error::AppError,
 };
 
+// This salt is part of the identity recorded in durable locators and receipts.
+const LEGACY_BACKEND_IDENTITY_DOMAIN: &str = "mtc-training-s3-v1";
+
+fn archive_object_backend_identity(
+    settings: &crate::config::ArchiveObjectS3Config,
+) -> Result<String, AppError> {
+    let document = serde_json::to_vec(&(
+        LEGACY_BACKEND_IDENTITY_DOMAIN,
+        &settings.endpoint,
+        &settings.bucket,
+        &settings.region,
+    ))
+    .map_err(|_| AppError::storage("archive_object_backend_configuration_invalid"))?;
+    Ok(blake3::hash(&document).to_hex().to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn set_backend_defaults_for_test(config: &mut Config, cas: bool, staging: bool) {
+    let identity =
+        archive_object_backend_identity(config.archive_object_s3.as_ref().unwrap()).unwrap();
+    config.archive_response_write_rules = Some(
+        serde_json::json!({
+            "version": 1,
+            "rules": [],
+            "defaults": {
+                "cas_backend_identity": cas.then_some(identity.as_str()),
+                "staging_backend_identity": staging.then_some(identity.as_str()),
+            },
+        })
+        .to_string(),
+    );
+}
+
+fn build_bound_object_backend(
+    settings: &crate::config::ArchiveObjectS3Config,
+    config: &Config,
+) -> Result<super::routing::BoundObjectBackend, AppError> {
+    let identity = archive_object_backend_identity(settings)?;
+    let store = AmazonS3Builder::new()
+        .with_endpoint(&settings.endpoint)
+        .with_bucket_name(&settings.bucket)
+        .with_region(&settings.region)
+        .with_access_key_id(&settings.access_key)
+        .with_secret_access_key(&settings.secret_key)
+        .with_allow_http(settings.allow_http)
+        .with_copy_if_not_exists(S3CopyIfNotExists::Multipart)
+        .with_client_options(
+            ClientOptions::new()
+                .with_allow_http(settings.allow_http)
+                .with_connect_timeout(Duration::from_millis(
+                    config.s3_timeouts.connect_millis.into(),
+                ))
+                .with_timeout(Duration::from_millis(
+                    config.s3_timeouts.request_millis.into(),
+                )),
+        )
+        .with_retry(RetryConfig {
+            max_retries: 3,
+            retry_timeout: Duration::from_secs(10),
+            ..RetryConfig::default()
+        })
+        .build()
+        .map_err(|_| AppError::storage("archive_object_backend_configuration_invalid"))?;
+    Ok(super::routing::BoundObjectBackend {
+        store: Arc::new(store),
+        identity,
+    })
+}
+
 impl ArchiveStore {
     #[cfg(test)]
     pub(crate) fn memory_for_test() -> Self {
@@ -28,20 +97,20 @@ impl ArchiveStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn training_memory_for_test() -> Self {
+    pub(crate) fn bound_object_memory_for_test() -> Self {
         let mut archive = super::tests::memory_store();
-        archive.training = Some(super::routing::TrainingStore {
+        archive.bound_objects = Some(super::routing::BoundObjectBackend {
             store: Arc::new(InMemory::new()),
             identity: "a".repeat(64),
         });
-        archive.training_cas_writes = true;
+        archive.set_write_defaults_for_test(Some(true), None);
         archive
     }
 
     #[cfg(test)]
-    pub(crate) fn training_staging_memory_for_test() -> Self {
-        let mut archive = Self::training_memory_for_test();
-        archive.training_staging_writes = true;
+    pub(crate) fn bound_staging_memory_for_test() -> Self {
+        let mut archive = Self::bound_object_memory_for_test();
+        archive.set_write_defaults_for_test(None, Some(true));
         archive
     }
 
@@ -50,10 +119,12 @@ impl ArchiveStore {
         &mut self,
         input: Option<&str>,
     ) -> Result<(), AppError> {
-        self.write_rules = super::routing::ArchiveWriteRules::parse(
+        self.write_rules = Arc::new(super::routing::ArchiveWriteRules::parse(
             input,
-            self.training.as_ref().map(|store| store.identity.as_str()),
-        )?;
+            self.bound_objects
+                .as_ref()
+                .map(|store| store.identity.as_str()),
+        )?);
         Ok(())
     }
 
@@ -117,64 +188,35 @@ impl ArchiveStore {
             }
         };
 
-        let training = config
-            .training_s3
+        let build_backend = |settings| build_bound_object_backend(settings, config);
+        let bound_objects = config
+            .archive_object_s3
             .as_ref()
-            .map(|settings| {
-                let identity_document = serde_json::to_vec(&(
-                    "mtc-training-s3-v1",
-                    &settings.endpoint,
-                    &settings.bucket,
-                    &settings.region,
-                ))
-                .map_err(|_| AppError::storage("archive_training_configuration_invalid"))?;
-                let identity = blake3::hash(&identity_document).to_hex().to_string();
-                let store = AmazonS3Builder::new()
-                    .with_endpoint(&settings.endpoint)
-                    .with_bucket_name(&settings.bucket)
-                    .with_region(&settings.region)
-                    .with_access_key_id(&settings.access_key)
-                    .with_secret_access_key(&settings.secret_key)
-                    .with_allow_http(settings.allow_http)
-                    .with_copy_if_not_exists(S3CopyIfNotExists::Multipart)
-                    .with_client_options(
-                        ClientOptions::new()
-                            .with_allow_http(settings.allow_http)
-                            .with_connect_timeout(Duration::from_millis(
-                                config.s3_timeouts.connect_millis.into(),
-                            ))
-                            .with_timeout(Duration::from_millis(
-                                config.s3_timeouts.request_millis.into(),
-                            )),
-                    )
-                    .with_retry(RetryConfig {
-                        max_retries: 3,
-                        retry_timeout: Duration::from_secs(10),
-                        ..RetryConfig::default()
-                    })
-                    .build()
-                    .map_err(|_| AppError::storage("archive_training_configuration_invalid"))?;
-                Ok::<_, AppError>(super::routing::TrainingStore {
-                    store: Arc::new(store),
-                    identity,
-                })
-            })
+            .map(build_backend)
             .transpose()?;
-        if (config.training_cas_writes || config.training_staging_writes) && training.is_none() {
-            return Err(AppError::storage("archive_training_backend_missing"));
+        let historical_objects = config
+            .archive_historical_object_s3
+            .as_ref()
+            .map(build_backend)
+            .transpose()?;
+        if let (Some(active), Some(historical)) = (&bound_objects, &historical_objects)
+            && active.identity == historical.identity
+        {
+            return Err(AppError::storage(
+                "archive_historical_backend_identity_duplicate",
+            ));
         }
 
         let write_rules = super::routing::ArchiveWriteRules::parse(
             config.archive_response_write_rules.as_deref(),
-            training.as_ref().map(|s| s.identity.as_str()),
+            bound_objects.as_ref().map(|s| s.identity.as_str()),
         )?;
         let readiness_path = archive_path(&format!("readiness/{}.bin", uuid::Uuid::now_v7()))?;
         Ok(Self {
             inner,
-            training,
-            training_cas_writes: config.training_cas_writes,
-            training_staging_writes: config.training_staging_writes,
-            write_rules,
+            bound_objects,
+            historical_objects,
+            write_rules: Arc::new(write_rules),
             readiness: Arc::new(tokio::sync::Mutex::new(ReadinessCache::default())),
             readiness_path,
             readiness_deadline: Duration::from_millis(config.s3_timeouts.readiness_millis.into()),

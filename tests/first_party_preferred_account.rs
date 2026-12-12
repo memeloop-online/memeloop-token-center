@@ -1,4 +1,4 @@
-//! Uses the CI-built Rust guest, never a constant-output Wasm substitute.
+//! Uses the prebuilt Rust guest, never a constant-output Wasm substitute.
 use memeloop_token_center::{
     db::Database,
     plugin::{
@@ -10,7 +10,7 @@ use serde_json::json;
 use std::path::PathBuf;
 
 #[tokio::test]
-#[ignore = "requires MTC_PREFERRED_ACCOUNT_PACKAGE built in CI"]
+#[ignore = "requires MTC_PREFERRED_ACCOUNT_PACKAGE supplied to CI"]
 async fn preferred_account_real_component_retains_identity_and_native_health_manifest() {
     let source = PathBuf::from(
         std::env::var("MTC_PREFERRED_ACCOUNT_PACKAGE").expect("real package required"),
