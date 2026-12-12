@@ -4166,6 +4166,16 @@ async fn exact_secondary_claim_contract(url: String) {
     db.release_exact_secondary_session_body(&exact, winner)
         .await
         .unwrap();
+    // The command opens a separate maintenance connection rather than
+    // inheriting the serving application's initialized schema track.
+    let recovery_db = crate::db::Database::connect_for_conversation_projector(
+        &fixture.state.config.database_url,
+        2,
+        2,
+    )
+    .await
+    .unwrap()
+    .with_archive(archive.clone());
     archive.remove_raw_body_for_test(&raw_objects[0]).await;
     assert!(
         archive
@@ -4176,7 +4186,7 @@ async fn exact_secondary_claim_contract(url: String) {
         "the typed root still declares the reviewed request"
     );
     assert!(
-        crate::worker::recover_exact_secondary_session_body(&fixture.state, &exact)
+        crate::worker::recover_exact_secondary_session_body(&recovery_db, archive, &exact)
             .await
             .is_err(),
         "missing typed content must reject the reviewed operation"
@@ -4210,11 +4220,18 @@ async fn exact_secondary_claim_contract(url: String) {
         .await
         .unwrap();
     assert_eq!(
-        crate::worker::recover_exact_secondary_session_body(&fixture.state, &exact)
+        crate::worker::recover_exact_secondary_session_body(&recovery_db, archive, &exact)
             .await
             .unwrap(),
         (true, true),
         "the original reviewed input can retry after the actual content returns"
+    );
+    assert_eq!(
+        crate::worker::recover_exact_secondary_session_body(&recovery_db, archive, &exact)
+            .await
+            .unwrap(),
+        (false, false),
+        "an already published manifest must not acquire the projection lease again",
     );
     let bound = db
         .session_body_locators(exact.request_id)

@@ -353,13 +353,25 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             }
             let exact =
                 serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?;
-            let mut config = config;
-            config.run_migrations_on_start = false;
-            let state = AppState::initialize_for_maintenance(config)
+            let (db, archive) = worker::connect_reviewed_session_archive(&config)
                 .await
                 .map_err(|_| "session_body_recovery_initialization_failed")?;
+            if let Some(attempt) = retire_staging_attempt {
+                let owner = memeloop_token_center::archive_staging::ArchiveStagingLeaseOwner::new(
+                    "reviewed-session-body",
+                )
+                .map_err(|_| "session_body_recovery_initialization_failed")?;
+                let reaper =
+                    memeloop_token_center::archive_reaper::ArchiveReaper::new(db, archive, owner);
+                let status = reaper
+                    .reap_reviewed_staging(&exact, attempt)
+                    .await
+                    .map_err(|_| "session_body_retirement_failed")?;
+                println!("{}", serde_json::json!({"staging_retirement": status}));
+                return Ok(());
+            }
             if deliver_history {
-                let acknowledged = worker::deliver_exact_secondary_session_history(&state, &exact)
+                let acknowledged = worker::deliver_exact_secondary_session_history(&db, &exact)
                     .await
                     .map_err(|_| "session_body_history_delivery_failed")?;
                 println!(
@@ -368,26 +380,10 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 );
                 return Ok(());
             }
-            if let Some(attempt) = retire_staging_attempt {
-                let owner = memeloop_token_center::archive_staging::ArchiveStagingLeaseOwner::new(
-                    "reviewed-session-body",
-                )
-                .map_err(|_| "session_body_recovery_initialization_failed")?;
-                let reaper = memeloop_token_center::archive_reaper::ArchiveReaper::new(
-                    state.db.clone(),
-                    state.archive.clone(),
-                    owner,
-                );
-                let status = reaper
-                    .reap_reviewed_staging(&exact, attempt)
+            let (claimed, projected) =
+                worker::recover_exact_secondary_session_body(&db, &archive, &exact)
                     .await
-                    .map_err(|_| "session_body_retirement_failed")?;
-                println!("{}", serde_json::json!({"staging_retirement": status}));
-                return Ok(());
-            }
-            let (claimed, projected) = worker::recover_exact_secondary_session_body(&state, &exact)
-                .await
-                .map_err(|_| "session_body_recovery_failed")?;
+                    .map_err(|_| "session_body_recovery_failed")?;
             println!(
                 "{}",
                 serde_json::json!({ "claimed": claimed, "projected": projected })
