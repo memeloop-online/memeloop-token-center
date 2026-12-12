@@ -1621,13 +1621,19 @@ async fn deliver_reviewed_archive_history(
         .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
     let history =
         crate::request_history::exact_native::deliver(db, &writer, &reader, identity).await?;
-    let archive = &history.read_model["archive"];
-    if archive["request_object"].as_str() != Some(request)
-        || archive["response_object"].as_str() != response
-    {
+    if !reviewed_archive_matches(&history.read_model["archive"], request, response) {
         return Err(AppError::storage("exact_session_body_history_changed"));
     }
     Ok(())
+}
+
+fn reviewed_archive_matches(
+    archive: &serde_json::Value,
+    request: &str,
+    response: Option<&str>,
+) -> bool {
+    archive["request_object"].as_str() == Some(request)
+        && archive.get("response_object") == Some(&serde_json::json!(response))
 }
 
 async fn archive_session_body_with_lease(
@@ -2043,6 +2049,26 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn reviewed_archive_requires_an_explicit_response_gap() {
+        use serde_json::json;
+
+        let mut archive = json!({"request_object": "request"});
+        assert!(!reviewed_archive_matches(&archive, "request", None));
+        for value in [json!(1), json!({}), json!("response")] {
+            archive["response_object"] = value;
+            assert!(!reviewed_archive_matches(&archive, "request", None));
+        }
+        assert!(reviewed_archive_matches(
+            &archive,
+            "request",
+            Some("response")
+        ));
+        archive["response_object"] = json!(null);
+        assert!(reviewed_archive_matches(&archive, "request", None));
+        assert!(!reviewed_archive_matches(&archive, "other", None));
+    }
 
     #[tokio::test]
     async fn sqlite_archive_commits_while_heartbeat_renewal_is_pending() {
