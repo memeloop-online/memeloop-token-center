@@ -860,25 +860,13 @@ impl Database {
         &self,
         operation: &'static str,
     ) -> Result<request_connection::RequestConnection, sqlx::Error> {
-        let started = tokio::time::Instant::now();
-        let mut timeouts = 0_u64;
-        loop {
-            match self.pool.acquire().await {
-                Ok(connection) => return Ok(connection),
-                Err(sqlx::Error::PoolTimedOut)
-                    if matches!(self.backend, DatabaseBackend::PostgreSql) =>
-                {
-                    timeouts += 1;
-                    if timeouts == 1 || timeouts.is_multiple_of(6) {
-                        self.observe_pool_timeout(operation, started, &sqlx::Error::PoolTimedOut);
-                    }
-                }
-                Err(error) => {
-                    self.observe_pool_timeout(operation, started, &error);
-                    return Err(error);
-                }
-            }
+        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            return self.pool.acquire_queued(operation).await;
         }
+        let started = tokio::time::Instant::now();
+        self.pool.acquire().await.inspect_err(|error| {
+            self.observe_pool_timeout(operation, started, error);
+        })
     }
 
     pub(crate) async fn begin_write_transaction(

@@ -249,20 +249,37 @@ impl<DB: Database> PoolInner<DB> {
     }
 
     pub(super) async fn acquire(self: &Arc<Self>) -> Result<Floating<DB, Live<DB>>, Error> {
+        self.acquire_with_queue_policy(false).await
+    }
+
+    pub(super) async fn acquire_with_queue_policy(
+        self: &Arc<Self>,
+        wait_for_slot: bool,
+    ) -> Result<Floating<DB, Live<DB>>, Error> {
         if self.is_closed() {
             return Err(Error::PoolClosed);
         }
 
         let acquire_started_at = Instant::now();
-        let deadline = acquire_started_at + self.options.acquire_timeout;
+        // Long-lived callers keep their place on the original fair semaphore.
+        // Only the permit wait is exempt; validation and connecting still have
+        // the configured budget, and dropping this future cancels the wait.
+        let mut queued = if wait_for_slot {
+            Some(self.acquire_permit().await?)
+        } else {
+            None
+        };
+        let deadline = Instant::now() + self.options.acquire_timeout;
 
         let acquired = crate::rt::timeout(
             self.options.acquire_timeout,
             async {
                 loop {
                     // Handles the close-event internally
-                    let permit = self.acquire_permit().await?;
-
+                    let permit = match queued.take() {
+                        Some(permit) => permit,
+                        None => self.acquire_permit().await?,
+                    };
 
                     // First attempt to pop a connection from the idle queue.
                     let guard = match self.pop_idle(permit) {
