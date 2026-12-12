@@ -283,6 +283,13 @@ async fn postgres_exact_terminal_recovery_preserves_identity_lease_and_once() {
     let isolated = PostgresTestDatabase::create(&url).await;
     let db = Database::connect(isolated.url()).await.unwrap();
     db.migrate().await.unwrap();
+    // Test databases default both capabilities to false. Use the verified
+    // drain gate while keeping the producer synchronous, as in recover-one.
+    let db = db
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Off)
+        .unwrap();
+    assert!(db.can_drain_deferred_terminal_events());
+    assert!(!db.should_defer_terminal_events());
     exact_contract(&db).await;
     db.pool.close().await;
     isolated.cleanup().await;
