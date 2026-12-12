@@ -76,31 +76,23 @@ pub(super) fn normalize_codex_multi_agent_v2(
     prepare_plaintext_collaboration_tools(request, true)?;
     if let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) {
         let mut normalized = Vec::with_capacity(input.len());
-        let mut last_opaque_agent = None;
-        let mut last_readable_user_or_agent = None;
-        for (index, mut item) in input.clone().into_iter().enumerate() {
+        let mut needs_readable_task = false;
+        for mut item in input.clone() {
             if item.get("type").and_then(Value::as_str) == Some("agent_message") {
                 if is_empty_agent_notification(&item) {
                     continue;
                 }
-                if rewrite_agent_message(&mut item)? {
-                    last_readable_user_or_agent = Some(index);
-                    normalized.push(item);
-                } else {
-                    last_opaque_agent = Some(index);
+                needs_readable_task |= rewrite_agent_message(&mut item)?;
+                if item["content"].as_array().is_none_or(Vec::is_empty) {
+                    continue;
                 }
-            } else {
-                if has_readable_user_message(&item) {
-                    last_readable_user_or_agent = Some(index);
-                }
-                normalized.push(item);
             }
+            if needs_readable_task && has_readable_user_message(&item) {
+                needs_readable_task = false;
+            }
+            normalized.push(item);
         }
-        if (normalized.is_empty() && !input.is_empty())
-            || last_opaque_agent.is_some_and(|opaque| {
-                last_readable_user_or_agent.is_none_or(|readable| readable < opaque)
-            })
-        {
+        if (normalized.is_empty() && !input.is_empty()) || needs_readable_task {
             return Err(malformed_agent_message());
         }
         *input = normalized;
@@ -212,6 +204,7 @@ fn has_readable_user_message(item: &Value) -> bool {
                         .get("image_url")
                         .and_then(Value::as_str)
                         .is_some_and(|url| !url.trim().is_empty()),
+                    Some("input_audio") => super::openai_audio::is_readable(part),
                     _ => false,
                 })
         }
@@ -245,16 +238,19 @@ fn is_empty_agent_notification(item: &Value) -> bool {
 }
 
 pub(super) fn remove_host_part_fields(part: &mut Value) {
-    if let Some(object) = part.as_object_mut() {
-        for key in [
-            "encrypted_content",
-            "internal_chat_message_metadata_passthrough",
-        ] {
-            object.remove(key);
+    match part {
+        Value::Object(object) => {
+            object.remove("encrypted_content");
+            object.remove("internal_chat_message_metadata_passthrough");
+            object.values_mut().for_each(remove_host_part_fields);
         }
+        Value::Array(values) => values.iter_mut().for_each(remove_host_part_fields),
+        _ => {}
     }
 }
 
+// Return whether the original envelope included opaque state. An unknown
+// extension survives lowering but cannot prove that a task is readable.
 fn rewrite_agent_message(item: &mut Value) -> Result<bool, AppError> {
     let Some(Value::Array(content)) = item.get_mut("content") else {
         return Err(malformed_agent_message());
@@ -300,12 +296,8 @@ fn rewrite_agent_message(item: &mut Value) -> Result<bool, AppError> {
         sanitized_content.push(part);
     }
 
-    if sanitized_content.is_empty() {
-        return if carries_encrypted_content {
-            Ok(false)
-        } else {
-            Err(malformed_agent_message())
-        };
+    if sanitized_content.is_empty() && !carries_encrypted_content {
+        return Err(malformed_agent_message());
     }
 
     // An agent envelope is an internal transport shape.  Once it becomes a
@@ -318,7 +310,7 @@ fn rewrite_agent_message(item: &mut Value) -> Result<bool, AppError> {
         item.insert("role".into(), Value::String("user".into()));
         item.insert("content".into(), Value::Array(sanitized_content));
     }
-    Ok(true)
+    Ok(carries_encrypted_content)
 }
 
 #[cfg(test)]
@@ -572,6 +564,43 @@ mod tests {
         assert_eq!(
             request["input"][0]["content"],
             json!([{"type":"input_text","text":"prefix"}])
+        );
+    }
+
+    #[test]
+    fn opaque_task_needs_independent_readable_content_not_extension_metadata() {
+        let opaque = json!({"type":"agent_message","content":[
+            {"type":"encrypted_content","encrypted_content":"opaque"},
+            {"type":"future_content","tag":true}
+        ]});
+        let mut request = json!({"input":[opaque]});
+        assert!(normalize_codex_multi_agent_v2(&mut request, true).is_err());
+        for kind in ["message", "agent_message"] {
+            let mut request = json!({"input":[opaque,{"type":kind,"role":"user","content":[
+                {"type":"input_audio","input_audio":{"data":"QQ==","format":"wav"}}
+            ]}]});
+            normalize_codex_multi_agent_v2(&mut request, true).unwrap();
+            assert_eq!(
+                request["input"][0]["content"],
+                json!([{"type":"future_content","tag":true}])
+            );
+            assert_eq!(
+                request["input"][1]["content"][0]["input_audio"]["data"],
+                "QQ=="
+            );
+        }
+    }
+
+    #[test]
+    fn audio_extensions_keep_public_fields_but_not_nested_host_state() {
+        let mut request = json!({"input":[{"type":"agent_message","content":[
+            {"type":"input_audio","input_audio":{"data":"QQ==","format":"wav","encrypted_content":"secret",
+                "extensions":[{"tag":1,"internal_chat_message_metadata_passthrough":"secret"}]}}
+        ]}]});
+        normalize_codex_multi_agent_v2(&mut request, true).unwrap();
+        assert_eq!(
+            request["input"][0]["content"][0]["input_audio"],
+            json!({"data":"QQ==","format":"wav","extensions":[{"tag":1}]})
         );
     }
 

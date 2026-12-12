@@ -5,17 +5,18 @@ use crate::conversation::{INPUT_AUDIO_FORMATS, input_audio_mime};
 
 // Translate only an unambiguous inline recording. Never fetch a reference,
 // guess a new format, overwrite an extension, or emit two copies of the data.
-pub(super) fn to_inline(part: &mut Value) {
+fn sdk_mime(part: &Value) -> Option<&'static str> {
     if part.get("audio_url").is_some() || part.get("file_id").is_some() {
-        return;
+        return None;
     }
     let audio = &part["input_audio"];
-    let (Some(mime), Some(data)) = (input_audio_mime(audio), audio["data"].as_str()) else {
-        return;
-    };
-    if !is_valid_bounded_base64(data, data.len()) {
-        return;
-    }
+    let mime = input_audio_mime(audio)?;
+    let data = audio["data"].as_str()?;
+    is_valid_bounded_base64(data, data.len()).then_some(mime)
+}
+
+pub(super) fn to_inline(part: &mut Value) {
+    let Some(mime) = sdk_mime(part) else { return };
     let prefix = format!("data:{mime};base64,");
     let Some(object) = part.as_object_mut() else {
         return;
@@ -34,33 +35,30 @@ pub(super) fn to_inline(part: &mut Value) {
     object.insert("audio_url".into(), Value::String(data));
 }
 
-pub(super) fn to_sdk(part: &mut Value) {
+fn inline_format(part: &Value) -> Option<(&'static str, usize)> {
     if part.get("file_id").is_some()
         || part.get("input_audio").is_some_and(|audio| {
             !audio.is_object() || audio.get("format").is_some() || audio.get("data").is_some()
         })
     {
-        return;
+        return None;
     }
-    let Some(url) = part["audio_url"].as_str() else {
-        return;
-    };
-    let Some((mime, data)) = url
-        .strip_prefix("data:")
-        .and_then(|s| s.split_once(";base64,"))
-    else {
-        return;
-    };
-    let Some((format, _)) = INPUT_AUDIO_FORMATS
+    let url = part["audio_url"].as_str()?;
+    let (mime, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    let (format, _) = INPUT_AUDIO_FORMATS
         .into_iter()
-        .find(|(_, known)| *known == mime)
-    else {
+        .find(|(_, known)| *known == mime)?;
+    is_valid_bounded_base64(data, data.len()).then_some((format, url.len() - data.len()))
+}
+
+pub(super) fn is_readable(part: &Value) -> bool {
+    sdk_mime(part).is_some() || inline_format(part).is_some()
+}
+
+pub(super) fn to_sdk(part: &mut Value) {
+    let Some((format, prefix)) = inline_format(part) else {
         return;
     };
-    if !is_valid_bounded_base64(data, data.len()) {
-        return;
-    }
-    let prefix = url.len() - data.len();
     let Some(object) = part.as_object_mut() else {
         return;
     };
