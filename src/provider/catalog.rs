@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 
 use crate::{
     error::AppError,
-    plugin::provider_forward::{ForwardBinding, ProviderForwardPlan},
+    plugin::provider_forward::{
+        ForwardBinding, ForwardMethod, ForwardRequest, ForwardRequestMetadata, ProviderForwardPlan,
+    },
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -779,6 +781,18 @@ impl ProviderCatalog {
             provable_submit_idempotency: false,
             provider_asset_reads_repeatable: false,
         });
+        let forwarding_binding = json!({
+            "type": ["object", "null"],
+            "title": "Signed forwarding package",
+            "additionalProperties": false,
+            "required": ["package_id", "package_digest"],
+            "properties": {
+                "package_id": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"},
+                "package_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+            }
+        });
+        codex.config_schema["properties"][crate::plugin::provider_forward::CONFIG_KEY] =
+            forwarding_binding.clone();
         codex.config_schema["properties"]["image_main_model"] = json!({
             "title": "Image generation main model",
             "type": "string",
@@ -965,17 +979,10 @@ impl ProviderCatalog {
         // Native source imports persist this empty compatibility field.
         cursor.config_schema["properties"]["reservation_token_bounds"] =
             json!({"type":"object","const":{},"readOnly":true});
-        let package_binding = json!({
-            "type": ["object", "null"],
-            "additionalProperties": false,
-            "required": ["package_id", "package_digest"],
-            "properties": {
-                "package_id": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"},
-                "package_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
-            }
-        });
+        let mut catalog_binding = forwarding_binding.clone();
+        catalog_binding["title"] = json!("Signed model catalog package");
         cursor.config_schema["properties"][crate::plugin::upstream_read::CONFIG_KEY] =
-            package_binding.clone();
+            catalog_binding;
         let mut kimi = builtin_managed_oauth_provider(
             crate::oauth::managed::kimi::PROVIDER_DRIVER,
             "Kimi Code OAuth",
@@ -984,9 +991,7 @@ impl ProviderCatalog {
         );
         kimi.protocols = vec!["openai".to_owned(), "anthropic".to_owned()];
         kimi.config_schema["properties"][crate::plugin::provider_forward::CONFIG_KEY] =
-            package_binding;
-        kimi.config_schema["properties"][crate::plugin::provider_forward::CONFIG_KEY]["title"] =
-            json!("Signed forwarding package");
+            forwarding_binding;
         kimi.config_schema["properties"]["timeout_seconds"] = json!({
             "type": "integer",
             "minimum": 1,
@@ -1341,6 +1346,22 @@ impl ProviderCatalog {
             ));
         }
         Ok(Some(pin.package_id))
+    }
+
+    pub(crate) fn prepare_bound_post(
+        &self,
+        driver: &str,
+        config: &Value,
+        path: &'static str,
+    ) -> Result<Option<ForwardRequest<'_>>, AppError> {
+        self.bound_forward_plan(driver, config)?
+            .map(|plan| {
+                plan.prepare(ForwardRequestMetadata {
+                    method: ForwardMethod::Post,
+                    path,
+                })
+            })
+            .transpose()
     }
 
     pub(crate) fn bound_forward_plan(

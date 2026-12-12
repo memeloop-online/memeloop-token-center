@@ -254,16 +254,11 @@ where
     let forward = if route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER {
         state
             .providers
-            .bound_forward_plan(&route.route.driver, &route.route.config)
-            .and_then(|plan| {
-                plan.map(|plan| {
-                    plan.prepare(crate::plugin::provider_forward::ForwardRequestMetadata {
-                        method: crate::plugin::provider_forward::ForwardMethod::Post,
-                        path: route.upstream_path,
-                    })
-                })
-                .transpose()
-            })
+            .prepare_bound_post(
+                &route.route.driver,
+                &route.route.config,
+                route.upstream_path,
+            )
             .map_err(|_| ProxySendError::CandidateUnavailable)?
     } else {
         None
