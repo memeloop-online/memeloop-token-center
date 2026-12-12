@@ -1586,8 +1586,12 @@ pub async fn connect_reviewed_session_archive(
 pub async fn deliver_exact_secondary_session_history(
     db: &crate::db::Database,
     exact: &crate::db::ExactSecondaryBodyClaim,
+    published_manifest: Option<&std::path::Path>,
 ) -> Result<bool, AppError> {
-    let Some(sources) = db.reviewed_session_body_history_sources(exact).await? else {
+    let Some((binding, sources)) = db
+        .reviewed_session_body_history_sources(exact, published_manifest)
+        .await?
+    else {
         return Ok(false);
     };
     let identity = crate::request_history::HistoryIdentity {
@@ -1605,7 +1609,7 @@ pub async fn deliver_exact_secondary_session_history(
         None,
     )
     .await?;
-    Ok(true)
+    Ok(db.reviewed_history_binding(exact).await?.as_ref() == Some(&binding))
 }
 
 async fn deliver_reviewed_archive_history(

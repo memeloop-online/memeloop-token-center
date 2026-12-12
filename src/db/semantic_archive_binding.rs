@@ -40,6 +40,15 @@ pub(super) enum RequestCopyAuthority {
     Pinned { activation_epoch: i64 },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReviewedHistoryBinding {
+    publication: crate::archive::SemanticPublication,
+    leaf: String,
+    projected_at: i64,
+    request: String,
+    response: String,
+}
+
 // Reuse the existing durable authority; a configured endpoint alone is not a binding.
 const SHADOW_RETIREMENT_TARGET: &str = "SELECT r.owner,r.epoch,r.target_identity,r.read_model_version,r.activation_epoch,a.epoch AS current_activation_epoch FROM request_history_baseline_runs r JOIN request_history_activation a ON a.id=1 JOIN request_history_delivery_control d ON d.id=1 JOIN request_history_state s ON s.id=1 WHERE s.mode='shadow' AND a.phase IN ('drained','legacy') AND ((r.owner=d.owner AND r.epoch=d.epoch AND r.status='active') OR (r.owner=a.baseline_owner AND r.epoch=a.baseline_epoch AND r.status='source_complete')) ORDER BY CASE WHEN r.owner=d.owner AND r.epoch=d.epoch THEN 0 ELSE 1 END LIMIT 1";
 
@@ -373,19 +382,19 @@ impl Database {
         }))
     }
 
-    /// May deliver the exact native head only after reading both bodies
-    /// behind the committed semantic publication on this same request.
-    pub(crate) async fn reviewed_session_body_history_sources(
+    pub(crate) async fn reviewed_history_binding(
         &self,
         exact: &crate::db::ExactSecondaryBodyClaim,
-    ) -> Result<Option<[crate::archive::CasArchiveObject; 2]>, AppError> {
-        self.recover_semantic_coverage_scoped(Some(exact)).await?;
-        let row = sqlx::query("SELECT o.semantic_snapshot_json,r.request_object,r.response_object
+    ) -> Result<Option<ReviewedHistoryBinding>, AppError> {
+        let row = sqlx::query("SELECT o.semantic_snapshot_json,o.projected_at,r.request_object,r.response_object,obs.leaf_node_hash
             FROM conversation_projection_outbox o JOIN request_record_locators l ON
               l.id=o.request_id AND l.tenant_id=o.tenant_id AND l.key_id=o.key_id
             JOIN request_records r ON r.id=l.id AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id AND r.created_at=l.created_at
+            JOIN conversation_observations obs ON obs.request_id=o.request_id AND obs.key_id=o.key_id
+            JOIN conversation_clusters c ON c.id=obs.cluster_id AND c.tenant_id=o.tenant_id
             WHERE o.request_id=$1 AND o.tenant_id=$2 AND o.key_id=$3 AND l.created_at=$4
-              AND o.projected_at IS NOT NULL AND o.statistics_outcome='session_body'")
+              AND o.projected_at IS NOT NULL AND o.statistics_outcome='session_body'
+              AND r.request_object IS NOT NULL AND r.response_object IS NOT NULL AND obs.leaf_node_hash IS NOT NULL")
             .bind(exact.request_id.to_string()).bind(exact.tenant_id.to_string())
             .bind(exact.key_id.to_string()).bind(exact.created_at).fetch_optional(&self.pool).await?;
         let Some(row) = row else { return Ok(None) };
@@ -400,26 +409,65 @@ impl Database {
         ) else {
             return Ok(None);
         };
+        let leaf: String = row.try_get("leaf_node_hash")?;
+        let projected_at: i64 = row.try_get("projected_at")?;
         if publication.tenant_id != exact.tenant_id
             || publication.request_id != exact.request_id
             || value["semantic_coverage_ack"]["publication"] != value["semantic_coverage_pending"]
+            || value["semantic_coverage_ack"]["leaf_node_hash"].as_str() != Some(leaf.as_str())
+            || value["semantic_coverage_ack"]["projected_at"].as_i64() != Some(projected_at)
         {
             return Ok(None);
         }
+        Ok(Some(ReviewedHistoryBinding {
+            publication,
+            leaf,
+            projected_at,
+            request: row.try_get("request_object")?,
+            response: row.try_get("response_object")?,
+        }))
+    }
+
+    /// May deliver the exact native head only after reading both bodies
+    /// behind the committed semantic publication on this same request.
+    pub(crate) async fn reviewed_session_body_history_sources(
+        &self,
+        exact: &crate::db::ExactSecondaryBodyClaim,
+        published_manifest: Option<&std::path::Path>,
+    ) -> Result<
+        Option<(
+            ReviewedHistoryBinding,
+            [crate::archive::CasArchiveObject; 2],
+        )>,
+        AppError,
+    > {
+        if published_manifest.is_none() {
+            self.recover_semantic_coverage_scoped(Some(exact)).await?;
+        }
+        let Some(binding) = self.reviewed_history_binding(exact).await? else {
+            return Ok(None);
+        };
         let archive = self.body_archive()?;
-        let manifest = archive
-            .get_semantic_manifest_streamed(exact.tenant_id, &publication.manifest)
-            .await?;
+        let manifest = match published_manifest {
+            Some(file) => {
+                archive
+                    .read_reviewed_manifest(&binding.publication, &binding.leaf, file)
+                    .await?
+            }
+            None => {
+                archive
+                    .get_semantic_manifest_streamed(exact.tenant_id, &binding.publication.manifest)
+                    .await?
+            }
+        };
         let Some(raw) = manifest.raw_sources else {
             return Ok(None);
         };
         let Some(response) = raw.response else {
             return Ok(None);
         };
-        let request_locator: Option<String> = row.try_get("request_object")?;
-        let response_locator: Option<String> = row.try_get("response_object")?;
-        if request_locator.as_deref() != Some(raw.request.object_locator.as_str())
-            || response_locator.as_deref() != Some(response.object_locator.as_str())
+        if binding.request != raw.request.object_locator
+            || binding.response != response.object_locator
             || !crate::archive::same_raw_bytes(&exact.request, &raw.request)
             || !crate::archive::same_raw_bytes(&exact.response, &response)
         {
@@ -431,7 +479,10 @@ impl Database {
         archive
             .verify_tenant_content(exact.tenant_id, &response)
             .await?;
-        Ok(Some([raw.request, response]))
+        if self.reviewed_history_binding(exact).await?.as_ref() != Some(&binding) {
+            return Ok(None);
+        }
+        Ok(Some((binding, [raw.request, response])))
     }
 
     /// Reuse the current product readback before authorizing exactly one old staging attempt.

@@ -342,7 +342,7 @@ impl ArchiveStore {
     }
 }
 
-fn authority_for_leaf(
+pub(super) fn authority_for_leaf(
     publication: SemanticPublication,
     manifest: &SemanticManifestV2,
     leaf: &str,
@@ -706,6 +706,50 @@ mod exact_read_tests {
             revision: 1,
             manifest: reference.clone(),
         };
+        let qualified = ArchiveStore::bound_object_memory_for_test();
+        let mut original = manifest.clone();
+        original.backend_identity = Some("a".repeat(64));
+        let bytes = serde_json::to_vec(&original).unwrap();
+        let mut bound = publication.clone();
+        bound.manifest = qualified
+            .put_tenant_content(tenant, Bytes::copy_from_slice(&bytes))
+            .await
+            .unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &bytes).unwrap();
+        assert!(
+            qualified
+                .read_reviewed_manifest(&bound, &leaf, file.path())
+                .await
+                .is_ok()
+        );
+        assert!(
+            archive
+                .read_reviewed_manifest(&bound, &leaf, file.path())
+                .await
+                .is_err()
+        );
+        assert!(
+            qualified
+                .read_reviewed_manifest(&bound, &"b".repeat(64), file.path())
+                .await
+                .is_err()
+        );
+        bound.revision += 1;
+        assert!(
+            qualified
+                .read_reviewed_manifest(&bound, &leaf, file.path())
+                .await
+                .is_err()
+        );
+        bound.revision -= 1;
+        std::fs::write(file.path(), [&bytes[..], b" "].concat()).unwrap();
+        assert!(
+            qualified
+                .read_reviewed_manifest(&bound, &leaf, file.path())
+                .await
+                .is_err()
+        );
         let key = format!("tenants/{tenant}/semantic/v2/requests/{request}/1.json");
         store
             .inner

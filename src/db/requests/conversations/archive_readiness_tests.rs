@@ -3942,7 +3942,30 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
             while !db.history_backfill_done().await.unwrap() {
                 db.history_backfill_page(16).await.unwrap();
             }
-            let sources = db.reviewed_session_body_history_sources(&exact).await.unwrap().unwrap();
+            let (binding, sources) = db.reviewed_session_body_history_sources(&exact, None).await.unwrap().unwrap();
+            let publication: crate::archive::SemanticPublication =
+                serde_json::from_value(pending["semantic_coverage_ack"]["publication"].clone()).unwrap();
+            let manifest = archive.get_tenant_content(
+                tenant, &publication.manifest, publication.manifest.size_bytes as usize,
+            ).await.unwrap();
+            let handoff = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(handoff.path(), &manifest).unwrap();
+            assert_eq!(
+                db.reviewed_session_body_history_sources(&exact, Some(handoff.path())).await.unwrap().unwrap(),
+                (binding, sources.clone()),
+            );
+            let mut corrupted = manifest.to_vec();
+            corrupted[0] ^= 1;
+            std::fs::write(handoff.path(), &corrupted).unwrap();
+            assert!(db.reviewed_session_body_history_sources(&exact, Some(handoff.path())).await.is_err());
+            std::fs::write(handoff.path(), &manifest).unwrap();
+            let mut stale = pending.clone();
+            stale["semantic_coverage_ack"]["publication"]["revision"] = serde_json::json!(publication.revision + 1);
+            sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2")
+                .bind(stale.to_string()).bind(request.to_string()).execute(&db.pool).await.unwrap();
+            assert!(db.reviewed_session_body_history_sources(&exact, Some(handoff.path())).await.unwrap().is_none());
+            sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2")
+                .bind(pending.to_string()).bind(request.to_string()).execute(&db.pool).await.unwrap();
             let identity = crate::request_history::HistoryIdentity {
                 source: "native".into(), tenant_id: tenant, request_id: request,
                 key_id: exact.key_id, created_at,
@@ -4029,7 +4052,7 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
             assert!(!db.historical_staging_retirement_held(lease.key).await.unwrap());
             db.recover_semantic_raw_retirement().await.unwrap();
             assert_eq!(
-                db.reviewed_session_body_history_sources(&exact).await.unwrap().unwrap(),
+                db.reviewed_session_body_history_sources(&exact, None).await.unwrap().unwrap().1,
                 sources,
                 "exact Shadow cleanup must leave the published roots readable",
             );

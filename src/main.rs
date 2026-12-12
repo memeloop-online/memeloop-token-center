@@ -87,6 +87,9 @@ enum Command {
         /// Verify body readback and deliver this exact native history head before retirement.
         #[arg(long, conflicts_with = "retire_staging_attempt")]
         deliver_history: bool,
+        /// Original published manifest bytes, checked against the current acknowledged CAS reference.
+        #[arg(long, requires = "deliver_history")]
+        published_manifest: Option<std::path::PathBuf>,
     },
     /// Bind one reviewed request copy while preserving the original response gap.
     RecoverRequestArchiveCopy {
@@ -357,6 +360,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             manifest_sha256,
             retire_staging_attempt,
             deliver_history,
+            published_manifest,
         } => {
             use sha2::{Digest, Sha256};
             let bytes = std::fs::read(manifest).map_err(|_| "session_body_manifest_unreadable")?;
@@ -383,9 +387,13 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 return Ok(());
             }
             if deliver_history {
-                let acknowledged = worker::deliver_exact_secondary_session_history(&db, &exact)
-                    .await
-                    .map_err(|_| "session_body_history_delivery_failed")?;
+                let acknowledged = worker::deliver_exact_secondary_session_history(
+                    &db,
+                    &exact,
+                    published_manifest.as_deref(),
+                )
+                .await
+                .map_err(|_| "session_body_history_delivery_failed")?;
                 println!(
                     "{}",
                     serde_json::json!({"history_acknowledged": acknowledged})
