@@ -4243,10 +4243,61 @@ async fn exact_secondary_claim_contract(url: String) {
         .put_tenant_content(exact.tenant_id, request_bytes.clone())
         .await
         .unwrap();
-    assert_eq!(
-        crate::worker::recover_exact_secondary_session_body(&recovery_db, archive, &exact)
+    let projected_count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='projected'",
+        )
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let before_events = projected_count().await;
+    let recovery =
+        crate::worker::recover_exact_secondary_session_body(&recovery_db, archive, &exact);
+    let recovered = if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        // Sequence changes survive rollback. Two acknowledgements under a
+        // held cursor prove a second final transaction reached publication.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE exact_projection_acks;
+             CREATE FUNCTION count_exact_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM nextval('exact_projection_acks'); RETURN NEW; END $$;
+             CREATE TRIGGER exact_ack AFTER UPDATE OF projected_at ON conversation_projection_outbox
+             FOR EACH ROW WHEN (OLD.projected_at IS NULL AND NEW.projected_at IS NOT NULL)
+             EXECUTE FUNCTION count_exact_ack()",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let mut gate = db.pool.begin().await.unwrap();
+        crate::db::requests::lifecycle::lock_request_event_cursor(&mut gate)
             .await
-            .unwrap(),
+            .unwrap();
+        let release = async {
+            loop {
+                let attempts: i64 =
+                    sqlx::query_scalar("SELECT last_value FROM exact_projection_acks")
+                        .fetch_one(&mut *gate)
+                        .await
+                        .unwrap();
+                if attempts >= 2 {
+                    break;
+                }
+                tokio::time::sleep(crate::worker::PROJECTION_INTERVAL).await;
+            }
+            assert_eq!(projected_count().await, before_events);
+            gate.rollback().await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(recovery, release).0
+        })
+        .await
+        .expect("prepared exact projection retries after a real cursor conflict")
+    } else {
+        recovery.await
+    };
+    assert_eq!(
+        recovered.unwrap(),
         (true, true),
         "the original reviewed input can retry after the actual content returns"
     );
@@ -4257,6 +4308,7 @@ async fn exact_secondary_claim_contract(url: String) {
         (false, false),
         "an already published manifest must not acquire the projection lease again",
     );
+    assert_eq!(projected_count().await, before_events + 1);
     let bound = db
         .session_body_locators(exact.request_id)
         .await
