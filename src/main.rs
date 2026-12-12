@@ -88,6 +88,15 @@ enum Command {
         #[arg(long, conflicts_with = "retire_staging_attempt")]
         deliver_history: bool,
     },
+    /// Bind one reviewed request copy while preserving the original response gap.
+    RecoverRequestArchiveCopy {
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long)]
+        manifest_sha256: String,
+        #[arg(long)]
+        deliver_history: bool,
+    },
     /// Bind one pre-verified archive to an existing observation in this database.
     ActivateExistingSessionArchive {
         #[arg(long)]
@@ -388,6 +397,37 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 "{}",
                 serde_json::json!({ "claimed": claimed, "projected": projected })
             );
+        }
+        Command::RecoverRequestArchiveCopy {
+            manifest,
+            manifest_sha256,
+            deliver_history,
+        } => {
+            use sha2::{Digest, Sha256};
+            let bytes = std::fs::read(manifest).map_err(|_| "session_body_manifest_unreadable")?;
+            if format!("{:x}", Sha256::digest(&bytes)) != manifest_sha256 {
+                return Err("session_body_manifest_digest_mismatch");
+            }
+            let exact =
+                serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?;
+            let (db, _) = worker::connect_reviewed_session_archive(&config)
+                .await
+                .map_err(|_| "session_body_recovery_initialization_failed")?;
+            if deliver_history {
+                let acknowledged = worker::deliver_exact_request_archive_copy(&db, &exact)
+                    .await
+                    .map_err(|_| "exact_request_archive_history_delivery_failed")?;
+                println!(
+                    "{}",
+                    serde_json::json!({"history_acknowledged": acknowledged})
+                );
+            } else {
+                let bound = db
+                    .bind_exact_request_archive_copy(&exact)
+                    .await
+                    .map_err(|_| "exact_request_archive_binding_failed")?;
+                println!("{}", serde_json::json!({"request_bound": bound}));
+            }
         }
         Command::ActivateExistingSessionArchive {
             manifest,

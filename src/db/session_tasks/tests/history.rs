@@ -222,6 +222,7 @@ async fn session_tasks_history_real_services_acceptance() {
     )
     .unwrap();
     client.initialize().await.unwrap();
+    db.wait_for_history_capture_horizon().await;
     while !db.history_backfill_done().await.unwrap() {
         db.history_backfill_page(2).await.unwrap();
         crate::request_history::migration::drain(db, &client, 2)
