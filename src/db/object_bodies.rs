@@ -9,19 +9,81 @@ pub(in crate::db) struct VerifiedLegacyStaging {
     updated_at: i64,
 }
 
-/// Reviewed handoff from an existing exact, live projection claim.
+/// Supply either a live projection claim or the reviewed legacy snapshot digest.
 /// A gap is represented by its original nullable SQL value.
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExactRequestArchiveCopy {
     pub tenant_id: Uuid,
     pub key_id: Uuid,
     pub request_id: Uuid,
     pub created_at: i64,
-    pub lease_owner: Uuid,
+    pub lease_owner: Option<Uuid>,
+    pub semantic_snapshot_sha256: Option<String>,
+    pub(crate) expected_history_target: Option<crate::request_history::HistoryTargetIdentity>,
     pub old_locator: String,
     pub response_gap: Option<String>,
     pub request: crate::archive::CasArchiveObject,
+}
+
+impl ExactRequestArchiveCopy {
+    fn receipt(
+        &self,
+        ack: Option<(
+            i64,
+            &str,
+            &super::semantic_archive_binding::RequestCopyAuthority,
+        )>,
+    ) -> Result<String, AppError> {
+        let marker = serde_json::to_string(&HistoricalStagingHold {
+            old_locator: self.old_locator.clone(),
+            attempt_id: self.request_id.to_string(),
+            backend_identity: None,
+            purpose: "request".into(),
+            bare: true,
+            request_copy_v1: ack.map(|(revision, hash, target)| {
+                super::archive_staging::RequestCopyAck {
+                    exact: self.clone(),
+                    revision,
+                    hash: hash.to_owned(),
+                    target: target.clone(),
+                }
+            }),
+        })
+        .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
+        Ok(if ack.is_some() {
+            format!("verified:{marker}")
+        } else {
+            marker
+        })
+    }
+
+    pub(super) fn terminal_review<'a>(
+        &'a self,
+        locator: &'a str,
+    ) -> Option<super::requests::conversations::ReviewedTerminalBody<'a>> {
+        if self.lease_owner.is_some()
+            || !is_bare_legacy_request(self.request_id, "request", &self.old_locator)
+            || self
+                .response_gap
+                .as_ref()
+                .is_some_and(|gap| gap != &format!("gap://{}/response", self.request_id))
+            || !crate::archive::is_tenant_cas_location(self.tenant_id, &self.request.object_locator)
+        {
+            return None;
+        }
+        Some(super::requests::conversations::ReviewedTerminalBody {
+            tenant_id: self.tenant_id,
+            key_id: self.key_id,
+            request_id: self.request_id,
+            created_at: self.created_at,
+            expected_terminal_lease_owner: None,
+            expected_terminal_lease_expires_at: None,
+            semantic_snapshot_sha256: self.semantic_snapshot_sha256.as_deref()?,
+            request_locator: locator,
+            response_locator: self.response_gap.as_deref(),
+        })
+    }
 }
 
 struct VerifiedLegacyBinding {
@@ -85,9 +147,35 @@ impl Database {
         &self,
         tenant: Uuid,
         key: Uuid,
-        refs: crate::model::RequestArchiveRefs,
+        mut refs: crate::model::RequestArchiveRefs,
     ) -> Result<crate::model::RequestArchiveRefs, AppError> {
         let request = refs.view.request_id;
+        // A frozen native snapshot can still name the retired bare request.
+        // Resolve only that exact, verified alias, never its missing response.
+        if is_bare_legacy_request(request, "request", &refs.request_object) {
+            let marker = sqlx::query_scalar::<_, String>(
+                "SELECT historical_retirement FROM archive_staging_attempts
+                 WHERE attempt_id=$1 AND owner_id=$1 AND owner_kind='proxy_request'
+                   AND purpose='request' AND backend_identity IS NULL AND historical_retirement LIKE 'verified:%'")
+                .bind(request.to_string()).fetch_optional(&self.pool).await?;
+            if let Some(encoded) = marker.as_deref().and_then(|s| s.strip_prefix("verified:"))
+                && let Some(ack) = serde_json::from_str::<HistoricalStagingHold>(encoded)
+                    .map_err(|_| AppError::storage("historical_retirement_hold_invalid"))?
+                    .request_copy_v1
+                && ack.exact.tenant_id == tenant
+                && ack.exact.key_id == key
+                && ack.exact.request_id == request
+                && ack.exact.created_at == refs.view.created_at
+                && ack.exact.old_locator == refs.request_object
+                && self
+                    .exact_request_archive_root_is_readable(&ack.exact)
+                    .await?
+            {
+                refs.request_object = ack.exact.request.object_locator;
+                refs.request_archive_state = crate::model::RequestArchiveState::Bound;
+                refs.request_archive_reason = None;
+            }
+        }
         let leaf: Option<String> = sqlx::query_scalar(
             "SELECT o.leaf_node_hash FROM conversation_observations o
              JOIN conversation_clusters c ON c.id=o.cluster_id
@@ -168,7 +256,6 @@ impl Database {
                 Err(error) => return Err(error),
             }
         }
-        let mut refs = refs;
         refs.semantic_archive = Some(authority);
         refs.request_archive_state = crate::model::RequestArchiveState::MetadataOnly;
         refs.response_archive_state = crate::model::RequestArchiveState::MetadataOnly;
@@ -545,7 +632,6 @@ impl Database {
         let id = exact.request_id.to_string();
         let tenant = exact.tenant_id.to_string();
         let key = exact.key_id.to_string();
-        let owner = exact.lease_owner.to_string();
         let Some(staging) = self
             .inspect_legacy_staging(exact.request_id, "request", &exact.old_locator)
             .await?
@@ -567,21 +653,30 @@ impl Database {
         // the SQL transaction; fence the reviewed lease, staging and pointers
         // again before committing their transition.
         let mut tx = self.begin_write_transaction().await?;
-        let claimed = sqlx::query(
-            "UPDATE conversation_projection_outbox SET attempts=attempts
+        // A legacy request-only copy needs no durable lease: the row lock
+        // covers both writes and is released by commit or rollback.
+        let claimed = if let Some(review) = exact.terminal_review(&exact.old_locator) {
+            self.lock_reviewed_terminal_body(&mut tx, review, unix_millis())
+                .await?
+        } else if let (Some(owner), None) = (exact.lease_owner, &exact.semantic_snapshot_sha256) {
+            sqlx::query(
+                "UPDATE conversation_projection_outbox SET attempts=attempts
             WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND projected_at IS NULL
               AND COALESCE(terminal_lease_owner,lease_owner)=$4
               AND COALESCE(terminal_lease_expires_at,lease_expires_at)>$5",
-        )
-        .bind(&id)
-        .bind(&tenant)
-        .bind(&key)
-        .bind(&owner)
-        .bind(unix_millis())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
+            )
+            .bind(&id)
+            .bind(&tenant)
+            .bind(&key)
+            .bind(owner.to_string())
+            .bind(unix_millis())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1
+        } else {
+            false
+        };
         if !claimed
             || !Self::hold_verified_legacy_staging(&mut tx, exact.request_id, &staging).await?
         {
@@ -592,6 +687,7 @@ impl Database {
             "UPDATE request_records SET request_object=$1
             WHERE id=$2 AND tenant_id=$3 AND key_id=$4 AND created_at=$5 AND request_object=$6
               AND response_object IS NOT DISTINCT FROM $7 AND completed_at IS NOT NULL
+              AND ($8=0 OR (status_code BETWEEN 200 AND 299 AND error_code IS NULL))
               AND EXISTS (SELECT 1 FROM request_record_locators l
                 WHERE l.id=$2 AND l.tenant_id=$3 AND l.key_id=$4 AND l.created_at=$5)",
         )
@@ -602,6 +698,7 @@ impl Database {
         .bind(exact.created_at)
         .bind(&exact.old_locator)
         .bind(&exact.response_gap)
+        .bind(i64::from(exact.lease_owner.is_none()))
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -610,6 +707,7 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         }
+        super::history_immutable_outbox::capture_native_in_transaction(&mut tx, &id).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -638,16 +736,16 @@ impl Database {
         let id = exact.request_id.to_string();
         let tenant = exact.tenant_id.to_string();
         let key = exact.key_id.to_string();
-        Ok(sqlx::query_scalar::<_, i64>(
-            "SELECT 1 FROM request_record_locators l
+        let marker = sqlx::query_scalar::<_, String>(
+            "SELECT a.historical_retirement FROM request_record_locators l
             JOIN request_records r ON r.id=l.id AND r.tenant_id=l.tenant_id
               AND r.key_id=l.key_id AND r.created_at=l.created_at
             JOIN archive_staging_attempts a ON a.owner_kind='proxy_request'
               AND a.owner_id=l.id AND a.attempt_id=l.id AND a.purpose='request'
             WHERE l.id=$1 AND l.tenant_id=$2 AND l.key_id=$3 AND l.created_at=$4
               AND r.request_object=$5 AND r.response_object IS NOT DISTINCT FROM $6
-              AND a.backend_identity IS NULL AND a.state='cleanup_pending'
-              AND a.historical_retirement=$7",
+              AND a.backend_identity IS NULL AND a.historical_retirement IS NOT NULL
+              AND (a.state='cleanup_pending' OR (a.state='cleaned' AND a.historical_retirement LIKE 'verified:%'))",
         )
         .bind(&id)
         .bind(&tenant)
@@ -655,19 +753,191 @@ impl Database {
         .bind(exact.created_at)
         .bind(&exact.request.object_locator)
         .bind(&exact.response_gap)
-        .bind(
-            serde_json::to_string(&HistoricalStagingHold {
-                old_locator: exact.old_locator.clone(),
-                attempt_id: id.clone(),
-                backend_identity: None,
-                purpose: "request".into(),
-                bare: true,
-            })
-            .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?,
-        )
         .fetch_optional(&self.pool)
-        .await?
-        .is_some())
+        .await?;
+        let Some(marker) = marker else {
+            return Ok(false);
+        };
+        let ack = marker.strip_prefix("verified:").and_then(|encoded| {
+            serde_json::from_str::<HistoricalStagingHold>(encoded)
+                .ok()?
+                .request_copy_v1
+        });
+        Ok(marker
+            == exact.receipt(
+                ack.as_ref()
+                    .map(|a| (a.revision, a.hash.as_str(), &a.target)),
+            )?)
+    }
+
+    /// Only the independently read native head authorizes a request-only hold.
+    /// The pending session and the response locator are never updated here.
+    pub(crate) async fn confirm_request_copy_readback(
+        &self,
+        exact: &ExactRequestArchiveCopy,
+        reader: &crate::request_history::ClickHouse,
+    ) -> Result<bool, AppError> {
+        let Some((revision, hash)) = sqlx::query_as::<_,(i64,String)>(
+            "SELECT head_revision, acknowledged_hash FROM request_history_identities
+             WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4
+               AND head_revision=acknowledged_revision AND head_revision>0 AND acknowledged_hash IS NOT NULL")
+            .bind(exact.request_id.to_string()).bind(exact.tenant_id.to_string()).bind(exact.key_id.to_string())
+            .bind(exact.created_at).fetch_optional(&self.pool).await? else { return Ok(false) };
+        let Some(expected) = &exact.expected_history_target else {
+            return Ok(false);
+        };
+        if !self
+            .request_copy_readable(exact, reader, revision, &hash)
+            .await?
+        {
+            return Ok(false);
+        }
+        let mut tx = self.begin_write_transaction().await?;
+        let Some(target) = self.lock_request_copy_authority(&mut tx, expected).await? else {
+            return Ok(false);
+        };
+        if !self
+            .request_copy_ack_current(&mut tx, exact, revision, &hash)
+            .await?
+        {
+            return Ok(false);
+        }
+        let key = crate::archive_staging::ArchiveStagingKey::from_database(
+            "proxy_request",
+            &exact.request_id.to_string(),
+            "request",
+            &exact.request_id.to_string(),
+        )?;
+        if super::archive_staging::archive_staging_reference(&mut tx, key, &exact.old_locator, true)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let marker = exact.receipt(Some((revision, &hash, &target)))?;
+        let id = exact.request_id.to_string();
+        let changed = sqlx::query(
+            "UPDATE archive_staging_attempts SET historical_retirement=$1,next_cleanup_at=$2,updated_at=$2
+             WHERE owner_kind='proxy_request' AND owner_id=$3 AND attempt_id=$3 AND purpose='request'
+               AND backend_identity IS NULL AND bound_locator IS NULL AND state='cleanup_pending'
+               AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL
+               AND historical_retirement=$4 AND empty_observed_at IS NULL")
+            .bind(&marker).bind(unix_millis()).bind(&id).bind(exact.receipt(None)?)
+            .execute(&mut *tx).await?.rows_affected();
+        let verified = changed == 1
+            || sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM archive_staging_attempts WHERE attempt_id=$1 AND owner_id=$1
+             AND owner_kind='proxy_request' AND purpose='request' AND backend_identity IS NULL
+             AND historical_retirement=$2 AND state IN ('cleanup_pending','cleaned')",
+            )
+            .bind(id)
+            .bind(marker)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        tx.commit().await?;
+        Ok(verified)
+    }
+
+    async fn request_copy_readable(
+        &self,
+        exact: &ExactRequestArchiveCopy,
+        reader: &crate::request_history::ClickHouse,
+        revision: i64,
+        hash: &str,
+    ) -> Result<bool, AppError> {
+        if Some(reader.target_identity().await?) != exact.expected_history_target {
+            return Ok(false);
+        }
+        let identity = crate::request_history::HistoryIdentity {
+            source: "native".into(),
+            request_id: exact.request_id,
+            tenant_id: exact.tenant_id,
+            key_id: exact.key_id,
+            created_at: exact.created_at,
+        };
+        let Some(snapshot) = reader
+            .read_retirement_statistics(&identity, revision, hash)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(crate::worker::reviewed_archive_matches(
+            &snapshot.read_model["archive"],
+            &exact.request.object_locator,
+            exact.response_gap.as_deref(),
+        ) && self.exact_request_archive_root_is_readable(exact).await?)
+    }
+
+    pub(crate) async fn reviewed_staging_root_is_readable(
+        &self,
+        proof: &crate::archive_staging::ArchiveStagingUnreferencedLease,
+    ) -> Result<bool, AppError> {
+        let Some(encoded) = proof
+            .historical_marker
+            .as_deref()
+            .and_then(|s| s.strip_prefix("verified:"))
+        else {
+            return Ok(true);
+        };
+        let hold: HistoricalStagingHold = serde_json::from_str(encoded)
+            .map_err(|_| AppError::storage("historical_retirement_hold_invalid"))?;
+        match hold.request_copy_v1 {
+            Some(ack) => {
+                let Some(reader) = crate::request_history::ClickHouse::reader_from_env(
+                    self.http_clients
+                        .handle(crate::http_settings::HttpPurpose::General),
+                )?
+                else {
+                    return Ok(false);
+                };
+                self.request_copy_readable(&ack.exact, &reader, ack.revision, &ack.hash)
+                    .await
+            }
+            None => Ok(true),
+        }
+    }
+
+    pub(super) async fn request_copy_ack_current(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        exact: &ExactRequestArchiveCopy,
+        revision: i64,
+        hash: &str,
+    ) -> Result<bool, AppError> {
+        let Some(review) = exact.terminal_review(&exact.request.object_locator) else {
+            return Ok(false);
+        };
+        if revision <= 0
+            || hash.is_empty()
+            || !self
+                .lock_reviewed_terminal_body(tx, review, unix_millis())
+                .await?
+        {
+            return Ok(false);
+        }
+        let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            " FOR UPDATE OF r,h SKIP LOCKED"
+        } else {
+            ""
+        };
+        let query = format!("SELECT 1 FROM request_history_identities h JOIN request_records r
+            ON r.id=h.request_id AND r.tenant_id=h.tenant_id AND r.key_id=h.key_id AND r.created_at=h.created_at
+            WHERE h.source='native' AND h.request_id=$1 AND h.tenant_id=$2 AND h.key_id=$3 AND h.created_at=$4
+              AND h.head_revision=$5 AND h.acknowledged_revision=$5 AND h.acknowledged_hash=$6
+              AND r.request_object=$7 AND r.response_object IS NOT DISTINCT FROM $8 {lock}");
+        Ok(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(query))
+            .bind(exact.request_id.to_string())
+            .bind(exact.tenant_id.to_string())
+            .bind(exact.key_id.to_string())
+            .bind(exact.created_at)
+            .bind(revision)
+            .bind(hash)
+            .bind(&exact.request.object_locator)
+            .bind(&exact.response_gap)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some())
     }
 
     async fn inspect_legacy_staging(
@@ -689,6 +959,7 @@ impl Database {
                         backend_identity: row.try_get("backend_identity")?,
                         purpose: side.to_owned(),
                         bare,
+                        request_copy_v1: None,
                     },
                     updated_at: row.try_get("updated_at")?,
                 })

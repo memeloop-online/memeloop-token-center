@@ -261,6 +261,14 @@ impl ArchiveReaper {
         let key = failure_lease.attempt.key;
         let store_result = tokio::time::timeout(ARCHIVE_REAPER_OPERATION_TIMEOUT, async {
             if let Some(locator) = proof.historical_locator.as_deref() {
+                if !matches!(
+                    self.database
+                        .reviewed_staging_root_is_readable(&proof)
+                        .await,
+                    Ok(true)
+                ) {
+                    return Err(ArchiveStagingCleanupErrorCode::VerificationFailed);
+                }
                 return match self
                     .archive
                     .delete_and_verify_archive_staging_object(key, locator)

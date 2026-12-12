@@ -27,11 +27,17 @@ pub(super) struct HistoricalRetirementReadback {
     response: crate::archive::CasArchiveObject,
 }
 
-#[derive(PartialEq, Eq, serde::Serialize)]
-struct ShadowRetirementTarget {
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct ShadowRetirementTarget {
     owner: String,
     epoch: i64,
-    identity: crate::request_history::HistoryTargetIdentity,
+    pub(super) identity: crate::request_history::HistoryTargetIdentity,
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum RequestCopyAuthority {
+    Bound(ShadowRetirementTarget),
+    Pinned { activation_epoch: i64 },
 }
 
 // Reuse the existing durable authority; a configured endpoint alone is not a binding.
@@ -60,6 +66,47 @@ fn shadow_retirement_target(
 }
 
 impl Database {
+    pub(super) async fn lock_request_copy_authority(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        expected: &crate::request_history::HistoryTargetIdentity,
+    ) -> Result<Option<RequestCopyAuthority>, AppError> {
+        if !matches!(self.backend, DatabaseBackend::PostgreSql) {
+            return Ok(None);
+        }
+        if let Some(bound) = self.lock_shadow_retirement_target(tx).await? {
+            return Ok((&bound.identity == expected).then_some(RequestCopyAuthority::Bound(bound)));
+        }
+        // No baseline may be superseded by a per-object pin. Fence the same
+        // control rows used by baseline admission and the activation epoch.
+        let epoch = sqlx::query_scalar::<_, i64>(
+            "SELECT a.epoch FROM request_history_activation a
+             JOIN request_history_state s ON s.id=1 JOIN request_history_delivery_control d ON d.id=1
+             WHERE a.id=1 AND s.mode='shadow' AND a.phase='drained'
+               AND a.baseline_owner IS NULL AND a.baseline_epoch IS NULL
+               AND d.owner IS NULL AND d.epoch=0
+               AND NOT EXISTS (SELECT 1 FROM request_history_baseline_runs)
+             FOR SHARE OF a,s,d NOWAIT")
+            .fetch_optional(&mut **tx).await?;
+        Ok(epoch.map(|activation_epoch| RequestCopyAuthority::Pinned { activation_epoch }))
+    }
+
+    pub(super) async fn lock_shadow_retirement_target(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+    ) -> Result<Option<ShadowRetirementTarget>, AppError> {
+        if !matches!(self.backend, DatabaseBackend::PostgreSql) {
+            return Ok(None);
+        }
+        let guarded = format!("{SHADOW_RETIREMENT_TARGET} FOR SHARE OF s,a,d,r NOWAIT");
+        Ok(sqlx::query(sqlx::AssertSqlSafe(guarded))
+            .fetch_optional(&mut **tx)
+            .await?
+            .map(shadow_retirement_target)
+            .transpose()?
+            .flatten())
+    }
+
     #[cfg(test)]
     pub(crate) async fn wait_raw_projection_gate_for_test(request: Uuid) {
         let gate = COVERAGE_READ_GATES
@@ -575,13 +622,7 @@ impl Database {
         let mut tx = self.begin_write_transaction().await?;
         if let Some(expected) = &readback.shadow_target {
             // Keep the authority pinned through the CAS; remote I/O is already complete.
-            let guarded = format!("{SHADOW_RETIREMENT_TARGET} FOR SHARE OF s,a,d,r NOWAIT");
-            let current = sqlx::query(sqlx::AssertSqlSafe(guarded))
-                .fetch_optional(&mut *tx)
-                .await?
-                .map(shadow_retirement_target)
-                .transpose()?
-                .flatten();
+            let current = self.lock_shadow_retirement_target(&mut tx).await?;
             if current.as_ref() != Some(expected) {
                 tx.rollback().await?;
                 return Ok(false);
