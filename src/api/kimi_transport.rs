@@ -139,6 +139,20 @@ mod tests {
     }
 
     #[test]
+    fn native_chat_keeps_nonempty_assistant_history_even_without_text() {
+        let mut body = json!({"messages":[
+            {"role":"assistant","audio":{"id":"audio-previous","tag":true},"content":null},
+            {"role":"assistant","refusal":"declined","content":null},
+            {"role":"assistant","content":[{"type":"future","text":"","data":42}]},
+            {"role":"assistant","content":[{"type":"text","text":"","annotation":1}]},
+            {"role":"user","content":[{"type":"input_audio","input_audio":{"format":"wav","data":"QQ=="}}]}
+        ]});
+        let expected = body["messages"].clone();
+        prepare(Protocol::OpenAiChat, "kimi-k3", &mut body).unwrap();
+        assert_eq!(body["messages"], expected);
+    }
+
+    #[test]
     fn streaming_requires_usage_without_erasing_options_or_messages() {
         let mut body = json!({"stream":true,"stream_options":{"include_usage":false,"x":1},
             "messages":[{"role":"assistant","reasoning_content":"test","tool_calls":[]}]});
