@@ -31,6 +31,21 @@ jobs:
       - uses: ./.github/actions/prepare-signed-host
       - uses: ./.github/actions/install-signed-host-fixture
         with:
+          source: ghcr.io/memeloop-online/memeloop-token-center-example-preferred-account
+          digest: sha256:02d1787dda6662f81329bcc578c354b57e2809b696aba3141a6a0683d6cef174
+          workflow: publish-examples.yml
+      - uses: ./.github/actions/install-signed-host-fixture
+        with:
           source: ghcr.io/memeloop-online/mtc-soonest-reset
           digest: sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d
+          workflow: publish-examples.yml
+      - uses: ./.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/mtc-codex-expiring-reset
+          digest: sha256:75dbff2b7b00eff1af5c4c825f4b4b819ff2f115fc04bc5de8b09212ccf7fca9
+          workflow: publish-codex-expiring-reset.yml
+      - uses: ./.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/memeloop-token-center-example-model-guard
+          digest: sha256:de0e26f0a6fdb963e7d4a7573ed93f7dce91869b430c3ea409643d224bb24bdd
           workflow: publish-examples.yml
