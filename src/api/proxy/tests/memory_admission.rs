@@ -1,5 +1,20 @@
 use super::*;
 
+#[test]
+fn large_unpinned_traffic_input_moves_while_pinned_envelopes_stay_independent() {
+    let request = json!({"model":"test","input":"x".repeat(8 * 1024 * 1024)});
+    let ptr = request["input"].as_str().unwrap().as_ptr();
+    let (input, baseline) = traffic_policy_input(request, None);
+    assert!(baseline.is_none());
+    assert_eq!(input["input"].as_str().unwrap().as_ptr(), ptr);
+
+    let (mut input, baseline) = traffic_policy_input(input, Some(Uuid::now_v7()));
+    let baseline = baseline.unwrap();
+    assert_ne!(baseline["input"].as_str().unwrap().as_ptr(), ptr);
+    input["input"] = json!("rewritten");
+    assert_eq!(baseline["input"].as_str().unwrap().len(), 8 * 1024 * 1024);
+}
+
 #[tokio::test]
 async fn source_backed_conversation_releases_all_raw_request_permits() {
     use axum::body::Body;

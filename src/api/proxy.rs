@@ -957,6 +957,13 @@ pub(in crate::api) async fn proxy_with_pinned_account(
         .await
 }
 
+/// The byte carrier, not this parsed tree, owns the original conversation.
+/// Only pinned requests need an independent tree to check policy rewrites.
+fn traffic_policy_input(request: Value, pinned_route: Option<Uuid>) -> (Value, Option<Value>) {
+    let pinned_envelope = pinned_route.map(|_| request.clone());
+    (request, pinned_envelope)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn proxy_with_identity_and_conversation_spool(
     state: AppState,
@@ -1035,7 +1042,7 @@ async fn proxy_with_cancellation_guard(
         return Err(AppError::capacity_error("proxy_memory_json"));
     }
     let json_parse = proxy_diagnostics::Phase::new(diagnostic_context, "request_json_parse");
-    let mut original_request_json: Value = if streamed_source {
+    let original_request_json: Value = if streamed_source {
         match request_source::parse(conversation_spool.as_ref().unwrap().clone(), memory.clone())
             .await
         {
@@ -1065,16 +1072,17 @@ async fn proxy_with_cancellation_guard(
     tracing::info!(%request_id, phase = "request_shape", bytes = request_body_length, compaction_hint = conversation_hints.compaction, "proxy request metadata");
     let traffic_policy =
         proxy_diagnostics::Phase::new(diagnostic_context, "request_traffic_policy");
+    let (policy_input, pinned_envelope) = traffic_policy_input(original_request_json, pinned_route);
     let applied = super::traffic::apply_traffic_policy_with_memory(
         &state,
         &key,
         TrafficPolicyProtocols::same(protocol.name()),
-        original_request_json.clone(),
+        policy_input,
         memory.clone(),
     )
     .await?;
     traffic_policy.finish("completed", None, None);
-    if pinned_route.is_some() && applied.changes_pinned_envelope(&original_request_json) {
+    if pinned_envelope.is_some_and(|original| applied.changes_pinned_envelope(&original)) {
         // Pinned internal callers establish their own reviewed request
         // envelope. Traffic policy may still deny it or rank an already
         // authorized account, but must never add tools, replace instructions,
@@ -1181,7 +1189,6 @@ async fn proxy_with_cancellation_guard(
             crate::gateway_body::memory::CAPTURE_MEMORY_WEIGHT,
         );
         body = Bytes::new();
-        drop(std::mem::take(&mut original_request_json));
         request_json = request_source::parse_normalized(
             std::mem::take(&mut request_json),
             &state,
@@ -1344,13 +1351,11 @@ async fn proxy_with_cancellation_guard(
         .ok_or_else(|| AppError::internal("proxy_request_source_locator"))?
         .to_owned();
     let conversation_body = if source_backed {
-        ConversationBody::source_backed(
-            source.clone(),
-            original_request_json,
-            memory.request_json_reserved_bytes(),
-        )
+        ConversationBody::ProjectedSpool {
+            spool: source.clone(),
+            json_memory_bytes: memory.request_json_reserved_bytes(),
+        }
     } else {
-        drop(original_request_json);
         ConversationBody::InMemory(body.clone())
     };
     let started_request = match state
@@ -2629,18 +2634,6 @@ enum ConversationBody {
 }
 
 impl ConversationBody {
-    fn source_backed(
-        spool: std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>,
-        request_json: Value,
-        json_memory_bytes: usize,
-    ) -> Self {
-        drop(request_json);
-        Self::ProjectedSpool {
-            spool,
-            json_memory_bytes,
-        }
-    }
-
     fn len(&self) -> usize {
         match self {
             Self::InMemory(body) => body.len(),
