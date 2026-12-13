@@ -16,3 +16,26 @@ jobs:
           test -f .github/workflows/k3s-runner-smoke.yml
           test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
           test "${RUNNER_OS}" = Linux
+      - name: Report build and browser capabilities without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tool in docker podman buildctl cargo rustc clang ld.lld cc pkg-config protoc node npm chromium google-chrome psql sqlite3 sudo zstd; do
+            if command -v "$tool" >/dev/null; then echo "$tool=present"; else echo "$tool=absent"; fi
+          done
+          if [[ -S /var/run/docker.sock ]]; then echo socket=present; else echo socket=absent; fi
+          if command -v docker >/dev/null; then
+            for tool in version 'buildx version' 'compose version'; do
+              if timeout 8 docker $tool >/dev/null 2>&1; then echo "$tool=available"; else echo "$tool=unavailable"; fi
+            done
+          fi
+          if sudo -n true >/dev/null 2>&1; then echo sudo_noninteractive=yes; else echo sudo_noninteractive=no; fi
+          if command -v dpkg-query >/dev/null; then
+            for lib in libnss3 libatk1.0-0 libxkbcommon0 libx11-6 libgbm1 libasound2 libatk-bridge2.0-0 libcups2; do
+              if dpkg-query -W "$lib" >/dev/null 2>&1; then echo "$lib=present"; else echo "$lib=absent"; fi
+            done
+          fi
+          for limit in cpu.max memory.max; do
+            if [[ -r /sys/fs/cgroup/$limit ]]; then echo "$limit=$(cat /sys/fs/cgroup/$limit)"; fi
+          done
+          df -h "$RUNNER_TEMP" | awk 'NR==2 {print "available_disk=" $4}'
