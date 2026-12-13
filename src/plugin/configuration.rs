@@ -312,6 +312,7 @@ mod tests {
                 background_action_component: None,
                 routing_component: None,
                 wire_shim_component: None,
+                upstream_read_component: None,
                 ui_modules: BTreeMap::new(),
                 configuration_validator: Some(validator),
                 routing_validator: None,

@@ -86,6 +86,8 @@ enum ForwardPath {
 
 #[derive(Clone)]
 pub(crate) struct ProviderForwardPlan {
+    #[cfg(all(test, feature = "experimental-plugin-revisions"))]
+    pub(crate) preparations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     method: ForwardMethod,
     decision: ForwardDecision,
     path: ForwardPath,
@@ -130,6 +132,10 @@ impl ProviderForwardContribution {
             );
         }
         let native_kimi = self.provider_id == crate::oauth::managed::kimi::PROVIDER_DRIVER;
+        // Codex HTTP and WebSocket requests share a host-owned wire identity.
+        if self.provider_id == crate::oauth::codex_device::PROVIDER_DRIVER && !headers.is_empty() {
+            return Err(invalid_contribution());
+        }
         if let Some(matcher) = &self.concurrency_refusal {
             if !native_kimi {
                 return Err(invalid_contribution());
@@ -137,6 +143,8 @@ impl ProviderForwardContribution {
             matcher.validate()?;
         }
         let plan = ProviderForwardPlan {
+            #[cfg(all(test, feature = "experimental-plugin-revisions"))]
+            preparations: Default::default(),
             method: self.method,
             decision: self.decision,
             path: self.path,
@@ -193,6 +201,9 @@ impl ProviderForwardPlan {
             ));
         }
         self.validate_header_ownership()?;
+        #[cfg(all(test, feature = "experimental-plugin-revisions"))]
+        self.preparations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match (self.decision, self.path) {
             (ForwardDecision::Forward, ForwardPath::Host) => Ok(ForwardRequest {
                 path: request.path,
@@ -211,13 +222,16 @@ pub(crate) struct ForwardBinding<'a> {
 
 impl<'a> ForwardBinding<'a> {
     pub(crate) fn from_config(config: &'a Value) -> Result<Option<Self>, AppError> {
+        Self::from_key(config, CONFIG_KEY)
+    }
+
+    pub(crate) fn from_key(config: &'a Value, key: &str) -> Result<Option<Self>, AppError> {
         config
-            .get(CONFIG_KEY)
+            .get(key)
             .filter(|value| !value.is_null())
             .map(|value| {
-                Self::deserialize(value).map_err(|_| {
-                    AppError::BadRequest("invalid provider forwarding package binding".into())
-                })
+                Self::deserialize(value)
+                    .map_err(|_| AppError::BadRequest("invalid provider package binding".into()))
             })
             .transpose()
     }
