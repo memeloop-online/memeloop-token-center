@@ -1810,8 +1810,13 @@ impl Database {
                     (None, super::owner::TerminalLockScope::Pending),
                 )
                 .await?;
-            if let Some(result) =
-                super::pending_settlement::guard(&mut transaction, &input, pending_receipt).await?
+            if let Some(result) = super::pending_settlement::guard(
+                &mut transaction,
+                &input,
+                pending_receipt,
+                locked_created_at,
+            )
+            .await?
             {
                 BudgetHold::commit_optional(transaction, hold).await?;
                 if let Some(reservation) = budget_reservation.as_ref() {
@@ -2541,7 +2546,8 @@ pub(crate) async fn allocate_request_event_cursor(
     request_id: &str,
 ) -> Result<RequestEventCursor, AppError> {
     lock_request_event_cursor(transaction).await?;
-    allocate_request_event_cursor_after_lock(transaction, now, tenant_id, key_id, request_id).await
+    allocate_request_event_cursor_after_lock(transaction, now, tenant_id, key_id, request_id, None)
+        .await
 }
 
 pub(crate) async fn lock_request_event_cursor(
@@ -2560,47 +2566,48 @@ pub(crate) async fn lock_request_event_cursor(
     Ok(())
 }
 
-/// The caller must retain the ordering lock in this same transaction.
+/// The caller must retain the ordering lock in this same transaction. Only
+/// pass the immediately preceding successful insert under that lock.
 pub(crate) async fn allocate_request_event_cursor_after_lock(
     transaction: &mut Transaction<'_, Any>,
     now: i64,
     tenant_id: &str,
     key_id: &str,
     request_id: &str,
+    previous: Option<RequestEventCursor>,
 ) -> Result<RequestEventCursor, AppError> {
-    let last = sqlx::query(
-        "SELECT event_at, event_id FROM request_events ORDER BY event_at DESC, event_id DESC LIMIT 1",
-    )
-    .fetch_optional(&mut **transaction)
-    .await?;
+    let last = if previous.is_some() {
+        previous
+    } else {
+        // Older events cannot affect a fresh cursor. A literal i64 floor lets
+        // PostgreSQL prune their partitions even with forced generic plans.
+        // Keep the future range: the clock may have moved backwards.
+        let row: Option<(i64, String)> = if transaction.as_mut().backend_name() == "PostgreSQL" {
+            let sql = format!(
+                "SELECT event_at, event_id FROM request_events WHERE event_at >= {now} ORDER BY event_at DESC, event_id DESC LIMIT 1"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .persistent(false)
+                .fetch_optional(&mut **transaction)
+                .await?
+        } else {
+            sqlx::query_as(
+                "SELECT event_at, event_id FROM request_events ORDER BY event_at DESC, event_id DESC LIMIT 1",
+            )
+            .fetch_optional(&mut **transaction)
+            .await?
+        };
+        row.map(|(event_at, event_id)| RequestEventCursor { event_at, event_id })
+    };
     let mut cursor = match last {
-        None => RequestEventCursor {
+        Some(mut last) if last.event_at >= now => {
+            last.advance()?;
+            last
+        }
+        _ => RequestEventCursor {
             event_id: fresh_v7_at(now)?,
             event_at: now,
         },
-        Some(last) => {
-            let last_at: i64 = last.try_get("event_at")?;
-            let last_id: String = last.try_get("event_id")?;
-            if now > last_at {
-                RequestEventCursor {
-                    event_id: fresh_v7_at(now)?,
-                    event_at: now,
-                }
-            } else if let Some(event_id) = increment_v7_random_b(&last_id, last_at) {
-                RequestEventCursor {
-                    event_id,
-                    event_at: last_at,
-                }
-            } else {
-                let event_at = last_at.checked_add(1).ok_or(AppError::internal(
-                    "lifecycle_allocate_request_event_cursor_1",
-                ))?;
-                RequestEventCursor {
-                    event_id: fresh_v7_at(event_at)?,
-                    event_at,
-                }
-            }
-        }
     };
 
     loop {
@@ -2617,14 +2624,21 @@ pub(crate) async fn allocate_request_event_cursor_after_lock(
         if claimed.rows_affected() == 1 {
             return Ok(cursor);
         }
-        if let Some(event_id) = increment_v7_random_b(&cursor.event_id, cursor.event_at) {
-            cursor.event_id = event_id;
+        cursor.advance()?;
+    }
+}
+
+impl RequestEventCursor {
+    fn advance(&mut self) -> Result<(), AppError> {
+        if let Some(event_id) = increment_v7_random_b(&self.event_id, self.event_at) {
+            self.event_id = event_id;
         } else {
-            cursor.event_at = cursor.event_at.checked_add(1).ok_or(AppError::internal(
-                "lifecycle_allocate_request_event_cursor_2",
+            self.event_at = self.event_at.checked_add(1).ok_or(AppError::internal(
+                "lifecycle_allocate_request_event_cursor_1",
             ))?;
-            cursor.event_id = fresh_v7_at(cursor.event_at)?;
+            self.event_id = fresh_v7_at(self.event_at)?;
         }
+        Ok(())
     }
 }
 
@@ -3045,8 +3059,12 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
             0
         };
         let Some(project_aggregates) = project_aggregates.filter(|_| bridged == 0) else {
-            super::terminal_projection::enqueue_terminal_projection_in_transaction(tx, &request_id)
-                .await?;
+            super::terminal_projection::enqueue_terminal_projection_in_transaction(
+                tx,
+                &request_id,
+                created_at,
+            )
+            .await?;
             super::super::history_immutable_outbox::capture_native_in_transaction(tx, &request_id)
                 .await?;
             return Ok(true);

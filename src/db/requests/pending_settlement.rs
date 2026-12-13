@@ -197,10 +197,16 @@ impl Database {
         claim: &PendingProxySettlementClaim,
     ) -> Result<(), AppError> {
         let mut transaction = self.begin_write_transaction().await?;
-        sqlx::query("UPDATE request_records SET completed_at = completed_at WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4")
-            .bind(claim.request_id.to_string()).bind(claim.tenant_id.to_string())
-            .bind(claim.key_id.to_string()).bind(claim.reservation_id.to_string())
-            .execute(&mut *transaction).await?;
+        let (matched, created_at) = self
+            .lock_request_terminal_owner(
+                &mut transaction,
+                claim.request_id,
+                claim.tenant_id,
+                claim.key_id,
+                claim.reservation_id,
+                (None, super::owner::TerminalLockScope::Any),
+            )
+            .await?;
         let marked = sqlx::query("UPDATE pending_proxy_settlements SET unknown_reason = 'authoritative_usage_unavailable', updated_at = $7 WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND fence = $5 AND contract_digest = $6 AND state = 'pending'")
             .bind(claim.request_id.to_string()).bind(claim.tenant_id.to_string()).bind(claim.key_id.to_string())
             .bind(claim.reservation_id.to_string()).bind(claim.fence.to_string()).bind(&claim.contract_digest)
@@ -208,11 +214,16 @@ impl Database {
         if marked.rows_affected() != 1 {
             return Err(conflict());
         }
-        super::terminal_projection::enqueue_unknown_terminal_projection_in_transaction(
-            &mut transaction,
-            &claim.request_id.to_string(),
-        )
-        .await?;
+        // The financial fact survives retirement of the source. Only an
+        // existing, locked source can contribute a projection.
+        if matched == 1 {
+            super::terminal_projection::enqueue_unknown_terminal_projection_in_transaction(
+                &mut transaction,
+                &claim.request_id.to_string(),
+                created_at,
+            )
+            .await?;
+        }
         transaction.commit().await?;
         Ok(())
     }
@@ -318,6 +329,7 @@ pub(super) async fn guard(
     tx: &mut Transaction<'_, Any>,
     input: &FinishProxyRequest<'_>,
     receipt: Option<&Receipt<'_>>,
+    locked_created_at: Option<i64>,
 ) -> Result<Option<FinishProxyRequestResult>, AppError> {
     let row = sqlx::query("SELECT tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,state,receipt_id,receipt_digest,cost_micros,status_code,error_code,response_object FROM pending_proxy_settlements WHERE request_id = $1")
         .bind(input.request_id.to_string()).fetch_optional(&mut **tx).await?;
@@ -362,7 +374,16 @@ pub(super) async fn guard(
             response_object: row.try_get("response_object")?,
         }));
     }
-    let reservation = sqlx::query(RESERVATION_CONTRACT_SQL)
+    // Already-applied receipts remain replayable without a live source.
+    // For pending receipts reuse the authoritative timestamp of the owner.
+    let sql = if tx.as_mut().backend_name() == "PostgreSQL" {
+        let created_at = locked_created_at.ok_or_else(conflict)?;
+        format!("{RESERVATION_CONTRACT_SQL} AND q.created_at = {created_at}")
+    } else {
+        RESERVATION_CONTRACT_SQL.to_owned()
+    };
+    let reservation = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .persistent(false)
         .bind(claim.reservation_id.to_string())
         .bind(claim.key_id.to_string())
         .bind(claim.request_id.to_string())

@@ -641,22 +641,37 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
         .fetch_one(&mut *first)
         .await
         .unwrap();
-    assert_eq!(
-        fixture
-            .database
-            .lock_request_terminal_owner(
-                &mut first,
-                owner.request_id,
-                owner.tenant_id,
-                owner.key_id,
-                owner.reservation_id,
-                (None, super::TerminalLockScope::Pending),
-            )
-            .await
-            .unwrap()
-            .0,
-        1
-    );
+    let (matched, locked_created_at) = fixture
+        .database
+        .lock_request_terminal_owner(
+            &mut first,
+            owner.request_id,
+            owner.tenant_id,
+            owner.key_id,
+            owner.reservation_id,
+            (None, super::TerminalLockScope::Pending),
+        )
+        .await
+        .unwrap();
+    assert_eq!(matched, 1);
+    // A pending owner has no final projection. Exercise both INSERT SELECT
+    // plans before inspecting locks: neither may reopen unrelated partitions.
+    super::super::terminal_projection::enqueue_unknown_terminal_projection_in_transaction(
+        &mut first,
+        &owner.request_id.to_string(),
+        locked_created_at,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        super::super::terminal_projection::enqueue_terminal_projection_in_transaction(
+            &mut first,
+            &owner.request_id.to_string(),
+            locked_created_at.unwrap(),
+        )
+        .await,
+        Err(AppError::Conflict(_))
+    ));
     assert_eq!(
         probe_count().await,
         0,
@@ -674,7 +689,7 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
     assert_eq!(
         locks.get::<i64, _>("leaf_families"),
         1,
-        "owner SELECT must prune unrelated leaf/index families"
+        "owner and projection queries must prune unrelated leaf/index families"
     );
 
     let replica = fixture.replica.clone();

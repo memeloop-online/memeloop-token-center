@@ -263,11 +263,26 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
     ) -> Result<Option<RequestEventView>, AppError> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(enriched_request_events_sql(
-            "SELECT e.* FROM request_events e WHERE e.event_id = $1 AND e.tenant_id=$2 AND e.key_id=$3 AND e.event_at=$4",
+        let event = format!(
+            "SELECT e.* FROM request_events e WHERE e.event_id = $1 AND e.tenant_id=$2 AND e.key_id=$3 AND e.event_at={}",
+            identity.created_at
+        );
+        let locator: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT l.created_at FROM ({event}) e JOIN request_record_locators l ON l.id=e.request_id AND l.tenant_id=e.tenant_id AND l.key_id=e.key_id"
         )))
+        .persistent(false)
         .bind(identity.request_id.to_string())
-        .bind(identity.tenant_id.to_string()).bind(identity.key_id.to_string()).bind(identity.created_at)
+        .bind(identity.tenant_id.to_string()).bind(identity.key_id.to_string())
+        .fetch_optional(&mut **transaction).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(point_request_event_sql(
+            &event,
+            locator,
+            transaction.as_mut().backend_name() == "PostgreSQL",
+        )))
+        .persistent(false)
+        .bind(identity.request_id.to_string())
+        .bind(identity.tenant_id.to_string())
+        .bind(identity.key_id.to_string())
         .fetch_all(&mut **transaction)
         .await?;
         Self::enrich_history_event_in_transaction(transaction, rows, identity.tenant_id).await
@@ -277,11 +292,20 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         draft: &super::super::history_immutable_outbox::EventDraft,
     ) -> Result<Option<RequestEventView>, AppError> {
-        let sql = enriched_request_events_sql(
+        // A join on locator.created_at alone can only prune at execution time.
+        // PostgreSQL already locks all candidate partitions when planning a
+        // generic statement. Resolve the exact scoped locator before planning.
+        let created_at: Option<i64> = sqlx::query_scalar(
+            "SELECT created_at FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3"
+        ).bind(&draft.request_id).bind(&draft.tenant_id).bind(&draft.key_id)
+            .fetch_optional(&mut **transaction).await?;
+        let sql = point_request_event_sql(
             super::super::history_immutable_outbox::EventDraft::VALUES_SQL,
+            created_at,
+            transaction.as_mut().backend_name() == "PostgreSQL",
         );
         let rows = draft
-            .bind(sqlx::query(sqlx::AssertSqlSafe(sql)))
+            .bind(sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false))
             .fetch_all(&mut **transaction)
             .await?;
         Self::enrich_history_event_in_transaction(
@@ -297,26 +321,33 @@ impl Database {
         rows: Vec<AnyRow>,
         tenant_id: Uuid,
     ) -> Result<Option<RequestEventView>, AppError> {
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let native = row.try_get::<i64, _>("native_terminal")? == 1;
         let Some(mut event) = request_event_views(rows)?.into_iter().next() else {
             return Ok(None);
         };
-        if event.created_at.is_some() {
-            event.egress = egress::request_list_egress_in_transaction(
-                transaction,
-                &[event.request_id.to_string()],
+        let created_at = match event.created_at {
+            // Older generation events can carry the original wire protocol.
+            // Never probe the UNION view: it expands both partitioned parents.
+            None if event.protocol != "generation" => sqlx::query_scalar(
+                "SELECT created_at FROM generation_jobs WHERE id=$1 AND tenant_id=$2 AND key_id=$3",
             )
-            .await?
-            .remove(&event.request_id);
-        }
-        let row = sqlx::query("SELECT source, request_id, tenant_id, key_id, created_at FROM request_history_source_ids WHERE source IN ('native', 'generation') AND request_id = $1 AND key_id = $2 AND tenant_id = $3")
-            .bind(event.request_id.to_string()).bind(event.key_id.to_string()).bind(tenant_id.to_string()).fetch_optional(&mut **transaction).await?;
-        if let Some(row) = row {
+            .bind(event.request_id.to_string())
+            .bind(tenant_id.to_string())
+            .bind(event.key_id.to_string())
+            .fetch_optional(&mut **transaction)
+            .await?,
+            other => other,
+        };
+        if let Some(created_at) = created_at {
             let identity = crate::request_history::HistoryIdentity {
-                source: row.try_get("source")?,
+                source: if native { "native" } else { "generation" }.into(),
                 request_id: event.request_id,
-                tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
+                tenant_id,
                 key_id: event.key_id,
-                created_at: row.try_get("created_at")?,
+                created_at,
             };
             if let Some(view) =
                 Self::history_original_view_in_transaction(transaction, &identity).await?
@@ -350,6 +381,13 @@ impl Database {
                 event.operational_terminal = view.operational_terminal;
                 event.egress = view.egress;
                 event.credential_identity = view.credential_identity;
+            } else if event.created_at.is_some() {
+                event.egress = egress::request_list_egress_in_transaction(
+                    transaction,
+                    &[event.request_id.to_string()],
+                )
+                .await?
+                .remove(&event.request_id);
             }
         }
         Ok(Some(event))
@@ -505,15 +543,16 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
     ) -> Result<Option<RequestView>, AppError> {
-        let query = build_request_list_query_for_history(
+        let query = build_request_list_query_with_partition(
             RequestListScope::Global,
             &RequestListFilter {
                 limit: 1,
                 ..RequestListFilter::default()
             },
             Some(identity),
+            (identity.source == "native").then_some(identity.created_at),
         );
-        let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.statement));
+        let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.statement)).persistent(false);
         for value in query.binds {
             statement = match value {
                 RequestListBind::I64(value) => statement.bind(value),
@@ -1033,6 +1072,15 @@ fn build_request_list_query_for_history(
     filter: &RequestListFilter,
     identity: Option<&crate::request_history::HistoryIdentity>,
 ) -> PortableRequestListQuery {
+    build_request_list_query_with_partition(scope, filter, identity, None)
+}
+
+fn build_request_list_query_with_partition(
+    scope: RequestListScope<'_>,
+    filter: &RequestListFilter,
+    identity: Option<&crate::request_history::HistoryIdentity>,
+    native_partition: Option<i64>,
+) -> PortableRequestListQuery {
     let page_limit = filter.limit + i64::from(filter.lookahead);
     let mut query = PortableRequestListQuery::new(
         "SELECT id, created_at, completed_at, operational_completed_at, operational_stage, financial_state, source_completed_at, protocol, model, upstream_model, upstream_account_id, route_id, status_code, generation_status, duration_ms, first_output_ms, generation_duration_ms, usage_basis, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, billed_units, billing_unit, cost_micros, currency, billable, error_code, terminal_cause_code, in_flight_stage, supplier_error_inline_json, native_terminal, archive_state, archive_reason, session_id, session_association, compaction, session_name, task_kind, agent_id, semantics_source, captured_hints_json, tenant_external_id, credential_key_id, key_alias, principal_external_id FROM (SELECT * FROM (SELECT r.id, r.created_at, r.completed_at, op.completed_at AS operational_completed_at, op.stage AS operational_stage, CASE WHEN financial.state = 'applied' THEN 'applied' WHEN financial.unknown_reason IS NOT NULL THEN 'unknown' WHEN financial.state = 'pending' THEN 'pending' ELSE NULL END AS financial_state, CAST(NULL AS BIGINT) AS source_completed_at, r.protocol, r.model, r.upstream_model, __REQUEST_UPSTREAM_ACCOUNT_ID__ AS upstream_account_id, (CASE WHEN op.request_id IS NOT NULL THEN op.model_route_id ELSE r.model_route_id END) AS route_id, __REQUEST_STATUS_CODE__ AS status_code, CAST(NULL AS TEXT) AS generation_status, __REQUEST_DURATION_MS__ AS duration_ms, __REQUEST_FIRST_OUTPUT_MS__ AS first_output_ms, __REQUEST_GENERATION_DURATION_MS__ AS generation_duration_ms, r.usage_basis, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.input_tokens END AS input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cached_input_tokens END AS cached_input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cache_write_tokens END AS cache_write_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.output_tokens END AS output_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.billed_units END AS billed_units, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.billing_unit, '') END AS billing_unit, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cost_micros END AS cost_micros, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.currency, '') END AS currency, CAST(1 AS BIGINT) AS billable, __REQUEST_ERROR_CODE__ AS error_code, __REQUEST_TERMINAL_CAUSE_CODE__ AS terminal_cause_code, r.in_flight_stage, __REQUEST_SUPPLIER_ERROR_INLINE_JSON__ AS supplier_error_inline_json, CAST(1 AS BIGINT) AS native_terminal, __REQUEST_ARCHIVE_STATE__ AS archive_state, CASE WHEN request_spool.state IN ('capturing', 'pending', 'uploading') OR spool.state IN ('capturing', 'pending', 'uploading') OR (r.completed_at IS NULL AND op.request_id IS NULL) THEN NULL WHEN request_spool.state = 'gap' THEN COALESCE(request_spool.gap_reason, request_spool.last_error_code, 'archive_object_unavailable') WHEN spool.state = 'gap' THEN COALESCE(spool.last_error_code, 'archive_object_unavailable') WHEN r.request_object LIKE 'gap://%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) IS NULL OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'gap://%' THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, r.conversation_cluster_id AS session_id, CASE WHEN r.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, __REQUEST_CAPTURED_HINTS_JSON__ AS captured_hints_json",
@@ -1043,6 +1091,11 @@ fn build_request_list_query_for_history(
     query.push(" WHERE 1 = 1");
     push_request_record_filters(&mut query, scope, filter);
     push_history_identity(&mut query, identity, "native", "r.id");
+    if let Some(created_at) = native_partition {
+        // Keep the full bound identity check, including time. This additional
+        // typed constant permits plan-time pruning even under force_generic_plan.
+        query.push(&format!(" AND r.created_at = {created_at}"));
+    }
     query.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
     query.bind_i64(page_limit);
     query.push(" OFFSET 0) r LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id LEFT JOIN pending_proxy_settlements financial ON financial.request_id = r.id AND financial.tenant_id = r.tenant_id AND financial.key_id = r.key_id AND financial.reservation_id = r.reservation_id");
@@ -2080,7 +2133,21 @@ fn request_session_context_from_row(
 /// Enrich one already-bounded event batch, never one lookup per event. Locator
 /// ownership and receipt time constrain the partitioned history join.
 fn enriched_request_events_sql(events: &str) -> String {
-    // Both callers supply closed SQL literals with tenant/key ownership.
+    request_events_projection_sql(events, "", "")
+}
+
+fn point_request_event_sql(events: &str, created_at: Option<i64>, postgres: bool) -> String {
+    // Only an i64 from the scoped locator is interpolated; identifiers and
+    // event contents remain parameters. Never cache per-timestamp statements.
+    match created_at {
+        Some(at) => request_events_projection_sql(events, "", &format!("AND r.created_at = {at}")),
+        None => {
+            request_events_projection_sql(events, if postgres { "ONLY " } else { "" }, "AND 1 = 0")
+        }
+    }
+}
+
+fn request_events_projection_sql(events: &str, only: &str, native_partition: &str) -> String {
     expand_request_read_model_sql(&format!(
         r#"WITH events AS MATERIALIZED ({events})
 SELECT e.*, COALESCE(r.created_at, g.created_at) AS created_at,
@@ -2130,9 +2197,10 @@ SELECT e.*, COALESCE(r.created_at, g.created_at) AS created_at,
   FROM events e
   LEFT JOIN request_record_locators locator
     ON locator.id = e.request_id AND locator.tenant_id = e.tenant_id AND locator.key_id = e.key_id
-  LEFT JOIN request_records r
+  LEFT JOIN {only}request_records r
     ON r.id = locator.id AND r.created_at = locator.created_at
    AND r.tenant_id = e.tenant_id AND r.key_id = e.key_id
+   {native_partition}
   LEFT JOIN proxy_operational_terminals op
     ON op.request_id = r.id AND op.request_created_at = r.created_at
    AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id

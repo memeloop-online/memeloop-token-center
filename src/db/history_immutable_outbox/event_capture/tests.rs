@@ -22,6 +22,71 @@ fn draft(now: i64) -> EventDraft {
 
 #[tokio::test]
 #[ignore = "requires CI PostgreSQL"]
+async fn postgres_event_partition_locks_prune_old_leaves_and_preserve_pair_order() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect(isolated.url()).await.unwrap();
+    db.migrate().await.unwrap();
+    sqlx::query(
+        "CREATE TABLE cursor_old_events PARTITION OF request_events FOR VALUES FROM (0) TO (1000)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let now = unix_millis();
+    let mut previous = None;
+    for (first_now, second_now) in [(now, now), (now, now - 1), (now - 1, 0)] {
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL plan_cache_mode=force_generic_plan")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let first = draft(first_now);
+        let mut second = first.clone();
+        second.event_kind = "finished".into();
+        let request_id = first.request_id.clone();
+        let first = first.prepare(&mut tx).await.unwrap();
+        let second = second.prepare(&mut tx).await.unwrap();
+        assert_eq!(
+            PreparedEventCapture::publish_pair(
+                &mut tx,
+                Some(first),
+                Some(second),
+                first_now,
+                second_now
+            )
+            .await
+            .unwrap(),
+            (1, 1)
+        );
+        // A second tip read after the clock rolls back to zero would
+        // lock this leaf, even though the first insert is already newer.
+        let old_leaf_locked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND granted AND relation='cursor_old_events'::regclass)",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(!old_leaf_locked);
+        tx.commit().await.unwrap();
+        let events: Vec<(i64, String, String)> = sqlx::query_as("SELECT event_at,event_id,event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id")
+            .bind(request_id).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].2, "started");
+        assert_eq!(events[1].2, "finished");
+        for (at, id, _) in events {
+            assert!(at >= now);
+            let cursor = (at, id);
+            assert!(previous.as_ref().is_none_or(|p| p < &cursor));
+            previous = Some(cursor);
+        }
+    }
+    db.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CI PostgreSQL"]
 async fn postgres_history_off_locked_export_does_not_stop_independent_sse_commits() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
     let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
