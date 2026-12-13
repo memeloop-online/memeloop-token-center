@@ -40,7 +40,7 @@ export function renderChanges(repo: string, base: string | undefined, revision: 
       return `- [#${pr.number}](${url}/pull/${pr.number}) ${title}`;
     }).join('\n'));
   }
-  return { index: index.join('\n\n'), details: details.join('\n\n') + '\n', short: index.slice(0, 2).join('\n\n') };
+  return { count: selected.size, index: index.join('\n\n'), details: details.join('\n\n') + '\n', short: index.slice(0, 2).join('\n\n') };
 }
 
 function run(command: string, ...args: string[]) {
@@ -52,19 +52,28 @@ function pages<T>(repo: string, endpoint: string, filter: string): T[] {
   return rows ? rows.split('\n').map((line) => JSON.parse(line) as T) : [];
 }
 
-if (import.meta.main) {
-  const [tag = '', revision = '', directory = ''] = process.argv.slice(2);
+export function checkSummary(summary: string) {
+  const sections = summary.split(/^## (?:中文|English)\s*$/mu);
+  if (sections.length !== 3 || !summary.includes('## 中文') || !summary.includes('## English') ||
+      !/\p{Script=Han}/u.test(sections[1] ?? '') || !/[a-zA-Z]/.test(sections[2] ?? '') || summary.includes('<!-- TODO')) {
+    throw new Error('Complete both editorial sections in Chinese and English');
+  }
+}
+
+function main(args: string[]) {
+  const [tag = '', revision = '', directory = '', mode = ''] = args;
+  if (!/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error('Expected a stable version tag');
+  const summary = readFileSync(`docs/releases/${tag}.md`, 'utf8').trim();
+  checkSummary(summary);
+  if (revision === '--check-summary' && args.length === 2) return;
+  const preview = mode === '--preview';
   const repo = process.env.GITHUB_REPOSITORY;
-  if (!repo || !/^v\d+\.\d+\.\d+$/.test(tag) || !/^[a-f0-9]{40}$/.test(revision) || !directory) {
+  if (!repo || !/^[a-f0-9]{40}$/.test(revision) || !directory || args.length !== (preview ? 4 : 3)) {
     throw new Error('Expected GITHUB_REPOSITORY, a stable version tag, revision and release asset directory');
   }
   if (run('git', 'rev-parse', '--is-shallow-repository') !== 'false' ||
-      run('git', 'rev-parse', `refs/tags/${tag}^{commit}`) !== revision || run('git', 'rev-parse', 'HEAD') !== revision) {
+      (!preview && run('git', 'rev-parse', `refs/tags/${tag}^{commit}`) !== revision) || run('git', 'rev-parse', 'HEAD') !== revision) {
     throw new Error('Release notes require full history checked out at the tagged revision');
-  }
-  const summary = readFileSync(`docs/releases/${tag}.md`, 'utf8').trim();
-  if (!summary.includes('## 中文') || !summary.includes('## English') || summary.includes('<!-- TODO')) {
-    throw new Error(`Complete both editorial sections for ${tag}`);
   }
   const base = previousTag(tag, pages<Release>(repo, 'releases?per_page=100', '{tag_name,draft,prerelease}'));
   const commits = new Set(run('git', 'rev-list', base ? `refs/tags/${base}..${revision}` : revision).split('\n'));
@@ -73,10 +82,15 @@ if (import.meta.main) {
   const changes = renderChanges(repo, base, revision, commits, pulls, summary);
   const path = join(directory, 'RELEASE.md');
   const assets = readFileSync(path, 'utf8');
-  const body = (index: string) => `${summary}\n\n${index}\n\n${assets}\n`;
+  const label = preview ? `# ${tag} 候选预览，尚未发布 / Candidate preview, not published\n\n` : '';
+  const body = (index: string) => `${label}${summary}\n\n${index}\n\n${assets}\n`;
   writeFileSync(join(directory, 'PULL_REQUESTS.md'), changes.details, { flag: 'wx' });
   const digest = createHash('sha256').update(changes.details).digest('hex');
   appendFileSync(join(directory, 'SHA256SUMS'), `${digest}  PULL_REQUESTS.md\n`);
   const full = body(changes.index);
   writeFileSync(path, full.length <= 125000 ? full : body(changes.short));
+  console.log(JSON.stringify({ tag, preview, base: base ?? null, revision, merged_pr_count: changes.count }));
+  if (preview) console.log(label + summary);
 }
+
+if (import.meta.main) main(process.argv.slice(2));

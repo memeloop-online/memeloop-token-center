@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { rejected, repository, run } from './contract-helpers.ts';
-import { previousTag, renderChanges } from '../../scripts/ci/github-release-notes.ts';
+import { checkSummary, previousTag, renderChanges } from '../../scripts/ci/github-release-notes.ts';
 
 const revision = 'a'.repeat(40);
 const cargoManifest = readFileSync(join(repository, 'Cargo.toml'), 'utf8');
@@ -69,10 +69,12 @@ test('GitHub release assets contain raw binaries, runnable archives, checksums, 
       writeFileSync(join(directory, 'in-toto-slsa.json'), JSON.stringify({ predicateType: 'https://slsa.dev/provenance/v1' }));
     }
     const manifest = join(temporary, 'release-manifest.json');
-    writeFileSync(manifest, JSON.stringify([
-      { revision, reference: 'ghcr.io/memeloop-online/memeloop-token-center@sha256:' + '1'.repeat(64) },
-      { revision, reference: 'ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:' + '2'.repeat(64) },
-    ]));
+    const images = ['', '-plugin-installer'].map((suffix, index) => {
+      const image = `ghcr.io/memeloop-online/memeloop-token-center${suffix}`;
+      const digest = `sha256:${String(index + 1).repeat(64)}`;
+      return { schema_version: 1, image, digest, reference: `${image}@${digest}`, revision, tag: `sha-${revision}` };
+    });
+    writeFileSync(manifest, JSON.stringify(images));
     run(process.execPath, ['scripts/ci/create-github-release-assets.ts', input, evidence, manifest, output, revision, releaseVersion], { cwd: repository });
     const names = readdirSync(output).sort();
     for (const required of [
@@ -98,7 +100,15 @@ test('GitHub release assets contain raw binaries, runnable archives, checksums, 
       images: JSON.parse(readFileSync(manifest, 'utf8')),
     });
     assert.doesNotMatch(sums, /SHA256SUMS|RELEASE\.md/);
+    const rollback = run(process.execPath, ['scripts/ci/resolve-rollback-images.ts', output, `v${releaseVersion}`, revision], { cwd: repository });
+    for (const image of images) assert.ok(rollback.includes(image.reference));
   } finally { rmSync(temporary, { recursive: true, force: true }); }
+});
+
+test('release summaries are checked offline before building', () => {
+  run(process.execPath, ['scripts/ci/github-release-notes.ts', `v${releaseVersion}`, '--check-summary']);
+  assert.throws(() => checkSummary('## 中文\n\n## English\n\nReady'), /editorial/);
+  assert.throws(() => checkSummary(readFileSync(join(repository, 'docs/releases/template.md'), 'utf8')), /editorial/);
 });
 
 test('release notes use the preceding published stable version and only merged commits in the range', () => {
