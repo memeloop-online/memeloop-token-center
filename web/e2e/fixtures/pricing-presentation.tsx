@@ -61,7 +61,8 @@ createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProv
 </main> : <main style={{ padding: 16 }}>
   <section aria-label="Unlimited credential"><CredentialPolicySummary currency="USD" policy={{ ...policy, enforcement_mode: 'metered_unlimited' }} /></section>
   <section aria-label="Prepaid credential"><CredentialPolicySummary currency="USD" policy={{ ...policy, enforcement_mode: 'prepaid' }} /></section>
-  <PriceSource source={'cpamp:import-run/' + 'a'.repeat(160)} />
+  <PriceSource source={'archive:import-run/' + 'a'.repeat(160)} />
   <PriceSource source="copied:old-price" />
   <PriceSource source="models.dev" />
+  <PriceSource source="https://prices.example/catalog" />
 </main>}</MtcFluentProvider></I18nProvider>);

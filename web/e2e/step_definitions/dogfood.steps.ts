@@ -6,6 +6,7 @@ import { baseURL, eventually, model, requestJson, runtime, tenant } from '../sup
 import type { DogfoodWorld } from '../support/world.js';
 
 import { appPreferenceControls, openAppRoute, openUsageDimension } from './app-route.support.js';
+import { openScopedSettings } from './dogfood.support.js';
 import { addTypedFilterCondition, applyUsageTypedFilter, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertOperatorTenantScope, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, clearStrictUsageFilters, clearUsageFilters, connectOperator, credentialGroupObservations, emptyUsageFixture, groupedModel, localizationUsageFixture, metric, nextStrictUsageUrl, openCatalogModelPicker, openTypedFilterDialog, requireStrictUsageObservation, strictDimensionUsageFixture, strictUsageObservations, usageDimension, usageFilterBuilder, uuidPattern, type StrictUsageObservation } from './dogfood.support.js';
 
 Given('dogfood 服务已有隔离租户、统一上游、请求记录和多模态价格', function () {
@@ -46,23 +47,7 @@ When('管理员和下游用户验证凭据记忆与手动清空', async function
   await assertValue(clientCredentialInput(page), '');
   await assertNoCount(page.locator('.console-context'));
 
-  // A hidden single-tenant picker is also absent before authentication. Prove
-  // the restored cookie can read both tenant resources before revoking it.
-  const settingsReads = ['/internal/v1/model-picker-options', '/internal/v1/filter-assistant/settings']
-    .map(path => page.waitForResponse(response => {
-      const url = new URL(response.url());
-      return response.request().method() === 'GET' && url.origin === runtime.oidc?.origin
-        && url.pathname === path && url.searchParams.get('tenant_external_id') === tenant
-        && (path !== '/internal/v1/model-picker-options' || url.searchParams.get('selection_kind') === 'route');
-    }));
-  const [responses] = await Promise.all([
-    Promise.all(settingsReads),
-    this.open('/system-settings', { theme: 'dark', locale: 'zh-CN' }),
-  ]);
-  for (const response of responses) {
-    assert.equal(response.status(), 200);
-    assert.ifError(await response.finished());
-  }
+  await openScopedSettings(page, () => this.open('/system-settings', { theme: 'dark', locale: 'zh-CN' }));
   await assertNoCount(page.locator('form.operator-credential'));
   await assertOperatorTenantScope(page, tenant, 'hidden');
   const logout = page.waitForResponse(response => response.request().method() === 'POST'

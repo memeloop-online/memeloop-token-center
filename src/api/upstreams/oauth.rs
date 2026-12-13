@@ -1057,6 +1057,9 @@ async fn refresh_managed_upstream_oauth_impl(
                 "OAuth credential changed before its refresh request was dispatched".into(),
             ));
         }
+        if !state.providers.allows_oauth_refresh(&account.driver) {
+            return Err(AppError::Conflict("OAuth provider is unavailable".into()));
+        }
         if credential.proxy().is_some() && !supports_oauth_refresh_proxy(&driver) {
             return Err(AppError::BadRequest(
                 "this OAuth lifecycle does not support a private proxy".into(),

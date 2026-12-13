@@ -1559,6 +1559,14 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/CreateClientCredentialRequest"
+              },
+              "example": {
+                "tenant_external_id": "example-app",
+                "principal_external_id": "member-42",
+                "alias": "member-42",
+                "currency": "USD",
+                "initial_balance": "0",
+                "route_group_ids": ["00000000-0000-4000-8000-000000000042"]
               }
             }
           }
@@ -11730,6 +11738,19 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ReconcileEntitlementRequest"
+              },
+              "example": {
+                "tenant_external_id": "example-app",
+                "account_id": "00000000-0000-4000-8000-000000000043",
+                "provider": "example-app",
+                "external_subscription_id": "member-42",
+                "external_cycle_id": "week-2026-01-05",
+                "period_start": 1767571200000,
+                "period_end": 1768176000000,
+                "currency": "USD",
+                "desired": "10.00",
+                "version": 1,
+                "source": "weekly-plan"
               }
             }
           }
@@ -21192,27 +21213,31 @@
       "CredentialPolicy": {
         "type": "object",
         "additionalProperties": false,
+        "description": "Omitted or null rate and concurrency limits impose no credential-level cap.",
         "properties": {
           "requests_per_minute": {
-            "type": "integer",
+            "type": ["integer", "null"],
             "format": "int64",
             "minimum": 1,
-            "maximum": 4294967295,
-            "default": 60
+            "maximum": 4294967295
           },
           "tokens_per_minute": {
-            "type": "integer",
+            "type": ["integer", "null"],
             "format": "int64",
             "minimum": 1,
-            "maximum": 9007199254740991,
-            "default": 100000
+            "maximum": 9007199254740991
           },
           "max_concurrency": {
-            "type": "integer",
+            "type": ["integer", "null"],
             "format": "int64",
             "minimum": 1,
-            "maximum": 4294967295,
-            "default": 4
+            "maximum": 4294967295
+          },
+          "enforcement_mode": {
+            "type": "string",
+            "enum": ["prepaid", "metered_unlimited"],
+            "default": "prepaid",
+            "description": "Prepaid enforces balance and policy limits synchronously. Metered unlimited records exact postpaid usage without those shared admission limits."
           },
           "daily_budget": {
             "oneOf": [
@@ -21225,6 +21250,7 @@
             ]
           },
           "weekly_budget": {
+            "description": "Rolling 168-hour spending limit in the account currency. This does not fund the account or reset at a calendar boundary.",
             "oneOf": [
               {
                 "$ref": "#/components/schemas/NonNegativeMoney"

@@ -31,7 +31,8 @@ mod tests;
 pub(crate) use sessions::SessionDirectory;
 
 /// A full identity and existing revision; never allocates a revision.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ExactHistoryExport {
     pub identity: HistoryIdentity,
     pub revision: i64,

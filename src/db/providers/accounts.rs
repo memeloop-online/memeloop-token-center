@@ -232,8 +232,7 @@ impl Database {
             import_source_document_sha256: None,
             can_refresh: auth_kind == "oauth"
                 && input.oauth_session_id.is_some()
-                && input.oauth_refresh_url.is_some()
-                && input.driver != "cpa-gemini-oauth-legacy",
+                && input.oauth_refresh_url.is_some(),
             can_rotate: auth_kind != "none",
             can_reauthorize,
             route_count: 0,
@@ -1173,9 +1172,7 @@ pub(super) fn upstream_account_view(
             .ok()
             .flatten()
             .is_some();
-    let can_refresh = auth_kind == "oauth"
-        && managed_oauth
-        && !matches!(driver.as_str(), "cpa-gemini-oauth-legacy");
+    let can_refresh = auth_kind == "oauth" && managed_oauth;
     let can_rotate = auth_kind != "none";
     let can_reauthorize = oauth_driver.as_deref() != Some(crate::oauth::authorization_code::FLOW)
         && upstream_can_reauthorize(

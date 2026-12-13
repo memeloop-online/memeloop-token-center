@@ -1659,13 +1659,43 @@ impl Database {
         refresh_before: i64,
         limit: i64,
     ) -> Result<Vec<(Uuid, i64)>, AppError> {
-        let rows = sqlx::query(
-            "SELECT a.id, a.credential_generation FROM upstream_accounts a JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation AND c.revoked_at IS NULL WHERE a.status = 'active' AND a.auth_kind = 'oauth' AND a.oauth_session_id IS NOT NULL AND a.oauth_refresh_url IS NOT NULL AND a.driver <> 'cpa-gemini-oauth-legacy' AND ((c.expires_at IS NOT NULL AND c.expires_at <= $1) OR EXISTS (SELECT 1 FROM upstream_oauth_rejected_generations r WHERE r.upstream_account_id = a.id AND r.credential_generation = a.credential_generation)) AND NOT EXISTS (SELECT 1 FROM upstream_oauth_refresh_leases l WHERE l.account_id = a.id AND l.credential_generation = a.credential_generation AND l.request_started_at IS NOT NULL AND l.pending_credential_ciphertext IS NULL) ORDER BY c.expires_at, a.id LIMIT $2",
+        self.oauth_refresh_candidates_for_catalog(
+            refresh_before,
+            limit,
+            &crate::provider::ProviderCatalog::builtins(),
         )
-        .bind(refresh_before)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+        .await
+    }
+
+    pub(crate) async fn oauth_refresh_candidates_for_catalog(
+        &self,
+        refresh_before: i64,
+        limit: i64,
+        catalog: &crate::provider::ProviderCatalog,
+    ) -> Result<Vec<(Uuid, i64)>, AppError> {
+        // Filter before LIMIT so retired accounts cannot starve active providers.
+        let drivers = catalog.oauth_refresh_driver_ids().collect::<Vec<_>>();
+        if drivers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = (1..=drivers.len())
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let before = drivers.len() + 1;
+        let count = before + 1;
+        let sql = format!(
+            "SELECT a.id, a.credential_generation FROM upstream_accounts a JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation AND c.revoked_at IS NULL WHERE a.status = 'active' AND a.auth_kind = 'oauth' AND a.oauth_session_id IS NOT NULL AND a.oauth_refresh_url IS NOT NULL AND a.driver IN ({ids}) AND ((c.expires_at IS NOT NULL AND c.expires_at <= ${before}) OR EXISTS (SELECT 1 FROM upstream_oauth_rejected_generations r WHERE r.upstream_account_id = a.id AND r.credential_generation = a.credential_generation)) AND NOT EXISTS (SELECT 1 FROM upstream_oauth_refresh_leases l WHERE l.account_id = a.id AND l.credential_generation = a.credential_generation AND l.request_started_at IS NOT NULL AND l.pending_credential_ciphertext IS NULL) ORDER BY c.expires_at, a.id LIMIT ${count}",
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for driver in drivers {
+            query = query.bind(driver);
+        }
+        let rows = query
+            .bind(refresh_before)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
         rows.into_iter()
             .map(|row| {
                 Ok((
@@ -1885,11 +1915,7 @@ impl Database {
                     .is_some()
                 && row
                     .try_get::<Option<String>, _>("oauth_refresh_url")?
-                    .is_some()
-                && !matches!(
-                    row.try_get::<String, _>("driver")?.as_str(),
-                    "cpa-gemini-oauth-legacy"
-                ),
+                    .is_some(),
             can_rotate: auth_kind != "none",
             can_reauthorize: upstream_can_reauthorize(
                 &row.try_get::<String, _>("driver")?,

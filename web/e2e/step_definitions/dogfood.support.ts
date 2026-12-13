@@ -70,6 +70,40 @@ export function clientCredentialInput(scope: Page | Locator): Locator {
   return scope.getByLabel(/^(客户端凭据|Client credential)$/, { exact: true });
 }
 
+// A hidden picker and even a visible sign-out button do not prove that the
+// restored scoped session has finished both reads before its cookie is revoked.
+export async function openScopedSettings(page: Page, navigate: () => Promise<unknown>): Promise<void> {
+  // A same-URL reload can still have responses in flight from the old page.
+  // Bind to requests made after the new main document has committed.
+  const reads = page.waitForEvent('framenavigated', frame => {
+    const url = new URL(frame.url());
+    return frame === page.mainFrame() && url.origin === runtime.oidc?.origin && url.pathname === '/system-settings';
+  }).then(() => Promise.all(['/internal/v1/model-picker-options', '/internal/v1/filter-assistant/settings']
+    .map(path => page.waitForRequest(request => {
+      const url = new URL(request.url());
+      return request.method() === 'GET' && url.origin === runtime.oidc?.origin
+        && url.pathname === path && url.searchParams.get('tenant_external_id') === tenant
+        && (path !== '/internal/v1/model-picker-options' || url.searchParams.get('selection_kind') === 'route');
+    }))));
+  const [requests] = await Promise.all([reads, navigate()]);
+  for (const request of requests) {
+    const response = await request.response();
+    assert.ok(response, 'authenticated settings request must complete');
+    assert.equal(response.status(), 200);
+    assert.ifError(await response.finished());
+  }
+}
+
+export async function signOutOperator(world: DogfoodWorld): Promise<void> {
+  const page = world.requirePage();
+  const logout = page.waitForResponse(response => response.request().method() === 'POST'
+    && new URL(response.url()).pathname === '/operator/auth/logout');
+  world.expectSessionReadCancellation();
+  await page.getByRole('button', { name: /^(退出登录|Sign out)$/, exact: true }).click();
+  assert.equal((await logout).status(), 204);
+  await page.getByRole('link', { name: /^(登录|Sign in)$/, exact: true }).waitFor();
+}
+
 export async function connectOperator(
   world: DogfoodWorld,
   theme: 'dark' | 'light',
@@ -97,11 +131,7 @@ export async function connectOperator(
   ).waitFor();
   const signOut = page.getByRole('button', { name: /^(退出登录|Sign out)$/, exact: true });
   if (await signOut.isVisible()) {
-    const logout = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === '/operator/auth/logout');
-    world.expectSessionReadCancellation();
-    await signOut.click();
-    assert.equal((await logout).status(), 204);
-    await signIn.waitFor();
+    await signOutOperator(world);
   }
   if (await signIn.isVisible()) {
     const callback = page.waitForResponse(response => new URL(response.url()).pathname === '/operator/auth/callback');
@@ -116,7 +146,9 @@ export async function connectOperator(
   assert.equal(session.status, 200);
   assert.ok(session.value.session_epoch);
   world.expectSessionReadCancellation();
-  await page.goto('/system-settings');
+  const navigate = () => page.goto('/system-settings');
+  if (pickerExpectation === 'hidden') await openScopedSettings(page, navigate);
+  else await navigate();
   const tenantPicker = await assertOperatorTenantScope(page, tenant, pickerExpectation);
   if (tenantPicker && await tenantPicker.inputValue() !== tenant) {
     const scopedReload = page.waitForResponse((response) => {
