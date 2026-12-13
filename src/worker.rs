@@ -1606,7 +1606,7 @@ pub async fn deliver_exact_secondary_session_history(
         &identity,
         &sources[0].object_locator,
         Some(&sources[1].object_locator),
-        None,
+        exact.expected_history_target.as_ref(),
     )
     .await?;
     Ok(db.reviewed_history_binding(exact).await?.as_ref() == Some(&binding))

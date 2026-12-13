@@ -41,6 +41,7 @@ impl ExactRequestArchiveCopy {
             backend_identity: None,
             purpose: "request".into(),
             bare: true,
+            session_v1: None,
             request_copy_v1: ack.map(|(revision, hash, target)| {
                 super::archive_staging::RequestCopyAck {
                     exact: self.clone(),
@@ -846,16 +847,12 @@ impl Database {
         revision: i64,
         hash: &str,
     ) -> Result<bool, AppError> {
-        let Some(writer) = crate::request_history::ClickHouse::from_env_role(
-            self.http_clients
-                .handle(crate::http_settings::HttpPurpose::General),
-            "WRITER",
-        )?
-        else {
+        let Some(expected) = &exact.expected_history_target else {
             return Ok(false);
         };
-        if Some(reader.target_identity().await?) != exact.expected_history_target
-            || Some(writer.target_identity().await?) != exact.expected_history_target
+        if !self
+            .reviewed_history_target_matches(reader, expected)
+            .await?
         {
             return Ok(false);
         }
@@ -892,6 +889,16 @@ impl Database {
         };
         let hold: HistoricalStagingHold = serde_json::from_str(encoded)
             .map_err(|_| AppError::storage("historical_retirement_hold_invalid"))?;
+        if let Some(ack) = &hold.session_v1 {
+            if !self.reviewed_session_roots_readable(ack).await? {
+                return Ok(false);
+            }
+            return Ok(
+                matches!(self.prove_archive_staging_unreferenced(proof.lease.clone()).await?,
+                crate::archive_staging::ArchiveStagingReferenceProof::Unreferenced(current)
+                    if current.historical_marker == proof.historical_marker),
+            );
+        }
         match hold.request_copy_v1 {
             Some(ack) => {
                 let Some(reader) = crate::request_history::ClickHouse::reader_from_env(
@@ -982,6 +989,7 @@ impl Database {
                         purpose: side.to_owned(),
                         bare,
                         request_copy_v1: None,
+                        session_v1: None,
                     },
                     updated_at: row.try_get("updated_at")?,
                 })

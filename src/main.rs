@@ -88,7 +88,7 @@ enum Command {
         #[arg(long, conflicts_with = "retire_staging_attempt")]
         deliver_history: bool,
         /// Original published manifest bytes, checked against the current acknowledged CAS reference.
-        #[arg(long, requires = "deliver_history")]
+        #[arg(long)]
         published_manifest: Option<std::path::PathBuf>,
     },
     /// Bind one reviewed request copy while preserving the original response gap.
@@ -363,6 +363,10 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             published_manifest,
         } => {
             use sha2::{Digest, Sha256};
+            if published_manifest.is_some() && !deliver_history && retire_staging_attempt.is_none()
+            {
+                return Err("session_body_manifest_requires_history_or_retirement");
+            }
             let bytes = std::fs::read(manifest).map_err(|_| "session_body_manifest_unreadable")?;
             if format!("{:x}", Sha256::digest(&bytes)) != manifest_sha256 {
                 return Err("session_body_manifest_digest_mismatch");
@@ -379,6 +383,17 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 .map_err(|_| "session_body_recovery_initialization_failed")?;
                 let reaper =
                     memeloop_token_center::archive_reaper::ArchiveReaper::new(db, archive, owner);
+                if let Some(file) = published_manifest {
+                    let prepared = reaper
+                        .prepare_reviewed_staging(&exact, attempt, &file)
+                        .await
+                        .map_err(|_| "session_body_retirement_prepare_failed")?;
+                    println!(
+                        "{}",
+                        serde_json::json!({"staging_retirement_prepared": prepared})
+                    );
+                    return Ok(());
+                }
                 let status = reaper
                     .reap_reviewed_staging(&exact, attempt)
                     .await

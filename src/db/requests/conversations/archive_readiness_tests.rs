@@ -3708,6 +3708,15 @@ mod active_primary_lease_tests;
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL, ClickHouse and RustFS acceptance services"]
 async fn historical_retirement_waits_for_current_history_on_real_services() {
+    historical_session_retirement_case(false).await;
+    historical_session_retirement_case(true).await;
+    run_postgres(Some("isolated request-only retirement"), |url| async move {
+        exact_request_archive_case(url, false, true, true).await;
+    })
+    .await;
+}
+
+async fn historical_session_retirement_case(handoff_mode: bool) {
     use crate::archive_staging::{
         ArchiveStagingIntentDigest, ArchiveStagingKey, ArchiveStagingLeaseOwner,
         ArchiveStagingOwner, ArchiveStagingPurpose, BeginArchiveStagingInput,
@@ -3715,7 +3724,7 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
     };
     run_postgres(
         Some("isolated historical retirement contract"),
-        |url| async move {
+        move |url| async move {
             let mut config = Config::for_test(url);
             config.archive_backend = crate::config::ArchiveBackend::S3;
             config.s3_endpoint = Some(std::env::var("MTC_RUSTFS_TEST_ENDPOINT").unwrap());
@@ -3905,7 +3914,8 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
             assert!(!pending["semantic_coverage_ack"]["publication"].is_null(), "the negative case must have acknowledged coverage, not merely missing coverage");
             let created_at = sqlx::query_scalar("SELECT created_at FROM request_record_locators WHERE id=$1")
                 .bind(request.to_string()).fetch_one(&db.pool).await.unwrap();
-            let exact = super::ExactSecondaryBodyClaim {
+            let mut exact = super::ExactSecondaryBodyClaim {
+                expected_history_target: None,
                 tenant_id: tenant,
                 key_id: fixture.key.key_id,
                 request_id: request,
@@ -3998,6 +4008,29 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
                 .bind(request.to_string()).fetch_one(&db.pool).await.unwrap();
             assert_eq!(other, before, "native delivery must leave other realms and identities queued");
             assert_eq!(reaper.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::Protected, "delivery in shadow is not permission to retire");
+            if handoff_mode {
+                let mut wrong = reader.target_identity().await.unwrap();
+                wrong.authority = Uuid::now_v7().to_string();
+                exact.expected_history_target = Some(wrong);
+                assert!(!reaper.prepare_reviewed_staging(&exact, lease.key.attempt_id, handoff.path()).await.unwrap());
+                exact.expected_history_target = Some(reader.target_identity().await.unwrap());
+                assert!(reaper.prepare_reviewed_staging(&exact, lease.key.attempt_id, handoff.path()).await.unwrap());
+                assert!(reaper.prepare_reviewed_staging(&exact, lease.key.attempt_id, handoff.path()).await.unwrap());
+                assert_eq!(archive.get(&old).await.unwrap(), bytes, "preparation cannot delete");
+                let current: String = sqlx::query_scalar("SELECT semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id=$1")
+                    .bind(request.to_string()).fetch_one(&db.pool).await.unwrap();
+                let mut changed: serde_json::Value = serde_json::from_str(&current).unwrap();
+                for field in ["semantic_coverage_pending", "semantic_coverage_ack"] {
+                    let value = if field == "semantic_coverage_ack" { &mut changed[field]["publication"] } else { &mut changed[field] };
+                    value["revision"] = serde_json::json!(publication.revision + 1);
+                }
+                sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2")
+                    .bind(changed.to_string()).bind(request.to_string()).execute(&db.pool).await.unwrap();
+                assert_eq!(reaper.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::Protected);
+                assert_eq!(archive.get(&old).await.unwrap(), bytes);
+                sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2")
+                    .bind(current).bind(request.to_string()).execute(&db.pool).await.unwrap();
+            } else {
             crate::request_history::migration::drain(db, &clickhouse, 16)
                 .await
                 .unwrap();
@@ -4041,6 +4074,7 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
             db.recover_semantic_raw_retirement().await.unwrap();
             assert!(db.historical_staging_retirement_held(lease.key).await.unwrap(),
                 "ordinary recovery cannot authorize a Shadow deletion");
+            }
             let history_head: (i64, Option<i64>, Option<String>) = sqlx::query_as(
                 "SELECT head_revision, acknowledged_revision, acknowledged_hash FROM request_history_identities WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3",
             ).bind(request.to_string()).bind(tenant.to_string()).bind(fixture.key.key_id.to_string())
@@ -4095,10 +4129,6 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
             fixture.state.db.close().await;
         },
     )
-    .await;
-    run_postgres(Some("isolated request-only retirement"), |url| async move {
-        exact_request_archive_case(url, false, true, true).await;
-    })
     .await;
 }
 
@@ -4176,6 +4206,7 @@ async fn exact_secondary_claim_contract(url: String) {
     sqlx::query("UPDATE conversation_projection_outbox SET projected_at=NULL,semantic_snapshot_json=$1,lease_owner='terminal-v118',lease_expires_at=9223372036854775807,terminal_lease_owner=NULL,terminal_lease_expires_at=NULL WHERE request_id=$2")
         .bind(snapshot).bind(&id).execute(&db.pool).await.unwrap();
     let mut exact = super::ExactSecondaryBodyClaim {
+        expected_history_target: None,
         tenant_id: fixture.key.tenant_id,
         key_id: fixture.key.key_id,
         request_id: fixture.request_id,

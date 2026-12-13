@@ -16,13 +16,15 @@ static COVERAGE_READ_GATES: std::sync::LazyLock<std::sync::Mutex<CoverageReadGat
     std::sync::LazyLock::new(Default::default);
 
 /// Persist only references and digests, never body bytes.
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct HistoricalRetirementReadback {
-    history: crate::request_history::HistoryIdentity,
+    pub(super) history: crate::request_history::HistoryIdentity,
     history_revision: i64,
     history_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     shadow_target: Option<ShadowRetirementTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewed: Option<ReviewedSessionTarget>,
     request: crate::archive::CasArchiveObject,
     response: crate::archive::CasArchiveObject,
 }
@@ -40,7 +42,14 @@ pub(super) enum RequestCopyAuthority {
     Pinned { activation_epoch: i64 },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ReviewedSessionTarget {
+    identity: crate::request_history::HistoryTargetIdentity,
+    authority: RequestCopyAuthority,
+    binding: ReviewedHistoryBinding,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReviewedHistoryBinding {
     publication: crate::archive::SemanticPublication,
     leaf: String,
@@ -285,15 +294,48 @@ impl Database {
         tenant_id: Uuid,
         request_id: Uuid,
         publication: &crate::archive::SemanticPublication,
-        allow_bound_shadow: bool,
+        review: Option<(&super::ExactSecondaryBodyClaim, Option<&std::path::Path>)>,
     ) -> Result<Option<HistoricalRetirementReadback>, AppError> {
         if publication.tenant_id != tenant_id || publication.request_id != request_id {
             return Ok(None);
         }
         let archive = self.body_archive()?;
-        let manifest = archive
-            .get_semantic_manifest_streamed(tenant_id, &publication.manifest)
-            .await?;
+        let mut reviewed = None;
+        if let Some((exact, file)) = review {
+            if let Some(expected) = &exact.expected_history_target {
+                let Some(binding) = self.reviewed_history_binding(exact).await? else {
+                    return Ok(None);
+                };
+                if &binding.publication != publication {
+                    return Ok(None);
+                }
+                let mut tx = self.begin_write_transaction().await?;
+                let Some(authority) = self.lock_request_copy_authority(&mut tx, expected).await?
+                else {
+                    return Ok(None);
+                };
+                tx.commit().await?;
+                reviewed = Some(ReviewedSessionTarget {
+                    identity: expected.clone(),
+                    authority,
+                    binding,
+                });
+            } else if file.is_some() {
+                return Ok(None);
+            }
+        }
+        let manifest = match (reviewed.as_ref(), review.and_then(|(_, file)| file)) {
+            (Some(pin), Some(file)) => {
+                archive
+                    .read_reviewed_manifest(publication, &pin.binding.leaf, file)
+                    .await?
+            }
+            _ => {
+                archive
+                    .get_semantic_manifest_streamed(tenant_id, &publication.manifest)
+                    .await?
+            }
+        };
         let Some(sources) = manifest.raw_sources else {
             return Ok(None);
         };
@@ -326,35 +368,39 @@ impl Database {
             source: "native".into(),
         };
         let history_error = |_| AppError::storage("historical_retirement_history_read_failed");
-        let (reader, shadow_target) =
-            if let Some(reader) = self.history_reader().await.map_err(history_error)? {
-                (reader, None)
-            } else {
-                if !allow_bound_shadow || !matches!(self.backend, DatabaseBackend::PostgreSql) {
-                    return Ok(None);
-                }
-                let Some(bound) = sqlx::query(SHADOW_RETIREMENT_TARGET)
-                    .fetch_optional(&self.pool)
-                    .await?
-                    .map(shadow_retirement_target)
-                    .transpose()?
-                    .flatten()
-                else {
-                    return Ok(None);
-                };
-                let Some(reader) = crate::request_history::ClickHouse::reader_from_env(
-                    self.http_clients
-                        .handle(crate::http_settings::HttpPurpose::General),
-                )
-                .map_err(history_error)?
-                else {
-                    return Ok(None);
-                };
-                if reader.target_identity().await.map_err(history_error)? != bound.identity {
-                    return Ok(None);
-                }
-                (reader, Some(bound))
+        let (reader, shadow_target) = if let Some(pin) = &reviewed {
+            let Some(reader) = self.reviewed_history_reader(&pin.identity).await? else {
+                return Ok(None);
             };
+            (reader, None)
+        } else if let Some(reader) = self.history_reader().await.map_err(history_error)? {
+            (reader, None)
+        } else {
+            if review.is_none() || !matches!(self.backend, DatabaseBackend::PostgreSql) {
+                return Ok(None);
+            }
+            let Some(bound) = sqlx::query(SHADOW_RETIREMENT_TARGET)
+                .fetch_optional(&self.pool)
+                .await?
+                .map(shadow_retirement_target)
+                .transpose()?
+                .flatten()
+            else {
+                return Ok(None);
+            };
+            let Some(reader) = crate::request_history::ClickHouse::reader_from_env(
+                self.http_clients
+                    .handle(crate::http_settings::HttpPurpose::General),
+            )
+            .map_err(history_error)?
+            else {
+                return Ok(None);
+            };
+            if reader.target_identity().await.map_err(history_error)? != bound.identity {
+                return Ok(None);
+            }
+            (reader, Some(bound))
+        };
         let Some(snapshot) = reader
             .read_retirement_statistics(&history, history_revision, &history_hash)
             .await
@@ -377,6 +423,7 @@ impl Database {
             history_revision,
             history_hash,
             shadow_target,
+            reviewed,
             request: sources.request,
             response,
         }))
@@ -386,7 +433,27 @@ impl Database {
         &self,
         exact: &crate::db::ExactSecondaryBodyClaim,
     ) -> Result<Option<ReviewedHistoryBinding>, AppError> {
-        let row = sqlx::query("SELECT o.semantic_snapshot_json,o.projected_at,r.request_object,r.response_object,obs.leaf_node_hash
+        let history = crate::request_history::HistoryIdentity {
+            tenant_id: exact.tenant_id,
+            request_id: exact.request_id,
+            key_id: exact.key_id,
+            created_at: exact.created_at,
+            source: "native".into(),
+        };
+        Self::read_session_binding(&self.pool, &history, false).await
+    }
+
+    async fn read_session_binding<'e>(
+        connection: impl sqlx::Executor<'e, Database = Any>,
+        exact: &crate::request_history::HistoryIdentity,
+        lock: bool,
+    ) -> Result<Option<ReviewedHistoryBinding>, AppError> {
+        let lock = if lock {
+            " FOR SHARE OF o,l,r,obs,c NOWAIT"
+        } else {
+            ""
+        };
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT o.semantic_snapshot_json,o.projected_at,r.request_object,r.response_object,obs.leaf_node_hash
             FROM conversation_projection_outbox o JOIN request_record_locators l ON
               l.id=o.request_id AND l.tenant_id=o.tenant_id AND l.key_id=o.key_id
             JOIN request_records r ON r.id=l.id AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id AND r.created_at=l.created_at
@@ -394,9 +461,9 @@ impl Database {
             JOIN conversation_clusters c ON c.id=obs.cluster_id AND c.tenant_id=o.tenant_id
             WHERE o.request_id=$1 AND o.tenant_id=$2 AND o.key_id=$3 AND l.created_at=$4
               AND o.projected_at IS NOT NULL AND o.statistics_outcome='session_body'
-              AND r.request_object IS NOT NULL AND r.response_object IS NOT NULL AND obs.leaf_node_hash IS NOT NULL")
+              AND r.request_object IS NOT NULL AND r.response_object IS NOT NULL AND obs.leaf_node_hash IS NOT NULL{lock}")))
             .bind(exact.request_id.to_string()).bind(exact.tenant_id.to_string())
-            .bind(exact.key_id.to_string()).bind(exact.created_at).fetch_optional(&self.pool).await?;
+            .bind(exact.key_id.to_string()).bind(exact.created_at).fetch_optional(connection).await?;
         let Some(row) = row else { return Ok(None) };
         let snapshot: Option<String> = row.try_get("semantic_snapshot_json")?;
         let Some(snapshot) = snapshot else {
@@ -490,6 +557,7 @@ impl Database {
         &self,
         exact: &crate::db::ExactSecondaryBodyClaim,
         attempt: Uuid,
+        published_manifest: Option<&std::path::Path>,
     ) -> Result<Option<(crate::archive_staging::ArchiveStagingKey, String, bool)>, AppError> {
         let request = exact.request_id.to_string();
         let target = sqlx::query(
@@ -529,7 +597,36 @@ impl Database {
         )?
         .with_backend_identity(hold.backend_identity.as_deref())?;
         crate::archive_staging::validate_bound_locator(key, &hold.old_locator)?;
-        self.recover_semantic_coverage_scoped(Some(exact)).await?;
+        if let Some(ack) = &hold.session_v1 {
+            let Some(pin) = &ack.reviewed else {
+                return Ok(None);
+            };
+            if verified.is_none()
+                || hold.request_copy_v1.is_some()
+                || exact.expected_history_target.as_ref() != Some(&pin.identity)
+                || ack.history.request_id != exact.request_id
+                || ack.history.tenant_id != exact.tenant_id
+                || ack.history.key_id != exact.key_id
+                || ack.history.created_at != exact.created_at
+                || !crate::archive::same_raw_bytes(&exact.request, &ack.request)
+                || !crate::archive::same_raw_bytes(&exact.response, &ack.response)
+            {
+                return Ok(None);
+            }
+            let mut tx = self.begin_write_transaction().await?;
+            if !self.reviewed_session_ack_current(&mut tx, ack).await? {
+                return Ok(None);
+            }
+            tx.commit().await?;
+            return Ok(Some((
+                key,
+                marker,
+                target.try_get::<String, _>("state")? == "cleaned",
+            )));
+        }
+        if published_manifest.is_none() {
+            self.recover_semantic_coverage_scoped(Some(exact)).await?;
+        }
         let snapshot = sqlx::query_scalar::<_, String>(
             "SELECT semantic_snapshot_json FROM conversation_projection_outbox
             WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND projected_at IS NOT NULL
@@ -554,7 +651,7 @@ impl Database {
                 exact.tenant_id,
                 exact.request_id,
                 &publication,
-                true,
+                Some((exact, published_manifest)),
             )
             .await?
         else {
@@ -585,10 +682,126 @@ impl Database {
             if verified.is_some() {
                 marker
             } else {
-                format!("verified:{marker}")
+                Self::verified_session_marker(&marker, &readback)?
             },
             cleaned,
         )))
+    }
+
+    pub(super) async fn reviewed_history_target_matches(
+        &self,
+        reader: &crate::request_history::ClickHouse,
+        expected: &crate::request_history::HistoryTargetIdentity,
+    ) -> Result<bool, AppError> {
+        let Some(writer) = crate::request_history::ClickHouse::from_env_role(
+            self.http_clients
+                .handle(crate::http_settings::HttpPurpose::General),
+            "WRITER",
+        )?
+        else {
+            return Ok(false);
+        };
+        Ok(&reader.target_identity().await? == expected
+            && &writer.target_identity().await? == expected)
+    }
+
+    async fn reviewed_history_reader(
+        &self,
+        expected: &crate::request_history::HistoryTargetIdentity,
+    ) -> Result<Option<crate::request_history::ClickHouse>, AppError> {
+        let Some(reader) = crate::request_history::ClickHouse::reader_from_env(
+            self.http_clients
+                .handle(crate::http_settings::HttpPurpose::General),
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .reviewed_history_target_matches(&reader, expected)
+            .await?
+            .then_some(reader))
+    }
+
+    fn verified_session_marker(
+        marker: &str,
+        readback: &HistoricalRetirementReadback,
+    ) -> Result<String, AppError> {
+        if readback.reviewed.is_none() {
+            return Ok(format!("verified:{marker}"));
+        }
+        let mut hold: super::archive_staging::HistoricalStagingHold = serde_json::from_str(marker)
+            .map_err(|_| AppError::storage("historical_retirement_hold_invalid"))?;
+        if hold.request_copy_v1.is_some() || hold.session_v1.is_some() {
+            return Err(AppError::storage("historical_retirement_hold_invalid"));
+        }
+        hold.session_v1 = Some(readback.clone());
+        let encoded = serde_json::to_string(&hold)
+            .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
+        Ok(format!("verified:{encoded}"))
+    }
+
+    // The staging worker does not need the history network. Recheck the same
+    // durable head, activation and publication under the cleanup proof locks.
+    pub(super) async fn reviewed_session_ack_current(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        ack: &HistoricalRetirementReadback,
+    ) -> Result<bool, AppError> {
+        let Some(pin) = &ack.reviewed else {
+            return Ok(false);
+        };
+        let h = &ack.history;
+        if h.source != "native"
+            || ack.history_revision <= 0
+            || ack.history_hash.is_empty()
+            || pin.binding.request != ack.request.object_locator
+            || pin.binding.response != ack.response.object_locator
+            || self
+                .lock_request_copy_authority(tx, &pin.identity)
+                .await?
+                .as_ref()
+                != Some(&pin.authority)
+            || Self::read_session_binding(&mut **tx, h, true)
+                .await?
+                .as_ref()
+                != Some(&pin.binding)
+        {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar::<_, i64>(
+            "SELECT head_revision FROM request_history_identities WHERE source='native' AND request_id=$1
+             AND tenant_id=$2 AND key_id=$3 AND created_at=$4 AND head_revision=$5
+             AND acknowledged_revision=$5 AND acknowledged_hash=$6 FOR SHARE NOWAIT")
+            .bind(h.request_id.to_string()).bind(h.tenant_id.to_string()).bind(h.key_id.to_string())
+            .bind(h.created_at).bind(ack.history_revision).bind(&ack.history_hash)
+            .fetch_optional(&mut **tx).await?.is_some())
+    }
+
+    pub(super) async fn reviewed_session_roots_readable(
+        &self,
+        ack: &HistoricalRetirementReadback,
+    ) -> Result<bool, AppError> {
+        let Some(pin) = &ack.reviewed else {
+            return Ok(false);
+        };
+        let manifest = self
+            .body_archive()?
+            .get_semantic_manifest_streamed(
+                ack.history.tenant_id,
+                &pin.binding.publication.manifest,
+            )
+            .await?;
+        let Some(raw) = manifest.raw_sources else {
+            return Ok(false);
+        };
+        Ok(manifest.request_id == ack.history.request_id
+            && manifest.revision == pin.binding.publication.revision
+            && manifest.projection_version == pin.binding.publication.projection_version
+            && manifest
+                .semantic_head
+                .is_some_and(|head| head.node_hash == pin.binding.leaf)
+            && raw.request == ack.request
+            && raw.response.as_ref() == Some(&ack.response))
     }
 
     async fn confirm_historical_staging_retirement(
@@ -671,6 +884,11 @@ impl Database {
         new_snapshot["historical_retirement_ack_v1"]["old_attempts"] =
             serde_json::Value::Array(acknowledged);
         let mut tx = self.begin_write_transaction().await?;
+        if readback.reviewed.is_some()
+            && !self.reviewed_session_ack_current(&mut tx, readback).await?
+        {
+            return Ok(false);
+        }
         if let Some(expected) = &readback.shadow_target {
             // Keep the authority pinned through the CAS; remote I/O is already complete.
             let current = self.lock_shadow_retirement_target(&mut tx).await?;
@@ -716,7 +934,7 @@ impl Database {
         }
         for (hold, marker) in holds.iter().zip(&markers) {
             let released = sqlx::query(
-                "UPDATE archive_staging_attempts SET historical_retirement='verified:' || historical_retirement, state='cleanup_pending', bound_locator=NULL, next_cleanup_at=$1, updated_at=$1 WHERE owner_id=$2 AND owner_kind='proxy_request' AND attempt_id=$9 AND purpose=$10 AND backend_identity IS NOT DISTINCT FROM $11 AND historical_retirement=$3 AND ((state='cleanup_pending' AND $13=1 AND bound_locator IS NULL) OR (state='bound' AND $13=0 AND bound_locator=$12)) AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL AND EXISTS (SELECT 1 FROM request_records WHERE id=$2 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND request_object=$7 AND response_object=$8)",
+                "UPDATE archive_staging_attempts SET historical_retirement=$14, state='cleanup_pending', bound_locator=NULL, next_cleanup_at=$1, updated_at=$1 WHERE owner_id=$2 AND owner_kind='proxy_request' AND attempt_id=$9 AND purpose=$10 AND backend_identity IS NOT DISTINCT FROM $11 AND historical_retirement=$3 AND ((state='cleanup_pending' AND $13=1 AND bound_locator IS NULL) OR (state='bound' AND $13=0 AND bound_locator=$12)) AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL AND EXISTS (SELECT 1 FROM request_records WHERE id=$2 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND request_object=$7 AND response_object=$8)",
             )
             .bind(unix_millis())
             .bind(request)
@@ -731,6 +949,7 @@ impl Database {
             .bind(&hold.backend_identity)
             .bind(&hold.old_locator)
             .bind(i64::from(hold.bare))
+            .bind(Self::verified_session_marker(marker, readback)?)
             .execute(&mut *tx)
             .await?;
             if released.rows_affected() != 1 {
@@ -786,7 +1005,7 @@ impl Database {
                         tenant_id,
                         request_id,
                         &publication,
-                        false,
+                        None,
                     )
                     .await?
                 {
@@ -799,7 +1018,8 @@ impl Database {
             }
             // Exact Shadow proof frees one old staging key. Current raw and
             // dialogue reads still use the published roots until formal cutover.
-            if !pending["historical_retirement_ack_v1"]["shadow_target"].is_null()
+            if (!pending["historical_retirement_ack_v1"]["shadow_target"].is_null()
+                || !pending["historical_retirement_ack_v1"]["reviewed"].is_null())
                 && self
                     .history_reader()
                     .await
