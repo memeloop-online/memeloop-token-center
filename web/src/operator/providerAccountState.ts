@@ -12,11 +12,17 @@ export interface OAuthRefreshStatus {
 }
 
 export type AccountStatusInput = Pick<UpstreamAccount, 'status' | 'auth_kind' | 'credential_expires_at'> & {
+  driver?: string;
   credential_generation?: number;
   oauth_refresh?: OAuthRefreshStatus | null;
 };
 
+export function isPendingApiKey(account: AccountStatusInput) {
+  return account.driver === 'http-json' && account.auth_kind === 'api_key' && account.status === 'disabled' && account.credential_generation === 0;
+}
+
 export function providerAccountStatus(account: AccountStatusInput, now: number) {
+  const pending = isPendingApiKey(account);
   const expiry = account.credential_expires_at;
   const known = typeof expiry === 'number' && Number.isFinite(expiry);
   const diagnostic = account.auth_kind === 'oauth' && account.oauth_refresh?.credential_generation === account.credential_generation ? account.oauth_refresh : undefined;
@@ -27,7 +33,7 @@ export function providerAccountStatus(account: AccountStatusInput, now: number) 
     : diagnostic?.refresh_state === 'pending_local' ? 'providers.renewalPendingLocal'
       : diagnostic?.refresh_state === 'in_progress' ? 'providers.renewalInProgress'
         : diagnostic?.refresh_state === 'failed' ? 'providers.renewalFailed' : undefined;
-  const credentialLabel = revoked ? 'providers.authorizationRevoked' : expired ? account.auth_kind === 'oauth' ? 'providers.accessTokenExpired' : 'providers.credentialExpired' : known ? 'providers.credentialExpires' : 'providers.credentialExpiryUnknown';
+  const credentialLabel = pending ? 'providers.pendingApiKey' : revoked ? 'providers.authorizationRevoked' : expired ? account.auth_kind === 'oauth' ? 'providers.accessTokenExpired' : 'providers.credentialExpired' : known ? 'providers.credentialExpires' : 'providers.credentialExpiryUnknown';
   return {
     expired,
     uncertain: account.status === 'active' && !revoked && diagnostic?.refresh_state === 'outcome_unknown',
@@ -36,7 +42,7 @@ export function providerAccountStatus(account: AccountStatusInput, now: number) 
     credentialLabel,
     renewalLabel,
     paused: diagnostic?.automatic_refresh_paused === true,
-    accountLabel: account.status !== 'active' ? 'status.disabled' : revoked || expired ? credentialLabel : !known && account.auth_kind === 'oauth' ? 'providers.accountEnabledUnknown' : 'providers.accountEnabled',
+    accountLabel: pending ? credentialLabel : account.status !== 'active' ? 'status.disabled' : revoked || expired ? credentialLabel : !known && account.auth_kind === 'oauth' ? 'providers.accountEnabledUnknown' : 'providers.accountEnabled',
     tone: revoked || expired ? 'bad' : renewalLabel || account.status !== 'active' || !known ? 'pending' : 'ok',
   };
 }
