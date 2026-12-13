@@ -214,14 +214,60 @@ impl super::ArchiveStore {
         object: &CasArchiveObject,
     ) -> Result<SemanticManifestV2, AppError> {
         let manifest: SemanticManifestV2 = self.read_tenant_json_streamed(tenant, object).await?;
-        manifest.validate(tenant)?;
-        let actual = super::routing::split(&object.object_locator)?.map(|(identity, _)| identity);
-        if actual != manifest.backend_identity.as_deref() {
-            return Err(AppError::storage("semantic_manifest_backend_mismatch"));
-        }
+        manifest.validate_reference(tenant, object)?;
         Ok(manifest)
     }
 
+    /// The file is only a transport for the immutable logical CAS bytes. The
+    /// configured original backend and the SQL publication remain authoritative.
+    pub(crate) async fn read_reviewed_manifest(
+        &self,
+        publication: &super::SemanticPublication,
+        leaf: &str,
+        file: &std::path::Path,
+    ) -> Result<SemanticManifestV2, AppError> {
+        use tokio::io::AsyncReadExt;
+        let invalid = || AppError::storage("reviewed_semantic_manifest_invalid");
+        let object = &publication.manifest;
+        object.validate_tenant(publication.tenant_id)?;
+        self.resolve_read(&object.object_locator)?;
+        let mut bytes = Vec::new();
+        tokio::fs::File::open(file)
+            .await
+            .map_err(|_| invalid())?
+            .take(object.size_bytes.checked_add(1).ok_or_else(invalid)?)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| invalid())?;
+        if bytes.len() as u64 != object.size_bytes
+            || blake3::hash(&bytes).to_hex().as_str() != object.blake3_digest
+        {
+            return Err(invalid());
+        }
+        let manifest: SemanticManifestV2 = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        manifest.validate_reference(publication.tenant_id, object)?;
+        if publication.format_version != manifest.format_version
+            || manifest.coverage.projection_state != SemanticProjectionState::Complete
+        {
+            return Err(invalid());
+        }
+        super::semantic_publication::authority_for_leaf(publication.clone(), &manifest, leaf)?;
+        Ok(manifest)
+    }
+}
+
+impl SemanticManifestV2 {
+    fn validate_reference(&self, tenant: Uuid, object: &CasArchiveObject) -> Result<(), AppError> {
+        self.validate(tenant)?;
+        let actual = super::routing::split(&object.object_locator)?.map(|(identity, _)| identity);
+        if actual != self.backend_identity.as_deref() {
+            return Err(AppError::storage("semantic_manifest_backend_mismatch"));
+        }
+        Ok(())
+    }
+}
+
+impl super::ArchiveStore {
     pub async fn get_semantic_instance_page(
         &self,
         manifest: &SemanticManifestV2,

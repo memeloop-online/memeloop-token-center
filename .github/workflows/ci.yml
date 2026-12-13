@@ -52,7 +52,6 @@ jobs:
       - name: Verify runner isolation and allocate a job-local directory
         id: scratch
         if: ${{ !cancelled() }}
-        shell: bash
         run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
       - name: Check out scope files on the isolated runner
         if: runner.environment == 'self-hosted'
@@ -273,7 +272,6 @@ jobs:
       - name: Verify runner isolation and allocate a job-local directory
         id: scratch
         if: ${{ !cancelled() }}
-        shell: bash
         run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
       - name: Require all enabled Web checks
         if: ${{ !cancelled() }}
@@ -1025,7 +1023,6 @@ jobs:
       - name: Verify runner isolation and allocate a job-local directory
         id: scratch
         if: ${{ !cancelled() }}
-        shell: bash
         run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

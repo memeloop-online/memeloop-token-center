@@ -121,7 +121,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     if (method === 'DELETE') return json({ error: { message: 'Tenant still owns resources' } }, 409);
   }
-  if (url.pathname === '/internal/v1/plugins') return json([]);
+  if (url.pathname === '/internal/v1/plugins') return Response.json([], { headers: { 'x-mtc-operator-session-epoch': sessionEpoch() } });
   if (url.pathname === '/internal/v1/model-picker-options') return json({ contract_version: 'model_picker_projection_v1', data: [], next_cursor: null });
   if (url.pathname === '/internal/v1/filter-assistant/settings' && method === 'GET') return json(null);
   return json([]);

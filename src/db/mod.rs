@@ -148,7 +148,7 @@ pub(crate) use projection_lock::{
     lock_request_stats_projection_writer_in_transaction,
 };
 pub(crate) use requests::owner::{
-    ProxyRequestOwner, REQUEST_OWNER_HEARTBEAT_MILLIS, REQUEST_OWNER_LEASE_MILLIS,
+    ProxyRequestOwner, REQUEST_OWNER_HEARTBEAT_MILLIS, REQUEST_OWNER_LEASE_MILLIS, RenewalStatus,
 };
 use rotation::*;
 use rows::generation_asset_download;

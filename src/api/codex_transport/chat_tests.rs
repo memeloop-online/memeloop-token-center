@@ -94,6 +94,28 @@ fn workbuddy_chat_request_preserves_agent_history_tools_and_controls() {
 }
 
 #[test]
+fn tool_result_maps_audio_and_keeps_opaque_parts_in_order() {
+    let mut body = json!({"model":"gpt-6-sol","stream":true,"messages":[
+        {"role":"user","content":"lookup"},
+        {"role":"assistant","tool_calls":[{"id":"clip","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"clip","content":[
+            {"type":"text","text":"clip","extension":1},
+            {"type":"input_audio","input_audio":{"data":"QQ==","format":"mp3"}},
+            {"type":"future_content","payload":true}
+        ]}
+    ]});
+    prepare(&mut body, "strict").unwrap();
+    assert_eq!(
+        body["input"][2]["output"],
+        json!([
+            {"type":"input_text","text":"clip","extension":1},
+            {"type":"input_audio","audio_url":"data:audio/mpeg;base64,QQ=="},
+            {"type":"future_content","payload":true}
+        ])
+    );
+}
+
+#[test]
 fn native_metadata_is_removed_without_changing_chat_or_responses_semantics() {
     for protocol in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
         let mut body = match protocol {

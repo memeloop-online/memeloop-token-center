@@ -1,8 +1,8 @@
-mod antigravity_image;
 mod assets;
 mod image_payload;
 mod jobs;
 mod openai_image_response;
+mod projected_image;
 mod responses_tool_image;
 mod synchronous_entry;
 mod synchronous_image;

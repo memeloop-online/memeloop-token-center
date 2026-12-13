@@ -167,7 +167,18 @@ pub(super) async fn send_proxy_route(
     )
     .await
     .map_err(|_| ProxySendError::CandidateUnavailable)?;
-    let target_url = network::upstream_api_url(&outbound_base_url, codex_transport::RESPONSES_PATH);
+    // Resolve once for the logical Responses POST, before retries and the
+    // HTTP / WebSocket split. The plan never receives payload or identity.
+    let path = state
+        .providers
+        .prepare_bound_post(
+            &route.route.driver,
+            &route.route.config,
+            codex_transport::RESPONSES_PATH,
+        )
+        .map_err(|_| ProxySendError::CandidateUnavailable)?
+        .map_or(codex_transport::RESPONSES_PATH, |approved| approved.path);
+    let target_url = network::upstream_api_url(&outbound_base_url, path);
     let session_id = plan.session_id.as_str();
     // `prepare_request_with_id` has forced the exact outbound document to be
     // non-persistent. An HTTP 400 is still replayable only after a complete,

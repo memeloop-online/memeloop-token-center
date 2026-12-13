@@ -26,9 +26,9 @@ pub use credential::{
     UpstreamCredential, open_credential, seal_credential, validate_adapter_state, validate_config,
 };
 pub(crate) use credential::{
-    open_envelope, seal_envelope_with_nonce, validate_codex_proxy_url,
-    validate_oauth_remote_dns_proxy_url, validate_provider_adapter_secret_patch,
-    validate_proxy_url,
+    build_configured_request_headers, configured_request_headers, open_envelope,
+    seal_envelope_with_nonce, validate_codex_proxy_url, validate_oauth_remote_dns_proxy_url,
+    validate_provider_adapter_secret_patch, validate_proxy_url,
 };
 pub(crate) use transport_policy::{
     CodexChatControlPolicy, CodexHttpProtocol, CodexResponsesOutputLimitPolicy,

@@ -662,6 +662,7 @@ mod tests {
                     scopes: vec![
                         "keys:write".into(),
                         "requests:read".into(),
+                        "plugins:read".into(),
                         "metrics:read".into(),
                         "upstreams:import:write".into(),
                     ],
@@ -714,6 +715,7 @@ mod tests {
                 &[
                     "keys:write".into(),
                     "requests:read".into(),
+                    "plugins:read".into(),
                     "metrics:read".into(),
                     "upstreams:import:write".into(),
                 ],
@@ -743,7 +745,7 @@ mod tests {
         let db = state.db.clone();
         let gateway =
             crate::api::router_for_role(state.clone(), crate::config::RuntimeRole::Gateway);
-        let app = crate::api::router_for_role(state, crate::config::RuntimeRole::Control);
+        let app = crate::api::router_for_role(state.clone(), crate::config::RuntimeRole::Control);
         let page = |path: &str, host: &str| {
             axum::http::Request::get(path)
                 .header(header::HOST, host)
@@ -824,6 +826,7 @@ mod tests {
         for path in [
             "/internal/v1/tenants",
             "/internal/v1/tenants?after_external_id=route-boundary&limit=1",
+            "/internal/v1/plugins",
         ] {
             let response = app.clone().oneshot(browser("GET", path, "")).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
@@ -832,6 +835,164 @@ mod tests {
                 session.session_epoch.to_string()
             );
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                value.is_array(),
+                "directory payload remains an array: {path}"
+            );
+            if path == "/internal/v1/plugins" {
+                assert_eq!(
+                    value,
+                    serde_json::to_value(state.plugins.manifests()).unwrap()
+                );
+            } else {
+                assert!(
+                    value.as_array().unwrap().iter().all(|tenant| tenant
+                        .as_object()
+                        .unwrap()
+                        .len()
+                        == 1
+                        && tenant["external_id"].is_string())
+                );
+            }
+        }
+        // A new login for the same principal has a distinct epoch on both reads.
+        let mut new_session: Session =
+            serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap();
+        new_session.session_epoch = Uuid::new_v4();
+        let new_token = random().unwrap();
+        state
+            .db
+            .save_operator_session(
+                &format!("session:{}", digest(&new_token)),
+                &serde_json::to_string(&new_session).unwrap(),
+                crate::db::unix_millis() / 1000 + 900,
+            )
+            .await
+            .unwrap();
+        for path in ["/internal/v1/tenants", "/internal/v1/plugins"] {
+            let mut request = browser("GET", path, "");
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{COOKIE}={new_token}")).unwrap(),
+            );
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()["x-mtc-operator-session-epoch"],
+                new_session.session_epoch.to_string()
+            );
+            assert_ne!(new_session.session_epoch, session.session_epoch);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        db.create_tenant("route-boundary", None).await.unwrap();
+        let limited = state
+            .db
+            .create_service_token(
+                crate::db::CreateServiceTokenInput {
+                    name: "tenant discovery without plugin permission".into(),
+                    scopes: vec!["requests:read".into()],
+                    tenant_external_id: Some("route-boundary".into()),
+                },
+                state.config.key_pepper.as_bytes(),
+            )
+            .await
+            .unwrap();
+        let limited_subject = "limited-route-boundary";
+        let limited_grant = db
+            .create_operator_human_grant(
+                issuer,
+                crate::db::OperatorGrantSelector::Subject(limited_subject),
+                limited.service_id,
+                &["requests:read".into()],
+                Some("route-boundary"),
+            )
+            .await
+            .unwrap();
+        let limited_session = Session {
+            session_epoch: Uuid::new_v4(),
+            issuer: issuer.into(),
+            subject: limited_subject.into(),
+            principal: limited.service_id,
+            human_grant_id: limited_grant,
+            groups: None,
+            roles: None,
+        };
+        let limited_token = random().unwrap();
+        state
+            .db
+            .save_operator_session(
+                &format!("session:{}", digest(&limited_token)),
+                &serde_json::to_string(&limited_session).unwrap(),
+                crate::db::unix_millis() / 1000 + 900,
+            )
+            .await
+            .unwrap();
+        for path in ["/internal/v1/tenants", "/internal/v1/plugins"] {
+            let expected = if path.ends_with("tenants") {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            let mut request = browser("GET", path, "");
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{COOKIE}={limited_token}")).unwrap(),
+            );
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                expected,
+                "cookie scope remains endpoint-specific: {path}"
+            );
+            if expected == StatusCode::OK {
+                let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                    json!([{"external_id":"route-boundary"}])
+                );
+            }
+            // Explicit bearer is authoritative even alongside the privileged cookie.
+            for (bearer, status) in [
+                (&principal.token, StatusCode::OK),
+                (&limited.token, expected),
+            ] {
+                let mut request = browser("GET", path, "");
+                request.headers_mut().insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap(),
+                );
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), status);
+                assert!(
+                    !response
+                        .headers()
+                        .contains_key("x-mtc-operator-session-epoch")
+                );
+            }
+            let mut invalid = browser("GET", path, "");
+            invalid.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer invalid"),
+            );
+            assert_eq!(
+                app.clone().oneshot(invalid).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+            let mut foreign_origin = browser("GET", path, "");
+            foreign_origin.headers_mut().insert(
+                header::ORIGIN,
+                HeaderValue::from_static("https://foreign.example.test"),
+            );
+            assert_eq!(
+                app.clone().oneshot(foreign_origin).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
         }
         let machine_directory = axum::http::Request::get("/internal/v1/tenants")
             .header(header::AUTHORIZATION, format!("Bearer {}", principal.token))
@@ -973,7 +1134,7 @@ mod tests {
                     "session_epoch": session.session_epoch,
                     "display_name": "interactive and machine boundary fixture",
                     "authorization_scope": "global",
-                    "scopes": ["keys:write", "requests:read", "metrics:read", "upstreams:import:write"],
+                    "scopes": ["keys:write", "requests:read", "plugins:read", "metrics:read", "upstreams:import:write"],
                     "groups": null,
                     "roles": null,
                 })
@@ -992,6 +1153,16 @@ mod tests {
                 .status(),
             StatusCode::NO_CONTENT
         );
+        for path in ["/internal/v1/tenants", "/internal/v1/plugins"] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(browser("GET", path, ""))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
         assert_eq!(
             app.clone()
                 .oneshot(browser("GET", "/operator/auth/session", ""))

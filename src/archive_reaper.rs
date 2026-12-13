@@ -69,6 +69,21 @@ impl ArchiveReaper {
         }
     }
 
+    /// Commit a verified hold only. The original store's worker performs both
+    /// empty observations through the normal exact cleanup lease.
+    pub async fn prepare_reviewed_staging(
+        &self,
+        exact: &crate::db::ExactSecondaryBodyClaim,
+        attempt: uuid::Uuid,
+        file: &std::path::Path,
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .database
+            .prepare_reviewed_staging_cleanup(exact, attempt, Some(file))
+            .await?
+            .is_some())
+    }
+
     pub async fn reap_reviewed_staging(
         &self,
         exact: &crate::db::ExactSecondaryBodyClaim,
@@ -76,7 +91,7 @@ impl ArchiveReaper {
     ) -> Result<ReviewedStagingCleanup, AppError> {
         let Some((key, marker, cleaned)) = self
             .database
-            .prepare_reviewed_staging_cleanup(exact, attempt)
+            .prepare_reviewed_staging_cleanup(exact, attempt, None)
             .await?
         else {
             return Ok(ReviewedStagingCleanup::Protected);
