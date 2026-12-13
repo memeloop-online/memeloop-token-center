@@ -38,6 +38,12 @@ use projection_retry::ConversationContentError;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExactSecondaryBodyClaim {
+    /// Only populated by the worker after reading the acknowledged manifest.
+    #[serde(skip)]
+    pub(crate) bound_sources: Option<(
+        crate::db::semantic_archive_binding::ReviewedHistoryBinding,
+        crate::archive::CasArchiveObject,
+    )>,
     pub(crate) expected_history_target: Option<crate::request_history::HistoryTargetIdentity>,
     pub tenant_id: Uuid,
     pub key_id: Uuid,
