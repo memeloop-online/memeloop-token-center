@@ -75,6 +75,26 @@ jobs:
           DOCS_BASE: ${{ steps.pages.outputs.base }}
         run: npm run --prefix docs build
 
+      - name: Exercise the local documentation preview in Chromium
+        if: runner.environment == 'self-hosted'
+        working-directory: web
+        env:
+          DOCS_BASE: ${{ steps.pages.outputs.base }}
+          PLAYWRIGHT_BROWSERS_PATH: /home/user/.cache/ms-playwright
+        run: |
+          npm ci --no-audit
+          npx playwright install chromium
+          node ../docs/scripts/browser.mjs
+
+      - name: Retain documentation browser evidence
+        if: always() && runner.environment == 'self-hosted'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: docs-browser
+          path: web/docs-evidence/
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Upload HTML preview artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
