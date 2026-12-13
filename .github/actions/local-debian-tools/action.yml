@@ -15,9 +15,9 @@ runs:
         test "$RUNNER_ENVIRONMENT" = self-hosted
         case "$PROFILE" in
           browser)
-            # Match the Chromium fonts in Playwright's Debian 13 --with-deps profile.
-            packages=(fonts-liberation fonts-wqy-zenhei fonts-ipafont-gothic fonts-unifont
-              fonts-freefont-ttf fonts-noto-color-emoji fonts-tlwg-loma-otf)
+            # Match the hosted runner's Latin system-ui font and Playwright's Debian dependencies.
+            packages=(fonts-dejavu-core fonts-liberation fonts-wqy-zenhei fonts-ipafont-gothic
+              fonts-unifont fonts-freefont-ttf fonts-noto-color-emoji fonts-tlwg-loma-otf)
             ;;
           migration) packages=(sqlite3 libsqlite3-0) ;;
           *) exit 1 ;;
