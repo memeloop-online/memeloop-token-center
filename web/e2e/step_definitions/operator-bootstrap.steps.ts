@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { Then, When } from '@cucumber/cucumber';
 import type { DogfoodWorld } from '../support/world.js';
 import { eventually, runtime, tenant } from '../support/runtime.js';
-import { connectOperator, openScopedSettings, signOutOperator } from './dogfood.support.js';
+import { connectOperator, signOutOperator } from './dogfood.support.js';
 
 const observations = new WeakMap<DogfoodWorld, Array<{ phase: string; tenant: string | null }>>();
 
@@ -23,7 +23,6 @@ When('操作台通过正式会话验证单租户和全局租户切换', async fu
     assert.ok(scoped.length > 0);
     assert.ok(scoped.every(row => row.tenant === tenant));
   });
-  await openScopedSettings(this, 'dark');
   await signOutOperator(this);
   phase = 'global';
   await connectOperator(this, 'dark', runtime.requireSeed().globalServiceCredential, 'visible');

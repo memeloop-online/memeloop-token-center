@@ -47,7 +47,7 @@ When('管理员和下游用户验证凭据记忆与手动清空', async function
   await assertValue(clientCredentialInput(page), '');
   await assertNoCount(page.locator('.console-context'));
 
-  await openScopedSettings(this, 'dark');
+  await openScopedSettings(page, () => this.open('/system-settings', { theme: 'dark', locale: 'zh-CN' }));
   await assertNoCount(page.locator('form.operator-credential'));
   await assertOperatorTenantScope(page, tenant, 'hidden');
   const logout = page.waitForResponse(response => response.request().method() === 'POST'
