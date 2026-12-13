@@ -235,9 +235,6 @@ impl AppState {
             // Runtime roles validate the existing schema; migrations belong to
             // the separately authorized maintenance process.
             config.run_migrations_on_start = false;
-            config.database_max_connections = config.database_max_connections.min(4);
-            config.database_aux_pool_max_connections =
-                config.database_aux_pool_max_connections.min(1);
         }
         let transport_proxy_groups = db::TransportProxyGroups::parse(
             &config.transport_proxy_groups,

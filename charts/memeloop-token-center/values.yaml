@@ -160,6 +160,10 @@ config:
   # Keep the sum across replicas below the PostgreSQL/PgBouncer connection budget.
   databaseMaxConnections: 4
   databaseAuxPoolMaxConnections: 2
+  # Optional per-process projection settings. Omit to use role defaults
+  # (worker: 32/32, dedicated conversation projector: 4/2).
+  # projectionBatchLimit: 32
+  # conversationProjectionConcurrency: 32
   # Optional per-process transport limits; omission uses the server defaults.
   # maxTcpConnections: 2048
   # maxTcpConnectionsPerIp: 512

@@ -4,6 +4,40 @@ use sqlx::Row;
 
 use super::super::Database;
 
+#[tokio::test]
+async fn dedicated_projector_honors_main_and_independent_pool_budgets() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("projector.db").display()
+    );
+    let mut config = crate::config::Config::for_test(url);
+    let bootstrap = crate::AppState::initialize_for_maintenance(config.clone())
+        .await
+        .unwrap();
+    bootstrap.db.close().await;
+    config.database_max_connections = 65;
+    config.database_aux_pool_max_connections = 3;
+    let state = crate::AppState::initialize_for_role(
+        config,
+        crate::config::RuntimeRole::ConversationProjector,
+    )
+    .await
+    .unwrap();
+    assert!(!state.config.run_migrations_on_start);
+    assert_eq!(state.db.pool.options().get_max_connections(), 65);
+    assert_eq!(state.persistence_db.pool.options().get_max_connections(), 3);
+    assert_eq!(
+        state
+            .db
+            .gateway_persistence
+            .pool
+            .options()
+            .get_max_connections(),
+        1
+    );
+}
+
 #[derive(Clone, Default)]
 struct PoolLogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 

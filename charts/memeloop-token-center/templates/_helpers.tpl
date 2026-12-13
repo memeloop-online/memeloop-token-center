@@ -51,9 +51,17 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
       name: {{ .Values.config.databaseUrlSecret.name }}
       key: {{ .Values.config.databaseUrlSecret.key }}
 - name: MTC_DATABASE_MAX_CONNECTIONS
-  value: {{ .Values.config.databaseMaxConnections | quote }}
+  value: {{ printf "%d" (int64 .Values.config.databaseMaxConnections) | quote }}
 - name: MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS
-  value: {{ .Values.config.databaseAuxPoolMaxConnections | quote }}
+  value: {{ printf "%d" (int64 .Values.config.databaseAuxPoolMaxConnections) | quote }}
+{{- if hasKey .Values.config "projectionBatchLimit" }}
+- name: MTC_PROJECTION_BATCH_LIMIT
+  value: {{ printf "%d" (int64 .Values.config.projectionBatchLimit) | quote }}
+{{- end }}
+{{- if hasKey .Values.config "conversationProjectionConcurrency" }}
+- name: MTC_CONVERSATION_PROJECTION_CONCURRENCY
+  value: {{ printf "%d" (int64 .Values.config.conversationProjectionConcurrency) | quote }}
+{{- end }}
 {{- if hasKey .Values.config "maxTcpConnections" }}
 - name: MTC_MAX_TCP_CONNECTIONS
   value: {{ printf "%d" (int64 .Values.config.maxTcpConnections) | quote }}
