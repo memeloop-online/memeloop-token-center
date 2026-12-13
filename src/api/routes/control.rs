@@ -474,7 +474,7 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
         )
         .route(
             "/internal/v1/model-routes/{route_id}/archive",
-            post(archive_model_route),
+            post(correction_model_route),
         )
         .route(
             "/internal/v1/archived-model-routes/{route_id}",

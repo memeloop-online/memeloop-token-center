@@ -479,11 +479,11 @@ pub(super) async fn export_batch_scoped(
     let snapshots = database
         .history_pending_scoped(page_size, ceiling, scope)
         .await
-        .map_err(|error| failure("capture_materialize", error))?;
+        .map_err(|error| failure("capture_build_envelope", error))?;
     if scope.is_some_and(|scope| snapshots.iter().any(|row| !scope.matches(row))) {
         return Err(failure("scope", HistoryError::Mismatch));
     }
-    let materialize_ms = phase.elapsed().as_millis() as u64;
+    let build_envelope_ms = phase.elapsed().as_millis() as u64;
     let failure = |stage, error| ExportFailure {
         stage,
         attempted: snapshots.len(),
@@ -529,7 +529,7 @@ pub(super) async fn export_batch_scoped(
             acked,
             selection_ms,
             lease_ms,
-            materialize_ms,
+            build_envelope_ms,
             append_ms,
             acknowledge_ms,
             total_ms = started.elapsed().as_millis() as u64,
@@ -696,7 +696,7 @@ mod export_diagnostic_tests {
             assert_eq!(
                 failure_log_occurrences(
                     &mut buckets,
-                    "capture_materialize",
+                    "capture_build_envelope",
                     &json!({"category":category}),
                     now
                 ),
@@ -708,7 +708,7 @@ mod export_diagnostic_tests {
                 assert_eq!(
                     failure_log_occurrences(
                         &mut buckets,
-                        "capture_materialize",
+                        "capture_build_envelope",
                         &json!({"category":category}),
                         now
                     ),
@@ -720,7 +720,7 @@ mod export_diagnostic_tests {
             assert_eq!(
                 failure_log_occurrences(
                     &mut buckets,
-                    "capture_materialize",
+                    "capture_build_envelope",
                     &json!({"category":category}),
                     now + std::time::Duration::from_secs(60)
                 ),

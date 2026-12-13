@@ -107,7 +107,7 @@ function parseBounds(raw: string, absent: string): [number, number] {
 
 /**
  * Reproducible before/after plan pair for the unfiltered Control
- * `model-prices/usage-summary` projection. The baseline is the former
+ * `model-prices/usage-summary` query. The baseline is the former
  * per-arm key/principal/tenant join. The optimized form builds exactly the
  * same eligible `(key_id, tenant_id)` relation once and reuses it across the
  * daily and disjoint fact-edge arms.

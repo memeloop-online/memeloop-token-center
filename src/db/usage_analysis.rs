@@ -43,12 +43,12 @@ pub struct UsageAnalysisFilter {
     pub principal: Option<String>,
 }
 
-/// Explicit opt-in read projections. Full remains the compatibility default.
+/// Explicit opt-in report sections. Full remains the compatibility default.
 /// Unselected fields in the response envelope are empty and must not be merged
-/// over fields returned by a different projection.
+/// over fields returned by a different section.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum UsageAnalysisProjection {
+pub enum UsageAnalysisSection {
     #[default]
     Full,
     Overview,
@@ -59,7 +59,7 @@ pub enum UsageAnalysisProjection {
     OutputRate,
 }
 
-impl UsageAnalysisProjection {
+impl UsageAnalysisSection {
     fn as_str(self) -> &'static str {
         match self {
             Self::Full => "full",
@@ -129,12 +129,12 @@ impl UsageAnalysisSnapshot {
         Ok(rows)
     }
 
-    fn record_completion(&self, projection: &str) {
+    fn record_completion(&self, section: &str) {
         let business_statement_count =
             u64::try_from(self.completed_business_statements.len()).unwrap_or(u64::MAX);
         tracing::debug!(
             target: "mtc_usage_analysis",
-            projection,
+            section,
             business_statement_count,
             business_statements = ?self.completed_business_statements,
             "usage analysis business statements completed"
@@ -174,14 +174,14 @@ impl UsageAnalysisUpstreamFilter {
 }
 
 impl Database {
-    pub async fn projected_usage_analysis(
+    pub async fn usage_analysis_by_section(
         &self,
         tenant_external_id: Option<&str>,
         filter: UsageAnalysisFilter,
-        projection: UsageAnalysisProjection,
+        section: UsageAnalysisSection,
     ) -> Result<UsageAnalysisResponse, AppError> {
         let tenant_id = self.usage_analysis_tenant_id(tenant_external_id).await?;
-        self.aggregate_usage_analysis_projection(tenant_id, &filter, projection)
+        self.aggregate_usage_analysis_section(tenant_id, &filter, section)
             .await
     }
 
@@ -283,10 +283,10 @@ impl Database {
                 None => crate::request_history::HistoryScope::GlobalOperator,
             };
             let response = client
-                .usage_projection(
+                .usage_section(
                     scope,
                     filter,
-                    (UsageAnalysisProjection::Trends, true),
+                    (UsageAnalysisSection::Trends, true),
                     range.from_created_at,
                     range.to_created_at,
                     range.granularity.as_str(),
@@ -305,18 +305,18 @@ impl Database {
         }
         let range = validate_usage_analysis_filter(filter)?;
         let mut snapshot = UsageAnalysisSnapshot::begin(self).await?;
-        let mut projections = self
+        let mut buckets = self
             .query_usage_analysis_main(
                 &mut snapshot,
                 tenant_id,
                 filter,
                 range,
-                UsageAnalysisMainProjectionSet::Trends,
+                UsageAnalysisGrouping::Trends,
                 true,
             )
             .await?;
-        let (summary, time_series) = take_summary_time_series(&mut projections)?;
-        if !projections.is_empty() {
+        let (summary, time_series) = take_summary_time_series(&mut buckets)?;
+        if !buckets.is_empty() {
             return Err(AppError::internal(
                 "usage_analysis_aggregate_usage_analysis_trends_for_tenant_id_1",
             ));
@@ -340,15 +340,15 @@ impl Database {
         tenant_id: Option<Uuid>,
         filter: &UsageAnalysisFilter,
     ) -> Result<UsageAnalysisResponse, AppError> {
-        self.aggregate_usage_analysis_projection(tenant_id, filter, UsageAnalysisProjection::Full)
+        self.aggregate_usage_analysis_section(tenant_id, filter, UsageAnalysisSection::Full)
             .await
     }
 
-    async fn aggregate_usage_analysis_projection(
+    async fn aggregate_usage_analysis_section(
         &self,
         tenant_id: Option<Uuid>,
         filter: &UsageAnalysisFilter,
-        projection: UsageAnalysisProjection,
+        section: UsageAnalysisSection,
     ) -> Result<UsageAnalysisResponse, AppError> {
         if let Some(client) = self.history_reader().await? {
             let range = validate_usage_analysis_filter_with_limits(filter, false)?;
@@ -361,7 +361,7 @@ impl Database {
                 .usage(
                     scope,
                     filter,
-                    projection,
+                    section,
                     range.from_created_at,
                     range.to_created_at,
                     range.granularity.as_str(),
@@ -371,12 +371,12 @@ impl Database {
         let range = validate_usage_analysis_filter(filter)?;
         let tenant_scoped = tenant_id.is_some();
         let mut snapshot = UsageAnalysisSnapshot::begin(self).await?;
-        let mut projections = if matches!(
-            projection,
-            UsageAnalysisProjection::Full
-                | UsageAnalysisProjection::Overview
-                | UsageAnalysisProjection::Trends
-                | UsageAnalysisProjection::Dimensions
+        let mut buckets = if matches!(
+            section,
+            UsageAnalysisSection::Full
+                | UsageAnalysisSection::Overview
+                | UsageAnalysisSection::Trends
+                | UsageAnalysisSection::Dimensions
         ) {
             self.query_usage_analysis_main(
                 &mut snapshot,
@@ -384,24 +384,24 @@ impl Database {
                 filter,
                 range,
                 if matches!(
-                    projection,
-                    UsageAnalysisProjection::Full | UsageAnalysisProjection::Dimensions
+                    section,
+                    UsageAnalysisSection::Full | UsageAnalysisSection::Dimensions
                 ) {
-                    UsageAnalysisMainProjectionSet::Full
+                    UsageAnalysisGrouping::Full
                 } else {
-                    UsageAnalysisMainProjectionSet::Trends
+                    UsageAnalysisGrouping::Trends
                 },
-                projection == UsageAnalysisProjection::Full,
+                section == UsageAnalysisSection::Full,
             )
             .await?
         } else {
             BTreeMap::new()
         };
         let tenant_id = tenant_id.map(|id| id.to_string()).unwrap_or_default();
-        if projection == UsageAnalysisProjection::OutputRate {
+        if section == UsageAnalysisSection::OutputRate {
             output_rate::attach_output_rates(
                 &mut snapshot,
-                &mut projections,
+                &mut buckets,
                 &tenant_id,
                 tenant_scoped,
                 filter,
@@ -448,8 +448,8 @@ impl Database {
         }
 
         let heatmap_rows = if matches!(
-            projection,
-            UsageAnalysisProjection::Full | UsageAnalysisProjection::Heatmap
+            section,
+            UsageAnalysisSection::Full | UsageAnalysisSection::Heatmap
         ) {
             let heatmap_sql = usage_analysis_heatmap_sql(tenant_scoped);
             let heatmap_plan =
@@ -464,15 +464,15 @@ impl Database {
         } else {
             Vec::new()
         };
-        let mut heatmap_projection: BTreeMap<(String, String), UsageMetricsAccumulator> =
+        let mut heatmap_buckets: BTreeMap<(String, String), UsageMetricsAccumulator> =
             BTreeMap::new();
         for row in heatmap_rows {
-            accumulate_usage_row(&mut heatmap_projection, &row)?;
+            accumulate_usage_row(&mut heatmap_buckets, &row)?;
         }
 
         let generation_dimension_rows = if matches!(
-            projection,
-            UsageAnalysisProjection::Full | UsageAnalysisProjection::Overview
+            section,
+            UsageAnalysisSection::Full | UsageAnalysisSection::Overview
         ) {
             let generation_dimension_sql =
                 generation_usage_dimension_sql(range.granularity, tenant_scoped);
@@ -529,8 +529,8 @@ impl Database {
         });
 
         let session_rows = if matches!(
-            projection,
-            UsageAnalysisProjection::Full | UsageAnalysisProjection::Sessions
+            section,
+            UsageAnalysisSection::Full | UsageAnalysisSection::Sessions
         ) {
             let session_sql = session_usage_dimension_sql(range.granularity, tenant_scoped);
             snapshot
@@ -542,16 +542,16 @@ impl Database {
         } else {
             Vec::new()
         };
-        let mut session_projection: BTreeMap<(String, String), SessionUsageAccumulator> =
+        let mut session_buckets: BTreeMap<(String, String), SessionUsageAccumulator> =
             BTreeMap::new();
         for row in session_rows {
-            accumulate_session_usage_row(&mut session_projection, &row)?;
+            accumulate_session_usage_row(&mut session_buckets, &row)?;
         }
 
-        let (summary, time_series) = take_summary_time_series(&mut projections)?;
+        let (summary, time_series) = take_summary_time_series(&mut buckets)?;
         let mut by_model = Vec::new();
         let mut by_key = Vec::new();
-        let mut by_session = session_projection
+        let mut by_session = session_buckets
             .into_iter()
             .map(|((_id, _key_id), accumulator)| {
                 Ok(UsageAnalysisSessionBucket {
@@ -568,7 +568,7 @@ impl Database {
         let mut by_protocol = Vec::new();
         let mut by_status = Vec::new();
         let mut errors = Vec::new();
-        for ((kind, id), accumulator) in projections {
+        for ((kind, id), accumulator) in buckets {
             let label = accumulator.label.clone();
             let metrics = accumulator.finish();
             match kind.as_str() {
@@ -614,7 +614,7 @@ impl Database {
                 .then_with(|| left.id.cmp(&right.id))
         });
         errors.truncate(100);
-        let mut heatmap = heatmap_projection
+        let mut heatmap = heatmap_buckets
             .into_iter()
             .map(|((_kind, id), accumulator)| {
                 Ok(UsageAnalysisHeatmapBucket {
@@ -648,7 +648,7 @@ impl Database {
             errors,
             heatmap,
         };
-        snapshot.record_completion(projection.as_str());
+        snapshot.record_completion(section.as_str());
         snapshot.commit().await?;
         Ok(response)
     }
@@ -659,7 +659,7 @@ impl Database {
         tenant_id: Option<Uuid>,
         filter: &UsageAnalysisFilter,
         range: ValidatedUsageAnalysisRange,
-        projection: UsageAnalysisMainProjectionSet,
+        section: UsageAnalysisGrouping,
         include_output_rate: bool,
     ) -> Result<BTreeMap<(String, String), UsageMetricsAccumulator>, AppError> {
         let tenant_scoped = tenant_id.is_some();
@@ -679,12 +679,8 @@ impl Database {
         };
         let plan =
             UsageAnalysisBucketPlan::new(range.from_created_at, range.to_created_at, bucket_millis);
-        let sql = usage_analysis_projected_sql(
-            self.backend,
-            range.granularity,
-            tenant_scoped,
-            projection,
-        );
+        let sql =
+            usage_analysis_projected_sql(self.backend, range.granularity, tenant_scoped, section);
         // SQL safety boundary: the generator accepts only closed enums and a scope boolean.
         // User filters remain bound values and are never interpolated into the statement.
         let rows = snapshot
@@ -709,14 +705,14 @@ impl Database {
                     .bind(plan.right_to_created_at),
             )
             .await?;
-        let mut projections = BTreeMap::new();
+        let mut buckets = BTreeMap::new();
         for row in rows {
-            accumulate_usage_row(&mut projections, &row)?;
+            accumulate_usage_row(&mut buckets, &row)?;
         }
         if include_output_rate {
             output_rate::attach_output_rates(
                 snapshot,
-                &mut projections,
+                &mut buckets,
                 &tenant_id,
                 tenant_scoped,
                 filter,
@@ -725,7 +721,7 @@ impl Database {
             )
             .await?;
         }
-        Ok(projections)
+        Ok(buckets)
     }
 }
 
@@ -1124,7 +1120,7 @@ fn usage_analysis_generation_fact_sql(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum UsageAnalysisMainProjectionSet {
+enum UsageAnalysisGrouping {
     Full,
     Trends,
 }
@@ -1139,7 +1135,7 @@ fn usage_analysis_main_sql(
         backend,
         granularity,
         tenant_scoped,
-        UsageAnalysisMainProjectionSet::Full,
+        UsageAnalysisGrouping::Full,
     )
 }
 
@@ -1147,13 +1143,13 @@ fn usage_analysis_projected_sql(
     backend: DatabaseBackend,
     granularity: UsageAnalysisGranularity,
     tenant_scoped: bool,
-    projection: UsageAnalysisMainProjectionSet,
+    section: UsageAnalysisGrouping,
 ) -> String {
     let source = usage_analysis_source_sql(granularity, tenant_scoped);
     let grouped = match backend {
         DatabaseBackend::PostgreSql => {
-            let (bucket_kind, bucket_id, bucket_label, grouping_sets, having) = match projection {
-                UsageAnalysisMainProjectionSet::Full => (
+            let (bucket_kind, bucket_id, bucket_label, grouping_sets, having) = match section {
+                UsageAnalysisGrouping::Full => (
                     r#"CASE
                          WHEN GROUPING(bucket_start) = 0 THEN 'time'
                          WHEN GROUPING(model) = 0 THEN 'model'
@@ -1187,7 +1183,7 @@ fn usage_analysis_projected_sql(
                    (protocol, currency), (status_class, currency), (error_code, currency)"#,
                     "HAVING GROUPING(error_code) = 1 OR error_code <> ''",
                 ),
-                UsageAnalysisMainProjectionSet::Trends => (
+                UsageAnalysisGrouping::Trends => (
                     "CASE WHEN GROUPING(bucket_start) = 0 THEN 'time' ELSE 'summary' END",
                     "CASE WHEN GROUPING(bucket_start) = 0 THEN CAST(bucket_start AS TEXT) ELSE 'summary' END",
                     "CASE WHEN GROUPING(bucket_start) = 0 THEN CAST(bucket_start AS TEXT) ELSE 'summary' END",
@@ -1210,7 +1206,7 @@ fn usage_analysis_projected_sql(
             )
         }
         DatabaseBackend::Sqlite => {
-            let full_projections = [
+            let full_groups = [
                 ("summary", "'summary'", "'summary'", "currency", ""),
                 (
                     "time",
@@ -1250,7 +1246,7 @@ fn usage_analysis_projected_sql(
                     "WHERE error_code <> ''",
                 ),
             ];
-            let trend_projections = [
+            let trend_groups = [
                 ("summary", "'summary'", "'summary'", "currency", ""),
                 (
                     "time",
@@ -1260,11 +1256,11 @@ fn usage_analysis_projected_sql(
                     "",
                 ),
             ];
-            let projections: &[(&str, &str, &str, &str, &str)] = match projection {
-                UsageAnalysisMainProjectionSet::Full => &full_projections,
-                UsageAnalysisMainProjectionSet::Trends => &trend_projections,
+            let buckets: &[(&str, &str, &str, &str, &str)] = match section {
+                UsageAnalysisGrouping::Full => &full_groups,
+                UsageAnalysisGrouping::Trends => &trend_groups,
             };
-            projections
+            buckets
                 .iter()
                 .map(|(kind, id, label, groups, condition)| {
                     format!(
@@ -1397,13 +1393,13 @@ impl UsageMetricsAccumulator {
 }
 
 fn take_summary_time_series(
-    projections: &mut BTreeMap<(String, String), UsageMetricsAccumulator>,
+    buckets: &mut BTreeMap<(String, String), UsageMetricsAccumulator>,
 ) -> Result<(UsageAnalysisMetrics, Vec<UsageAnalysisTimeBucket>), AppError> {
-    let summary = projections
+    let summary = buckets
         .remove(&("summary".to_owned(), "summary".to_owned()))
         .unwrap_or_default()
         .finish();
-    let time_keys = projections
+    let time_keys = buckets
         .keys()
         .filter(|(kind, _id)| kind == "time")
         .cloned()
@@ -1414,7 +1410,7 @@ fn take_summary_time_series(
             .1
             .parse()
             .map_err(|_| AppError::internal("usage_analysis_take_summary_time_series_1"))?;
-        let metrics = projections
+        let metrics = buckets
             .remove(&key)
             .ok_or(AppError::internal(
                 "usage_analysis_take_summary_time_series_1",
@@ -1430,13 +1426,13 @@ fn take_summary_time_series(
 }
 
 fn accumulate_usage_row(
-    projections: &mut BTreeMap<(String, String), UsageMetricsAccumulator>,
+    buckets: &mut BTreeMap<(String, String), UsageMetricsAccumulator>,
     row: &AnyRow,
 ) -> Result<(), AppError> {
     let kind: String = row.try_get("bucket_kind")?;
     let id: String = row.try_get("bucket_id")?;
     let label: String = row.try_get("bucket_label")?;
-    let accumulator = projections.entry((kind, id)).or_default();
+    let accumulator = buckets.entry((kind, id)).or_default();
     if accumulator.label.is_empty() {
         accumulator.label = label;
     }

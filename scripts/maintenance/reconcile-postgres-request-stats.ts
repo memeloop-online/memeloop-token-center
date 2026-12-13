@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Safely inventory, rebuild, or prune PostgreSQL observability projections. */
+/** Safely inventory, rebuild, or prune PostgreSQL observability rollups. */
 
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
@@ -21,7 +21,7 @@ Options:
 
 The prune mode refuses to run while request_records or generation_jobs still
 contains a row before the cutoff. Archive retention must be verified separately
-before pruning facts and their hourly/daily projections.
+before pruning facts and their hourly/daily rollups.
 `;
 
 type Action = "dry-run" | "apply";

@@ -19,8 +19,8 @@ pub use model_catalog::{
 };
 pub use model_picker::{
     MODEL_PICKER_GROUP_LIMIT, MODEL_PICKER_ITEM_LIMIT, MODEL_PICKER_SOURCE_LIMIT,
-    ModelPickerCatalogEvidence, ModelPickerConfigurationAvailability, ModelPickerHealthEvidence,
-    ModelPickerItem, ModelPickerNamedIdentity, ModelPickerProjectionFilter,
+    ModelPickerCatalogEvidence, ModelPickerConfigurationAvailability, ModelPickerFilter,
+    ModelPickerHealthEvidence, ModelPickerItem, ModelPickerNamedIdentity,
     ModelPickerProviderIdentity, ModelPickerSelectionIdentity, ModelPickerSelectionKind,
     ModelPickerSource, ModelPickerSourceCapabilities,
 };

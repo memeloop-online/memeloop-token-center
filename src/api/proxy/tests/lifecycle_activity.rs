@@ -131,8 +131,8 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
             let ready: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records q LEFT JOIN proxy_operational_terminals o ON o.request_id = q.id LEFT JOIN pending_proxy_settlements p ON p.request_id = q.id WHERE q.key_id = $1 AND (q.completed_at IS NOT NULL OR (o.completed_at IS NOT NULL AND p.unknown_reason IS NOT NULL))")
                 .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
             if ready == 65 {
-                for request_id in fixture.state.db.claim_terminal_projection_tasks(owner, 32).await.unwrap() {
-                    assert!(fixture.state.db.project_claimed_terminal_projection_task(owner, request_id).await.unwrap());
+                for request_id in fixture.state.db.claim_terminal_stats_write_tasks(owner, 32).await.unwrap() {
+                    assert!(fixture.state.db.write_claimed_terminal_stats_task(owner, request_id).await.unwrap());
                 }
                 let finished: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE key_id = $1 AND event_kind = 'finished'")
                     .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();

@@ -473,7 +473,7 @@ async fn request_history_real_services_acceptance() {
         .usage(
             HistoryScope::Tenant(key.tenant_id),
             &usage_filter,
-            crate::db::UsageAnalysisProjection::Full,
+            crate::db::UsageAnalysisSection::Full,
             0,
             i64::MAX,
             "day",
@@ -509,24 +509,24 @@ async fn request_history_real_services_acceptance() {
         to_created_at: Some(source_to),
         ..Default::default()
     };
-    let mut expected_projections = Vec::new();
-    for projection in [
-        crate::db::UsageAnalysisProjection::Full,
-        crate::db::UsageAnalysisProjection::Overview,
-        crate::db::UsageAnalysisProjection::Trends,
-        crate::db::UsageAnalysisProjection::Dimensions,
-        crate::db::UsageAnalysisProjection::Sessions,
-        crate::db::UsageAnalysisProjection::Heatmap,
-        crate::db::UsageAnalysisProjection::OutputRate,
+    let mut expected_sections = Vec::new();
+    for section in [
+        crate::db::UsageAnalysisSection::Full,
+        crate::db::UsageAnalysisSection::Overview,
+        crate::db::UsageAnalysisSection::Trends,
+        crate::db::UsageAnalysisSection::Dimensions,
+        crate::db::UsageAnalysisSection::Sessions,
+        crate::db::UsageAnalysisSection::Heatmap,
+        crate::db::UsageAnalysisSection::OutputRate,
     ] {
-        expected_projections.push((
-            projection,
+        expected_sections.push((
+            section,
             serde_json::to_value(
                 database
-                    .projected_usage_analysis(
+                    .usage_analysis_by_section(
                         Some("history-tenant"),
                         source_filter.clone(),
-                        projection,
+                        section,
                     )
                     .await
                     .unwrap(),
@@ -595,10 +595,10 @@ async fn request_history_real_services_acceptance() {
             .is_err()
     );
     let usage = database
-        .projected_usage_analysis(
+        .usage_analysis_by_section(
             Some("history-tenant"),
             usage_filter,
-            crate::db::UsageAnalysisProjection::Full,
+            crate::db::UsageAnalysisSection::Full,
         )
         .await
         .unwrap();
@@ -659,15 +659,15 @@ async fn request_history_real_services_acceptance() {
         .await
         .unwrap();
     assert_eq!(detail.requests.len(), 3);
-    for (projection, expected) in expected_projections {
+    for (section, expected) in expected_sections {
         let actual = database
-            .projected_usage_analysis(Some("history-tenant"), source_filter.clone(), projection)
+            .usage_analysis_by_section(Some("history-tenant"), source_filter.clone(), section)
             .await
             .unwrap();
         assert_eq!(
             serde_json::to_value(actual).unwrap(),
             expected,
-            "{projection:?}"
+            "{section:?}"
         );
     }
     use tower::ServiceExt;
@@ -1072,14 +1072,14 @@ async fn sqlite_immutable_history_late_conversation_revision_survives_stale_ack(
 }
 
 #[tokio::test]
-async fn sqlite_immutable_request_history_projection_and_event_only_revisions() {
+async fn sqlite_immutable_request_history_snapshot_and_event_only_revisions() {
     use crate::db::requests::conversations::{
-        ConversationProjectionEnqueueInput, enqueue_conversation_projection_in_transaction,
+        ConversationArchiveEnqueueInput, enqueue_conversation_archive_in_transaction,
     };
     let directory = tempfile::tempdir().unwrap();
     let database = Database::connect(&format!(
         "sqlite://{}?mode=rwc",
-        directory.path().join("projection.sqlite").display()
+        directory.path().join("section.sqlite").display()
     ))
     .await
     .unwrap()
@@ -1094,9 +1094,9 @@ async fn sqlite_immutable_request_history_projection_and_event_only_revisions() 
         ..Default::default()
     };
     let mut transaction = database.begin_write_transaction().await.unwrap();
-    enqueue_conversation_projection_in_transaction(
+    enqueue_conversation_archive_in_transaction(
         &mut transaction,
-        ConversationProjectionEnqueueInput {
+        ConversationArchiveEnqueueInput {
             request_id,
             key: &key,
             hints: &hints,
@@ -1111,7 +1111,7 @@ async fn sqlite_immutable_request_history_projection_and_event_only_revisions() 
     let owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_conversation_projection_tasks(owner, 1)
+            .claim_conversation_archive_tasks(owner, 1)
             .await
             .unwrap()[0]
             .request_id,
@@ -1129,7 +1129,7 @@ async fn sqlite_immutable_request_history_projection_and_event_only_revisions() 
     // in the same transaction. Neither capture may conflict at the parent revision.
     assert!(
         database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );

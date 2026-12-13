@@ -25,7 +25,7 @@ exactly once.
 A missing aggregate or insufficient cost rejects and rolls back the whole
 transaction, including markers and fact changes. This mode is not a general
 repair of pre-existing inconsistent counters. A successful replay changes zero
-rows. Reports identify `projection_mode: cost-only` and report zero full-rebuild
+rows. Reports identify `correction_mode: cost-only` and report zero full-rebuild
 counts. The original 5-second statement, 1-second lock and one-connection CLI
 bounds remain unchanged. An unknown commit is observed, not automatically
 retried. Source review and CI do not authorize a production execution window.

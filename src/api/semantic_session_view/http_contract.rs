@@ -1,8 +1,8 @@
 //! The public cursor chain against the same canonical atoms used by training.
 use super::*;
 use crate::archive::{
-    SemanticCoverage, SemanticHead, SemanticInstancePage, SemanticManifestV2, SemanticNode,
-    SemanticProjectionState, SemanticTurnInstance,
+    SemanticCoverage, SemanticCoverageState, SemanticHead, SemanticInstancePage,
+    SemanticManifestV2, SemanticNode, SemanticTurnInstance,
 };
 use axum::{
     body::to_bytes,
@@ -105,7 +105,7 @@ async fn canonical_session_contract(database_url: String) {
                 upstream_response_id: None,
                 observed_at: crate::db::unix_millis(),
                 attach_request_record: false,
-                content_materialized: false,
+                content_stored: false,
             },
         )
         .await
@@ -134,7 +134,7 @@ async fn canonical_session_contract(database_url: String) {
     assert_eq!(atoms[0].content_hash, atoms[34].content_hash);
     let mut manifest = SemanticManifestV2 {
         format_version: 2,
-        projection_version: 1,
+        archive_format_version: 1,
         tenant_id: key.tenant_id,
         session_id: session.to_string(),
         branch_id: "main".into(),
@@ -150,7 +150,7 @@ async fn canonical_session_contract(database_url: String) {
         instances_head: None,
         coverage: SemanticCoverage {
             observed_terminal: true,
-            projection_state: SemanticProjectionState::Complete,
+            coverage_state: SemanticCoverageState::Complete,
             omissions: vec![],
             gaps: vec![],
         },

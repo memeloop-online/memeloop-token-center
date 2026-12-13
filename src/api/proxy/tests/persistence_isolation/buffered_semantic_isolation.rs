@@ -20,7 +20,7 @@ async fn postgres_buffered_delivery_does_not_wait_for_semantic_content_locks() {
     );
     let directory = tempfile::tempdir().unwrap();
     let mut config = Config::for_test(isolated_url.to_string());
-    config.terminal_projection_enabled = true;
+    config.terminal_stats_write_enabled = true;
     config.archive_backend = ArchiveBackend::Filesystem;
     config.archive_path = Some(directory.path().join("archive").display().to_string());
     let state = AppState::initialize(config).await.unwrap();
@@ -245,7 +245,7 @@ async fn postgres_buffered_delivery_does_not_wait_for_semantic_content_locks() {
     upstream.verify().await;
     state.db.drain_gateway_persistence_for_test().await;
     state.persistence.drain_for_test().await;
-    // Raw response capture and semantic projection run independently. Finish
+    // Raw response capture and semantic archive run independently. Finish
     // the archive worker before claiming the conversation, as production does
     // once its response locator is ready.
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -264,12 +264,12 @@ async fn postgres_buffered_delivery_does_not_wait_for_semantic_content_locks() {
         }
     })
     .await
-    .expect("raw response archive must become ready for semantic projection");
+    .expect("raw response archive must become ready for semantic archive");
     let terminal_owner = Uuid::now_v7();
     assert!(
         state
             .db
-            .claim_terminal_projection_tasks(terminal_owner, 32)
+            .claim_terminal_stats_write_tasks(terminal_owner, 32)
             .await
             .unwrap()
             .contains(&request_id)
@@ -277,7 +277,7 @@ async fn postgres_buffered_delivery_does_not_wait_for_semantic_content_locks() {
     assert!(
         state
             .db
-            .project_claimed_terminal_projection_task(terminal_owner, request_id)
+            .write_claimed_terminal_stats_task(terminal_owner, request_id)
             .await
             .unwrap()
     );
@@ -285,7 +285,7 @@ async fn postgres_buffered_delivery_does_not_wait_for_semantic_content_locks() {
     assert!(
         state
             .db
-            .claim_conversation_projection_tasks(owner, 32)
+            .claim_conversation_archive_tasks(owner, 32)
             .await
             .unwrap()
             .iter()
@@ -301,7 +301,7 @@ async fn postgres_buffered_delivery_does_not_wait_for_semantic_content_locks() {
     assert!(
         !state
             .db
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );

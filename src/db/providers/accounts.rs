@@ -905,7 +905,7 @@ impl Database {
         // counts. Both are high-cardinality relations in a production control
         // plane; allowing either to drive the global list can turn a 100-row
         // public page into an unbounded join under concurrent reads. Route
-        // references are deliberately restricted to the materialized page.
+        // references are deliberately restricted to the selected page.
         // Reuse the resolver's eligibility view for group inclusion/exclusion
         // and model-catalog evidence, deduplicating multiple paths to a route.
         //
@@ -1347,11 +1347,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn name_only_edit_needs_no_configuration_projection() {
+    async fn name_only_edit_needs_no_configuration_read() {
         let directory = tempfile::tempdir().unwrap();
         let database_url = format!(
             "sqlite://{}?mode=rwc",
-            directory.path().join("rename-no-projection.db").display()
+            directory.path().join("rename-no-fields.db").display()
         );
         let database = Database::connect(&database_url).await.unwrap();
         database.migrate().await.unwrap();

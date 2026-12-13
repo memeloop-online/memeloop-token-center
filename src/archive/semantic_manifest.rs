@@ -1,7 +1,7 @@
 //! One semantic prefix is the permanent body authority. Instance pages contain
 //! identities and state only; they must never duplicate message/tool text.
 //! These are individual read primitives, not a manifest-anchored traversal or
-//! a proof of complete coverage. No HTTP materializer is provided here.
+//! a proof of complete coverage. No HTTP body reader is provided here.
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -19,14 +19,15 @@ pub struct SemanticHead {
 #[serde(deny_unknown_fields)]
 pub struct SemanticCoverage {
     pub observed_terminal: bool,
-    pub projection_state: SemanticProjectionState,
+    #[serde(rename = "projection_state")]
+    pub coverage_state: SemanticCoverageState,
     pub omissions: Vec<String>,
     pub gaps: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum SemanticProjectionState {
+pub enum SemanticCoverageState {
     Complete,
     Partial,
 }
@@ -44,7 +45,8 @@ pub struct SemanticRawSources {
 #[serde(deny_unknown_fields)]
 pub struct SemanticManifestV2 {
     pub format_version: u32,
-    pub projection_version: u32,
+    #[serde(rename = "projection_version")]
+    pub archive_format_version: u32,
     pub tenant_id: Uuid,
     pub session_id: String,
     pub branch_id: String,
@@ -64,7 +66,7 @@ pub struct SemanticManifestV2 {
 impl SemanticManifestV2 {
     pub(crate) fn validate(&self, tenant: Uuid) -> Result<(), AppError> {
         if self.format_version != 2
-            || self.projection_version == 0
+            || self.archive_format_version == 0
             || self.tenant_id != tenant
             || self.session_id.is_empty()
             || self.branch_id.is_empty()
@@ -78,7 +80,7 @@ impl SemanticManifestV2 {
                 .backend_identity
                 .as_ref()
                 .is_some_and(|identity| !digest(identity))
-            || (self.coverage.projection_state == SemanticProjectionState::Complete
+            || (self.coverage.coverage_state == SemanticCoverageState::Complete
                 && (!self.coverage.observed_terminal || !self.coverage.gaps.is_empty()))
         {
             return Err(AppError::storage("semantic_manifest_invalid"));
@@ -247,7 +249,7 @@ impl super::ArchiveStore {
         let manifest: SemanticManifestV2 = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         manifest.validate_reference(publication.tenant_id, object)?;
         if publication.format_version != manifest.format_version
-            || manifest.coverage.projection_state != SemanticProjectionState::Complete
+            || manifest.coverage.coverage_state != SemanticCoverageState::Complete
         {
             return Err(invalid());
         }
@@ -305,7 +307,7 @@ impl super::ArchiveStore {
     }
 
     // Test-only reference decoder. Production detail/export must consume the
-    // stream above with an explicit decoder allocation owner, not materialize
+    // stream above with an explicit decoder allocation owner, not store
     // arbitrary JSON through this unbudgeted helper.
     #[cfg(test)]
     async fn get_semantic_atom(
@@ -425,7 +427,7 @@ mod tests {
     fn manifest(tenant: Uuid) -> SemanticManifestV2 {
         SemanticManifestV2 {
             format_version: 2,
-            projection_version: 2,
+            archive_format_version: 2,
             tenant_id: tenant,
             session_id: "development-session".into(),
             branch_id: "main".into(),
@@ -439,7 +441,7 @@ mod tests {
             raw_sources: None,
             coverage: SemanticCoverage {
                 observed_terminal: true,
-                projection_state: SemanticProjectionState::Complete,
+                coverage_state: SemanticCoverageState::Complete,
                 omissions: Vec::new(),
                 gaps: Vec::new(),
             },
@@ -522,7 +524,7 @@ mod tests {
         let mut manifest = manifest(Uuid::now_v7());
         manifest.coverage.gaps.push("tool_result_missing".into());
         assert!(manifest.validate(manifest.tenant_id).is_err());
-        manifest.coverage.projection_state = SemanticProjectionState::Partial;
+        manifest.coverage.coverage_state = SemanticCoverageState::Partial;
         assert!(manifest.validate(manifest.tenant_id).is_ok());
     }
 }

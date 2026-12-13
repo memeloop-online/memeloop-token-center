@@ -43,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           MTC_CURSOR_READ_PACKAGE="$RUNNER_TEMP/cursor-package" cargo test --locked --all-features --lib cursor_catalog_external_component -- --ignored | tee "$RUNNER_TEMP/cursor-contract.log"
-          grep -F 'cursor_catalog_external_component_projection ... ok' "$RUNNER_TEMP/cursor-contract.log"
+          grep -F 'cursor_catalog_external_component_fields ... ok' "$RUNNER_TEMP/cursor-contract.log"
           cargo test --locked --all-features --lib cursor_login_cannot_inject_or_replace_a_catalog_binding | tee "$RUNNER_TEMP/cursor-oauth.log"
           grep -F 'cursor_login_cannot_inject_or_replace_a_catalog_binding ... ok' "$RUNNER_TEMP/cursor-oauth.log"
           cargo test --locked --all-features --lib cursor_native::models::tests

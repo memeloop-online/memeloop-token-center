@@ -28,7 +28,7 @@ async fn postgres_database(required: Option<&str>) -> Option<PostgresTestDatabas
         (Err(error), Some(message)) => panic!("{message}: {error}"),
         (Err(_), None) => return None,
     };
-    // Projection advisory locks are database scoped. A private schema
+    // Statistics advisory locks are database scoped. A private schema
     // still shares contention with other PostgreSQL tests.
     Some(PostgresTestDatabase::create(&url).await)
 }
@@ -47,7 +47,7 @@ async fn run_postgres<F: Future<Output = ()>>(
 #[path = "retention_tests.rs"]
 mod retention_tests;
 
-async fn fair_projection_queue_contract(database_url: String) {
+async fn fair_archive_queue_contract(database_url: String) {
     let fixture = Fixture::new(database_url, true).await;
     let db = &fixture.state.db;
     sqlx::query("UPDATE conversation_projection_outbox SET projected_at = 1, statistics_outcome = NULL WHERE request_id = $1")
@@ -108,7 +108,7 @@ async fn fair_projection_queue_contract(database_url: String) {
         .enumerate()
     {
         let claimed = db
-            .claim_conversation_projection_tasks_from_turn(Uuid::now_v7(), 1, turn)
+            .claim_conversation_archive_tasks_from_turn(Uuid::now_v7(), 1, turn)
             .await
             .unwrap();
         assert_eq!(claimed.len(), 1);
@@ -118,7 +118,7 @@ async fn fair_projection_queue_contract(database_url: String) {
     }
     let owner = Uuid::now_v7();
     let first = db
-        .claim_conversation_projection_tasks(owner, 32)
+        .claim_conversation_archive_tasks(owner, 32)
         .await
         .unwrap();
     assert_eq!(first.len(), 32);
@@ -143,7 +143,7 @@ async fn fair_projection_queue_contract(database_url: String) {
         "terminal sentinels must sort by their terminal deadline, not their permanent primary lease"
     );
     let second = db
-        .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
+        .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
         .await
         .unwrap();
     assert_eq!(second.len(), 32);
@@ -163,7 +163,7 @@ async fn fair_projection_queue_contract(database_url: String) {
     }
     // With the first-attempt lane drained, its slots are borrowed.
     let third = db
-        .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
+        .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
         .await
         .unwrap();
     assert_eq!(third.len(), 32);
@@ -205,7 +205,7 @@ async fn fair_projection_queue_contract(database_url: String) {
     assert_eq!(deadline, sqlx::query_scalar::<_, i64>("SELECT terminal_lease_expires_at FROM conversation_projection_outbox WHERE request_id = $1")
         .bind(retry.to_string()).fetch_one(&db.pool).await.unwrap());
     assert!(
-        db.claim_conversation_projection_tasks(Uuid::now_v7(), 32)
+        db.claim_conversation_archive_tasks(Uuid::now_v7(), 32)
             .await
             .unwrap()
             .is_empty()
@@ -216,7 +216,7 @@ async fn fair_projection_queue_contract(database_url: String) {
         .unwrap();
     transaction.commit().await.unwrap();
     let woken = db
-        .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
+        .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
         .await
         .unwrap();
     assert_eq!(woken.len(), 1);
@@ -235,15 +235,15 @@ async fn fair_projection_queue_contract(database_url: String) {
 }
 
 #[tokio::test]
-async fn sqlite_projection_queue_fairness_and_source_retry_wake() {
-    run_sqlite(fair_projection_queue_contract).await;
+async fn sqlite_archive_queue_fairness_and_source_retry_wake() {
+    run_sqlite(fair_archive_queue_contract).await;
 }
 
 #[tokio::test]
-async fn postgres_projection_queue_fairness_and_source_retry_wake() {
+async fn postgres_archive_queue_fairness_and_source_retry_wake() {
     run_postgres(
-        Some("projection fairness PostgreSQL regression must not silently skip"),
-        fair_projection_queue_contract,
+        Some("archive fairness PostgreSQL regression must not silently skip"),
+        fair_archive_queue_contract,
     )
     .await;
 }
@@ -336,7 +336,7 @@ async fn body_enrichment_preserves_relations(fixture: &Fixture) {
                                 upstream_response_id: None,
                                 observed_at,
                                 attach_request_record: false,
-                                content_materialized: false,
+                                content_stored: false,
                             },
                             None,
                         )
@@ -987,7 +987,7 @@ impl Fixture {
             // Request-source metadata is published independently and can enqueue
             // archive events after finish returns. Drive the same ordered event
             // publisher and fresh lease acquisition as the worker; a legitimate
-            // projection deferral is not a completed projection.
+            // archive deferral is not a completed archive.
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
                     state.db.publish_pending_proxy_started_events().await.unwrap();
@@ -995,14 +995,14 @@ impl Fixture {
                     assert!(
                         state
                             .db
-                            .claim_terminal_projection_tasks(terminal_owner, 32)
+                            .claim_terminal_stats_write_tasks(terminal_owner, 32)
                             .await
                             .unwrap()
                             .contains(&request_id)
                     );
                     if state
                         .db
-                        .project_claimed_terminal_projection_task(terminal_owner, request_id)
+                        .write_claimed_terminal_stats_task(terminal_owner, request_id)
                         .await
                         .unwrap()
                     {
@@ -1015,12 +1015,12 @@ impl Fixture {
                     .fetch_one(&state.db.pool)
                     .await
                     .unwrap();
-                    assert_eq!(released, 1, "deferred projection must release its lease");
+                    assert_eq!(released, 1, "deferred archive must release its lease");
                     tokio::task::yield_now().await;
                 }
             })
             .await
-            .expect("the real ordered publisher must complete terminal projection");
+            .expect("the real ordered publisher must complete terminal statistics write");
         }
         Self {
             state,
@@ -1042,7 +1042,7 @@ impl Fixture {
         assert!(
             self.state
                 .db
-                .claim_conversation_projection_tasks(owner, 32)
+                .claim_conversation_archive_tasks(owner, 32)
                 .await
                 .unwrap()
                 .iter()
@@ -1098,7 +1098,7 @@ impl Fixture {
         assert!(
             self.state
                 .db
-                .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
+                .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1148,7 +1148,7 @@ impl Fixture {
 
     async fn assert_completed_by(&self, owner: Uuid, assistant: bool) {
         // Fixture setup has applied finance. It uses the same event kind as
-        // semantic projection, so distinguish the two at their commit boundary.
+        // semantic archive, so distinguish the two at their commit boundary.
         let financial_outcome: String = sqlx::query_scalar(
             "SELECT statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NOT NULL",
         )
@@ -1168,7 +1168,7 @@ impl Fixture {
         assert_eq!(
             completed_events.len(),
             financial_events.len() + 1,
-            "semantic projection must publish one new event"
+            "semantic archive must publish one new event"
         );
         assert!(completed_events.contains(&financial_events[0]));
         assert!(
@@ -1204,7 +1204,7 @@ impl Fixture {
         assert_eq!(
             self.projected_event_ids().await,
             completed_events,
-            "replaying semantic projection must preserve the event identities"
+            "replaying semantic archive must preserve the event identities"
         );
     }
 }
@@ -1263,7 +1263,7 @@ async fn pending_archive_wake_contract(database_url: String) {
                 fixture
                     .state
                     .db
-                    .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
+                    .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
                     .await
                     .unwrap()
                     .is_empty(),
@@ -1543,7 +1543,7 @@ async fn source_contract(database_url: String) {
                 !fixture
                     .state
                     .db
-                    .bind_raw_capture_for_projection(
+                    .bind_raw_capture_for_archive(
                         fixture.identity.tenant_id,
                         fixture.request_id,
                         "request",
@@ -2226,11 +2226,11 @@ async fn postgres_archive_binding_and_financial_terminal_preserve_bodies_in_both
 }
 
 async fn semantic_coverage_committed_recovery_contract(database_url: String) {
-    for fault in ["projection_commit_ack", "coverage_put"] {
+    for fault in ["archive_commit_ack", "coverage_put"] {
         let fixture = Fixture::new(database_url.clone(), true).await;
         fixture.capture().await;
         // Commit both original raw publications through their real owners
-        // before exercising the separate semantic projection boundary.
+        // before exercising the separate semantic archive boundary.
         assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
         assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
         let locators = fixture
@@ -2610,12 +2610,12 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
 }
 
 #[tokio::test]
-async fn sqlite_semantic_coverage_recovers_committed_projection_and_failed_put() {
+async fn sqlite_semantic_coverage_recovers_committed_archive_and_failed_put() {
     run_sqlite(semantic_coverage_committed_recovery_contract).await;
 }
 
 #[tokio::test]
-async fn postgres_semantic_coverage_recovers_committed_projection_and_failed_put() {
+async fn postgres_semantic_coverage_recovers_committed_archive_and_failed_put() {
     run_postgres(
         Some("semantic coverage recovery requires real PostgreSQL"),
         semantic_coverage_committed_recovery_contract,
@@ -2644,7 +2644,7 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     let owner = historical.claim().await;
     assert!(
         Database::with_semantic_coverage_fault(
-            "projection_commit_ack",
+            "archive_commit_ack",
             crate::worker::archive_session_body(&historical.state, owner, historical.request_id),
         )
         .await
@@ -2707,10 +2707,7 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     .fetch_one(&fresh.state.db.pool)
     .await
     .unwrap();
-    assert_eq!(
-        attempts, 1,
-        "one projection owner must claim the fresh body"
-    );
+    assert_eq!(attempts, 1, "one archive owner must claim the fresh body");
     gate.1.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
@@ -2882,7 +2879,7 @@ async fn postgres_coverage_read_does_not_block_body_worker() {
     let isolated = postgres_database(Some("requires CI PostgreSQL"))
         .await
         .unwrap();
-    fair_projection_queue_contract(isolated.url().to_owned()).await;
+    fair_archive_queue_contract(isolated.url().to_owned()).await;
     coverage_read_does_not_block_body_worker_contract(isolated.url().to_owned()).await;
     raw_read_does_not_block_next_claim_contract(isolated.url().to_owned()).await;
     raw_read_lost_owner_returns_without_shutdown(isolated.url().to_owned()).await;
@@ -3207,7 +3204,7 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
         .await
         .unwrap()
     );
-    // Interrupt the real writer after durable prepare but before projection ACK.
+    // Interrupt the real writer after durable prepare but before archive ACK.
     let prepared = fixture
         .state
         .archive
@@ -3390,7 +3387,7 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
     .await
     .unwrap();
     assert!(
-        !db.bind_raw_capture_for_projection(
+        !db.bind_raw_capture_for_archive(
             fixture.key.tenant_id,
             fixture.request_id,
             "response",
@@ -3409,7 +3406,7 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
         .await
         .unwrap();
     assert!(
-        !db.bind_raw_capture_for_projection(
+        !db.bind_raw_capture_for_archive(
             fixture.key.tenant_id,
             fixture.request_id,
             "response",
@@ -3458,7 +3455,7 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
         .await
         .unwrap();
     assert!(
-        !db.bind_raw_capture_for_projection(
+        !db.bind_raw_capture_for_archive(
             fixture.key.tenant_id,
             fixture.request_id,
             "response",
@@ -3490,7 +3487,7 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
         let object = raw_response.clone();
         let task = tokio::spawn(async move {
             task_db
-                .bind_raw_capture_for_projection(tenant, request_id, "response", &object, owner)
+                .bind_raw_capture_for_archive(tenant, request_id, "response", &object, owner)
                 .await
         });
         let _guard = CoverageWorkerGuard {
@@ -3634,7 +3631,7 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
 mod rebuild_partition_tests;
 
 #[tokio::test]
-async fn postgres_identity_projection_busy_yields_and_preserves_page_cursor() {
+async fn postgres_identity_update_busy_yields_and_preserves_page_cursor() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
     let isolated = PostgresTestDatabase::create(&url).await;
     let fixture = Fixture::new(isolated.url().to_owned(), false).await;
@@ -3646,7 +3643,7 @@ async fn postgres_identity_projection_busy_yields_and_preserves_page_cursor() {
         .bind(request.to_string()).bind(owner.to_string()).bind(unix_millis()+300000)
         .execute(&db.pool).await.unwrap();
     let mut blocker = db.pool.begin().await.unwrap();
-    lock_request_stats_projection_rebuild_in_transaction(&mut blocker)
+    lock_request_stats_rebuild_in_transaction(&mut blocker)
         .await
         .unwrap();
     let cursors = tokio::time::timeout(
@@ -3654,7 +3651,7 @@ async fn postgres_identity_projection_busy_yields_and_preserves_page_cursor() {
         db.project_declared_conversation_identity_pages(None, None, 32),
     )
     .await
-    .expect("busy projection must not wait on the writer gate")
+    .expect("busy archive must not wait on the writer gate")
     .unwrap();
     assert_eq!(
         cursors,
@@ -3859,7 +3856,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             };
             change_fixture_source(carrier_locator.clone()).await;
             assert!(
-                !db.bind_raw_capture_for_projection(tenant, request, "request", &initial, owner)
+                !db.bind_raw_capture_for_archive(tenant, request, "request", &initial, owner)
                     .await
                     .unwrap()
             );
@@ -3880,7 +3877,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             );
             change_fixture_source(old.clone()).await;
             assert!(
-                db.bind_raw_capture_for_projection(tenant, request, "request", &initial, owner)
+                db.bind_raw_capture_for_archive(tenant, request, "request", &initial, owner)
                     .await
                     .unwrap()
             );
@@ -3983,7 +3980,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
                 source: "native".into(), tenant_id: tenant, request_id: request,
                 key_id: exact.key_id, created_at,
             };
-            // This fixture starts History after projection. Backfill journals
+            // This fixture starts History after archive. Backfill journals
             // that legacy source, but does not freeze a current exact head.
             // Use the same capture as the live projector before exact delivery.
             let mut capture = db.begin_write_transaction().await.unwrap();
@@ -4173,7 +4170,7 @@ async fn exact_prefix_contract(url: String) {
     let leaf = snapshot.leaf.as_deref();
     let mut tx = db.pool.begin().await.unwrap();
     let split = MAX_CONVERSATION_FINGERPRINT_ATOMS - 1;
-    materialize_conversation_content_in_transaction(
+    store_conversation_content_in_transaction(
         &mut tx,
         &tenant,
         &atoms[..split],
@@ -4182,9 +4179,9 @@ async fn exact_prefix_contract(url: String) {
     )
     .await
     .unwrap();
-    let materialize = async |tx: &mut Transaction<'_, Any>| {
+    let store_body = async |tx: &mut Transaction<'_, Any>| {
         let mut stored = prefix_storage::PrefixPaths::default();
-        Database::materialize_archived_session_body_in_transaction(
+        Database::store_archived_session_body_in_transaction(
             tx,
             &tenant,
             2,
@@ -4197,7 +4194,7 @@ async fn exact_prefix_contract(url: String) {
         .unwrap();
         stored
     };
-    let stored = materialize(&mut tx).await;
+    let stored = store_body(&mut tx).await;
     tx.commit().await.unwrap();
     assert_eq!(stored.nodes.len(), nodes.len());
     let mut read = db.pool.begin().await.unwrap();
@@ -4226,10 +4223,7 @@ async fn exact_prefix_contract(url: String) {
     );
     let accesses: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_locks WHERE pid=pg_backend_pid() AND relation='context_nodes'::regclass")
             .fetch_one(&mut *read).await.unwrap();
-    assert_eq!(
-        accesses, 0,
-        "neither root should reread the materialized path"
-    );
+    assert_eq!(accesses, 0, "neither root should reread the stored path");
     read.commit().await.unwrap();
 
     let mut tx = db.pool.begin().await.unwrap();
@@ -4237,7 +4231,7 @@ async fn exact_prefix_contract(url: String) {
     let shared = 40;
     branch[shared] = atoms[split + 1].clone();
     let fork = build_prefix(&branch);
-    materialize_conversation_content_in_transaction(
+    store_conversation_content_in_transaction(
         &mut tx,
         &tenant,
         &branch[shared..],
@@ -4252,7 +4246,7 @@ async fn exact_prefix_contract(url: String) {
     let mut sibling = branch[..972].to_vec();
     sibling[fork_at] = atoms[split + 2].clone();
     let sibling_nodes = build_prefix(&sibling);
-    materialize_conversation_content_in_transaction(
+    store_conversation_content_in_transaction(
         &mut tx,
         &tenant,
         &sibling[fork_at..],
@@ -4261,7 +4255,7 @@ async fn exact_prefix_contract(url: String) {
     )
     .await
     .unwrap();
-    let stored = materialize(&mut tx).await;
+    let stored = store_body(&mut tx).await;
     let hashes = bounded_atom_hashes(&branch);
     let sibling_hashes = bounded_atom_hashes(&sibling);
     let candidates = sqlx::query(
@@ -4305,7 +4299,7 @@ async fn exact_prefix_contract(url: String) {
         .execute(&mut *tx)
         .await
         .unwrap();
-    let stored = materialize(&mut tx).await;
+    let stored = store_body(&mut tx).await;
     assert!(
         prefix_storage::PreparedCandidatePaths::load(&mut tx, tenant, &[], leaf, stored)
             .await
@@ -4500,9 +4494,9 @@ async fn exact_secondary_claim_contract(url: String) {
         // Sequence changes survive rollback. Two acknowledgements under a
         // held cursor prove a second final transaction reached publication.
         sqlx::raw_sql(
-            "CREATE SEQUENCE exact_projection_acks;
+            "CREATE SEQUENCE exact_write_acks;
              CREATE FUNCTION count_exact_ack() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN PERFORM nextval('exact_projection_acks'); RETURN NEW; END $$;
+             BEGIN PERFORM nextval('exact_write_acks'); RETURN NEW; END $$;
              CREATE TRIGGER exact_ack AFTER UPDATE OF projected_at ON conversation_projection_outbox
              FOR EACH ROW WHEN (OLD.projected_at IS NULL AND NEW.projected_at IS NOT NULL)
              EXECUTE FUNCTION count_exact_ack()",
@@ -4516,15 +4510,14 @@ async fn exact_secondary_claim_contract(url: String) {
             .unwrap();
         let release = async {
             loop {
-                let attempts: i64 =
-                    sqlx::query_scalar("SELECT last_value FROM exact_projection_acks")
-                        .fetch_one(&mut *gate)
-                        .await
-                        .unwrap();
+                let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM exact_write_acks")
+                    .fetch_one(&mut *gate)
+                    .await
+                    .unwrap();
                 if attempts >= 2 {
                     break;
                 }
-                tokio::time::sleep(crate::worker::PROJECTION_INTERVAL).await;
+                tokio::time::sleep(crate::worker::WRITE_INTERVAL).await;
             }
             assert_eq!(projected_count().await, before_events);
             gate.rollback().await.unwrap();
@@ -4533,7 +4526,7 @@ async fn exact_secondary_claim_contract(url: String) {
             tokio::join!(recovery, release).0
         })
         .await
-        .expect("prepared exact projection retries after a real cursor conflict")
+        .expect("prepared exact archive retries after a real cursor conflict")
     } else {
         recovery.await
     };
@@ -4547,7 +4540,7 @@ async fn exact_secondary_claim_contract(url: String) {
             .await
             .unwrap(),
         (false, false),
-        "an already published manifest must not acquire the projection lease again",
+        "an already published manifest must not acquire the archive lease again",
     );
     assert_eq!(projected_count().await, before_events + 1);
     let bound = db

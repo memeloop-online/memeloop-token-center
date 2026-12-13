@@ -258,7 +258,7 @@ async fn metered_text_reads_bypass_count_and_refund_unused_bytes() {
 }
 
 #[tokio::test]
-async fn metered_text_full_byte_budget_distinguishes_capture_and_materialization() {
+async fn metered_text_full_byte_budget_distinguishes_capture_and_decoding() {
     let directory = tempfile::tempdir().unwrap();
     let spool = request_spool::RequestSpoolAdmission::new(directory.path().to_owned());
     let budget = memory::ProxyMemoryBudget::new(16 * 1024 * 1024);

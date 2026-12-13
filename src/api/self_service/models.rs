@@ -131,7 +131,7 @@ pub(in crate::api) async fn list_models(
     })))
 }
 
-/// Anthropic's gateway discovery response is purposefully a small projection:
+/// Anthropic's gateway discovery response is purposefully a small fields:
 /// each listed model has a currently usable authorized Anthropic route.  Do
 /// not disclose OpenAI-only or generation-only routes and do not infer a
 /// model's availability from another protocol.
@@ -896,7 +896,7 @@ mod tests {
 
     #[test]
     fn granted_kimi_catalog_uses_client_compatible_search_metadata() {
-        // Narrow projection of Codex 0.154's openai_models.rs contract
+        // Narrow fields of Codex 0.154's openai_models.rs contract
         // (6b9826e3aa83b1a5947db50f4332cb9c65f1b340). A made-up `disabled`
         // enum value rejects the entire remote catalog, losing collaboration
         // and context metadata even though supports_search_tool is false.

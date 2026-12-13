@@ -39,7 +39,7 @@ pub(in crate::api) async fn get_upstream_proxy_settings(
         .db
         .network_proxy_settings_snapshot(account_id, tenant, state.config.key_pepper.as_bytes())
         .await?;
-    // Build a dedicated projection; never serialize the credential or account.
+    // Build a dedicated fields; never serialize the credential or account.
     state
         .transport_proxy_groups
         .describe_network_proxy_selection(account_id, &mut policy);

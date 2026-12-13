@@ -133,11 +133,11 @@ fn validate_provider_credential_schema_from_canonical(
     if validate_provider_credential_schema(state, driver, &value).is_ok() {
         return Ok(());
     }
-    let value = external_provider_credential_projection(value);
+    let value = external_provider_credential_fields(value);
     validate_provider_credential_schema(state, driver, &value)
 }
 
-fn external_provider_credential_projection(mut value: Value) -> Value {
+fn external_provider_credential_fields(mut value: Value) -> Value {
     if let Some(object) = value.as_object_mut() {
         if object.get("header").and_then(Value::as_str) == Some("authorization") {
             object.remove("header");
@@ -1897,7 +1897,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_credential_projection_omits_core_transport_metadata() {
+    fn plugin_credential_filter_omits_core_transport_metadata() {
         let credential = UpstreamCredential::OAuth {
             access_token: "oauth-access".into(),
             refresh_token: Some("oauth-refresh".into()),
@@ -1908,7 +1908,7 @@ mod tests {
             proxy_url: Some("socks5h://100.64.0.16:1080".into()),
             proxy_network_scope: Some(crate::network::OutboundScope::Private),
         };
-        let projected = external_provider_credential_projection(
+        let projected = external_provider_credential_fields(
             serde_json::to_value(credential).expect("canonical OAuth credential"),
         );
         assert_eq!(

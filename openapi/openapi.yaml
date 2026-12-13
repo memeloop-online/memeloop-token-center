@@ -2034,7 +2034,7 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
 
   /internal/v1/upstreams/quota/windows:
-    post: {"tags": ["Upstream providers"], "operationId": "getUpstreamQuotaWindows", "summary": "Read persisted quota window names for configuration", "description": "Reads account window metadata from the authorized tenant in one database query. Historical window names remain available for configuration. Routing freshness is evaluated separately by the routing projection.", "security": [{"serviceBearer": []}], "x-required-scope": "providers:read", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["account_ids", "tenant_external_id"], "properties": {"account_ids": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string", "format": "uuid"}}, "tenant_external_id": {"type": "string", "minLength": 1}}}}}}, "responses": {"200": {"description": "Known account window names. Accounts awaiting observation have an empty windows array.", "headers": {"Cache-Control": {"schema": {"const": "no-store"}}}, "content": {"application/json": {"schema": {"type": "object", "required": ["results"], "properties": {"results": {"type": "array", "items": {"type": "object", "required": ["upstream_account_id", "provider", "windows"], "properties": {"upstream_account_id": {"type": "string", "format": "uuid"}, "provider": {"type": "string"}, "windows": {"type": "array", "items": {"type": "object", "required": ["id", "label", "period_seconds"], "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "period_seconds": {"type": ["integer", "null"]}}}}}}}}}}}}, "400": {"$ref": "#/components/responses/InvalidRequest"}, "401": {"$ref": "#/components/responses/Unauthorized"}, "403": {"$ref": "#/components/responses/Forbidden"}}}
+    post: {"tags": ["Upstream providers"], "operationId": "getUpstreamQuotaWindows", "summary": "Read persisted quota window names for configuration", "description": "Reads account window metadata from the authorized tenant in one database query. Historical window names remain available for configuration. Routing freshness is evaluated separately by the routing policy.", "security": [{"serviceBearer": []}], "x-required-scope": "providers:read", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["account_ids", "tenant_external_id"], "properties": {"account_ids": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string", "format": "uuid"}}, "tenant_external_id": {"type": "string", "minLength": 1}}}}}}, "responses": {"200": {"description": "Known account window names. Accounts awaiting observation have an empty windows array.", "headers": {"Cache-Control": {"schema": {"const": "no-store"}}}, "content": {"application/json": {"schema": {"type": "object", "required": ["results"], "properties": {"results": {"type": "array", "items": {"type": "object", "required": ["upstream_account_id", "provider", "windows"], "properties": {"upstream_account_id": {"type": "string", "format": "uuid"}, "provider": {"type": "string"}, "windows": {"type": "array", "items": {"type": "object", "required": ["id", "label", "period_seconds"], "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "period_seconds": {"type": ["integer", "null"]}}}}}}}}}}}}, "400": {"$ref": "#/components/responses/InvalidRequest"}, "401": {"$ref": "#/components/responses/Unauthorized"}, "403": {"$ref": "#/components/responses/Forbidden"}}}
 
   /internal/v1/upstreams/quota/batch:
     post:
@@ -3164,12 +3164,12 @@ paths:
     get:
       tags: [Model routes]
       operationId: listModelPickerOptions
-      summary: Search the authoritative read-only operator model picker projection
+      summary: Search the authoritative read-only operator model picker
       description: |
         Returns one logical route or public-model selection per item and aggregates
         every matching configured upstream into `sources`. Only public provider
-        drivers are included. The projection reads persisted configuration, catalog,
-        and passive breaker evidence in one bounded projection database statement
+        drivers are included. The query reads persisted configuration, catalog,
+        and passive breaker evidence in one bounded database statement
         after service authentication; it never
         probes an upstream, synchronizes a catalog, decrypts credentials, or performs
         provider network I/O. Cursors are bound to the tenant, selection kind, search
@@ -3728,7 +3728,7 @@ paths:
       operationId: importNativeCursorOAuthSource
       summary: Import a source-bound native Cursor OAuth account
       description: |
-        Global operator-only auth projection; no provider calls. The source document's
+        Global operator-only authentication summary; no provider calls. The source document's
         accessToken JWT subject and expiry are source-declared, not signature-verified
         by this endpoint. Only accessToken and refreshToken are projected; legacy file
         layout and unrelated settings do not alter the native account identity.
@@ -6881,7 +6881,7 @@ paths:
       summary: Analyze bounded tenant or global usage from hourly or daily rollups
       description: |
         Reads compact terminal request and generation rollups with exact boundary facts.
-        The full and output_rate projections also read retained terminal records for exact
+        The full and output_rate sections also read retained terminal records for exact
         provider-reported, successful, non-compaction output rates.
         `auto` selects hourly buckets through 31 days and daily buckets for
         longer ranges. Omitted bounds default to the last 24 hours (`auto`/`hour`) or seven
@@ -6889,12 +6889,12 @@ paths:
         intervals may not exceed 31 days. Bucket starts and heatmap coordinates are UTC.
         Costs are returned as a currency-keyed array and are never added across currencies.
         Duration P95 values are bounded-histogram approximations capped at 60000 ms.
-        Explicit projections retain the same response envelope. Unselected arrays are empty
+        Explicit sections retain the same response envelope. Unselected arrays are empty
         and unselected summary metrics are zero placeholders, not usage totals.
         overview returns summary, time_series, and generation breakdowns; trends returns
         summary and time_series; dimensions returns by_model, by_key, by_upstream,
         by_protocol, by_status, and errors plus summary and time_series.
-        sessions returns by_session; heatmap returns heatmap. These projections omit output_rate.
+        sessions returns by_session; heatmap returns heatmap. These sections omit output_rate.
         output_rate runs only the exact output-rate query and returns summary.output_rate
         and time_series entries containing bucket_start and output_rate; other metrics are
         zero placeholders. Merge rates by bucket_start, treating absent buckets as zero samples.
@@ -6939,7 +6939,7 @@ paths:
         - $ref: '#/components/parameters/PrincipalFilter'
       responses:
         '200':
-          description: Currency-safe terminal usage projections and UTC time buckets.
+          description: Currency-safe terminal usage totals and UTC time buckets.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/UsageAnalysis' }
@@ -6951,11 +6951,11 @@ paths:
     get:
       tags: [Operator traffic]
       operationId: getOperatorUsageAnalysisTrends
-      summary: Read the bounded summary and time-series usage projection
+      summary: Read the bounded summary and time-series usage report
       description: |
         Uses the same tenant scope, filters, inclusive range, bucket selection, and metric
         aggregation as the complete usage-analysis resource. The response is restricted to
-        summary and time-series data. The default full projection preserves exact output rates
+        summary and time-series data. The default full report preserves exact output rates
         and executes two business statements. Explicit projection=trends executes one rollup
         statement and omits output_rate. Neither loads dimensions, sessions, generation
         breakdowns, or the heatmap.
@@ -9442,14 +9442,14 @@ components:
           additionalProperties: false
           required: [status, upstream_account_id, snapshot]
           properties:
-            status: { const: success, description: A quota snapshot projection was produced; inspect its status and error_code for supplier-read failures. }
+            status: { const: success, description: A quota snapshot was produced; inspect its status and error_code for supplier-read failures. }
             upstream_account_id: { type: string, format: uuid }
             snapshot: { $ref: '#/paths/~1internal~1v1~1upstreams~1{account_id}~1quota/get/responses/200/content/application~1json/schema' }
         - type: object
           additionalProperties: false
           required: [status, upstream_account_id, error]
           properties:
-            status: { const: error, description: The account could not produce a scoped quota projection. }
+            status: { const: error, description: The account could not produce a scoped quota summary. }
             upstream_account_id: { type: string, format: uuid }
             error:
               type: object
@@ -10912,7 +10912,7 @@ components:
               items: { $ref: '#/components/schemas/ProviderType' }
             operator_ui:
               type: array
-              description: Operator tabs and cards rendered by a core projection or a signed module from the active installed plugin snapshot.
+              description: Operator tabs and cards rendered by a core renderer or a signed module from the active installed plugin snapshot.
               items: { $ref: '#/components/schemas/PluginOperatorUiContribution' }
             service_data:
               type: array
@@ -10942,7 +10942,7 @@ components:
         renderer:
           type: string
           enum: [typed_data_v1, component_v1]
-          description: Selects a core projection or a component from a signed runtime module.
+          description: Selects a core renderer or a component from a signed runtime module.
         module_entry:
           type: [string, 'null']
           minLength: 4
@@ -12297,7 +12297,7 @@ components:
       required: [request_id, created_at, completed_at, source_completed_at, lifecycle_state, protocol, model, upstream_account_id, route_id, status_code, duration_ms, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, cost, currency, usage, billing, error_code, archive_state, credential_identity, session_context]
       properties:
         operational_terminal:
-          description: Independently persisted execution completion on request list/detail projections. Null or absent means no such observation is available, not proof that execution is still running. Event and historical projections may omit this field. This observation does not settle usage, release a financial hold, or authorize journal deletion.
+          description: Independently persisted execution completion on request list and detail responses. Null or absent means no such observation is available, not proof that execution is still running. Event and historical responses may omit this field. This observation does not settle usage, release a financial hold, or authorize journal deletion.
           oneOf:
             - $ref: '#/components/schemas/RequestOperationalTerminal'
             - type: 'null'
@@ -12388,13 +12388,13 @@ components:
             - type: 'null'
         archive_state: { $ref: '#/components/schemas/RequestArchiveState' }
         credential_identity:
-          description: Operator-scoped stable credential identity; null in self-service projections.
+          description: Operator-scoped stable credential identity; null in self-service responses.
           oneOf:
             - $ref: '#/components/schemas/RequestCredentialIdentity'
             - type: 'null'
         session_context:
           description: |
-            Persisted logical-session projection for request records. `confirmed`
+            Persisted logical-session link for request records. `confirmed`
             identifies the internal session accepted by durable relationship evidence;
             `unlinked` explicitly records the absence of such an association. Candidate
             edges never appear as confirmed, and generation jobs return null.
@@ -12492,7 +12492,7 @@ components:
       properties:
         billable:
           type: boolean
-          description: False for archive-only projections, which never enter MTC billing aggregates.
+          description: False for archive-only records, which never enter MTC billing aggregates.
         cost:
           oneOf:
             - $ref: '#/components/schemas/Money'
@@ -12933,7 +12933,7 @@ components:
         input_tokens: { type: integer, format: int64 }
         output_tokens: { type: integer, format: int64 }
         total_cost:
-          description: Single-currency compatibility value; null when the projection spans currencies.
+          description: Single-currency compatibility value; null when the report spans currencies.
           oneOf:
             - $ref: '#/components/schemas/Money'
             - type: 'null'

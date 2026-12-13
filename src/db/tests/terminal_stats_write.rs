@@ -106,7 +106,7 @@ async fn sqlite_deferred_session_body_retries_after_terminal_completion() {
     let empty_owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_conversation_projection_tasks(empty_owner, 1)
+            .claim_conversation_archive_tasks(empty_owner, 1)
             .await
             .unwrap()[0]
             .request_id,
@@ -114,7 +114,7 @@ async fn sqlite_deferred_session_body_retries_after_terminal_completion() {
     );
     assert!(
         !database
-            .project_claimed_conversation_projection_task(empty_owner, request_id)
+            .archive_claimed_conversation_task(empty_owner, request_id)
             .await
             .unwrap()
     );
@@ -123,13 +123,13 @@ async fn sqlite_deferred_session_body_retries_after_terminal_completion() {
     let body_owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_conversation_projection_tasks(body_owner, 1)
+            .claim_conversation_archive_tasks(body_owner, 1)
             .await
             .unwrap()[0]
             .request_id,
         request_id
     );
-    // The worker materializes content before discovering the terminal writer
+    // The worker stores content before discovering the terminal writer
     // is still pending. Its rolled-back observation must release ownership too.
     assert!(
         !crate::worker::archive_session_body(&state, body_owner, request_id)
@@ -147,7 +147,7 @@ async fn sqlite_deferred_session_body_retries_after_terminal_completion() {
     let owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_conversation_projection_tasks(owner, 1)
+            .claim_conversation_archive_tasks(owner, 1)
             .await
             .unwrap()[0]
             .request_id,
@@ -156,11 +156,11 @@ async fn sqlite_deferred_session_body_retries_after_terminal_completion() {
     // A stale owner cannot release the replacement worker's lease.
     assert!(
         !database
-            .project_claimed_conversation_projection_task(body_owner, request_id)
+            .archive_claimed_conversation_task(body_owner, request_id)
             .await
             .unwrap()
     );
-    // Statement retries must also recognize an already materialized snapshot,
+    // Statement retries must also recognize an already stored snapshot,
     // whose payload marker has been cleared by the session-body worker.
     assert!(
         database
@@ -179,14 +179,14 @@ async fn sqlite_deferred_session_body_retries_after_terminal_completion() {
     let terminal_owner = Uuid::now_v7();
     assert!(
         database
-            .claim_terminal_projection_tasks(terminal_owner, 1)
+            .claim_terminal_stats_write_tasks(terminal_owner, 1)
             .await
             .unwrap()
             .contains(&request_id)
     );
     assert!(
         database
-            .project_claimed_terminal_projection_task(terminal_owner, request_id)
+            .write_claimed_terminal_stats_task(terminal_owner, request_id)
             .await
             .unwrap()
     );
@@ -209,7 +209,7 @@ async fn sqlite_deferred_session_body_retries_after_terminal_completion() {
     assert_eq!(count, 1);
     assert!(
         database
-            .claim_conversation_projection_tasks(Uuid::now_v7(), 1)
+            .claim_conversation_archive_tasks(Uuid::now_v7(), 1)
             .await
             .unwrap()
             .is_empty()
@@ -280,19 +280,19 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
         database.finish_proxy_request_deferred(input).await.unwrap();
         let terminal_owner = Uuid::now_v7();
         database
-            .claim_terminal_projection_tasks(terminal_owner, 2)
+            .claim_terminal_stats_write_tasks(terminal_owner, 2)
             .await
             .unwrap();
         assert!(
             database
-                .project_claimed_terminal_projection_task(terminal_owner, request_id)
+                .write_claimed_terminal_stats_task(terminal_owner, request_id)
                 .await
                 .unwrap()
         );
         let owner = Uuid::now_v7();
         assert_eq!(
             database
-                .claim_conversation_projection_tasks(owner, 1)
+                .claim_conversation_archive_tasks(owner, 1)
                 .await
                 .unwrap()[0]
                 .request_id,
@@ -304,10 +304,10 @@ async fn sqlite_deferred_session_edges_follow_admission_when_settlement_is_rever
                 .unwrap()
         );
     }
-    // A completed projection cannot be claimed/replayed into duplicate edges.
+    // A completed stats write cannot be claimed/replayed into duplicate edges.
     assert!(
         database
-            .claim_conversation_projection_tasks(Uuid::now_v7(), 2)
+            .claim_conversation_archive_tasks(Uuid::now_v7(), 2)
             .await
             .unwrap()
             .is_empty()
@@ -448,12 +448,12 @@ async fn sqlite_session_body_rebuild_rewrites_only_two_locator_rows() {
         database.finish_proxy_request_deferred(input).await.unwrap();
         let terminal_owner = Uuid::now_v7();
         database
-            .claim_terminal_projection_tasks(terminal_owner, 32)
+            .claim_terminal_stats_write_tasks(terminal_owner, 32)
             .await
             .unwrap();
         assert!(
             database
-                .project_claimed_terminal_projection_task(terminal_owner, request_id)
+                .write_claimed_terminal_stats_task(terminal_owner, request_id)
                 .await
                 .unwrap()
         );
@@ -524,7 +524,7 @@ async fn sqlite_session_body_rebuild_rewrites_only_two_locator_rows() {
     assert_eq!(old_claimable, 0);
     let owner = Uuid::now_v7();
     let tasks = database
-        .claim_conversation_projection_tasks(owner, 32)
+        .claim_conversation_archive_tasks(owner, 32)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
@@ -621,7 +621,13 @@ async fn admitted(
     database: &Database,
     metered: bool,
 ) -> (AuthenticatedKey, UsageReservation, Uuid) {
-    admitted_with_request(database, metered, None, "gap://terminal-projection/request").await
+    admitted_with_request(
+        database,
+        metered,
+        None,
+        "gap://terminal-stats_write/request",
+    )
+    .await
 }
 
 async fn admitted_with_request(
@@ -641,7 +647,7 @@ async fn admit_request(
     forwarding: bool,
 ) -> (AuthenticatedKey, UsageReservation, Uuid) {
     let unique = Uuid::now_v7().to_string();
-    let pepper = b"terminal projection acceptance test pepper";
+    let pepper = b"terminal statistics write acceptance test pepper";
     let issued = database
         .create_key(
             CreateKeyInput {
@@ -725,7 +731,7 @@ fn finish<'a>(
             ..TokenUsage::default()
         },
         error_code: None,
-        response_object: "gap://terminal-projection/response",
+        response_object: "gap://terminal-stats_write/response",
         routing_session_id: None,
         routing_terminal_observed_at: None,
         conversation: None,
@@ -808,7 +814,7 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
     ));
     let account_owner = Uuid::now_v7();
     let account_tasks = database
-        .claim_metered_usage_projection_tasks(account_owner, 32)
+        .claim_metered_usage_write_tasks(account_owner, 32)
         .await
         .unwrap();
     assert!(
@@ -830,10 +836,7 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
         for task in &account_tasks {
             assert!(
                 database
-                    .project_claimed_metered_usage_projection_task(
-                        account_owner,
-                        task.reservation_id
-                    )
+                    .apply_claimed_metered_usage_task(account_owner, task.reservation_id)
                     .await
                     .unwrap()
             );
@@ -841,7 +844,7 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
     }
     let conversation_owner = Uuid::now_v7();
     let conversations = database
-        .claim_conversation_projection_tasks(conversation_owner, 32)
+        .claim_conversation_archive_tasks(conversation_owner, 32)
         .await
         .unwrap();
     assert!(
@@ -852,13 +855,13 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
     prepare_fixture_request(database, key.tenant_id, request_id, conversation_owner).await;
     assert!(
         !database
-            .project_claimed_conversation_projection_task(conversation_owner, request_id)
+            .archive_claimed_conversation_task(conversation_owner, request_id)
             .await
             .unwrap()
     );
     assert!(
         database
-            .claim_conversation_projection_tasks(conversation_owner, 32)
+            .claim_conversation_archive_tasks(conversation_owner, 32)
             .await
             .unwrap()
             .iter()
@@ -887,7 +890,7 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
     let stale = Uuid::now_v7();
     assert!(
         database
-            .claim_terminal_projection_tasks(stale, 32)
+            .claim_terminal_stats_write_tasks(stale, 32)
             .await
             .unwrap()
             .contains(&request_id)
@@ -900,26 +903,26 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
     let owner = Uuid::now_v7();
     assert!(
         database
-            .claim_terminal_projection_tasks(owner, 32)
+            .claim_terminal_stats_write_tasks(owner, 32)
             .await
             .unwrap()
             .contains(&request_id)
     );
     assert!(
         !database
-            .project_claimed_terminal_projection_task(stale, request_id)
+            .write_claimed_terminal_stats_task(stale, request_id)
             .await
             .unwrap()
     );
     assert!(
         database
-            .project_claimed_terminal_projection_task(owner, request_id)
+            .write_claimed_terminal_stats_task(owner, request_id)
             .await
             .unwrap()
     );
     assert!(
         !database
-            .project_claimed_terminal_projection_task(owner, request_id)
+            .write_claimed_terminal_stats_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -927,7 +930,7 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
     let terminal_events = projected_event_ids(database, request_id).await;
     assert!(
         database
-            .project_claimed_conversation_projection_task(conversation_owner, request_id)
+            .archive_claimed_conversation_task(conversation_owner, request_id)
             .await
             .unwrap()
     );
@@ -935,7 +938,7 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
         assert_semantic_event_increment(database, request_id, &terminal_events).await;
     assert!(
         !database
-            .project_claimed_conversation_projection_task(conversation_owner, request_id)
+            .archive_claimed_conversation_task(conversation_owner, request_id)
             .await
             .unwrap()
     );
@@ -943,10 +946,7 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
         for task in &account_tasks {
             assert!(
                 database
-                    .project_claimed_metered_usage_projection_task(
-                        account_owner,
-                        task.reservation_id
-                    )
+                    .apply_claimed_metered_usage_task(account_owner, task.reservation_id)
                     .await
                     .unwrap()
             );
@@ -1017,13 +1017,13 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
         .unwrap();
     let owner = Uuid::now_v7();
     database
-        .claim_terminal_projection_tasks(owner, 32)
+        .claim_terminal_stats_write_tasks(owner, 32)
         .await
         .unwrap();
     sqlx::raw_sql("CREATE TRIGGER reject_terminal_ack BEFORE UPDATE OF projected_at ON terminal_projection_outbox BEGIN SELECT RAISE(ABORT, 'injected ack failure'); END;").execute(&database.pool).await.unwrap();
     assert!(
         database
-            .project_claimed_terminal_projection_task(owner, request_id)
+            .write_claimed_terminal_stats_task(owner, request_id)
             .await
             .is_err()
     );
@@ -1064,20 +1064,20 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
     let recovery_owner = Uuid::now_v7();
     assert!(
         database
-            .claim_terminal_projection_tasks(recovery_owner, 32)
+            .claim_terminal_stats_write_tasks(recovery_owner, 32)
             .await
             .unwrap()
             .contains(&request_id)
     );
     assert!(
         !database
-            .project_claimed_terminal_projection_task(owner, request_id)
+            .write_claimed_terminal_stats_task(owner, request_id)
             .await
             .unwrap()
     );
     assert!(
         database
-            .project_claimed_terminal_projection_task(recovery_owner, request_id)
+            .write_claimed_terminal_stats_task(recovery_owner, request_id)
             .await
             .unwrap()
     );
@@ -1100,14 +1100,14 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
     ));
     assert!(
         !database
-            .claim_terminal_projection_tasks(Uuid::now_v7(), 32)
+            .claim_terminal_stats_write_tasks(Uuid::now_v7(), 32)
             .await
             .unwrap()
             .contains(&request_id)
     );
     assert!(
         !database
-            .project_claimed_terminal_projection_task(recovery_owner, request_id)
+            .write_claimed_terminal_stats_task(recovery_owner, request_id)
             .await
             .unwrap()
     );
@@ -1155,23 +1155,23 @@ async fn sqlite_terminal_snapshot_failure_rolls_back_financial_winner() {
         .unwrap();
     let owner = Uuid::now_v7();
     database
-        .claim_terminal_projection_tasks(owner, 32)
+        .claim_terminal_stats_write_tasks(owner, 32)
         .await
         .unwrap();
     database
-        .project_claimed_terminal_projection_task(owner, request_id)
+        .write_claimed_terminal_stats_task(owner, request_id)
         .await
         .unwrap();
     assert_counts(&database, request_id, reservation.id, 1).await;
 }
 
 #[tokio::test]
-async fn postgres_terminal_financial_commit_does_not_wait_for_projection_or_cursor_locks() {
+async fn postgres_terminal_financial_commit_does_not_wait_for_stats_or_cursor_locks() {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
     let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let schema = format!("terminal_projection_{}", Uuid::now_v7().simple());
+    let schema = format!("terminal_stats_write_{}", Uuid::now_v7().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
@@ -1204,12 +1204,12 @@ async fn postgres_terminal_financial_commit_does_not_wait_for_projection_or_curs
             gate.commit().await.unwrap();
             let owner = Uuid::now_v7();
             database
-                .claim_terminal_projection_tasks(owner, 32)
+                .claim_terminal_stats_write_tasks(owner, 32)
                 .await
                 .unwrap();
             assert!(
                 database
-                    .project_claimed_terminal_projection_task(owner, request_id)
+                    .write_claimed_terminal_stats_task(owner, request_id)
                     .await
                     .unwrap()
             );
@@ -1299,7 +1299,7 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
     let legacy_owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_metered_usage_projection_tasks(legacy_owner, 32)
+            .claim_metered_usage_write_tasks(legacy_owner, 32)
             .await
             .unwrap()
             .len(),
@@ -1308,7 +1308,7 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
     let terminal_owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_terminal_projection_tasks(terminal_owner, 32)
+            .claim_terminal_stats_write_tasks(terminal_owner, 32)
             .await
             .unwrap(),
         vec![terminal_id]
@@ -1348,16 +1348,16 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
         .unwrap();
     let legacy_task = tokio::spawn(async move {
         legacy
-            .project_claimed_metered_usage_projection_task(legacy_owner, legacy_reservation.id)
+            .apply_claimed_metered_usage_task(legacy_owner, legacy_reservation.id)
             .await
     });
-    wait_for_projection_lock(&database, legacy_pid).await;
+    wait_for_stats_lock(&database, legacy_pid).await;
     let terminal_task = tokio::spawn(async move {
         terminal
-            .project_claimed_terminal_projection_task(terminal_owner, terminal_id)
+            .write_claimed_terminal_stats_task(terminal_owner, terminal_id)
             .await
     });
-    wait_for_projection_lock(&database, terminal_pid).await;
+    wait_for_stats_lock(&database, terminal_pid).await;
     gate.commit().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         assert!(legacy_task.await.unwrap().unwrap());
@@ -1389,7 +1389,7 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
         .unwrap();
 }
 
-async fn wait_for_projection_lock(database: &Database, pid: i32) {
+async fn wait_for_stats_lock(database: &Database, pid: i32) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let waiting: i64 =
@@ -1409,7 +1409,7 @@ async fn wait_for_projection_lock(database: &Database, pid: i32) {
 }
 
 #[tokio::test]
-async fn terminal_projection_configuration_reaches_real_finalization_and_persistence_pool() {
+async fn terminal_stats_write_configuration_reaches_real_finalization_and_persistence_pool() {
     for enabled in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let database_url = format!(
@@ -1417,8 +1417,8 @@ async fn terminal_projection_configuration_reaches_real_finalization_and_persist
             directory.path().join("configured.db").display()
         );
         let mut config = crate::config::Config::for_test(database_url);
-        assert!(!config.terminal_projection_enabled);
-        config.terminal_projection_enabled = enabled;
+        assert!(!config.terminal_stats_write_enabled);
+        config.terminal_stats_write_enabled = enabled;
         let state = crate::AppState::initialize(config).await.unwrap();
         let database = state.db.independent_persistence_pool();
         let (key, reservation, request_id) = admitted(&database, true).await;
@@ -1432,23 +1432,23 @@ async fn terminal_projection_configuration_reaches_real_finalization_and_persist
         if enabled {
             let owner = Uuid::now_v7();
             database
-                .claim_terminal_projection_tasks(owner, 32)
+                .claim_terminal_stats_write_tasks(owner, 32)
                 .await
                 .unwrap();
             assert!(
                 database
-                    .project_claimed_terminal_projection_task(owner, request_id)
+                    .write_claimed_terminal_stats_task(owner, request_id)
                     .await
                     .unwrap()
             );
         }
         let event_kind = if enabled { "projected" } else { "finished" };
-        // Initial completion and the independently owned account projection are
+        // Initial completion and the independently owned account update are
         // separate checkpoints; both retain exactly-once assertions.
         assert_counts_for_event(&database, request_id, reservation.id, 1, event_kind).await;
         let owner = Uuid::now_v7();
         let tasks = database
-            .claim_metered_usage_projection_tasks(owner, 32)
+            .claim_metered_usage_write_tasks(owner, 32)
             .await
             .unwrap();
         if enabled {
@@ -1461,14 +1461,14 @@ async fn terminal_projection_configuration_reaches_real_finalization_and_persist
             assert_eq!(tasks[0].reservation_id, reservation.id);
             assert!(
                 database
-                    .project_claimed_metered_usage_projection_task(owner, reservation.id)
+                    .apply_claimed_metered_usage_task(owner, reservation.id)
                     .await
                     .unwrap()
             );
         }
         assert!(
             !database
-                .project_claimed_metered_usage_projection_task(owner, reservation.id)
+                .apply_claimed_metered_usage_task(owner, reservation.id)
                 .await
                 .unwrap()
         );
@@ -1535,7 +1535,7 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
-    // The projection advisory lock is database-wide, regardless of search_path.
+    // The stats write advisory lock is database-wide, regardless of search_path.
     let isolated = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
     let database = Database::connect_with_max(isolated.url(), 8).await.unwrap();
     database.migrate().await.unwrap();
@@ -1547,14 +1547,14 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     let owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_terminal_projection_tasks(owner, 32)
+            .claim_terminal_stats_write_tasks(owner, 32)
             .await
             .unwrap(),
         vec![request_id]
     );
     assert!(
         database
-            .project_claimed_terminal_projection_task(owner, request_id)
+            .write_claimed_terminal_stats_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -1567,7 +1567,7 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
         .unwrap();
     assert!(
         !database
-            .project_claimed_terminal_projection_task(owner, request_id)
+            .write_claimed_terminal_stats_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -1586,14 +1586,14 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     assert!(maintenance(&database, prune_sql()).await.is_err());
     let account_owner = Uuid::now_v7();
     let tasks = database
-        .claim_metered_usage_projection_tasks(account_owner, 32)
+        .claim_metered_usage_write_tasks(account_owner, 32)
         .await
         .unwrap();
     assert!(tasks.is_empty());
     let conversation_owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_conversation_projection_tasks(conversation_owner, 32)
+            .claim_conversation_archive_tasks(conversation_owner, 32)
             .await
             .unwrap()
             .len(),
@@ -1604,7 +1604,7 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     assert_eq!(terminal_events.len(), 1);
     assert!(
         database
-            .project_claimed_conversation_projection_task(conversation_owner, request_id)
+            .archive_claimed_conversation_task(conversation_owner, request_id)
             .await
             .unwrap()
     );
@@ -1618,7 +1618,7 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     );
     assert!(
         !database
-            .project_claimed_terminal_projection_task(owner, request_id)
+            .write_claimed_terminal_stats_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -1627,14 +1627,14 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     let late_owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_terminal_projection_tasks(late_owner, 32)
+            .claim_terminal_stats_write_tasks(late_owner, 32)
             .await
             .unwrap(),
         vec![late_id]
     );
     assert!(
         database
-            .project_claimed_terminal_projection_task(late_owner, late_id)
+            .write_claimed_terminal_stats_task(late_owner, late_id)
             .await
             .unwrap()
     );
@@ -1650,7 +1650,7 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     let late_account_owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_metered_usage_projection_tasks(late_account_owner, 32)
+            .claim_metered_usage_write_tasks(late_account_owner, 32)
             .await
             .unwrap()
             .len(),
@@ -1659,7 +1659,7 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     let late_conversation_owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_conversation_projection_tasks(late_conversation_owner, 32)
+            .claim_conversation_archive_tasks(late_conversation_owner, 32)
             .await
             .unwrap()
             .len(),
@@ -1674,7 +1674,7 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     .await;
     assert!(
         database
-            .project_claimed_conversation_projection_task(late_conversation_owner, late_id)
+            .archive_claimed_conversation_task(late_conversation_owner, late_id)
             .await
             .unwrap()
     );
@@ -1752,22 +1752,22 @@ async fn postgres_terminal_writer_does_not_capture_sibling_events() {
     .unwrap();
     let owner = Uuid::now_v7();
     database
-        .claim_terminal_projection_tasks(owner, 32)
+        .claim_terminal_stats_write_tasks(owner, 32)
         .await
         .unwrap();
     tokio::time::timeout(
         Duration::from_secs(5),
-        database.project_claimed_terminal_projection_task(owner, request_id),
+        database.write_claimed_terminal_stats_task(owner, request_id),
     )
     .await
-    .expect("real terminal projection must not capture old siblings")
+    .expect("real terminal statistics write must not capture old siblings")
     .unwrap();
     assert_counts(&database, request_id, reservation.id, 1).await;
     let current: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events e JOIN request_history_immutable_outbox o ON o.source='event' AND o.request_id=e.event_id AND o.created_at=e.event_at WHERE e.request_id=$1 AND e.event_kind='finished'")
         .bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
     assert_eq!(
         current, 1,
-        "new event must freeze atomically with terminal projection"
+        "new event must freeze atomically with terminal statistics write"
     );
     let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_history_export WHERE source='event' AND request_id=$1 AND snapshot IS NULL")
         .bind(&sibling).fetch_one(&database.pool).await.unwrap();
@@ -1795,7 +1795,7 @@ async fn postgres_terminal_writer_does_not_capture_sibling_events() {
         FinishProxyRequestResult::AlreadyFinished { .. }
     ));
     database
-        .project_claimed_terminal_projection_task(owner, request_id)
+        .write_claimed_terminal_stats_task(owner, request_id)
         .await
         .unwrap();
     let finished: i64 = sqlx::query_scalar(
@@ -1837,7 +1837,7 @@ async fn postgres_synchronous_finish_waits_on_global_event_cursor() {
         .execute(&mut *gate)
         .await
         .unwrap();
-    let writer_db = db.clone().with_terminal_projection_enabled(false);
+    let writer_db = db.clone().with_terminal_stats_write_enabled(false);
     let writer = tokio::spawn(async move {
         writer_db
             .finish_proxy_request(finish(&key, &reservation, id))
@@ -1895,7 +1895,7 @@ async fn postgres_staged_synchronous_finish_commits_under_sse_cursor_and_recover
     let mut db = Database::connect_with_max(isolated.url(), 6)
         .await
         .unwrap()
-        .with_terminal_projection_enabled(false);
+        .with_terminal_stats_write_enabled(false);
     db.migrate().await.unwrap();
     db = db
         .with_deferred_request_events(crate::config::DeferredRequestEvents::Terminal)
@@ -2181,7 +2181,7 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
     let mut db = Database::connect_with_max(fixture.url(), 6)
         .await
         .unwrap()
-        .with_terminal_projection_enabled(false);
+        .with_terminal_stats_write_enabled(false);
     db.migrate().await.unwrap();
     db = db
         .with_deferred_request_events(crate::config::DeferredRequestEvents::TerminalAndArchive)
@@ -2200,7 +2200,7 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
         &rollback_db,
         false,
         None,
-        "gap://terminal-projection/request",
+        "gap://terminal-stats_write/request",
         true,
     )
     .await;
@@ -2242,7 +2242,7 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
     assert_eq!(frozen, (None, None));
     assert_counts_for_event(&rollback_db, sync_id, sync_reservation.id, 1, "finished").await;
     let (key, reservation, id) =
-        admit_request(&db, false, None, "gap://terminal-projection/request", true).await;
+        admit_request(&db, false, None, "gap://terminal-stats_write/request", true).await;
     let rid = id.to_string();
     let events_before_cursor = sqlx::query_scalar::<_, String>(
         "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",

@@ -269,7 +269,7 @@ impl MonitoringFact {
     }
 
     // The callers project their own grouping keys and alias the fact table as f.
-    pub(in crate::db) fn metrics_projection(self) -> String {
+    pub(in crate::db) fn metrics_sql(self) -> String {
         let tokens = match self {
             Self::Request => {
                 r#"CASE

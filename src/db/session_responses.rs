@@ -75,7 +75,7 @@ impl Database {
         owner: Uuid,
     ) -> Result<Option<SessionResponseTask>, AppError> {
         let now = unix_millis();
-        sqlx::query("UPDATE session_response_summaries SET state = 'unavailable', error_code = 'projection_interrupted', lease_owner = NULL, lease_until = NULL WHERE (tenant_id, key_id, request_id) IN (SELECT tenant_id, key_id, request_id FROM session_response_summaries WHERE state = 'running' AND attempts >= 3 AND lease_until <= $1 ORDER BY next_attempt_at LIMIT 100) AND state = 'running' AND lease_until <= $1")
+        sqlx::query("UPDATE session_response_summaries SET state = 'unavailable', error_code = 'archive_interrupted', lease_owner = NULL, lease_until = NULL WHERE (tenant_id, key_id, request_id) IN (SELECT tenant_id, key_id, request_id FROM session_response_summaries WHERE state = 'running' AND attempts >= 3 AND lease_until <= $1 ORDER BY next_attempt_at LIMIT 100) AND state = 'running' AND lease_until <= $1")
             .bind(now).execute(&self.pool).await?;
         let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             " FOR UPDATE SKIP LOCKED"

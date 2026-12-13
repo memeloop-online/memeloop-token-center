@@ -198,20 +198,20 @@ async fn coverage_contract(database: &Database) {
                     let owner = Uuid::now_v7();
                     assert_eq!(
                         database
-                            .claim_terminal_projection_tasks(owner, 32)
+                            .claim_terminal_stats_write_tasks(owner, 32)
                             .await
                             .unwrap(),
                         vec![request_id]
                     );
                     assert!(
                         database
-                            .project_claimed_terminal_projection_task(owner, request_id)
+                            .write_claimed_terminal_stats_task(owner, request_id)
                             .await
                             .unwrap()
                     );
                     assert!(
                         !database
-                            .project_claimed_terminal_projection_task(owner, request_id)
+                            .write_claimed_terminal_stats_task(owner, request_id)
                             .await
                             .unwrap()
                     );
@@ -224,26 +224,20 @@ async fn coverage_contract(database: &Database) {
                     if metered {
                         let owner = Uuid::now_v7();
                         let tasks = database
-                            .claim_metered_usage_projection_tasks(owner, 32)
+                            .claim_metered_usage_write_tasks(owner, 32)
                             .await
                             .unwrap();
                         assert_eq!(tasks.len(), 1);
                         assert_eq!(tasks[0].reservation_id, reservation.id);
                         assert!(
                             database
-                                .project_claimed_metered_usage_projection_task(
-                                    owner,
-                                    reservation.id
-                                )
+                                .apply_claimed_metered_usage_task(owner, reservation.id)
                                 .await
                                 .unwrap()
                         );
                         assert!(
                             !database
-                                .project_claimed_metered_usage_projection_task(
-                                    owner,
-                                    reservation.id
-                                )
+                                .apply_claimed_metered_usage_task(owner, reservation.id)
                                 .await
                                 .unwrap()
                         );
@@ -416,12 +410,12 @@ async fn coverage_rebuild_contract(database: &Database, postgres: bool) {
             database.finish_proxy_request_deferred(input).await.unwrap();
             let owner = Uuid::now_v7();
             database
-                .claim_terminal_projection_tasks(owner, 32)
+                .claim_terminal_stats_write_tasks(owner, 32)
                 .await
                 .unwrap();
             assert!(
                 database
-                    .project_claimed_terminal_projection_task(owner, request_id)
+                    .write_claimed_terminal_stats_task(owner, request_id)
                     .await
                     .unwrap()
             );

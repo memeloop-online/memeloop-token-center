@@ -103,7 +103,7 @@ pub struct ModelPickerItem {
 }
 
 #[derive(Clone, Debug)]
-pub struct ModelPickerProjectionFilter<'a> {
+pub struct ModelPickerFilter<'a> {
     pub tenant_external_id: &'a str,
     pub selection_kind: ModelPickerSelectionKind,
     pub query: &'a str,
@@ -117,19 +117,19 @@ pub struct ModelPickerProjectionFilter<'a> {
 }
 
 impl Database {
-    /// One bounded read-only projection backs all operator route/model pickers.
+    /// One bounded read-only picker backs all operator route/model pickers.
     /// The method deliberately issues exactly one SQL statement. Provider
     /// labels and declared capabilities are enriched from the in-memory public
     /// ProviderCatalog by the API layer, never by provider network requests.
-    pub async fn model_picker_projection(
+    pub async fn list_model_picker_items(
         &self,
-        filter: ModelPickerProjectionFilter<'_>,
+        filter: ModelPickerFilter<'_>,
     ) -> Result<Vec<ModelPickerItem>, AppError> {
         let explicit_accounts = uuid_list_json(filter.explicit_account_ids)?;
         let included_groups = uuid_list_json(filter.included_provider_group_ids)?;
         let excluded_groups = uuid_list_json(filter.excluded_provider_group_ids)?;
         let public_providers = serde_json::to_string(filter.public_provider_ids)
-            .map_err(|_| AppError::internal("model_picker_model_picker_projection_1"))?;
+            .map_err(|_| AppError::internal("model_picker_list_model_picker_items_1"))?;
         let has_positive_filter = if filter.explicit_account_ids.is_empty()
             && filter.included_provider_group_ids.is_empty()
         {
@@ -192,7 +192,7 @@ impl Database {
             let account_id = parse_uuid(account_id)?;
             let item = items
                 .last_mut()
-                .ok_or(AppError::internal("model_picker_model_picker_projection_1"))?;
+                .ok_or(AppError::internal("model_picker_list_model_picker_items_1"))?;
             let is_new_source = item.sources.last().is_none_or(|source| {
                 source.route_id != route_id || source.account.id != account_id.to_string()
             });

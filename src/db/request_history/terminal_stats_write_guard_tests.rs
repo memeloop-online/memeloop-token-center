@@ -19,7 +19,7 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
         .execute(&database.pool).await.unwrap();
     database.history_start().await.unwrap();
     let old_definitions: Vec<_> = database
-        .history_capture_definitions_with_projection_guards(true, false)
+        .history_capture_definitions_with_change_guards(true, false)
         .unwrap()
         .into_iter()
         .filter(|d| {
@@ -93,7 +93,7 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
     let owner = Uuid::now_v7();
     let tasks = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        database.claim_terminal_projection_tasks(owner, 1),
+        database.claim_terminal_stats_write_tasks(owner, 1),
     )
     .await
     .expect("claim must not wait on history export")

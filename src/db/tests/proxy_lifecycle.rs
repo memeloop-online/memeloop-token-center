@@ -293,7 +293,7 @@ async fn insert_completed_session_request(database: &Database, input: CompletedS
             response_object: "gap://session-transport-avoid/response",
             routing_session_id: Some(session_id),
             routing_terminal_observed_at: None,
-            // This deliberately models deferred/skipped semantic projection.
+            // This deliberately models deferred/skipped semantic archive.
             // Routing evidence must commit without conversation content.
             conversation: None,
         })
@@ -644,7 +644,7 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
     let parent_hints = ConversationHints::default();
     // The parent stream has yielded its response id, but its terminal writer
     // has not yet published an observation. Commit the follow-up first; do not
-    // hold the parent's shared projection gate while awaiting the child's
+    // hold the parent's shared stats write gate while awaiting the child's
     // exclusive gate in this same task.
     let child_hints = ConversationHints {
         parent_turn_id: Some(response_id.clone()),
@@ -763,7 +763,7 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
                 // identity must remain authoritative over this inversion.
                 observed_at: unix_millis().saturating_add(60_000),
                 attach_request_record: true,
-                content_materialized: false,
+                content_stored: false,
             },
         )
         .await
@@ -840,7 +840,7 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
     .unwrap();
     assert_eq!(reconciled, (0, 1, 0));
     let canonical_cluster = &memberships[0];
-    let usage_projection: (String, i64, i64, i64) = sqlx::query_as(
+    let usage_section: (String, i64, i64, i64) = sqlx::query_as(
         "SELECT fact.session_id, (SELECT COUNT(*) FROM session_usage_totals WHERE tenant_id = $1 AND key_id = $2 AND session_id = $3), (SELECT COUNT(*) FROM session_usage_totals WHERE tenant_id = $1 AND key_id = $2 AND session_id = $4), (SELECT requests FROM session_usage_totals WHERE tenant_id = $1 AND key_id = $2 AND session_id = $3)
          FROM request_stats_facts fact WHERE fact.request_id = $5",
     )
@@ -852,8 +852,8 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
     .fetch_one(&database.pool)
     .await
     .unwrap();
-    assert_eq!(usage_projection, (canonical_cluster.clone(), 1, 0, 1));
-    let archive_projection: (String, i64, i64, i64, i64) = sqlx::query_as(
+    assert_eq!(usage_section, (canonical_cluster.clone(), 1, 0, 1));
+    let archive_summary: (String, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT conversation_cluster_id, (SELECT COUNT(*) FROM session_archive_totals WHERE tenant_id = $1 AND key_id = $2 AND session_id = $3), (SELECT COUNT(*) FROM session_archive_totals WHERE tenant_id = $1 AND key_id = $2 AND session_id = $4), (SELECT input_tokens FROM session_archive_totals WHERE tenant_id = $1 AND key_id = $2 AND session_id = $3), (SELECT output_tokens FROM session_archive_totals WHERE tenant_id = $1 AND key_id = $2 AND session_id = $3) FROM session_archive_unlinked_requests WHERE archive_request_id = $5",
     )
     .bind(key.tenant_id.to_string())
@@ -864,8 +864,8 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
     .fetch_one(&database.pool)
     .await
     .unwrap();
-    assert_eq!(archive_projection, (canonical_cluster.clone(), 1, 0, 5, 7));
-    let legacy_projection: (String, i64) = sqlx::query_as(
+    assert_eq!(archive_summary, (canonical_cluster.clone(), 1, 0, 5, 7));
+    let legacy_summary: (String, i64) = sqlx::query_as(
         "SELECT cluster_id, (SELECT COUNT(*) FROM conversation_key_clusters WHERE key_id = $1 AND cluster_id = $2) FROM conversation_observations WHERE id = $3",
     )
     .bind(legacy_key.key_id.to_string())
@@ -874,7 +874,7 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
     .fetch_one(&database.pool)
     .await
     .unwrap();
-    assert_eq!(legacy_projection, (canonical_cluster.clone(), 1));
+    assert_eq!(legacy_summary, (canonical_cluster.clone(), 1));
 
     database
         .attach_conversation_upstream_response(parent_request_id, &response_id)
@@ -939,7 +939,7 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
                 upstream_response_id: Some(&reverse_response_id),
                 observed_at: unix_millis().saturating_add(120_000),
                 attach_request_record: true,
-                content_materialized: false,
+                content_stored: false,
             },
         )
         .await
@@ -1099,7 +1099,7 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
                 upstream_response_id: Some(&ordered_response_id),
                 observed_at: unix_millis(),
                 attach_request_record: true,
-                content_materialized: false,
+                content_stored: false,
             },
         )
         .await
@@ -1129,7 +1129,7 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
                     upstream_response_id: None,
                     observed_at: unix_millis(),
                     attach_request_record: true,
-                    content_materialized: false,
+                    content_stored: false,
                 },
             )
             .await
@@ -1242,7 +1242,7 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
                     upstream_response_id: Some(&response_id_for_writer),
                     observed_at: unix_millis(),
                     attach_request_record: true,
-                    content_materialized: false,
+                    content_stored: false,
                 },
             )
             .await
@@ -1292,7 +1292,7 @@ async fn postgres_late_streaming_parent_atomically_reconciles_committed_child_cl
                     upstream_response_id: None,
                     observed_at: unix_millis(),
                     attach_request_record: true,
-                    content_materialized: false,
+                    content_stored: false,
                 },
             )
             .await
@@ -1359,14 +1359,14 @@ async fn wait_for_postgres_blocker(
 }
 
 #[tokio::test]
-async fn postgres_online_projection_writers_share_stats_lock_before_session_and_budget_locks() {
+async fn postgres_online_stats_writers_share_stats_lock_before_session_and_budget_locks() {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
     let fixture = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
     let database_url = fixture.url().to_owned();
     let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let schema = format!("online_projection_lock_{}", Uuid::now_v7().simple());
+    let schema = format!("online_stats_lock_{}", Uuid::now_v7().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await
@@ -1384,8 +1384,8 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
         .unwrap();
     assert_eq!(actual_schema, schema);
     let unique = Uuid::now_v7();
-    let pepper = b"online projection shared lock ordering pepper";
-    let model = format!("online-projection-lock-{unique}");
+    let pepper = b"online stats_write shared lock ordering pepper";
+    let model = format!("online-stats_write-lock-{unique}");
     let price = database
         .upsert_model_price(&model, "USD", Decimal::ONE, Decimal::ONE)
         .await
@@ -1393,9 +1393,9 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
     let issued = database
         .create_key(
             CreateKeyInput {
-                tenant_external_id: format!("online-projection-lock-{unique}"),
+                tenant_external_id: format!("online-stats_write-lock-{unique}"),
                 principal_external_id: "member".to_owned(),
-                alias: "online-projection-lock".to_owned(),
+                alias: "online-stats_write-lock".to_owned(),
                 currency: "USD".to_owned(),
                 policy: KeyPolicy {
                     max_concurrency: Some(16),
@@ -1414,7 +1414,7 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
         .unwrap();
 
     for contender_kind in ["turn", "response", "completed-fact"] {
-        let session_id = format!("projection-lock-{contender_kind}-{unique}");
+        let session_id = format!("stats_write-lock-{contender_kind}-{unique}");
         let pending_request_id = Uuid::now_v7();
         let contender_request_id = Uuid::now_v7();
         let pending_reservation = database
@@ -1441,7 +1441,7 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
                 output_token_ceiling: 10,
                 protocol: "openai-responses",
                 model: &model,
-                request_object: "objects/projection-contender",
+                request_object: "objects/stats_write-contender",
                 upstream_account_id: None,
                 model_route_id: None,
             })
@@ -1475,8 +1475,8 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
 
         let pause_lock = Uuid::now_v7().as_u128() as i64;
         let suffix = Uuid::now_v7().simple().to_string();
-        let function_name = format!("mtc_pause_pending_projection_{suffix}");
-        let trigger_name = format!("mtc_pause_pending_projection_trigger_{suffix}");
+        let function_name = format!("mtc_pause_pending_write_{suffix}");
+        let trigger_name = format!("mtc_pause_pending_write_trigger_{suffix}");
         let function = format!(
             "CREATE FUNCTION {function_name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.request_id = '{}' THEN PERFORM pg_advisory_xact_lock({pause_lock}); END IF; RETURN NEW; END $$",
             pending_request_id
@@ -1494,7 +1494,7 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
             .unwrap();
 
         let pause_gate =
-            crate::db::test_support::connect_verified_projection_worker(&database_url, 1).await;
+            crate::db::test_support::connect_verified_archive_worker(&database_url, 1).await;
         let pause_gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&pause_gate.pool)
             .await
@@ -1506,7 +1506,7 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
             .unwrap();
 
         let pending_database =
-            crate::db::test_support::connect_verified_projection_worker(&database_url, 1).await;
+            crate::db::test_support::connect_verified_archive_worker(&database_url, 1).await;
         let pending_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&pending_database.pool)
             .await
@@ -1557,18 +1557,18 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
             let terminal_owner = Uuid::now_v7();
             assert!(
                 pending_database
-                    .claim_terminal_projection_tasks(terminal_owner, 1)
+                    .claim_terminal_stats_write_tasks(terminal_owner, 1)
                     .await?
                     .contains(&pending_request_id)
             );
             assert!(
                 pending_database
-                    .project_claimed_terminal_projection_task(terminal_owner, pending_request_id)
+                    .write_claimed_terminal_stats_task(terminal_owner, pending_request_id)
                     .await?
             );
             let owner = Uuid::now_v7();
             let tasks = pending_database
-                .claim_conversation_projection_tasks(owner, 1)
+                .claim_conversation_archive_tasks(owner, 1)
                 .await?;
             assert_eq!(tasks[0].request_id, pending_request_id);
             let session = crate::conversation::session_body_from_documents(
@@ -1582,7 +1582,7 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
                     .await?
             );
             pending_database
-                .project_claimed_conversation_projection_task(owner, pending_request_id)
+                .archive_claimed_conversation_task(owner, pending_request_id)
                 .await
         });
         wait_for_postgres_blocker(
@@ -1594,7 +1594,7 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
         .await;
 
         let contender_database =
-            crate::db::test_support::connect_verified_projection_worker(&database_url, 1).await;
+            crate::db::test_support::connect_verified_archive_worker(&database_url, 1).await;
         let contender_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&contender_database.pool)
             .await
@@ -1604,7 +1604,7 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
         let contender_kind = contender_kind.to_owned();
         let contender_task = tokio::spawn(async move {
             let mut transaction = contender_database.begin_write_transaction().await?;
-            let request_json = serde_json::json!({"input": "projection contender"});
+            let request_json = serde_json::json!({"input": "stats_write contender"});
             let hints = ConversationHints {
                 session_id: Some(contender_session_id),
                 turn_id: (contender_kind == "turn").then(|| "turn-contender".to_owned()),
@@ -1624,7 +1624,7 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
                         upstream_response_id,
                         observed_at: unix_millis(),
                         attach_request_record: true,
-                        content_materialized: false,
+                        content_stored: false,
                     },
                 )
                 .await?;
@@ -1635,7 +1635,7 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
             &database,
             contender_pid,
             pending_pid,
-            "projection contender did not wait on the pending explicit session",
+            "stats_write contender did not wait on the pending explicit session",
         )
         .await;
 
@@ -1650,15 +1650,15 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
                 tokio::join!(pending_task, contender_task)
             })
             .await
-            .expect("online projection writers exceeded the deadline or returned 55P03");
+            .expect("online stats_write writers exceeded the deadline or returned 55P03");
         assert!(
             pending_result
                 .expect("deferred conversation task panicked")
                 .expect("deferred conversation projector returned 40P01 or 55P03")
         );
         contender_result
-            .expect("projection contender task panicked")
-            .expect("projection contender returned 40P01 or 55P03");
+            .expect("stats_write contender task panicked")
+            .expect("stats_write contender returned 40P01 or 55P03");
 
         let drop_trigger = format!("DROP TRIGGER {trigger_name} ON conversation_observations");
         sqlx::query(sqlx::AssertSqlSafe(drop_trigger))
@@ -1687,7 +1687,7 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
         .unwrap();
 
     let stats_first_database =
-        crate::db::test_support::connect_verified_projection_worker(&database_url, 1).await;
+        crate::db::test_support::connect_verified_archive_worker(&database_url, 1).await;
     let stats_first_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&stats_first_database.pool)
         .await
@@ -1695,7 +1695,7 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
     let key_id = key.key_id.to_string();
     let stats_first = tokio::spawn(async move {
         let mut transaction = stats_first_database.begin_write_transaction().await?;
-        lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
+        lock_request_stats_writer_in_transaction(&mut transaction).await?;
         sqlx::query("UPDATE key_budget_state SET updated_at = updated_at WHERE key_id = $1")
             .bind(key_id)
             .execute(&mut *transaction)
@@ -1710,7 +1710,7 @@ async fn postgres_online_projection_writers_share_stats_lock_before_session_and_
         "stats-first transaction did not wait on key_budget_state",
     )
     .await;
-    lock_request_stats_projection_writer_in_transaction(&mut key_first)
+    lock_request_stats_writer_in_transaction(&mut key_first)
         .await
         .expect("key-first writer returned 40P01 or 55P03 while joining shared stats ownership");
     key_first.commit().await.unwrap();
@@ -1866,7 +1866,7 @@ async fn postgres_outbox_projection_reconciles_child_projected_before_parent() {
 
     let projector = Uuid::now_v7();
     let tasks = database
-        .claim_conversation_projection_tasks(projector, 32)
+        .claim_conversation_archive_tasks(projector, 32)
         .await
         .unwrap();
     assert!(
@@ -1891,7 +1891,7 @@ async fn postgres_outbox_projection_reconciles_child_projected_before_parent() {
     }
     assert!(
         database
-            .project_claimed_conversation_projection_task(projector, child_request_id)
+            .archive_claimed_conversation_task(projector, child_request_id)
             .await
             .unwrap()
     );
@@ -1912,7 +1912,7 @@ async fn postgres_outbox_projection_reconciles_child_projected_before_parent() {
     assert_eq!(unresolved_before_parent, 1);
     assert!(
         database
-            .project_claimed_conversation_projection_task(projector, parent_request_id)
+            .archive_claimed_conversation_task(projector, parent_request_id)
             .await
             .unwrap()
     );
@@ -2360,7 +2360,7 @@ async fn archive_queued_lifecycle_body(
     );
     let owner = Uuid::now_v7();
     let tasks = database
-        .claim_conversation_projection_tasks(owner, 32)
+        .claim_conversation_archive_tasks(owner, 32)
         .await
         .unwrap();
     assert!(tasks.iter().any(|task| task.request_id == request_id));
@@ -2374,13 +2374,13 @@ async fn archive_queued_lifecycle_body(
     );
     assert!(
         database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );
     assert!(
         !database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );

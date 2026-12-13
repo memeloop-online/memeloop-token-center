@@ -5,17 +5,17 @@ pub(crate) enum ConversationContentError {
     Application(Box<AppError>),
     Database(sqlx::Error),
     CandidatesChanged,
-    ProjectionBusy,
+    StatsWriterBusy,
 }
 
 impl ConversationContentError {
     pub(super) fn retry_after_confirmed_rollback(&self) -> bool {
-        matches!(self, Self::CandidatesChanged | Self::ProjectionBusy)
+        matches!(self, Self::CandidatesChanged | Self::StatsWriterBusy)
             || self.retryable_sqlstate().is_some()
     }
 
-    pub(super) fn is_projection_busy(&self) -> bool {
-        matches!(self, Self::ProjectionBusy)
+    pub(super) fn is_stats_writer_busy(&self) -> bool {
+        matches!(self, Self::StatsWriterBusy)
     }
 
     pub(super) fn retryable_sqlstate(&self) -> Option<&'static str> {
@@ -49,8 +49,8 @@ impl From<ConversationContentError> for AppError {
         match error {
             ConversationContentError::Application(error) => *error,
             ConversationContentError::Database(error) => error.into(),
-            ConversationContentError::ProjectionBusy => {
-                AppError::Conflict("conversation projection writer busy".into())
+            ConversationContentError::StatsWriterBusy => {
+                AppError::Conflict("conversation archive writer busy".into())
             }
             ConversationContentError::CandidatesChanged => AppError::Conflict(
                 "conversation candidates changed during prefix preparation".into(),
@@ -60,7 +60,7 @@ impl From<ConversationContentError> for AppError {
 }
 
 impl Database {
-    pub(super) async fn release_conversation_projection_lease(
+    pub(super) async fn release_conversation_archive_lease(
         &self,
         request_id: Uuid,
         lease_owner: Uuid,
@@ -144,7 +144,7 @@ mod tests {
             ))),
             ConversationContentError::Database(sqlx::Error::PoolTimedOut),
             ConversationContentError::from(AppError::internal(
-                "projection_retry_transport_and_application_errors_do_not_authori",
+                "archive_retry_transport_and_application_errors_do_not_authori",
             )),
             ConversationContentError::from(AppError::Conflict("invalid snapshot".into())),
         ] {

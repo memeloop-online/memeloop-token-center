@@ -308,7 +308,7 @@ mod tests {
 
     #[tokio::test]
     async fn mandatory_response_json_and_ingress_reclaim_idle_snapshot_credit() {
-        for kind in ["response", "json", "ingress", "projection"] {
+        for kind in ["response", "json", "ingress", "decode_budget"] {
             let budget = super::super::ProxyMemoryBudget::new(8 * 64 * 1024);
             let optional = budget.speculative_reservation();
             let snapshot = Arc::new(IdleReservation(Mutex::new(Some(
@@ -326,13 +326,9 @@ mod tests {
                     let permit = required.try_reserve_ingress_bytes(2 * 64 * 1024).unwrap();
                     drop(permit);
                 }
-                "projection" => {
+                "decode_budget" => {
                     let permit = required
-                        .reserve_conversation_projection(
-                            2 * 64 * 1024,
-                            1,
-                            tokio::time::Instant::now(),
-                        )
+                        .reserve_conversation_decode(2 * 64 * 1024, 1, tokio::time::Instant::now())
                         .unwrap();
                     drop(permit);
                 }

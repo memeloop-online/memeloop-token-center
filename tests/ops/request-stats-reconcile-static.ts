@@ -119,13 +119,13 @@ test("driver and day rebuild SQL retain reconciliation safety markers", () => {
   ]) assert.ok(sqlSource.includes(marker), `missing observability rebuild marker: ${marker}`);
 
   const pruneSource = driverSource.slice(driverSource.indexOf("function pruneApply"));
-  const exclusiveProjectionLock = pruneSource.indexOf("SELECT pg_advisory_xact_lock");
+  const exclusiveStatsLock = pruneSource.indexOf("SELECT pg_advisory_xact_lock");
   const pendingWorkGuard = pruneSource.indexOf("SELECT 1 FROM terminal_projection_outbox");
-  assert.notEqual(exclusiveProjectionLock, -1, "prune must acquire the exclusive projection lock");
+  assert.notEqual(exclusiveStatsLock, -1, "prune must acquire the exclusive stats lock");
   assert.notEqual(pendingWorkGuard, -1, "prune must reject pending durable terminal work");
   assert.ok(
-    exclusiveProjectionLock < pendingWorkGuard,
-    "the exclusive projection lock must precede the durable-work guard",
+    exclusiveStatsLock < pendingWorkGuard,
+    "the exclusive stats lock must precede the durable-work guard",
   );
   assert.ok(!pruneSource.includes("LOCK TABLE request_records"));
   assert.ok(pruneSource.includes("INSERT INTO observability_prune_boundaries"));

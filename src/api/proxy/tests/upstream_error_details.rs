@@ -686,8 +686,8 @@ async fn supplier_overload_sse_after_http_200_has_safe_record_and_detail_without
         assert!(delivered.contains(code));
         assert!(!delivered.contains("private-token-canary"));
         assert!(delivered.contains("private-body-canary"));
-        // The shared projection preserves provider details; this diagnostic
-        // must not introduce a different client error projection.
+        // The shared fields preserves provider details; this diagnostic
+        // must not introduce a different client error fields.
         assert!(delivered.contains("private-debug-canary"));
         for forbidden in ["[DONE]", "response.completed"] {
             assert!(!delivered.contains(forbidden), "{forbidden}: {delivered}");
@@ -1284,7 +1284,7 @@ async fn key_overload_pair_is_scoped_expires_and_recovers_without_changing_autho
         .unwrap();
     assert_eq!(recovered, baseline);
     // An alias follows the same response path but cannot create negative
-    // key evidence after the canonical error projection.
+    // key evidence after the canonical error fields.
     for upstream in &upstreams {
         upstream.reset().await;
     }

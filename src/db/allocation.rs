@@ -170,7 +170,7 @@ impl Database {
             return Ok(false);
         }
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
-            // Both projections consume the exact newly inserted reservation in this transaction.
+            // Both refreshs consume the exact newly inserted reservation in this transaction.
             let inserted: i64 = sqlx::query_scalar(
                 "WITH inserted AS (
                     INSERT INTO group_allocation_reservations(tenant_id,request_id,account_id,session_key,generation,created_at)
@@ -718,11 +718,11 @@ mod tests {
         let mut committed = 0_i64;
         for index in 0..16 {
             let request = Uuid::now_v7();
-            let projection_time = now + index * 5001;
+            let refresh_time = now + index * 5001;
             let account = format!("concurrent-account-{}", index % 2);
             let observed = now - (index / 4) * HOUR_MS;
-            let (projection, reservation) = tokio::join!(
-                second.refresh_allocation_usage(concurrent_tenant, Uuid::nil(), projection_time),
+            let (refresh, reservation) = tokio::join!(
+                second.refresh_allocation_usage(concurrent_tenant, Uuid::nil(), refresh_time),
                 restarted.allocation_reserve(
                     concurrent_tenant,
                     None,
@@ -749,7 +749,7 @@ mod tests {
                 pending,
                 ledger,
                 "snapshot refresh and existing-session append preserve exact pending counts; refresh_ok={}",
-                projection.is_ok()
+                refresh.is_ok()
             );
         }
         let mut refreshed = false;

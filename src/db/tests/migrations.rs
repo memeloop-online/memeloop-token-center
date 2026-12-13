@@ -789,7 +789,7 @@ async fn sqlite_response_id_conversation_candidates_use_key_scoped_top_one_index
 }
 
 #[tokio::test]
-async fn sqlite_control_list_projection_indexes_are_covering() {
+async fn sqlite_control_list_query_indexes_are_covering() {
     let directory = tempfile::tempdir().unwrap();
     let database_url = format!(
         "sqlite://{}?mode=rwc",

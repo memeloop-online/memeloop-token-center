@@ -119,7 +119,7 @@ async fn session_title_uses_system_route_billing_and_bounded_first_latest_excerp
                     upstream_response_id: None,
                     observed_at: 100 + index as i64,
                     attach_request_record: false,
-                    content_materialized: false,
+                    content_stored: false,
                 },
             )
             .await

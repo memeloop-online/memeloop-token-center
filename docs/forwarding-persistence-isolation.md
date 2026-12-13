@@ -5,7 +5,7 @@ Integration baseline: `5e2cef492189ffd76558bf1f541a8f5e430ea24b` on
 `mtc-forward-storage-completion-20261003`, preserving its staged and dirty work
 and merging the existing PR #423 head `608c21ff` without replaying it. Master
 cancellation settlement (#451), typed transport errors (#434), and asynchronous
-projection work remain included. The related terminal-cause worktree is untouched.
+stats write work remain included. The related terminal-cause worktree is untouched.
 Historical PR #423 CI evidence predates this integration and is not a pass for
 the integrated head. Validation is GitHub Actions only; no production changes.
 
@@ -15,7 +15,7 @@ the integrated head. Validation is GitHub Actions only; no production changes.
 | --- | --- | --- |
 | Before body | `authenticate_gateway_before_body` / downstream credential queries | Required authentication; fail closed |
 | Responses ingress | `admit_gateway_request_body_with_memory` → `RequestSpoolAdmission::capture`; `proxy_openai_responses` → `RequestSpool::read_all` | Local filesystem waits still present; source storage is used to enforce the large-body memory envelope, not just archival |
-| Preparation | `proxy_with_identity_and_conversation_spool` → `pin_application_plugins`, traffic policy, authorized candidate query, route refresh/materialization | Authorization and policy evaluation remain synchronous |
+| Preparation | `proxy_with_identity_and_conversation_spool` → `pin_application_plugins`, traffic policy, authorized candidate query, route refresh/storage | Authorization and policy evaluation remain synchronous |
 | Session preference | `session_route_account_to_avoid` → bounded cache, nonwaiting refresh admission | No SQL awaited; a miss temporarily supplies no optional avoidance preference |
 | Capacity | Codex dispatch admission, request memory reservation, retained memory admission | Forwarding resource limits remain bounded; these are not archive queue admission |
 | Billing admission (before) | `start_proxy_request_with_archive_compression` → preseal → reserve shared archive budget → usage reservation / request owner / encrypted spool / global event cursor → commit | Archive and event waits previously rejected or delayed dispatch |
@@ -25,8 +25,8 @@ the integrated head. Validation is GitHub Actions only; no production changes.
 | First billable SSE output | `delivery::send_frame` → `prepare_proxy_delivery` → `mark_proxy_delivery_started` | Required owner/ceiling CAS remains before billable delivery; no archive transaction in these methods |
 | SSE frames | `ResponseArchiveProducer::append` → bounded `try_reserve` | No await; full/inactive writer abandons capture. Retention transforms still consume bounded CPU on stream task |
 | Validated delivery | `UpstreamAttemptGuard::delivered_validated_output` → bounded publication admission | No SQL awaited after a billable send; delivery-owner CAS remains mandatory |
-| SSE terminal/EOF | producer seal → transfer writer ownership; protocol terminal validation/delivery → drop HTTP sender | Archive writer owns no HTTP sender. Session evidence, conversation projection and finalization run after EOF |
-| Buffered terminal | usage validation → conversation projection → `finish_proxy_request_with_retry` → financial CAS / settlement / analysis facts / events | Archive capture removed. Analysis and conversation still mixed with financial finalization and can delay buffered output |
+| SSE terminal/EOF | producer seal → transfer writer ownership; protocol terminal validation/delivery → drop HTTP sender | Archive writer owns no HTTP sender. Session evidence, conversation archive and finalization run after EOF |
+| Buffered terminal | usage validation → conversation archive → `finish_proxy_request_with_retry` → financial CAS / settlement / analysis facts / events | Archive capture removed. Analysis and conversation still mixed with financial finalization and can delay buffered output |
 | Buffered archive | After successful settlement → nonwaiting `persistence::capture` | No database ACK before delivery; scoped owner can capture a completed request |
 | Worker / health | Spool upload/reaper and archive canary readiness | Object upload already asynchronous; archive readiness reports degraded without withdrawing gateway readiness |
 
@@ -132,10 +132,10 @@ archive scheduling boundaries, subject to the remaining coupling below.
 - Filesystem request spooling is still in Responses preparation. Removing it
   safely requires an independently bounded source representation and revised
   large-body memory acceptance, including the existing 25.8 MiB fixture.
-- `settle_token_usage_in_transaction` itself takes the statistics projection lock;
+- `settle_token_usage_in_transaction` itself takes the statistics write lock;
   financial backfill/reconciliation uses the same consistency boundary. Moving
   that lock or making settlement lossy would violate the billing requirement.
-  Financial facts and derived analysis need a separate recoverable projection
+  Financial facts and derived analysis need a separate recoverable stats write
   protocol before this path can be declared isolated.
 - Optional session lookup and health publication have bounded cached/owned
   publication semantics in the continuation below; new-head GHA acceptance is
@@ -201,7 +201,7 @@ authoritative policy hints. Local validation is formatting/source review only;
 this slice has no CI pass until the new head finishes Actions.
 
 Remaining release blockers still include filesystem request spooling, financial
-statistics projection locking, buffered session/conversation work inside financial
+statistics write locking, buffered session/conversation work inside financial
 finalization, physical database contention and durable financial lifecycle handoff.
 Those mandatory finalization paths may still retain lifecycle permits. This slice
 removes the optional routing publication hold; it does not claim global isolation.

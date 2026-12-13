@@ -327,7 +327,7 @@ impl<R: BufRead> Scanner<R> {
         &mut self,
         ordinal: usize,
         selection: &Selection,
-        projection: &mut Projection,
+        selection_result: &mut SelectedContent,
     ) -> Result<()> {
         self.expect(b'{')?;
         let selected = match selection {
@@ -386,7 +386,7 @@ impl<R: BufRead> Scanner<R> {
                     && *target == ordinal
                     && *field == name
                 {
-                    if projection.format.is_some() {
+                    if selection_result.format.is_some() {
                         return Err(invalid());
                     }
                     let mut window = Window {
@@ -409,11 +409,11 @@ impl<R: BufRead> Scanner<R> {
                         self.value(0)?;
                         window = self.capture.take().ok_or_else(invalid)?;
                     }
-                    projection.stream_end = Some(window.offset + window.emitted);
+                    selection_result.stream_end = Some(window.offset + window.emitted);
                     let (text, complete) = window.finish()?;
-                    projection.text = text;
-                    projection.complete = complete;
-                    projection.format = Some(format.into());
+                    selection_result.text = text;
+                    selection_result.complete = complete;
+                    selection_result.format = Some(format.into());
                 } else if matches!(selection, Selection::Parts { .. })
                     && selected
                     && self.preview_budget > 0
@@ -505,31 +505,31 @@ impl<R: BufRead> Scanner<R> {
             if part.kind.is_empty() && !matches!(selection, Selection::Content { .. }) {
                 return Err(invalid());
             }
-            projection.parts.push(part);
+            selection_result.parts.push(part);
         }
         if let Selection::Parts { start } = selection
             && ordinal >= start.saturating_add(PAGE)
         {
-            projection.more = true;
+            selection_result.more = true;
         }
         Ok(())
     }
 }
-pub(super) fn scan<R: BufRead>(input: R, selection: Selection) -> Result<Projection> {
+pub(super) fn scan<R: BufRead>(input: R, selection: Selection) -> Result<SelectedContent> {
     scan_with_output(input, selection, None)
 }
 pub(super) fn scan_with_output<R: BufRead>(
     input: R,
     selection: Selection,
     output: Option<tokio::sync::mpsc::Sender<std::io::Result<ContentPiece>>>,
-) -> Result<Projection> {
+) -> Result<SelectedContent> {
     let mut scanner = Scanner {
         input,
         capture: None,
         preview_budget: CHUNK,
         output,
     };
-    let mut projection = Projection {
+    let mut selection_result = SelectedContent {
         role: None,
         parts: Vec::new(),
         more: false,
@@ -547,7 +547,7 @@ pub(super) fn scan_with_output<R: BufRead>(
         }
         scanner.expect(b':')?;
         match key.as_str() {
-            "role" => projection.role = Some(scanner.small_string()?),
+            "role" => selection_result.role = Some(scanner.small_string()?),
             "parts" => {
                 scanner.expect(b'[')?;
                 scanner.ws()?;
@@ -556,7 +556,7 @@ pub(super) fn scan_with_output<R: BufRead>(
                 } else {
                     let mut ordinal = 0;
                     loop {
-                        scanner.part(ordinal, &selection, &mut projection)?;
+                        scanner.part(ordinal, &selection, &mut selection_result)?;
                         ordinal += 1;
                         scanner.ws()?;
                         match scanner.byte()? {
@@ -577,11 +577,11 @@ pub(super) fn scan_with_output<R: BufRead>(
         }
     }
     scanner.ws()?;
-    if scanner.peek()?.is_some() || !seen.contains("parts") || projection.role.is_none() {
+    if scanner.peek()?.is_some() || !seen.contains("parts") || selection_result.role.is_none() {
         return Err(invalid());
     }
-    if matches!(selection, Selection::Content { .. }) && projection.format.is_none() {
+    if matches!(selection, Selection::Content { .. }) && selection_result.format.is_none() {
         return Err(invalid());
     }
-    Ok(projection)
+    Ok(selection_result)
 }

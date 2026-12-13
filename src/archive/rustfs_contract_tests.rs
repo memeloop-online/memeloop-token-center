@@ -96,7 +96,7 @@ async fn rustfs_multipart_cas_promotion_and_restart_reconstruction() {
 
 #[tokio::test]
 #[ignore = "requires two isolated RustFS TEST buckets"]
-async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
+async fn rustfs_archive_writes_canonical_cas_and_preserves_old_sources() {
     use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
 
     let required = |name| std::env::var(name).unwrap();
@@ -162,7 +162,7 @@ async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
     let invalid_target = format!("{}/body", target_key.canonical_prefix());
     assert!(
         store
-            .restage_projection_source(&invalid, &invalid_target)
+            .restage_archive_source(&invalid, &invalid_target)
             .await
             .is_err()
     );
@@ -263,7 +263,7 @@ async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
     database.migrate().await.unwrap();
     let database = database.with_archive(store.clone());
     let lost_request = Uuid::now_v7();
-    let committed = super::multipart_test_gate::lose_next_projection_complete(lost_request);
+    let committed = super::multipart_test_gate::lose_next_archive_complete(lost_request);
     let lost = store
         .prepare_session_body_streamed_with_database(
             Some(database.clone()),
@@ -277,7 +277,7 @@ async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
         .await;
     let lost = lost
         .err()
-        .expect("projection must report the unknown CompleteMultipart ACK");
+        .expect("archive must report the unknown CompleteMultipart ACK");
     assert!(
         matches!(
             &lost,
@@ -286,7 +286,7 @@ async fn rustfs_projection_writes_canonical_cas_and_preserves_old_sources() {
                 ..
             }
         ),
-        "unexpected projection error in isolated fixture: {lost:?}"
+        "unexpected archive error in isolated fixture: {lost:?}"
     );
     let committed = committed.await.unwrap();
     assert!(store.source_object_exists(&committed).await.unwrap());

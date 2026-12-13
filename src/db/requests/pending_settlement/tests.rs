@@ -176,15 +176,15 @@ impl Fixture {
 }
 
 // Exercise the non-deferred caller separately: pending receipts deliberately
-// force deferred projection and therefore must not acquire this gate at all.
+// force deferred stats write and therefore must not acquire this gate at all.
 async fn assert_synchronous_terminal_has_one_stats_gate(mode: EnforcementMode) {
     let f = Fixture::postgres(mode)
         .await
         .expect("PostgreSQL fixture required");
-    crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST
+    crate::db::stats_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST
         .scope(std::cell::Cell::new(0), async {
             f.database.finish_proxy_request(f.terminal()).await.unwrap();
-            crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
+            crate::db::stats_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
                 assert_eq!(
                     count.get(),
                     1,
@@ -277,11 +277,11 @@ async fn pending_claim_survives_owner_expiry_and_rejects_zero_orphan_and_split_w
 
     // Durable replay needs the persisted claim, not a still-live process lease.
     let receipt = Uuid::now_v7();
-    let ack = crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST
+    let ack = crate::db::stats_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST
         .scope(std::cell::Cell::new(0), async {
             let ack = f.finish(&claim, receipt).await.unwrap();
-            crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
-                assert_eq!(count.get(), 0, "pending receipts defer stats projection");
+            crate::db::stats_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
+                assert_eq!(count.get(), 0, "pending receipts defer stats stats_write");
             });
             ack
         })
@@ -423,11 +423,11 @@ async fn receipt_authority_rejects_foreign_contract_and_invalid_or_unobserved_us
         Err(AppError::Conflict(_))
     ));
     f.assert_pending().await;
-    let ack = crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST
+    let ack = crate::db::stats_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST
         .scope(std::cell::Cell::new(0), async {
             let ack = f.finish(&claim, Uuid::now_v7()).await.unwrap();
-            crate::db::projection_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
-                assert_eq!(count.get(), 0, "pending receipts defer stats projection");
+            crate::db::stats_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
+                assert_eq!(count.get(), 0, "pending receipts defer stats stats_write");
             });
             ack
         })

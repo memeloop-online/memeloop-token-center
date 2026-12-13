@@ -81,7 +81,7 @@ pub(super) async fn assert_financial_settled_once(fixture: &CodexRouteFixture, r
 }
 
 #[tokio::test]
-async fn durable_unknown_receipt_releases_projection_memory_without_discarding_evidence() {
+async fn durable_unknown_receipt_releases_decode_memory_without_discarding_evidence() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
@@ -127,7 +127,7 @@ async fn durable_unknown_receipt_releases_projection_memory_without_discarding_e
         }
     })
     .await
-    .expect("durable unknown must release its raw projection and memory permits");
+    .expect("durable unknown must release its raw fields and memory permits");
     let retained_receipt = fixture
         .state
         .pending_terminals
@@ -427,7 +427,7 @@ async fn buffered_http_json_preserves_original_bytes_without_financial_ack() {
                 == "memeloop_token_center_component_memory_bytes{component=\"response_buffer\"} 0"),
         "blocked financial writer must not retain delivered HTTP bytes"
     );
-    // Parsed projection evidence retains its own accounting until it is durable.
+    // Parsed fields evidence retains its own accounting until it is durable.
     // The total pool therefore need not be empty when HTTP ownership ends.
     drop(held);
     let (_, receipt) = wait_for_receipt(&fixture).await;
@@ -1246,7 +1246,7 @@ async fn operational_database_failure_does_not_block_finance_and_replays_before_
     let (receipt_id, receipt) = wait_for_receipt(&fixture).await;
     wait_for_request_settlement(&fixture, 1).await;
     let request_id = Uuid::parse_str(receipt["request_id"].as_str().unwrap()).unwrap();
-    // Semantic projection requires the operational acknowledgement that the
+    // semantic archive requires the operational acknowledgement that the
     // injected trigger is withholding. Finance must already be complete.
     assert_financial_settled_once(&fixture, request_id).await;
     assert!(
@@ -1343,7 +1343,7 @@ async fn operational_database_failure_does_not_block_finance_and_replays_before_
 
 #[tokio::test]
 async fn unknown_failure_retries_operational_sql_after_financial_arbitration_without_replay() {
-    let scenario = Box::pin(unknown_failure_retries_operational_projection());
+    let scenario = Box::pin(unknown_failure_retries_operational_write());
     eprintln!(
         "pending_unknown_operational_retry stage=scenario future_bytes={}",
         std::mem::size_of_val(scenario.as_ref().get_ref())
@@ -1351,7 +1351,7 @@ async fn unknown_failure_retries_operational_sql_after_financial_arbitration_wit
     scenario.await;
 }
 
-async fn unknown_failure_retries_operational_projection() {
+async fn unknown_failure_retries_operational_write() {
     eprintln!("pending_unknown_operational_retry stage=fixture");
     let fixture = codex_route_fixture("pending-unknown-operational-retry").await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
@@ -1363,7 +1363,7 @@ async fn unknown_failure_retries_operational_projection() {
     .await
     .unwrap();
     sqlx::query(
-        "CREATE TRIGGER fail_unknown_projection BEFORE INSERT ON conversation_projection_outbox \
+        "CREATE TRIGGER fail_unknown_write BEFORE INSERT ON conversation_projection_outbox \
          BEGIN SELECT RAISE(ABORT, 'UNKNOWN_PROJECTION_PRIVATE_CANARY'); END",
     )
     .execute(&pool)
@@ -1499,7 +1499,7 @@ async fn unknown_failure_retries_operational_projection() {
     Box::pin(recovery.recover_snapshot_for_test(&fixture.state.db, incomplete)).await;
     assert!(
         !recovery.awaiting_evidence_for_test(receipt_id),
-        "unfinished source/projection work must remain retryable"
+        "unfinished source/fields work must remain retryable"
     );
     let receipt = cancellation::assert_single_unknown_receipt(
         &fixture,
@@ -1542,7 +1542,7 @@ async fn unknown_failure_retries_operational_projection() {
     .await
     .unwrap();
     assert_eq!(enqueued, 0);
-    sqlx::query("DROP TRIGGER fail_unknown_projection")
+    sqlx::query("DROP TRIGGER fail_unknown_write")
         .execute(&pool)
         .await
         .unwrap();
@@ -1586,7 +1586,7 @@ async fn unknown_failure_retries_operational_projection() {
     for pending_id in fixture
         .state
         .db
-        .claim_terminal_projection_tasks(terminal_owner, 32)
+        .claim_terminal_stats_write_tasks(terminal_owner, 32)
         .await
         .unwrap()
     {
@@ -1594,7 +1594,7 @@ async fn unknown_failure_retries_operational_projection() {
             fixture
                 .state
                 .db
-                .project_claimed_terminal_projection_task(terminal_owner, pending_id)
+                .write_claimed_terminal_stats_task(terminal_owner, pending_id)
                 .await
                 .unwrap()
         );
@@ -1603,7 +1603,7 @@ async fn unknown_failure_retries_operational_projection() {
     let tasks = fixture
         .state
         .db
-        .claim_conversation_projection_tasks(owner, 10)
+        .claim_conversation_archive_tasks(owner, 10)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
@@ -1617,7 +1617,7 @@ async fn unknown_failure_retries_operational_projection() {
         !fixture
             .state
             .db
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );

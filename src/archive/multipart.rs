@@ -282,7 +282,7 @@ impl ArchiveWriter {
         observation.result(&result);
         result?;
         #[cfg(test)]
-        if super::multipart_test_gate::projection_complete_ack_lost(&self.staging_locator) {
+        if super::multipart_test_gate::archive_complete_ack_lost(&self.staging_locator) {
             return Err(AppError::storage("fixture_multipart_complete_ack_lost"));
         }
         Ok(())

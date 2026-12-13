@@ -7,9 +7,9 @@ use memeloop_token_center::{
     config::{Config, RuntimeRole},
     db::{
         CreateGroupInput, CreateRoutedModelRouteInput, CreateServiceTokenInput,
-        CreateUpstreamAccountInput, DiscoveredUpstreamModel, GroupKind,
-        ModelPickerProjectionFilter, ModelPickerSelectionIdentity, ModelPickerSelectionKind,
-        ReplaceGroupMembersInput, ReplaceModelCatalogResult,
+        CreateUpstreamAccountInput, DiscoveredUpstreamModel, GroupKind, ModelPickerFilter,
+        ModelPickerSelectionIdentity, ModelPickerSelectionKind, ReplaceGroupMembersInput,
+        ReplaceModelCatalogResult,
     },
     provider::UpstreamCredential,
 };
@@ -116,7 +116,7 @@ async fn publish_catalog(state: &AppState, tenant: &str, account_id: Uuid, upstr
     );
 }
 
-struct ProjectionFixture {
+struct PickerFixture {
     tenant: String,
     first_account: Uuid,
     second_account: Uuid,
@@ -127,7 +127,7 @@ struct ProjectionFixture {
     provider_group: Uuid,
 }
 
-async fn seed_projection(state: &AppState, label: &str) -> ProjectionFixture {
+async fn seed_picker(state: &AppState, label: &str) -> PickerFixture {
     let tenant = format!("picker-{label}-{}", Uuid::now_v7());
     let other_tenant = format!("picker-other-{label}-{}", Uuid::now_v7());
     let first_account = create_account(state, &tenant, "Alpha account", "http-json").await;
@@ -276,7 +276,7 @@ async fn seed_projection(state: &AppState, label: &str) -> ProjectionFixture {
         ReplaceModelCatalogResult::Replaced
     );
 
-    ProjectionFixture {
+    PickerFixture {
         tenant,
         first_account,
         second_account,
@@ -288,14 +288,14 @@ async fn seed_projection(state: &AppState, label: &str) -> ProjectionFixture {
     }
 }
 
-fn projection_filter<'a>(
-    fixture: &'a ProjectionFixture,
+fn picker_filter<'a>(
+    fixture: &'a PickerFixture,
     selection_kind: ModelPickerSelectionKind,
     query: &'a str,
     accounts: &'a [Uuid],
     public_provider_ids: &'a [String],
-) -> ModelPickerProjectionFilter<'a> {
-    ModelPickerProjectionFilter {
+) -> ModelPickerFilter<'a> {
+    ModelPickerFilter {
         tenant_external_id: &fixture.tenant,
         selection_kind,
         query,
@@ -309,8 +309,8 @@ fn projection_filter<'a>(
     }
 }
 
-async fn exercise_database_projection(state: &AppState, label: &str, database_url: &str) {
-    let fixture = seed_projection(state, label).await;
+async fn exercise_database_picker(state: &AppState, label: &str, database_url: &str) {
+    let fixture = seed_picker(state, label).await;
     let (nul_status, _) = request(
         state,
         RuntimeRole::Control,
@@ -324,7 +324,7 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
     assert_eq!(
         nul_status,
         StatusCode::BAD_REQUEST,
-        "NUL search input must be rejected consistently before SQLite/PostgreSQL projection"
+        "NUL search input must be rejected consistently before SQLite/PostgreSQL picker"
     );
     let inspection = AnyPool::connect(database_url)
         .await
@@ -344,7 +344,7 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
     let public_provider_ids = vec!["http-json".to_owned()];
     let route_items = state
         .db
-        .model_picker_projection(projection_filter(
+        .list_model_picker_items(picker_filter(
             &fixture,
             ModelPickerSelectionKind::Route,
             "",
@@ -352,7 +352,7 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
             &public_provider_ids,
         ))
         .await
-        .expect("route projection");
+        .expect("route picker");
     assert_eq!(route_items.len(), 2);
     assert!(route_items.iter().all(|item| item.label == "shared-model"));
     let route_ids = route_items
@@ -371,7 +371,7 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
 
     let model_items = state
         .db
-        .model_picker_projection(projection_filter(
+        .list_model_picker_items(picker_filter(
             &fixture,
             ModelPickerSelectionKind::Model,
             "",
@@ -379,7 +379,7 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
             &public_provider_ids,
         ))
         .await
-        .expect("model projection");
+        .expect("model picker");
     assert_eq!(model_items.len(), 1);
     assert_eq!(model_items[0].value, "shared-model");
     assert_eq!(model_items[0].sources.len(), 4);
@@ -438,7 +438,7 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
 
     let searched = state
         .db
-        .model_picker_projection(projection_filter(
+        .list_model_picker_items(picker_filter(
             &fixture,
             ModelPickerSelectionKind::Model,
             "GAMMA 账号",
@@ -457,7 +457,7 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
     let selected_account = [fixture.first_account];
     let filtered = state
         .db
-        .model_picker_projection(projection_filter(
+        .list_model_picker_items(picker_filter(
             &fixture,
             ModelPickerSelectionKind::Model,
             "",
@@ -465,7 +465,7 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
             &public_provider_ids,
         ))
         .await
-        .expect("account-filtered projection");
+        .expect("account-filtered picker");
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].sources.len(), 1);
     assert_eq!(
@@ -474,7 +474,7 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
     );
 
     let included_provider_groups = [fixture.provider_group];
-    let mut group_filter = projection_filter(
+    let mut group_filter = picker_filter(
         &fixture,
         ModelPickerSelectionKind::Model,
         "",
@@ -484,13 +484,13 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
     group_filter.included_provider_group_ids = &included_provider_groups;
     let included = state
         .db
-        .model_picker_projection(group_filter)
+        .list_model_picker_items(group_filter)
         .await
-        .expect("included provider-group projection");
+        .expect("included provider-group picker");
     assert_eq!(included.len(), 1);
     assert_eq!(included[0].sources.len(), 2);
 
-    let mut exclusion_filter = projection_filter(
+    let mut exclusion_filter = picker_filter(
         &fixture,
         ModelPickerSelectionKind::Model,
         "",
@@ -500,9 +500,9 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
     exclusion_filter.excluded_provider_group_ids = &included_provider_groups;
     let excluded = state
         .db
-        .model_picker_projection(exclusion_filter)
+        .list_model_picker_items(exclusion_filter)
         .await
-        .expect("excluded provider-group projection");
+        .expect("excluded provider-group picker");
     assert_eq!(excluded.len(), 1);
     assert_eq!(excluded[0].sources.len(), 2);
     assert!(excluded[0].sources.iter().all(|source| {
@@ -538,7 +538,7 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
     .await;
     let case_variants = state
         .db
-        .model_picker_projection(projection_filter(
+        .list_model_picker_items(picker_filter(
             &fixture,
             ModelPickerSelectionKind::Model,
             "case-variant",
@@ -551,7 +551,7 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
     assert_eq!(case_variants[0].value, "Case-Variant");
     assert_eq!(case_variants[1].value, "case-variant");
 
-    let mut after_uppercase_variant = projection_filter(
+    let mut after_uppercase_variant = picker_filter(
         &fixture,
         ModelPickerSelectionKind::Model,
         "case-variant",
@@ -563,7 +563,7 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
     after_uppercase_variant.limit = 1;
     let next_page = state
         .db
-        .model_picker_projection(after_uppercase_variant)
+        .list_model_picker_items(after_uppercase_variant)
         .await
         .expect("case-variant cursor continuation");
     assert_eq!(next_page.len(), 1);
@@ -571,13 +571,13 @@ async fn exercise_database_projection(state: &AppState, label: &str, database_ur
 }
 
 #[tokio::test]
-async fn sqlite_projection_preserves_identity_aggregation_and_evidence() {
-    let (state, _directory, database_url) = sqlite_state("projection").await;
-    exercise_database_projection(&state, "sqlite", &database_url).await;
+async fn sqlite_picker_preserves_identity_aggregation_and_evidence() {
+    let (state, _directory, database_url) = sqlite_state("picker").await;
+    exercise_database_picker(&state, "sqlite", &database_url).await;
 }
 
 #[tokio::test]
-async fn postgres_projection_matches_sqlite_contract() {
+async fn postgres_picker_matches_sqlite_contract() {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         eprintln!("MTC_TEST_POSTGRES_URL is unset; skipping PostgreSQL model picker contract");
         return;
@@ -585,7 +585,7 @@ async fn postgres_projection_matches_sqlite_contract() {
     let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
         .expect("initialize PostgreSQL model picker state");
-    exercise_database_projection(&state, "postgres", &database_url).await;
+    exercise_database_picker(&state, "postgres", &database_url).await;
     legacy_connector_aliases_remain_visible(&state).await;
 }
 
@@ -710,7 +710,7 @@ async fn sqlite_legacy_connector_aliases_keep_canonical_picker_identity() {
 #[tokio::test]
 async fn operator_api_enforces_scopes_tenant_cursor_and_control_role() {
     let (state, _directory, _database_url) = sqlite_state("api").await;
-    let fixture = seed_projection(&state, "api").await;
+    let fixture = seed_picker(&state, "api").await;
     let allowed = state
         .db
         .create_service_token(

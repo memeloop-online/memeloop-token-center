@@ -156,7 +156,7 @@ fn validate(
     Ok(())
 }
 
-/// Encode only business differences. The async materializer selects inline
+/// Encode only business differences. The async archive writer selects inline
 /// metadata or rooted CAS; both preserve exact future columns and NULL values.
 pub(crate) fn read_model(
     identity: &HistoryIdentity,
@@ -208,7 +208,7 @@ pub(crate) fn read_model(
     Ok(fidelity)
 }
 
-/// Materialization-only: large provenance is kept once in tenant CAS, with
+/// Storage-only: large provenance is kept once in tenant CAS, with
 /// an independently discoverable owner published before delivery can be ACKed.
 /// The threshold selects representation; it never rejects a history value.
 pub(crate) async fn read_model_with_archive(

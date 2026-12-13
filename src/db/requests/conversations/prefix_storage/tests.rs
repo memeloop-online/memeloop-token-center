@@ -73,7 +73,7 @@ pub(crate) async fn observe(
                 upstream_response_id: None,
                 observed_at,
                 attach_request_record: false,
-                content_materialized: false,
+                content_stored: false,
             },
         )
         .await
@@ -395,7 +395,7 @@ async fn contract(url: &str) {
         all_hashes
     );
 
-    // Projection crash/reclaim uses the unchanged durable snapshot/payload envelope.
+    // Archive crash recovery uses the unchanged durable snapshot/payload envelope.
     let projected = Uuid::now_v7();
     database
         .record_request_started(NewRequest {
@@ -430,7 +430,7 @@ async fn contract(url: &str) {
         .await
         .unwrap();
     let mut transaction = database.begin_write_transaction().await.unwrap();
-    let input = ConversationProjectionEnqueueInput {
+    let input = ConversationArchiveEnqueueInput {
         request_id: projected,
         key: &first,
         hints: &default_hints,
@@ -438,14 +438,14 @@ async fn contract(url: &str) {
         upstream_response_id: None,
         observed_at: now + 205,
     };
-    enqueue_conversation_projection_in_transaction(&mut transaction, input)
+    enqueue_conversation_archive_in_transaction(&mut transaction, input)
         .await
         .unwrap();
     transaction.commit().await.unwrap();
     let crashed = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_conversation_projection_tasks(crashed, 1)
+            .claim_conversation_archive_tasks(crashed, 1)
             .await
             .unwrap()[0]
             .request_id,
@@ -456,7 +456,7 @@ async fn contract(url: &str) {
     let owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_conversation_projection_tasks(owner, 1)
+            .claim_conversation_archive_tasks(owner, 1)
             .await
             .unwrap()[0]
             .request_id,
@@ -464,7 +464,7 @@ async fn contract(url: &str) {
     );
     assert!(
         !database
-            .project_claimed_conversation_projection_task(crashed, projected)
+            .archive_claimed_conversation_task(crashed, projected)
             .await
             .unwrap()
     );
@@ -478,13 +478,13 @@ async fn contract(url: &str) {
     );
     assert!(
         database
-            .project_claimed_conversation_projection_task(owner, projected)
+            .archive_claimed_conversation_task(owner, projected)
             .await
             .unwrap()
     );
     assert!(
         !database
-            .project_claimed_conversation_projection_task(owner, projected)
+            .archive_claimed_conversation_task(owner, projected)
             .await
             .unwrap()
     );
@@ -510,8 +510,8 @@ async fn contract(url: &str) {
         r#"{"context_prefix_v1":null,"atom_count":0}"#
     );
     assert!(empty_fingerprint.is_empty() && empty_full.is_empty());
-    // A false content_materialized assertion cannot publish a dangling path.
-    let missing_body = json!({"input":"this sequence was never materialized"});
+    // A false content_stored assertion cannot publish a dangling path.
+    let missing_body = json!({"input":"this sequence was never stored"});
     let mut transaction = database.begin_write_transaction().await.unwrap();
     assert!(
         database
@@ -526,7 +526,7 @@ async fn contract(url: &str) {
                     upstream_response_id: None,
                     observed_at: now + 208,
                     attach_request_record: false,
-                    content_materialized: true,
+                    content_stored: true,
                 }
             )
             .await
@@ -554,7 +554,7 @@ async fn contract(url: &str) {
                     upstream_response_id: None,
                     observed_at: now + 206,
                     attach_request_record: false,
-                    content_materialized: true,
+                    content_stored: true,
                 }
             )
             .await
@@ -688,7 +688,7 @@ async fn sqlite_prepared_prefix_reuses_only_verified_tenant_roots() {
 
 #[tokio::test]
 #[ignore = "requires CI PostgreSQL"]
-async fn postgres_prefix_preload_releases_projection_scope_before_graph_receive() {
+async fn postgres_prefix_preload_releases_picker_scope_before_graph_receive() {
     prefix_preload_contract(false, false, false).await;
     prefix_preload_contract(true, false, false).await;
     prefix_preload_contract(false, true, false).await;
@@ -792,7 +792,7 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
                 .bind(request.to_string()).bind(unix_millis()-1)
                 .execute(&database.pool).await.unwrap();
             let claimed = database
-                .claim_conversation_projection_tasks(owner, 1)
+                .claim_conversation_archive_tasks(owner, 1)
                 .await
                 .unwrap();
             assert_eq!(claimed.len(), 1);
@@ -826,7 +826,7 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
             .bind(now/86400000+1).bind(now).execute(&database.pool).await.unwrap();
     }
     // A real recursive SELECT is suspended before its result is received.
-    sqlx::raw_sql("CREATE FUNCTION prefix_receive_gate() RETURNS BOOLEAN LANGUAGE plpgsql VOLATILE AS $$ BEGIN IF EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND granted AND ((relation='request_records'::regclass AND mode IN ('RowShareLock','RowExclusiveLock')) OR (locktype='advisory' AND mode='ExclusiveLock' AND NOT (classid=91844 AND objid=1)))) THEN RAISE EXCEPTION 'recursive prefix received under projection or request scope lock'; END IF; PERFORM pg_advisory_xact_lock(91844,1); RETURN TRUE; END $$; ALTER TABLE context_nodes RENAME TO prefix_nodes; CREATE VIEW context_nodes AS SELECT * FROM prefix_nodes WHERE prefix_receive_gate()")
+    sqlx::raw_sql("CREATE FUNCTION prefix_receive_gate() RETURNS BOOLEAN LANGUAGE plpgsql VOLATILE AS $$ BEGIN IF EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND granted AND ((relation='request_records'::regclass AND mode IN ('RowShareLock','RowExclusiveLock')) OR (locktype='advisory' AND mode='ExclusiveLock' AND NOT (classid=91844 AND objid=1)))) THEN RAISE EXCEPTION 'recursive prefix received under archive or request scope lock'; END IF; PERFORM pg_advisory_xact_lock(91844,1); RETURN TRUE; END $$; ALTER TABLE context_nodes RENAME TO prefix_nodes; CREATE VIEW context_nodes AS SELECT * FROM prefix_nodes WHERE prefix_receive_gate()")
         .execute(&database.pool).await.unwrap();
     let mut blocker = database.pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(91844,1)")
@@ -842,7 +842,7 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
                 .map(|()| true)
         } else {
             worker
-                .project_claimed_conversation_projection_task(owner, request)
+                .archive_claimed_conversation_task(owner, request)
                 .await
         }
     });
@@ -858,7 +858,7 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
         .execute(&mut *probe)
         .await
         .unwrap();
-    lock_request_stats_projection_rebuild_in_transaction(&mut probe)
+    lock_request_stats_rebuild_in_transaction(&mut probe)
         .await
         .unwrap();
     sqlx::query("SELECT id FROM request_records WHERE id=$1 AND created_at=$2 FOR UPDATE NOWAIT")
@@ -919,7 +919,7 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
         assert_eq!(
             terminal,
             (1, 0, 0),
-            "canonical rebuild does not replay financial projection"
+            "canonical rebuild does not replay financial archive"
         );
         sqlx::raw_sql("DROP VIEW context_nodes; ALTER TABLE prefix_nodes RENAME TO context_nodes; DROP FUNCTION prefix_receive_gate()")
             .execute(&database.pool).await.unwrap();
@@ -955,7 +955,7 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
         sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_expires_at=$2 WHERE request_id=$1")
             .bind(request.to_string()).bind(unix_millis()-1).execute(&database.pool).await.unwrap();
         let claims = database
-            .claim_conversation_projection_tasks(replacement, 1)
+            .claim_conversation_archive_tasks(replacement, 1)
             .await
             .unwrap();
         assert_eq!(claims.len(), 1);
@@ -992,13 +992,13 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
     assert_eq!(count, 0);
     assert!(
         database
-            .project_claimed_conversation_projection_task(replacement, request)
+            .archive_claimed_conversation_task(replacement, request)
             .await
             .unwrap()
     );
     assert!(
         !database
-            .project_claimed_conversation_projection_task(replacement, request)
+            .archive_claimed_conversation_task(replacement, request)
             .await
             .unwrap()
     );

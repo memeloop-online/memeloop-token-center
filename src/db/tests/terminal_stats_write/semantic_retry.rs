@@ -34,14 +34,14 @@ async fn pending(
     let terminal_owner = Uuid::now_v7();
     assert!(
         database
-            .claim_terminal_projection_tasks(terminal_owner, 32)
+            .claim_terminal_stats_write_tasks(terminal_owner, 32)
             .await
             .unwrap()
             .contains(&request_id)
     );
     assert!(
         database
-            .project_claimed_terminal_projection_task(terminal_owner, request_id)
+            .write_claimed_terminal_stats_task(terminal_owner, request_id)
             .await
             .unwrap()
     );
@@ -50,7 +50,7 @@ async fn pending(
     let owner = Uuid::now_v7();
     assert!(
         database
-            .claim_conversation_projection_tasks(owner, 32)
+            .claim_conversation_archive_tasks(owner, 32)
             .await
             .unwrap()
             .iter()
@@ -98,14 +98,14 @@ async fn complete(
     let before = projected_event_ids(database, request_id).await;
     assert!(
         database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );
     let after = assert_semantic_event_increment(database, request_id, &before).await;
     assert!(
         !database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -172,7 +172,7 @@ async fn retry_contract(database_url: &str) {
         .unwrap();
     assert!(
         database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .is_err()
     );
@@ -182,7 +182,7 @@ async fn retry_contract(database_url: &str) {
     retained(&database, request_id, retry_expiry, &terminal_events).await;
     assert!(
         database
-            .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
+            .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
             .await
             .unwrap()
             .is_empty()
@@ -192,7 +192,7 @@ async fn retry_contract(database_url: &str) {
     let next_owner = Uuid::now_v7();
     assert!(
         database
-            .claim_conversation_projection_tasks(next_owner, 32)
+            .claim_conversation_archive_tasks(next_owner, 32)
             .await
             .unwrap()
             .iter()
@@ -226,7 +226,7 @@ async fn retry_contract(database_url: &str) {
         .execute(&blockers).await.unwrap();
     assert!(
         !database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -235,7 +235,7 @@ async fn retry_contract(database_url: &str) {
         .execute(&blockers).await.unwrap();
     assert!(
         !database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -245,7 +245,7 @@ async fn retry_contract(database_url: &str) {
     let replacement_owner = Uuid::now_v7();
     assert!(
         database
-            .claim_conversation_projection_tasks(replacement_owner, 32)
+            .claim_conversation_archive_tasks(replacement_owner, 32)
             .await
             .unwrap()
             .iter()
@@ -253,7 +253,7 @@ async fn retry_contract(database_url: &str) {
     );
     assert!(
         !database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -284,7 +284,7 @@ async fn retry_contract(database_url: &str) {
         sqlx::raw_sql(trigger).execute(&blockers).await.unwrap();
         assert!(
             database
-                .project_claimed_conversation_projection_task(owner, request_id)
+                .archive_claimed_conversation_task(owner, request_id)
                 .await
                 .is_err(),
             "{name}"
@@ -292,7 +292,7 @@ async fn retry_contract(database_url: &str) {
         retained(&database, request_id, original_expiry, &terminal_events).await;
         assert!(
             database
-                .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
+                .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
                 .await
                 .unwrap()
                 .is_empty(),
@@ -312,7 +312,7 @@ async fn retry_contract(database_url: &str) {
         .execute(&blockers).await.unwrap();
     assert!(
         database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .is_err()
     );
@@ -326,7 +326,7 @@ async fn retry_contract(database_url: &str) {
     let next_owner = Uuid::now_v7();
     assert!(
         database
-            .claim_conversation_projection_tasks(next_owner, 32)
+            .claim_conversation_archive_tasks(next_owner, 32)
             .await
             .unwrap()
             .iter()
@@ -340,7 +340,7 @@ async fn retry_contract(database_url: &str) {
         .execute(&blockers).await.unwrap();
     assert!(
         database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .is_err()
     );
@@ -363,7 +363,7 @@ async fn retry_contract(database_url: &str) {
     let next_owner = Uuid::now_v7();
     assert!(
         database
-            .claim_conversation_projection_tasks(next_owner, 32)
+            .claim_conversation_archive_tasks(next_owner, 32)
             .await
             .unwrap()
             .iter()
@@ -377,14 +377,14 @@ async fn retry_contract(database_url: &str) {
         .execute(&blockers).await.unwrap();
     assert!(
         database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .is_err()
     );
     retained(&database, request_id, original_expiry, &terminal_events).await;
     assert!(
         database
-            .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
+            .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
             .await
             .unwrap()
             .is_empty()
@@ -415,7 +415,7 @@ async fn retry_contract(database_url: &str) {
     let projecting = database.clone();
     let operation = tokio::spawn(async move {
         projecting
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
     });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -427,7 +427,7 @@ async fn retry_contract(database_url: &str) {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "projection did not enter content lock"
+            "stats_write did not enter content lock"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -437,7 +437,7 @@ async fn retry_contract(database_url: &str) {
     retained(&database, request_id, original_expiry, &terminal_events).await;
     assert!(
         database
-            .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
+            .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
             .await
             .unwrap()
             .is_empty()
@@ -449,7 +449,7 @@ async fn retry_contract(database_url: &str) {
 
 #[tokio::test]
 #[ignore = "requires the configured CI PostgreSQL service"]
-async fn postgres_semantic_projection_retries_only_confirmed_statement_rollback() {
+async fn postgres_semantic_archive_retries_only_confirmed_statement_rollback() {
     let database_url = std::env::var("MTC_TEST_POSTGRES_URL")
         .expect("PostgreSQL contract requires MTC_TEST_POSTGRES_URL");
     let admin = sqlx::PgPool::connect(&database_url).await.unwrap();

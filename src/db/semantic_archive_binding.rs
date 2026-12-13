@@ -126,7 +126,7 @@ impl Database {
     }
 
     #[cfg(test)]
-    pub(crate) async fn wait_raw_projection_gate_for_test(request: Uuid) {
+    pub(crate) async fn wait_raw_archive_gate_for_test(request: Uuid) {
         let gate = COVERAGE_READ_GATES
             .lock()
             .unwrap()
@@ -809,7 +809,7 @@ impl Database {
         };
         Ok(manifest.request_id == ack.history.request_id
             && manifest.revision == pin.binding.publication.revision
-            && manifest.projection_version == pin.binding.publication.projection_version
+            && manifest.archive_format_version == pin.binding.publication.archive_format_version
             && manifest
                 .semantic_head
                 .is_some_and(|head| head.node_hash == pin.binding.leaf)
@@ -974,7 +974,7 @@ impl Database {
         Ok(true)
     }
 
-    /// Resume retirement independently from projection and finance. The
+    /// Resume retirement independently from archive and finance. The
     /// outbox marker is cleared only after every exact root is a verified
     /// reference-free marker; failures and commit-unknown retain retry duty.
     pub(crate) async fn recover_semantic_raw_retirement(&self) -> Result<(), AppError> {

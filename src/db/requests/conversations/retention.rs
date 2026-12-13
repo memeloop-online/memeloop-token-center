@@ -26,7 +26,7 @@ impl Database {
         limit: i64,
         scan: &mut Scan,
     ) -> Result<u64, AppError> {
-        let cutoff = unix_millis().saturating_sub(CONVERSATION_PROJECTION_RETENTION_MS);
+        let cutoff = unix_millis().saturating_sub(CONVERSATION_ARCHIVE_RETENTION_MS);
         self.delete_retired_outbox_page(limit, cutoff, scan).await
     }
 
@@ -65,7 +65,7 @@ impl Database {
         let mut unavailable = 0_u64;
         while visited < limit && std::time::Instant::now() < deadline {
             let (after_time, after_id) = scan.0.clone().unwrap_or((i64::MIN, String::new()));
-            // Never materialize snapshot TOAST in the page query.
+            // Never read snapshot TOAST in the page query.
             let rows = sqlx::query("SELECT request_id,tenant_id,key_id,projected_at FROM conversation_projection_outbox WHERE projected_at<$1 AND (projected_at>$2 OR (projected_at=$2 AND request_id>$3)) AND (projected_at<$4 OR (projected_at=$4 AND request_id<=$5)) ORDER BY projected_at,request_id LIMIT $6")
                 .bind(cutoff).bind(after_time).bind(after_id).bind(upper_time).bind(&upper_id).bind(PAGE.min(limit-visited)).fetch_all(&self.pool).await?;
             if rows.is_empty() {
@@ -188,7 +188,7 @@ impl Database {
                 }
                 // The existing outbox row is the publisher/claim fence. Its
                 // generation is revalidated under the same row lock used by
-                // projection. A later enqueue creates its own pending snapshot
+                // archive. A later enqueue creates its own pending snapshot
                 // and lease through the original INSERT, never an old ACK.
                 let mut tx = self.begin_write_transaction().await?;
                 let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {

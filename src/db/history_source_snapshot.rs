@@ -180,7 +180,7 @@ impl HistorySourceSnapshot {
         Ok(())
     }
     /// Bounded SQL-only source envelopes under one RR snapshot. No archive GET
-    /// or CH operation belongs here. Materialization uses the ordinary async
+    /// or CH operation belongs here. Storage uses the ordinary async
     /// delivery path only after this page's SQL reads have finished.
     pub(crate) async fn next_envelopes(
         &mut self,
@@ -310,7 +310,7 @@ impl HistorySourceSnapshot {
         Ok(None)
     }
 
-    /// One bounded SQL page followed by ordinary archive materialization and
+    /// One bounded SQL page followed by ordinary archive storage and
     /// target readback. Neither object access nor CH HTTP holds the short
     /// capture barrier. Ambiguous failures keep this exact pending page.
     pub(crate) async fn verify_next_page(
@@ -338,7 +338,7 @@ impl HistorySourceSnapshot {
             let row = match authority {
                 BaselineAuthority::Captured(envelope) => {
                     database
-                        .history_materialize_envelope_with_batch(
+                        .history_build_envelope_with_batch(
                             envelope,
                             identity.clone(),
                             *revision,

@@ -416,21 +416,21 @@ async fn concurrent_budget_reservations_and_settlement_replays_are_exact() {
 }
 
 #[tokio::test]
-async fn metered_usage_projection_is_exactly_once_and_skips_prepaid_hot_rows() {
+async fn metered_usage_write_is_exactly_once_and_skips_prepaid_hot_rows() {
     let directory = tempfile::tempdir().unwrap();
     let database_url = format!(
         "sqlite://{}?mode=rwc",
-        directory.path().join("metered-projection.db").display()
+        directory.path().join("metered-stats_write.db").display()
     );
     let database = Database::connect(&database_url).await.unwrap();
     database.migrate().await.unwrap();
-    let pepper = b"a metered projection test pepper longer than thirty-two bytes";
+    let pepper = b"a metered stats_write test pepper longer than thirty-two bytes";
     let issued = database
         .create_key(
             CreateKeyInput {
-                tenant_external_id: "metered-projection".to_owned(),
+                tenant_external_id: "metered-stats_write".to_owned(),
                 principal_external_id: "member".to_owned(),
-                alias: "metered-projection".to_owned(),
+                alias: "metered-stats_write".to_owned(),
                 currency: "USD".to_owned(),
                 policy: KeyPolicy {
                     enforcement_mode: EnforcementMode::MeteredUnlimited,
@@ -451,13 +451,13 @@ async fn metered_usage_projection_is_exactly_once_and_skips_prepaid_hot_rows() {
         .grant(
             issued.account_id,
             Decimal::ONE,
-            "metered-projection-grant",
-            "metered-projection-grant",
+            "metered-stats_write-grant",
+            "metered-stats_write-grant",
         )
         .await
         .unwrap();
     let price = database
-        .upsert_model_price("metered-projection", "USD", Decimal::ONE, Decimal::ONE)
+        .upsert_model_price("metered-stats_write", "USD", Decimal::ONE, Decimal::ONE)
         .await
         .unwrap();
     let request_id = Uuid::now_v7();
@@ -469,8 +469,8 @@ async fn metered_usage_projection_is_exactly_once_and_skips_prepaid_hot_rows() {
             input_token_ceiling: 1,
             output_token_ceiling: 1,
             protocol: "openai",
-            model: "metered-projection",
-            request_object: "gap://metered-projection/request",
+            model: "metered-stats_write",
+            request_object: "gap://metered-stats_write/request",
             upstream_account_id: None,
             model_route_id: None,
         })
@@ -478,7 +478,7 @@ async fn metered_usage_projection_is_exactly_once_and_skips_prepaid_hot_rows() {
         .unwrap();
     let request_json = serde_json::json!({"input": [{"role": "user", "content": "metered"}]});
     let hints = ConversationHints {
-        session_id: Some("metered-projection-session".to_owned()),
+        session_id: Some("metered-stats_write-session".to_owned()),
         session_name: Some("Projected session".to_owned()),
         agent_id: Some("codex-worker".to_owned()),
         task_kind: Some("background".to_owned()),
@@ -504,7 +504,7 @@ async fn metered_usage_projection_is_exactly_once_and_skips_prepaid_hot_rows() {
                 ..TokenUsage::default()
             },
             error_code: None,
-            response_object: "gap://metered-projection/response",
+            response_object: "gap://metered-stats_write/response",
             routing_session_id: None,
             routing_terminal_observed_at: None,
             conversation: Some(ProxyConversationInput {
@@ -520,29 +520,29 @@ async fn metered_usage_projection_is_exactly_once_and_skips_prepaid_hot_rows() {
     let reversal = database
         .reverse_grant(
             issued.account_id,
-            "metered-projection-grant",
-            "metered-projection-reversal",
-            "metered-projection-reversal-before-worker",
+            "metered-stats_write-grant",
+            "metered-stats_write-reversal",
+            "metered-stats_write-reversal-before-worker",
         )
         .await
         .unwrap_err();
     assert!(matches!(reversal, AppError::BadRequest(_)));
     assert!(
         database
-            .request_events_after("metered-projection", 0, None, 500)
+            .request_events_after("metered-stats_write", 0, None, 500)
             .await
             .unwrap()
             .iter()
             .all(|event| event.event_kind != "projected"),
-        "the session change event must not be visible before projection commits"
+        "the session change event must not be visible before stats_write commits"
     );
 
     // Project conversation first to force the cross-queue order in which the
-    // session projector has already materialized this fact before the metered
+    // session projector has already stored this fact before the metered
     // statistics projector acknowledges its own task.
     let conversation_projector = Uuid::now_v7();
     let conversation_tasks = database
-        .claim_conversation_projection_tasks(conversation_projector, 32)
+        .claim_conversation_archive_tasks(conversation_projector, 32)
         .await
         .unwrap();
     assert_eq!(conversation_tasks.len(), 1);
@@ -556,19 +556,19 @@ async fn metered_usage_projection_is_exactly_once_and_skips_prepaid_hot_rows() {
     );
     assert!(
         database
-            .project_claimed_conversation_projection_task(conversation_projector, request_id)
+            .archive_claimed_conversation_task(conversation_projector, request_id)
             .await
             .unwrap()
     );
     assert!(
         !database
-            .project_claimed_conversation_projection_task(conversation_projector, request_id)
+            .archive_claimed_conversation_task(conversation_projector, request_id)
             .await
             .unwrap(),
         "an acknowledged task must not project or publish twice"
     );
     let events = database
-        .request_events_after("metered-projection", 0, None, 500)
+        .request_events_after("metered-stats_write", 0, None, 500)
         .await
         .unwrap();
     let projected = events
@@ -604,13 +604,13 @@ async fn metered_usage_projection_is_exactly_once_and_skips_prepaid_hot_rows() {
     .unwrap();
     let projector = Uuid::now_v7();
     let tasks = database
-        .claim_metered_usage_projection_tasks(projector, 32)
+        .claim_metered_usage_write_tasks(projector, 32)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].reservation_id, reservation.id);
     let overflow = database
-        .project_claimed_metered_usage_projection_task(projector, reservation.id)
+        .apply_claimed_metered_usage_task(projector, reservation.id)
         .await
         .unwrap_err();
     assert!(matches!(overflow, AppError::Conflict(_)));
@@ -634,25 +634,25 @@ async fn metered_usage_projection_is_exactly_once_and_skips_prepaid_hot_rows() {
         .unwrap();
     assert!(
         database
-            .project_claimed_metered_usage_projection_task(projector, reservation.id)
+            .apply_claimed_metered_usage_task(projector, reservation.id)
             .await
             .unwrap()
     );
     assert!(
         !database
-            .project_claimed_metered_usage_projection_task(projector, reservation.id)
+            .apply_claimed_metered_usage_task(projector, reservation.id)
             .await
             .unwrap()
     );
     assert!(
         database
-            .claim_metered_usage_projection_tasks(Uuid::now_v7(), 32)
+            .claim_metered_usage_write_tasks(Uuid::now_v7(), 32)
             .await
             .unwrap()
             .is_empty()
     );
 
-    let projection: (i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+    let stats_write: (i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT
             (SELECT COUNT(*) FROM metered_usage_projection_outbox WHERE reservation_id = $1 AND projected_at IS NOT NULL),
             (SELECT COALESCE(SUM(requests), 0) FROM usage_daily_aggregates WHERE key_id = $2),
@@ -676,7 +676,7 @@ async fn metered_usage_projection_is_exactly_once_and_skips_prepaid_hot_rows() {
     .fetch_one(&database.pool)
     .await
     .unwrap();
-    assert_eq!(projection, (1, 1, 1, 1, 1, 1, 0, 2, 2_000_000));
+    assert_eq!(stats_write, (1, 1, 1, 1, 1, 1, 0, 2, 2_000_000));
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! Projection of an immutable, credential-free observation into one authorized
+//! Mapping an immutable, credential-free observation into one authorized
 //! group. Missing evidence does not grant authority or change native health.
 use super::*;
 use crate::{
@@ -70,7 +70,7 @@ mod tests {
     use crate::upstream_quota::observations::RoutingQuotaWindow;
 
     #[test]
-    fn bucket_projection_deduplicates_routes_and_never_reuses_stale_or_outside_evidence() {
+    fn bucket_summary_deduplicates_routes_and_never_reuses_stale_or_outside_evidence() {
         let account = Uuid::from_u128(1);
         let candidate = |route| AuthorizedUpstreamCandidate {
             route_id: Uuid::from_u128(route),

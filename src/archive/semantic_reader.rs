@@ -1,4 +1,4 @@
-//! Bounded typed projection of the existing verified canonical atom stream.
+//! Bounded typed selection result of the existing verified canonical atom stream.
 use super::{ArchiveDownload, conversation_stream::Chunks};
 use crate::error::AppError;
 use bytes::Bytes;
@@ -59,7 +59,7 @@ pub(crate) struct Preview {
     pub text: String,
     pub complete: bool,
 }
-pub(crate) struct Projection {
+pub(crate) struct SelectedContent {
     pub role: Option<String>,
     pub parts: Vec<Part>,
     pub more: bool,
@@ -72,7 +72,7 @@ pub(crate) struct Projection {
 pub(crate) async fn project(
     download: ArchiveDownload,
     selection: Selection,
-) -> Result<Projection, AppError> {
+) -> Result<SelectedContent, AppError> {
     let (sender, receiver) = tokio::sync::mpsc::channel(2);
     let parsed = tokio::task::spawn_blocking(move || {
         scanner::scan(
@@ -100,12 +100,12 @@ pub(crate) async fn project(
     }
     .await;
     drop(sender);
-    let projection = parsed
+    let selection_result = parsed
         .await
         .map_err(|_| AppError::storage("semantic_atom_parse_failed"))?
         .map_err(|_| AppError::storage("semantic_atom_invalid"))?;
     pumped?;
-    Ok(projection)
+    Ok(selection_result)
 }
 
 #[cfg(test)]
@@ -163,9 +163,9 @@ pub(crate) fn content_stream(
             Err(_) => Err(std::io::Error::other("semantic parser failed")),
         };
         match pumped.and(result) {
-            Ok(projection)
+            Ok(selection_result)
                 if expected_index.is_none_or(|expected| {
-                    projection
+                    selection_result
                         .parts
                         .first()
                         .is_some_and(|part| part.part_index == expected)
@@ -173,10 +173,10 @@ pub(crate) fn content_stream(
             {
                 // Only this terminal frame follows verified source EOF. All
                 // preceding frames explicitly remain incomplete.
-                let end_offset = projection.stream_end.unwrap_or(offset);
+                let end_offset = selection_result.stream_end.unwrap_or(offset);
                 let _ = output
                     .send(Ok(ContentPiece {
-                        text: projection.text,
+                        text: selection_result.text,
                         offset: end_offset,
                         complete: true,
                     }))

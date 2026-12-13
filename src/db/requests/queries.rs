@@ -499,7 +499,7 @@ impl Database {
         Ok(self.fetch_request_list(query).await?.into_iter().next())
     }
 
-    /// Capture the canonical SQL projection on the caller's commit connection.
+    /// Capture the canonical SQL archive fields on the caller's commit connection.
     /// Object-store enrichment and dynamic observations run after durable capture.
     pub(crate) async fn history_original_view_in_transaction(
         transaction: &mut Transaction<'_, Any>,
@@ -1037,7 +1037,7 @@ fn build_request_list_query_for_history(
     let mut query = PortableRequestListQuery::new(
         "SELECT id, created_at, completed_at, operational_completed_at, operational_stage, financial_state, source_completed_at, protocol, model, upstream_model, upstream_account_id, route_id, status_code, generation_status, duration_ms, first_output_ms, generation_duration_ms, usage_basis, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, billed_units, billing_unit, cost_micros, currency, billable, error_code, terminal_cause_code, in_flight_stage, supplier_error_inline_json, native_terminal, archive_state, archive_reason, session_id, session_association, compaction, session_name, task_kind, agent_id, semantics_source, captured_hints_json, tenant_external_id, credential_key_id, key_alias, principal_external_id FROM (SELECT * FROM (SELECT r.id, r.created_at, r.completed_at, op.completed_at AS operational_completed_at, op.stage AS operational_stage, CASE WHEN financial.state = 'applied' THEN 'applied' WHEN financial.unknown_reason IS NOT NULL THEN 'unknown' WHEN financial.state = 'pending' THEN 'pending' ELSE NULL END AS financial_state, CAST(NULL AS BIGINT) AS source_completed_at, r.protocol, r.model, r.upstream_model, __REQUEST_UPSTREAM_ACCOUNT_ID__ AS upstream_account_id, (CASE WHEN op.request_id IS NOT NULL THEN op.model_route_id ELSE r.model_route_id END) AS route_id, __REQUEST_STATUS_CODE__ AS status_code, CAST(NULL AS TEXT) AS generation_status, __REQUEST_DURATION_MS__ AS duration_ms, __REQUEST_FIRST_OUTPUT_MS__ AS first_output_ms, __REQUEST_GENERATION_DURATION_MS__ AS generation_duration_ms, r.usage_basis, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.input_tokens END AS input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cached_input_tokens END AS cached_input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cache_write_tokens END AS cache_write_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.output_tokens END AS output_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.billed_units END AS billed_units, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.billing_unit, '') END AS billing_unit, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cost_micros END AS cost_micros, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.currency, '') END AS currency, CAST(1 AS BIGINT) AS billable, __REQUEST_ERROR_CODE__ AS error_code, __REQUEST_TERMINAL_CAUSE_CODE__ AS terminal_cause_code, r.in_flight_stage, __REQUEST_SUPPLIER_ERROR_INLINE_JSON__ AS supplier_error_inline_json, CAST(1 AS BIGINT) AS native_terminal, __REQUEST_ARCHIVE_STATE__ AS archive_state, CASE WHEN request_spool.state IN ('capturing', 'pending', 'uploading') OR spool.state IN ('capturing', 'pending', 'uploading') OR (r.completed_at IS NULL AND op.request_id IS NULL) THEN NULL WHEN request_spool.state = 'gap' THEN COALESCE(request_spool.gap_reason, request_spool.last_error_code, 'archive_object_unavailable') WHEN spool.state = 'gap' THEN COALESCE(spool.last_error_code, 'archive_object_unavailable') WHEN r.request_object LIKE 'gap://%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) IS NULL OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'gap://%' THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, r.conversation_cluster_id AS session_id, CASE WHEN r.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, __REQUEST_CAPTURED_HINTS_JSON__ AS captured_hints_json",
     );
-    push_identity_projection(&mut query, scope, "r");
+    push_identity_update(&mut query, scope, "r");
     query.push(" FROM (SELECT r.* FROM request_records r LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id");
     push_identity_filter_joins(&mut query, "r", filter);
     query.push(" WHERE 1 = 1");
@@ -1057,7 +1057,7 @@ fn build_request_list_query_for_history(
 
     if generation_branch_can_match(filter) {
         query.push(" UNION ALL SELECT * FROM (SELECT g.id, g.created_at, g.completed_at, CAST(NULL AS BIGINT) AS operational_completed_at, CAST(NULL AS TEXT) AS operational_stage, CAST(NULL AS TEXT) AS financial_state, CAST(NULL AS BIGINT) AS source_completed_at, 'generation' AS protocol, g.public_model AS model, g.upstream_model, g.upstream_account_id, g.model_route_id AS route_id, CAST(NULL AS BIGINT) AS status_code, g.status AS generation_status, CASE WHEN g.completed_at IS NULL THEN NULL ELSE g.completed_at - g.created_at END AS duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, CAST(NULL AS BIGINT) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, CAST(NULL AS BIGINT) AS output_tokens, facts.billed_units, NULLIF(facts.billing_unit, '') AS billing_unit, facts.cost_micros, NULLIF(facts.currency, '') AS currency, CAST(1 AS BIGINT) AS billable, g.error_code, CAST(NULL AS TEXT) AS terminal_cause_code, CAST(NULL AS TEXT) AS in_flight_stage, CAST(NULL AS TEXT) AS supplier_error_inline_json, CAST(0 AS BIGINT) AS native_terminal, CASE WHEN g.status IN ('preparing', 'queued') THEN 'pending' WHEN g.status IN ('submitting', 'running', 'cancelling') THEN 'uploading' WHEN g.request_object LIKE 'gap://%' OR (g.status = 'succeeded' AND g.result_json IS NULL) THEN 'gap' ELSE 'bound' END AS archive_state, CASE WHEN g.request_object LIKE 'gap://%' OR (g.status = 'succeeded' AND g.result_json IS NULL) THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, CAST(NULL AS TEXT) AS session_id, CAST(NULL AS TEXT) AS session_association, CAST(NULL AS BIGINT) AS compaction, CAST(NULL AS TEXT) AS session_name, CAST(NULL AS TEXT) AS task_kind, CAST(NULL AS TEXT) AS agent_id, CAST(NULL AS TEXT) AS semantics_source, CAST(NULL AS TEXT) AS captured_hints_json");
-        push_identity_projection(&mut query, scope, "g");
+        push_identity_update(&mut query, scope, "g");
         query.push(" FROM (SELECT g.* FROM generation_jobs g LEFT JOIN generation_stats_facts facts ON facts.job_id = g.id AND facts.tenant_id = g.tenant_id AND facts.key_id = g.key_id");
         push_identity_filter_joins(&mut query, "g", filter);
         query.push(" WHERE 1 = 1");
@@ -1074,7 +1074,7 @@ fn build_request_list_query_for_history(
 
     if archive_branch_can_match(filter) {
         query.push(" UNION ALL SELECT * FROM (SELECT u.archive_request_id AS id, u.source_started_at AS created_at, CAST(NULL AS BIGINT) AS completed_at, CAST(NULL AS BIGINT) AS operational_completed_at, CAST(NULL AS TEXT) AS operational_stage, CAST(NULL AS TEXT) AS financial_state, u.source_completed_at, u.protocol, u.model, CAST(NULL AS TEXT) AS upstream_model, CAST(NULL AS TEXT) AS upstream_account_id, CAST(NULL AS TEXT) AS route_id, u.status_code, CAST(NULL AS TEXT) AS generation_status, u.duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, NULLIF(u.input_tokens, 0) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, NULLIF(u.output_tokens, 0) AS output_tokens, CAST(NULL AS BIGINT) AS billed_units, CAST(NULL AS TEXT) AS billing_unit, CAST(NULL AS BIGINT) AS cost_micros, CAST(NULL AS TEXT) AS currency, CAST(0 AS BIGINT) AS billable, u.error_code, CAST(NULL AS TEXT) AS terminal_cause_code, CAST(NULL AS TEXT) AS in_flight_stage, CAST(NULL AS TEXT) AS supplier_error_inline_json, CAST(0 AS BIGINT) AS native_terminal, CASE WHEN u.request_object IS NULL OR u.request_object LIKE 'gap://%' OR u.response_object IS NULL OR u.response_object LIKE 'gap://%' THEN 'gap' ELSE 'bound' END AS archive_state, CASE WHEN u.request_object IS NULL OR u.request_object LIKE 'gap://%' OR u.response_object IS NULL OR u.response_object LIKE 'gap://%' THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, u.conversation_cluster_id AS session_id, CASE WHEN u.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, CAST(NULL AS TEXT) AS captured_hints_json");
-        push_identity_projection(&mut query, scope, "u");
+        push_identity_update(&mut query, scope, "u");
         query.push(" FROM (SELECT u.* FROM session_archive_unlinked_requests u");
         push_identity_filter_joins(&mut query, "u", filter);
         query.push(" WHERE 1 = 1");
@@ -1125,7 +1125,7 @@ fn push_history_identity(
     }
 }
 
-fn push_identity_projection(
+fn push_identity_update(
     query: &mut PortableRequestListQuery,
     scope: RequestListScope<'_>,
     source_alias: &str,
@@ -1789,7 +1789,7 @@ fn request_views(rows: Vec<AnyRow>) -> Result<Vec<RequestView>, AppError> {
         .collect()
 }
 
-pub(crate) fn request_detail_accounting_projection(
+pub(crate) fn request_detail_accounting_fields(
     billable: bool,
     completed_at: Option<i64>,
     token_values: [i64; 4],
@@ -1847,7 +1847,7 @@ fn request_view_from_row(row: &AnyRow) -> Result<RequestView, AppError> {
     let generation_status: Option<String> = row.try_get("generation_status")?;
     let persisted_status_code: Option<i64> = row.try_get("status_code")?;
     let error_code: Option<String> = row.try_get("error_code")?;
-    let (lifecycle_state, status_code) = request_lifecycle_projection(
+    let (lifecycle_state, status_code) = request_lifecycle_fields(
         generation_status.as_deref(),
         persisted_status_code,
         error_code.as_deref(),
@@ -2000,7 +2000,7 @@ pub(crate) fn request_usage_basis_from_row(
         .transpose()
 }
 
-fn request_lifecycle_projection(
+fn request_lifecycle_fields(
     generation_status: Option<&str>,
     status_code: Option<i64>,
     error_code: Option<&str>,
@@ -2015,7 +2015,7 @@ fn request_lifecycle_projection(
             "succeeded" => (RequestLifecycleState::Succeeded, Some(200)),
             "failed" => (RequestLifecycleState::Failed, Some(502)),
             "cancelled" => (RequestLifecycleState::Cancelled, Some(499)),
-            _ => return Err(AppError::internal("queries_request_lifecycle_projection_1")),
+            _ => return Err(AppError::internal("queries_request_lifecycle_fields_1")),
         });
     }
     Ok(match status_code {
@@ -2170,7 +2170,7 @@ fn request_event_views(rows: Vec<AnyRow>) -> Result<Vec<RequestEventView>, AppEr
             let generation_status: Option<String> = row.try_get("generation_status")?;
             let persisted_status_code: Option<i64> = row.try_get("current_status_code")?;
             let error_code: Option<String> = row.try_get("current_error_code")?;
-            let (lifecycle_state, status_code) = request_lifecycle_projection(
+            let (lifecycle_state, status_code) = request_lifecycle_fields(
                 generation_status.as_deref(),
                 persisted_status_code,
                 error_code.as_deref(),
@@ -2293,7 +2293,7 @@ fn request_archive_refs_from_row(row: AnyRow) -> Result<RequestArchiveRefs, AppE
         .as_ref()
         .map(|terminal| terminal.completed_at)
         .or(view.completed_at);
-    let projection = |prefix: &str, locator: Option<&str>| -> Result<_, AppError> {
+    let archive_fields = |prefix: &str, locator: Option<&str>| -> Result<_, AppError> {
         let spool_state: Option<String> = row.try_get(format!("{prefix}_spool_state").as_str())?;
         if let Some(state) = spool_state {
             let state = request_archive_state(state)?;
@@ -2307,13 +2307,13 @@ fn request_archive_refs_from_row(row: AnyRow) -> Result<RequestArchiveRefs, AppE
         } else if locator.is_none() && completed_at.is_none() {
             Ok((RequestArchiveState::Capturing, None))
         } else {
-            Ok(locator_archive_projection(locator))
+            Ok(archive_state_from_locator(locator))
         }
     };
     let (request_archive_state, request_archive_reason) =
-        projection("request", Some(&request_object))?;
+        archive_fields("request", Some(&request_object))?;
     let (response_archive_state, response_archive_reason) =
-        projection("response", response_object.as_deref())?;
+        archive_fields("response", response_object.as_deref())?;
     view.archive_state = combined_archive_state(request_archive_state, response_archive_state);
     Ok(RequestArchiveRefs {
         semantic_archive: None,
@@ -2341,15 +2341,15 @@ fn session_archive_unlinked_refs_from_row(row: AnyRow) -> Result<RequestArchiveR
     let cache_write_tokens: Option<i64> = row.try_get("cache_write_tokens")?;
     let output_tokens: Option<i64> = row.try_get("output_tokens")?;
     let status_code: Option<i64> = row.try_get("status_code")?;
-    let (lifecycle_state, status_code) = request_lifecycle_projection(
+    let (lifecycle_state, status_code) = request_lifecycle_fields(
         None,
         status_code,
         row.try_get::<Option<String>, _>("error_code")?.as_deref(),
     )?;
     let (request_archive_state, request_archive_reason) =
-        locator_archive_projection(request_object.as_deref());
+        archive_state_from_locator(request_object.as_deref());
     let (response_archive_state, response_archive_reason) =
-        locator_archive_projection(response_object.as_deref());
+        archive_state_from_locator(response_object.as_deref());
     let archive_state = if request_archive_state == RequestArchiveState::Gap
         || response_archive_state == RequestArchiveState::Gap
     {
@@ -2433,7 +2433,7 @@ fn session_archive_unlinked_refs_from_row(row: AnyRow) -> Result<RequestArchiveR
     })
 }
 
-fn locator_archive_projection(location: Option<&str>) -> (RequestArchiveState, Option<String>) {
+fn archive_state_from_locator(location: Option<&str>) -> (RequestArchiveState, Option<String>) {
     if location.is_some_and(|location| {
         location.starts_with("metadata-only-json:")
             || location.starts_with("provider-reference-json:")
@@ -2472,7 +2472,7 @@ fn generation_archive_refs_from_row(row: AnyRow) -> Result<RequestArchiveRefs, A
         .map_or((None, false), |(value, metadata_only)| {
             (Some(value), metadata_only)
         });
-    let (lifecycle_state, status_code) = request_lifecycle_projection(Some(&status), None, None)?;
+    let (lifecycle_state, status_code) = request_lifecycle_fields(Some(&status), None, None)?;
     let billed_units: Option<i64> = row.try_get("facts_billed_units")?;
     let billing_unit: Option<String> = row.try_get("facts_billing_unit")?;
     let cost_micros: Option<i64> = row.try_get("facts_cost_micros")?;
@@ -2480,7 +2480,7 @@ fn generation_archive_refs_from_row(row: AnyRow) -> Result<RequestArchiveRefs, A
     let currency: Option<String> = row.try_get("facts_currency")?;
     let request_object: String = row.try_get("request_object")?;
     let (request_archive_state, request_archive_reason) =
-        locator_archive_projection(Some(&request_object));
+        archive_state_from_locator(Some(&request_object));
     let (response_archive_state, response_archive_reason) = match status.as_str() {
         "preparing" | "queued" => (RequestArchiveState::Pending, None),
         "submitting" | "running" | "cancelling" => (RequestArchiveState::Uploading, None),

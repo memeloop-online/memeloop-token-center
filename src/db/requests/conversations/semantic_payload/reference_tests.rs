@@ -14,9 +14,9 @@ async fn reference_contract(url: &str) {
     let (encoded, semantic_digest) = encode(request, &key, &body).unwrap();
     let hints = ConversationHints::default();
     let mut tx = database.begin_write_transaction().await.unwrap();
-    enqueue_conversation_projection_in_transaction(
+    enqueue_conversation_archive_in_transaction(
         &mut tx,
-        ConversationProjectionEnqueueInput {
+        ConversationArchiveEnqueueInput {
             request_id: request,
             key: &key,
             hints: &hints,
@@ -78,7 +78,7 @@ async fn reference_contract(url: &str) {
         .unwrap();
     tx.commit().await.unwrap();
     // Even a semantically equivalent replacement of the stored ref invalidates
-    // the exact source token read before entering the projection transaction.
+    // the exact source token read before entering the archive transaction.
     sqlx::query("UPDATE conversation_semantic_payloads SET request_json=$1 WHERE request_id=$2")
         .bind(format!(" {reference}"))
         .bind(request.to_string())

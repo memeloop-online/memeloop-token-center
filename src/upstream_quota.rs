@@ -1,4 +1,4 @@
-//! Supplier quota projection; mutations live in the explicit durable reset workflow.
+//! Supplier quota quota_window; mutations live in the explicit durable reset workflow.
 mod antigravity;
 mod cursor;
 mod kimi;

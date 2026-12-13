@@ -62,16 +62,16 @@ pub(crate) async fn project_account_usage_in_transaction(
             .await?;
     if account_lock.rows_affected() != 1 {
         return Err(AppError::Conflict(
-            "metered usage projection account no longer exists".into(),
+            "metered usage update account no longer exists".into(),
         ));
     }
     if actual_micros < 0 {
         return Err(AppError::Conflict(
-            "metered usage projection amount must be non-negative".into(),
+            "metered usage update amount must be non-negative".into(),
         ));
     }
     let maximum_existing_usage = i64::MAX.checked_sub(actual_micros).ok_or_else(|| {
-        AppError::Conflict("metered usage projection would overflow account lifetime usage".into())
+        AppError::Conflict("metered usage update would overflow account lifetime usage".into())
     })?;
     ensure_account_usage_state(transaction, account_id, now).await?;
     let updated = sqlx::query(
@@ -85,7 +85,7 @@ pub(crate) async fn project_account_usage_in_transaction(
     .await?;
     if updated.rows_affected() != 1 {
         return Err(AppError::Conflict(
-            "metered usage projection would overflow account lifetime usage".into(),
+            "metered usage update would overflow account lifetime usage".into(),
         ));
     }
     Ok(())

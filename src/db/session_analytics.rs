@@ -96,18 +96,18 @@ pub(super) const RECENT_SESSIONS_FIRST_PAGE_SQL: &str = r#"WITH completed_candid
             LIMIT $3
        ), projected_candidates AS MATERIALIZED (
            SELECT COALESCE(projected_key.tenant_id, cluster.tenant_id) AS tenant_id,
-                  projection.key_id,
-                  projection.cluster_id AS session_id,
-                  projection.updated_at AS last_activity_at
-             FROM conversation_key_clusters projection
-             LEFT JOIN key_records projected_key ON projected_key.id = projection.key_id
-             LEFT JOIN conversation_clusters cluster ON cluster.id = projection.cluster_id
+                  archive.key_id,
+                  archive.cluster_id AS session_id,
+                  archive.updated_at AS last_activity_at
+             FROM conversation_key_clusters archive
+             LEFT JOIN key_records projected_key ON projected_key.id = archive.key_id
+             LEFT JOIN conversation_clusters cluster ON cluster.id = archive.cluster_id
             WHERE COALESCE(projected_key.tenant_id, cluster.tenant_id) = $1
               AND (projected_key.id IS NULL OR cluster.id IS NULL
                    OR projected_key.tenant_id = cluster.tenant_id)
-              AND ($2 = '' OR projection.key_id = $2)
-            ORDER BY projection.updated_at DESC, projection.cluster_id DESC,
-                     projection.key_id DESC
+              AND ($2 = '' OR archive.key_id = $2)
+            ORDER BY archive.updated_at DESC, archive.cluster_id DESC,
+                     archive.key_id DESC
             LIMIT $3
        ), archived_candidates AS MATERIALIZED (
            SELECT tenant_id, key_id, session_id, last_activity_at
@@ -160,14 +160,14 @@ pub(super) const RECENT_SESSIONS_FIRST_PAGE_SQL: &str = r#"WITH completed_candid
                      COALESCE(request.conversation_cluster_id,
                          'unlinked:' || request.key_id)
        ), projected AS (
-           SELECT recent.tenant_id, projection.key_id,
-                  projection.cluster_id AS session_id,
-                  projection.updated_at AS last_activity_at,
-                  projection.request_count
+           SELECT recent.tenant_id, archive.key_id,
+                  archive.cluster_id AS session_id,
+                  archive.updated_at AS last_activity_at,
+                  archive.request_count
              FROM recent
-             JOIN conversation_key_clusters projection
-               ON projection.key_id = recent.key_id
-              AND projection.cluster_id = recent.session_id
+             JOIN conversation_key_clusters archive
+               ON archive.key_id = recent.key_id
+              AND archive.cluster_id = recent.session_id
        ), archived AS (
            SELECT archive.tenant_id, archive.key_id, archive.session_id,
                   archive.last_activity_at, archive.requests, archive.errors,
@@ -449,7 +449,7 @@ impl Database {
         // Durable session facts outlive a physically retired credential. Authorize
         // details from those tenant-scoped facts instead of the mutable key row.
         let owned = sqlx::query(
-            "SELECT 1 FROM (SELECT tenant_id FROM request_records WHERE key_id = $1 UNION ALL SELECT tenant_id FROM session_usage_totals WHERE key_id = $1 UNION ALL SELECT tenant_id FROM session_archive_totals WHERE key_id = $1 UNION ALL SELECT cluster.tenant_id FROM conversation_key_clusters projection JOIN conversation_clusters cluster ON cluster.id = projection.cluster_id WHERE projection.key_id = $1) retained WHERE tenant_id = $2 LIMIT 1",
+            "SELECT 1 FROM (SELECT tenant_id FROM request_records WHERE key_id = $1 UNION ALL SELECT tenant_id FROM session_usage_totals WHERE key_id = $1 UNION ALL SELECT tenant_id FROM session_archive_totals WHERE key_id = $1 UNION ALL SELECT cluster.tenant_id FROM conversation_key_clusters archive JOIN conversation_clusters cluster ON cluster.id = archive.cluster_id WHERE archive.key_id = $1) retained WHERE tenant_id = $2 LIMIT 1",
         )
             .bind(key_id.to_string())
             .bind(tenant_id.to_string())
@@ -599,19 +599,19 @@ impl Database {
                                  'unlinked:' || request.key_id)
                ), projected AS (
                    SELECT COALESCE(projected_key.tenant_id, cluster.tenant_id) AS tenant_id,
-                          projection.key_id,
-                          projection.cluster_id AS session_id,
-                          projection.updated_at AS last_activity_at,
-                          projection.request_count
-                     FROM conversation_key_clusters projection
+                          archive.key_id,
+                          archive.cluster_id AS session_id,
+                          archive.updated_at AS last_activity_at,
+                          archive.request_count
+                     FROM conversation_key_clusters archive
                      LEFT JOIN key_records projected_key
-                       ON projected_key.id = projection.key_id
+                       ON projected_key.id = archive.key_id
                      LEFT JOIN conversation_clusters cluster
-                       ON cluster.id = projection.cluster_id
+                       ON cluster.id = archive.cluster_id
                     WHERE COALESCE(projected_key.tenant_id, cluster.tenant_id) = $1
                       AND (projected_key.id IS NULL OR cluster.id IS NULL
                            OR projected_key.tenant_id = cluster.tenant_id)
-                      AND ($2 = '' OR projection.key_id = $2)
+                      AND ($2 = '' OR archive.key_id = $2)
                ), archived AS (
                    SELECT tenant_id, key_id, session_id, last_activity_at,
                           requests, errors, input_tokens, output_tokens,
@@ -945,18 +945,18 @@ impl Database {
                              COALESCE(request.conversation_cluster_id,
                                  'unlinked:' || request.key_id)
                ), projected AS (
-                   SELECT COALESCE(key_record.tenant_id, cluster.tenant_id) AS tenant_id, projection.key_id,
-                          projection.cluster_id AS session_id,
-                          projection.updated_at AS last_activity_at,
-                          projection.request_count
+                   SELECT COALESCE(key_record.tenant_id, cluster.tenant_id) AS tenant_id, archive.key_id,
+                          archive.cluster_id AS session_id,
+                          archive.updated_at AS last_activity_at,
+                          archive.request_count
                      FROM requested
-                     JOIN conversation_key_clusters projection
-                       ON projection.key_id = requested.key_id
-                      AND projection.cluster_id = requested.session_id
+                     JOIN conversation_key_clusters archive
+                       ON archive.key_id = requested.key_id
+                      AND archive.cluster_id = requested.session_id
                      JOIN conversation_clusters cluster
-                       ON cluster.id = projection.cluster_id
+                       ON cluster.id = archive.cluster_id
                      LEFT JOIN key_records key_record
-                       ON key_record.id = projection.key_id
+                       ON key_record.id = archive.key_id
                     WHERE COALESCE(key_record.tenant_id, cluster.tenant_id) = $1
                       AND (key_record.id IS NULL OR key_record.tenant_id = cluster.tenant_id)
                ), archived AS (
@@ -1309,7 +1309,7 @@ impl Database {
                 );
                 let completed_at = row.try_get("completed_at")?;
                 let (mut usage, billing, currency) =
-                    super::requests::request_detail_accounting_projection(
+                    super::requests::request_detail_accounting_fields(
                         billable,
                         completed_at,
                         [

@@ -3133,7 +3133,7 @@ async fn assert_exactly_once_side_effects_for(
     expected_route_id: Uuid,
 ) {
     drain_completed_response_archive(fixture).await;
-    let projection_owner = Uuid::now_v7();
+    let archive_owner = Uuid::now_v7();
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     // Wait for publication/claim visibility with the original discovery budget.
     // Once claimed, drive the real worker to completion outside that wait budget:
@@ -3146,7 +3146,7 @@ async fn assert_exactly_once_side_effects_for(
                 for pending_id in fixture
                     .state
                     .db
-                    .claim_terminal_projection_tasks(projection_owner, 32)
+                    .claim_terminal_stats_write_tasks(archive_owner, 32)
                     .await
                     .unwrap()
                 {
@@ -3154,7 +3154,7 @@ async fn assert_exactly_once_side_effects_for(
                         fixture
                             .state
                             .db
-                            .project_claimed_terminal_projection_task(projection_owner, pending_id)
+                            .write_claimed_terminal_stats_task(archive_owner, pending_id)
                             .await
                             .unwrap()
                     );
@@ -3162,7 +3162,7 @@ async fn assert_exactly_once_side_effects_for(
                         !fixture
                             .state
                             .db
-                            .project_claimed_terminal_projection_task(projection_owner, pending_id)
+                            .write_claimed_terminal_stats_task(archive_owner, pending_id)
                             .await
                             .unwrap()
                     );
@@ -3170,7 +3170,7 @@ async fn assert_exactly_once_side_effects_for(
                 let tasks = fixture
                     .state
                     .db
-                    .claim_conversation_projection_tasks(projection_owner, 32)
+                    .claim_conversation_archive_tasks(archive_owner, 32)
                     .await
                     .unwrap();
                 if !tasks.is_empty() {
@@ -3190,17 +3190,13 @@ async fn assert_exactly_once_side_effects_for(
             }
         })
         .await
-        .expect("conversation projection publication/claim");
+        .expect("conversation archive publication/claim");
         discovery_budget = discovery_budget.saturating_sub(started.elapsed());
         let Some(tasks) = tasks else { break };
         for task in tasks {
-            if !crate::worker::archive_session_body(
-                &fixture.state,
-                projection_owner,
-                task.request_id,
-            )
-            .await
-            .unwrap()
+            if !crate::worker::archive_session_body(&fixture.state, archive_owner, task.request_id)
+                .await
+                .unwrap()
             {
                 continue;
             }
@@ -3208,7 +3204,7 @@ async fn assert_exactly_once_side_effects_for(
                 !fixture
                     .state
                     .db
-                    .project_claimed_conversation_projection_task(projection_owner, task.request_id)
+                    .archive_claimed_conversation_task(archive_owner, task.request_id)
                     .await
                     .unwrap()
             );

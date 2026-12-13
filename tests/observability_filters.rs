@@ -43,11 +43,11 @@ async fn get_json(state: &AppState, path: &str, credential: &str) -> (StatusCode
 }
 
 #[tokio::test]
-async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor() {
+async fn request_list_preserves_source_truth_scope_and_cross_source_cursor() {
     let directory = tempfile::tempdir().unwrap();
     let database_url = format!(
         "sqlite://{}?mode=rwc",
-        directory.path().join("request-projection.db").display()
+        directory.path().join("request-write.db").display()
     );
     let mut config = Config::for_test(database_url.clone());
     config.key_pepper = String::from_utf8(PEPPER.to_vec()).unwrap();
@@ -68,18 +68,12 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
     };
     let issued = state
         .db
-        .create_key(
-            issue("projection-a", "Projection Member", "Projection Key"),
-            PEPPER,
-        )
+        .create_key(issue("write-a", "Archive Member", "Archive Key"), PEPPER)
         .await
         .unwrap();
     let foreign_issued = state
         .db
-        .create_key(
-            issue("projection-b", "Foreign Member", "Foreign Key"),
-            PEPPER,
-        )
+        .create_key(issue("write-b", "Foreign Member", "Foreign Key"), PEPPER)
         .await
         .unwrap();
     let key = state
@@ -103,7 +97,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
             key_id: key.key_id,
             tenant_id: key.tenant_id,
             protocol: "openai".into(),
-            model: "projection-text".into(),
+            model: "write-text".into(),
             request_object: "inline-json:{\"prompt\":\"bounded\"}".into(),
             reservation_id: text_reservation_id,
             upstream_account_id: Some(Uuid::now_v7()),
@@ -182,7 +176,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
     let generation_id = Uuid::now_v7();
     let generation_route_id = Uuid::now_v7();
     let generation_upstream_id = Uuid::now_v7();
-    sqlx::query("INSERT INTO generation_jobs (id, tenant_id, key_id, upstream_account_id, reservation_id, public_model, upstream_model, driver, status, request_object, error_code, estimated_units, billed_units, cost_micros, next_attempt_at, created_at, updated_at, completed_at, billing_unit_snapshot, micros_per_unit_snapshot, model_route_id) VALUES ($1, $2, $3, $4, $5, 'projection-image', 'projection-image-upstream', 'comfyui', 'cancelled', 'inline-json:{}', 'cancelled_by_user', 1, 0, 0, $6, $6, $6, $7, 'job', 1000000, $8)")
+    sqlx::query("INSERT INTO generation_jobs (id, tenant_id, key_id, upstream_account_id, reservation_id, public_model, upstream_model, driver, status, request_object, error_code, estimated_units, billed_units, cost_micros, next_attempt_at, created_at, updated_at, completed_at, billing_unit_snapshot, micros_per_unit_snapshot, model_route_id) VALUES ($1, $2, $3, $4, $5, 'write-image', 'write-image-upstream', 'comfyui', 'cancelled', 'inline-json:{}', 'cancelled_by_user', 1, 0, 0, $6, $6, $6, $7, 'job', 1000000, $8)")
         .bind(generation_id.to_string())
         .bind(key.tenant_id.to_string())
         .bind(key.key_id.to_string())
@@ -194,7 +188,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
         .execute(&inspection)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO generation_stats_facts (job_id, tenant_id, key_id, created_at, model, status_class, error_code, upstream_account_id, duration_ms, cost_micros, billed_units, modality, billing_unit, model_route_id, currency) VALUES ($1, $2, $3, $4, 'projection-image', 'failure', 'cancelled_by_user', $5, 5, 0, 0, 'image', 'job', $6, 'USD')")
+    sqlx::query("INSERT INTO generation_stats_facts (job_id, tenant_id, key_id, created_at, model, status_class, error_code, upstream_account_id, duration_ms, cost_micros, billed_units, modality, billing_unit, model_route_id, currency) VALUES ($1, $2, $3, $4, 'write-image', 'failure', 'cancelled_by_user', $5, 5, 0, 0, 'image', 'job', $6, 'USD')")
         .bind(generation_id.to_string())
         .bind(key.tenant_id.to_string())
         .bind(key.key_id.to_string())
@@ -204,7 +198,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
         .execute(&inspection)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO request_events (event_id, tenant_id, key_id, request_id, event_at, event_kind, protocol, model, status_code, duration_ms, input_tokens, output_tokens, cost_micros, error_code) VALUES ($1, $2, $3, $4, $5, 'finished', 'generation', 'projection-image', 499, 5, 0, 0, 0, 'cancelled_by_user')")
+    sqlx::query("INSERT INTO request_events (event_id, tenant_id, key_id, request_id, event_at, event_kind, protocol, model, status_code, duration_ms, input_tokens, output_tokens, cost_micros, error_code) VALUES ($1, $2, $3, $4, $5, 'finished', 'generation', 'write-image', 499, 5, 0, 0, 0, 'cancelled_by_user')")
         .bind(Uuid::now_v7().to_string())
         .bind(key.tenant_id.to_string())
         .bind(key.key_id.to_string())
@@ -216,7 +210,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
 
     let archive_id = Uuid::now_v7();
     let archive_completed_at = now - 15;
-    sqlx::query("INSERT INTO session_archive_correlations (tenant_id, source, external_request_id, disposition, key_id, principal_id, record_digest, proof_digest, identity_proof_kind, identity_proof_digest, source_model, source_started_at, correlated_at) VALUES ($1, 'fixture', $2, 'unlinked', $3, $4, $7, $8, 'credential', $9, 'projection-archive', $5, $6)")
+    sqlx::query("INSERT INTO session_archive_correlations (tenant_id, source, external_request_id, disposition, key_id, principal_id, record_digest, proof_digest, identity_proof_kind, identity_proof_digest, source_model, source_started_at, correlated_at) VALUES ($1, 'fixture', $2, 'unlinked', $3, $4, $7, $8, 'credential', $9, 'write-archive', $5, $6)")
         .bind(key.tenant_id.to_string())
         .bind(archive_id.to_string())
         .bind(key.key_id.to_string())
@@ -229,7 +223,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
         .execute(&inspection)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO session_archive_unlinked_requests (tenant_id, source, external_request_id, archive_request_id, key_id, principal_id, source_started_at, source_completed_at, protocol, model, status_code, duration_ms, input_tokens, output_tokens, request_object, response_object, imported_at, source_session_id) VALUES ($1, 'fixture', $2, $2, $3, $4, $5, $6, 'openai-responses', 'projection-archive', 200, 5, 0, 0, 'inline-json:{}', 'inline-json:{}', $7, 'fixture-session')")
+    sqlx::query("INSERT INTO session_archive_unlinked_requests (tenant_id, source, external_request_id, archive_request_id, key_id, principal_id, source_started_at, source_completed_at, protocol, model, status_code, duration_ms, input_tokens, output_tokens, request_object, response_object, imported_at, source_session_id) VALUES ($1, 'fixture', $2, $2, $3, $4, $5, $6, 'openai-responses', 'write-archive', 200, 5, 0, 0, 'inline-json:{}', 'inline-json:{}', $7, 'fixture-session')")
         .bind(key.tenant_id.to_string())
         .bind(archive_id.to_string())
         .bind(key.key_id.to_string())
@@ -251,7 +245,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
         .unwrap();
 
     // An imported response can imitate the native envelope but has no native
-    // provenance. Neither it nor generation history gets a supplier projection.
+    // provenance. Neither it nor generation history gets a supplier write.
     let imported_safe = format!(
         "inline-json:{}",
         json!({"error": {
@@ -325,11 +319,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
     assert_eq!(archived.status_code, Some(502));
     assert_eq!(archived.error_code.as_deref(), Some("rate_limited"));
     for rows in [
-        state
-            .db
-            .list_all_requests("projection-a", 10)
-            .await
-            .unwrap(),
+        state.db.list_all_requests("write-a", 10).await.unwrap(),
         state.db.list_global_requests(10).await.unwrap(),
     ] {
         let row = rows
@@ -353,7 +343,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
             .unwrap(),
         state
             .db
-            .request_archive_refs_for_tenant("projection-a", archive_id)
+            .request_archive_refs_for_tenant("write-a", archive_id)
             .await
             .unwrap(),
         state
@@ -382,7 +372,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
     // An imported orphan newer than the valid archive must not consume the
     // bounded page before identity enrichment. The model predicate must also
     // apply before LIMIT, even though newer native/generation rows exist.
-    sqlx::query("INSERT INTO session_archive_unlinked_requests (tenant_id, source, external_request_id, archive_request_id, key_id, principal_id, source_started_at, protocol, model, imported_at, source_session_id) VALUES ($1, 'fixture', $2, $2, $3, $4, $5, 'openai-responses', 'projection-archive', $5, 'orphan-session')")
+    sqlx::query("INSERT INTO session_archive_unlinked_requests (tenant_id, source, external_request_id, archive_request_id, key_id, principal_id, source_started_at, protocol, model, imported_at, source_session_id) VALUES ($1, 'fixture', $2, $2, $3, $4, $5, 'openai-responses', 'write-archive', $5, 'orphan-session')")
         .bind(key.tenant_id.to_string())
         .bind(Uuid::now_v7().to_string())
         .bind(Uuid::now_v7().to_string())
@@ -394,10 +384,10 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
     let bounded_archive = state
         .db
         .list_all_requests_filtered(
-            "projection-a",
+            "write-a",
             memeloop_token_center::db::RequestListFilter {
                 limit: 1,
-                model: Some("projection-archive".into()),
+                model: Some("write-archive".into()),
                 ..Default::default()
             },
         )
@@ -406,21 +396,17 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
     assert_eq!(bounded_archive.len(), 1);
     assert_eq!(bounded_archive[0].request_id, archive_id);
 
-    let operator_rows = state
-        .db
-        .list_all_requests("projection-a", 10)
-        .await
-        .unwrap();
+    let operator_rows = state.db.list_all_requests("write-a", 10).await.unwrap();
     assert_eq!(operator_rows.len(), 3);
     assert!(operator_rows.iter().all(|row| {
         row.credential_identity
             .as_ref()
-            .is_some_and(|identity| identity.tenant_external_id == "projection-a")
+            .is_some_and(|identity| identity.tenant_external_id == "write-a")
     }));
     let ordinary_route = state
         .db
         .list_all_requests_filtered(
-            "projection-a",
+            "write-a",
             memeloop_token_center::db::RequestListFilter {
                 limit: 10,
                 route_id: Some(generation_route_id),
@@ -434,7 +420,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
     let typed_route = state
         .db
         .list_all_requests_filtered(
-            "projection-a",
+            "write-a",
             memeloop_token_center::db::RequestListFilter {
                 limit: 10,
                 typed_ast: Some(TypedFilterAst {
@@ -455,7 +441,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
     assert_eq!(typed_route[0].request_id, generation_id);
     let events = state
         .db
-        .request_events_after("projection-a", 0, None, 100)
+        .request_events_after("write-a", 0, None, 100)
         .await
         .unwrap();
     let cancelled_event = events
@@ -482,9 +468,9 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
         .db
         .create_service_token(
             CreateServiceTokenInput {
-                name: "projection-a-reader".into(),
+                name: "write-a-reader".into(),
                 scopes: vec!["requests:read".into()],
-                tenant_external_id: Some("projection-a".into()),
+                tenant_external_id: Some("write-a".into()),
             },
             PEPPER,
         )
@@ -630,7 +616,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
     let unlinked = state
         .db
         .list_all_requests_filtered(
-            "projection-a",
+            "write-a",
             memeloop_token_center::db::RequestListFilter {
                 limit: 100,
                 key_id: Some(key.key_id),
@@ -692,7 +678,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
                 .unwrap(),
             state
                 .db
-                .list_all_requests_filtered("projection-a", filter.clone())
+                .list_all_requests_filtered("write-a", filter.clone())
                 .await
                 .unwrap(),
             state
@@ -741,7 +727,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
                 .unwrap(),
             state
                 .db
-                .request_archive_refs_for_tenant("projection-a", request)
+                .request_archive_refs_for_tenant("write-a", request)
                 .await
                 .unwrap(),
             state.db.request_archive_refs_global(request).await.unwrap(),
@@ -781,7 +767,7 @@ async fn request_projection_preserves_source_truth_scope_and_cross_source_cursor
         assert!(
             state
                 .db
-                .request_archive_refs_for_tenant("projection-b", request)
+                .request_archive_refs_for_tenant("write-b", request)
                 .await
                 .is_err()
         );

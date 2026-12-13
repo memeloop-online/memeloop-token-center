@@ -4,17 +4,17 @@ use bytes::Bytes;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use super::image_payload::{ImageParseError, ParsedSingleImage, SingleImageScan};
-use crate::plugin::image_wire::ImageProjection;
+use crate::plugin::image_wire::ImageFields;
 
 pub(super) fn parse(
     bytes: &Bytes,
-    projection: &ImageProjection,
+    field_map: &ImageFields,
 ) -> Result<ParsedSingleImage, ImageParseError> {
     let mut scan = SingleImageScan::default();
     let mut parser = serde_json::Deserializer::from_slice(bytes);
     Project {
-        path: &projection.path,
-        projection,
+        path: &field_map.path,
+        field_map,
         scan: &mut scan,
     }
     .deserialize(&mut parser)
@@ -25,7 +25,7 @@ pub(super) fn parse(
 
 struct Project<'a, 'de> {
     path: &'a [String],
-    projection: &'a ImageProjection,
+    field_map: &'a ImageFields,
     scan: &'a mut SingleImageScan<'de>,
 }
 
@@ -51,7 +51,7 @@ impl<'de> Visitor<'de> for Project<'_, 'de> {
         while items
             .next_element_seed(Project {
                 path: &self.path[1..],
-                projection: self.projection,
+                field_map: self.field_map,
                 scan: &mut *self.scan,
             })?
             .is_some()
@@ -70,18 +70,18 @@ impl<'de> Visitor<'de> for Project<'_, 'de> {
                     seen = true;
                     map.next_value_seed(Project {
                         path: remainder,
-                        projection: self.projection,
+                        field_map: self.field_map,
                         scan: &mut *self.scan,
                     })?;
                     continue;
                 }
-            } else if self.projection.image_fields.contains(&key) {
+            } else if self.field_map.image_fields.contains(&key) {
                 if seen {
                     return Err(de::Error::custom("duplicate image field"));
                 }
                 seen = true;
                 map.next_value_seed(InlineImage {
-                    projection: self.projection,
+                    field_map: self.field_map,
                     scan: &mut *self.scan,
                 })?;
                 continue;
@@ -96,7 +96,7 @@ impl<'de> Visitor<'de> for Project<'_, 'de> {
 }
 
 struct InlineImage<'a, 'de> {
-    projection: &'a ImageProjection,
+    field_map: &'a ImageFields,
     scan: &'a mut SingleImageScan<'de>,
 }
 
@@ -127,19 +127,18 @@ impl<'de> Visitor<'de> for InlineImage<'_, 'de> {
         let mut data = None;
         let mut mime: Option<&str> = None;
         while let Some(key) = map.next_key::<String>()? {
-            if self.projection.mime_fields.contains(&key) && mime.is_none() {
+            if self.field_map.mime_fields.contains(&key) && mime.is_none() {
                 mime = Some(map.next_value::<&str>()?);
-            } else if key == self.projection.data_field && data.is_none() {
+            } else if key == self.field_map.data_field && data.is_none() {
                 data = Some(map.next_value::<&str>()?);
-            } else if key == self.projection.data_field
-                || self.projection.mime_fields.contains(&key)
+            } else if key == self.field_map.data_field || self.field_map.mime_fields.contains(&key)
             {
                 return Err(de::Error::custom("duplicate image data or MIME type"));
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
         }
-        if !mime.is_some_and(|mime| self.projection.mime_types.iter().any(|kind| kind == mime)) {
+        if !mime.is_some_and(|mime| self.field_map.mime_types.iter().any(|kind| kind == mime)) {
             return Err(de::Error::custom("unsupported image MIME type"));
         }
         self.scan
@@ -154,8 +153,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn projection_borrows_a_single_inline_image_across_array_and_aliases() {
-        let projection = serde_json::from_value(json!({
+    fn parser_borrows_a_single_inline_image_across_array_and_aliases() {
+        let field_map = serde_json::from_value(json!({
             "path": ["items", "*", "parts", "*"],
             "image_fields": ["picture", "image"],
             "mime_fields": ["mediaType", "mime"],
@@ -164,7 +163,7 @@ mod tests {
         }))
         .unwrap();
         let bytes = Bytes::from_static(br#"{"items":[{"parts":[{"ignored":"text"},{"picture":{"mime":"image/png","bytes":"aW1hZ2U="}}]}]}"#);
-        let parsed = parse(&bytes, &projection).unwrap();
+        let parsed = parse(&bytes, &field_map).unwrap();
         assert_eq!(&bytes[parsed.image_range], b"aW1hZ2U=");
 
         for bytes in [
@@ -172,7 +171,7 @@ mod tests {
             br#"{"items":[{"parts":[{"picture":{"mime":"image/png","bytes":"aW1hZ2U=","bytes":"aW1hZ2U="}}]}]}"#.as_slice(),
             br#"{"items":[{"parts":[{"picture":{"mime":"image/svg+xml","bytes":"aW1hZ2U="}}]}]}"#.as_slice(),
         ] {
-            assert!(parse(&Bytes::copy_from_slice(bytes), &projection).is_err());
+            assert!(parse(&Bytes::copy_from_slice(bytes), &field_map).is_err());
         }
     }
 }

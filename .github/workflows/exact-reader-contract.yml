@@ -156,8 +156,8 @@ jobs:
           test -n "$MTC_TEST_POSTGRES_URL"
           cargo test --locked --lib --no-run
           for selector in \
-            db::requests::operational_terminal::tests::lifecycle_events::sqlite_lifecycle_events_do_not_wait_for_archive_or_financial_projection \
-            db::requests::operational_terminal::tests::lifecycle_events::postgres_lifecycle_events_do_not_wait_for_archive_or_financial_projection \
+            db::requests::operational_terminal::tests::lifecycle_events::sqlite_lifecycle_events_do_not_wait_for_archive_or_financial_write \
+            db::requests::operational_terminal::tests::lifecycle_events::postgres_lifecycle_events_do_not_wait_for_archive_or_financial_write \
             db::requests::conversations::archive_readiness_tests::sqlite_admission_event_precedes_queued_archive_and_preserves_raw_body \
             db::requests::conversations::archive_readiness_tests::postgres_admission_event_precedes_queued_archive_and_preserves_raw_body
           do
@@ -275,11 +275,11 @@ jobs:
           set -o pipefail
           cargo test --locked --lib --no-run
           for selector in \
-            supplier_error::tests::shared_projection_preserves_explanation_and_removes_credentials \
+            supplier_error::tests::shared_redaction_preserves_explanation_and_removes_credentials \
             supplier_error::tests::credential_echoes_include_authorization_payload_and_decoded_password \
-            supplier_error::tests::credential_projection_handles_url_and_known_secret_echoes \
+            supplier_error::tests::credential_filter_handles_url_and_known_secret_echoes \
             supplier_error::tests::record_details_above_old_inline_limit_preserve_unknown_fields \
-            supplier_error::tests::known_and_unknown_details_survive_http_stream_and_record_projection \
+            supplier_error::tests::known_and_unknown_details_survive_http_stream_and_record_formatting \
             api::proxy::tests::codex_streaming_output_then_failure_keeps_unobserved_usage_out_of_actual_cost \
             error::tests::object_storage_classification_preserves_only_typed_safe_facts \
             error::tests::dependency_errors_do_not_retain_secret_bearing_driver_messages \
@@ -289,7 +289,7 @@ jobs:
             response_archive_spool::tests::empty_shared_carrier_publishes_the_exact_empty_original \
             response_archive_spool::tests::original_stream_capture_uses_selected_backend_without_legacy_body_copy \
             api::proxy::tests::persistence_isolation::pending_response_archive_begin_does_not_hold_first_byte_or_eof \
-            api::proxy::tests::sse_delivery::large_source_backed_conversation_stream_releases_raw_bytes_before_terminal_projection
+            api::proxy::tests::sse_delivery::large_source_backed_conversation_stream_releases_raw_bytes_before_terminal_stats_write
           do
             echo "Contract: $selector"
             timeout 180s cargo test --locked --lib "$selector" -- --exact 2>&1 | tee /tmp/response-carrier-contract.log
@@ -483,7 +483,7 @@ jobs:
           run_exact db::requests::conversations::archive_readiness_tests::sqlite_declared_identity_is_readable_while_body_is_pending
           run_exact db::requests::conversations::archive_readiness_tests::postgres_declared_identity_is_readable_while_body_is_pending
           run_exact api::proxy::persistence::tests::buffered_archive_waits_off_frontend_and_retries_without_losing_original_bytes
-          run_exact api::proxy::routing::component_workspace_tests::component_materialization_retains_only_the_dispatched_prepared_body
+          run_exact api::proxy::routing::component_workspace_tests::component_body_preparation_retains_only_the_dispatched_prepared_body
           cargo test --locked --all-features --test request_history_cli -- --nocapture 2>&1 | tee /tmp/history-cli.log
           grep -F '1 passed; 0 failed' /tmp/history-cli.log
           cargo test --locked --all-features --lib db::request_history::tests::request_history_real_services_acceptance_start_nowait_rolls_back_partial_locks -- --ignored --exact --nocapture 2>&1 | tee /tmp/history-pg.log
@@ -659,7 +659,7 @@ jobs:
         run: |
           set -o pipefail
           git rev-parse HEAD
-          cargo test --locked --all-features --lib db::tests::terminal_projection::postgres_terminal_writer_does_not_capture_sibling_events -- --ignored --exact --nocapture 2>&1 | tee /tmp/history-writer.log
+          cargo test --locked --all-features --lib db::tests::terminal_stats_write::postgres_terminal_writer_does_not_capture_sibling_events -- --ignored --exact --nocapture 2>&1 | tee /tmp/history-writer.log
           grep -F '1 passed; 0 failed' /tmp/history-writer.log
 
   history-capture-981-contract:
@@ -869,7 +869,7 @@ jobs:
           set -o pipefail
           for selector in \
             gateway_body::request_spool::tests::pressure_spills_to_typed_objects_without_touching_the_body_directory \
-            gateway_body::request_spool::tests::prepaid_projection_reads_without_acquiring_a_second_body_lease \
+            gateway_body::request_spool::tests::prepaid_decode_reads_without_acquiring_a_second_body_lease \
             gateway_body::normalized_encoding::cancellation_contracts::pending_write_and_finish_cancel_and_return_actual_upload_envelope \
             gateway_body::carrier::tests::published_handoff_preserves_old_readers_and_releases_only_real_ram_owners \
             gateway_body::request_spool::archive_source_tests::archive_source_survives_request_drop_without_pinning_upload_bytes_on_database \

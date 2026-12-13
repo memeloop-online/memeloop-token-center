@@ -15,7 +15,7 @@ async fn fixture(database: &Database, tenant: &str, start_day: i64) -> (Uuid, Uu
                 initial_balance: Decimal::TEN,
                 idempotency_key: None,
             },
-            b"pricing projection fixture pepper sufficiently long",
+            b"pricing stats_write fixture pepper sufficiently long",
         )
         .await
         .unwrap();
@@ -185,7 +185,7 @@ async fn parity(database: &Database) {
             .len(),
         100
     );
-    // CI-only EXPLAIN for the actual projection SQL. The fixtures contain no
+    // CI-only EXPLAIN for the actual stats write SQL. The fixtures contain no
     // secret/user input; every value below remains a driver-bound parameter.
     let prefix = match database.backend {
         DatabaseBackend::PostgreSql => "EXPLAIN ",
@@ -284,7 +284,7 @@ async fn hot_path_parity(database: &Database) {
 
     if matches!(database.backend, DatabaseBackend::Sqlite) {
         // The core history tables have no key/principal foreign keys. The
-        // authoritative statistics and specialized pricing projection must
+        // authoritative statistics and specialized pricing stats write must
         // both retain their durable facts after a product identity is removed.
         let principal_id: String =
             sqlx::query_scalar("SELECT principal_id FROM key_records WHERE id = $1")
@@ -326,7 +326,7 @@ async fn assert_global_unfiltered_parity(database: &Database, filter: StatsFilte
 }
 
 #[tokio::test]
-async fn sqlite_pricing_model_projection_matches_existing_statistics() {
+async fn sqlite_pricing_model_summary_matches_existing_statistics() {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::connect(&format!(
         "sqlite://{}?mode=rwc",
@@ -340,7 +340,7 @@ async fn sqlite_pricing_model_projection_matches_existing_statistics() {
 }
 
 #[tokio::test]
-async fn postgres_pricing_model_projection_matches_existing_statistics() {
+async fn postgres_pricing_model_summary_matches_existing_statistics() {
     let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
@@ -351,12 +351,12 @@ async fn postgres_pricing_model_projection_matches_existing_statistics() {
 }
 
 #[test]
-fn pricing_query_has_only_model_projection_and_disjoint_indexable_edges() {
+fn pricing_query_has_only_model_summary_and_disjoint_indexable_edges() {
     let query = pricing_stats_sql(None, &StatsFilter::default());
     assert!(!query.contains("GROUPING SETS"));
     assert!(!query.contains("filtered_activity AS MATERIALIZED"));
     assert!(!query.contains("DENSE_RANK"));
-    // The global projection reads immutable facts directly so removing a
+    // The global stats write reads immutable facts directly so removing a
     // credential identity neither hides history nor adds a directory join.
     assert!(!query.contains("pricing_visible_keys"));
     assert_eq!(query.matches("FROM key_records").count(), 0);

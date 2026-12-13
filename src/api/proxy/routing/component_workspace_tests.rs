@@ -2,7 +2,7 @@ use super::*;
 use crate::gateway_body::memory::ProxyMemoryBudget;
 
 #[tokio::test]
-async fn component_materialization_retains_only_the_dispatched_prepared_body() {
+async fn component_body_preparation_retains_only_the_dispatched_prepared_body() {
     let (mut state, directory) = crate::api::tests::test_state().await;
     let root = directory.path().join("component-plugins");
     let package = root.join("example-provider");
@@ -65,7 +65,7 @@ async fn component_materialization_retains_only_the_dispatched_prepared_body() {
     assert!(source_length > original_body_length);
     let (planned_input_bound, _, _) =
         candidate_reservation_bounds(&planned, original_body_length, 1).unwrap();
-    let prepared = materialize_proxy_route(&state, planned).await.unwrap();
+    let prepared = load_proxy_route(&state, planned).await.unwrap();
     assert!(
         prepared.forwarded_body.is_empty(),
         "component dispatch must not retain a second, unused serialization of its input"

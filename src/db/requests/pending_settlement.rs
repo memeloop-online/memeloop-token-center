@@ -208,7 +208,7 @@ impl Database {
         if marked.rows_affected() != 1 {
             return Err(conflict());
         }
-        super::terminal_projection::enqueue_unknown_terminal_projection_in_transaction(
+        super::terminal_stats_write::enqueue_unknown_terminal_stats_write_in_transaction(
             &mut transaction,
             &claim.request_id.to_string(),
         )

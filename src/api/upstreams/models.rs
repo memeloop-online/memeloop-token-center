@@ -787,7 +787,7 @@ async fn discover_models(
             None
         };
     let credential = selected_credential.as_ref().unwrap_or(credential);
-    // Cursor's transport and public field projection stay in the host. Never
+    // Cursor's transport and public field fields stay in the host. Never
     // enter the compatibility catalog for a native account.
     if account.driver == crate::cursor_native::DRIVER {
         let binding = state
@@ -1684,7 +1684,7 @@ mod tests {
     #[cfg(feature = "experimental-plugin-revisions")]
     #[tokio::test]
     #[ignore = "requires the external Cursor component built by the example repository"]
-    async fn cursor_catalog_external_component_projection() {
+    async fn cursor_catalog_external_component_fields() {
         use crate::plugin::{
             application::{ApplicationPlugins, PreinstalledInventory, PublishApplicationPlugin},
             lifecycle::{PluginGrant, manifest_digest},

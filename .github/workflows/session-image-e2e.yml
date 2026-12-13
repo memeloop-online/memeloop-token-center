@@ -78,7 +78,7 @@ jobs:
           exit 1
       - name: Verify semantic pages, media and tenant isolation
         run: node tests/ops/session-image-e2e/verify.ts
-      - name: Safe projection diagnostics
+      - name: Safe archive diagnostics
         if: failure()
         run: |
           if test -s /tmp/session-e2e-request-id; then

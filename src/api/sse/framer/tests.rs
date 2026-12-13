@@ -40,7 +40,7 @@ fn accepts_cr_lf_and_crlf_and_never_flushes_eof_data() {
 }
 
 #[test]
-fn rejects_large_small_event_batches_before_materializing_them() {
+fn rejects_large_small_event_batches_before_buffering_them() {
     let event = b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-small\"}}\n\n";
     let chunk = event.repeat(MAX_SSE_FRAMES_PER_NETWORK_CHUNK + 1);
     assert!(chunk.len() < MAX_SSE_FRAMED_BYTES_PER_NETWORK_CHUNK);

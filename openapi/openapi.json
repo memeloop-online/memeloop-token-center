@@ -7602,8 +7602,8 @@
           "Model routes"
         ],
         "operationId": "listModelPickerOptions",
-        "summary": "Search the authoritative read-only operator model picker projection",
-        "description": "Returns one logical route or public-model selection per item and aggregates\nevery matching configured upstream into `sources`. Only public provider\ndrivers are included. The projection reads persisted configuration, catalog,\nand passive breaker evidence in one bounded projection database statement\nafter service authentication; it never\nprobes an upstream, synchronizes a catalog, decrypts credentials, or performs\nprovider network I/O. Cursors are bound to the tenant, selection kind, search\ntext, candidate filters, and current public provider catalog.\n",
+        "summary": "Search the authoritative read-only operator model picker",
+        "description": "Returns one logical route or public-model selection per item and aggregates\nevery matching configured upstream into `sources`. Only public provider\ndrivers are included. The query reads persisted configuration, catalog,\nand passive breaker evidence in one bounded database statement\nafter service authentication; it never\nprobes an upstream, synchronizes a catalog, decrypts credentials, or performs\nprovider network I/O. Cursors are bound to the tenant, selection kind, search\ntext, candidate filters, and current public provider catalog.\n",
         "security": [
           {
             "serviceBearer": []
@@ -8819,7 +8819,7 @@
         ],
         "operationId": "importNativeCursorOAuthSource",
         "summary": "Import a source-bound native Cursor OAuth account",
-        "description": "Global operator-only auth projection; no provider calls. The source document's\naccessToken JWT subject and expiry are source-declared, not signature-verified\nby this endpoint. Only accessToken and refreshToken are projected; legacy file\nlayout and unrelated settings do not alter the native account identity.\nA same-document replay returns the current account and generation without\nrestoring old tokens. Changed documents require exact account/document/generation\nCAS and cannot replace a generation owned by a refresh lease. Existing name,\nstatus, config and omitted proxy are preserved. An expired imported token stays\nexpired until the native managed refresh lifecycle succeeds; no grants are added.\n",
+        "description": "Global operator-only authentication summary; no provider calls. The source document's\naccessToken JWT subject and expiry are source-declared, not signature-verified\nby this endpoint. Only accessToken and refreshToken are projected; legacy file\nlayout and unrelated settings do not alter the native account identity.\nA same-document replay returns the current account and generation without\nrestoring old tokens. Changed documents require exact account/document/generation\nCAS and cannot replace a generation owned by a refresh lease. Existing name,\nstatus, config and omitted proxy are preserved. An expired imported token stays\nexpired until the native managed refresh lifecycle succeeds; no grants are added.\n",
         "security": [
           {
             "serviceBearer": []
@@ -14012,7 +14012,7 @@
         ],
         "operationId": "getOperatorUsageAnalysis",
         "summary": "Analyze bounded tenant or global usage from hourly or daily rollups",
-        "description": "Reads compact terminal request and generation rollups with exact boundary facts.\nThe full and output_rate projections also read retained terminal records for exact\nprovider-reported, successful, non-compaction output rates.\n`auto` selects hourly buckets through 31 days and daily buckets for\nlonger ranges. Omitted bounds default to the last 24 hours (`auto`/`hour`) or seven\ndays (`day`). The inclusive interval may not exceed 93 days, and explicit hourly\nintervals may not exceed 31 days. Bucket starts and heatmap coordinates are UTC.\nCosts are returned as a currency-keyed array and are never added across currencies.\nDuration P95 values are bounded-histogram approximations capped at 60000 ms.\nExplicit projections retain the same response envelope. Unselected arrays are empty\nand unselected summary metrics are zero placeholders, not usage totals.\noverview returns summary, time_series, and generation breakdowns; trends returns\nsummary and time_series; dimensions returns by_model, by_key, by_upstream,\nby_protocol, by_status, and errors plus summary and time_series.\nsessions returns by_session; heatmap returns heatmap. These projections omit output_rate.\noutput_rate runs only the exact output-rate query and returns summary.output_rate\nand time_series entries containing bucket_start and output_rate; other metrics are\nzero placeholders. Merge rates by bucket_start, treating absent buckets as zero samples.\n",
+        "description": "Reads compact terminal request and generation rollups with exact boundary facts.\nThe full and output_rate sections also read retained terminal records for exact\nprovider-reported, successful, non-compaction output rates.\n`auto` selects hourly buckets through 31 days and daily buckets for\nlonger ranges. Omitted bounds default to the last 24 hours (`auto`/`hour`) or seven\ndays (`day`). The inclusive interval may not exceed 93 days, and explicit hourly\nintervals may not exceed 31 days. Bucket starts and heatmap coordinates are UTC.\nCosts are returned as a currency-keyed array and are never added across currencies.\nDuration P95 values are bounded-histogram approximations capped at 60000 ms.\nExplicit sections retain the same response envelope. Unselected arrays are empty\nand unselected summary metrics are zero placeholders, not usage totals.\noverview returns summary, time_series, and generation breakdowns; trends returns\nsummary and time_series; dimensions returns by_model, by_key, by_upstream,\nby_protocol, by_status, and errors plus summary and time_series.\nsessions returns by_session; heatmap returns heatmap. These sections omit output_rate.\noutput_rate runs only the exact output-rate query and returns summary.output_rate\nand time_series entries containing bucket_start and output_rate; other metrics are\nzero placeholders. Merge rates by bucket_start, treating absent buckets as zero samples.\n",
         "security": [
           {
             "serviceBearer": []
@@ -14130,7 +14130,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Currency-safe terminal usage projections and UTC time buckets.",
+            "description": "Currency-safe terminal usage totals and UTC time buckets.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14157,8 +14157,8 @@
           "Operator traffic"
         ],
         "operationId": "getOperatorUsageAnalysisTrends",
-        "summary": "Read the bounded summary and time-series usage projection",
-        "description": "Uses the same tenant scope, filters, inclusive range, bucket selection, and metric\naggregation as the complete usage-analysis resource. The response is restricted to\nsummary and time-series data. The default full projection preserves exact output rates\nand executes two business statements. Explicit projection=trends executes one rollup\nstatement and omits output_rate. Neither loads dimensions, sessions, generation\nbreakdowns, or the heatmap.\n",
+        "summary": "Read the bounded summary and time-series usage report",
+        "description": "Uses the same tenant scope, filters, inclusive range, bucket selection, and metric\naggregation as the complete usage-analysis resource. The response is restricted to\nsummary and time-series data. The default full report preserves exact output rates\nand executes two business statements. Explicit projection=trends executes one rollup\nstatement and omits output_rate. Neither loads dimensions, sessions, generation\nbreakdowns, or the heatmap.\n",
         "security": [
           {
             "serviceBearer": []
@@ -17017,7 +17017,7 @@
         ],
         "operationId": "getUpstreamQuotaWindows",
         "summary": "Read persisted quota window names for configuration",
-        "description": "Reads account window metadata from the authorized tenant in one database query. Historical window names remain available for configuration. Routing freshness is evaluated separately by the routing projection.",
+        "description": "Reads account window metadata from the authorized tenant in one database query. Historical window names remain available for configuration. Routing freshness is evaluated separately by the routing policy.",
         "security": [
           {
             "serviceBearer": []
@@ -19929,7 +19929,7 @@
             "properties": {
               "status": {
                 "const": "success",
-                "description": "A quota snapshot projection was produced; inspect its status and error_code for supplier-read failures."
+                "description": "A quota snapshot was produced; inspect its status and error_code for supplier-read failures."
               },
               "upstream_account_id": {
                 "type": "string",
@@ -19951,7 +19951,7 @@
             "properties": {
               "status": {
                 "const": "error",
-                "description": "The account could not produce a scoped quota projection."
+                "description": "The account could not produce a scoped quota summary."
               },
               "upstream_account_id": {
                 "type": "string",
@@ -24406,7 +24406,7 @@
               },
               "operator_ui": {
                 "type": "array",
-                "description": "Operator tabs and cards rendered by a core projection or a signed module from the active installed plugin snapshot.",
+                "description": "Operator tabs and cards rendered by a core renderer or a signed module from the active installed plugin snapshot.",
                 "items": {
                   "$ref": "#/components/schemas/PluginOperatorUiContribution"
                 }
@@ -24522,7 +24522,7 @@
               "typed_data_v1",
               "component_v1"
             ],
-            "description": "Selects a core projection or a component from a signed runtime module."
+            "description": "Selects a core renderer or a component from a signed runtime module."
           },
           "module_entry": {
             "type": [
@@ -28384,7 +28384,7 @@
         ],
         "properties": {
           "operational_terminal": {
-            "description": "Independently persisted execution completion on request list/detail projections. Null or absent means no such observation is available, not proof that execution is still running. Event and historical projections may omit this field. This observation does not settle usage, release a financial hold, or authorize journal deletion.",
+            "description": "Independently persisted execution completion on request list and detail responses. Null or absent means no such observation is available, not proof that execution is still running. Event and historical responses may omit this field. This observation does not settle usage, release a financial hold, or authorize journal deletion.",
             "oneOf": [
               {
                 "$ref": "#/components/schemas/RequestOperationalTerminal"
@@ -28626,7 +28626,7 @@
             "$ref": "#/components/schemas/RequestArchiveState"
           },
           "credential_identity": {
-            "description": "Operator-scoped stable credential identity; null in self-service projections.",
+            "description": "Operator-scoped stable credential identity; null in self-service responses.",
             "oneOf": [
               {
                 "$ref": "#/components/schemas/RequestCredentialIdentity"
@@ -28637,7 +28637,7 @@
             ]
           },
           "session_context": {
-            "description": "Persisted logical-session projection for request records. `confirmed`\nidentifies the internal session accepted by durable relationship evidence;\n`unlinked` explicitly records the absence of such an association. Candidate\nedges never appear as confirmed, and generation jobs return null.\n",
+            "description": "Persisted logical-session link for request records. `confirmed`\nidentifies the internal session accepted by durable relationship evidence;\n`unlinked` explicitly records the absence of such an association. Candidate\nedges never appear as confirmed, and generation jobs return null.\n",
             "oneOf": [
               {
                 "$ref": "#/components/schemas/RequestSessionContext"
@@ -28915,7 +28915,7 @@
         "properties": {
           "billable": {
             "type": "boolean",
-            "description": "False for archive-only projections, which never enter MTC billing aggregates."
+            "description": "False for archive-only records, which never enter MTC billing aggregates."
           },
           "cost": {
             "oneOf": [
@@ -30073,7 +30073,7 @@
             "format": "int64"
           },
           "total_cost": {
-            "description": "Single-currency compatibility value; null when the projection spans currencies.",
+            "description": "Single-currency compatibility value; null when the report spans currencies.",
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Money"

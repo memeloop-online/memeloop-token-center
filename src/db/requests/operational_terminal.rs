@@ -227,7 +227,7 @@ impl Database {
             {
                 return Err(conflict());
             }
-            super::terminal_projection::enqueue_unknown_terminal_projection_in_transaction(
+            super::terminal_stats_write::enqueue_unknown_terminal_stats_write_in_transaction(
                 &mut tx, &claim.request_id.to_string(),
             ).await?;
         } else {
@@ -272,10 +272,10 @@ impl Database {
             .execute(&mut *tx)
             .await?;
             // Publish the execution receipt atomically, independently of archive
-            // permits and financial projection. Legacy storage requires numeric
+            // permits and financial fields. Legacy storage requires numeric
             // placeholders; the shared read model emits unknown usage until the
             // authoritative financial source is complete.
-        super::terminal_projection::enqueue_unknown_terminal_projection_in_transaction(
+        super::terminal_stats_write::enqueue_unknown_terminal_stats_write_in_transaction(
             &mut tx,
             &claim.request_id.to_string(),
         )

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState, api, archive_reaper::ArchiveReaper, archive_staging::ArchiveStagingLeaseOwner,
-    error::AppError, generation, metrics::BackgroundProjectionKind,
+    error::AppError, generation, metrics::BackgroundWriteKind,
 };
 
 #[cfg(test)]
@@ -24,17 +24,17 @@ mod oauth_role_tests;
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const ORPHANED_RESERVATION_REAPER_INTERVAL: Duration = Duration::from_secs(5 * 60);
-// 已投影的会话 outbox 行回收节奏。表里存的是可达数 MB 的请求/语义快照，
+// 已归档的会话 outbox 行回收节奏。表里存的是可达数 MB 的请求/语义快照，
 // 必须在后台持续回收，否则会把存储 IO 拖垮。
-const PROJECTION_OUTBOX_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const ARCHIVE_QUEUE_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const GENERATION_INTERVAL: Duration = Duration::from_millis(500);
-pub(crate) const PROJECTION_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const WRITE_INTERVAL: Duration = Duration::from_secs(1);
 const OAUTH_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const CODEX_MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PLUGIN_SERVICE_DATA_INTERVAL: Duration = Duration::from_secs(5);
 const OAUTH_REFRESH_AHEAD_MILLIS: i64 = 5 * 60 * 1_000;
 const CODEX_MODEL_CATALOG_RETRY_MILLIS: i64 = 60 * 60 * 1_000;
-const PROJECTION_BATCH_LIMIT: i64 = 32;
+const WRITE_BATCH_LIMIT: i64 = 32;
 
 async fn compact_conversation_receipts(state: AppState, mut shutdown: watch::Receiver<bool>) {
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
@@ -327,7 +327,7 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
     let service_data_blocking = blocking_tasks.clone();
     let background_action_blocking = blocking_tasks.clone();
     let worker_id = format!("worker-{}", Uuid::now_v7());
-    let projection_owner = Uuid::now_v7();
+    let metered_owner = Uuid::now_v7();
     let reaper_owner = ArchiveStagingLeaseOwner::new(format!("archive-reaper-{}", Uuid::now_v7()))
         .expect("reaper owner is canonical safe ASCII");
     let reaper = ArchiveReaper::new(state.db.clone(), state.archive.clone(), reaper_owner);
@@ -480,8 +480,8 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
     let expired_proxy_owner_scan = Mutex::new(crate::db::ExpiredProxyOwnerScan::default());
     let conversation_retention_scan = Mutex::new((None, None));
     periodic!(
-        "projection_outbox_cleanup",
-        PROJECTION_OUTBOX_CLEANUP_INTERVAL,
+        "archive_queue_cleanup",
+        ARCHIVE_QUEUE_CLEANUP_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
             let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             let mut deleted_total = 0_u64;
@@ -585,10 +585,10 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         }
     );
     periodic!(
-        "terminal_projection",
-        PROJECTION_INTERVAL,
+        "terminal_stats_write",
+        WRITE_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
-            process_terminal_projection_batch(state, Uuid::now_v7()).await;
+            process_terminal_stats_write_batch(state, Uuid::now_v7()).await;
             if let Err(error) = state.db.publish_pending_proxy_started_events().await {
                 tracing::warn!(%error, "worker failed to publish pending request starts");
             }
@@ -596,54 +596,50 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
     );
     let terminal_recovery_cursor = Mutex::new(None::<String>);
     periodic!(
-        "terminal_projection_recovery",
-        PROJECTION_INTERVAL,
+        "terminal_stats_write_recovery",
+        WRITE_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
             let after = terminal_recovery_cursor.lock().unwrap().clone();
             match state
                 .db
-                .recover_unknown_terminal_projections(after.as_deref())
+                .recover_unknown_terminal_stats_writes(after.as_deref())
                 .await
             {
                 Ok(next) => *terminal_recovery_cursor.lock().unwrap() = next,
                 Err(error) => {
-                    tracing::error!(%error, "worker failed to recover unknown terminal projections");
+                    tracing::error!(%error, "worker failed to recover unknown terminal statistics write");
                 }
             }
         }
     );
     periodic!(
-        "metered_projection",
-        PROJECTION_INTERVAL,
+        "metered_usage_write",
+        WRITE_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
-            process_metered_usage_projection_batch(state, projection_owner).await;
+            process_metered_usage_write_batch(state, metered_owner).await;
         }
     );
-    let identity_projection_cursor = Mutex::new((None::<String>, None::<String>));
+    let identity_update_cursor = Mutex::new((None::<String>, None::<String>));
     periodic!(
         "conversation_identity",
-        PROJECTION_INTERVAL,
+        WRITE_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
-            project_conversation_identity_page(
-                state,
-                &identity_projection_cursor,
-                PROJECTION_BATCH_LIMIT,
-            )
-            .await;
+            update_conversation_identity_page(state, &identity_update_cursor, WRITE_BATCH_LIMIT)
+                .await;
         }
     );
     // Recovery obligations have independent serial lanes: historical object IO
     // must not prevent already eligible body tasks from being claimed.
     periodic!(
         "session_body_rebuild_recovery",
-        PROJECTION_INTERVAL,
+        WRITE_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
             process_session_body_rebuild_recovery(state).await;
         }
     );
     periodic!(
         "semantic_coverage_recovery",
-        PROJECTION_INTERVAL,
+        WRITE_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
             let started = std::time::Instant::now();
             tracing::debug!(stage = "coverage_start", "conversation recovery stage");
@@ -661,10 +657,10 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         }
     );
     periodic!(
-        "conversation_projection",
-        PROJECTION_INTERVAL,
+        "conversation_archive",
+        WRITE_INTERVAL,
         async |state: &AppState, shutdown: &watch::Receiver<bool>| {
-            run_conversation_projection(state, shutdown.clone()).await;
+            run_conversation_archive(state, shutdown.clone()).await;
         }
     );
     periodic!(
@@ -681,7 +677,7 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         Duration::from_secs(1),
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
             if let Err(error) = crate::session_response_worker::process_one(state).await {
-                tracing::error!(%error, "worker failed to update session response reading projection");
+                tracing::error!(%error, "worker failed to update session response index");
             }
         }
     );
@@ -1219,13 +1215,13 @@ async fn supervise_roles_with_early_oauth_shutdown(
 const CONVERSATION_PROJECTOR_BATCH: i64 = 4;
 const CONVERSATION_PROJECTOR_PARALLELISM: i64 = 2;
 
-async fn project_conversation_identity_page(
+async fn update_conversation_identity_page(
     state: &AppState,
     cursor: &Mutex<(Option<String>, Option<String>)>,
     limit: i64,
 ) {
     let (live_after, history_before) = cursor.lock().unwrap().clone();
-    tracing::debug!(target: "mtc_identity_projection", stage = "tick_start",
+    tracing::debug!(target: "mtc_identity_update", stage = "tick_start",
                 ?live_after, ?history_before, "conversation identity progress");
     match state
         .db
@@ -1238,11 +1234,11 @@ async fn project_conversation_identity_page(
     {
         Ok(next) => {
             *cursor.lock().unwrap() = next;
-            tracing::debug!(target: "mtc_identity_projection", stage = "cursor_committed",
+            tracing::debug!(target: "mtc_identity_update", stage = "cursor_committed",
                         "conversation identity progress");
         }
         Err(error) => {
-            tracing::debug!(target: "mtc_identity_projection", stage = "tick_failed",
+            tracing::debug!(target: "mtc_identity_update", stage = "tick_failed",
                         "conversation identity progress");
             tracing::error!(%error, "worker failed to publish declared conversation identities")
         }
@@ -1253,18 +1249,18 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
     let (role_stop, role_shutdown) = watch::channel(false);
     let (oauth_stop, oauth_shutdown) = watch::channel(false);
     let mut roles = JoinSet::new();
-    let projection_state = state.clone();
-    let projection_shutdown = role_shutdown.clone();
+    let archive_state = state.clone();
+    let archive_shutdown = role_shutdown.clone();
     roles.spawn(async move {
         let cursor = Mutex::new((None, None));
-        run_periodic(PROJECTION_INTERVAL, projection_shutdown, || async {
+        run_periodic(WRITE_INTERVAL, archive_shutdown, || async {
             // Each SQL statement uses the dedicated connection deadline. Archive
             // operations retain their existing individual I/O deadlines and lease
             // heartbeats; elapsed wall time alone never cancels progressing work.
             {
-                process_terminal_projection_batch_with_limit(&projection_state, Uuid::now_v7(), CONVERSATION_PROJECTOR_BATCH).await;
-                project_conversation_identity_page(&projection_state, &cursor, CONVERSATION_PROJECTOR_BATCH).await;
-                if let Err(error) = crate::session_response_worker::process_one(&projection_state).await {
+                process_terminal_stats_write_batch_with_limit(&archive_state, Uuid::now_v7(), CONVERSATION_PROJECTOR_BATCH).await;
+                update_conversation_identity_page(&archive_state, &cursor, CONVERSATION_PROJECTOR_BATCH).await;
+                if let Err(error) = crate::session_response_worker::process_one(&archive_state).await {
                     tracing::warn!(%error, "conversation projector response reading remains pending");
                 }
             }
@@ -1272,14 +1268,14 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
         "conversation_projector_identity"
     });
     roles.spawn(async move {
-        run_conversation_projection_with_limits(
+        run_conversation_archive_with_limits(
             &state,
             role_shutdown,
             CONVERSATION_PROJECTOR_PARALLELISM,
             true,
         )
         .await;
-        "conversation_projection"
+        "conversation_archive"
     });
     supervise_roles_with_early_oauth_shutdown(
         roles,
@@ -1297,22 +1293,22 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
     .await;
 }
 
-async fn process_terminal_projection_batch(state: &AppState, lease_owner: Uuid) {
-    process_terminal_projection_batch_with_limit(state, lease_owner, PROJECTION_BATCH_LIMIT).await;
+async fn process_terminal_stats_write_batch(state: &AppState, lease_owner: Uuid) {
+    process_terminal_stats_write_batch_with_limit(state, lease_owner, WRITE_BATCH_LIMIT).await;
 }
 
-async fn process_terminal_projection_batch_with_limit(
+async fn process_terminal_stats_write_batch_with_limit(
     state: &AppState,
     lease_owner: Uuid,
     limit: i64,
 ) {
     let batch_started = std::time::Instant::now();
-    let mut batch = crate::db::TerminalProjectionBatchTimings::default();
+    let mut batch = crate::db::TerminalStatsWriteBatchTimings::default();
     let started = std::time::Instant::now();
-    tracing::debug!(%lease_owner, stage = "claim_start", "terminal projection stage");
+    tracing::debug!(%lease_owner, stage = "claim_start", "terminal statistics write stage");
     let tasks = match state
         .db
-        .claim_terminal_projection_tasks(lease_owner, limit)
+        .claim_terminal_stats_write_tasks(lease_owner, limit)
         .await
     {
         Ok(tasks) => tasks,
@@ -1320,29 +1316,29 @@ async fn process_terminal_projection_batch_with_limit(
             tracing::error!(%lease_owner, stage = "claim_failed",
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 error_category = error.diagnostic_category(),
-                "worker failed to claim terminal projections");
+                "worker failed to claim terminal statistics write");
             return;
         }
     };
     tracing::debug!(%lease_owner, stage = "claim_done", count = tasks.len(),
-        elapsed_ms = started.elapsed().as_millis() as u64, "terminal projection stage");
+        elapsed_ms = started.elapsed().as_millis() as u64, "terminal statistics write stage");
     let claim_ms = started.elapsed().as_millis() as u64;
     for request_id in tasks {
         let started = std::time::Instant::now();
-        tracing::debug!(%lease_owner, %request_id, stage = "apply_start", "terminal projection stage");
+        tracing::debug!(%lease_owner, %request_id, stage = "apply_start", "terminal statistics write stage");
         let (result, timings) = state
             .db
-            .project_claimed_terminal_projection_with_timings(lease_owner, request_id)
+            .write_claimed_terminal_stats_with_timings(lease_owner, request_id)
             .await;
         batch.observe(result.as_ref().ok().copied(), &timings);
         match result {
             Ok(projected) => tracing::debug!(%lease_owner, %request_id, stage = "apply_done",
                 projected, elapsed_ms = started.elapsed().as_millis() as u64,
-                "terminal projection stage"),
+                "terminal statistics write stage"),
             Err(error) => tracing::error!(%lease_owner, %request_id, stage = "apply_failed",
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 error_category = error.diagnostic_category(),
-                "worker failed to apply terminal projection"),
+                "worker failed to apply terminal statistics write"),
         }
     }
     // Nonempty batches emit one bounded diagnostic; idle passes stay silent.
@@ -1350,42 +1346,42 @@ async fn process_terminal_projection_batch_with_limit(
         tracing::info!(claim_ms, claimed = batch.attempted, projected = batch.projected,
             deferred = batch.deferred, failed = batch.failed,
             batch_wall_ms = batch_started.elapsed().as_millis() as u64,
-            stage_names = ?crate::db::TERMINAL_PROJECTION_STAGE_NAMES,
+            stage_names = ?crate::db::TERMINAL_STATS_STAGE_NAMES,
             stage_sum_us = ?batch.stage_sum_us, stage_max_us = ?batch.stage_max_us,
             stage_failures = ?batch.stage_failures,
-            "terminal projection batch timing");
+            "terminal statistics batch timing");
     }
 }
 
-async fn process_metered_usage_projection_batch(state: &AppState, lease_owner: Uuid) {
+async fn process_metered_usage_write_batch(state: &AppState, lease_owner: Uuid) {
     let tasks = match state
         .db
-        .claim_metered_usage_projection_tasks(lease_owner, PROJECTION_BATCH_LIMIT)
+        .claim_metered_usage_write_tasks(lease_owner, WRITE_BATCH_LIMIT)
         .await
     {
         Ok(tasks) => tasks,
         Err(error) => {
             state
                 .metrics
-                .observe_background_projection(BackgroundProjectionKind::MeteredUsage, false);
-            tracing::error!(%error, "worker failed to claim metered usage projection tasks");
+                .observe_background_write(BackgroundWriteKind::MeteredUsage, false);
+            tracing::error!(%error, "worker failed to claim metered usage write tasks");
             return;
         }
     };
     for task in tasks {
         match state
             .db
-            .project_claimed_metered_usage_projection_task(lease_owner, task.reservation_id)
+            .apply_claimed_metered_usage_task(lease_owner, task.reservation_id)
             .await
         {
             Ok(true) => state
                 .metrics
-                .observe_background_projection(BackgroundProjectionKind::MeteredUsage, true),
+                .observe_background_write(BackgroundWriteKind::MeteredUsage, true),
             Ok(false) => {}
             Err(error) => {
                 state
                     .metrics
-                    .observe_background_projection(BackgroundProjectionKind::MeteredUsage, false);
+                    .observe_background_write(BackgroundWriteKind::MeteredUsage, false);
                 tracing::error!(
                     %error,
                     reservation_id = %task.reservation_id,
@@ -1401,12 +1397,12 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
     tracing::debug!(stage = "reopen_start", "conversation recovery stage");
     if let Err(error) = state
         .db
-        .reopen_session_body_rebuilds(PROJECTION_BATCH_LIMIT / 4)
+        .reopen_session_body_rebuilds(WRITE_BATCH_LIMIT / 4)
         .await
     {
         state
             .metrics
-            .observe_background_projection(BackgroundProjectionKind::Conversation, false);
+            .observe_background_write(BackgroundWriteKind::Conversation, false);
         tracing::error!(%error, "worker 未能把已有原始请求 JSON 和原始返回 JSON 的会话正文重新排队");
     }
     tracing::debug!(
@@ -1416,11 +1412,11 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
     );
 }
 
-async fn run_conversation_projection(state: &AppState, shutdown: watch::Receiver<bool>) {
-    run_conversation_projection_with_limits(state, shutdown, PROJECTION_BATCH_LIMIT, false).await;
+async fn run_conversation_archive(state: &AppState, shutdown: watch::Receiver<bool>) {
+    run_conversation_archive_with_limits(state, shutdown, WRITE_BATCH_LIMIT, false).await;
 }
 
-async fn run_conversation_projection_with_limits(
+async fn run_conversation_archive_with_limits(
     state: &AppState,
     mut shutdown: watch::Receiver<bool>,
     parallelism: i64,
@@ -1428,7 +1424,7 @@ async fn run_conversation_projection_with_limits(
 ) {
     let mut running = JoinSet::new();
     let mut claim_turn = 0usize;
-    let mut ticks = tokio::time::interval(PROJECTION_INTERVAL);
+    let mut ticks = tokio::time::interval(WRITE_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
@@ -1453,7 +1449,7 @@ async fn run_conversation_projection_with_limits(
         let owner = Uuid::now_v7();
         match state
             .db
-            .claim_conversation_projection_tasks_from_turn(owner, available, claim_turn)
+            .claim_conversation_archive_tasks_from_turn(owner, available, claim_turn)
             .await
         {
             Ok(tasks) => {
@@ -1463,10 +1459,10 @@ async fn run_conversation_projection_with_limits(
                     running.spawn(async move {
                     let result = archive_session_body(&state, owner, task.request_id).await;
                     match result {
-                        Ok(true) => state.metrics.observe_background_projection(BackgroundProjectionKind::Conversation, true),
+                        Ok(true) => state.metrics.observe_background_write(BackgroundWriteKind::Conversation, true),
                         Ok(false) => {},
                         Err(error) => {
-                            state.metrics.observe_background_projection(BackgroundProjectionKind::Conversation, false);
+                            state.metrics.observe_background_write(BackgroundWriteKind::Conversation, false);
                             tracing::error!(%error, request_id = %task.request_id, "conversation archive remains pending");
                         }
                     }
@@ -1478,11 +1474,11 @@ async fn run_conversation_projection_with_limits(
     }
 }
 
-/// 读取原始请求/返回，正文写对象存储，CNPG 仅记录引用和投影元数据。
+/// 读取原始请求/返回，正文写对象存储，CNPG 仅记录引用和归档元数据。
 /// locator 缺失或文档读不出来时记下原因并结束这条队列，不让客户端失败。
 /// Rebuild one already claimed conversation using the normal canonical writer.
-/// The caller must hold its durable projection lease; this does not claim work
-/// or apply financial projections. Missing/incomplete source remains governed
+/// The caller must hold its durable archive write lease; this does not claim work
+/// or apply financial archives. Missing/incomplete source remains governed
 /// by the same durable outcome and coverage contract as background recovery.
 pub async fn archive_session_body(
     state: &AppState,
@@ -1518,13 +1514,13 @@ pub async fn recover_claimed_session_body(
     .await
 }
 
-/// Claim a single reviewed historical row, then use the normal projection writer.
+/// Claim a single reviewed historical row, then use the normal archive writer.
 pub async fn recover_exact_secondary_session_body(
     db: &crate::db::Database,
     archive: &crate::archive::ArchiveStore,
     exact: &crate::db::ExactSecondaryBodyClaim,
 ) -> Result<(bool, bool), AppError> {
-    db.verify_reviewed_session_projection_schema().await?;
+    db.verify_reviewed_session_archive_schema().await?;
     let owner = Uuid::now_v7();
     if !db.claim_exact_secondary_session_body(exact, owner).await? {
         return Ok((false, false));
@@ -1663,7 +1659,7 @@ async fn archive_session_body_with_lease(
     {
         return Ok(false);
     }
-    let projection = Box::pin(archive_session_body_with_result(
+    let archive_write = Box::pin(archive_session_body_with_result(
         db,
         archive,
         lease_owner,
@@ -1671,7 +1667,7 @@ async fn archive_session_body_with_lease(
         report_deferred_error,
         exact,
     ));
-    drive_archive_with_heartbeat(lease_owner, request_id, projection, || {
+    drive_archive_with_heartbeat(lease_owner, request_id, archive_write, || {
         db.renew_session_body_archive(lease_owner, request_id)
     })
     .await
@@ -1699,12 +1695,12 @@ where
                 // The archive may hold the write lock needed by its renewal.
                 // Keep polling it while renewal waits, so it can commit and
                 // release that lock rather than waiting on itself until busy.
-                tracing::debug!(%request_id, %lease_owner, stage = "archive_heartbeat_renew_start", "conversation projection stage");
+                tracing::debug!(%request_id, %lease_owner, stage = "archive_heartbeat_renew_start", "conversation archive stage");
                 tokio::select! {
                     biased;
                     result = &mut archive => return result,
                     renewed = renew() => {
-                        tracing::debug!(%request_id, %lease_owner, succeeded = renewed.is_ok(), stage = "archive_heartbeat_renew_done", "conversation projection stage");
+                        tracing::debug!(%request_id, %lease_owner, succeeded = renewed.is_ok(), stage = "archive_heartbeat_renew_done", "conversation archive stage");
                         if !renewed? { return Ok(false); }
                     }
                 }
@@ -1721,7 +1717,7 @@ async fn archive_session_body_with_result(
     report_deferred_error: bool,
     exact: Option<&crate::db::ExactSecondaryBodyClaim>,
 ) -> Result<bool, AppError> {
-    tracing::debug!(%request_id, %lease_owner, stage = "context_start", "conversation projection stage");
+    tracing::debug!(%request_id, %lease_owner, stage = "context_start", "conversation archive stage");
     let (tenant_id, hints, response_complete) = db.conversation_object_context(request_id).await?;
     let Some(mut locators) = db.session_body_locators(request_id).await? else {
         if exact.is_some() {
@@ -1745,8 +1741,8 @@ async fn archive_session_body_with_result(
         return Err(AppError::storage("exact_session_body_source_changed"));
     }
     #[cfg(test)]
-    crate::db::Database::wait_raw_projection_gate_for_test(request_id).await;
-    tracing::debug!(%request_id, %lease_owner, stage = "raw_response_reference_start", "conversation projection stage");
+    crate::db::Database::wait_raw_archive_gate_for_test(request_id).await;
+    tracing::debug!(%request_id, %lease_owner, stage = "raw_response_reference_start", "conversation archive stage");
     if let Some(response) = archive
         .raw_capture_reference(tenant_id, request_id, "response")
         .await?
@@ -1762,7 +1758,7 @@ async fn archive_session_body_with_result(
         }
         if exact.is_none()
             && !db
-                .bind_raw_capture_for_projection(
+                .bind_raw_capture_for_archive(
                     tenant_id,
                     request_id,
                     "response",
@@ -1785,7 +1781,7 @@ async fn archive_session_body_with_result(
         locators.response = None;
         locators.pending = false;
     }
-    tracing::debug!(%request_id, %lease_owner, stage = "raw_request_reference_start", "conversation projection stage");
+    tracing::debug!(%request_id, %lease_owner, stage = "raw_request_reference_start", "conversation archive stage");
     if let Some(request) = archive
         .raw_capture_reference(tenant_id, request_id, "request")
         .await?
@@ -1801,7 +1797,7 @@ async fn archive_session_body_with_result(
         }
         if exact.is_none()
             && !db
-                .bind_raw_capture_for_projection(
+                .bind_raw_capture_for_archive(
                     tenant_id,
                     request_id,
                     "request",
@@ -1831,7 +1827,7 @@ async fn archive_session_body_with_result(
         return Err(AppError::storage("exact_session_body_source_changed"));
     }
     if locators.pending || request_capture_pending {
-        tracing::debug!(%request_id, %lease_owner, raw_pending = locators.pending, request_capture_pending, stage = "raw_pending_defer", "conversation projection stage");
+        tracing::debug!(%request_id, %lease_owner, raw_pending = locators.pending, request_capture_pending, stage = "raw_pending_defer", "conversation archive stage");
         db.project_claimed_conversation_identity(lease_owner, request_id)
             .await?;
         db.defer_pending_session_body_archive(lease_owner, request_id)
@@ -1847,7 +1843,7 @@ async fn archive_session_body_with_result(
         )
         .await;
     }
-    tracing::debug!(%request_id, %lease_owner, stage = "source_stream_start", "conversation projection stage");
+    tracing::debug!(%request_id, %lease_owner, stage = "source_stream_start", "conversation archive stage");
     let prepared = archive
         .prepare_session_body_with_exact_sources(
             Some(db.clone()),
@@ -1863,7 +1859,7 @@ async fn archive_session_body_with_result(
             exact.map(|exact| [exact.request.clone(), exact.response.clone()]),
         )
         .await;
-    tracing::debug!(%request_id, %lease_owner, succeeded = prepared.is_ok(), stage = "source_stream_done", "conversation projection stage");
+    tracing::debug!(%request_id, %lease_owner, succeeded = prepared.is_ok(), stage = "source_stream_done", "conversation archive stage");
     let prepared = match prepared {
         Ok(Some(prepared)) => prepared,
         Ok(None) if exact.is_some() => {
@@ -1942,13 +1938,7 @@ async fn archive_session_body_with_result(
                 .raw_capture_reference(tenant_id, request_id, side)
                 .await?
                 && !db
-                    .bind_raw_capture_for_projection(
-                        tenant_id,
-                        request_id,
-                        side,
-                        &object,
-                        lease_owner,
-                    )
+                    .bind_raw_capture_for_archive(tenant_id, request_id, side, &object, lease_owner)
                     .await?
             {
                 return Ok(false);
@@ -1964,7 +1954,7 @@ async fn archive_session_body_with_result(
         exact_raw_objects,
         ..
     } = prepared;
-    tracing::debug!(%request_id, %lease_owner, stage = "semantic_projection_start", "conversation projection stage");
+    tracing::debug!(%request_id, %lease_owner, stage = "semantic_archive_start", "conversation archive stage");
     let result = if let Some(exact) = exact {
         let objects = exact_raw_objects
             .ok_or_else(|| AppError::storage("exact_session_body_coverage_incomplete"))?;
@@ -1992,16 +1982,16 @@ async fn archive_session_body_with_result(
         {
             return Ok(false);
         }
-        db.project_claimed_conversation_projection_task(lease_owner, request_id)
+        db.archive_claimed_conversation_task(lease_owner, request_id)
             .await
     };
-    tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), projected = result.as_ref().ok().copied(), stage = "semantic_projection_done", "conversation projection stage");
+    tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), projected = result.as_ref().ok().copied(), stage = "semantic_archive_done", "conversation archive stage");
     let projected = result?;
     #[cfg(test)]
     if projected && coverage_complete {
         // The database has actually committed. Simulate losing the result at
-        // this boundary, without rolling it back or replaying projection.
-        crate::db::Database::semantic_coverage_test_boundary("projection_commit_ack")?;
+        // this boundary, without rolling it back or replaying archive write.
+        crate::db::Database::semantic_coverage_test_boundary("archive_commit_ack")?;
     }
     if projected
         && coverage_complete
@@ -2723,14 +2713,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn projection_tick_drains_metered_usage_and_records_a_fixed_metric() {
+    async fn write_tick_drains_metered_usage_and_records_a_fixed_metric() {
         let directory = tempfile::tempdir().unwrap();
         let database_url = format!(
             "sqlite://{}?mode=rwc",
-            directory
-                .path()
-                .join("worker-metered-projection.db")
-                .display()
+            directory.path().join("worker-metered-write.db").display()
         );
         let state = AppState::initialize(Config::for_test(database_url))
             .await
@@ -2740,9 +2727,9 @@ mod tests {
             .db
             .create_key(
                 CreateKeyInput {
-                    tenant_external_id: "worker-metered-projection".to_owned(),
+                    tenant_external_id: "worker-metered-write".to_owned(),
                     principal_external_id: "member".to_owned(),
-                    alias: "worker-metered-projection".to_owned(),
+                    alias: "worker-metered-write".to_owned(),
                     currency: "USD".to_owned(),
                     policy: KeyPolicy {
                         enforcement_mode: EnforcementMode::MeteredUnlimited,
@@ -2762,12 +2749,7 @@ mod tests {
             .unwrap();
         let price = state
             .db
-            .upsert_model_price(
-                "worker-metered-projection",
-                "USD",
-                Decimal::ONE,
-                Decimal::ONE,
-            )
+            .upsert_model_price("worker-metered-write", "USD", Decimal::ONE, Decimal::ONE)
             .await
             .unwrap();
         let request_id = Uuid::now_v7();
@@ -2780,8 +2762,8 @@ mod tests {
                 input_token_ceiling: 1,
                 output_token_ceiling: 1,
                 protocol: "openai",
-                model: "worker-metered-projection",
-                request_object: "gap://worker-metered-projection/request",
+                model: "worker-metered-write",
+                request_object: "gap://worker-metered-write/request",
                 upstream_account_id: None,
                 model_route_id: None,
             })
@@ -2808,7 +2790,7 @@ mod tests {
                     ..TokenUsage::default()
                 },
                 error_code: None,
-                response_object: "gap://worker-metered-projection/response",
+                response_object: "gap://worker-metered-write/response",
                 routing_session_id: None,
                 routing_terminal_observed_at: None,
                 conversation: None,
@@ -2816,12 +2798,12 @@ mod tests {
             .await
             .unwrap();
 
-        process_metered_usage_projection_batch(&state, Uuid::now_v7()).await;
+        process_metered_usage_write_batch(&state, Uuid::now_v7()).await;
 
         assert!(
             state
                 .db
-                .claim_metered_usage_projection_tasks(Uuid::now_v7(), PROJECTION_BATCH_LIMIT)
+                .claim_metered_usage_write_tasks(Uuid::now_v7(), WRITE_BATCH_LIMIT)
                 .await
                 .unwrap()
                 .is_empty()

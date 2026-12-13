@@ -427,7 +427,7 @@ fn upstream_path_for(
     }
 }
 
-pub(super) async fn materialize_proxy_route(
+pub(super) async fn load_proxy_route(
     state: &AppState,
     planned: PlannedProxyRoute,
 ) -> Result<PreparedProxyRoute, AppError> {
@@ -442,7 +442,7 @@ pub(super) async fn materialize_proxy_route(
         // copying. A plain HTTP route does not allocate a second encoded body.
         encoded_length
     };
-    // The original request tree has been dropped before materialization.
+    // The original request tree has been dropped before loading.
     // Serializing the forwarded tree occupies its prepaid third copy instead.
     let borrowed_serialization = planned.component_context.is_none()
         && planned.wire_shim_context.is_none()
@@ -480,7 +480,7 @@ pub(super) async fn materialize_proxy_route(
     } else {
         let mut forwarded_body = Vec::with_capacity(encoded_length);
         serde_json::to_writer(&mut forwarded_body, &planned.forwarded_json)
-            .map_err(|_| AppError::internal("routing_materialize_proxy_route_1"))?;
+            .map_err(|_| AppError::internal("routing_load_proxy_route_1"))?;
         if let Some(context) = planned.wire_shim_context {
             let plugins = wire_shim_runtime(state);
             let configurations = plugins
@@ -488,11 +488,11 @@ pub(super) async fn materialize_proxy_route(
                     context
                         .tenant_id
                         .parse()
-                        .map_err(|_| AppError::internal("routing_materialize_proxy_route_2"))?,
+                        .map_err(|_| AppError::internal("routing_load_proxy_route_2"))?,
                 )
                 .await?;
             let body = String::from_utf8(forwarded_body)
-                .map_err(|_| AppError::internal("routing_materialize_proxy_route_3"))?;
+                .map_err(|_| AppError::internal("routing_load_proxy_route_3"))?;
             let driver = planned.route.driver.clone();
             let protocol = context.protocol.clone();
             let outcome = crate::api::plugin_execution::run(
@@ -510,7 +510,7 @@ pub(super) async fn materialize_proxy_route(
                 },
             )
             .await?
-            .ok_or(AppError::internal("routing_materialize_proxy_route_1"))?;
+            .ok_or(AppError::internal("routing_load_proxy_route_1"))?;
             forwarded_body = outcome.request_json.into_bytes();
         }
         (None, forwarded_body)

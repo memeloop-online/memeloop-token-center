@@ -33,10 +33,7 @@ async fn active_primary_contract(database_url: String) {
         .bind(request.to_string()).execute(&db.pool).await.unwrap();
     let owner = Uuid::now_v7();
     assert_eq!(
-        db.claim_conversation_projection_tasks(owner, 1)
-            .await
-            .unwrap()[0]
-            .request_id,
+        db.claim_conversation_archive_tasks(owner, 1).await.unwrap()[0].request_id,
         request
     );
     let locators = db.session_body_locators(request).await.unwrap().unwrap();
@@ -69,7 +66,7 @@ async fn active_primary_contract(database_url: String) {
     assert!(before.5.is_some());
     assert!(
         competitor
-            .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
+            .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
             .await
             .unwrap()
             .is_empty()
@@ -83,7 +80,7 @@ async fn active_primary_contract(database_url: String) {
     sqlx::query("INSERT INTO conversation_projection_outbox (request_id,tenant_id,key_id,principal_id,request_json,hints_json,observed_at) SELECT $1,tenant_id,key_id,principal_id,request_json,hints_json,observed_at+1 FROM conversation_projection_outbox WHERE request_id=$2")
         .bind(neighbor.to_string()).bind(request.to_string()).execute(&db.pool).await.unwrap();
     let adjacent = competitor
-        .claim_conversation_projection_tasks(Uuid::now_v7(), 1)
+        .claim_conversation_archive_tasks(Uuid::now_v7(), 1)
         .await
         .unwrap();
     assert_eq!(adjacent.len(), 1);
@@ -99,7 +96,7 @@ async fn active_primary_contract(database_url: String) {
         .unwrap();
     assert!(db.renew_session_body_archive(owner, request).await.unwrap());
     assert!(
-        db.project_claimed_conversation_projection_task(owner, request)
+        db.archive_claimed_conversation_task(owner, request)
             .await
             .unwrap()
     );
@@ -115,7 +112,7 @@ async fn active_primary_contract(database_url: String) {
         let protected = lease_state(db, request).await;
         assert!(
             competitor
-                .claim_conversation_projection_tasks(Uuid::now_v7(), 1)
+                .claim_conversation_archive_tasks(Uuid::now_v7(), 1)
                 .await
                 .unwrap()
                 .is_empty()
@@ -132,7 +129,7 @@ async fn active_primary_contract(database_url: String) {
         let b = Uuid::now_v7();
         assert_eq!(
             competitor
-                .claim_conversation_projection_tasks(b, 1)
+                .claim_conversation_archive_tasks(b, 1)
                 .await
                 .unwrap()[0]
                 .request_id,
@@ -151,7 +148,7 @@ async fn active_primary_contract(database_url: String) {
         let terminal_owner = Uuid::now_v7();
         assert_eq!(
             competitor
-                .claim_conversation_projection_tasks(terminal_owner, 1)
+                .claim_conversation_archive_tasks(terminal_owner, 1)
                 .await
                 .unwrap()[0]
                 .request_id,
@@ -164,7 +161,7 @@ async fn active_primary_contract(database_url: String) {
             Some(terminal_owner.to_string().as_str())
         );
         assert!(
-            db.claim_conversation_projection_tasks(Uuid::now_v7(), 1)
+            db.claim_conversation_archive_tasks(Uuid::now_v7(), 1)
                 .await
                 .unwrap()
                 .is_empty()

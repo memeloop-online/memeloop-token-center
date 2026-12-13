@@ -16,7 +16,7 @@ fn invalid() -> sqlx::Error {
 pub(super) async fn convert(transaction: &mut Transaction<'_, Any>) -> Result<(), sqlx::Error> {
     // Match the live writer lock order. This prevents writes during conversion;
     // draining old readers/importers remains an explicit cutover prerequisite.
-    lock_request_stats_projection_rebuild_in_transaction(transaction)
+    lock_request_stats_rebuild_in_transaction(transaction)
         .await
         .map_err(|_| invalid())?;
     if transaction.as_mut().backend_name() == "PostgreSQL" {

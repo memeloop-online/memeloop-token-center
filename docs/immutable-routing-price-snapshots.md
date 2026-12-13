@@ -3,7 +3,7 @@
 This is the replacement for PR417, retaining master 602029fe and stacked on
 PR469 at 36126f8a. PR469 is a hard dependency: merge 469 before 474, and never
 deploy a 119-only release before 118. The integration includes 469 unchanged;
-474 does not redesign its terminal projection protocol or change routing grants,
+474 does not redesign its terminal statistics write protocol or change routing grants,
 candidate selection, request concurrency, archive handoff or deployment.
 
 ## Sources of truth
@@ -38,7 +38,7 @@ candidate remains master 602029fe, excluding both PRs.
 New SQLite/PostgreSQL cases cover same-amount/different-rate failover, stale CAS,
 post-terminal rejection, tariff edits, preserved reservation identity, durable
 recovery pricing and exactly-once settlement for prepaid and metered keys, with
-terminal projection both disabled and enabled. Admission uses the real
+terminal statistics write both disabled and enabled. Admission uses the real
 gateway-persistence entrypoint; replay must retain the settled amount and update
 the account exactly once, not reprice an old request from the current tariff. API
 coverage distinguishes actual upstream pricing from a differently priced public

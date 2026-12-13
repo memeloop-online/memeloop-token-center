@@ -89,10 +89,7 @@ async fn providers_read_refresh_metadata_is_scoped_optional_and_non_blocking() {
     let directory = tempfile::tempdir().unwrap();
     let database_url = format!(
         "sqlite://{}?mode=rwc",
-        directory
-            .path()
-            .join("refresh-read-projection.db")
-            .display()
+        directory.path().join("refresh-read-write.db").display()
     );
     let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
@@ -109,8 +106,8 @@ async fn providers_read_refresh_metadata_is_scoped_optional_and_non_blocking() {
                     driver: "http-json".into(),
                     config: json!({"base_url":"https://example.test"}),
                     credential: UpstreamCredential::OAuth {
-                        access_token: "read-projection-fixture-access".into(),
-                        refresh_token: Some("read-projection-fixture-refresh".into()),
+                        access_token: "read-write-fixture-access".into(),
+                        refresh_token: Some("read-write-fixture-refresh".into()),
                         expires_at: Some(10),
                         header: "authorization".into(),
                         prefix: "Bearer ".into(),
@@ -133,12 +130,12 @@ async fn providers_read_refresh_metadata_is_scoped_optional_and_non_blocking() {
     let selected = selected.unwrap();
     state
         .db
-        .claim_upstream_oauth_refresh(selected.id, "projection-claim", pepper)
+        .claim_upstream_oauth_refresh(selected.id, "write-claim", pepper)
         .await
         .unwrap();
     state
         .db
-        .mark_upstream_oauth_refresh_request_started(selected.id, "projection-claim")
+        .mark_upstream_oauth_refresh_request_started(selected.id, "write-claim")
         .await
         .unwrap();
     let pool = sqlx::AnyPool::connect(&database_url).await.unwrap();
@@ -181,9 +178,9 @@ async fn providers_read_refresh_metadata_is_scoped_optional_and_non_blocking() {
     assert_eq!(rows[0]["oauth_refresh"]["reauthorization_required"], false);
     assert_eq!(rows[0]["oauth_refresh"]["automatic_refresh_paused"], true);
     for forbidden in [
-        "read-projection-fixture-access",
-        "read-projection-fixture-refresh",
-        "projection-claim",
+        "read-write-fixture-access",
+        "read-write-fixture-refresh",
+        "write-claim",
         "credential_ciphertext",
         "pending_credential_ciphertext",
     ] {

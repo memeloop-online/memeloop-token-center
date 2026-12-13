@@ -24,7 +24,7 @@ test("projected ConfigMap symlink entry still runs main without opening ports", 
   const moduleUrl = new URL("./dns-runtime-probe.ts", import.meta.url);
   try {
     // A directory junction also works without Windows file-symlink privileges.
-    // Both projections and Node resolve this path to the same actual source.
+    // Both path mappings and Node resolve this path to the same actual source.
     symlinkSync(dirname(fileURLToPath(moduleUrl)), join(directory, "..data"), "junction");
     assert.equal(isMain(moduleUrl.href, join(directory, "..data", "dns-runtime-probe.ts")), true);
     assert.equal(isMain(moduleUrl.href, fileURLToPath(import.meta.url)), false);

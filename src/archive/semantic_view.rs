@@ -1,5 +1,5 @@
 //! Manifest-anchored metadata pages and verified atom streams shared by UI and
-//! export. No server-side whole-body JSON materialization is performed here.
+//! export. No server-side whole-body JSON decoding is performed here.
 use super::{
     ArchiveStore, CasArchiveObject, SemanticCoverage, SemanticManifestV2, SemanticPublication,
     SemanticTurnInstance,
@@ -62,7 +62,7 @@ impl ArchiveStore {
     ) -> Result<SemanticManifestV2, AppError> {
         if publication.format_version != 2
             || publication.revision == 0
-            || publication.projection_version == 0
+            || publication.archive_format_version == 0
         {
             return Err(AppError::storage("semantic_publication_identity_mismatch"));
         }
@@ -74,7 +74,7 @@ impl ArchiveStore {
             .await?;
         if manifest.request_id != publication.request_id
             || manifest.revision != publication.revision
-            || manifest.projection_version != publication.projection_version
+            || manifest.archive_format_version != publication.archive_format_version
         {
             return Err(AppError::storage("semantic_publication_identity_mismatch"));
         }
@@ -115,7 +115,7 @@ impl ArchiveStore {
             {
                 // Complete wins over partial for an identical committed prefix.
                 let complete =
-                    manifest.coverage.projection_state == super::SemanticProjectionState::Complete;
+                    manifest.coverage.coverage_state == super::SemanticCoverageState::Complete;
                 if selected.is_none_or(|(old_complete, old_revision)| {
                     (complete, revision) > (old_complete, old_revision)
                 }) {

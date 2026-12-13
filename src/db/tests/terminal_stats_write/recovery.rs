@@ -64,13 +64,13 @@ async fn recovery_pages_contract(database: &Database) {
     let mut after = None;
     for index in [31, 63] {
         after = database
-            .recover_unknown_terminal_projections(after.as_deref())
+            .recover_unknown_terminal_stats_writes(after.as_deref())
             .await
             .unwrap();
         assert_eq!(after, Some(format!("00000000-0000-0000-0000-{index:012}")));
         assert!(
             database
-                .claim_terminal_projection_tasks(Uuid::now_v7(), 32)
+                .claim_terminal_stats_write_tasks(Uuid::now_v7(), 32)
                 .await
                 .unwrap()
                 .is_empty()
@@ -78,7 +78,7 @@ async fn recovery_pages_contract(database: &Database) {
     }
     assert_eq!(
         database
-            .recover_unknown_terminal_projections(after.as_deref())
+            .recover_unknown_terminal_stats_writes(after.as_deref())
             .await
             .unwrap(),
         None
@@ -86,14 +86,14 @@ async fn recovery_pages_contract(database: &Database) {
     let owner = Uuid::now_v7();
     assert_eq!(
         database
-            .claim_terminal_projection_tasks(owner, 32)
+            .claim_terminal_stats_write_tasks(owner, 32)
             .await
             .unwrap(),
         vec![first.request_id]
     );
     assert!(
         database
-            .project_claimed_terminal_projection_task(owner, first.request_id)
+            .write_claimed_terminal_stats_task(owner, first.request_id)
             .await
             .unwrap()
     );
@@ -110,13 +110,13 @@ async fn recovery_pages_contract(database: &Database) {
         let mut after = None;
         for page in 0..3 {
             after = database
-                .recover_unknown_terminal_projections(after.as_deref())
+                .recover_unknown_terminal_stats_writes(after.as_deref())
                 .await
                 .unwrap();
             assert_eq!(after.is_none(), page == 2);
         }
         let tasks = database
-            .claim_terminal_projection_tasks(owner, 32)
+            .claim_terminal_stats_write_tasks(owner, 32)
             .await
             .unwrap();
         if pass == 0 {
@@ -131,7 +131,7 @@ async fn recovery_pages_contract(database: &Database) {
             assert_eq!(tasks, vec![late.request_id]);
             assert!(
                 database
-                    .project_claimed_terminal_projection_task(owner, late.request_id)
+                    .write_claimed_terminal_stats_task(owner, late.request_id)
                     .await
                     .unwrap()
             );
@@ -167,7 +167,7 @@ async fn sqlite_terminal_recovery_pages_and_revisits_without_settling_unknowns()
 }
 
 #[tokio::test]
-async fn postgres_terminal_recovery_does_not_block_ready_projection() {
+async fn postgres_terminal_recovery_does_not_block_ready_stats_write() {
     let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         assert!(
             std::env::var_os("CI").is_none(),
@@ -202,15 +202,15 @@ async fn postgres_terminal_recovery_does_not_block_ready_projection() {
         .await
         .unwrap();
     let recovering = tokio::spawn(async move {
-        let result = recovery.recover_unknown_terminal_projections(None).await;
+        let result = recovery.recover_unknown_terminal_stats_writes(None).await;
         recovery.close().await;
         result
     });
-    wait_for_projection_lock(&database, recovery_pid).await;
+    wait_for_stats_lock(&database, recovery_pid).await;
     let owner = Uuid::now_v7();
     let tasks = tokio::time::timeout(
         Duration::from_secs(5),
-        database.claim_terminal_projection_tasks(owner, 32),
+        database.claim_terminal_stats_write_tasks(owner, 32),
     )
     .await
     .expect("ready outbox claim must not wait for historical recovery")
@@ -221,15 +221,15 @@ async fn postgres_terminal_recovery_does_not_block_ready_projection() {
         assert!(
             tokio::time::timeout(
                 Duration::from_secs(5),
-                database.project_claimed_terminal_projection_task(owner, *request_id),
+                database.write_claimed_terminal_stats_task(owner, *request_id),
             )
             .await
-            .expect("ready projection must not wait for another request's recovery")
+            .expect("ready stats write must not wait for another request's recovery")
             .unwrap()
         );
         assert!(
             !database
-                .project_claimed_terminal_projection_task(owner, *request_id)
+                .write_claimed_terminal_stats_task(owner, *request_id)
                 .await
                 .unwrap()
         );
@@ -248,7 +248,7 @@ async fn postgres_terminal_recovery_does_not_block_ready_projection() {
             .await
             .unwrap();
         let usage = database
-            .projected_usage_analysis(
+            .usage_analysis_by_section(
                 None,
                 UsageAnalysisFilter {
                     key_id: Some(key.key_id),
@@ -256,7 +256,7 @@ async fn postgres_terminal_recovery_does_not_block_ready_projection() {
                     to_created_at: filter.to_created_at,
                     ..Default::default()
                 },
-                UsageAnalysisProjection::Overview,
+                UsageAnalysisSection::Overview,
             )
             .await
             .unwrap();
@@ -268,13 +268,13 @@ async fn postgres_terminal_recovery_does_not_block_ready_projection() {
     gate.rollback().await.unwrap();
     assert_eq!(recovering.await.unwrap().unwrap(), None);
     let recovered = database
-        .claim_terminal_projection_tasks(owner, 32)
+        .claim_terminal_stats_write_tasks(owner, 32)
         .await
         .unwrap();
     assert_eq!(recovered, vec![unknown.request_id]);
     assert!(
         database
-            .project_claimed_terminal_projection_task(owner, unknown.request_id)
+            .write_claimed_terminal_stats_task(owner, unknown.request_id)
             .await
             .unwrap()
     );

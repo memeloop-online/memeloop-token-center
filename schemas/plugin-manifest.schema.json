@@ -560,7 +560,7 @@
         },
         "operator_ui": {
           "type": "array",
-          "description": "Operator navigation and fixed-slot cards. typed_data_v1 uses core projections; component_v1 loads a signed, digest-addressed module from the installed plugin package.",
+          "description": "Operator navigation and fixed-slot cards. typed_data_v1 uses core renderers; component_v1 loads a signed, digest-addressed module from the installed plugin package.",
           "items": {
             "type": "object",
             "additionalProperties": false,

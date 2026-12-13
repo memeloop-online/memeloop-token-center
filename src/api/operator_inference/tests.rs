@@ -686,12 +686,12 @@ async fn assert_inference_archive(
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            for pending_id in state.db.claim_terminal_projection_tasks(owner, 32).await.unwrap() {
-                state.db.project_claimed_terminal_projection_task(owner, pending_id).await.unwrap();
+            for pending_id in state.db.claim_terminal_stats_write_tasks(owner, 32).await.unwrap() {
+                state.db.write_claimed_terminal_stats_task(owner, pending_id).await.unwrap();
             }
-            for task in state.db.claim_conversation_projection_tasks(owner, 32).await.unwrap() {
+            for task in state.db.claim_conversation_archive_tasks(owner, 32).await.unwrap() {
                 // Match the production worker: durable terminal receipts carry
-                // metadata seeds, so materialize their original source first.
+                // metadata seeds, so store their original source first.
                 crate::worker::archive_session_body(state, owner, task.request_id).await.unwrap();
             }
             use sqlx::Row;
@@ -729,7 +729,7 @@ async fn assert_inference_archive(
             }
             tokio::task::yield_now().await;
         }
-    }).await.expect("operator inference conversation projection");
+    }).await.expect("operator inference conversation archive");
     pool.close().await;
 }
 

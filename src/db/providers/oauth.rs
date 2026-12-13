@@ -410,7 +410,7 @@ impl Database {
             let current = sqlx::query("SELECT config_json, credential_generation, updated_at FROM upstream_accounts WHERE id = $1")
                 .bind(account_id.to_string()).fetch_one(&mut *tx).await?;
             view.config = serde_json::from_str(&current.try_get::<String, _>("config_json")?)
-                .map_err(|_| AppError::internal("transport_policy_projection"))?;
+                .map_err(|_| AppError::internal("transport_policy_read"))?;
             view.credential_generation = current.try_get("credential_generation")?;
             view.updated_at = current.try_get("updated_at")?;
             changed

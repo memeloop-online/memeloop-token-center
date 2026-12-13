@@ -850,7 +850,7 @@ fn builtin_http_json_exposes_only_fixed_video_profiles() {
         }),
     )
     .unwrap();
-    // RJSF materializes an optional array field as an empty array while an
+    // RJSF initializes an optional array field as an empty array while an
     // operator edits an ordinary HTTP account.  The driver-level validator
     // below still requires a non-empty list whenever video_api is enabled.
     crate::schema::validate_instance(

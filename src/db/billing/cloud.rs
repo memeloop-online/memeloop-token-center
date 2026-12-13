@@ -12,7 +12,7 @@ pub struct CloudSubscriptionEventInput {
     pub subscription_status: String,
 }
 
-/// Bounded audit projection for operator and credential self-service reads.
+/// Bounded audit fields for operator and credential self-service reads.
 /// The raw webhook event identifier and payload hash are deliberately omitted:
 /// callers need lifecycle evidence, not a replayable integration namespace.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]

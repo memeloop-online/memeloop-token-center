@@ -83,7 +83,7 @@ pub(super) async fn gated_sse_upstream(
 }
 
 #[tokio::test]
-async fn large_source_backed_conversation_stream_releases_raw_bytes_before_terminal_projection() {
+async fn large_source_backed_conversation_stream_releases_raw_bytes_before_terminal_stats_write() {
     const RETAINED_BYTES: usize = 8 * 1024 * 1024;
 
     let fixture = codex_route_fixture("large-conversation-stream").await;
@@ -111,8 +111,8 @@ async fn large_source_backed_conversation_stream_releases_raw_bytes_before_termi
         .grant(
             fixture.credit_account_id,
             Decimal::from(32),
-            "large conversation projection fixture",
-            "large-conversation-projection-balance",
+            "large conversation archive fixture",
+            "large-conversation-fields-balance",
         )
         .await
         .unwrap();
@@ -270,7 +270,7 @@ async fn large_source_backed_conversation_stream_releases_raw_bytes_before_termi
             .unwrap();
     assert!(
         cluster.is_some(),
-        "terminal projection must preserve source-backed conversation membership"
+        "terminal statistics write must preserve source-backed conversation membership"
     );
     let stored_atoms: Vec<String> = sqlx::query_scalar(
         "SELECT content_json FROM semantic_atoms WHERE content_hash IN (SELECT atom_hash FROM context_nodes)",

@@ -343,7 +343,7 @@ fn fact_sql(
     scope_predicate: &str,
 ) -> String {
     let table = fact.table();
-    let metrics = fact.metrics_projection();
+    let metrics = fact.metrics_sql();
     format!(
         r#"SELECT f.upstream_account_id, f.model, f.status_class, f.currency,
                   {metrics}

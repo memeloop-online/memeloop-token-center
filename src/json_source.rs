@@ -1,4 +1,4 @@
-//! Incremental JSON syntax and RAM span indexing shared by protocol projections.
+//! Incremental JSON syntax and RAM span indexing shared by protocol captures.
 //! Callers retain their own protocol validation and terminal evidence.
 pub(crate) mod index;
 pub(crate) mod pager;
@@ -16,7 +16,7 @@ pub(crate) type Result<T> = std::result::Result<T, &'static str>;
 
 /// Select a finite set of protocol fields to keep in memory. Array elements,
 /// raw fields and exact decoded-key equality are indexed in RAM.
-pub(crate) trait Projection: Copy {
+pub(crate) trait CapturePolicy: Copy {
     fn field(self, key: &str) -> Self;
     fn element(self) -> Self;
     fn retain_field(self, key: &str) -> bool;
@@ -75,7 +75,7 @@ pub(crate) trait SourceReader: Read + Seek + Send {}
 impl<T: Read + Seek + Send> SourceReader for T {}
 
 // Used only on the blocking translation worker. BufReader limits each remote
-// range to CHUNK; seeking does not fetch or materialize the body.
+// range to CHUNK; seeking does not fetch or decode the body.
 struct CarrierReader {
     body: Arc<crate::gateway_body::carrier::BodyCarrier>,
     runtime: tokio::runtime::Handle,
@@ -368,7 +368,7 @@ impl Scanner {
         }
     }
 
-    pub(crate) fn value<P: Projection>(&mut self, capture: P, depth: usize) -> Result<Node> {
+    pub(crate) fn value<P: CapturePolicy>(&mut self, capture: P, depth: usize) -> Result<Node> {
         // Match serde_json's nesting protection; this is independent of body size.
         if depth > 128 {
             return Err("invalid_json");

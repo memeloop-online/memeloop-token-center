@@ -34,7 +34,7 @@ async fn assert_event_enrichment(database: &Database) {
     for sql in [&list_sql.statement, &event_sql] {
         assert!(
             !sql.contains("__REQUEST_"),
-            "unexpanded request projection token"
+            "unexpanded request fields token"
         );
     }
 
@@ -101,7 +101,7 @@ async fn assert_event_enrichment(database: &Database) {
         .bind(&request).bind(&tenant).bind(&key).bind(&principal).bind(hints.to_string()).bind(now)
         .execute(&database.pool).await.unwrap();
     let expected_captured = serde_json::json!({"thread_id":"captured-thread","declared_id":null,"client_session_id":"shared-client-group","parent_thread_id":"declared-parent","source":"header:thread-id"});
-    // Ingress declarations survive before semantic projection; no confirmed
+    // Ingress declarations survive before semantic archive; no confirmed
     // cluster or observation is required, and this read does not publish one.
     sqlx::query(
         "UPDATE request_records SET conversation_cluster_id=NULL WHERE id=$1 AND created_at=$2",
@@ -373,7 +373,7 @@ async fn assert_event_enrichment(database: &Database) {
     assert!(own_events[0].egress.is_some());
     assert!(foreign_events[0].egress.is_none());
     // One persisted native inline channel feeds list/detail/enriched event JSON.
-    // Old, unsafe and object-store bodies are never parsed by the projection.
+    // Old, unsafe and object-store bodies are never parsed by the fields.
     let safe = format!(
         "inline-json:{}",
         serde_json::json!({"error": {
@@ -439,7 +439,7 @@ async fn assert_event_enrichment(database: &Database) {
         assert!(database.request_archive_refs_for_tenant(&foreign_external, request_id).await.is_err());
         assert!(database.list_all_requests(&foreign_external, 10).await.unwrap().is_empty());
     }
-    // Native TPM terminals keep their safe projection in every scope and
+    // Native TPM terminals keep their safe fields in every scope and
     // the native event path, independently of the response archive locator.
     sqlx::query("UPDATE request_records SET status_code = 502, error_code = 'rate_limited', response_object = NULL, completed_at = $1 WHERE id = $2 AND created_at = $3")
         .bind(now + 25).bind(&request).bind(now).execute(&database.pool).await.unwrap();
@@ -538,7 +538,7 @@ async fn assert_event_enrichment(database: &Database) {
         .bind(&request).bind(now).fetch_one(&mut *transaction).await.unwrap();
     assert_eq!(timing, (Some(7), Some(11)));
     transaction.rollback().await.unwrap();
-    // Execution has completed while financial projection has not: both read
+    // Execution has completed while financial settlement has not: both read
     // surfaces must use the same operational receipt, without inventing money.
     sqlx::query("INSERT INTO proxy_operational_terminals (request_id, request_created_at, tenant_id, key_id, account_id, reservation_id, owner_token, fence, contract_digest, receipt_id, operational_digest, status_code, completed_at, duration_ms, response_object, recorded_at, upstream_account_id, model_route_id) SELECT id, created_at, tenant_id, key_id, $1, reservation_id, 'owner', 'fence', 'contract', 'receipt', 'digest', 200, created_at + 25, 25, 'gap://fixture', created_at + 30, upstream_account_id, model_route_id FROM request_records WHERE id = $2 AND created_at = $3")
         .bind(&account).bind(&request).bind(now).execute(&database.pool).await.unwrap();

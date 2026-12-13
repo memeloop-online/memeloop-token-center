@@ -23,7 +23,7 @@ async fn exact_contract(db: &Database) {
         created_at,
     };
     let before = db
-        .recover_one_terminal_projection(identity, false)
+        .recover_one_terminal_stats_write(identity, false)
         .await
         .unwrap();
     assert_eq!(before.state, "eligible");
@@ -60,7 +60,7 @@ async fn exact_contract(db: &Database) {
         readonly.pool = pool.into();
         assert_eq!(
             readonly
-                .recover_one_terminal_projection(identity, false)
+                .recover_one_terminal_stats_write(identity, false)
                 .await
                 .unwrap()
                 .state,
@@ -68,7 +68,7 @@ async fn exact_contract(db: &Database) {
         );
         assert!(
             readonly
-                .recover_one_terminal_projection(identity, true)
+                .recover_one_terminal_stats_write(identity, true)
                 .await
                 .is_err()
         );
@@ -106,7 +106,7 @@ async fn exact_contract(db: &Database) {
         },
     ] {
         assert!(
-            db.recover_one_terminal_projection(wrong, true)
+            db.recover_one_terminal_stats_write(wrong, true)
                 .await
                 .is_err()
         );
@@ -118,7 +118,7 @@ async fn exact_contract(db: &Database) {
     let busy_owner = Uuid::now_v7().to_string();
     sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=$2,lease_expires_at=$3 WHERE request_id=$1").bind(id.to_string()).bind(&busy_owner).bind(unix_millis()+60_000).execute(&db.pool).await.unwrap();
     assert_eq!(
-        db.recover_one_terminal_projection(identity, true)
+        db.recover_one_terminal_stats_write(identity, true)
             .await
             .unwrap()
             .state,
@@ -149,7 +149,7 @@ async fn exact_contract(db: &Database) {
         .unwrap();
         let skipped = tokio::time::timeout(
             Duration::from_secs(3),
-            db.recover_one_terminal_projection(identity, true),
+            db.recover_one_terminal_stats_write(identity, true),
         )
         .await
         .expect("exact claim must skip locked row")
@@ -158,7 +158,7 @@ async fn exact_contract(db: &Database) {
         assert!(!skipped.applied);
         blocker.rollback().await.unwrap();
     }
-    let recovery = db.recover_one_terminal_projection(identity, true);
+    let recovery = db.recover_one_terminal_stats_write(identity, true);
     let first = if matches!(db.backend, DatabaseBackend::PostgreSql) {
         // A sequence survives rollback. Keep the real cursor until two
         // different statistics attempts reached the acknowledgement.
@@ -187,7 +187,7 @@ async fn exact_contract(db: &Database) {
                 if attempts >= 2 {
                     break;
                 }
-                tokio::time::sleep(crate::worker::PROJECTION_INTERVAL).await;
+                tokio::time::sleep(crate::worker::WRITE_INTERVAL).await;
             }
             let pending = db.inspect_terminal_recovery(identity).await.unwrap();
             assert_eq!(pending.state, "busy");
@@ -222,7 +222,7 @@ async fn exact_contract(db: &Database) {
     .await
     .unwrap();
     let second = db
-        .recover_one_terminal_projection(identity, true)
+        .recover_one_terminal_stats_write(identity, true)
         .await
         .unwrap();
     let receipts: (i64, i64) = sqlx::query_as(
