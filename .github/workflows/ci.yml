@@ -235,6 +235,8 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3]
+    env:
+      BROWSER_EVIDENCE_ARTIFACT: browser-shard-${{ matrix.shard }}-${{ github.sha }}
     defaults:
       run:
         working-directory: web
@@ -252,10 +254,10 @@ jobs:
       - name: Run browser-backed web contracts
         run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-shard=${{ matrix.shard }}/3 e2e/*-contract.test.ts e2e/live/*-contract.test.ts
       - name: Retain shard browser evidence
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
-          name: browser-shard-${{ matrix.shard }}-${{ github.sha }}
+          name: ${{ env.BROWSER_EVIDENCE_ARTIFACT }}
           path: web/e2e-artifacts/
           if-no-files-found: warn
           retention-days: 14
@@ -263,54 +265,15 @@ jobs:
   web:
     needs: [changes, web-e2e, web-browser]
     if: always() && needs.changes.outputs.web == 'true' && !cancelled()
-    # Keep cross-job browser evidence transfers on the hosted artifact network.
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Shards retain their own evidence. This gate only needs their outcomes.
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    timeout-minutes: 5
     steps:
       - name: Verify runner isolation and allocate a job-local directory
         id: scratch
         if: ${{ !cancelled() }}
         shell: bash
         run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
-      - name: Collect browser evidence
-        if: >-
-          ${{ !cancelled() && steps.scratch.outcome == 'success' && needs.changes.outputs.browser_contracts == 'true' }}
-        id: collect
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: browser-shard-*-${{ github.sha }}
-          path: ${{ steps.scratch.outputs.path }}/browser-evidence
-          merge-multiple: true
-      - name: Retain Overview trend browser evidence
-        if: >-
-          ${{ !cancelled() && steps.collect.outcome == 'success' }}
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: overview-trends-browser-${{ github.sha }}
-          path: ${{ steps.scratch.outputs.path }}/browser-evidence/overview-trends/
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Retain Request diagnostics browser failure evidence
-        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: request-diagnostics-browser-${{ github.sha }}
-          path: ${{ steps.scratch.outputs.path }}/browser-evidence/request-diagnostics/
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Retain monitoring interaction browser evidence
-        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: monitoring-interactions-browser-${{ github.sha }}
-          path: |
-            ${{ steps.scratch.outputs.path }}/browser-evidence/session-replay/
-            ${{ steps.scratch.outputs.path }}/browser-evidence/upstream-availability/
-            ${{ steps.scratch.outputs.path }}/browser-evidence/upstream-quota/
-            ${{ steps.scratch.outputs.path }}/browser-evidence/usage-analysis/
-            ${{ steps.scratch.outputs.path }}/browser-evidence/ui-system/
-          if-no-files-found: warn
-          retention-days: 14
       - name: Require all enabled Web checks
         if: ${{ !cancelled() }}
         env:
@@ -664,80 +627,33 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  network-proxy-contracts:
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_network_proxy_test
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB: memeloop_network_proxy_test
-          POSTGRES_USER: token_center
-          POSTGRES_PASSWORD: token_center
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U token_center -d memeloop_network_proxy_test"
-          --health-interval 5s --health-timeout 3s --health-retries 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-        with:
-          toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - name: Validate canonical proxies, legacy saves, snapshots, policies and tenant query plans
-        uses: ./.github/actions/checkout-plugin-examples
-      - name: Run network proxy contracts on both SQL backends
-        run: |
-          cargo test --locked --all-features --lib db::network_proxies:: -- --nocapture
-          cargo test --locked --all-features --lib db::transport_proxy_management:: -- --nocapture
-          cargo test --locked --all-features --lib db::transport_proxy_groups:: -- --nocapture
-          cargo test --locked --all-features --lib db::routing::egress:: -- --nocapture
-          cargo test --locked --all-features --lib plugin::network_proxy_strategy:: -- --nocapture
-
   rust-suite:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: suite-1
-            args: --partition hash:1/4 -E 'not binary(cucumber)'
+            args: --partition hash:1/4 -E 'not (binary(=cucumber) or binary(=archive_s3))'
           - name: suite-2
-            args: --partition hash:2/4 -E 'not binary(cucumber)'
+            args: --partition hash:2/4 -E 'not (binary(=cucumber) or binary(=archive_s3))'
           - name: suite-3
-            args: --partition hash:3/4 -E 'not binary(cucumber)'
+            args: --partition hash:3/4 -E 'not (binary(=cucumber) or binary(=archive_s3))'
           - name: suite-4
-            args: --partition hash:4/4 -E 'not binary(cucumber)'
+            args: --partition hash:4/4 -E 'not (binary(=cucumber) or binary(=archive_s3))'
           - name: cucumber
-            args: -E 'binary(cucumber)'
     env:
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
-      MTC_TEST_S3_ENDPOINT: http://127.0.0.1:9000
-      MTC_TEST_S3_BUCKET: memeloop-token-center-test
-      MTC_TEST_S3_ACCESS_KEY: token-center-test
-      MTC_TEST_S3_SECRET_KEY: token-center-test-secret
-      MTC_TEST_S3_LIST_ONLY_ACCESS_KEY: mtc-list-only
-      MTC_TEST_S3_LIST_ONLY_SECRET_KEY: mtc-list-only-secret
     services:
       postgres:
-        image: postgres:16-alpine
+        image: ${{ (needs.changes.outputs.isolated != 'true' || github.triggering_actor != github.actor) && 'postgres:16-alpine' || '' }}
         env:
           POSTGRES_DB: memeloop_token_center_test
           POSTGRES_USER: token_center
@@ -750,52 +666,50 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/local-postgres
+        if: runner.environment == 'self-hosted'
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - name: Install PostgreSQL and SQLite migration clients
-        timeout-minutes: 15
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          test -s /etc/apt/sources.list.d/ubuntu.sources
-          apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
-          sudo apt-get "${apt_sources[@]}" \
-            -o Acquire::Retries=3 \
-            -o DPkg::Lock::Timeout=60 \
-            update
-          sudo apt-get "${apt_sources[@]}" \
-            -o Acquire::Retries=3 \
-            -o DPkg::Lock::Timeout=60 \
-            install --yes --no-install-recommends postgresql-client sqlite3
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
       - name: Start MinIO and create integration-test bucket
+        if: matrix.name == 'cucumber'
         run: |
-          minio_id=$(node scripts/ci/fixture-image.ts ghcr.io/weftsh/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e)
-          docker run --detach --name mtc-test-minio --publish 9000:9000 \
-            --tmpfs /data:rw,size=2g \
-            --env MINIO_ROOT_USER=token-center-test \
-            --env MINIO_ROOT_PASSWORD=token-center-test-secret \
-            "$minio_id" server /data
+          set -euo pipefail
+          mc_dir="$(mktemp -d "$RUNNER_TEMP/mtc-minio-client.XXXXXX")"
+          mc_binary="$mc_dir/mc"
+          if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+            install -m 0400 /opt/gha-fixtures/minio/usr/bin/{minio,mc} "$mc_dir"
+            echo "7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f  $mc_dir/minio" | sha256sum --check --strict
+            chmod 0500 "$mc_dir/minio"
+            mkdir "$mc_dir/data"
+            MINIO_ROOT_USER=token-center-test MINIO_ROOT_PASSWORD=token-center-test-secret \
+              "$mc_dir/minio" server --address 127.0.0.1:9000 --console-address 127.0.0.1:9001 "$mc_dir/data" >"$mc_dir/server.log" 2>&1 &
+          else
+            minio_id=$(node scripts/ci/fixture-image.ts ghcr.io/weftsh/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e)
+            docker run --detach --name mtc-test-minio --publish 127.0.0.1:9000:9000 \
+              --tmpfs /data:rw,size=2g \
+              --env MINIO_ROOT_USER=token-center-test \
+              --env MINIO_ROOT_PASSWORD=token-center-test-secret \
+              "$minio_id" server /data
+            curl --fail --location --retry 3 --max-time 120 \
+              https://github.com/minio/mc/releases/download/RELEASE.2025-08-13T08-35-41Z/mc.linux-amd64.RELEASE.2025-08-13T08-35-41Z \
+              --output "$mc_binary"
+          fi
           for attempt in $(seq 1 30); do
             if curl --fail --silent http://127.0.0.1:9000/minio/health/live >/dev/null; then
               break
             fi
             if [ "$attempt" -eq 30 ]; then
-              docker logs mtc-test-minio
+              if [[ "$RUNNER_ENVIRONMENT" != self-hosted ]]; then docker logs mtc-test-minio; fi
               exit 1
             fi
             sleep 1
           done
-          mc_dir="$(mktemp -d "$RUNNER_TEMP/mtc-minio-client.XXXXXX")"
-          mc_binary="$mc_dir/mc"
-          curl --fail --location --retry 3 --max-time 120 \
-            https://github.com/minio/mc/releases/download/RELEASE.2025-08-13T08-35-41Z/mc.linux-amd64.RELEASE.2025-08-13T08-35-41Z \
-            --output "$mc_binary"
           echo "01f866e9c5f9b87c2b09116fa5d7c06695b106242d829a8bb32990c00312e891  $mc_binary" | sha256sum --check --strict
           chmod 0500 "$mc_binary"
           export MC_CONFIG_DIR="$mc_dir/config"
@@ -804,18 +718,36 @@ jobs:
           "$mc_binary" admin user add test mtc-list-only mtc-list-only-secret
           "$mc_binary" admin policy create test mtc-list-only "$PWD/tests/fixtures/minio-list-only-policy.json"
           "$mc_binary" admin policy attach test mtc-list-only --user mtc-list-only
+          {
+            echo 'MTC_TEST_S3_ENDPOINT=http://127.0.0.1:9000'
+            echo 'MTC_TEST_S3_BUCKET=memeloop-token-center-test'
+            echo 'MTC_TEST_S3_ACCESS_KEY=token-center-test'
+            echo 'MTC_TEST_S3_SECRET_KEY=token-center-test-secret'
+            echo 'MTC_TEST_S3_LIST_ONLY_ACCESS_KEY=mtc-list-only'
+            echo 'MTC_TEST_S3_LIST_ONLY_SECRET_KEY=mtc-list-only-secret'
+          } >> "$GITHUB_ENV"
       - name: Start isolated RustFS for recovery acceptance
         if: matrix.name == 'cucumber'
         env:
           RUSTFS_ACCESS_KEY: rustfs-test-fixture
           RUSTFS_SECRET_KEY: synthetic-test-only-secret-707
         run: |
-          docker run --detach --name mtc-cucumber-rustfs --publish 127.0.0.1:19000:9000 \
-            --memory 1g --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY \
-            --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false \
-            --env RUSTFS_OBS_LOG_DIRECTORY= --env RUSTFS_OBS_LOGGER_LEVEL=warn \
-            --entrypoint /usr/bin/rustfs \
-            rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2 /data
+          if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+            dir=$(mktemp -d "$RUNNER_TEMP/mtc-rustfs.XXXXXX")
+            install -m 0400 /opt/gha-fixtures/rustfs/usr/bin/rustfs "$dir/rustfs"
+            echo "96eab436e123765d17ca432419750ddc02836de503310615dfee7b6e9e0d5ecc  $dir/rustfs" | sha256sum --check --strict
+            chmod 0500 "$dir/rustfs"
+            mkdir "$dir/data"
+            RUSTFS_ADDRESS=127.0.0.1:19000 RUSTFS_CONSOLE_ENABLE=false RUSTFS_OBS_LOG_DIRECTORY= RUSTFS_OBS_LOGGER_LEVEL=warn \
+              "$dir/rustfs" "$dir/data" >"$dir/server.log" 2>&1 &
+          else
+            docker run --detach --name mtc-cucumber-rustfs --publish 127.0.0.1:19000:9000 \
+              --memory 1g --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY \
+              --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false \
+              --env RUSTFS_OBS_LOG_DIRECTORY= --env RUSTFS_OBS_LOGGER_LEVEL=warn \
+              --entrypoint /usr/bin/rustfs \
+              rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2 /data
+          fi
           endpoint=http://127.0.0.1:19000
           bucket=mtc-cucumber-recovery
           for attempt in $(seq 1 60); do
@@ -832,9 +764,10 @@ jobs:
             fi
             sleep 2
           done
-          docker logs mtc-cucumber-rustfs
+          if [[ "$RUNNER_ENVIRONMENT" != self-hosted ]]; then docker logs mtc-cucumber-rustfs; fi
           exit 1
       - name: Install pinned cargo-nextest
+        if: matrix.name != 'cucumber'
         run: |
           curl --fail --location --retry 3 --max-time 120 \
             --output "$RUNNER_TEMP/cargo-nextest.tar.gz" \
@@ -847,6 +780,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ matrix.name }}" = "cucumber" ]; then
+            cargo test --locked --all-features --test archive_s3
             # cucumber's harness rejects nextest's --list probe.
             cargo test --locked --all-features --test cucumber
           else
@@ -865,10 +799,10 @@ jobs:
   migration-smoke:
     needs: changes
     if: needs.changes.outputs.migration == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     services:
       postgres:
-        image: postgres:16-alpine
+        image: ${{ (needs.changes.outputs.isolated != 'true' || github.triggering_actor != github.actor) && 'postgres:16-alpine' || '' }}
         env:
           POSTGRES_DB: memeloop_token_center_test
           POSTGRES_USER: token_center
@@ -888,7 +822,24 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: ./.github/actions/local-postgres
+        if: runner.environment == 'self-hosted'
+      - name: Install SQLite from the signed distribution index in a job-local directory
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          tools=$(mktemp -d "$RUNNER_TEMP/sql-tools.XXXXXXXX")
+          cd "$tools"
+          mkdir -p lists/partial archives/partial
+          test -s /etc/apt/sources.list.d/debian.sources
+          opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/debian.sources -o Dir::Etc::sourceparts=- -o Dir::State::lists="$tools/lists" -o Dir::Cache="$tools" -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o APT::Update::Error-Mode=any)
+          apt-get "${opts[@]}" update
+          apt-get "${opts[@]}" download sqlite3 libsqlite3-0
+          for package in *.deb; do dpkg-deb -x "$package" "$tools/root"; done
+          echo "$tools/root/usr/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$tools/root/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
       - name: Install PostgreSQL and SQLite clients for migration acceptance
+        if: runner.environment != 'self-hosted'
         timeout-minutes: 15
         env:
           DEBIAN_FRONTEND: noninteractive

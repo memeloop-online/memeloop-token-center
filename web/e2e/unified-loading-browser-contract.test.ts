@@ -46,7 +46,7 @@ async function saveManifest() {
       applied_source_commits: commits,
       source_sha256: Object.fromEntries(sourceFiles.map((file) => [file, createHash('sha256').update(execFileSync('git', ['show', `HEAD:${file}`], { cwd: repository })).digest('hex')])),
       ci_run_url: process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : null,
-      job: process.env.GITHUB_JOB || null, artifact: `monitoring-interactions-browser-${integrated}`,
+      job: process.env.GITHUB_JOB || null, artifact: process.env.BROWSER_EVIDENCE_ARTIFACT || null,
       writer: 'web/e2e/unified-loading-browser-contract.test.ts', fixture: 'web/e2e/fixtures/resource-loading.tsx', source: sourceFiles,
       seed: 'loading-alpha-beta-one-two-v1', clock, device_scale_factor: 1, reduced_motion: 'reduce',
       matrix_scope: 'shared loading only; account-workspace and navigation-identity are separate writers, not claimed here',
