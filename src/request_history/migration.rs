@@ -81,6 +81,9 @@ pub enum HistoryCommand {
     ExportPage {
         #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(i64).range(1..=500))]
         page_size: i64,
+        /// Read a JSON array of reviewed native {identity,revision} pairs from stdin.
+        #[arg(long)]
+        native_page: bool,
     },
     /// Deliver only one already-journaled event revision; no source cursor is advanced.
     ExportExactEvent {
@@ -354,8 +357,21 @@ pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, 
             }
             drain(&database, &client, page_size).await?;
         }
+        HistoryCommand::ExportPage {
+            page_size,
+            native_page: true,
+        } => {
+            let scopes = super::exact_native::parse_page(std::io::stdin().lock(), page_size)?;
+            let reader = ClickHouse::reader_from_env(
+                database
+                    .http_clients
+                    .handle(crate::http_settings::HttpPurpose::General),
+            )?
+            .ok_or(HistoryError::Invalid("history reader required"))?;
+            return super::exact_native::deliver_page(&database, &client, &reader, &scopes).await;
+        }
         HistoryCommand::ExportPage { .. } | HistoryCommand::ExportExactEvent { .. } => {
-            let page_size = if let HistoryCommand::ExportPage { page_size } = command {
+            let page_size = if let HistoryCommand::ExportPage { page_size, .. } = command {
                 page_size
             } else {
                 1
@@ -370,7 +386,7 @@ pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, 
                     &lease_database,
                     &client,
                     page_size,
-                    exact_scope.as_ref(),
+                    exact_scope.as_slice(),
                 )
                 .await
                 {
@@ -447,7 +463,7 @@ pub(super) async fn export_batch(
     client: &ClickHouse,
     page_size: i64,
 ) -> Result<ExportReport, ExportFailure> {
-    export_batch_scoped(database, lease_database, client, page_size, None).await
+    export_batch_scoped(database, lease_database, client, page_size, &[]).await
 }
 
 pub(super) async fn export_batch_scoped(
@@ -455,7 +471,7 @@ pub(super) async fn export_batch_scoped(
     lease_database: &Database,
     client: &ClickHouse,
     page_size: i64,
-    scope: Option<&super::ExactEventExport>,
+    scopes: &[super::ExactHistoryExport],
 ) -> Result<ExportReport, ExportFailure> {
     let started = std::time::Instant::now();
     let failure = |stage, error| ExportFailure {
@@ -476,13 +492,30 @@ pub(super) async fn export_batch_scoped(
         .map_err(|error| failure("lease", error))?;
     let selection_ms = started.elapsed().as_millis() as u64;
     let phase = std::time::Instant::now();
-    let snapshots = database
-        .history_pending_scoped(page_size, ceiling, scope)
-        .await
-        .map_err(|error| failure("capture_materialize", error))?;
-    if scope.is_some_and(|scope| snapshots.iter().any(|row| !scope.matches(row))) {
-        return Err(failure("scope", HistoryError::Mismatch));
-    }
+    let snapshots = if scopes.is_empty() {
+        database
+            .history_pending_scoped(page_size, ceiling, None)
+            .await
+            .map_err(|error| failure("capture_materialize", error))?
+    } else {
+        let mut page = Vec::with_capacity(scopes.len());
+        for scope in scopes {
+            let rows = database
+                .history_pending_scoped(1, ceiling, Some(scope))
+                .await
+                .map_err(|error| failure("capture_materialize", error))?;
+            if rows.iter().any(|row| !scope.matches(row)) {
+                return Err(failure("scope", HistoryError::Mismatch));
+            }
+            if scope.identity.source == "native" {
+                super::exact_native::validate_prepared(database, scope, rows.first())
+                    .await
+                    .map_err(|error| failure("scope", error))?;
+            }
+            page.extend(rows);
+        }
+        page
+    };
     let materialize_ms = phase.elapsed().as_millis() as u64;
     let failure = |stage, error| ExportFailure {
         stage,

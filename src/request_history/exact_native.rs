@@ -6,6 +6,78 @@ use sqlx::Row;
 use super::{ClickHouse, ExactHistoryExport, HistoryError, HistoryIdentity, HistorySnapshot};
 use crate::db::Database;
 
+pub(super) fn parse_page(
+    input: impl std::io::Read,
+    page_size: i64,
+) -> Result<Vec<ExactHistoryExport>, HistoryError> {
+    let mut scopes: Vec<ExactHistoryExport> = serde_json::from_reader(input)?;
+    let mut requests = std::collections::HashSet::new();
+    if scopes.is_empty()
+        || scopes.len() as i64 > page_size
+        || scopes.iter().any(|scope| {
+            scope.identity.source != "native"
+                || scope.revision <= 0
+                || !requests.insert(scope.identity.request_id)
+        })
+    {
+        return Err(HistoryError::Invalid("invalid native history page"));
+    }
+    scopes.sort_by_key(|scope| scope.revision);
+    Ok(scopes)
+}
+
+pub(super) async fn deliver_page(
+    database: &Database,
+    writer: &ClickHouse,
+    reader: &ClickHouse,
+    scopes: &[ExactHistoryExport],
+) -> Result<serde_json::Value, HistoryError> {
+    if scopes.is_empty() || database.history_mode().await? == "off" {
+        return Err(HistoryError::Changed);
+    }
+    let (write_target, read_target) =
+        tokio::try_join!(writer.target_identity(), reader.target_identity())?;
+    if write_target != read_target {
+        return Err(HistoryError::Mismatch);
+    }
+    let lease = database.history_delivery_pool();
+    let report = super::migration::export_batch_scoped(
+        database,
+        &lease,
+        writer,
+        scopes.len() as i64,
+        scopes,
+    )
+    .await
+    .map_err(|failure| {
+        tracing::warn!(stage=failure.stage, attempted=failure.attempted, acked=?failure.acked,
+            diagnostic=%failure.error.safe_diagnostic(), "native page delivery failed");
+        failure.error
+    })?;
+    // Replays may have no pending rows. Count only durable receipts that
+    // independently match the exact FINAL snapshot, including its statistics.
+    for chunk in scopes.chunks(16) {
+        let identities: Vec<_> = chunk.iter().map(|scope| scope.identity.clone()).collect();
+        let stored = reader.baseline_snapshots(&identities).await?;
+        for (scope, snapshot) in chunk.iter().zip(stored) {
+            let snapshot = snapshot.ok_or(HistoryError::Mismatch)?;
+            let receipt = head(database, &scope.identity).await?;
+            if !scope.matches(&snapshot)
+                || snapshot.statistics.is_none()
+                || receipt.revision != scope.revision
+                || receipt.acknowledged_revision != Some(scope.revision)
+                || receipt.acknowledged_hash != Some(super::canonical_hash(&snapshot)?)
+            {
+                return Err(HistoryError::Mismatch);
+            }
+        }
+    }
+    Ok(
+        serde_json::json!({"status":"completed","attempted":report.attempted,
+        "acked":report.acked,"verified":scopes.len(),"operation_failed":false}),
+    )
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct NativeHead {
     revision: i64,
@@ -32,6 +104,25 @@ async fn head(database: &Database, identity: &HistoryIdentity) -> Result<NativeH
         acknowledged_revision: row.try_get("acknowledged_revision")?,
         acknowledged_hash: row.try_get("acknowledged_hash")?,
     })
+}
+
+pub(super) async fn validate_prepared(
+    database: &Database,
+    scope: &ExactHistoryExport,
+    prepared: Option<&HistorySnapshot>,
+) -> Result<(), HistoryError> {
+    let current = head(database, &scope.identity).await?;
+    if current.revision != scope.revision
+        || match prepared {
+            Some(row) => {
+                row.statistics.is_none() || current.acknowledged_revision == Some(scope.revision)
+            }
+            None => current.acknowledged_revision != Some(scope.revision),
+        }
+    {
+        return Err(HistoryError::Changed);
+    }
+    Ok(())
 }
 
 /// The exact recovery caller supplies only the reviewed identity. Its current
@@ -69,7 +160,7 @@ pub(crate) async fn deliver(
             &lease_database,
             writer,
             1,
-            Some(&scope),
+            std::slice::from_ref(&scope),
         )
         .await
         .map_err(|failure| failure.error)?;

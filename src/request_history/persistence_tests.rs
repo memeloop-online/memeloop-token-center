@@ -1536,6 +1536,59 @@ async fn request_history_real_services_acceptance_event_original_survives_ack_an
     admin.close().await;
 }
 
+async fn exercise_reviewed_native_page(
+    database: &Database,
+    writer: &ClickHouse,
+    reader: &ClickHouse,
+) {
+    use crate::request_history::exact_native::{deliver_page, parse_page};
+    let mut rows = Vec::new();
+    for _ in 0..2 {
+        let (key, request, _) = seed(database).await;
+        finish(database, request).await;
+        // A trigger-only correction is journaled before an immutable head exists.
+        sqlx::query("UPDATE request_records SET duration_ms=42 WHERE id=$1")
+            .bind(request.to_string())
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        let row = sqlx::query("SELECT revision,created_at FROM request_history_export WHERE source='native' AND request_id=$1")
+            .bind(request.to_string()).fetch_one(&database.pool).await.unwrap();
+        rows.push(serde_json::json!({"identity":{"source":"native","request_id":request,
+            "key_id":key.key_id,"tenant_id":key.tenant_id,"created_at":row.get::<i64,_>("created_at")},
+            "revision":row.get::<i64,_>("revision")}));
+    }
+    let input = serde_json::to_vec(&rows).unwrap();
+    assert!(parse_page(&input[..], 1).is_err());
+    assert!(parse_page(&b"[]"[..], 2).is_err());
+    let scopes = parse_page(&input[..], 2).unwrap();
+    let mut stale = scopes.clone();
+    stale[1].revision += 1;
+    assert!(
+        deliver_page(database, writer, reader, &stale)
+            .await
+            .is_err()
+    );
+    let result = deliver_page(database, writer, reader, &scopes)
+        .await
+        .unwrap();
+    assert_eq!(result["acked"], 2);
+    assert_eq!(result["verified"], 2);
+    let replay = deliver_page(database, writer, reader, &scopes)
+        .await
+        .unwrap();
+    assert_eq!(replay["attempted"], 0);
+    assert_eq!(replay["verified"], 2);
+    for scope in scopes {
+        let stored = reader
+            .baseline_snapshot(&scope.identity)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.statistics.unwrap().cost_micros, Some(17));
+    }
+}
+
 #[tokio::test]
 #[ignore = "existing CI supplies real PostgreSQL and ClickHouse services"]
 async fn request_history_real_services_acceptance_native_original_survives_ack_and_source_removal()
@@ -1653,6 +1706,9 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
         if terminal_case {
             let (writer, reader) =
                 crate::request_history::exact_native::fixture_roles(&endpoint, &schema).await;
+            if !cas_case {
+                exercise_reviewed_native_page(&database, &writer, &reader).await;
+            }
             // Use the reviewed native head, never the event-only selector or a
             // page export. Both unrelated work and source cursors must survive.
             let unrelated_before: Vec<(i64, String, String)> = sqlx::query_as(
