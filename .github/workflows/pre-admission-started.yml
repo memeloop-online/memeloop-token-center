@@ -3,6 +3,9 @@ on:
   pull_request:
     paths:
       - src/db/requests/**
+      - src/db/request_history.rs
+      - src/db/request_history/bootstrap.rs
+      - src/db/request_history/terminal_projection_guard_tests.rs
       - src/db/tests/terminal_projection/exact_recovery.rs
       - migrations/common/0164_proxy_started_obligation.sql
       - .github/workflows/pre-admission-started.yml
@@ -36,6 +39,8 @@ jobs:
       - uses: ./.github/actions/checkout-plugin-examples
       - name: Verify admission cursor isolation and durable lifecycle publication
         run: |
+          cargo test --locked --all-features --lib request_history_real_services_acceptance_terminal_claim_ignores_export_lock -- --ignored --nocapture
+          cargo test --locked --all-features --lib postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_effects -- --nocapture
           cargo test --locked --all-features --lib db::tests::terminal_projection::exact_recovery:: -- --nocapture --test-threads=1
           cargo test --locked --all-features --lib db::requests::operational_terminal::tests -- --nocapture --test-threads=1
           cargo test --locked --all-features --lib forwarding_admission_snapshot_commits_and_failures_roll_back_for_both_modes -- --nocapture
