@@ -4234,24 +4234,46 @@ async fn exact_prefix_contract(url: String) {
 
     let mut tx = db.pool.begin().await.unwrap();
     let mut branch = atoms[..=split].to_vec();
-    branch[split] = atoms[split + 1].clone();
+    let shared = 40;
+    branch[shared] = atoms[split + 1].clone();
     let fork = build_prefix(&branch);
     materialize_conversation_content_in_transaction(
         &mut tx,
         &tenant,
-        &branch[split..],
-        &fork[split..],
+        &branch[shared..],
+        &fork[shared..],
+        2,
+    )
+    .await
+    .unwrap();
+    // Two different depths share most of their missing ancestry. Both
+    // branches diverge from the stored exact chain well beyond one page.
+    let fork_at = 805;
+    let mut sibling = branch[..972].to_vec();
+    sibling[fork_at] = atoms[split + 2].clone();
+    let sibling_nodes = build_prefix(&sibling);
+    materialize_conversation_content_in_transaction(
+        &mut tx,
+        &tenant,
+        &sibling[fork_at..],
+        &sibling_nodes[fork_at..],
         2,
     )
     .await
     .unwrap();
     let stored = materialize(&mut tx).await;
     let hashes = bounded_atom_hashes(&branch);
-    let candidates = sqlx::query("SELECT CAST($1 AS TEXT) AS atom_hashes_json")
-        .bind(serde_json::to_string(&prefix_storage::Fingerprint::from_hashes(&hashes)).unwrap())
-        .fetch_all(&mut *tx)
-        .await
-        .unwrap();
+    let sibling_hashes = bounded_atom_hashes(&sibling);
+    let candidates = sqlx::query(
+        "SELECT CAST($1 AS TEXT) AS atom_hashes_json UNION ALL SELECT CAST($2 AS TEXT)",
+    )
+    .bind(serde_json::to_string(&prefix_storage::Fingerprint::from_hashes(&hashes)).unwrap())
+    .bind(
+        serde_json::to_string(&prefix_storage::Fingerprint::from_hashes(&sibling_hashes)).unwrap(),
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
     let prepared = prefix_storage::PreparedCandidatePaths::load(
         &mut tx,
         tenant.clone(),
@@ -4268,6 +4290,16 @@ async fn exact_prefix_contract(url: String) {
         prefix_storage::candidate_hashes(&candidates[0], graph).unwrap(),
         hashes
     );
+    assert_eq!(
+        prefix_storage::candidate_hashes(&candidates[1], graph).unwrap(),
+        sibling_hashes
+    );
+    let expected = branch.len() - shared + sibling.len() - fork_at;
+    assert_eq!(graph.nodes.len(), nodes.len() + expected);
+    assert_eq!(graph.page_sizes.iter().sum::<usize>(), expected);
+    let budget = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
+    assert!(graph.page_sizes.iter().all(|count| *count <= budget));
+    assert!(graph.page_sizes.len() > 1);
     sqlx::query("UPDATE context_nodes SET atom_hash='corrupt' WHERE tenant_id=$1 AND depth=2")
         .bind(&tenant)
         .execute(&mut *tx)

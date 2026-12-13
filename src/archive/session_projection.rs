@@ -1522,6 +1522,7 @@ impl Context {
                 gaps,
             },
         };
+        let prefix_start = std::time::Instant::now();
         for page in nodes.chunks(PAGE_SIZE) {
             self.runtime
                 .block_on(futures_util::future::try_join_all(page.iter().map(
@@ -1540,6 +1541,9 @@ impl Context {
                     },
                 )))?;
         }
+        tracing::debug!(request_id = %request, stage = "prefix_nodes_published",
+            nodes = nodes.len(), pages = nodes.len().div_ceil(PAGE_SIZE),
+            elapsed_ms = prefix_start.elapsed().as_millis(), "conversation projection stage");
         for start in (0..atoms.len()).step_by(PAGE_SIZE) {
             let mut instances = Vec::new();
             for ordinal in start..(start + PAGE_SIZE).min(atoms.len()) {
