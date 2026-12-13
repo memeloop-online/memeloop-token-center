@@ -1539,6 +1539,33 @@ pub async fn recover_exact_secondary_session_body(
     Ok((true, projected?))
 }
 
+/// Finish the verified request copy and identify its exact native snapshot.
+pub async fn deliver_exact_request_archive_copy(
+    db: &crate::db::Database,
+    exact: &crate::db::ExactRequestArchiveCopy,
+) -> Result<bool, AppError> {
+    if !db.exact_request_archive_copy_is_bound(exact).await?
+        || !db.exact_request_archive_root_is_readable(exact).await?
+    {
+        return Ok(false);
+    }
+    let identity = crate::request_history::HistoryIdentity {
+        source: "native".into(),
+        tenant_id: exact.tenant_id,
+        key_id: exact.key_id,
+        request_id: exact.request_id,
+        created_at: exact.created_at,
+    };
+    deliver_reviewed_archive_history(
+        db,
+        &identity,
+        &exact.request.object_locator,
+        exact.response_gap.as_deref(),
+    )
+    .await?;
+    db.exact_request_archive_copy_is_bound(exact).await
+}
+
 /// Open only the stores needed for this reviewed archive recovery.
 pub async fn connect_reviewed_session_archive(
     config: &crate::config::Config,
@@ -1562,13 +1589,6 @@ pub async fn deliver_exact_secondary_session_history(
     let Some(sources) = db.reviewed_session_body_history_sources(exact).await? else {
         return Ok(false);
     };
-    let http = db
-        .http_clients
-        .handle(crate::http_settings::HttpPurpose::General);
-    let writer = crate::request_history::ClickHouse::from_env_role(http.clone(), "WRITER")?
-        .ok_or_else(|| AppError::storage("exact_session_body_history_target_unavailable"))?;
-    let reader = crate::request_history::ClickHouse::reader_from_env(http)?
-        .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
     let identity = crate::request_history::HistoryIdentity {
         source: "native".into(),
         tenant_id: exact.tenant_id,
@@ -1576,15 +1596,44 @@ pub async fn deliver_exact_secondary_session_history(
         request_id: exact.request_id,
         created_at: exact.created_at,
     };
+    deliver_reviewed_archive_history(
+        db,
+        &identity,
+        &sources[0].object_locator,
+        Some(&sources[1].object_locator),
+    )
+    .await?;
+    Ok(true)
+}
+
+async fn deliver_reviewed_archive_history(
+    db: &crate::db::Database,
+    identity: &crate::request_history::HistoryIdentity,
+    request: &str,
+    response: Option<&str>,
+) -> Result<(), AppError> {
+    let http = db
+        .http_clients
+        .handle(crate::http_settings::HttpPurpose::General);
+    let writer = crate::request_history::ClickHouse::from_env_role(http.clone(), "WRITER")?
+        .ok_or_else(|| AppError::storage("exact_session_body_history_target_unavailable"))?;
+    let reader = crate::request_history::ClickHouse::reader_from_env(http)?
+        .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
     let history =
-        crate::request_history::exact_native::deliver(db, &writer, &reader, &identity).await?;
-    let archive = &history.read_model["archive"];
-    if archive["request_object"].as_str() != Some(sources[0].object_locator.as_str())
-        || archive["response_object"].as_str() != Some(sources[1].object_locator.as_str())
-    {
+        crate::request_history::exact_native::deliver(db, &writer, &reader, identity).await?;
+    if !reviewed_archive_matches(&history.read_model["archive"], request, response) {
         return Err(AppError::storage("exact_session_body_history_changed"));
     }
-    Ok(true)
+    Ok(())
+}
+
+fn reviewed_archive_matches(
+    archive: &serde_json::Value,
+    request: &str,
+    response: Option<&str>,
+) -> bool {
+    archive["request_object"].as_str() == Some(request)
+        && archive.get("response_object") == Some(&serde_json::json!(response))
 }
 
 async fn archive_session_body_with_lease(
@@ -1933,7 +1982,7 @@ async fn archive_session_body_with_result(
         db.project_claimed_conversation_projection_task(lease_owner, request_id)
             .await
     };
-    tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), stage = "semantic_projection_done", "conversation projection stage");
+    tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), projected = result.as_ref().ok().copied(), stage = "semantic_projection_done", "conversation projection stage");
     let projected = result?;
     #[cfg(test)]
     if projected && coverage_complete {
@@ -2000,6 +2049,26 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn reviewed_archive_requires_an_explicit_response_gap() {
+        use serde_json::json;
+
+        let mut archive = json!({"request_object": "request"});
+        assert!(!reviewed_archive_matches(&archive, "request", None));
+        for value in [json!(1), json!({}), json!("response")] {
+            archive["response_object"] = value;
+            assert!(!reviewed_archive_matches(&archive, "request", None));
+        }
+        assert!(reviewed_archive_matches(
+            &archive,
+            "request",
+            Some("response")
+        ));
+        archive["response_object"] = json!(null);
+        assert!(reviewed_archive_matches(&archive, "request", None));
+        assert!(!reviewed_archive_matches(&archive, "other", None));
+    }
 
     #[tokio::test]
     async fn sqlite_archive_commits_while_heartbeat_renewal_is_pending() {

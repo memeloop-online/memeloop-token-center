@@ -4243,10 +4243,61 @@ async fn exact_secondary_claim_contract(url: String) {
         .put_tenant_content(exact.tenant_id, request_bytes.clone())
         .await
         .unwrap();
-    assert_eq!(
-        crate::worker::recover_exact_secondary_session_body(&recovery_db, archive, &exact)
+    let projected_count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='projected'",
+        )
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let before_events = projected_count().await;
+    let recovery =
+        crate::worker::recover_exact_secondary_session_body(&recovery_db, archive, &exact);
+    let recovered = if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        // Sequence changes survive rollback. Two acknowledgements under a
+        // held cursor prove a second final transaction reached publication.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE exact_projection_acks;
+             CREATE FUNCTION count_exact_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM nextval('exact_projection_acks'); RETURN NEW; END $$;
+             CREATE TRIGGER exact_ack AFTER UPDATE OF projected_at ON conversation_projection_outbox
+             FOR EACH ROW WHEN (OLD.projected_at IS NULL AND NEW.projected_at IS NOT NULL)
+             EXECUTE FUNCTION count_exact_ack()",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let mut gate = db.pool.begin().await.unwrap();
+        crate::db::requests::lifecycle::lock_request_event_cursor(&mut gate)
             .await
-            .unwrap(),
+            .unwrap();
+        let release = async {
+            loop {
+                let attempts: i64 =
+                    sqlx::query_scalar("SELECT last_value FROM exact_projection_acks")
+                        .fetch_one(&mut *gate)
+                        .await
+                        .unwrap();
+                if attempts >= 2 {
+                    break;
+                }
+                tokio::time::sleep(crate::worker::PROJECTION_INTERVAL).await;
+            }
+            assert_eq!(projected_count().await, before_events);
+            gate.rollback().await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(recovery, release).0
+        })
+        .await
+        .expect("prepared exact projection retries after a real cursor conflict")
+    } else {
+        recovery.await
+    };
+    assert_eq!(
+        recovered.unwrap(),
         (true, true),
         "the original reviewed input can retry after the actual content returns"
     );
@@ -4257,6 +4308,7 @@ async fn exact_secondary_claim_contract(url: String) {
         (false, false),
         "an already published manifest must not acquire the projection lease again",
     );
+    assert_eq!(projected_count().await, before_events + 1);
     let bound = db
         .session_body_locators(exact.request_id)
         .await
@@ -4310,4 +4362,136 @@ async fn exact_secondary_claim_contract(url: String) {
             .unwrap()
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn exact_request_archive_binding_requires_published_readable_root() {
+    run_sqlite(exact_request_archive_root_contract).await;
+    run_postgres(None, exact_request_archive_root_contract).await;
+}
+
+async fn exact_request_archive_root_contract(url: String) {
+    use crate::archive_staging::{
+        ArchiveStagingIntentDigest, ArchiveStagingKey, ArchiveStagingLeaseOwner,
+        ArchiveStagingOwner, ArchiveStagingPurpose, BeginArchiveStagingInput,
+        BeginArchiveStagingResult,
+    };
+    for competing in [true, false] {
+        let fixture = Fixture::new(url.clone(), true).await;
+        let db = &fixture.state.db;
+        let archive = &fixture.state.archive;
+        let rid = fixture.request_id;
+        let id = rid.to_string();
+        let tenant = fixture.key.tenant_id;
+        let owner = Uuid::now_v7();
+        let old = format!("staging/proxy/{id}/request/{id}/body.json");
+        let gap = format!("gap://{id}/response");
+        let staging = ArchiveStagingKey::new(
+            ArchiveStagingOwner::ProxyRequest(rid),
+            ArchiveStagingPurpose::Request,
+            rid,
+        )
+        .unwrap();
+        let BeginArchiveStagingResult::Created(lease) = db
+            .begin_archive_staging_attempt(BeginArchiveStagingInput {
+                key: staging,
+                intent_digest: ArchiveStagingIntentDigest::new("ab".repeat(32)).unwrap(),
+                lease_token: Uuid::now_v7(),
+                lease_owner: ArchiveStagingLeaseOwner::new("exact-request-root-fixture").unwrap(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected a new legacy staging fixture");
+        };
+        let payload = Bytes::from_static(b"complete reviewed request");
+        assert!(db.abandon_archive_staging_attempt(&lease).await.unwrap());
+        let candidate = archive
+            .put_tenant_content(tenant, payload.clone())
+            .await
+            .unwrap();
+        let created_at: i64 =
+            sqlx::query_scalar("SELECT created_at FROM request_record_locators WHERE id=$1")
+                .bind(&id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE request_records SET request_object=$1,response_object=$2,completed_at=$3 WHERE id=$4 AND created_at=$3")
+            .bind(&old).bind(&gap).bind(created_at).bind(&id).execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE conversation_projection_outbox SET projected_at=NULL,terminal_lease_owner=$1,terminal_lease_expires_at=$2 WHERE request_id=$3")
+            .bind(owner.to_string()).bind(i64::MAX).bind(&id).execute(&db.pool).await.unwrap();
+        let exact = crate::db::ExactRequestArchiveCopy {
+            tenant_id: tenant,
+            key_id: fixture.key.key_id,
+            request_id: rid,
+            created_at,
+            lease_owner: owner,
+            old_locator: old.clone(),
+            response_gap: Some(gap.clone()),
+            request: candidate.clone(),
+        };
+
+        assert!(
+            db.bind_exact_request_archive_copy(&exact).await.is_err(),
+            "an absent old source cannot be verified"
+        );
+        assert!(
+            !db.exact_request_archive_copy_is_bound(&exact)
+                .await
+                .unwrap()
+        );
+        archive.put(&old, payload).await.unwrap();
+        assert!(
+            !db.bind_exact_request_archive_copy(&exact).await.unwrap(),
+            "missing root"
+        );
+        let original_root = if competing {
+            archive
+                .put_tenant_content(tenant, Bytes::from_static(b"competing request"))
+                .await
+                .unwrap()
+        } else {
+            candidate.clone()
+        };
+        archive
+            .publish_raw_capture(tenant, rid, "request", &original_root)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.bind_exact_request_archive_copy(&exact).await.unwrap(),
+            !competing
+        );
+        assert!(
+            !db.bind_exact_request_archive_copy(&exact).await.unwrap(),
+            "a repeated recovery cannot apply another transition"
+        );
+        assert_eq!(
+            db.exact_request_archive_copy_is_bound(&exact)
+                .await
+                .unwrap(),
+            !competing
+        );
+
+        let (request, response): (String, Option<String>) =
+            sqlx::query_as("SELECT request_object,response_object FROM request_records WHERE id=$1 AND created_at=$2")
+                .bind(&id).bind(created_at).fetch_one(&db.pool).await.unwrap();
+        let hold: Option<String> = sqlx::query_scalar(
+            "SELECT historical_retirement FROM archive_staging_attempts WHERE attempt_id=$1",
+        )
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(response.as_deref(), Some(gap.as_str()));
+        assert_eq!(
+            request,
+            if competing {
+                old.clone()
+            } else {
+                candidate.object_locator
+            }
+        );
+        assert_eq!(hold.is_some(), !competing);
+        assert!(archive.source_object_exists(&old).await.unwrap());
+    }
 }
