@@ -497,17 +497,13 @@ struct CapturedResponse {
 struct CaptureChunk {
     bytes: Bytes,
     credit: Option<tokio::sync::OwnedSemaphorePermit>,
-    acknowledged: tokio::sync::oneshot::Sender<()>,
     #[cfg(test)]
-    pause: Option<(
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    )>,
+    receipt: CaptureReceipt,
 }
 
+#[cfg(test)]
 struct CaptureReceipt {
-    acknowledged: tokio::sync::oneshot::Sender<()>,
-    #[cfg(test)]
+    acknowledged: Option<tokio::sync::oneshot::Sender<()>>,
     pause: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -580,23 +576,26 @@ impl CarrierCaptureInput {
             OfferedCaptureBytes::Original(bytes) => bytes,
             OfferedCaptureBytes::Coalesced(bytes) => Bytes::from(bytes),
         };
-        let (acknowledged, _completion) = tokio::sync::oneshot::channel();
         self.source
             .as_ref()
             .ok_or(CaptureOfferError::Closed)?
             .send(CaptureChunk {
                 bytes,
                 credit: Some(offered.credit),
-                acknowledged,
                 #[cfg(test)]
-                pause: self.write_pause.take(),
+                receipt: CaptureReceipt {
+                    acknowledged: None,
+                    pause: self.write_pause.take(),
+                },
             })
             .map_err(|_| CaptureOfferError::Closed)
     }
 
     fn flush_offer(&mut self) -> Result<(), CaptureOfferError> {
         if let Some(offered) = self.pending.take() {
-            if let OfferedCaptureBytes::Coalesced(bytes) = &offered.bytes {
+            if let OfferedCaptureBytes::Coalesced(bytes) = &offered.bytes
+                && bytes.len() == bytes.capacity()
+            {
                 self.block_bytes = (bytes.capacity() * 2).min(CAPTURE_COALESCE_BYTES);
             }
             self.send_offer(offered)?;
@@ -634,10 +633,9 @@ impl CarrierCaptureInput {
             && bytes.len() < CAPTURE_COALESCE_BYTES
             && pending.len() + bytes.len() <= CAPTURE_COALESCE_BYTES
         {
-            let capacity = self
-                .block_bytes
-                .max((pending.len() + bytes.len()).next_power_of_two())
-                .min(CAPTURE_COALESCE_BYTES);
+            // A pair larger than the current aggregation block can be sent
+            // now. Do not retain a power-of-two tail until a later frame/EOF.
+            let capacity = self.block_bytes.max(pending.len() + bytes.len());
             // Copying can keep old and new allocations alive simultaneously.
             // Acquire the entire new block before allocating; the original
             // credit remains held until both copies have completed.
@@ -687,9 +685,10 @@ impl CarrierCaptureInput {
                 .send(CaptureChunk {
                     bytes: bytes.slice(offset..end),
                     credit: None,
-                    acknowledged,
-                    #[cfg(test)]
-                    pause: self.write_pause.take(),
+                    receipt: CaptureReceipt {
+                        acknowledged: Some(acknowledged),
+                        pause: self.write_pause.take(),
+                    },
                 })
                 .map_err(|_| std::io::Error::other("capture closed"))?;
             // The receiver acknowledges only when capture has taken ownership
@@ -709,31 +708,34 @@ fn carrier_capture_stream(
 ) -> impl futures_util::Stream<
     Item = Result<(Bytes, Option<tokio::sync::OwnedSemaphorePermit>), AppError>,
 > + Send {
-    futures_util::stream::unfold(
+    #[cfg(not(test))]
+    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        let chunk = receiver.recv().await?;
+        Some((Ok((chunk.bytes, chunk.credit)), receiver))
+    });
+
+    // Only the test-only append-with-backpressure API observes consumption.
+    #[cfg(test)]
+    let stream = futures_util::stream::unfold(
         (receiver, None::<CaptureReceipt>),
         |(mut receiver, previous)| async move {
             if let Some(previous) = previous {
-                #[cfg(test)]
                 if let Some((entered, release)) = previous.pause {
                     let _ = entered.send(());
                     let _ = release.await;
                 }
-                let _ = previous.acknowledged.send(());
+                if let Some(acknowledged) = previous.acknowledged {
+                    let _ = acknowledged.send(());
+                }
             }
             let chunk = receiver.recv().await?;
             Some((
                 Ok((chunk.bytes, chunk.credit)),
-                (
-                    receiver,
-                    Some(CaptureReceipt {
-                        acknowledged: chunk.acknowledged,
-                        #[cfg(test)]
-                        pause: chunk.pause,
-                    }),
-                ),
+                (receiver, Some(chunk.receipt)),
             ))
         },
-    )
+    );
+    stream
 }
 
 struct CaptureQueueMemory {
@@ -2030,6 +2032,15 @@ mod tests {
         let budget = Arc::new(
             crate::gateway_body::memory::ProxyMemoryBudget::new_archive_source(capacity as u64),
         );
+        offered_with_budget(budget)
+    }
+
+    fn offered_with_budget(
+        budget: Arc<crate::gateway_body::memory::ProxyMemoryBudget>,
+    ) -> (
+        CarrierCaptureInput,
+        tokio::sync::mpsc::UnboundedReceiver<CaptureChunk>,
+    ) {
         let (source, receiver) = tokio::sync::mpsc::unbounded_channel();
         let (progress, _) = tokio::sync::watch::channel((0, false));
         (
@@ -2086,6 +2097,40 @@ mod tests {
             );
             assert_eq!(input.budget.snapshot().0, 0);
         }
+    }
+
+    #[test]
+    fn concurrent_response_pairs_hold_only_their_paid_bytes_until_consumed() {
+        const STREAMS: usize = 1024;
+        const HEAD: usize = 4975;
+        const BODY: usize = 22419;
+        let budget = Arc::new(
+            crate::gateway_body::memory::ProxyMemoryBudget::new_archive_source(
+                super::super::RAW_SOURCE_MEMORY_BYTES as u64,
+            ),
+        );
+        let mut streams: Vec<_> = (0..STREAMS)
+            .map(|_| {
+                let (mut input, receiver) = offered_with_budget(budget.clone());
+                input.offer(Bytes::from(vec![b'a'; HEAD])).unwrap();
+                (input, receiver)
+            })
+            .collect();
+        // All receivers stay parked: no progress depends on an archive worker.
+        for (input, _) in &mut streams {
+            input.offer(Bytes::from(vec![b'b'; BODY - HEAD])).unwrap();
+            assert!(input.pending.is_none());
+        }
+        let per_stream = (BODY + 256).div_ceil(256) * 256;
+        assert_eq!(budget.snapshot().0, STREAMS * per_stream);
+        for (_, receiver) in &mut streams {
+            let chunk = receiver.try_recv().unwrap();
+            assert_eq!(chunk.bytes.len(), BODY);
+            assert!(chunk.bytes[..HEAD].iter().all(|b| *b == b'a'));
+            assert!(chunk.bytes[HEAD..].iter().all(|b| *b == b'b'));
+            assert!(receiver.try_recv().is_err());
+        }
+        assert_eq!(budget.snapshot().0, 0);
     }
 
     #[test]
