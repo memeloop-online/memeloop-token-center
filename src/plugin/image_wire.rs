@@ -348,33 +348,6 @@ impl ImageWire {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn signed_manifest_projection_stays_stable_and_detects_asset_changes() {
-        let directory = tempfile::tempdir().unwrap();
-        let manifest_bytes = include_bytes!("../../tests/fixtures/projected-image-plugin.json");
-        let asset_bytes = include_bytes!("../../tests/fixtures/projected-image-wire.json");
-        fs::write(directory.path().join("plugin.json"), manifest_bytes).unwrap();
-        let asset = directory.path().join("image-wire.json");
-        assert!(super::super::validate_plugin_package(directory.path()).is_err());
-        fs::write(&asset, asset_bytes).unwrap();
-        let legacy: PluginManifest = serde_json::from_slice(manifest_bytes).unwrap();
-        let loaded = super::super::validate_plugin_package(directory.path()).unwrap();
-        assert_eq!(loaded.contributions.image_wire.len(), 1);
-        assert_eq!(
-            serde_json::to_vec(&legacy).unwrap(),
-            serde_json::to_vec(&loaded).unwrap()
-        );
-        let mut changed = asset_bytes.to_vec();
-        changed.push(b' ');
-        fs::write(&asset, changed).unwrap();
-        assert!(super::super::validate_plugin_package(directory.path()).is_err());
-    }
-}
-
 fn render(
     value: &mut Value,
     model: &str,
@@ -411,4 +384,31 @@ fn render(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_manifest_projection_stays_stable_and_detects_asset_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest_bytes = include_bytes!("../../tests/fixtures/projected-image-plugin.json");
+        let asset_bytes = include_bytes!("../../tests/fixtures/projected-image-wire.json");
+        fs::write(directory.path().join("plugin.json"), manifest_bytes).unwrap();
+        let asset = directory.path().join("image-wire.json");
+        assert!(super::super::validate_plugin_package(directory.path()).is_err());
+        fs::write(&asset, asset_bytes).unwrap();
+        let legacy: PluginManifest = serde_json::from_slice(manifest_bytes).unwrap();
+        let loaded = super::super::validate_plugin_package(directory.path()).unwrap();
+        assert_eq!(loaded.contributions.image_wire.len(), 1);
+        assert_eq!(
+            serde_json::to_vec(&legacy).unwrap(),
+            serde_json::to_vec(&loaded).unwrap()
+        );
+        let mut changed = asset_bytes.to_vec();
+        changed.push(b' ');
+        fs::write(&asset, changed).unwrap();
+        assert!(super::super::validate_plugin_package(directory.path()).is_err());
+    }
 }
