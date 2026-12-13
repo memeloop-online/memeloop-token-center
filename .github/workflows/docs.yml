@@ -23,7 +23,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  browser:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit
+      - run: npx playwright install --with-deps chromium
+      - run: node docs-live.mjs
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        if: always()
+        with:
+          name: docs-browser
+          path: web/docs-evidence/
+          retention-days: 14
   build:
+    if: github.event_name != 'workflow_dispatch'
     name: Build documentation site
     # Keep untrusted builds and the separate Pages deployment on hosted runners.
     runs-on: >-
