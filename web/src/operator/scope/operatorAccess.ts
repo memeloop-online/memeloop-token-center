@@ -23,7 +23,9 @@ const requiredReads: Record<OperatorRouteKey, readonly string[]> = {
   'system-settings': ['requests:read', 'routes:read', 'providers:read', 'keys:read'],
 };
 
-function needsTenant(route: OperatorRouteKey) {
+function needsTenant(route: OperatorRouteKey, access: OperatorAccess | undefined) {
+  // Generation prices are currency-scoped; model usage needs an exact tenant.
+  if (route === 'pricing') return pricingAccessFor(access).models;
   return route !== 'tenants' && route !== 'service-credentials' && route !== 'plugins';
 }
 
@@ -46,10 +48,10 @@ function granted(access: OperatorAccess | undefined, route: OperatorRouteKey) {
 }
 
 export function needsOperatorTenant(access: OperatorAccess | undefined) {
-  return operatorRouteKeys.some(route => needsTenant(route) && granted(access, route))
+  return operatorRouteKeys.some(route => needsTenant(route, access) && granted(access, route))
     || granted(access, 'plugins');
 }
 
 export function operatorRoutesFor(access: OperatorAccess | undefined, hasTenant: boolean) {
-  return operatorRouteKeys.filter(route => (hasTenant || !needsTenant(route)) && granted(access, route));
+  return operatorRouteKeys.filter(route => (hasTenant || !needsTenant(route, access)) && granted(access, route));
 }

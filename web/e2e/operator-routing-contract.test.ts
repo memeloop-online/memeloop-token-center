@@ -45,6 +45,9 @@ test('workspace access follows required reads, tenant binding and global authori
   const tenant = { authorizationScope: 'tenant', scopes: ['requests:read', 'service_tokens:read', 'tenants:read'] } as const;
   assert.deepEqual(operatorRoutesFor(tenant, true), ['overview', 'requests', 'sessions', 'usage', 'generations', 'pricing']);
   assert.deepEqual(operatorRoutesFor({ ...tenant, scopes: ['prices:read'] }, true), ['pricing']);
+  const generationPrices = { authorizationScope: 'global', scopes: ['prices:read'] } as const;
+  assert.equal(needsOperatorTenant(generationPrices), false);
+  assert.deepEqual(operatorRoutesFor(generationPrices, false), ['pricing']);
   assert.deepEqual(operatorRoutesFor(tenant, false), []);
   const service = { authorizationScope: 'global', scopes: ['service_tokens:read'] } as const;
   assert.equal(needsOperatorTenant(service), false);
