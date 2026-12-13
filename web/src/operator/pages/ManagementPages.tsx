@@ -1571,7 +1571,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const [groupFilter, setGroupFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [serverStatus, setServerStatus] = useState('active');
-  const [creationSource, setCreationSource] = useState(tenant === 'default' ? 'manual_or_unknown' : 'all');
+  const [creationSource, setCreationSource] = useState('all');
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const deleteLock = useRef(false);
   const [nextCursor, setNextCursor] = useState<KeyListCursor>();
@@ -1699,7 +1699,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
     setAliasDrafts({}); setPolicyErrors({}); setLimitSnapshots({}); setGranting(undefined); setGrant({ amount: '', source: '' }); setBusy('');
     setPolicyDrafts({}); setCreateCredentialDraft(undefined); setCreatePrincipalOverride(''); setNewRouteIds([]); setNewRouteGroupIds([]); setGroupFilter('all'); setSearch(''); setNextCursor(undefined); setKeyListState('initial-loading'); setKeyError(''); setRouteError(''); setSecret(undefined); setMessage(''); setError(''); setWriteDenied(''); setEditNotice('');
     void loadRoutes(token, tenant, scopeGeneration.current);
-    setCreationSource(tenant === 'default' ? 'manual_or_unknown' : 'all');
+    setCreationSource('all');
     return () => { keyRequest.current?.controller.abort(); routeRequest.current?.controller.abort(); secretRequest.current?.abort(); };
   }, [token, tenant, writeTenant]);
   useEffect(() => {
