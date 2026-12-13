@@ -444,8 +444,40 @@ impl S3Timeouts {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OperatorOidcTiming {
+    pub session: i64,
+    pub membership: i64,
+    pub flow: i64,
+}
+
+impl OperatorOidcTiming {
+    pub(crate) fn from_env() -> Result<Self, ConfigError> {
+        Self::load(env_u32)
+    }
+
+    pub(crate) fn load(
+        read: impl Fn(&'static str, u32) -> Result<u32, ConfigError>,
+    ) -> Result<Self, ConfigError> {
+        let positive = |name, default| {
+            let seconds = read(name, default)?;
+            if seconds == 0 {
+                return Err(ConfigError::InvalidInteger(name, seconds.to_string()));
+            }
+            Ok(seconds)
+        };
+        Ok(Self {
+            // Cover three calendar months including a daylight-saving change.
+            session: positive("MTC_OPERATOR_OIDC_SESSION_SECONDS", 93 * 24 * 60 * 60)?.into(),
+            membership: positive("MTC_OPERATOR_OIDC_MEMBERSHIP_SECONDS", 900)?.into(),
+            flow: positive("MTC_OPERATOR_OIDC_FLOW_SECONDS", 300)?.into(),
+        })
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
+        OperatorOidcTiming::from_env()?;
         let archive_backend = production_archive_backend(&env_string("MTC_ARCHIVE_BACKEND", "s3"))?;
 
         let key_pepper = required("MTC_KEY_PEPPER")?;

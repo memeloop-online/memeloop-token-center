@@ -155,6 +155,10 @@ roles:
     podDisruptionBudget: { enabled: false, minAvailable: 1 }
 
 config:
+  # Optional positive seconds for new operator sessions, signed membership
+  # snapshots and one-time login flows. Omit to use application defaults.
+  # Example: {session: 8640000, membership: 600, flow: 240}
+  operatorOidcSeconds: {}
   terminalProjectionEnabled: false
   deferredRequestEvents: "off"
   # Keep the sum across replicas below the PostgreSQL/PgBouncer connection budget.
