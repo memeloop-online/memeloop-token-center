@@ -12,7 +12,12 @@ runs:
         pg=$(mktemp -d "$RUNNER_TEMP/pg.XXXXXXXX")
         mkdir -p "$pg/usr/lib/postgresql" "$pg/usr/share/postgresql" "$pg/lib"
         cp -R "$source/lib/postgresql/16" "$pg/usr/lib/postgresql/"
-        cp -R "$source/share/postgresql/16" "$pg/usr/share/postgresql/"
+        # The image keeps the sample config one level above the versioned directory.
+        cp -R "$source/share/postgresql/." "$pg/usr/share/postgresql/"
+        sample="$pg/usr/share/postgresql/16/postgresql.conf.sample"
+        if [[ ! -f "$sample" ]]; then
+          cp --remove-destination "$source/share/postgresql/postgresql.conf.sample" "$sample"
+        fi
         bin="$pg/usr/lib/postgresql/16/bin"
         export LD_LIBRARY_PATH="$pg/lib"
         for cmd in postgres psql initdb pg_ctl createdb; do
