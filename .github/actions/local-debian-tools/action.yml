@@ -1,0 +1,49 @@
+name: Prepare isolated CI dependencies
+description: Extract a fixed tool set from the signed distribution index without modifying the runner.
+inputs:
+  profile:
+    required: true
+    description: browser or migration
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        set -euo pipefail
+        test "$RUNNER_ENVIRONMENT" = self-hosted
+        case "$PROFILE" in
+          browser)
+            # Match the Chromium fonts in Playwright's Debian 13 --with-deps profile.
+            packages=(fonts-liberation fonts-wqy-zenhei fonts-ipafont-gothic fonts-unifont
+              fonts-freefont-ttf fonts-noto-color-emoji fonts-tlwg-loma-otf)
+            ;;
+          migration) packages=(sqlite3 libsqlite3-0) ;;
+          *) exit 1 ;;
+        esac
+        missing=()
+        for package in "${packages[@]}"; do
+          if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)" != installed ]]; then
+            missing+=("$package")
+          fi
+        done
+        if [[ ${#missing[@]} -eq 0 ]]; then exit 0; fi
+        if [[ "$PROFILE" == migration ]]; then missing=("${packages[@]}"); fi
+        tools=$(mktemp -d "$RUNNER_TEMP/ci-tools.XXXXXXXX")
+        cd "$tools"
+        mkdir -p lists/partial archives/partial
+        test -s /etc/apt/sources.list.d/debian.sources
+        opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/debian.sources -o Dir::Etc::sourceparts=-
+          -o Dir::State::lists="$tools/lists" -o Dir::Cache="$tools" -o Acquire::Retries=2
+          -o Acquire::http::Timeout=15 -o APT::Update::Error-Mode=any)
+        apt-get "${opts[@]}" update
+        apt-get "${opts[@]}" download "${missing[@]}"
+        for package in *.deb; do dpkg-deb -x "$package" "$tools/root"; done
+        if [[ "$PROFILE" == browser ]]; then
+          test -d "$tools/root/usr/share/fonts"
+          echo "XDG_DATA_HOME=$tools/root/usr/share" >> "$GITHUB_ENV"
+        else
+          echo "$tools/root/usr/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$tools/root/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+        fi
