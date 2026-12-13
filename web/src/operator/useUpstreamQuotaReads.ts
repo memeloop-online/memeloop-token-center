@@ -32,7 +32,7 @@ export function useUpstreamQuotaReads(token: string, tenant: string, accounts: Q
     return () => { batch.current?.controller.abort(); batch.current = undefined; for (const request of requests.current.values()) request.controller.abort(); requests.current.clear(); };
   }, [scope]);
 
-  function read(account: QuotaReadAccount, trigger: UpstreamQuotaReadTrigger): Promise<void> {
+  function read(account: QuotaReadAccount, trigger: UpstreamQuotaReadTrigger, fresh = true): Promise<void> {
     const accountTenant = account.tenant_external_id ?? tenant;
     const generation = account.credential_generation;
     const ownsIdentity = () => current.current.scope === scope && current.current.accounts.some(value => value.id === account.id && value.credential_generation === generation && (value.tenant_external_id ?? tenant) === accountTenant);
@@ -48,7 +48,7 @@ export function useUpstreamQuotaReads(token: string, tenant: string, accounts: Q
     setEntries(previous => ({ ...previous, [account.id]: { generation, snapshot: previous[account.id]?.generation === generation ? previous[account.id].snapshot : undefined, diagnostic: previous[account.id]?.generation === generation ? previous[account.id].diagnostic : undefined, busy: true, refreshFailed: previous[account.id]?.generation === generation ? previous[account.id].refreshFailed : false } }));
     const promise = (async () => {
       try {
-        const snapshot = await api<UpstreamQuotaSnapshot>(upstreamQuotaPath(account.id, accountTenant, { fresh: true, trigger }), token, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(UPSTREAM_QUOTA_READ_TIMEOUT_MILLIS)]) });
+        const snapshot = await api<UpstreamQuotaSnapshot>(upstreamQuotaPath(account.id, accountTenant, { fresh, trigger }), token, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(UPSTREAM_QUOTA_READ_TIMEOUT_MILLIS)]) });
         if (!ownsIdentity() || controller.signal.aborted) return;
         if (!isEligible()) { clearPending(); return; }
         if (snapshot.contract_version !== 'upstream_quota_v1' || snapshot.upstream_account_id !== account.id || snapshot.tenant_external_id !== accountTenant) throw new Error('Quota scope mismatch');
@@ -93,7 +93,7 @@ export function useUpstreamQuotaReads(token: string, tenant: string, accounts: Q
     return promise;
   }
 
-  async function readAll() {
+  async function readAll({ fresh = true } = {}) {
     if (batch.current) return;
     const selected = accounts.filter(account => account.status === 'active' && Boolean(account.tenant_external_id ?? tenant));
     if (!token || !selected.length) return;
@@ -103,7 +103,7 @@ export function useUpstreamQuotaReads(token: string, tenant: string, accounts: Q
     let done = 0;
     try {
       await Promise.allSettled(selected.map(async account => {
-        await read(account, 'bulk');
+        await read(account, 'bulk', fresh);
         if (!owns()) return;
         done += 1;
         setProgress({ done, total: selected.length, busy: done < selected.length });
