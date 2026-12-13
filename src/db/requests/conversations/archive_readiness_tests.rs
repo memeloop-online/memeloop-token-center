@@ -3737,7 +3737,7 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
     sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1,upstream_response_id='resp-independent' WHERE request_id=$2")
         .bind(serde_json::to_string(&hints).unwrap()).bind(&request)
         .execute(&db.pool).await.unwrap();
-    db.project_declared_conversation_identities(None, 32)
+    db.update_declared_conversation_identities(None, 32)
         .await
         .unwrap();
     fixture.capture().await;
