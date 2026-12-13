@@ -114,7 +114,11 @@ fn structured_history_keeps_roles_extensions_refusal_and_call_order() {
         body["input"][0],
         json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"second","tag":1}]})
     );
-    assert_eq!(body["input"][1]["role"], "system");
+    // Codex normalizes in-history system messages to developer messages.
+    assert_eq!(
+        body["input"][1],
+        json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"third"}]})
+    );
     assert_eq!(body["input"][2]["role"], "user");
     assert_eq!(
         body["input"][3],
