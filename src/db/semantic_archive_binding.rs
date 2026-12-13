@@ -627,16 +627,18 @@ impl Database {
         {
             return Ok(false);
         }
+        let already_bound = binding.request == request.object_locator;
         let snapshot = sqlx::query_scalar::<_, String>(
             "SELECT o.semantic_snapshot_json FROM conversation_projection_outbox o
              JOIN request_records r ON r.id=o.request_id AND r.tenant_id=o.tenant_id AND r.key_id=o.key_id
              WHERE o.request_id=$1 AND o.tenant_id=$2 AND o.key_id=$3 AND r.created_at=$4
-               AND o.lease_owner IS NULL AND o.lease_expires_at IS NULL
+               AND (($5=0 AND o.lease_owner IS NULL AND o.lease_expires_at IS NULL)
+                    OR ($5=1 AND o.lease_owner='semantic-raw-retire-v1'))
                AND o.terminal_lease_owner IS NULL AND o.terminal_lease_expires_at IS NULL
                AND o.semantic_snapshot_json IS NOT NULL
              FOR UPDATE OF o,r SKIP LOCKED")
             .bind(id.to_string()).bind(exact.tenant_id.to_string()).bind(exact.key_id.to_string())
-            .bind(exact.created_at).fetch_optional(&mut *tx).await?;
+            .bind(exact.created_at).bind(i64::from(already_bound)).fetch_optional(&mut *tx).await?;
         let Some(snapshot) = snapshot else {
             return Ok(false);
         };
@@ -648,7 +650,7 @@ impl Database {
         {
             return Ok(false);
         }
-        if binding.request == request.object_locator {
+        if already_bound {
             return Ok(sqlx::query(
                 "SELECT 1 FROM archive_staging_attempts WHERE attempt_id=$1 AND owner_id=$1
                  AND owner_kind='proxy_request' AND purpose='request' AND intent_digest=$2
@@ -664,6 +666,24 @@ impl Database {
             .bind(exact.key_id.to_string()).bind(exact.created_at).bind(old).bind(&response.object_locator)
             .execute(&mut *tx).await?;
         if changed.rows_affected() != 1 {
+            return Ok(false);
+        }
+        // The completed projection already surrendered its retirement duty.
+        // Restore only that duty for the new hold, never the projection lease.
+        let armed = sqlx::query(
+            "UPDATE conversation_projection_outbox
+            SET lease_owner='semantic-raw-retire-v1'
+            WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND projected_at=$4
+              AND semantic_snapshot_json=$5 AND lease_owner IS NULL AND lease_expires_at IS NULL",
+        )
+        .bind(id.to_string())
+        .bind(exact.tenant_id.to_string())
+        .bind(exact.key_id.to_string())
+        .bind(binding.projected_at)
+        .bind(snapshot)
+        .execute(&mut *tx)
+        .await?;
+        if armed.rows_affected() != 1 {
             return Ok(false);
         }
         super::history_immutable_outbox::capture_request_in_transaction(&mut tx, &id.to_string())
