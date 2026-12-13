@@ -1484,6 +1484,7 @@ jobs:
             exit 1
           fi
           test "$(git rev-parse "refs/tags/$VERSION_TAG^{commit}")" = "$GITHUB_SHA"
+          bash scripts/ci/resolve-rollback-images.sh "$RUNNER_TEMP/github-release-assets" "$VERSION_TAG" "$GITHUB_SHA"
           node scripts/ci/github-release-notes.ts "$VERSION_TAG" "$GITHUB_SHA" "$RUNNER_TEMP/github-release-assets"
           mapfile -d '' assets < <(find "$RUNNER_TEMP/github-release-assets" -maxdepth 1 -type f ! -name RELEASE.md -print0 | sort -z)
           gh release create "$VERSION_TAG" "${assets[@]}" \
@@ -1494,9 +1495,13 @@ jobs:
   packaging:
     needs: changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -1505,6 +1510,30 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             web/package-lock.json
+      - name: Preview bilingual release notes when the version summary changes
+        if: github.event_name == 'pull_request'
+        id: preview
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          VERSION_TAG: v${{ needs.changes.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet "$BASE_SHA" HEAD -- "docs/releases/$VERSION_TAG.md" scripts/ci/github-release-notes.ts &&
+             git diff --quiet -G '^version\s*=' "$BASE_SHA" HEAD -- Cargo.toml; then
+            exit 0
+          fi
+          preview="$RUNNER_TEMP/release-preview"
+          mkdir "$preview"
+          touch "$preview/RELEASE.md" "$preview/SHA256SUMS"
+          node scripts/ci/github-release-notes.ts "$VERSION_TAG" "$GITHUB_SHA" "$preview" --preview
+          echo "generated=true" >> "$GITHUB_OUTPUT"
+      - name: Upload the release notes preview and pull request index
+        if: steps.preview.outputs.generated == 'true'
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: release-preview-${{ github.sha }}
+          path: ${{ runner.temp }}/release-preview/
+          if-no-files-found: error
       - name: Validate plaintext review and isolated file-task protocols
         run: node --test tests/ops/kimi-plaintext-review.test.ts tests/ops/plaintext-file-task.test.ts tests/ops/plaintext-host-bridge.test.ts
       - name: Install pinned workflow-policy parser dependencies

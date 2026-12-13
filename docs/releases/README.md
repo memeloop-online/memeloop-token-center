@@ -15,18 +15,7 @@ revision=$(git rev-parse "refs/tags/$tag^{commit}")
 assets=$(mktemp -d)
 gh release download "$tag" --dir "$assets" --pattern SHA256SUMS \
   --pattern release-identity.json --pattern ghcr-release-manifest.json
-(
-  cd "$assets"
-  sha256sum --check --ignore-missing SHA256SUMS
-  jq -e --arg tag "$tag" --arg revision "$revision" --slurpfile manifest ghcr-release-manifest.json '
-    .schema_version == 1 and .tag == $tag and ("v" + .version) == $tag and
-    .revision == $revision and .images == $manifest[0] and
-    ([.images[].image] | unique | length) == 2 and (.images | length) == 2 and
-    all(.images[]; .revision == $revision and (.digest | test("^sha256:[0-9a-f]{64}$")) and
-      .reference == (.image + "@" + .digest))
-  ' release-identity.json
-  jq -r '.images[].reference' release-identity.json
-)
+bash scripts/ci/resolve-rollback-images.sh "$assets" "$tag" "$revision"
 ```
 
 核对批准的仓库和发布签名。旧版缺少附件时，使用留存的已验签部署记录；无法确认摘要时暂停回退。不要用当前标签解析结果或重建镜像代替原始摘要。
