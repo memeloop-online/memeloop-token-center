@@ -131,7 +131,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     return tenantResponse(tenants);
   }
-  if (url.pathname === '/internal/v1/plugins') return json([]);
+  if (url.pathname === '/internal/v1/plugins') return Response.json([], { headers: { 'x-mtc-operator-session-epoch': currentSessionEpoch() } });
   if (url.pathname === '/internal/v1/usage-analysis/trends') return json(usageTrends);
   if (url.pathname === '/internal/v1/usage-analysis') return json(usageAnalysis);
   if (url.pathname === '/internal/v1/monitoring-snapshot') return json(monitoring);

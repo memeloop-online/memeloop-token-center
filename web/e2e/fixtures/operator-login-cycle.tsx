@@ -36,6 +36,7 @@ window.fetch = async (input, init) => {
     ? Response.json({ session_epoch: sessionEpoch }) : new Response(null, { status: 401 });
   if (url.pathname === '/operator/auth/logout' && init?.method === 'POST') { session = false; return new Response(null, { status: 204 }); }
   if (url.pathname === '/internal/v1/tenant-management' && init?.method === 'POST') { fixture.writeCalls += 1; return Response.json({}); }
+  if (url.pathname === '/internal/v1/plugins') return Response.json([], { headers: { 'x-mtc-operator-session-epoch': sessionEpoch } });
   if (url.pathname !== '/internal/v1/tenants') throw new Error('Unexpected fixture request');
   fixture.calls++;
   fixture.pageCalls.push({ cursor: url.searchParams.get('after_external_id'), authorization: new Headers(init?.headers).has('Authorization'), signal: init?.signal ?? null });

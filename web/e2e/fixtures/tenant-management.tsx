@@ -88,6 +88,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     if (method === 'DELETE') return json({ error: { message: 'Tenant still owns resources' } }, 409);
   }
+  if (url.pathname === '/internal/v1/plugins') return Response.json([], { headers: operatorFixtureSessionHeaders });
   return json([]);
 };
 
