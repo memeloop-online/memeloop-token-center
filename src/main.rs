@@ -88,7 +88,7 @@ enum Command {
         #[arg(long, conflicts_with = "retire_staging_attempt")]
         deliver_history: bool,
         /// Bind an already projected legacy request; never deliver history or delete staging.
-        #[arg(long, requires = "published_manifest", conflicts_with_all = ["deliver_history", "retire_staging_attempt"])]
+        #[arg(long, conflicts_with_all = ["deliver_history", "retire_staging_attempt"])]
         bind_projected_request: bool,
         /// Original published manifest bytes, checked against the current acknowledged CAS reference.
         #[arg(long)]
@@ -378,19 +378,21 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             if format!("{:x}", Sha256::digest(&bytes)) != manifest_sha256 {
                 return Err("session_body_manifest_digest_mismatch");
             }
-            let exact =
-                serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?;
             let (db, archive) = worker::connect_reviewed_session_archive(&config)
                 .await
                 .map_err(|_| "session_body_recovery_initialization_failed")?;
+            let exact = if published_manifest.is_none()
+                && (bind_projected_request || deliver_history || retire_staging_attempt.is_some())
+            {
+                db.reviewed_session_input(&bytes)
+                    .await
+                    .map_err(|_| "session_body_manifest_invalid")?
+            } else {
+                serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?
+            };
             if bind_projected_request {
                 let bound = db
-                    .bind_reviewed_projected_request(
-                        &exact,
-                        published_manifest
-                            .as_deref()
-                            .ok_or("session_body_manifest_required")?,
-                    )
+                    .bind_reviewed_projected_request(&exact, published_manifest.as_deref())
                     .await
                     .map_err(|_| "session_body_binding_failed")?;
                 println!("{}", serde_json::json!({"request_bound": bound}));

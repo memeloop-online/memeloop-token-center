@@ -58,6 +58,18 @@ pub(crate) struct ReviewedHistoryBinding {
     response: String,
 }
 
+/// The reviewed SQL publication fixes both source digests without exporting
+/// the manifest or either body. Only valid for an already completed session.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishedRequestInput {
+    publication: crate::archive::SemanticPublication,
+    key_id: Uuid,
+    created_at: i64,
+    semantic_snapshot_sha256: String,
+    expected_history_target: crate::request_history::HistoryTargetIdentity,
+}
+
 // Reuse the existing durable authority; a configured endpoint alone is not a binding.
 const SHADOW_RETIREMENT_TARGET: &str = "SELECT r.owner,r.epoch,r.target_identity,r.read_model_version,r.activation_epoch,a.epoch AS current_activation_epoch FROM request_history_baseline_runs r JOIN request_history_activation a ON a.id=1 JOIN request_history_delivery_control d ON d.id=1 JOIN request_history_state s ON s.id=1 WHERE s.mode='shadow' AND a.phase IN ('drained','legacy') AND ((r.owner=d.owner AND r.epoch=d.epoch AND r.status='active') OR (r.owner=a.baseline_owner AND r.epoch=a.baseline_epoch AND r.status='source_complete')) ORDER BY CASE WHEN r.owner=d.owner AND r.epoch=d.epoch THEN 0 ELSE 1 END LIMIT 1";
 
@@ -429,11 +441,70 @@ impl Database {
         }))
     }
 
+    pub async fn reviewed_session_input(
+        &self,
+        bytes: &[u8],
+    ) -> Result<super::ExactSecondaryBodyClaim, AppError> {
+        if let Ok(claim) = serde_json::from_slice::<super::ExactSecondaryBodyClaim>(bytes) {
+            return Ok(claim);
+        }
+        let invalid = || AppError::storage("reviewed_session_publication_mismatch");
+        let input: PublishedRequestInput = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        let identity = crate::request_history::HistoryIdentity {
+            request_id: input.publication.request_id,
+            tenant_id: input.publication.tenant_id,
+            key_id: input.key_id,
+            created_at: input.created_at,
+            source: "native".into(),
+        };
+        let binding = Self::read_session_binding(&self.pool, &identity, false)
+            .await?
+            .filter(|binding| binding.publication == input.publication)
+            .ok_or_else(invalid)?;
+        let raw = self
+            .body_archive()?
+            .read_bound_manifest(&binding.publication, &binding.leaf)
+            .await?
+            .raw_sources
+            .ok_or_else(invalid)?;
+        let response = raw.response.ok_or_else(invalid)?;
+        let id = identity.request_id;
+        let old = format!("staging/proxy/{id}/request/{id}/body.json");
+        if (binding.request != old && binding.request != raw.request.object_locator)
+            || binding.response != response.object_locator
+        {
+            return Err(invalid());
+        }
+        Ok(super::ExactSecondaryBodyClaim {
+            request_id: id,
+            tenant_id: identity.tenant_id,
+            key_id: identity.key_id,
+            created_at: identity.created_at,
+            expected_terminal_lease_owner: None,
+            expected_terminal_lease_expires_at: None,
+            expected_history_target: Some(input.expected_history_target),
+            semantic_snapshot_sha256: input.semantic_snapshot_sha256,
+            request: crate::archive::CasArchiveObject {
+                object_locator: old,
+                ..raw.request.clone()
+            },
+            response,
+            bound_sources: Some((binding, raw.request)),
+        })
+    }
+
     pub(crate) async fn reviewed_history_binding(
         &self,
         exact: &crate::db::ExactSecondaryBodyClaim,
     ) -> Result<Option<ReviewedHistoryBinding>, AppError> {
-        Self::read_session_binding(&self.pool, &Self::reviewed_identity(exact), false).await
+        let current =
+            Self::read_session_binding(&self.pool, &Self::reviewed_identity(exact), false).await?;
+        Ok(current.filter(|binding| {
+            exact
+                .bound_sources
+                .as_ref()
+                .is_none_or(|(pinned, _)| pinned == binding)
+        }))
     }
 
     fn reviewed_identity(
@@ -516,7 +587,7 @@ impl Database {
         if published_manifest.is_some() && exact.expected_history_target.is_none() {
             return Ok(None);
         }
-        if published_manifest.is_none() {
+        if published_manifest.is_none() && exact.bound_sources.is_none() {
             self.recover_semantic_coverage_scoped(Some(exact)).await?;
         }
         self.reviewed_session_sources(exact, published_manifest, false)
@@ -539,34 +610,40 @@ impl Database {
             return Ok(None);
         };
         let archive = self.body_archive()?;
-        let manifest = match published_manifest {
-            Some(file) => {
-                archive
-                    .read_reviewed_manifest(&binding.publication, &binding.leaf, file)
-                    .await?
-            }
-            None => {
-                archive
-                    .get_semantic_manifest_streamed(exact.tenant_id, &binding.publication.manifest)
-                    .await?
-            }
-        };
-        let Some(raw) = manifest.raw_sources else {
-            return Ok(None);
-        };
-        let Some(response) = raw.response else {
-            return Ok(None);
-        };
-        if (binding.request != raw.request.object_locator
+        let (request, response) =
+            if let (Some((_, request)), None) = (&exact.bound_sources, published_manifest) {
+                (request.clone(), exact.response.clone())
+            } else {
+                let manifest = match published_manifest {
+                    Some(file) => {
+                        archive
+                            .read_reviewed_manifest(&binding.publication, &binding.leaf, file)
+                            .await?
+                    }
+                    None => {
+                        archive
+                            .read_bound_manifest(&binding.publication, &binding.leaf)
+                            .await?
+                    }
+                };
+                let Some(raw) = manifest.raw_sources else {
+                    return Ok(None);
+                };
+                let Some(response) = raw.response else {
+                    return Ok(None);
+                };
+                (raw.request, response)
+            };
+        if (binding.request != request.object_locator
             && !(repair_request && binding.request == exact.request.object_locator))
             || binding.response != response.object_locator
-            || !crate::archive::same_raw_bytes(&exact.request, &raw.request)
+            || !crate::archive::same_raw_bytes(&exact.request, &request)
             || !crate::archive::same_raw_bytes(&exact.response, &response)
         {
             return Ok(None);
         }
         archive
-            .verify_tenant_content(exact.tenant_id, &raw.request)
+            .verify_tenant_content(exact.tenant_id, &request)
             .await?;
         archive
             .verify_tenant_content(exact.tenant_id, &response)
@@ -574,7 +651,7 @@ impl Database {
         if self.reviewed_history_binding(exact).await?.as_ref() != Some(&binding) {
             return Ok(None);
         }
-        Ok(Some((binding, [raw.request, response])))
+        Ok(Some((binding, [request, response])))
     }
 
     /// Repair only the reviewed bare pointer behind an acknowledged publication.
@@ -583,9 +660,12 @@ impl Database {
     pub async fn bind_reviewed_projected_request(
         &self,
         exact: &super::ExactSecondaryBodyClaim,
-        manifest: &std::path::Path,
+        manifest: Option<&std::path::Path>,
     ) -> Result<bool, AppError> {
         use sha2::{Digest, Sha256};
+        if manifest.is_none() && exact.bound_sources.is_none() {
+            return Ok(false);
+        }
         let Some(expected) = exact.expected_history_target.as_ref() else {
             return Ok(false);
         };
@@ -604,9 +684,8 @@ impl Database {
         {
             return Ok(false);
         }
-        let Some((binding, [request, response])) = self
-            .reviewed_session_sources(exact, Some(manifest), true)
-            .await?
+        let Some((binding, [request, response])) =
+            self.reviewed_session_sources(exact, manifest, true).await?
         else {
             return Ok(false);
         };
@@ -744,6 +823,10 @@ impl Database {
             if verified.is_none()
                 || hold.request_copy_v1.is_some()
                 || exact.expected_history_target.as_ref() != Some(&pin.identity)
+                || exact
+                    .bound_sources
+                    .as_ref()
+                    .is_some_and(|(binding, _)| binding != &pin.binding)
                 || ack.history.request_id != exact.request_id
                 || ack.history.tenant_id != exact.tenant_id
                 || ack.history.key_id != exact.key_id
@@ -774,7 +857,7 @@ impl Database {
         if hold.request_copy_v1.is_some() || (verified.is_some() && published_manifest.is_some()) {
             return Ok(None);
         }
-        if published_manifest.is_none() {
+        if published_manifest.is_none() && exact.bound_sources.is_none() {
             self.recover_semantic_coverage_scoped(Some(exact)).await?;
         }
         let snapshot = sqlx::query_scalar::<_, String>(
