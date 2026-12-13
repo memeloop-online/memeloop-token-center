@@ -560,18 +560,37 @@ impl Database {
             lock_and_verify_cleanup_lease(&mut transaction, self.backend, &lease, now).await?;
         let prefix = lease.canonical_prefix();
         let historical: Option<String> = locked.try_get("historical_retirement")?;
-        let historical_locator = historical
+        let hold = historical
             .as_deref()
             .and_then(|marker| marker.strip_prefix("verified:"))
             .map(|encoded| verified_historical_staging_locator(lease.attempt.key, encoded))
             .transpose()?;
-        let referenced = if historical.is_some() && historical_locator.is_none() {
+        let request_copy = hold.as_ref().and_then(|hold| hold.request_copy_v1.as_ref());
+        let stale = if let Some(ack) = request_copy {
+            let expected = ack
+                .exact
+                .expected_history_target
+                .as_ref()
+                .ok_or_else(|| AppError::storage("historical_retirement_target_invalid"))?;
+            self.lock_request_copy_authority(&mut transaction, expected)
+                .await?
+                .as_ref()
+                != Some(&ack.target)
+                || !self
+                    .request_copy_ack_current(&mut transaction, &ack.exact, ack.revision, &ack.hash)
+                    .await?
+        } else {
+            false
+        };
+        let historical_locator = hold.as_ref().map(|hold| hold.old_locator.clone());
+        let referenced = if stale || (historical.is_some() && historical_locator.is_none()) {
             Some(prefix.clone())
         } else {
             archive_staging_reference(
                 &mut transaction,
                 lease.attempt.key,
                 historical_locator.as_deref().unwrap_or(&prefix),
+                request_copy.is_some(),
             )
             .await?
         };
@@ -919,30 +938,50 @@ pub(super) struct HistoricalStagingHold {
     pub(super) backend_identity: Option<String>,
     pub(super) purpose: String,
     pub(super) bare: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) request_copy_v1: Option<RequestCopyAck>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RequestCopyAck {
+    pub(super) exact: super::ExactRequestArchiveCopy,
+    pub(super) revision: i64,
+    pub(super) hash: String,
+    pub(super) target: super::semantic_archive_binding::RequestCopyAuthority,
 }
 
 fn verified_historical_staging_locator(
     key: ArchiveStagingKey,
     encoded: &str,
-) -> Result<String, AppError> {
+) -> Result<HistoricalStagingHold, AppError> {
     let hold: HistoricalStagingHold = serde_json::from_str(encoded)
         .map_err(|_| AppError::storage("historical_retirement_hold_invalid"))?;
     if key.owner.kind() != "proxy_request"
         || hold.attempt_id != key.attempt_id.to_string()
         || hold.purpose != key.purpose.as_str()
         || hold.backend_identity != key.backend_identity_text()
+        || hold.request_copy_v1.as_ref().is_some_and(|ack| {
+            !hold.bare
+                || hold.purpose != "request"
+                || hold.backend_identity.is_some()
+                || key.owner.id() != ack.exact.request_id
+                || key.attempt_id != ack.exact.request_id
+                || ack.exact.old_locator != hold.old_locator
+        })
         || crate::archive::CarrierObjectOwner::is_exact_carrier_locator(key, &hold.old_locator)
     {
         return Err(AppError::storage("historical_retirement_hold_invalid"));
     }
     validate_bound_locator(key, &hold.old_locator)?;
-    Ok(hold.old_locator)
+    Ok(hold)
 }
 
-async fn archive_staging_reference(
+pub(super) async fn archive_staging_reference(
     transaction: &mut Transaction<'_, Any>,
     key: ArchiveStagingKey,
     prefix: &str,
+    verified_request_copy: bool,
 ) -> Result<Option<String>, AppError> {
     let owner_id = key.owner.id().to_string();
     let segment_prefix = format!("{prefix}/");
@@ -967,6 +1006,7 @@ async fn archive_staging_reference(
                     return Ok(Some(response));
                 }
                 if request_response_archive_pending(key)
+                    && !verified_request_copy
                     && !conversation_archive_committed(transaction, &owner_id).await?
                 {
                     return Ok(Some(prefix.to_owned()));

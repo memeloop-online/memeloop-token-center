@@ -84,9 +84,53 @@ impl ArchiveReaper {
         if cleaned {
             return Ok(ReviewedStagingCleanup::Cleaned);
         }
+        self.cleanup_reviewed(key, &marker).await
+    }
+
+    pub async fn reap_reviewed_request_copy(
+        &self,
+        exact: &crate::db::ExactRequestArchiveCopy,
+        attempt: uuid::Uuid,
+    ) -> Result<ReviewedStagingCleanup, AppError> {
+        if attempt != exact.request_id
+            || exact.lease_owner.is_some()
+            || !self
+                .database
+                .exact_request_archive_copy_is_bound(exact)
+                .await?
+        {
+            return Ok(ReviewedStagingCleanup::Protected);
+        }
+        let reader = crate::request_history::ClickHouse::reader_from_env(
+            self.database
+                .http_clients
+                .handle(crate::http_settings::HttpPurpose::General),
+        )?
+        .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
+        let Some(marker) = self
+            .database
+            .confirm_request_copy_readback(exact, &reader)
+            .await?
+        else {
+            return Ok(ReviewedStagingCleanup::Protected);
+        };
+        let Some(row) = self.database.archive_staging_attempt(attempt).await? else {
+            return Ok(ReviewedStagingCleanup::Protected);
+        };
+        if row.state == crate::archive_staging::ArchiveStagingState::Cleaned {
+            return Ok(ReviewedStagingCleanup::Cleaned);
+        }
+        self.cleanup_reviewed(row.key, &marker).await
+    }
+
+    async fn cleanup_reviewed(
+        &self,
+        key: crate::archive_staging::ArchiveStagingKey,
+        marker: &str,
+    ) -> Result<ReviewedStagingCleanup, AppError> {
         let Some(lease) = self
             .database
-            .claim_reviewed_staging_cleanup(self.owner.clone(), key, &marker)
+            .claim_reviewed_staging_cleanup(self.owner.clone(), key, marker)
             .await?
         else {
             return Ok(ReviewedStagingCleanup::RetryLater);
@@ -261,6 +305,14 @@ impl ArchiveReaper {
         let key = failure_lease.attempt.key;
         let store_result = tokio::time::timeout(ARCHIVE_REAPER_OPERATION_TIMEOUT, async {
             if let Some(locator) = proof.historical_locator.as_deref() {
+                if !matches!(
+                    self.database
+                        .reviewed_staging_root_is_readable(&proof)
+                        .await,
+                    Ok(true)
+                ) {
+                    return Err(ArchiveStagingCleanupErrorCode::VerificationFailed);
+                }
                 return match self
                     .archive
                     .delete_and_verify_archive_staging_object(key, locator)

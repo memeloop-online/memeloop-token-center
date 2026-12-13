@@ -96,6 +96,9 @@ enum Command {
         manifest_sha256: String,
         #[arg(long)]
         deliver_history: bool,
+        /// Authorize the reaper only for the verified old request attempt.
+        #[arg(long, conflicts_with = "deliver_history")]
+        retire_staging_attempt: Option<uuid::Uuid>,
     },
     /// Bind one pre-verified archive to an existing observation in this database.
     ActivateExistingSessionArchive {
@@ -402,6 +405,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             manifest,
             manifest_sha256,
             deliver_history,
+            retire_staging_attempt,
         } => {
             use sha2::{Digest, Sha256};
             let bytes = std::fs::read(manifest).map_err(|_| "session_body_manifest_unreadable")?;
@@ -410,10 +414,22 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             }
             let exact =
                 serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?;
-            let (db, _) = worker::connect_reviewed_session_archive(&config)
+            let (db, archive) = worker::connect_reviewed_session_archive(&config)
                 .await
                 .map_err(|_| "session_body_recovery_initialization_failed")?;
-            if deliver_history {
+            if let Some(attempt) = retire_staging_attempt {
+                let owner = memeloop_token_center::archive_staging::ArchiveStagingLeaseOwner::new(
+                    "reviewed-request-copy",
+                )
+                .map_err(|_| "invalid_cleanup_owner")?;
+                let reaper =
+                    memeloop_token_center::archive_reaper::ArchiveReaper::new(db, archive, owner);
+                let cleanup = reaper
+                    .reap_reviewed_request_copy(&exact, attempt)
+                    .await
+                    .map_err(|_| "exact_request_archive_retirement_failed")?;
+                println!("{}", serde_json::json!({"cleanup": cleanup}));
+            } else if deliver_history {
                 let acknowledged = worker::deliver_exact_request_archive_copy(&db, &exact)
                     .await
                     .map_err(|_| "exact_request_archive_history_delivery_failed")?;
