@@ -24,8 +24,7 @@ module.exports = {
     navbar: {
       title: 'Memeloop Token Center',
       items: [
-        { to: '/en/', label: 'English', position: 'right' },
-        { to: '/zh/', label: '中文', position: 'right' },
+        { type: 'search', position: 'right' },
         { href: 'https://github.com/memeloop-online/memeloop-token-center', label: 'GitHub', position: 'right' },
       ],
     },

@@ -1,4 +1,4 @@
-import { cpSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateApi } from './api.mjs';
@@ -6,10 +6,21 @@ import { generateApi } from './api.mjs';
 // Never publish repository notes or draft files from the parent docs directory.
 const generated = fileURLToPath(new URL('../generated/', import.meta.url));
 rmSync(generated, { recursive: true, force: true });
+const search = {};
 for (const locale of ['en', 'zh']) {
   const dir = join(generated, locale);
   cpSync(new URL(`../${locale}/`, import.meta.url), dir, { recursive: true });
   generateApi(locale, join(dir, 'api'));
+  search[locale] = readdirSync(dir, { recursive: true })
+    .filter(file => /\.mdx?$/.test(file))
+    .map(file => {
+      const source = readFileSync(join(dir, file), 'utf8');
+      const route = file.replace(/\.mdx?$/, '').replace(/(^|\/)index$/, '$1').replace(/\/$/, '');
+      const title = source.match(/^# (.+)$/m)?.[1] ?? route;
+      // Index guide prose and operation metadata, not duplicated component schemas.
+      const text = file.startsWith('api/') ? source.split('\n## ')[0] : source;
+      return { route, title, text: `${route} ${text}`.toLowerCase() };
+    });
   const other = readdirSync(dir).filter(name => name.endsWith('.md') && name !== 'index.md')
     .map(name => name.slice(0, -3));
   const sidebar = [
@@ -25,3 +36,4 @@ for (const locale of ['en', 'zh']) {
   ];
   writeFileSync(join(generated, `${locale}.json`), JSON.stringify({ sidebar }));
 }
+writeFileSync(join(generated, 'search.json'), JSON.stringify(search));
