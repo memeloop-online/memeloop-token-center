@@ -43,7 +43,7 @@ test('scope invalidation aborts and rejects a deferred projected-session respons
   assert.equal(accepted, undefined);
 });
 
-test('scope-stamped projections hide A immediately while B loads', () => {
+test('scope-stamped updates hide A immediately while B loads', () => {
   assert.match(monitorSource, /const scopeKey = `\$\{tenant\}\\0\$\{token\}`/);
   assert.match(monitorSource, /const visibleSessions = listScope === scopeKey \? sessions : \[\]/);
   assert.match(monitorSource, /const visibleDetail = detailScope === scopeKey \? detail : undefined/);

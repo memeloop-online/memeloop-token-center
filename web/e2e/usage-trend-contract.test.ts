@@ -21,7 +21,7 @@ const point: UsageAnalysisTimeBucket = {
   ],
 };
 
-test('trend metrics expose requests, complete token totals, and both latency projections', () => {
+test('trend metrics expose requests, complete token totals, and both latency metrics', () => {
   assert.deepEqual(trendMetrics, ['requests', 'tokens', 'generation_units', 'cost', 'avg_latency', 'p95_latency']);
   assert.equal(trendValue(point, 'requests', ''), 3);
   assert.equal(trendValue(point, 'tokens', ''), 19);

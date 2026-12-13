@@ -10,7 +10,7 @@ pub use exact_scope::{
 };
 
 pub const FAILED_REQUEST_COST_BACKFILL_MAX_BATCH_SIZE: i64 = 1_000;
-pub const FAILED_REQUEST_COST_CORRECTION_VERSION: &str = "failed-request-stats_write-cost-v2";
+pub const FAILED_REQUEST_COST_CORRECTION_VERSION: &str = "failed-request-projection-cost-v2";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct FailedRequestCostBackfillCursor {

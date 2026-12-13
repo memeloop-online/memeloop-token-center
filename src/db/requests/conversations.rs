@@ -1335,7 +1335,7 @@ impl Database {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn project_exact_secondary_session_body(
+    pub(crate) async fn store_exact_secondary_session_body(
         &self,
         owner: Uuid,
         exact: &ExactSecondaryBodyClaim,

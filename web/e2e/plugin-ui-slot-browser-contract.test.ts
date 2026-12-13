@@ -18,7 +18,7 @@ test('plugin slots are lazy, scoped, isolated and safe on mobile in both themes'
     const reads: string[] = [];
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(error.message));
-    await page.route('**/fixture/projection/*?*', async (route) => {
+    await page.route('**/fixture/panel/*?*', async (route) => {
       const url = new URL(route.request().url());
       const plugin = url.pathname.split('/').at(-1)!;
       const tenant = url.searchParams.get('tenant');
@@ -38,7 +38,7 @@ test('plugin slots are lazy, scoped, isolated and safe on mobile in both themes'
     assert.equal(await healthy.locator('img, script, iframe').count(), 0);
     assert.equal(await healthy.locator('.analytics-metric').count(), 1, 'typed plugin metrics reuse the same core metric component');
     assert.equal(await healthy.locator('.analytics-metric .metric-value').textContent(), '12');
-    assert.equal(await healthy.locator('.analytics-metric-trend, .analytics-metric-ratio').count(), 0, 'a scalar projection cannot invent historical samples');
+    assert.equal(await healthy.locator('.analytics-metric-trend, .analytics-metric-ratio').count(), 0, 'a scalar panel cannot invent historical samples');
     assert.equal(await broken.getByRole('link').count(), 0);
     const link = healthy.getByRole('link', { name: 'Documentation' });
     assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');

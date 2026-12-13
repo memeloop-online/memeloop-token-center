@@ -53,7 +53,7 @@ async fn project(
                 crate::session_response::extract(Cursor::new(bytes))
             })
             .await
-            .map_err(|_| "response_extract_failed")?;
+            .map_err(|_| "projection_failed")?;
         }
         return Err("archive_unavailable");
     };
@@ -63,7 +63,7 @@ async fn project(
             crate::session_response::extract(Cursor::new(bytes))
         })
         .await
-        .map_err(|_| "response_extract_failed")?;
+        .map_err(|_| "projection_failed")?;
     }
     if !matches!(refs.response_archive_state, RequestArchiveState::Bound) {
         return Err("archive_unavailable");
@@ -92,7 +92,7 @@ async fn extract_stream(
         crate::session_response::extract(BufReader::with_capacity(64 * 1024, reader))
     })
     .await
-    .map_err(|_| "response_extract_failed")?;
+    .map_err(|_| "projection_failed")?;
     drop(cancel_on_drop);
     result
 }

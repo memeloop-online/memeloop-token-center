@@ -296,7 +296,7 @@ async fn request_history_cli_export_page_reports_safe_envelope_build_failure_wit
         .find(|value| value.get("status").is_some())
         .unwrap();
     assert_eq!(report["status"], "failed");
-    assert_eq!(report["stage"], "capture_build_envelope");
+    assert_eq!(report["stage"], "capture_materialize");
     assert_eq!(report["diagnostic"]["category"], "invalid");
     assert_eq!(report["acked"], 0);
     let retained: i64 = sqlx::query_scalar(

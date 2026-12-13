@@ -520,7 +520,7 @@ async fn archive_only_contract(world: &TokenCenterWorld) {
     .bind(now)
     .execute(&pool)
     .await
-    .expect("insert archive-only archive");
+    .expect("insert archive-only session");
     pool.close().await;
 
     let (status, sessions) = get_json(world, "/self/v1/sessions", &issued.key).await;

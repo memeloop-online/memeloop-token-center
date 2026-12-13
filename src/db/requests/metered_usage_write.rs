@@ -111,7 +111,7 @@ impl Database {
                 "metered usage update source no longer matches its settlement".into(),
             ));
         }
-        super::super::billing::project_account_usage_in_transaction(
+        super::super::billing::apply_account_usage_in_transaction(
             &mut transaction,
             &account_id,
             actual_micros,
@@ -258,7 +258,7 @@ pub(super) async fn write_metered_request_fact_in_transaction(
         add_request_fact_to_session_rollup_in_transaction(transaction, request_id, direction)
             .await?;
     }
-    project_metered_request_analysis_in_transaction(
+    update_metered_request_analysis_in_transaction(
         transaction,
         request_id,
         "usage_analysis_hourly",
@@ -267,7 +267,7 @@ pub(super) async fn write_metered_request_fact_in_transaction(
         direction,
     )
     .await?;
-    project_metered_request_analysis_in_transaction(
+    update_metered_request_analysis_in_transaction(
         transaction,
         request_id,
         "usage_analysis_daily",
@@ -312,7 +312,7 @@ pub(super) async fn write_metered_request_fact_in_transaction(
     Ok(())
 }
 
-async fn project_metered_request_analysis_in_transaction(
+async fn update_metered_request_analysis_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
     table: &str,

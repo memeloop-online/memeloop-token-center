@@ -652,11 +652,11 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> (Result<bool, AppError>, TerminalStatsWriteTimings) {
-        self.project_terminal_with_recovery(lease_owner, request_id, None)
+        self.write_terminal_stats_with_recovery(lease_owner, request_id, None)
             .await
     }
 
-    pub(super) async fn project_terminal_with_recovery(
+    pub(super) async fn write_terminal_stats_with_recovery(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
@@ -665,7 +665,7 @@ impl Database {
         let mut timings = TerminalStatsWriteTimings::new();
         let result: Result<bool, AppError> = async {
         if !self
-            .project_terminal_account_receipt(lease_owner, request_id)
+            .apply_terminal_account_receipt(lease_owner, request_id)
             .await?
         {
             return Ok(false);
@@ -851,7 +851,7 @@ impl Database {
         Ok(())
     }
 
-    async fn project_terminal_account_receipt(
+    async fn apply_terminal_account_receipt(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
@@ -878,7 +878,7 @@ impl Database {
                     "terminal account receipt does not match its settlement".into(),
                 ));
             }
-            super::super::billing::project_account_usage_in_transaction(
+            super::super::billing::apply_account_usage_in_transaction(
                 &mut transaction,
                 &account_id,
                 cost_micros,

@@ -97,15 +97,15 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   const seed = runtime.requireSeed();
 
   const usageOrigin = new URL(page.url()).origin;
-  const isUsageProjection = (response: Response, projection: string) => {
+  const isUsageSection = (response: Response, section: string) => {
     const url = new URL(response.url());
     return url.origin === usageOrigin && url.pathname === '/internal/v1/usage-analysis'
-      && response.request().method() === 'GET' && url.searchParams.get('projection') === projection;
+      && response.request().method() === 'GET' && url.searchParams.get('projection') === section;
   };
-  const usageResponse = page.waitForResponse(response => isUsageProjection(response, 'overview'));
+  const usageResponse = page.waitForResponse(response => isUsageSection(response, 'overview'));
   // The overview starts its precise rate read only after becoming usable.
   // Finish both real reads before this scenario leaves Usage for Requests.
-  const outputRateResponse = page.waitForResponse(response => isUsageProjection(response, 'output_rate'));
+  const outputRateResponse = page.waitForResponse(response => isUsageSection(response, 'output_rate'));
   await openAppRoute(page, 'operator', 'usage');
   const overview = await usageResponse;
   assert.equal(overview.status(), 200);

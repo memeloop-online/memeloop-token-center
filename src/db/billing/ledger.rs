@@ -49,7 +49,7 @@ async fn account_usage_snapshot(
     Ok(state.try_get("settled_lifetime_micros")?)
 }
 
-pub(crate) async fn project_account_usage_in_transaction(
+pub(crate) async fn apply_account_usage_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     account_id: &str,
     actual_micros: i64,

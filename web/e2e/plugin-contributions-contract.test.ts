@@ -39,7 +39,7 @@ test('uninstalling a manifest removes every plugin navigation, route, and card r
   assert.deepEqual(after.overviewCards, []);
 });
 
-test('projection presentation uses existing page/card registry with manifest revision and link grants', () => {
+test('panel presentation uses existing page/card registry with manifest revision and link grants', () => {
   const installed = structuredClone(fixture.installed);
   installed[0].contributions.operator_ui!.forEach((contribution) => { contribution.presentation = 'projection_v1'; });
   const registry = registerOperatorPluginContributions(installed);

@@ -3,7 +3,7 @@ import { ArchiveChangedError, ArchiveUnavailableError, type ArchiveRangeLoader }
 import { ArchiveItemStream, type ArchiveStreamItem } from './archiveItemStream.js';
 import { Button, LoadingProgress, LoadingState } from './design-system';
 import { useI18n } from './i18n.js';
-import { projectSessionReplay, type SessionReplayItem } from './sessionReplayProjection.js';
+import { buildSessionReplayPage, type SessionReplayItem } from './sessionReplayPage.js';
 import type { RequestDetail, RequestView } from './types.js';
 import './archiveContentReader.css';
 
@@ -83,15 +83,15 @@ export function ArchiveContentReader({ request, sessionId, side, loadRange, rend
           continue;
         }
         if (read.frame) {
-          const projection = projectSessionReplay(sessionId, [read.frame.detail], read.frame.offset);
-          read.pending = projection.items.filter(item => {
+          const replayPage = buildSessionReplayPage(sessionId, [read.frame.detail], read.frame.offset);
+          read.pending = replayPage.items.filter(item => {
             if (item.kind !== 'unknown') return true;
             const identity = `${item.body}:${item.reason}`;
             if (read.unknown.has(identity)) return false;
             read.unknown.add(identity); return true;
           }).map(item => (item.kind === 'tool_call' || item.kind === 'tool_result') && item.pairing === 'unpaired'
             ? { ...item, pairing: 'unknown' as const } : item);
-          read.frame = projection.nextItemOffset === null ? undefined : { detail: read.frame.detail, offset: projection.nextItemOffset };
+          read.frame = replayPage.nextItemOffset === null ? undefined : { detail: read.frame.detail, offset: replayPage.nextItemOffset };
           continue;
         }
         const frame = read.parser.take(1)[0];

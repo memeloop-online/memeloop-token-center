@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  projectSessionReplay,
+  buildSessionReplayPage,
   finalReplayResponse,
   SESSION_REPLAY_MAX_ITEMS,
-} from '../src/sessionReplayProjection.js';
+} from '../src/sessionReplayPage.js';
 import type { RequestDetail } from '../src/types.js';
 
 test('response summaries prefer explicit final markers and omit progress-only responses', () => {
-  const replay = projectSessionReplay('session-a', [detail('final', 1, { input: 'hello' }, {
+  const replay = buildSessionReplayPage('session-a', [detail('final', 1, { input: 'hello' }, {
     output: [
       { type: 'message', role: 'assistant', phase: 'commentary', content: 'Checking' },
       { type: 'message', role: 'assistant', phase: 'final_answer', content: 'First paragraph\n\nFinal paragraph' },
@@ -16,7 +16,7 @@ test('response summaries prefer explicit final markers and omit progress-only re
   })]);
   assert.equal(finalReplayResponse(replay.items)?.text, 'First paragraph\n\nFinal paragraph');
   assert.equal(finalReplayResponse(replay.items.filter(item => item.kind === 'message' && item.phase === 'commentary')), undefined);
-  const unmarked = projectSessionReplay('session-a', [detail('plain', 2, { input: 'hello' }, {
+  const unmarked = buildSessionReplayPage('session-a', [detail('plain', 2, { input: 'hello' }, {
     choices: [{ message: { role: 'assistant', content: 'Intermediate explanation\n\nConclusion' } }],
   })]);
   assert.equal(finalReplayResponse(unmarked.items)?.text, 'Conclusion');
@@ -56,7 +56,7 @@ test('projects Responses text and pairs a cross-request function result only by 
     { output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Bring an umbrella.' }] }] },
   );
 
-  const replay = projectSessionReplay('session-a', [second, first]);
+  const replay = buildSessionReplayPage('session-a', [second, first]);
   assert.deepEqual(replay.items.filter((item) => item.kind === 'message').map((item) => [item.role, item.text]), [
     ['user', 'find rain'], ['assistant', 'I will check.'], ['assistant', 'Bring an umbrella.'],
   ]);
@@ -80,7 +80,7 @@ test('projects Chat Completions messages and does not pair calls by tool name or
     { choices: [{ message: { role: 'assistant', content: 'The translation is bonjour.' } }] },
   );
 
-  const replay = projectSessionReplay('session-a', [first, second]);
+  const replay = buildSessionReplayPage('session-a', [first, second]);
   const call = replay.items.find((item) => item.kind === 'tool_call');
   const result = replay.items.find((item) => item.kind === 'tool_result');
   assert.equal(call?.pairing, 'unpaired');
@@ -102,7 +102,7 @@ test('reports incomplete, unknown-format, redacted, and out-of-session archives 
     session_context: { session_id: 'session-b', association: 'confirmed', session_name: null, task_kind: null, agent_id: null, semantics_source: 'declared' },
   });
 
-  const replay = projectSessionReplay('session-a', [unavailable, redacted, unsupported, otherSession]);
+  const replay = buildSessionReplayPage('session-a', [unavailable, redacted, unsupported, otherSession]);
   assert.deepEqual(replay.items.filter((item) => item.kind === 'unknown').map((item) => [item.requestId, item.body, item.reason]), [
     ['missing', 'request', 'archive_unavailable'], ['missing', 'response', 'archive_unavailable'],
     ['redacted', 'request', 'redacted'],
@@ -114,19 +114,19 @@ test('reports incomplete, unknown-format, redacted, and out-of-session archives 
   assert.deepEqual({ text: redactedMessage.text, unknown: redactedMessage.unknown }, { text: null, unknown: 'redacted' });
 });
 
-test('pages projection items without discarding long retained text or later items', () => {
+test('pages page items without discarding long retained text or later items', () => {
   const long = detail('long', 1,
     { messages: Array.from({ length: SESSION_REPLAY_MAX_ITEMS + 5 }, (_, index) => ({ role: 'user', content: index === 0 ? 'x'.repeat(20_000) : `message-${index}` })) },
     { choices: [] },
   );
-  const replay = projectSessionReplay('session-a', [long]);
+  const replay = buildSessionReplayPage('session-a', [long]);
   const first = replay.items.find((item) => item.kind === 'message');
   assert.equal(first?.text?.length, 20_000);
   assert.equal(first?.truncated, false);
   assert.equal(replay.truncated, false);
   assert.ok(replay.items.length <= SESSION_REPLAY_MAX_ITEMS);
   assert.equal(replay.nextItemOffset, SESSION_REPLAY_MAX_ITEMS);
-  const next = projectSessionReplay('session-a', [long], replay.nextItemOffset!);
+  const next = buildSessionReplayPage('session-a', [long], replay.nextItemOffset!);
   assert.equal(next.items.length, 5);
   assert.equal(next.nextItemOffset, null);
   assert.equal(next.totalItems, SESSION_REPLAY_MAX_ITEMS + 5);
@@ -141,7 +141,7 @@ test('projects archived Codex custom tools and agent messages without opaque-ite
     { type: 'custom_tool_call', call_id: 'patch-1', name: 'apply_patch', input: 'patch text' },
     { type: 'custom_tool_call_output', call_id: 'patch-1', output: 'applied' },
   ] }, { output: [{ type: 'message', role: 'assistant', content: 'Done' }] });
-  const replay = projectSessionReplay('session-a', [archive]);
+  const replay = buildSessionReplayPage('session-a', [archive]);
   assert.equal(replay.items.filter(item => item.kind === 'unknown').length, 1);
   assert.ok(replay.items.some(item => item.kind === 'message' && item.role === 'agent' && item.text === 'Found the cause'));
   assert.ok(replay.items.some(item => item.kind === 'tool_call' && item.arguments === 'patch text' && item.pairing === 'paired'));
@@ -155,7 +155,7 @@ test('removes only carried history prefixes and preserves a repeated new user tu
   const assistant = { type: 'message', role: 'assistant', content: 'Done' };
   const first = detail('history-1', 1, { input: [user] }, { output: [assistant] });
   const second = detail('history-2', 2, { input: [user, assistant, user] }, { output: [] });
-  const replay = projectSessionReplay('session-a', [first, second]);
+  const replay = buildSessionReplayPage('session-a', [first, second]);
   assert.deepEqual(replay.items.filter(item => item.kind === 'message').map(item => [item.role, item.text]), [
     ['user', 'Again'], ['assistant', 'Done'], ['user', 'Again'],
   ]);
@@ -168,10 +168,10 @@ test('reads retained Responses SSE terminal output and ordered completed tool it
     'data: {"type":"response.completed","response":{"output":[]}}',
     'data: [DONE]',
   ].join('\r\n\r\n');
-  const replay = projectSessionReplay('session-a', [detail('sse', 1, { input: 'Task' }, stream)]);
+  const replay = buildSessionReplayPage('session-a', [detail('sse', 1, { input: 'Task' }, stream)]);
   assert.deepEqual(replay.items.map(item => item.kind), ['message', 'message', 'tool_call']);
   assert.ok(replay.items.some(item => item.kind === 'message' && item.role === 'assistant' && item.text === 'Working'));
   assert.ok(replay.items.some(item => item.kind === 'tool_call' && item.arguments === 'actual patch'));
-  const partial = projectSessionReplay('session-a', [detail('partial', 1, { input: 'Task' }, stream.split('data: {"type":"response.completed"')[0])]);
+  const partial = buildSessionReplayPage('session-a', [detail('partial', 1, { input: 'Task' }, stream.split('data: {"type":"response.completed"')[0])]);
   assert.ok(partial.items.some(item => item.kind === 'unknown' && item.body === 'response' && item.reason === 'archive_unavailable'));
 });

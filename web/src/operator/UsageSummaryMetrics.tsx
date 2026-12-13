@@ -22,7 +22,7 @@ export function UsageSummaryMetrics({ stats, currency, timeZone = displayTimeZon
   stats: UsageSummaryStats;
   outputRateLoading?: boolean;
   /**
-   * Set when the precise TPS projection was intentionally skipped (for
+   * Set when the precise TPS section was intentionally skipped (for
    * example because the applied range is too long). The card then shows a
    * dash with this note instead of a fabricated value or trend. Consumers
    * that omit the prop keep the existing loading/data behavior.

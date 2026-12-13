@@ -7,13 +7,13 @@ const operatorSource = await readFile(new URL('../src/operator/UsageAnalysis.tsx
 const usageStateSource = await readFile(new URL('../src/operator/usageState.ts', import.meta.url), 'utf8');
 const builderSource = await readFile(new URL('../src/operator/TypedFilterBuilder.tsx', import.meta.url), 'utf8');
 const pickerSource = await readFile(new URL('../src/operator/FilterCredentialAliasPicker.tsx', import.meta.url), 'utf8');
-const projectionSource = await readFile(new URL('../src/operator/hooks/useUsageProjection.ts', import.meta.url), 'utf8');
+const sectionSource = await readFile(new URL('../src/operator/hooks/useUsageSection.ts', import.meta.url), 'utf8');
 const selfSource = await readFile(new URL('../src/self/UsagePage.tsx', import.meta.url), 'utf8');
 
 test('operator data is scoped to the exact token, tenant, and applied selection', () => {
   assert.match(operatorSource, /const scope = useMemo\(\(\) => \(\{\}\), \[token, tenant, applied, refresh\]\)/);
-  assert.match(projectionSource, /remote\?\.scope === scope/);
-  for (const status of ['loading', 'error', 'ready']) assert.match(projectionSource, new RegExp(`status: '${status}'`));
+  assert.match(sectionSource, /remote\?\.scope === scope/);
+  for (const status of ['loading', 'error', 'ready']) assert.match(sectionSource, new RegExp(`status: '${status}'`));
 });
 
 test('refresh re-fetches applied filters without silently applying the draft model', () => {

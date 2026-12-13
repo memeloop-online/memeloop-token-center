@@ -24,7 +24,7 @@ export function mergeBatchedRequestPage(snapshot: RequestView[], events: Map<str
   return { requests, hasOlder: hasOlder || merged.length > requests.length };
 }
 
-/** Merge partial archive/projection updates without losing a terminal already observed. */
+/** Merge partial archive and status updates without losing a terminal already observed. */
 export function coalesceRequestEvent(previous: RequestEvent | undefined, event: RequestEvent): RequestEvent {
   if (!previous) return event;
   if (event.event_at < previous.event_at || (event.event_at === previous.event_at && event.event_id <= previous.event_id)) return previous;

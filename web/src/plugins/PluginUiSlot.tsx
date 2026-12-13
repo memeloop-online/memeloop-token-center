@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { parsePluginUiProjection, type PluginUiPolicy, type PluginUiProjection } from './uiProjection.js';
+import { parsePluginUiData, type PluginUiPolicy, type PluginUiData } from './uiData.js';
 import { AnalyticsMetric } from '../operator/AnalyticsMetric.js';
 
 export interface PluginUiSlotProps extends PluginUiPolicy {
@@ -19,7 +19,7 @@ export function PluginUiSlot(props: PluginUiSlotProps) {
 function ScopedSlot({ title, messages, load, ...policy }: PluginUiSlotProps) {
   const container = useRef<HTMLElement>(null);
   const [visible, setVisible] = useState(false);
-  const [result, setResult] = useState<PluginUiProjection | 'error' | null>(null);
+  const [result, setResult] = useState<PluginUiData | 'error' | null>(null);
   const loader = useRef(load);
   loader.current = load;
   const policyRef = useRef(policy);
@@ -40,7 +40,7 @@ function ScopedSlot({ title, messages, load, ...policy }: PluginUiSlotProps) {
       if (active) { active = false; setResult('error'); controller.abort(); }
     }, 10_000);
     Promise.resolve().then(() => loader.current(controller.signal)).then((value) => {
-      if (active) setResult(parsePluginUiProjection(value, policyRef.current) ?? 'error');
+      if (active) setResult(parsePluginUiData(value, policyRef.current) ?? 'error');
     }).catch(() => { if (active) setResult('error'); }).finally(() => window.clearTimeout(timeout));
     return () => { active = false; controller.abort(); window.clearTimeout(timeout); };
   }, [visible]);

@@ -185,9 +185,9 @@ test('the focused plugin UI workflow is manual because mandatory web CI already 
   const mandatoryContracts = webPackage.scripts?.['test:localization'] ?? '';
   assert.match(mandatoryContracts, /e2e\/\*-contract\.test\.ts/);
   for (const contract of [
-    'e2e/plugin-ui-projection-contract.test.ts',
+    'e2e/plugin-ui-data-contract.test.ts',
     'e2e/plugin-ui-slot-browser-contract.test.ts',
-    'e2e/operator-plugin-projection-browser-contract.test.ts',
+    'e2e/operator-plugin-panel-browser-contract.test.ts',
   ]) assert.match(contract, /^e2e\/[^/]+-contract\.test\.ts$/);
 });
 

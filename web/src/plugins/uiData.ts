@@ -5,7 +5,7 @@ export type PluginUiComponent =
   | { kind: 'status'; label: string; state: 'ok' | 'warning' | 'error' | 'unknown' }
   | { kind: 'link'; label: string; href: string };
 
-export interface PluginUiProjection {
+export interface PluginUiData {
   schema_version: 1;
   plugin_id: string;
   slot_id: string;
@@ -15,7 +15,7 @@ export interface PluginUiProjection {
 export interface PluginUiPolicy {
   pluginId: string;
   slotId: string;
-  /** Core-owned exact HTTPS origins, never taken from the projection itself. */
+  /** Core-owned exact HTTPS origins, never taken from the panel itself. */
   allowedLinkOrigins: readonly string[];
 }
 
@@ -37,7 +37,7 @@ function safeLink(value: unknown, origins: readonly string[]): value is string {
 }
 
 /** Reject whole invalid slots; no truncation that might hide an error or change a link. */
-export function parsePluginUiProjection(value: unknown, policy: PluginUiPolicy): PluginUiProjection | null {
+export function parsePluginUiData(value: unknown, policy: PluginUiPolicy): PluginUiData | null {
   if (!record(value) || !keys(value, ['schema_version', 'plugin_id', 'slot_id', 'components'])) return null;
   if (value.schema_version !== 1 || value.plugin_id !== policy.pluginId || value.slot_id !== policy.slotId) return null;
   if (!boundedText(value.plugin_id, 128) || !boundedText(value.slot_id, 128)) return null;

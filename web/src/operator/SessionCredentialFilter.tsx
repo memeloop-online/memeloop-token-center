@@ -5,7 +5,7 @@ import { useI18n } from '../i18n.js';
 import type { KeyView, LogicalSessionSummary } from '../types.js';
 import { credentialDisplayName } from '../identityPresentation.js';
 
-/** Paged credential metadata supplements aliases from the session projection.
+/** Paged credential metadata supplements aliases from the session list.
  * A pasted diagnostic ID remains accepted, including deep-linked credentials. */
 export function SessionCredentialFilter({ value, sessions, token, tenant, onChange }: {
   value: string; sessions: LogicalSessionSummary[]; token: string; tenant: string; onChange: (value: string) => void;

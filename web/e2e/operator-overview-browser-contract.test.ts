@@ -108,7 +108,7 @@ test('Overview keeps current sections visible through independent endpoint failu
       '/internal/v1/monitoring-snapshot': 1,
       '/internal/v1/requests': 1,
       '/internal/v1/usage-analysis/trends': 1,
-    }, 'beta renders its trends from one projection request and never calls the complete analysis endpoint configured to return 500');
+    }, 'beta renders its trends from one trends request and never calls the complete analysis endpoint configured to return 500');
 
     const firstChart = page.locator('.overview-trend-card').first();
     const trendData = firstChart.locator('.overview-trend-data');

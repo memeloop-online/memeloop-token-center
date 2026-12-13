@@ -204,7 +204,7 @@
     "web/e2e/operator-entry-client-key-contract.test.ts",
     "web/e2e/operator-filtered-request-refresh-contract.test.ts",
     "web/e2e/operator-plugin-component-browser-contract.test.ts",
-    "web/e2e/operator-plugin-projection-browser-contract.test.ts",
+    "web/e2e/operator-plugin-panel-browser-contract.test.ts",
     "web/e2e/operator-routing-contract.test.ts",
     "web/e2e/request-diagnostics-browser-contract.test.ts",
     "web/e2e/request-table-presentation-contract.test.ts",

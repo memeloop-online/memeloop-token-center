@@ -423,7 +423,7 @@ async fn declared_identity_before_body_contract(database_url: String) {
     fixture
         .state
         .db
-        .project_declared_conversation_identities(None, 32)
+        .update_declared_conversation_identities(None, 32)
         .await
         .unwrap();
     let absent: i64 =
@@ -461,7 +461,7 @@ async fn declared_identity_before_body_contract(database_url: String) {
     fixture
         .state
         .db
-        .project_claimed_conversation_identity(Uuid::now_v7(), fixture.request_id)
+        .update_claimed_conversation_identity(Uuid::now_v7(), fixture.request_id)
         .await
         .unwrap();
     let before: i64 =
@@ -478,7 +478,7 @@ async fn declared_identity_before_body_contract(database_url: String) {
     let cursor = fixture
         .state
         .db
-        .project_declared_conversation_identities(None, 32)
+        .update_declared_conversation_identities(None, 32)
         .await
         .unwrap();
     assert_eq!(
@@ -488,7 +488,7 @@ async fn declared_identity_before_body_contract(database_url: String) {
     fixture
         .state
         .db
-        .project_declared_conversation_identities(None, 32)
+        .update_declared_conversation_identities(None, 32)
         .await
         .unwrap();
     let lease_after: (Option<String>, Option<i64>, i64, Option<String>, Option<i64>) =
@@ -642,7 +642,7 @@ async fn identity_page_scheduler_contract(database_url: String) {
         .await
         .unwrap();
     let mut cursor = db
-        .project_declared_conversation_identity_pages(None, None, 8)
+        .update_declared_conversation_identity_pages(None, None, 8)
         .await
         .unwrap();
     let count = |request: Uuid| async move {
@@ -663,7 +663,7 @@ async fn identity_page_scheduler_contract(database_url: String) {
     seed_identity_page_task(&fixture, live, Some("new-live"), true).await;
     let previous_history = cursor.1.clone();
     cursor = db
-        .project_declared_conversation_identity_pages(cursor.0.as_deref(), cursor.1.as_deref(), 8)
+        .update_declared_conversation_identity_pages(cursor.0.as_deref(), cursor.1.as_deref(), 8)
         .await
         .unwrap();
     assert_eq!(
@@ -680,7 +680,7 @@ async fn identity_page_scheduler_contract(database_url: String) {
     seed_identity_page_task(&fixture, late, Some("late-insert"), true).await;
     for _ in 0..10 {
         cursor = db
-            .project_declared_conversation_identity_pages(
+            .update_declared_conversation_identity_pages(
                 cursor.0.as_deref(),
                 cursor.1.as_deref(),
                 8,
@@ -696,7 +696,7 @@ async fn identity_page_scheduler_contract(database_url: String) {
         .unwrap();
     for _ in 0..80 {
         cursor = db
-            .project_declared_conversation_identity_pages(
+            .update_declared_conversation_identity_pages(
                 cursor.0.as_deref(),
                 cursor.1.as_deref(),
                 8,
@@ -3648,7 +3648,7 @@ async fn postgres_identity_update_busy_yields_and_preserves_page_cursor() {
         .unwrap();
     let cursors = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        db.project_declared_conversation_identity_pages(None, None, 32),
+        db.update_declared_conversation_identity_pages(None, None, 32),
     )
     .await
     .expect("busy archive must not wait on the writer gate")
@@ -3660,7 +3660,7 @@ async fn postgres_identity_update_busy_yields_and_preserves_page_cursor() {
     );
     let claimed = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        db.project_claimed_conversation_identity(owner, request),
+        db.update_claimed_conversation_identity(owner, request),
     )
     .await
     .expect("claimed identity must release its connection while the gate is busy");
@@ -3682,7 +3682,7 @@ async fn postgres_identity_update_busy_yields_and_preserves_page_cursor() {
             .unwrap();
     assert_eq!(observations, 0, "busy is a retry obligation, never an ACK");
     blocker.rollback().await.unwrap();
-    db.project_declared_conversation_identity_pages(None, None, 32)
+    db.update_declared_conversation_identity_pages(None, None, 32)
         .await
         .unwrap();
     let observations: i64 =

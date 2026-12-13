@@ -9,7 +9,7 @@ impl Database {
     /// Publish only the bounded identity already captured in the durable
     /// receipt. Missing/slow body archives must not erase a declared chat.
     /// The body worker enriches this observation later under the same lease.
-    pub(crate) async fn project_claimed_conversation_identity(
+    pub(crate) async fn update_claimed_conversation_identity(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
@@ -51,7 +51,7 @@ impl Database {
                 .fetch_optional(&mut *transaction)
                 .await?;
             if let Some(row) = row {
-                self.project_conversation_identity_row_in_transaction(
+                self.update_conversation_identity_row_in_transaction(
                     &mut transaction,
                     request_id,
                     row,
@@ -126,7 +126,7 @@ impl Database {
 
     /// The page boundary precedes all eligibility work. LIMIT on the old
     /// join/anti-join bounded results but still scanned the entire backlog.
-    pub(crate) async fn project_declared_conversation_identity_pages(
+    pub(crate) async fn update_declared_conversation_identity_pages(
         &self,
         live_after: Option<&str>,
         history_before: Option<&str>,
@@ -182,7 +182,7 @@ impl Database {
         ids.extend(history);
         let mut seen = std::collections::HashSet::new();
         ids.retain(|id| seen.insert(id.clone()));
-        if !self.project_conversation_identity_ids(ids).await {
+        if !self.update_conversation_identity_ids(ids).await {
             return Ok((
                 live_after.map(str::to_owned),
                 history_before.map(str::to_owned),
@@ -195,7 +195,7 @@ impl Database {
     }
 
     #[cfg(test)]
-    pub(crate) async fn project_declared_conversation_identities(
+    pub(crate) async fn update_declared_conversation_identities(
         &self,
         after: Option<&str>,
         limit: i64,
@@ -206,13 +206,13 @@ impl Database {
             .fetch_all(&self.pool)
             .await?;
         let next = ids.last().cloned();
-        if !self.project_conversation_identity_ids(ids).await {
+        if !self.update_conversation_identity_ids(ids).await {
             return Ok(after.map(str::to_owned));
         }
         Ok(next)
     }
 
-    async fn project_conversation_identity_ids(&self, ids: Vec<String>) -> bool {
+    async fn update_conversation_identity_ids(&self, ids: Vec<String>) -> bool {
         let eligible = "c.projected_at IS NULL AND c.key_snapshot_json IS NOT NULL
             AND t.projected_at IS NOT NULL AND t.tenant_id = c.tenant_id AND t.key_id = c.key_id
             AND NOT EXISTS (SELECT 1 FROM conversation_observations o WHERE o.request_id = c.request_id)
@@ -285,7 +285,7 @@ impl Database {
                     tracing::debug!(target: "mtc_identity_update", stage = "archive_start",
                         %request_id, "conversation identity progress");
                     if let Err(error) = self
-                        .project_conversation_identity_row_in_transaction(
+                        .update_conversation_identity_row_in_transaction(
                             &mut transaction,
                             request_id,
                             row,
@@ -330,7 +330,7 @@ impl Database {
         true
     }
 
-    async fn project_conversation_identity_row_in_transaction(
+    async fn update_conversation_identity_row_in_transaction(
         &self,
         transaction: &mut Transaction<'_, Any>,
         request_id: Uuid,

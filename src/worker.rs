@@ -1225,7 +1225,7 @@ async fn update_conversation_identity_page(
                 ?live_after, ?history_before, "conversation identity progress");
     match state
         .db
-        .project_declared_conversation_identity_pages(
+        .update_declared_conversation_identity_pages(
             live_after.as_deref(),
             history_before.as_deref(),
             limit,
@@ -1828,7 +1828,7 @@ async fn archive_session_body_with_result(
     }
     if locators.pending || request_capture_pending {
         tracing::debug!(%request_id, %lease_owner, raw_pending = locators.pending, request_capture_pending, stage = "raw_pending_defer", "conversation archive stage");
-        db.project_claimed_conversation_identity(lease_owner, request_id)
+        db.update_claimed_conversation_identity(lease_owner, request_id)
             .await?;
         db.defer_pending_session_body_archive(lease_owner, request_id)
             .await?;
@@ -1888,7 +1888,7 @@ async fn archive_session_body_with_result(
                 !missing_raw_document(&locators.request)
             };
             if retry {
-                db.project_claimed_conversation_identity(lease_owner, request_id)
+                db.update_claimed_conversation_identity(lease_owner, request_id)
                     .await?;
                 db.defer_session_body_archive(lease_owner, request_id)
                     .await?;
@@ -1958,7 +1958,7 @@ async fn archive_session_body_with_result(
     let result = if let Some(exact) = exact {
         let objects = exact_raw_objects
             .ok_or_else(|| AppError::storage("exact_session_body_coverage_incomplete"))?;
-        db.project_exact_secondary_session_body(
+        db.store_exact_secondary_session_body(
             lease_owner,
             exact,
             atoms,
@@ -2016,7 +2016,7 @@ async fn skip_session_body(
     request_id: Uuid,
     reason: &'static str,
 ) -> Result<bool, AppError> {
-    db.project_claimed_conversation_identity(lease_owner, request_id)
+    db.update_claimed_conversation_identity(lease_owner, request_id)
         .await?;
     tracing::warn!(%request_id, reason, "会话正文归档跳过这条请求");
     db.skip_session_body_archive(lease_owner, request_id, reason)

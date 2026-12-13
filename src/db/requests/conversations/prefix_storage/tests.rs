@@ -837,7 +837,7 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
     let task = tokio::spawn(async move {
         if identity_only {
             worker
-                .project_claimed_conversation_identity(owner, request)
+                .update_claimed_conversation_identity(owner, request)
                 .await
                 .map(|()| true)
         } else {

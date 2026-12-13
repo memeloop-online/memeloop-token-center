@@ -1057,7 +1057,7 @@ export interface PluginOperatorUiContribution {
   target_route?: string | null;
   label: string;
   icon: PluginOperatorUiIcon;
-  /** Select a core projection or a component from a signed runtime module. */
+  /** Select a core renderer or a component from a signed runtime module. */
   renderer: PluginOperatorUiRenderer;
   /** Signed package-relative ESM entry for component_v1. */
   module_entry?: string | null;

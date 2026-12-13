@@ -177,7 +177,7 @@ impl Database {
             return Ok(current);
         }
         let applied = self
-            .project_terminal_with_recovery(owner, identity.request_id, Some(identity))
+            .write_terminal_stats_with_recovery(owner, identity.request_id, Some(identity))
             .await
             .0?;
         // A deferred or changed source is not authorization to try the writer
