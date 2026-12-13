@@ -38,6 +38,7 @@ use projection_retry::ConversationContentError;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExactSecondaryBodyClaim {
+    pub(crate) expected_history_target: Option<crate::request_history::HistoryTargetIdentity>,
     pub tenant_id: Uuid,
     pub key_id: Uuid,
     pub request_id: Uuid,
@@ -51,6 +52,18 @@ pub struct ExactSecondaryBodyClaim {
 
 // The legacy terminal owner is intentionally left in place by both claim lanes.
 const LEGACY_TERMINAL_BODY: &str = "lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)";
+
+pub(in crate::db) struct ReviewedTerminalBody<'a> {
+    pub tenant_id: Uuid,
+    pub key_id: Uuid,
+    pub request_id: Uuid,
+    pub created_at: i64,
+    pub expected_terminal_lease_owner: Option<&'a str>,
+    pub expected_terminal_lease_expires_at: Option<i64>,
+    pub semantic_snapshot_sha256: &'a str,
+    pub request_locator: &'a str,
+    pub response_locator: Option<&'a str>,
+}
 
 struct ExactRebuildClaim<'a> {
     tenant_id: Uuid,
@@ -167,6 +180,7 @@ struct ConversationSemanticSnapshot {
 
 struct ExactSecondaryProjection<'a> {
     claim: &'a ExactSecondaryBodyClaim,
+    stored_prefix: prefix_storage::PrefixPaths,
     objects: &'a [crate::archive::CasArchiveObject; 2],
     snapshot: &'a ConversationSemanticSnapshot,
     encoded: &'a str,
@@ -505,23 +519,22 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) async fn claim_exact_secondary_session_body(
+    pub(in crate::db) async fn lock_reviewed_terminal_body(
         &self,
-        exact: &ExactSecondaryBodyClaim,
-        owner: Uuid,
+        tx: &mut Transaction<'_, Any>,
+        exact: ReviewedTerminalBody<'_>,
+        now: i64,
     ) -> Result<bool, AppError> {
         use sha2::{Digest, Sha256};
-        let now = unix_millis();
         let request = exact.request_id.to_string();
         let tenant = exact.tenant_id.to_string();
         let key = exact.key_id.to_string();
-        let mut tx = self.begin_write_transaction().await?;
         let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             sqlx::query("SET LOCAL lock_timeout = '1s'")
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             sqlx::query("SET LOCAL statement_timeout = '3s'")
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             " FOR UPDATE OF o SKIP LOCKED"
         } else {
@@ -537,7 +550,7 @@ impl Database {
               AND EXISTS (SELECT 1 FROM request_record_locators l JOIN request_records r
                 ON r.id=l.id AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id AND r.created_at=l.created_at
                 WHERE l.id=$1 AND l.tenant_id=$2 AND l.key_id=$3 AND l.created_at=$7
-                  AND r.request_object=$8 AND r.response_object=$9
+                  AND r.request_object=$8 AND r.response_object IS NOT DISTINCT FROM $9
                   AND r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 299 AND r.error_code IS NULL)
             {lock}");
         let snapshot: Option<String> =
@@ -545,21 +558,45 @@ impl Database {
                 .bind(&request)
                 .bind(&tenant)
                 .bind(&key)
-                .bind(exact.expected_terminal_lease_owner.as_deref())
+                .bind(exact.expected_terminal_lease_owner)
                 .bind(exact.expected_terminal_lease_expires_at)
                 .bind(now)
                 .bind(exact.created_at)
-                .bind(&exact.request.object_locator)
-                .bind(&exact.response.object_locator)
-                .fetch_optional(&mut *tx)
+                .bind(exact.request_locator)
+                .bind(exact.response_locator)
+                .fetch_optional(&mut **tx)
                 .await?
                 .flatten();
         let Some(snapshot) = snapshot else {
             return Ok(false);
         };
-        if snapshot.is_empty()
-            || format!("{:x}", Sha256::digest(snapshot.as_bytes()))
-                != exact.semantic_snapshot_sha256
+        Ok(!snapshot.is_empty()
+            && format!("{:x}", Sha256::digest(snapshot.as_bytes()))
+                == exact.semantic_snapshot_sha256)
+    }
+
+    pub(crate) async fn claim_exact_secondary_session_body(
+        &self,
+        exact: &ExactSecondaryBodyClaim,
+        owner: Uuid,
+    ) -> Result<bool, AppError> {
+        let now = unix_millis();
+        let request = exact.request_id.to_string();
+        let mut tx = self.begin_write_transaction().await?;
+        let reviewed = ReviewedTerminalBody {
+            tenant_id: exact.tenant_id,
+            key_id: exact.key_id,
+            request_id: exact.request_id,
+            created_at: exact.created_at,
+            expected_terminal_lease_owner: exact.expected_terminal_lease_owner.as_deref(),
+            expected_terminal_lease_expires_at: exact.expected_terminal_lease_expires_at,
+            semantic_snapshot_sha256: &exact.semantic_snapshot_sha256,
+            request_locator: &exact.request.object_locator,
+            response_locator: Some(&exact.response.object_locator),
+        };
+        if !self
+            .lock_reviewed_terminal_body(&mut tx, reviewed, now)
+            .await?
         {
             return Ok(false);
         }
@@ -1232,6 +1269,7 @@ impl Database {
             atoms,
             nodes,
             media,
+            None,
         )
         .await?;
         let encoded = serde_json::to_string(&snapshot)
@@ -1257,13 +1295,15 @@ impl Database {
         atoms: Vec<SemanticAtom>,
         nodes: &[PrefixNode],
         media: &[crate::conversation::SessionMediaLocator],
+        stored_prefix: Option<&mut prefix_storage::PrefixPaths>,
     ) -> Result<(), AppError> {
-        materialize_conversation_content_in_transaction(
+        materialize_conversation_content_with_statement_error(
             transaction,
             tenant_id,
             atoms,
             nodes,
             observed_at,
+            stored_prefix,
         )
         .await?;
         for item in media {
@@ -1336,6 +1376,7 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         };
+        let mut stored_prefix = prefix_storage::PrefixPaths::default();
         Self::materialize_archived_session_body_in_transaction(
             &mut tx,
             &exact.tenant_id.to_string(),
@@ -1343,6 +1384,7 @@ impl Database {
             atoms,
             nodes,
             media,
+            Some(&mut stored_prefix),
         )
         .await?;
         tx.commit().await?;
@@ -1352,6 +1394,7 @@ impl Database {
             exact.request_id,
             Some(ExactSecondaryProjection {
                 claim: exact,
+                stored_prefix,
                 objects,
                 snapshot: &snapshot,
                 encoded: &encoded,
@@ -1455,7 +1498,7 @@ impl Database {
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
-        exact: Option<ExactSecondaryProjection<'_>>,
+        mut exact: Option<ExactSecondaryProjection<'_>>,
     ) -> Result<bool, AppError> {
         // Materialize immutable, tenant-scoped content in its own transaction
         // before taking the explicit-session lock below. A stale lease is
@@ -1647,11 +1690,22 @@ impl Database {
                 &request_id.to_string(),
             )
             .await?;
+            let stored_prefix = if let Some(exact) = &mut exact {
+                if tenant != exact.claim.tenant_id.to_string() {
+                    return Err(AppError::Conflict(
+                        "conversation prefix tenant changed".into(),
+                    ));
+                }
+                std::mem::take(&mut exact.stored_prefix)
+            } else {
+                prefix_storage::PrefixPaths::default()
+            };
             let paths = prefix_storage::PreparedCandidatePaths::load(
                 &mut read,
                 tenant,
                 &candidates,
                 leaf.as_deref(),
+                stored_prefix,
             )
             .await?;
             read.commit().await?;
@@ -3964,6 +4018,7 @@ pub(crate) async fn materialize_conversation_content_in_transaction<
         atoms,
         nodes,
         observed_at,
+        None,
     )
     .await
     .map_err(Into::into)
@@ -3977,6 +4032,7 @@ async fn materialize_conversation_content_with_statement_error<
     atoms: impl IntoIterator<Item = Atom>,
     nodes: &[PrefixNode],
     observed_at: i64,
+    mut stored_prefix: Option<&mut prefix_storage::PrefixPaths>,
 ) -> Result<(), ConversationContentError> {
     let mut atoms = atoms.into_iter();
     loop {
@@ -4020,12 +4076,15 @@ async fn materialize_conversation_content_with_statement_error<
     for node_batch in
         nodes.chunks(CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT)
     {
-        let statement = conversation_batch_insert_statement(
+        let mut statement = conversation_batch_insert_statement(
             "INSERT INTO context_nodes (tenant_id, node_hash, parent_hash, atom_hash, depth, created_at) VALUES ",
             node_batch.len(),
             CONTEXT_NODE_INSERT_BIND_COUNT,
             " ON CONFLICT(tenant_id, node_hash) DO NOTHING",
         );
+        if stored_prefix.is_some() {
+            statement.push_str(" RETURNING node_hash, parent_hash, atom_hash, depth");
+        }
         let mut query = sqlx::query(sqlx::AssertSqlSafe(statement));
         for node in node_batch {
             query = query
@@ -4036,7 +4095,14 @@ async fn materialize_conversation_content_with_statement_error<
                 .bind(node.depth as i64)
                 .bind(observed_at);
         }
-        query.execute(&mut **transaction).await?;
+        if let Some(prefix) = &mut stored_prefix {
+            prefix.extend_rows(query.fetch_all(&mut **transaction).await?)?;
+            prefix
+                .load_conflicts(transaction, tenant_id, node_batch)
+                .await?;
+        } else {
+            query.execute(&mut **transaction).await?;
+        }
     }
     Ok(())
 }

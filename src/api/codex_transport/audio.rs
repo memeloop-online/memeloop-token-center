@@ -1,12 +1,11 @@
 use super::*;
 
-// Match the Codex bundled models catalog. Unknown models are not advertised;
-// the upstream remains authoritative for newly added models and snapshots.
+// Both model discovery formats consume the same pinned native capabilities.
 pub(in crate::api) fn input_modalities(
     driver: &str,
     model: &str,
 ) -> Option<&'static [&'static str]> {
-    (is_driver(driver) && model == "gpt-6.3-astra").then_some(&["text", "image", "audio"])
+    catalog::profile(driver, model).map(|profile| profile.inputs)
 }
 
 pub(super) fn normalize_responses_input(request: &mut Map<String, Value>) {

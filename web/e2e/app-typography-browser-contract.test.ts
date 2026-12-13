@@ -40,7 +40,8 @@ test('production AppShell typography and actions share Fluent tokens in both the
       if (url.pathname === '/internal/v1/requests') return json(requests);
       if (url.pathname === '/internal/v1/monitoring-snapshot') return json({ contract_version: 'v1', generated_at: start, scope: 'tenant', tenant_external_id: 'default', from_created_at: start - 3_600_000, to_created_at: start, granularity: 'hour', latency_is_approximate: true, latency_method: 'fixed_histogram_upper_bound_capped_60000ms', summary: { requests: 3, successful_requests: 1, failed_requests: 1, avg_duration_ms: 25_000, p95_duration_ms: 30_000, costs: [] }, freshness: { latest_terminal_created_at: start, age_millis: 0 }, health: { version: 'upstream_breaker_v1', status: 'unknown', observed_at: start }, top_upstream_models: [] });
       if (url.pathname === '/internal/v1/usage-analysis/trends') return json({ from_created_at: start - 3_600_000, to_created_at: start, granularity: 'hour', time_zone: 'UTC', p95_is_approximate: true, p95_method: 'fixed_histogram_upper_bound_capped_60000ms', summary: metrics, time_series: [{ ...metrics, bucket_start: start - 3_600_000 }] });
-      if (['/internal/v1/plugins', '/internal/v1/upstreams', '/internal/v1/model-routes', '/internal/v1/provider-groups', '/internal/v1/generations'].includes(url.pathname)) return json([]);
+      if (url.pathname === '/internal/v1/plugins') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [] });
+      if (['/internal/v1/upstreams', '/internal/v1/model-routes', '/internal/v1/provider-groups', '/internal/v1/generations'].includes(url.pathname)) return json([]);
       unexpected.push(url.pathname); return route.abort();
     });
     await page.addInitScript(() => {

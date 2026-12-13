@@ -35,6 +35,8 @@ mod chat_sse_usage;
 mod claude_wire_recovery;
 mod codex_complex_contract;
 mod codex_dispatch;
+#[cfg(feature = "experimental-plugin-revisions")]
+mod codex_forward;
 mod codex_http2_downstream_cancel;
 mod codex_http2_failure_safety;
 mod codex_http2_long_silence;

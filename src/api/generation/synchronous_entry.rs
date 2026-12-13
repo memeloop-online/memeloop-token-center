@@ -141,9 +141,13 @@ async fn proxy_openai_image_generation(
             request_id,
         )
         .await?;
-        let antigravity = route.driver == crate::provider::antigravity::DRIVER;
+        let signed_wire = state.plugins.image_wire(&route.driver);
+        let image_wire = signed_wire.or_else(|| state.plugins.legacy_image_wire(&route.driver));
+        let legacy_config = (signed_wire.is_none() && image_wire.is_some())
+            .then(|| crate::provider::antigravity::Config::from_account(&route.config))
+            .transpose()?;
         let native_codex = route.driver == crate::api::proxy::codex_transport::DRIVER;
-        if !antigravity
+        if image_wire.is_none()
             && !native_codex
             && !crate::provider::is_openai_compatible_http_driver(&route.driver)
         {
@@ -168,29 +172,22 @@ async fn proxy_openai_image_generation(
                 .get("image_api_mode")
                 .and_then(Value::as_str)
                 .is_some_and(|value| value == "responses-tool");
-        if (responses_tool_mode || antigravity) && image_count != 1 {
+        if responses_tool_mode && image_count != 1 {
             return Err(AppError::BadRequest(
-                "responses-tool image routes currently require n=1".into(),
+                "this image route generates one image per request".into(),
             ));
         }
-        let response_format = if antigravity {
-            ImageResponseFormat::Antigravity
+        let response_format = if let Some(wire) = image_wire {
+            ImageResponseFormat::Projected(wire.response.clone())
         } else if responses_tool_mode {
             ImageResponseFormat::ResponsesTool
         } else {
             ImageResponseFormat::OpenAi
         };
-        let antigravity_config = antigravity
-            .then(|| crate::provider::antigravity::Config::from_account(&route.config))
-            .transpose()?;
-        let (upstream_path, forwarded) = if let Some(config) = &antigravity_config {
+        let (upstream_path, forwarded) = if let Some(wire) = image_wire {
             (
-                crate::provider::antigravity::GENERATE_CONTENT_PATH,
-                crate::provider::antigravity::openai_image_request(
-                    &route.upstream_model,
-                    &config.project_id,
-                    &request_json,
-                )?,
+                wire.path.as_str(),
+                wire.prepare(&route.upstream_model, &route.config, &request_json)?,
             )
         } else if responses_tool_mode {
             (
@@ -231,15 +228,24 @@ async fn proxy_openai_image_generation(
                 state.config.allow_oauth_loopback,
             )
             .await?;
-            let target_url = network::upstream_api_url(&route.base_url, upstream_path);
+            let target_url = if signed_wire.is_some() {
+                format!("{}{upstream_path}", route.base_url.trim_end_matches('/'))
+            } else {
+                network::upstream_api_url(&route.base_url, upstream_path)
+            };
             let mut request = outbound_http.post(target_url).json(&forwarded);
             if let Some(upstream_idempotency) = upstream_idempotency.as_deref() {
                 request = request.header("idempotency-key", upstream_idempotency);
             }
-            request = if let Some(config) = &antigravity_config {
+            request = if let Some(config) = legacy_config {
                 config.authorize_request(&route.credential, request)?
             } else {
-                route.credential.apply(request, unix_millis())?
+                let request = route.credential.apply(request, unix_millis())?;
+                if signed_wire.is_some() {
+                    request.headers(crate::provider::configured_request_headers(&route.config)?)
+                } else {
+                    request
+                }
             };
             SynchronousImageUpstreamRequest::Reqwest(request)
         };
@@ -401,6 +407,12 @@ fn normalize_openai_image_request(request_json: &mut Value) -> Result<i64, AppEr
 
 #[cfg(test)]
 mod tests {
+    mod antigravity_dual_host_contract {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/api/generation/antigravity_dual_host_contract.rs"
+        ));
+    }
     use super::*;
     use crate::{
         config::Config,
@@ -450,25 +462,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plugin_image_uses_shared_submission_without_retained_replay() {
+        verify_image_submission(false).await;
+    }
+
+    #[tokio::test]
     async fn antigravity_image_uses_shared_submission_without_retained_replay() {
+        verify_image_submission(true).await;
+    }
+
+    async fn verify_image_submission(legacy: bool) {
+        let (manifest, image_wire, driver, upstream_path, upstream_model, request_type) =
+            match (legacy, std::env::var_os("MTC_IMAGE_WIRE_PACKAGE")) {
+                (true, _) => (
+                    std::fs::read(".plugin-examples/plugins/google-antigravity/plugin.json")
+                        .unwrap(),
+                    None,
+                    "google-antigravity",
+                    "/v1internal:generateContent",
+                    "gemini-3-pro-image",
+                    "image_gen",
+                ),
+                (false, Some(package)) => (
+                    std::fs::read(std::path::Path::new(&package).join("plugin.json")).unwrap(),
+                    Some(
+                        std::fs::read(std::path::Path::new(&package).join("image-wire.json"))
+                            .unwrap(),
+                    ),
+                    "google-antigravity",
+                    "/v1internal:generateContent",
+                    "fixture-google-image",
+                    "image_gen",
+                ),
+                (false, None) => (
+                    include_bytes!("../../../tests/fixtures/projected-image-plugin.json").to_vec(),
+                    Some(
+                        include_bytes!("../../../tests/fixtures/projected-image-wire.json")
+                            .to_vec(),
+                    ),
+                    "fixture-image-wire",
+                    "/v1/image",
+                    "fixture-image-v1",
+                    "generate",
+                ),
+            };
         let upstream = MockServer::start().await;
-        Mock::given(method("POST")).and(path("/v1internal:generateContent"))
+        Mock::given(method("POST")).and(path(upstream_path))
             .and(wiremock::matchers::header("authorization", "Bearer fixture-access"))
             .and(wiremock::matchers::header("x-custom-client", "fixture-client"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response": {"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "bW9jay1wbmc="}}]}}]}})))
             .expect(1).mount(&upstream).await;
         let directory = tempfile::tempdir().unwrap();
+        let plugin = directory.path().join("plugin.json");
+        std::fs::write(plugin, manifest).unwrap();
+        if let Some(bytes) = image_wire {
+            std::fs::write(directory.path().join("image-wire.json"), bytes).unwrap();
+        }
+        crate::plugin::validate_plugin_package(directory.path()).expect("valid image package");
         let database_url = format!(
             "sqlite://{}?mode=rwc",
             directory.path().join("native-image.db").display()
         );
         let mut config = Config::for_test(database_url.clone());
-        config.plugin_dir = Some(".plugin-examples/plugins".into());
+        config.plugin_dir = Some(directory.path().to_string_lossy().into_owned());
+        let fixture_db = crate::db::Database::connect(&database_url).await.unwrap();
+        let fixture_runtime =
+            crate::plugin::PluginRuntime::load(config.plugin_dir.as_deref(), fixture_db)
+                .expect("load exact image package");
+        crate::provider::ProviderCatalog::builtins()
+            .extend(fixture_runtime.provider_types())
+            .expect("register image provider alongside built-ins");
         let state = AppState::initialize(config).await.unwrap();
         let tenant = "native-image-fixture";
+        let mut request_headers = json!({"x-custom-client": "fixture-client"});
+        if legacy {
+            request_headers["cookie"] = json!("legacy=synthetic");
+        }
         let upstream_account = state.db.create_upstream_account(CreateUpstreamAccountInput {
-            tenant_external_id: tenant.into(), name: "native image".into(), driver: crate::provider::antigravity::DRIVER.into(),
-            config: json!({"base_url": upstream.uri(), "network_scope": "public", "project_id": "fixture-project", "request_headers": {"x-custom-client": "fixture-client"}}),
+            tenant_external_id: tenant.into(), name: "fixture images".into(), driver: driver.into(),
+            config: json!({"base_url": upstream.uri(), "network_scope": "public", "project_id": "fixture-project", "request_headers": request_headers}),
             credential: UpstreamCredential::OAuth { access_token: "fixture-access".into(), refresh_token: None, expires_at: None, header: "authorization".into(), prefix: "Bearer ".into(), adapter_state: None, proxy_url: None, proxy_network_scope: None },
             oauth_session_id: None, oauth_driver: None, oauth_refresh_url: None,
         }, state.config.key_pepper.as_bytes()).await.unwrap();
@@ -478,7 +550,7 @@ mod tests {
                 tenant_external_id: tenant.into(),
                 public_model: "image-replay-model".into(),
                 upstream_account_id: upstream_account.id,
-                upstream_model: "gemini-3-pro-image".into(),
+                upstream_model: upstream_model.into(),
                 protocol: "generation".into(),
                 priority: 0,
             })
@@ -561,10 +633,14 @@ mod tests {
             "image_result_not_retained"
         );
         let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(
+            requests[0].headers.get("cookie").map(|v| v.as_bytes()),
+            legacy.then_some(b"legacy=synthetic".as_slice())
+        );
         let request: Value = requests[0].body_json().unwrap();
         assert_eq!(request["project"], "fixture-project");
-        assert_eq!(request["model"], "gemini-3-pro-image");
-        assert_eq!(request["requestType"], "image_gen");
+        assert_eq!(request["model"], upstream_model);
+        assert_eq!(request["requestType"], request_type);
         assert_eq!(
             request["request"]["generationConfig"]["responseModalities"],
             json!(["TEXT", "IMAGE"])

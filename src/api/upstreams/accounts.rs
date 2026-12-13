@@ -32,6 +32,16 @@ pub(in crate::api) async fn create_upstream(
     let state = state.pin_application_plugins().await?;
     require_service_tenant(&service, &body.tenant_external_id)?;
     let driver = canonicalize_provider_driver(&body.driver).to_owned();
+    if driver == crate::cursor_native::DRIVER
+        && body
+            .config
+            .get(crate::plugin::upstream_read::CONFIG_KEY)
+            .is_some()
+    {
+        return Err(AppError::BadRequest(
+            "bind a model catalog after connecting the account".into(),
+        ));
+    }
     if !state.providers.is_public(&driver) {
         return Err(AppError::BadRequest("unknown provider driver".into()));
     }
@@ -50,6 +60,11 @@ pub(in crate::api) async fn create_upstream(
     {
         return Err(AppError::BadRequest(
             "this upstream must be connected with its authorization flow".into(),
+        ));
+    }
+    if state.plugins.image_wire(&driver).is_some() && body.config.get("request_headers").is_some() {
+        return Err(AppError::BadRequest(
+            "configure image request headers through managed authorization".into(),
         ));
     }
     validate_upstream_destination(&driver, &body.config, &service, &state).await?;
@@ -148,6 +163,9 @@ pub(super) fn validate_provider_config_schema(
     let mut public_config = config.clone();
     if let Some(config) = public_config.as_object_mut() {
         config.remove(crate::db::transport_proxy_management::CONFIG_KEY);
+    }
+    if state.plugins.image_wire(driver).is_some() {
+        crate::provider::configured_request_headers(&public_config)?;
     }
     crate::schema::validate_instance(&provider.config_schema, &public_config)?;
     // Shared by direct creation, OAuth start/ready/reauthorization and account
@@ -685,6 +703,15 @@ pub(in crate::api) async fn update_upstream(
         .get(&driver)
         .ok_or_else(|| AppError::BadRequest("unknown provider driver".into()))?;
     let mut previous_config = current.config.clone();
+    if state.plugins.image_wire(&driver).is_some() && config.get("request_headers").is_some() {
+        require_global_service(&service)?;
+        if oauth_driver.as_deref() != Some(crate::oauth::authorization_code::FLOW) {
+            return Err(AppError::BadRequest(
+                "configure image request headers through managed authorization".into(),
+            ));
+        }
+        crate::provider::configured_request_headers(&config)?;
+    }
     if driver == crate::provider::antigravity::DRIVER {
         crate::provider::antigravity::authorize_config_update(
             &current.config,
@@ -715,7 +742,15 @@ pub(in crate::api) async fn update_upstream(
     } else {
         super::config_secrets::preserve(&provider.config_schema, &previous_config, &mut config)?;
     }
-    if driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
+    let managed_binding = match driver.as_str() {
+        crate::oauth::managed::kimi::PROVIDER_DRIVER
+        | crate::oauth::codex_device::PROVIDER_DRIVER => {
+            Some(crate::plugin::provider_forward::CONFIG_KEY)
+        }
+        crate::cursor_native::DRIVER => Some(crate::plugin::upstream_read::CONFIG_KEY),
+        _ => None,
+    };
+    if let Some(key) = managed_binding
         && let Some(config) = config.as_object_mut()
     {
         // Authorize against the same revision the database will compare and
@@ -725,7 +760,6 @@ pub(in crate::api) async fn update_upstream(
                 "reload the upstream provider before saving it again".into(),
             ));
         }
-        let key = crate::plugin::provider_forward::CONFIG_KEY;
         let previous = current.config.get(key);
         if let Some(requested) = config.get(key) {
             if previous != (!requested.is_null()).then_some(requested) {
@@ -739,20 +773,15 @@ pub(in crate::api) async fn update_upstream(
         }
     }
     validate_provider_config_schema(&state, &driver, &config)?;
-    if driver == crate::oauth::managed::kimi::PROVIDER_DRIVER {
+    let signed_forwarding = managed_binding == Some(crate::plugin::provider_forward::CONFIG_KEY);
+    if signed_forwarding {
         state.providers.bound_forward_plan(&driver, &config)?;
+    } else if driver == crate::cursor_native::DRIVER {
+        state.providers.bound_model_catalog(&driver, &config)?;
     }
     validate_upstream_destination(&driver, &config, &service, &state).await?;
-    let model_sync_irrelevant_field = match driver.as_str() {
-        crate::oauth::codex_device::PROVIDER_DRIVER => Some("transport_policy"),
-        crate::oauth::managed::kimi::PROVIDER_DRIVER => {
-            Some(crate::plugin::provider_forward::CONFIG_KEY)
-        }
-        _ => None,
-    };
-    let should_sync_models = model_sync_irrelevant_field.is_none_or(|field| {
-        config_without_field(&current.config, field) != config_without_field(&config, field)
-    });
+    let should_sync_models = !signed_forwarding
+        || model_sync_config(&current.config, &driver) != model_sync_config(&config, &driver);
     let policy_change = if driver == crate::oauth::codex_device::PROVIDER_DRIVER
         && current.config.get("transport_policy") != config.get("transport_policy")
     {
@@ -901,10 +930,13 @@ async fn configure_refresh_binding(
     .into_response())
 }
 
-fn config_without_field(config: &Value, field: &str) -> Value {
+fn model_sync_config(config: &Value, driver: &str) -> Value {
     let mut config = config.clone();
     if let Some(config) = config.as_object_mut() {
-        config.remove(field);
+        config.remove(crate::plugin::provider_forward::CONFIG_KEY);
+        if driver == crate::oauth::codex_device::PROVIDER_DRIVER {
+            config.remove("transport_policy");
+        }
     }
     config
 }
@@ -1813,13 +1845,13 @@ mod tests {
             json!({"connect_attempts": 2}),
         );
         assert_eq!(
-            config_without_field(&base, "transport_policy"),
-            config_without_field(&policy, "transport_policy")
+            model_sync_config(&base, crate::oauth::codex_device::PROVIDER_DRIVER),
+            model_sync_config(&policy, crate::oauth::codex_device::PROVIDER_DRIVER)
         );
         policy["reservation_token_bounds"]["gpt-codex"] = json!(200);
         assert_ne!(
-            config_without_field(&base, "transport_policy"),
-            config_without_field(&policy, "transport_policy")
+            model_sync_config(&base, crate::oauth::codex_device::PROVIDER_DRIVER),
+            model_sync_config(&policy, crate::oauth::codex_device::PROVIDER_DRIVER)
         );
     }
 

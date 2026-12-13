@@ -40,9 +40,11 @@ test('sessions are a first-class operator route and all page keys are explicit',
   assert.match(operator, /onModeChange=\{\(mode\) => navigate\(mode\)\}/);
 });
 
-test('credential authentication discovers only tenants before a page mounts', () => {
+test('session discovery permits only tenant and plugin directories before a page mounts', () => {
   assert.match(scope, /loadAllControlPages<TenantView>\('\/internal\/v1\/tenants', controller\.signal/);
-  assert.doesNotMatch(scope, /provider-types|plugins|upstreams|requests|schemas/);
+  assert.deepEqual([...scope.matchAll(/\/internal\/v1\/[\w/-]+/g)].map(match => match[0]).sort(),
+    ['/internal/v1/plugins', '/internal/v1/tenants']);
+  assert.match(scope, /directoryAttempt\.authorize\(sessionKey\)/);
 });
 
 test('operator restores an allowed tenant and otherwise selects an explicit tenant', () => {
