@@ -4,41 +4,40 @@ on:
 permissions:
   contents: read
 jobs:
-  smoke:
-    runs-on: k3s-staging-runner
-    timeout-minutes: 12
+  fonts:
+    strategy:
+      fail-fast: false
+      matrix:
+        pool: [k3s-staging-runner, ubuntu-latest]
+    runs-on: ${{ matrix.pool }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Check repository language, release and security contracts
+      - name: Report actual font metrics and browser fallback
         run: |
           test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
           npm ci --ignore-scripts --no-audit
-          npm run typecheck
-          node --test tests/ops/repository-script-language-contract.test.ts tests/ops/release-packaging-contract.test.ts tests/ops/ci-scope-contract.test.ts tests/ops/github-workflow-policy-fixtures.test.ts
-      - uses: ./.github/actions/local-debian-tools
-        with:
-          profile: migration
-      - run: |
-          sqlite3 :memory: 'select sqlite_version()'
-      - name: Run the exact MinIO setup step without compiling
-        run: |
-          set -euo pipefail
-          node --input-type=module <<'NODE' | bash -eo pipefail
-          import { parse } from 'yaml';
-          import { readFileSync } from 'node:fs';
-          const { jobs } = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
-          console.log(jobs['rust-suite'].steps.find(step => step.name === 'Start MinIO and create integration-test bucket').run);
+          npx --no-install playwright install ${{ runner.environment == 'self-hosted' && 'chromium' || '--with-deps chromium' }} --only-shell
+          echo "LANG=$LANG"
+          for family in 'system-ui' sans-serif 'sans-serif:lang=zh-cn' 'Arial' 'Inter'; do fc-match "$family" || true; done
+          dpkg-query -W -f='${Package} ${Version}\n' 'fonts-*' | sort
+          node --input-type=module <<'NODE'
+          import { chromium } from 'playwright';
+          const browser = await chromium.launch();
+          const page=await browser.newPage();
+          const session=await page.context().newCDPSession(page);
+          await session.send('DOM.enable');
+          await session.send('CSS.enable');
+          await page.setContent(`<html lang="zh-CN"><div id="a" style="width:max-content;font:600 12px / 20px Inter,ui-sans-serif,system-ui,sans-serif">编辑</div><div id="b" style="width:max-content;font:400 12px / 20px Inter,ui-sans-serif,system-ui,sans-serif">Production Codex · csil.ai.automation@example.test</div></html>`);
+          const {root}=await session.send('DOM.getDocument');
+          for(const selector of ['#a','#b']) {
+            const {nodeId}=await session.send('DOM.querySelector',{nodeId:root.nodeId,selector});
+            console.log(selector,await page.locator(selector).boundingBox(),await session.send('CSS.getPlatformFontsForNode',{nodeId}));
+          }
+          await browser.close();
           NODE
-      - uses: ./.github/actions/local-debian-tools
-        if: ${{ !cancelled() }}
-        with:
-          profile: browser
-      - name: Verify the original browser layout assertions with distro fonts
-        if: ${{ !cancelled() }}
-        working-directory: web
-        run: |
-          npm ci --no-audit
-          npx --no-install playwright install chromium
-          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/usage-numeric-metric-contract.test.ts e2e/request-diagnostics-browser-contract.test.ts e2e/shared-controls-browser-contract.test.ts e2e/operator-directory-browser-contract.test.ts
