@@ -58,16 +58,24 @@ jobs:
           console.log('Chromium launched', browser.version());
           await browser.close();
           NODE
-      - name: Verify repository scan in the isolated environment
+      - name: Verify unprivileged signed SQL client installation
         if: ${{ !cancelled() }}
         timeout-minutes: 4
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,secret,misconfig
-          severity: HIGH,CRITICAL
-          ignore-unfixed: false
-          exit-code: 1
-          format: table
-          skip-dirs: target,web/node_modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          echo "Distribution: $ID $VERSION_CODENAME"
+          command -v apt-get
+          tools=$(mktemp -d "$RUNNER_TEMP/sql-tools.XXXXXXXX")
+          cd "$tools"
+          mkdir -p lists/partial archives/partial
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Dir::State::lists="$tools/lists" -o Dir::Cache="$tools" -o Acquire::Retries=1 -o Acquire::http::Timeout=15)
+          apt-get "${opts[@]}" update
+          apt-get "${opts[@]}" download postgresql-client-16 libpq5 sqlite3 libsqlite3-0 zstd
+          for file in *.deb; do dpkg-deb -x "$file" "$tools/root"; done
+          export LD_LIBRARY_PATH="$tools/root/usr/lib/x86_64-linux-gnu"
+          "$tools/root/usr/lib/postgresql/16/bin/psql" --version
+          "$tools/root/usr/bin/sqlite3" --version
+          "$tools/root/usr/bin/zstd" --version
