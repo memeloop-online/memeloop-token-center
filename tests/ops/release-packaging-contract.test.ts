@@ -17,7 +17,22 @@ const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t
 test('only trusted lightweight checks use the isolated runner and cancellation skips evidence aggregation', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const selector = jobs.changes?.['runs-on'] ?? '';
-  assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on'] === selector).sort(), ['api-contract', 'changes', 'web']);
+  assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['api-contract', 'changes', 'web']);
+  const isolated = (environment: string, status: string) => runInNewContext(
+    jobs.changes!.outputs!.isolated!.slice(3, -2), { job: { status }, runner: { environment } },
+  );
+  assert.equal(isolated('self-hosted', 'success'), 'true');
+  assert.equal(isolated('github-hosted', 'success'), 'false');
+  assert.equal(isolated('self-hosted', 'failure'), 'false');
+  for (const name of ['api-contract', 'web']) {
+    const downstream = (value?: string, trigger = 'author') => runInNewContext(jobs[name]!['runs-on']!.slice(3, -2), {
+      needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
+    });
+    assert.equal(downstream('true'), 'k3s-staging-runner');
+    assert.equal(downstream('true', 'other'), 'ubuntu-latest');
+    assert.equal(downstream('false'), 'ubuntu-latest');
+    assert.equal(downstream(), 'ubuntu-latest');
+  }
   const repo = 'memeloop-online/memeloop-token-center';
   const runner = (event: string, ref: string, head = repo, user = 'User', repository = repo, sender = 'User', trigger = 'author') =>
     runInNewContext(selector.slice(3, -2), { github: {
@@ -43,6 +58,12 @@ test('only trusted lightweight checks use the isolated runner and cancellation s
   assert.equal(aggregate(false, true), true);
   assert.equal(aggregate(true, true), false);
   assert.equal(aggregate(false, false), false);
+  for (const step of jobs.web!.steps!) {
+    assert.equal(runInNewContext(step.if!.slice(3, -2), {
+      cancelled: () => true, steps: { scratch: { outcome: 'success' }, collect: { outcome: 'success' } },
+      needs: { changes: { outputs: { browser_contracts: 'true' } } },
+    }), false, `${step.name} must stop on cancellation`);
+  }
 });
 
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {
@@ -223,9 +244,11 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.match(verification, /container=\$\(docker create "\$IMAGE"\)/);
   assert.ok(verification.includes('docker cp "$container:/usr/share/licenses/memeloop-token-center/third-party/." "$RUNNER_TEMP/final-licenses"'));
   assert.match(verification, /for name in object_store-LICENSE object_store-NOTICE humantime-duration-LICENSE-APACHE humantime-duration-LICENSE-MIT; do\s+test -s "\$RUNNER_TEMP\/final-licenses\/\$name"\s+cmp "\$RUNNER_TEMP\/release-service-input\/third-party-licenses\/\$name" "\$RUNNER_TEMP\/final-licenses\/\$name"\s+done/);
-  for (const jobName of ['repository-security', 'dependency-security', 'api-contract', 'packaging']) {
+  for (const jobName of ['repository-security', 'dependency-security', 'packaging']) {
     assert.equal(parsed.jobs?.[jobName]?.if, undefined, `${jobName} must remain unconditional`);
   }
+  assert.equal(parsed.jobs?.['api-contract']?.needs, 'changes');
+  assert.equal(parsed.jobs?.['api-contract']?.if, '${{ !cancelled() }}', 'API checks run even if scope detection fails');
   const scope = parsed.jobs?.changes?.steps?.find((step) => step.id === 'scope');
   assert.equal(scope?.env?.PR_HEAD_SHA, '${{ github.event.pull_request.head.sha }}');
   assert.ok(scope?.run?.includes('detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"'));
@@ -283,14 +306,21 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };
   const steps = { 'memory-scope': { outputs: { memory: 'true' } } };
-  const admits = (condition: string | undefined): boolean => {
+  const admits = (condition: string | undefined, cancelled = false): boolean => {
     assert.ok(condition, 'a guarded job must have a condition');
     // These fixture expressions use GitHub's common boolean/equality subset.
     // Bracket access preserves hyphenated GitHub job identifiers in JavaScript.
-    return runInNewContext(condition.replace(/needs\.([\w-]+)/g, 'needs["$1"]').replace(/steps\.([\w-]+)/g, 'steps["$1"]'), {
-      github, needs, steps, always: () => true, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
+    return runInNewContext(condition.replace(/^\$\{\{|\}\}$/g, '').replace(/needs\.([\w-]+)/g, 'needs["$1"]').replace(/steps\.([\w-]+)/g, 'steps["$1"]'), {
+      github, needs, steps, always: () => true, cancelled: () => cancelled, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
     }) === true;
   };
+  for (const name of ['web', 'api-contract']) {
+    assert.equal(admits(jobs[name]?.if, true), false, `${name}: a cancelled dispatch does not schedule new work`);
+    assert.equal(admits(jobs[name]?.if), true);
+  }
+  needs.changes!.result = 'failure';
+  assert.equal(admits(jobs['api-contract']?.if), true);
+  needs.changes!.result = 'success';
   for (const name of ['publish-ghcr', 'verify-ghcr-release']) {
     assert.equal(admits(jobs[name]?.if), true, `${name}: protected official master`);
     for (const patch of [

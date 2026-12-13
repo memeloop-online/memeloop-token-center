@@ -10,6 +10,17 @@ on:
 permissions:
   contents: read
 
+env:
+  PREPARE_LIGHTWEIGHT_WORKSPACE: |
+    set -euo pipefail
+    test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+    test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
+    shopt -s nullglob dotglob
+    entries=("$GITHUB_WORKSPACE"/*)
+    test "${#entries[@]}" -eq 0
+    path=$(mktemp -d "$RUNNER_TEMP/ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB.XXXXXXXX")
+    echo "path=$path" >> "$GITHUB_OUTPUT"
+
 concurrency:
   # Supersede older runs for the same PR or master push; other events remain independent.
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master' || format('run-{0}', github.run_id)) }}
@@ -19,7 +30,7 @@ jobs:
   changes:
     # Only read-only, Docker-free checks use the ephemeral pool. Forks, tags
     # and non-master dispatches stay on GitHub-hosted runners.
-    runs-on: &lightweight-runner >-
+    runs-on: >-
       ${{ github.repository == 'memeloop-online/memeloop-token-center' &&
           ((github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
            (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
@@ -27,6 +38,7 @@ jobs:
             github.triggering_actor == github.actor)) &&
           'k3s-staging-runner' || 'ubuntu-latest' }}
     outputs:
+      isolated: ${{ job.status == 'success' && runner.environment == 'self-hosted' && 'true' || 'false' }}
       rust: ${{ steps.scope.outputs.rust }}
       web: ${{ steps.scope.outputs.web }}
       browser_contracts: ${{ steps.scope.outputs.browser_contracts }}
@@ -37,20 +49,11 @@ jobs:
       version_tag: ${{ steps.release.outputs.version_tag }}
       is_version_tag: ${{ steps.release.outputs.is_version_tag }}
     steps:
-      - &lightweight-workspace
-        name: Verify runner isolation and allocate a job-local directory
+      - name: Verify runner isolation and allocate a job-local directory
         id: scratch
         if: ${{ !cancelled() }}
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
-          test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
-          shopt -s nullglob dotglob
-          entries=("$GITHUB_WORKSPACE"/*)
-          test "${#entries[@]}" -eq 0
-          path=$(mktemp -d "$RUNNER_TEMP/ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB.XXXXXXXX")
-          echo "path=$path" >> "$GITHUB_OUTPUT"
+        run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
       - name: Check out scope files on the isolated runner
         if: runner.environment == 'self-hosted'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -260,10 +263,14 @@ jobs:
   web:
     needs: [changes, web-e2e, web-browser]
     if: always() && needs.changes.outputs.web == 'true' && !cancelled()
-    runs-on: *lightweight-runner
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - *lightweight-workspace
+      - name: Verify runner isolation and allocate a job-local directory
+        id: scratch
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
       - name: Collect browser evidence
         if: >-
           ${{ !cancelled() && steps.scratch.outcome == 'success' && needs.changes.outputs.browser_contracts == 'true' }}
@@ -274,7 +281,7 @@ jobs:
           path: ${{ steps.scratch.outputs.path }}/browser-evidence
           merge-multiple: true
       - name: Retain Overview trend browser evidence
-        if: &browser-evidence >-
+        if: >-
           ${{ !cancelled() && steps.collect.outcome == 'success' }}
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
@@ -283,7 +290,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Retain Request diagnostics browser failure evidence
-        if: *browser-evidence
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: request-diagnostics-browser-${{ github.sha }}
@@ -291,7 +298,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Retain monitoring interaction browser evidence
-        if: *browser-evidence
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: monitoring-interactions-browser-${{ github.sha }}
@@ -1056,10 +1063,17 @@ jobs:
           retention-days: 30
 
   api-contract:
-    runs-on: *lightweight-runner
+    needs: changes
+    # Run even on scope detection failure, falling back to the hosted pool.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
-      - *lightweight-workspace
+      - name: Verify runner isolation and allocate a job-local directory
+        id: scratch
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
