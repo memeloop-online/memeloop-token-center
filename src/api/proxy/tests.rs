@@ -3513,19 +3513,25 @@ async fn codex_audio_inputs_reach_responses_without_transcription() {
     let upstream = MockServer::start().await;
     let native = json!({"type":"input_audio","audio_url":"data:audio/wav;base64,QQ=="});
     let sdk = json!({"type":"input_audio","input_audio":{"data":"QQ==","format":"wav"}});
+    let opaque = json!([
+        {"type":"input_audio","input_audio":{"data":"synthetic","format":"wav","extension":1},"tag":"keep"},
+        {"type":"future_content","payload":{"nested":true}}
+    ]);
+    let normalized = json!([{"type":"input_text","text":"Listen"},native]);
     Mock::given(method("POST"))
         .and(path(codex_transport::RESPONSES_PATH))
-        .and(body_partial_json(json!({
-            "input": [{"role":"user","content":[{"type":"input_text","text":"Listen"},native]}]
-        })))
         .respond_with(ResponseTemplate::new(200).set_body_raw(
             completed_codex_sse("heard").into_bytes(),
             "text/event-stream",
         ))
-        .expect(3)
+        .expect(4)
         .mount(&upstream)
         .await;
     for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model":fixture.model,"messages":[{"role":"user","content":opaque}]}),
+        ),
         (
             "/v1/chat/completions",
             json!({"model":fixture.model,"messages":[
@@ -3549,6 +3555,15 @@ async fn codex_audio_inputs_reach_responses_without_transcription() {
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("heard"));
+    }
+    let requests = upstream.received_requests().await.unwrap();
+    for (request, expected) in requests
+        .iter()
+        .zip([&opaque, &normalized, &normalized, &normalized])
+    {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["input"][0]["role"], "user");
+        assert_eq!(&body["input"][0]["content"], expected);
     }
 }
 
@@ -3593,10 +3608,10 @@ async fn unsupported_codex_protocol_and_chat_shapes_fail_before_side_effects() {
                 "model": fixture.model,
                 "messages": [{
                     "role": "user",
-                    "content": [{"type": "input_audio", "input_audio": {"data": "synthetic", "format": "wav"}}]
+                    "content": [{"text": "missing part type"}]
                 }]
             }),
-            None,
+            Some("requires a type"),
         ),
         (
             "/v1/chat/completions",
