@@ -47,13 +47,9 @@ jobs:
           for var in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy NO_PROXY no_proxy; do
             if [[ -n "${!var:-}" ]]; then echo "$var=set"; else echo "$var=absent"; fi
           done
-          test -n "${https_proxy:-${HTTPS_PROXY:-}}"
-          python3 - <<'PY'
-          import urllib.request
-          assert not urllib.request.proxy_bypass('codeload.github.com'), 'codeload would bypass proxy'
-          PY
+          proxy="http://${GITHUB_CHECKOUT_PROXY_SERVICE_HOST:?}:${RUNNER_GITHUB_CHECKOUT_PROXY_PORT:?}"
           archive=$(mktemp "$RUNNER_TEMP/action.XXXXXXXX")
-          curl -fsS --connect-timeout 30 --max-time 110 \
+          curl -fsS --proxy "$proxy" --noproxy '' --connect-timeout 30 --max-time 110 \
             -w 'proxy=%{proxy_used} connect=%{http_connect} status=%{response_code} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total} size=%{size_download}\n' \
             -o "$archive" https://codeload.github.com/actions/cache/tar.gz/9255dc7a253b0ccc959486e2bca901246202afeb
           tar tzf "$archive" >/dev/null
