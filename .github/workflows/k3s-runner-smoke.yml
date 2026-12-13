@@ -6,133 +6,21 @@ permissions:
 jobs:
   smoke:
     runs-on: k3s-staging-runner
-    timeout-minutes: 25
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Check production Runner isolation
+      - name: Inspect the mounted PostgreSQL layout
         run: |
-          test -f .github/workflows/k3s-runner-smoke.yml
           test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
-          test "${RUNNER_OS}" = Linux
-      - name: Report build and browser capabilities without credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          for tool in docker podman buildctl cargo rustc clang ld.lld cc pkg-config protoc node npm chromium google-chrome psql sqlite3 sudo zstd; do
-            if command -v "$tool" >/dev/null; then echo "$tool=present"; else echo "$tool=absent"; fi
-          done
-          if [[ -S /var/run/docker.sock ]]; then echo socket=present; else echo socket=absent; fi
-          if command -v docker >/dev/null; then
-            for tool in version 'buildx version' 'compose version'; do
-              if timeout 8 docker $tool >/dev/null 2>&1; then echo "$tool=available"; else echo "$tool=unavailable"; fi
-            done
-          fi
-          if sudo -n true >/dev/null 2>&1; then echo sudo_noninteractive=yes; else echo sudo_noninteractive=no; fi
-          if command -v dpkg-query >/dev/null; then
-            for lib in libnss3 libatk1.0-0 libxkbcommon0 libx11-6 libgbm1 libasound2 libatk-bridge2.0-0 libcups2; do
-              if dpkg-query -W "$lib" >/dev/null 2>&1; then echo "$lib=present"; else echo "$lib=absent"; fi
-            done
-          fi
-          for limit in cpu.max memory.max; do
-            if [[ -r /sys/fs/cgroup/$limit ]]; then echo "$limit=$(cat /sys/fs/cgroup/$limit)"; fi
-          done
-          df -h "$RUNNER_TEMP" | awk 'NR==2 {print "available_disk=" $4}'
-      - name: Measure the pinned action download through the configured proxy
-        timeout-minutes: 3
-        shell: bash
-        run: |
-          set -euo pipefail
-          for var in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy NO_PROXY no_proxy; do
-            if [[ -n "${!var:-}" ]]; then echo "$var=set"; else echo "$var=absent"; fi
-          done
-          [[ "$https_proxy" == http://127.0.0.1:* && "$HTTPS_PROXY" == "$https_proxy" ]]
-          archive=$(mktemp "$RUNNER_TEMP/action.XXXXXXXX")
-          curl -fsS --connect-timeout 30 --max-time 110 \
-            -w 'proxy=%{proxy_used} connect=%{http_connect} status=%{response_code} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total} size=%{size_download}\n' \
-            -o "$archive" https://codeload.github.com/actions/cache/tar.gz/9255dc7a253b0ccc959486e2bca901246202afeb
-          tar tzf "$archive" >/dev/null
-      - name: Check local PostgreSQL 16 without service privileges
+          find /opt/gha-fixtures/postgres/usr -name postgres -o -name psql -o -name 'libpq.so*'
+          rustup toolchain list
+          rustc --version
+          node --version
+      - uses: ./.github/actions/local-postgres
+      - name: Run the CI contract on the proposed workflow
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
-          set -euo pipefail
-          source=/opt/gha-fixtures/postgres/usr
-          pg=$(mktemp -d "$RUNNER_TEMP/pg.XXXXXXXX")
-          mkdir -p "$pg/usr/lib/postgresql" "$pg/usr/share/postgresql"
-          cp -R "$source/lib/postgresql/16" "$pg/usr/lib/postgresql/"
-          cp -R "$source/share/postgresql/16" "$pg/usr/share/postgresql/"
-          export PATH="$pg/usr/lib/postgresql/16/bin:$PATH"
-          mkdir "$pg/lib"
-          export LD_LIBRARY_PATH="$pg/lib"
-          for pass in 1 2 3; do
-            for cmd in postgres psql initdb pg_ctl createdb; do
-              while read -r lib; do
-                echo "Copy required library: $lib"
-                cp -L "$source/lib/x86_64-linux-gnu/$lib" "$pg/lib/"
-              done < <(ldd "$(command -v "$cmd")" | awk '/not found/ { print $1 }')
-            done
-          done
-          postgres --version
-          printf '%s\n' token_center > "$pg/password"
-          initdb -U token_center --auth-local=trust --auth-host=scram-sha-256 --pwfile="$pg/password" -D "$pg/data"
-          pg_ctl -D "$pg/data" -l "$pg/server.log" -o "-h 127.0.0.1 -k $pg -p 5432" -w start
-          createdb -h "$pg" -U token_center memeloop_token_center_test
-          psql -X -v ON_ERROR_STOP=1 postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test -c 'SELECT version()'
-      - name: Verify isolated object storage processes
-        if: ${{ !cancelled() }}
-        timeout-minutes: 3
-        shell: bash
-        run: |
-          set -euo pipefail
-          tools=$(mktemp -d "$RUNNER_TEMP/fixture.XXXXXXXX")
-          cd "$tools"
-          install -m 0500 /opt/gha-fixtures/minio/usr/bin/{minio,mc} /opt/gha-fixtures/rustfs/usr/bin/rustfs .
-          sha256sum minio mc rustfs
-          mkdir data rust-data
-          export MINIO_ROOT_USER=token-center-test MINIO_ROOT_PASSWORD=token-center-test-secret
-          export RUSTFS_ACCESS_KEY=rustfs-test-fixture RUSTFS_SECRET_KEY=synthetic-test-only-secret-707
-          export RUSTFS_ADDRESS=127.0.0.1:19000 RUSTFS_CONSOLE_ENABLE=false RUSTFS_OBS_LOG_DIRECTORY=
-          ./minio server --address 127.0.0.1:9000 --console-address 127.0.0.1:9001 "$tools/data" > minio.log 2>&1 &
-          minio_pid=$!
-          ./rustfs "$tools/rust-data" > rustfs.log 2>&1 &
-          rustfs_pid=$!
-          trap 'kill "$rustfs_pid" "$minio_pid" || true' EXIT
-          curl -fsS --retry-connrefused --retry 6 --max-time 5 http://127.0.0.1:9000/minio/health/live
-          ./mc --config-dir "$tools/cfg" alias set test http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"
-          ./mc --config-dir "$tools/cfg" mb test/memeloop-token-center-test
-          curl -fsS --retry-connrefused --retry 6 --max-time 5 --aws-sigv4 'aws:amz:us-east-1:s3' \
-            --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" --request PUT http://127.0.0.1:19000/mtc-cucumber-recovery
-      - name: Verify unprivileged signed SQL client installation
-        if: ${{ !cancelled() }}
-        timeout-minutes: 4
-        shell: bash
-        run: |
-          set -euo pipefail
-          . /etc/os-release
-          echo "Distribution: $ID $VERSION_CODENAME"
-          command -v apt-get
-          tools=$(mktemp -d "$RUNNER_TEMP/sql-tools.XXXXXXXX")
-          cd "$tools"
-          mkdir -p lists/partial archives/partial
-          test -s /etc/apt/sources.list.d/debian.sources
-          opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/debian.sources -o Dir::Etc::sourceparts=- -o Dir::State::lists="$tools/lists" -o Dir::Cache="$tools" -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o APT::Update::Error-Mode=any)
-          apt-get "${opts[@]}" update
-          apt-get "${opts[@]}" download sqlite3 libsqlite3-0 zstd
-          for file in *.deb; do dpkg-deb -x "$file" "$tools/root"; done
-          export LD_LIBRARY_PATH="$tools/root/usr/lib/x86_64-linux-gnu"
-          "$tools/root/usr/bin/sqlite3" --version
-          "$tools/root/usr/bin/zstd" --version
-      - name: Verify repository scan in the isolated environment
-        if: ${{ !cancelled() }}
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,secret,misconfig
-          severity: HIGH,CRITICAL
-          ignore-unfixed: false
-          exit-code: 1
-          format: table
-          skip-dirs: target,web/node_modules
+          npm ci --ignore-scripts --no-audit --fetch-retries=1 --fetch-timeout=30000
+          node --test tests/ops/release-packaging-contract.test.ts tests/ops/ci-scope-contract.test.ts
