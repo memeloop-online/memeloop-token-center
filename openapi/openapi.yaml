@@ -436,7 +436,7 @@ paths:
         - name: creation_source
           in: query
           description: Creation origin, applied before pagination. Historical identities retain unknown provenance. Deleted identities are excluded.
-          schema: { type: string, enum: [manual, api, unknown, manual_or_unknown] }
+          schema: { type: string, enum: [manual, api, unknown] }
         - $ref: '#/components/parameters/CredentialListLimit500'
         - $ref: '#/components/parameters/BeforeCreatedAt'
         - $ref: '#/components/parameters/BeforeId'
