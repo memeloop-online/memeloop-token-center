@@ -1561,6 +1561,7 @@ pub async fn deliver_exact_request_archive_copy(
         &identity,
         &exact.request.object_locator,
         exact.response_gap.as_deref(),
+        exact.expected_history_target.as_ref(),
     )
     .await?;
     db.exact_request_archive_copy_is_bound(exact).await
@@ -1601,6 +1602,7 @@ pub async fn deliver_exact_secondary_session_history(
         &identity,
         &sources[0].object_locator,
         Some(&sources[1].object_locator),
+        None,
     )
     .await?;
     Ok(true)
@@ -1611,6 +1613,7 @@ async fn deliver_reviewed_archive_history(
     identity: &crate::request_history::HistoryIdentity,
     request: &str,
     response: Option<&str>,
+    expected: Option<&crate::request_history::HistoryTargetIdentity>,
 ) -> Result<(), AppError> {
     let http = db
         .http_clients
@@ -1619,6 +1622,12 @@ async fn deliver_reviewed_archive_history(
         .ok_or_else(|| AppError::storage("exact_session_body_history_target_unavailable"))?;
     let reader = crate::request_history::ClickHouse::reader_from_env(http)?
         .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
+    if let Some(expected) = expected
+        && (&writer.target_identity().await? != expected
+            || &reader.target_identity().await? != expected)
+    {
+        return Err(AppError::storage("historical_retirement_target_invalid"));
+    }
     let history =
         crate::request_history::exact_native::deliver(db, &writer, &reader, identity).await?;
     if !reviewed_archive_matches(&history.read_model["archive"], request, response) {
@@ -1627,7 +1636,7 @@ async fn deliver_reviewed_archive_history(
     Ok(())
 }
 
-fn reviewed_archive_matches(
+pub(crate) fn reviewed_archive_matches(
     archive: &serde_json::Value,
     request: &str,
     response: Option<&str>,
