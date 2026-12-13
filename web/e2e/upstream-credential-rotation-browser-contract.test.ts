@@ -75,6 +75,7 @@ test('a blank direct HTTP API key creates a disabled account and first entry nev
       const enable = detail.getByRole('button', { name: zh ? '启用' : 'Enable', exact: true });
       await danger.click();
       assert.equal(await enable.isDisabled(), true);
+      assert.equal(await detail.locator('[data-inline-edit-trigger]').count(), 0);
       await detail.getByRole('button', { name: zh ? '填写 API 密钥' : 'Add API key', exact: true }).click();
       const form = page.locator('.upstream-credential-rotation');
       await form.getByRole('heading', { name: zh ? `填写 ${account.name} 的 API 密钥` : `Add API key for ${account.name}`, exact: true }).waitFor();
@@ -96,6 +97,7 @@ test('a blank direct HTTP API key creates a disabled account and first entry nev
       assert.equal(credential.value, 'fixture-first-key');
       assert.ok(Object.keys(credential).every(name => ['type', 'value', 'header', 'prefix'].includes(name)));
       assert.equal(await detail.getByText(pending, { exact: true }).count(), 0);
+      assert.equal(await detail.locator('[data-inline-edit-trigger]').count(), 1);
       await detail.getByRole('button', { name: copy.rotate, exact: true }).waitFor();
       await danger.click();
       assert.equal(await enable.isEnabled(), true);
