@@ -17,6 +17,8 @@ use crate::{
     error::AppError,
 };
 
+const CAPTURE_PAGE_BYTES: usize = 64 * 1024;
+
 struct CapturePage {
     bytes: BytesMut,
     lease: OwnedSemaphorePermit,
@@ -627,9 +629,14 @@ impl BodyCarrier {
             let mut remaining = chunk;
             while !remaining.is_empty() {
                 if let Some(tail) = page.as_mut() {
-                    let count = remaining.len().min(64 * 1024 - tail.bytes.len());
+                    let count = remaining.len().min(CAPTURE_PAGE_BYTES - tail.bytes.len());
+                    let needed = tail.bytes.len() + count;
+                    if needed > tail.bytes.capacity() {
+                        tail.bytes
+                            .reserve(needed.next_power_of_two() - tail.bytes.len());
+                    }
                     tail.bytes.extend_from_slice(&remaining.split_to(count));
-                    if tail.bytes.len() == 64 * 1024 {
+                    if tail.bytes.len() == CAPTURE_PAGE_BYTES {
                         source
                             .finish_capture_page(page.take().unwrap(), &mut capture_json)
                             .await;
@@ -638,7 +645,7 @@ impl BodyCarrier {
                 }
                 // Bounded owned allocations prevent a small slice from pinning
                 // an arbitrarily large input frame for the lifetime of a request.
-                let part = remaining.split_to(remaining.len().min(64 * 1024));
+                let part = remaining.split_to(remaining.len().min(CAPTURE_PAGE_BYTES));
                 if parent.as_ref().is_some_and(|parent| parent.owns_ram(&part)) {
                     if let Some(observer) = capture_json.as_mut() {
                         spill_observation.position = spill_observation::CapturePosition::Observer;
@@ -651,14 +658,17 @@ impl BodyCarrier {
                         .push(Arc::new(Mutex::new(Segment::Ram(part))));
                     continue;
                 }
+                // Pay for the whole page before reading more frames, but grow
+                // the actual buffer only as data arrives, even without Content-Length.
+                let credit_bytes = if request_pages {
+                    CAPTURE_PAGE_BYTES
+                } else {
+                    part.len()
+                };
                 let mut retry = std::time::Duration::from_millis(100);
                 let (lease, retained) = loop {
                     if let Some((lease, retained)) =
-                        source.memory.try_reserve_carrier_ingress(if request_pages {
-                            64 * 1024
-                        } else {
-                            part.len()
-                        })
+                        source.memory.try_reserve_carrier_ingress(credit_bytes)
                     {
                         break (lease, Some(retained));
                     }
@@ -666,7 +676,7 @@ impl BodyCarrier {
                         if pending_spill.is_none() {
                             if spill_error.take().is_some() {
                                 tokio::select! {
-                                    credit = source.memory.reserve_carrier_ingress(if request_pages { 64 * 1024 } else { part.len() }) => {
+                                    credit = source.memory.reserve_carrier_ingress(credit_bytes) => {
                                         let (allocation, retained) = credit?;
                                         break (allocation, Some(retained));
                                     }
@@ -683,14 +693,7 @@ impl BodyCarrier {
                                 spill_observation.position =
                                     spill_observation::CapturePosition::WaitSeed;
                                 break (
-                                    source
-                                        .memory
-                                        .reserve_carrier_bytes(if request_pages {
-                                            64 * 1024
-                                        } else {
-                                            part.len()
-                                        })
-                                        .await?,
+                                    source.memory.reserve_carrier_bytes(credit_bytes).await?,
                                     None,
                                 );
                             }
@@ -706,7 +709,7 @@ impl BodyCarrier {
                                 }
                                 pending_spill.take();
                             }
-                            credit = source.memory.reserve_carrier_ingress(if request_pages { 64 * 1024 } else { part.len() }) => {
+                            credit = source.memory.reserve_carrier_ingress(credit_bytes) => {
                                 let (allocation, retained) = credit?;
                                 break (allocation, Some(retained));
                             }
@@ -716,25 +719,11 @@ impl BodyCarrier {
                     match source.offload_one().await {
                         Ok(true) => continue,
                         Ok(false) => {
-                            break (
-                                source
-                                    .reserve_workspace(if request_pages {
-                                        64 * 1024
-                                    } else {
-                                        part.len()
-                                    })
-                                    .await?,
-                                None,
-                            );
+                            break (source.reserve_workspace(credit_bytes).await?, None);
                         }
                         Err(error) => {
                             if let Some(lease) = source
-                                .wait_after_spill(
-                                    &source,
-                                    if request_pages { 64 * 1024 } else { part.len() },
-                                    retry,
-                                    &error,
-                                )
+                                .wait_after_spill(&source, credit_bytes, retry, &error)
                                 .await?
                             {
                                 break (lease, None);
@@ -744,14 +733,14 @@ impl BodyCarrier {
                     }
                 };
                 if request_pages {
-                    let mut bytes = BytesMut::with_capacity(64 * 1024);
+                    let mut bytes = BytesMut::with_capacity(part.len().next_power_of_two());
                     bytes.extend_from_slice(&part);
                     page = Some(CapturePage {
                         bytes,
                         lease,
                         retained,
                     });
-                    if part.len() == 64 * 1024 {
+                    if part.len() == CAPTURE_PAGE_BYTES {
                         source
                             .finish_capture_page(page.take().unwrap(), &mut capture_json)
                             .await;
@@ -1719,6 +1708,11 @@ mod tests {
         for chunks in [
             vec![expected.clone()],
             vec![expected.slice(..14_987), expected.slice(14_987..)],
+            vec![
+                expected.slice(..1),
+                expected.slice(1..9_000),
+                expected.slice(9_000..),
+            ],
             vec![expected.clone(), Bytes::new()],
         ] {
             let memory = Arc::new(ProxyMemoryBudget::new(256 * 1024));
