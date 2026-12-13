@@ -91,19 +91,88 @@ pub(crate) fn decode(bytes: Option<&[u8]>) -> Result<Document, AppError> {
     Ok(document)
 }
 
-fn validate(settings: &Overrides) -> Result<(), AppError> {
+// key, minimum, application default, dedicated projector default.
+const POLICIES: &[(&str, u64, u64, Option<u64>)] = &[
+    ("operator_oidc_session_seconds", 1, 93 * 24 * 60 * 60, None),
+    ("operator_oidc_membership_seconds", 1, 900, None),
+    ("operator_oidc_flow_seconds", 1, 300, None),
+    ("group_routing_preparation_timeout_millis", 0, 250, None),
+    ("database_max_connections", 1, 4, None),
+    ("database_aux_pool_max_connections", 1, 2, None),
+    ("projection_batch_limit", 1, 32, Some(4)),
+    ("conversation_projection_concurrency", 1, 32, Some(2)),
+];
+
+impl RuntimeSettings {
+    pub(crate) fn view(&self) -> serde_json::Value {
+        self.view_with(|name| std::env::var(name).ok()?.trim().parse().ok())
+    }
+
+    fn view_with(&self, read: impl Fn(&str) -> Option<u64>) -> serde_json::Value {
+        let document = self.0.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut effective = serde_json::Map::new();
+        for &(key, min, default, projector) in POLICIES {
+            let helm = read(&format!("MTC_{}", key.to_ascii_uppercase()));
+            let selected = document.settings.get(key).copied();
+            let source = if selected.is_some() {
+                "operator"
+            } else if helm.is_some() {
+                "helm"
+            } else {
+                "application_default"
+            };
+            let mut item = serde_json::json!({"min":min,"max":u32::MAX,"value":selected.or(helm).unwrap_or(default),"source":source});
+            if let Some(default) = projector {
+                item["projector_value"] = selected.or(helm).unwrap_or(default).into();
+            }
+            effective.insert(key.into(), item);
+        }
+        serde_json::json!({"revision":document.revision,"settings":document.settings,"effective":effective})
+    }
+}
+
+pub(crate) fn validate(settings: &Overrides) -> Result<(), AppError> {
     for (key, value) in settings {
-        let min = match key.as_str() {
-            "group_routing_preparation_timeout_millis" => 0,
-            "database_max_connections"
-            | "database_aux_pool_max_connections"
-            | "projection_batch_limit"
-            | "conversation_projection_concurrency" => 1,
-            _ => return Err(AppError::BadRequest("unknown runtime setting".into())),
+        let Some(&(_, min, _, _)) = POLICIES.iter().find(|p| p.0 == key) else {
+            return Err(AppError::BadRequest("unknown runtime setting".into()));
         };
         if !(min..=u64::from(u32::MAX)).contains(value) {
             return Err(AppError::BadRequest(format!("invalid value for {key}")));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_reverts_to_deployment_then_role_defaults_and_old_refresh_cannot_roll_back() {
+        let settings = RuntimeSettings::default();
+        let key = "projection_batch_limit";
+        let helm = |name: &str| (name == "MTC_PROJECTION_BATCH_LIMIT").then_some(71);
+        let first = Document {
+            revision: 1,
+            settings: [(key.into(), 85)].into(),
+        };
+        settings.publish(first.clone());
+        assert_eq!(settings.resolve(key, 71), 85);
+        let view = settings.view_with(helm);
+        assert_eq!(view["effective"][key]["source"], "operator");
+        assert_eq!(view["effective"][key]["projector_value"], 85);
+        settings.publish(Document {
+            revision: 2,
+            settings: Overrides::new(),
+        });
+        settings.publish(first);
+        assert_eq!(settings.resolve(key, 71), 71);
+        let view = settings.view_with(helm);
+        assert_eq!(view["effective"][key]["source"], "helm");
+        assert_eq!(view["effective"][key]["value"], 71);
+        let view = settings.view_with(|_| None);
+        assert_eq!(view["effective"][key]["value"], 32);
+        assert_eq!(view["effective"][key]["projector_value"], 4);
+        assert_eq!(view["effective"][key]["source"], "application_default");
+    }
 }
