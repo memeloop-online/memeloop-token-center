@@ -148,7 +148,13 @@ test('session directory handoff reaches actual shell, module and tenant-scoped b
             await page.getByTestId('directory-workspace').getByText('north-1:ready-1', { exact: true }).waitFor();
             assert.deepEqual(state.calls.filter(call => call.path.endsWith('/data/health')).map(call => call.tenant), ['alpha-1', 'north-1']);
             assert.equal(catalogCalls(state), 1, 'tenant selection does not reload a session-wide directory');
-            await Promise.all([page.waitForResponse('**/internal/v1/tenants'), page.evaluate(() => window.dispatchEvent(new Event('focus')))]);
+            await Promise.all([
+              page.waitForResponse(response => {
+                const url = new URL(response.url());
+                return response.request().method() === 'GET' && url.pathname === '/internal/v1/tenants' && url.searchParams.has('limit') && response.ok();
+              }),
+              page.evaluate(() => window.dispatchEvent(new Event('focus'))),
+            ]);
             await painted(page);
             assert.equal(catalogCalls(state), 1, 'same-epoch validation does not reload directory');
             await page.getByRole('link', { name: 'Plugins', exact: true }).click();
