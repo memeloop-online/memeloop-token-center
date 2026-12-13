@@ -593,10 +593,12 @@ impl CarrierCaptureInput {
 
     fn flush_offer(&mut self) -> Result<(), CaptureOfferError> {
         if let Some(offered) = self.pending.take() {
-            if let OfferedCaptureBytes::Coalesced(bytes) = &offered.bytes
-                && bytes.len() == bytes.capacity()
-            {
-                self.block_bytes = (bytes.capacity() * 2).min(CAPTURE_COALESCE_BYTES);
+            if let OfferedCaptureBytes::Coalesced(bytes) = &offered.bytes {
+                // An incoming frame can force a partial flush. Grow from the
+                // actual payload, not unused capacity, so non-divisor frames
+                // still converge to large groups without doubling slack.
+                self.block_bytes =
+                    (bytes.len() * 2).clamp(self.block_bytes, CAPTURE_COALESCE_BYTES);
             }
             self.send_offer(offered)?;
         }
@@ -2065,6 +2067,7 @@ mod tests {
             .collect::<Vec<_>>();
         for distribution in [
             vec![1],
+            vec![1500],
             vec![1, 17, 1024, 8193],
             vec![super::super::CHUNK_BYTES - 1, 1],
             vec![super::super::CHUNK_BYTES, 1],
