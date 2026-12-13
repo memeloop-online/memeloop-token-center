@@ -1560,6 +1560,14 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/CreateClientCredentialRequest"
+              },
+              "example": {
+                "tenant_external_id": "example-app",
+                "principal_external_id": "member-42",
+                "alias": "member-42",
+                "currency": "USD",
+                "initial_balance": "0",
+                "route_group_ids": ["00000000-0000-4000-8000-000000000042"]
               }
             }
           }
@@ -11731,6 +11739,19 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ReconcileEntitlementRequest"
+              },
+              "example": {
+                "tenant_external_id": "example-app",
+                "account_id": "00000000-0000-4000-8000-000000000043",
+                "provider": "example-app",
+                "external_subscription_id": "member-42",
+                "external_cycle_id": "week-2026-01-05",
+                "period_start": 1767571200000,
+                "period_end": 1768176000000,
+                "currency": "USD",
+                "desired": "10.00",
+                "version": 1,
+                "source": "weekly-plan"
               }
             }
           }
@@ -21226,6 +21247,7 @@
             ]
           },
           "weekly_budget": {
+            "description": "Rolling 168-hour spending limit in the account currency. This does not fund the account or reset at a calendar boundary.",
             "oneOf": [
               {
                 "$ref": "#/components/schemas/NonNegativeMoney"
