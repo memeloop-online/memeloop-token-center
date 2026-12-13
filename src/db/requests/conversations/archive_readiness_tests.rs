@@ -3727,6 +3727,75 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
 mod rebuild_partition_tests;
 
 #[tokio::test]
+async fn postgres_independent_body_completes_alongside_online_writers() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let fixture = Fixture::new(isolated.url().to_owned(), false).await;
+    let db = &fixture.state.db;
+    let request = fixture.request_id.to_string();
+    let hints = ConversationHints {
+        session_id: Some("independent-body".into()),
+        ..Default::default()
+    };
+    sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1,upstream_response_id='resp-independent' WHERE request_id=$2")
+        .bind(serde_json::to_string(&hints).unwrap()).bind(&request)
+        .execute(&db.pool).await.unwrap();
+    db.project_declared_conversation_identities(None, 32)
+        .await
+        .unwrap();
+    fixture.capture().await;
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    let owner = fixture.claim().await;
+    let mut pending_parent = db.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO conversation_unresolved_explicit_parents (child_observation_id,tenant_id,principal_id,key_id,parent_reference,subagent,created_at) SELECT o.id,p.tenant_id,p.principal_id,p.key_id,'resp-independent',0,p.observed_at FROM conversation_projection_outbox p JOIN conversation_observations o USING(request_id) WHERE p.request_id=$1")
+        .bind(&request).execute(&mut *pending_parent).await.unwrap();
+    assert!(
+        !independent_body::try_lock(&mut pending_parent, fixture.request_id, owner)
+            .await
+            .unwrap(),
+        "resolving a parent must use the exclusive transaction"
+    );
+    pending_parent.rollback().await.unwrap();
+    let mut online = db.pool.begin().await.unwrap();
+    lock_request_stats_projection_writer_in_transaction(&mut online)
+        .await
+        .unwrap();
+    let mut same_session = db.pool.begin().await.unwrap();
+    assert!(
+        independent_body::try_lock(&mut same_session, fixture.request_id, owner)
+            .await
+            .unwrap()
+    );
+    // An independent stats writer can coexist; another writer of this
+    // explicit session cannot enter until the first transaction finishes.
+    let key: String =
+        sqlx::query_scalar("SELECT key_id FROM conversation_projection_outbox WHERE request_id=$1")
+            .bind(&request)
+            .fetch_one(&mut *online)
+            .await
+            .unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))")
+            .bind(format!("{key}:independent-body"))
+            .bind(EXPLICIT_SESSION_LOCK_SEED)
+            .fetch_one(&mut *online)
+            .await
+            .unwrap()
+    );
+    same_session.rollback().await.unwrap();
+    fixture.assert_completed_by(owner, true).await;
+    online.rollback().await.unwrap();
+    let row = sqlx::query("SELECT o.upstream_response_id,k.request_count FROM conversation_observations o JOIN conversation_key_clusters k ON k.cluster_id=o.cluster_id AND k.key_id=o.key_id WHERE o.request_id=$1")
+        .bind(request).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(
+        row.get::<String, _>("upstream_response_id"),
+        "resp-independent"
+    );
+    assert_eq!(row.get::<i64, _>("request_count"), 1);
+}
+
+#[tokio::test]
 async fn postgres_identity_projection_busy_yields_and_preserves_page_cursor() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
     let isolated = PostgresTestDatabase::create(&url).await;
