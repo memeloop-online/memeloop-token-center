@@ -66,8 +66,58 @@ fn legacy_and_reference_rows_have_the_same_logical_receipt() {
     tombstone.payload = None;
     let mut event = snapshot;
     event.identity.source = "event".into();
-    for original in [different, tombstone, event] {
+    let mut signed_zero = native(42);
+    signed_zero.payload.as_mut().unwrap()["metric"] = json!(0.0);
+    signed_zero.read_model["archive"]["view"]["metric"] = json!(-0.0);
+    for original in [different, tombstone, event, signed_zero] {
         assert_eq!(original.storage_row(true).unwrap(), original.row().unwrap());
+    }
+}
+
+#[tokio::test]
+#[ignore = "Requires the isolated CI ClickHouse service"]
+async fn request_history_real_services_acceptance_archive_view_mixed_rows() {
+    let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
+    let database = format!("mixed_history_{}", Uuid::new_v4().simple());
+    let http = reqwest::Client::new();
+    let execute = |statement: String| http.post(&endpoint).body(statement).send();
+    execute(format!("CREATE DATABASE {database}"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let client = ClickHouse::new(
+        http.clone(),
+        &endpoint,
+        database.clone(),
+        "default".into(),
+        String::new(),
+    )
+    .unwrap();
+    client.initialize().await.unwrap();
+    let legacy = native(1);
+    let reference = native(2);
+    client.append(std::slice::from_ref(&legacy)).await.unwrap();
+    execute(format!(
+        "INSERT INTO {database}.request_history_v1 FORMAT JSONEachRow\n{}\n",
+        reference.storage_row(true).unwrap()
+    ))
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let rows = client
+        .baseline_snapshots(&[legacy.identity.clone(), reference.identity.clone()])
+        .await
+        .unwrap();
+    execute(format!("DROP DATABASE {database}"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, expected) in rows.into_iter().zip([legacy, reference]) {
+        assert_eq!(row.unwrap().row().unwrap(), expected.row().unwrap());
     }
 }
 

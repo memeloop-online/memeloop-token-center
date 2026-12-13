@@ -194,7 +194,9 @@ impl HistorySnapshot {
         let (hash, encoded) = if compact
             && self.identity.source == "native"
             && payload.is_object()
-            && self.read_model["archive"]["view"] == *payload
+            // Value equality alone conflates e.g. 0.0 with -0.0. Receipts
+            // distinguish both, as well as any retained object key order.
+            && serde_json::to_vec(&self.read_model["archive"]["view"])? == serde_json::to_vec(payload)?
         {
             let mut canonical = serde_json::to_value(self)?;
             let hash = hash_value(&canonical)?;
