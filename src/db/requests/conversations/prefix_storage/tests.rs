@@ -635,6 +635,7 @@ async fn prepared_paths_contract(url: &str) {
         actor.tenant_id.to_string(),
         &candidates,
         Some(&leaf),
+        PrefixPaths::default(),
     )
     .await
     .unwrap();

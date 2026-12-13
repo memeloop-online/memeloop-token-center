@@ -94,9 +94,14 @@ impl Database {
             &request_id.to_string(),
         )
         .await?;
-        let paths =
-            prefix_storage::PreparedCandidatePaths::load(&mut read, tenant, &candidates, None)
-                .await?;
+        let paths = prefix_storage::PreparedCandidatePaths::load(
+            &mut read,
+            tenant,
+            &candidates,
+            None,
+            Default::default(),
+        )
+        .await?;
         read.commit().await?;
         Ok(Some(paths))
     }
