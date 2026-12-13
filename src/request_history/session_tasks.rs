@@ -125,11 +125,9 @@ impl ClickHouse {
                     break;
                 }
                 for row in page {
-                    let snapshot: HistorySnapshot = serde_json::from_str(&row.snapshot)?;
-                    if canonical_hash(&snapshot)? != row.snapshot_hash
-                        || snapshot.identity.tenant_id != tenant
-                        || snapshot.identity.key_id != key_id
-                    {
+                    let snapshot =
+                        HistorySnapshot::from_clickhouse(&row.snapshot, &row.snapshot_hash)?;
+                    if snapshot.identity.tenant_id != tenant || snapshot.identity.key_id != key_id {
                         return Err(HistoryError::Mismatch);
                     }
                     query.cursor = Some(HistoryCursor {

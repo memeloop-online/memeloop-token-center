@@ -259,14 +259,17 @@ impl ClickHouse {
                 snapshot.identity.request_id,
                 snapshot.revision,
             );
-            let hash = super::canonical_hash(snapshot)?;
+            let row = snapshot.row()?;
+            let hash = row["snapshot_hash"]
+                .as_str()
+                .ok_or(HistoryError::Mismatch)?;
             if identities
-                .insert(identity, hash.clone())
+                .insert(identity, hash.to_owned())
                 .is_some_and(|prior| prior != hash)
             {
                 return Err(HistoryError::Mismatch);
             }
-            body.push_str(&serde_json::to_string(&snapshot.row()?)?);
+            body.push_str(&serde_json::to_string(&row)?);
             body.push('\n');
         }
         let response = self
@@ -361,7 +364,7 @@ impl ClickHouse {
         let rows = self.maintenance_rows::<Stored>(query).await?;
         let mut result = vec![None; identities.len()];
         for row in rows {
-            let snapshot: HistorySnapshot = serde_json::from_str(&row.snapshot)?;
+            let snapshot = HistorySnapshot::from_clickhouse(&row.snapshot, &row.snapshot_hash)?;
             let physical = super::HistoryIdentity {
                 tenant_id: row.tenant_id,
                 key_id: row.key_id,
@@ -379,8 +382,7 @@ impl ClickHouse {
                 .iter()
                 .position(|identity| *identity == snapshot.identity)
                 .ok_or(HistoryError::Mismatch)?;
-            if result[position].is_some() || super::canonical_hash(&snapshot)? != row.snapshot_hash
-            {
+            if result[position].is_some() {
                 return Err(HistoryError::Mismatch);
             }
             result[position] = Some(snapshot);
@@ -426,7 +428,7 @@ impl ClickHouse {
             .await?
             .into_iter()
             .map(|row| {
-                let snapshot: HistorySnapshot = serde_json::from_str(&row.snapshot)?;
+                let snapshot = HistorySnapshot::from_clickhouse(&row.snapshot, &row.snapshot_hash)?;
                 let allowed = match query.scope {
                     HistoryScope::EmptyTenant => false,
                     HistoryScope::Key { tenant_id, key_id } => {
@@ -436,7 +438,7 @@ impl ClickHouse {
                     HistoryScope::Tenant(tenant_id) => snapshot.identity.tenant_id == tenant_id,
                     HistoryScope::GlobalOperator => true,
                 };
-                if !allowed || super::canonical_hash(&snapshot)? != row.snapshot_hash {
+                if !allowed {
                     return Err(HistoryError::Mismatch);
                 }
                 Ok(snapshot)
@@ -507,7 +509,7 @@ impl ClickHouse {
             .await?
             .into_iter()
             .map(|row| {
-                let snapshot: HistorySnapshot = serde_json::from_str(&row.snapshot)?;
+                let snapshot = HistorySnapshot::from_clickhouse(&row.snapshot, &row.snapshot_hash)?;
                 let allowed = match scope {
                     HistoryScope::EmptyTenant => false,
                     HistoryScope::Key { tenant_id, key_id } => {
@@ -517,10 +519,7 @@ impl ClickHouse {
                     HistoryScope::Tenant(tenant_id) => snapshot.identity.tenant_id == tenant_id,
                     HistoryScope::GlobalOperator => true,
                 };
-                if !allowed
-                    || snapshot.identity.source != "event"
-                    || super::canonical_hash(&snapshot)? != row.snapshot_hash
-                {
+                if !allowed || snapshot.identity.source != "event" {
                     return Err(HistoryError::Mismatch);
                 }
                 Ok(snapshot)
