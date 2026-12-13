@@ -1,3 +1,7 @@
+---
+slug: /plugins/
+---
+
 # Plugins overview
 
 MTC plugins are versioned WebAssembly components (Component Model) for extending routing, provider adapters, OAuth flows, and request policies within explicit boundaries. Each package contains a `plugin.json` manifest, an optional `.wasm` component, a README, and an icon.
