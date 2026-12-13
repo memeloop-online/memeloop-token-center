@@ -201,30 +201,28 @@ impl Database {
     pub(super) async fn initialize_proxy_request_owner(
         &self,
         tx: &mut Transaction<'_, Any>,
-        owner: &ProxyRequestOwner,
+        request: &NewRequest,
         created_at: i64,
         defer_started: bool,
-    ) -> Result<(), AppError> {
+    ) -> Result<ProxyRequestOwner, AppError> {
         // Only the transaction that created this exact request may initialize
         // its owner. No acquisition retry may take over an existing request.
         let thin_started = defer_started && matches!(self.backend, DatabaseBackend::PostgreSql);
-        let (lease_assignment, expiry_or_duration) = if defer_started && !thin_started {
-            (
-                format!(
-                    "proxy_owner_expires_at={} + $7,started_event_pending=1",
-                    self.request_owner_clock_sql()
-                ),
-                REQUEST_OWNER_LEASE_MILLIS,
-            )
+        let owner = ProxyRequestOwner {
+            request_id: request.request_id,
+            tenant_id: request.tenant_id,
+            key_id: request.key_id,
+            reservation_id: request.reservation_id,
+            token: Uuid::now_v7(),
+        };
+        let marker = if defer_started && !thin_started {
+            ",started_event_pending=1"
         } else {
-            let now = self.request_owner_now(tx).await?;
-            (
-                "proxy_owner_expires_at=$7".to_owned(),
-                now.saturating_add(REQUEST_OWNER_LEASE_MILLIS),
-            )
+            ""
         };
         let query = format!(
-            "UPDATE request_records SET proxy_owner_token=$6,{lease_assignment} WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND reservation_id=$5 AND completed_at IS NULL AND submission_started_at IS NULL AND proxy_owner_token IS NULL"
+            "UPDATE request_records SET proxy_owner_token=$6,proxy_owner_expires_at={} + $7{marker} WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND reservation_id=$5 AND completed_at IS NULL AND submission_started_at IS NULL AND proxy_owner_token IS NULL",
+            self.request_owner_clock_sql()
         );
         let updated = sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(owner.request_id.to_string())
@@ -233,31 +231,16 @@ impl Database {
             .bind(owner.key_id.to_string())
             .bind(owner.reservation_id.to_string())
             .bind(owner.token.to_string())
-            .bind(expiry_or_duration)
+            .bind(REQUEST_OWNER_LEASE_MILLIS)
             .execute(&mut **tx)
             .await?;
         if updated.rows_affected() != 1 {
             return Err(AppError::Conflict("new request ownership changed".into()));
         }
         if thin_started {
-            let row = sqlx::query("SELECT protocol,model,request_object FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND reservation_id=$5")
-                .bind(owner.request_id.to_string()).bind(created_at)
-                .bind(owner.tenant_id.to_string()).bind(owner.key_id.to_string())
-                .bind(owner.reservation_id.to_string()).fetch_one(&mut **tx).await?;
-            let request = NewRequest {
-                request_id: owner.request_id,
-                tenant_id: owner.tenant_id,
-                key_id: owner.key_id,
-                reservation_id: owner.reservation_id,
-                protocol: row.try_get("protocol")?,
-                model: row.try_get("model")?,
-                request_object: row.try_get("request_object")?,
-                upstream_account_id: None,
-                model_route_id: None,
-            };
-            super::started_duty::enqueue(tx, &request, created_at).await?;
+            super::started_duty::enqueue(tx, request, created_at).await?;
         }
-        Ok(())
+        Ok(owner)
     }
 
     #[cfg(test)]

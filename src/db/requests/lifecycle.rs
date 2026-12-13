@@ -979,15 +979,14 @@ impl Database {
                 })?;
         }
         let initial_owner = if initialize_owner {
-            let owner = ProxyRequestOwner {
-                request_id: input.request_id,
-                tenant_id: input.key.tenant_id,
-                key_id: input.key.key_id,
-                reservation_id,
-                token: Uuid::now_v7(),
-            };
             let lease_started = tokio::time::Instant::now();
-            self.initialize_proxy_request_owner(&mut transaction, &owner, now, !publish_started)
+            let owner = self
+                .initialize_proxy_request_owner(
+                    &mut transaction,
+                    &started_request,
+                    now,
+                    !publish_started,
+                )
                 .await
                 .map_err(|error| admission_failure(input.request_id, "initial_owner", error))?;
             Some((owner, lease_started))

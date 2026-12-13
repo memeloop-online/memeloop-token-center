@@ -621,6 +621,33 @@ async fn receipt_claim_requires_persisted_price_and_never_uses_caller_price_fall
 }
 
 #[tokio::test]
+async fn dispatch_rejects_a_stale_request_locator_without_replacing_the_claim() {
+    let Some(f) = Fixture::postgres(EnforcementMode::MeteredUnlimited).await else {
+        return;
+    };
+    let claim = f.claim().await;
+    sqlx::query("UPDATE request_record_locators SET created_at = created_at + 1 WHERE id = $1")
+        .bind(f.owner.request_id.to_string())
+        .execute(&f.database.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.database
+            .claim_pending_proxy_settlement(&f.owner, 10, 20, None)
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    sqlx::query("UPDATE request_record_locators SET created_at = created_at - 1 WHERE id = $1")
+        .bind(f.owner.request_id.to_string())
+        .execute(&f.database.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.claim().await, claim);
+    f.assert_pending().await;
+    f.close().await;
+}
+
+#[tokio::test]
 async fn same_price_candidate_change_fences_the_previous_receipt() {
     let Some(f) = Fixture::postgres(EnforcementMode::Prepaid).await else {
         return;

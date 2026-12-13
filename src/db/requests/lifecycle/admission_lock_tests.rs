@@ -565,7 +565,7 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     assert_eq!(owner.request_id, request_id);
     assert_eq!(owner.reservation_id, started.reservation.id);
     let committed: (String, String, i64, i64) = sqlx::query_as(
-        "SELECT reservation_id,proxy_owner_token,proxy_owner_expires_at,(SELECT COUNT(*) FROM request_started_event_duties d WHERE d.request_id=r.id AND d.created_at=r.created_at) FROM request_records r WHERE id=$1",
+        "SELECT reservation_id,proxy_owner_token,proxy_owner_expires_at,(SELECT COUNT(*) FROM request_started_event_duties d WHERE d.request_id=r.id AND d.created_at=r.created_at AND d.tenant_id=r.tenant_id AND d.key_id=r.key_id AND d.reservation_id=r.reservation_id AND d.protocol=r.protocol AND d.model=r.model AND d.request_object=r.request_object) FROM request_records r WHERE id=$1",
     ).bind(request_id.to_string()).fetch_one(&fixture.contender.pool).await.unwrap();
     assert_eq!(committed.0, owner.reservation_id.to_string());
     assert_eq!(committed.1, owner.token.to_string());
