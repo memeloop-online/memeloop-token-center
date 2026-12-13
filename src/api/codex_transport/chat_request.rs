@@ -180,12 +180,13 @@ pub(super) fn validate_message(message: &Map<String, Value>, role: &str) -> Resu
     if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool") {
         return Err(invalid("unsupported message role"));
     }
-    for field in ["function_call", "audio"] {
-        if non_null(message, field).is_some() {
-            return Err(invalid(&format!(
-                "cannot preserve message.{field} semantics on this route"
-            )));
-        }
+    if non_null(message, "function_call").is_some() {
+        return Err(invalid(
+            "cannot preserve message.function_call semantics on this route",
+        ));
+    }
+    if role != "assistant" && non_null(message, "audio").is_some() {
+        return Err(invalid("audio references require the assistant role"));
     }
     if non_null(message, "name").is_some() && role != "tool" {
         return Err(invalid(

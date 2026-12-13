@@ -16,11 +16,14 @@ fn empty_content(value: &Value) -> bool {
 fn empty_part(value: &Value) -> bool {
     match value {
         Value::Null | Value::String(_) => empty_content(value),
-        Value::Object(value) => {
-            if let Some(part_text) = value.get("text") {
-                return text(part_text).is_empty();
-            }
-            value.is_empty() || value.get("type").and_then(Value::as_str) == Some("text")
+        Value::Object(fields) => {
+            fields
+                .keys()
+                .all(|key| matches!(key.as_str(), "type" | "text"))
+                && fields.get("type").is_none_or(|kind| kind == "text")
+                && fields
+                    .get("text")
+                    .is_none_or(|value| value.as_str().is_some_and(|text| text.trim().is_empty()))
         }
         _ => false,
     }
@@ -49,6 +52,19 @@ pub(super) fn repair(request: &mut Value) {
                     && reasoning.is_empty()
                     && !has_legacy_call
                     && empty_content(&message["content"])
+                    && message.as_object().is_some_and(|fields| {
+                        fields.iter().all(|(key, value)| {
+                            value.is_null()
+                                || matches!(
+                                    key.as_str(),
+                                    "role"
+                                        | "content"
+                                        | "tool_calls"
+                                        | "function_call"
+                                        | "reasoning_content"
+                                )
+                        })
+                    })
                 {
                     return false;
                 }

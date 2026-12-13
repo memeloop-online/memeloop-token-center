@@ -132,11 +132,44 @@ fn structured_history_keeps_roles_extensions_refusal_and_call_order() {
 }
 
 #[test]
+fn assistant_audio_references_round_trip_without_becoming_new_input() {
+    let audio = json!({"id":"audio-previous","ext":{"keep":1}});
+    let mut body = json!({"model":"gpt-6-sol","messages":[
+        {"role":"assistant","content":null,"audio":audio},
+        {"role":"assistant","content":"earlier","audio":audio},
+        {"role":"user","content":"continue"}
+    ]});
+    prepare(&mut body, "strict").unwrap();
+    let items = &body["input"];
+    assert_eq!(
+        items[0],
+        json!({"type":"message","role":"assistant","audio":audio})
+    );
+    assert_eq!(items[1]["audio"], audio);
+    assert_eq!(
+        items[1]["content"],
+        json!([{"type":"output_text","text":"earlier"}])
+    );
+    let chat =
+        crate::api::kimi_transport::responses_request::convert(&json!({"input":items})).unwrap();
+    assert_eq!(
+        chat["messages"][0],
+        json!({"role":"assistant","content":null,"audio":audio})
+    );
+    assert_eq!(chat["messages"][1]["audio"], audio);
+    assert_eq!(
+        chat["messages"][1]["content"],
+        json!([{"type":"text","text":"earlier"}])
+    );
+}
+
+#[test]
 fn structured_content_cannot_bypass_message_role_or_call_checks() {
     for message in [
         json!({"role":"unknown","content":[{"type":"future","data":1}]}),
         json!({"role":"system","content":[{"type":"future","data":1}]}),
         json!({"role":"user","content":"hello","refusal":"no"}),
+        json!({"role":"user","content":"hello","audio":{"id":"not-an-input"}}),
         json!({"role":"developer","content":"hello","tool_calls":[]}),
         json!({"role":"assistant","content":[{"type":"text","text":null}]}),
     ] {

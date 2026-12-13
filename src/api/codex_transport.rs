@@ -635,9 +635,14 @@ fn translate_chat_request(
         }
         let calls = chat_request::assistant_calls(&message)?;
         let refusal = message.remove("refusal").filter(|value| !value.is_null());
+        let audio = message.remove("audio").filter(|value| !value.is_null());
         let instruction = matches!(role, "system" | "developer");
         let mut content = match message.remove("content") {
-            None | Some(Value::Null) if !calls.is_empty() || refusal.is_some() => Vec::new(),
+            None | Some(Value::Null)
+                if !calls.is_empty() || refusal.is_some() || audio.is_some() =>
+            {
+                Vec::new()
+            }
             Some(content) => chat_request::content_parts(content, role)?,
             None => {
                 return Err(AppError::BadRequest(
@@ -655,9 +660,16 @@ fn translate_chat_request(
         if let Some(refusal) = refusal {
             content.push(json!({"type": "refusal", "refusal": refusal}));
         }
-        if !content.is_empty() {
+        if !content.is_empty() || audio.is_some() {
             let mut item = json!({"type":"message", "role":role});
-            item["content"] = Value::Array(content);
+            if !content.is_empty() {
+                item["content"] = Value::Array(content);
+            }
+            // A previous output reference is not new input audio. Forward
+            // it as an opaque message field without fetching or replaying it.
+            if let Some(audio) = audio {
+                item["audio"] = audio;
+            }
             input.push(item);
         }
         input.extend(calls);

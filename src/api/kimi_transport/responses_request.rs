@@ -904,6 +904,11 @@ pub(in crate::api) fn convert_owned_with_dialect(
                     json!({"role":if role == "developer" {"user"} else {role.as_str()}});
                 message["content"] = content(take_field(&mut item, "content"))?;
                 if role == "assistant" {
+                    if item.get("audio").is_some() {
+                        let mut audio = take_field(&mut item, "audio");
+                        crate::api::request_normalization::remove_host_part_fields(&mut audio);
+                        message["audio"] = audio;
+                    }
                     if preserve_reasoning {
                         combine(
                             &mut reasoning,
