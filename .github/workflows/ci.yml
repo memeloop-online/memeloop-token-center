@@ -691,20 +691,18 @@ jobs:
               https://github.com/minio/mc/releases/download/RELEASE.2025-08-13T08-35-41Z/mc.linux-amd64.RELEASE.2025-08-13T08-35-41Z \
               --output "$mc_binary"
           fi
-          for attempt in $(seq 1 30); do
-            if curl --fail --silent http://127.0.0.1:9000/minio/health/live >/dev/null; then
-              break
-            fi
-            if [ "$attempt" -eq 30 ]; then
-              if [[ "$RUNNER_ENVIRONMENT" != self-hosted ]]; then docker logs mtc-test-minio; fi
-              exit 1
-            fi
-            sleep 1
-          done
           echo "01f866e9c5f9b87c2b09116fa5d7c06695b106242d829a8bb32990c00312e891  $mc_binary" | sha256sum --check --strict
           chmod 0500 "$mc_binary"
           export MC_CONFIG_DIR="$mc_dir/config"
-          "$mc_binary" alias set test http://127.0.0.1:9000 token-center-test token-center-test-secret
+          # Liveness precedes IAM initialization. Require a real authenticated read.
+          for attempt in $(seq 1 30); do
+            if timeout 5 "$mc_binary" alias set test http://127.0.0.1:9000 token-center-test token-center-test-secret &&
+               timeout 5 "$mc_binary" ls test >/dev/null; then
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then exit 1; fi
+            sleep 1
+          done
           "$mc_binary" mb --ignore-existing test/memeloop-token-center-test
           "$mc_binary" admin user add test mtc-list-only mtc-list-only-secret
           "$mc_binary" admin policy create test mtc-list-only "$PWD/tests/fixtures/minio-list-only-policy.json"
