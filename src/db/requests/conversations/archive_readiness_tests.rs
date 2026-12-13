@@ -4080,6 +4080,138 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
 }
 
 #[tokio::test]
+async fn postgres_exact_prefix_reuses_stored_nodes_and_checks_conflicts() {
+    run_postgres(
+        Some("exact prefixes require PostgreSQL"),
+        exact_prefix_contract,
+    )
+    .await;
+}
+
+async fn exact_prefix_contract(url: String) {
+    let db = Database::connect_with_max(&url, 4).await.unwrap();
+    db.migrate().await.unwrap();
+    let tenant = Uuid::now_v7().to_string();
+    let messages: Vec<_> = (0..(MAX_CONVERSATION_FINGERPRINT_ATOMS + 512))
+        .map(|i| serde_json::json!({"role":"user","content":format!("prefix {i}")}))
+        .collect();
+    let atoms = extract_atoms(&serde_json::json!({"messages":messages}));
+    let nodes = build_prefix(&atoms);
+    let snapshot = archived_session_snapshot(&atoms, &nodes);
+    let leaf = snapshot.leaf.as_deref();
+    let mut tx = db.pool.begin().await.unwrap();
+    let split = MAX_CONVERSATION_FINGERPRINT_ATOMS - 1;
+    materialize_conversation_content_in_transaction(
+        &mut tx,
+        &tenant,
+        &atoms[..split],
+        &nodes[..split],
+        1,
+    )
+    .await
+    .unwrap();
+    let materialize = async |tx: &mut Transaction<'_, Any>| {
+        let mut stored = prefix_storage::PrefixPaths::default();
+        Database::materialize_archived_session_body_in_transaction(
+            tx,
+            &tenant,
+            2,
+            atoms.clone(),
+            &nodes,
+            &[],
+            Some(&mut stored),
+        )
+        .await
+        .unwrap();
+        stored
+    };
+    let stored = materialize(&mut tx).await;
+    tx.commit().await.unwrap();
+    assert_eq!(stored.nodes.len(), nodes.len());
+    let mut read = db.pool.begin().await.unwrap();
+    let fingerprint = prefix_storage::Fingerprint::from_hashes(&snapshot.atom_hashes);
+    let candidates = sqlx::query("SELECT CAST($1 AS TEXT) AS atom_hashes_json")
+        .bind(serde_json::to_string(&fingerprint).unwrap())
+        .fetch_all(&mut *read)
+        .await
+        .unwrap();
+    let prepared = prefix_storage::PreparedCandidatePaths::load(
+        &mut read,
+        tenant.clone(),
+        &candidates,
+        leaf,
+        stored,
+    )
+    .await
+    .unwrap();
+    let graph = prepared
+        .for_fresh_candidates(&tenant, &candidates, leaf)
+        .unwrap();
+    assert_eq!(graph.hashes(leaf, None).unwrap().len(), nodes.len());
+    assert_eq!(
+        prefix_storage::candidate_hashes(&candidates[0], graph).unwrap(),
+        snapshot.atom_hashes
+    );
+    let accesses: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_locks WHERE pid=pg_backend_pid() AND relation='context_nodes'::regclass")
+            .fetch_one(&mut *read).await.unwrap();
+    assert_eq!(
+        accesses, 0,
+        "neither root should reread the materialized path"
+    );
+    read.commit().await.unwrap();
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let mut branch = atoms[..=split].to_vec();
+    branch[split] = atoms[split + 1].clone();
+    let fork = build_prefix(&branch);
+    materialize_conversation_content_in_transaction(
+        &mut tx,
+        &tenant,
+        &branch[split..],
+        &fork[split..],
+        2,
+    )
+    .await
+    .unwrap();
+    let stored = materialize(&mut tx).await;
+    let hashes = bounded_atom_hashes(&branch);
+    let candidates = sqlx::query("SELECT CAST($1 AS TEXT) AS atom_hashes_json")
+        .bind(serde_json::to_string(&prefix_storage::Fingerprint::from_hashes(&hashes)).unwrap())
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    let prepared = prefix_storage::PreparedCandidatePaths::load(
+        &mut tx,
+        tenant.clone(),
+        &candidates,
+        leaf,
+        stored,
+    )
+    .await
+    .unwrap();
+    let graph = prepared
+        .for_fresh_candidates(&tenant, &candidates, leaf)
+        .unwrap();
+    assert_eq!(
+        prefix_storage::candidate_hashes(&candidates[0], graph).unwrap(),
+        hashes
+    );
+    sqlx::query("UPDATE context_nodes SET atom_hash='corrupt' WHERE tenant_id=$1 AND depth=2")
+        .bind(&tenant)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let stored = materialize(&mut tx).await;
+    assert!(
+        prefix_storage::PreparedCandidatePaths::load(&mut tx, tenant, &[], leaf, stored)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    db.close().await;
+}
+
+#[tokio::test]
 async fn exact_secondary_session_body_claim_rejects_stale_or_concurrent_input() {
     run_sqlite(exact_secondary_claim_contract).await;
     run_postgres(None, exact_secondary_claim_contract).await;
