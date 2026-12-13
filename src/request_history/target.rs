@@ -19,7 +19,7 @@ impl ClickHouse {
             uuid: String,
             engine: String,
         }
-        let rows:Vec<Table>=self.rows(query::BoundQuery::new("SELECT database,name,toString(uuid) AS uuid,engine FROM system.tables WHERE database=currentDatabase() AND name='request_history_v1' FORMAT JSONEachRow")).await?;
+        let rows:Vec<Table>=self.maintenance_rows(query::BoundQuery::new("SELECT database,name,toString(uuid) AS uuid,engine FROM system.tables WHERE database=currentDatabase() AND name='request_history_v1' FORMAT JSONEachRow")).await?;
         let [table] = rows.as_slice() else {
             return Err(HistoryError::Mismatch);
         };
@@ -31,7 +31,7 @@ impl ClickHouse {
             default_kind: String,
             default_expression: String,
         }
-        let columns:Vec<Column>=self.rows(query::BoundQuery::new("SELECT name,type,default_kind,default_expression FROM system.columns WHERE database=currentDatabase() AND table='request_history_v1' ORDER BY position FORMAT JSONEachRow")).await?;
+        let columns:Vec<Column>=self.maintenance_rows(query::BoundQuery::new("SELECT name,type,default_kind,default_expression FROM system.columns WHERE database=currentDatabase() AND table='request_history_v1' ORDER BY position FORMAT JSONEachRow")).await?;
         if columns.is_empty() {
             return Err(HistoryError::Mismatch);
         }
