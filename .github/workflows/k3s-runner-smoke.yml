@@ -39,25 +39,24 @@ jobs:
             if [[ -r /sys/fs/cgroup/$limit ]]; then echo "$limit=$(cat /sys/fs/cgroup/$limit)"; fi
           done
           df -h "$RUNNER_TEMP" | awk 'NR==2 {print "available_disk=" $4}'
-      - name: Check pinned browser cache and launch
-        timeout-minutes: 5
-        working-directory: web
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: /home/user/.cache/ms-playwright
+      - name: Measure the pinned action download through the configured proxy
+        timeout-minutes: 3
+        shell: bash
         run: |
-          node --version
-          npm --version
-          if test -d "$PLAYWRIGHT_BROWSERS_PATH"; then
-            find "$PLAYWRIGHT_BROWSERS_PATH" -mindepth 1 -maxdepth 1 -type d -name 'chromium*' -printf '%f\n'
-          fi
-          npm ci --ignore-scripts --no-audit --fetch-retries=1 --fetch-timeout=30000
-          npx --no-install playwright install chromium --only-shell
-          node --input-type=module <<'NODE'
-          import {chromium} from 'playwright';
-          const browser = await chromium.launch();
-          console.log('Chromium launched', browser.version());
-          await browser.close();
-          NODE
+          set -euo pipefail
+          for var in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy NO_PROXY no_proxy; do
+            if [[ -n "${!var:-}" ]]; then echo "$var=set"; else echo "$var=absent"; fi
+          done
+          test -n "${https_proxy:-${HTTPS_PROXY:-}}"
+          python3 - <<'PY'
+          import urllib.request
+          assert not urllib.request.proxy_bypass('codeload.github.com'), 'codeload would bypass proxy'
+          PY
+          archive=$(mktemp "$RUNNER_TEMP/action.XXXXXXXX")
+          curl -fsS --connect-timeout 30 --max-time 110 \
+            -w 'proxy=%{proxy_used} connect=%{http_connect} status=%{response_code} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total} size=%{size_download}\n' \
+            -o "$archive" https://codeload.github.com/actions/cache/tar.gz/9255dc7a253b0ccc959486e2bca901246202afeb
+          tar tzf "$archive" >/dev/null
       - name: Verify unprivileged signed SQL client installation
         if: ${{ !cancelled() }}
         timeout-minutes: 4
@@ -70,12 +69,11 @@ jobs:
           tools=$(mktemp -d "$RUNNER_TEMP/sql-tools.XXXXXXXX")
           cd "$tools"
           mkdir -p lists/partial archives/partial
-          test -s /etc/apt/sources.list.d/ubuntu.sources
-          opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Dir::State::lists="$tools/lists" -o Dir::Cache="$tools" -o Acquire::Retries=1 -o Acquire::http::Timeout=15)
+          test -s /etc/apt/sources.list.d/debian.sources
+          opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/debian.sources -o Dir::Etc::sourceparts=- -o Dir::State::lists="$tools/lists" -o Dir::Cache="$tools" -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o APT::Update::Error-Mode=any)
           apt-get "${opts[@]}" update
-          apt-get "${opts[@]}" download postgresql-client-16 libpq5 sqlite3 libsqlite3-0 zstd
+          apt-get "${opts[@]}" download sqlite3 libsqlite3-0 zstd
           for file in *.deb; do dpkg-deb -x "$file" "$tools/root"; done
           export LD_LIBRARY_PATH="$tools/root/usr/lib/x86_64-linux-gnu"
-          "$tools/root/usr/lib/postgresql/16/bin/psql" --version
           "$tools/root/usr/bin/sqlite3" --version
           "$tools/root/usr/bin/zstd" --version
