@@ -348,6 +348,7 @@ async fn credited_long_response_preserves_opportunistic_spill_above_source_capac
         .iter()
         .map(|segment| match &*segment.lock().unwrap() {
             Segment::Ram(bytes) => bytes.len(),
+            Segment::Packed(frame) => frame.bytes.len(),
             Segment::Object(_) => 0,
         })
         .sum();
@@ -526,6 +527,7 @@ async fn credited_mixed_grains_replace_bytes_without_releasing_external_clones()
             .iter()
             .map(|segment| match &*segment.lock().unwrap() {
                 Segment::Ram(bytes) => bytes.len(),
+                Segment::Packed(frame) => frame.bytes.len(),
                 Segment::Object(_) => 0,
             })
             .sum();

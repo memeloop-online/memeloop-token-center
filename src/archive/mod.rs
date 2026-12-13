@@ -27,7 +27,7 @@ pub(crate) use backend::set_backend_defaults_for_test;
 pub mod cache_command;
 mod carrier_ownership;
 mod cas;
-mod compressed;
+pub(crate) mod compressed;
 mod conversation;
 mod conversation_stream;
 mod download;

@@ -1,3 +1,4 @@
+mod acknowledgement;
 mod activation;
 mod bootstrap;
 #[path = "../request_history/delivery_pool.rs"]
@@ -1122,52 +1123,8 @@ impl Database {
     ) -> Result<usize, HistoryError> {
         let mut transaction = self.pool.begin().await?;
         let mut acknowledged = Vec::new();
-        const ACK: &str = "DELETE FROM request_history_export WHERE revision = $1 AND source = $2 AND request_id = $3 AND snapshot = $4";
         for snapshot in snapshots {
-            let frozen = serde_json::to_string(snapshot)?;
-            // During rollout the old source journal may still contain this
-            // identity. Freeze it only when the immutable delivery proves the
-            // same complete tenant/key/revision and exact delivery bytes.
-            sqlx::query("UPDATE request_history_export SET snapshot=COALESCE(snapshot,$1) WHERE revision=$2 AND source=$3 AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND EXISTS (SELECT 1 FROM request_history_immutable_outbox i WHERE i.revision=$2 AND i.source=$3 AND i.request_id=$4 AND i.tenant_id=$5 AND i.key_id=$6 AND i.delivery_snapshot=$1)")
-                .bind(&frozen).bind(snapshot.revision).bind(&snapshot.identity.source).bind(snapshot.identity.request_id.to_string()).bind(snapshot.identity.tenant_id.to_string()).bind(snapshot.identity.key_id.to_string())
-                .execute(&mut *transaction).await?;
-            let immutable_deleted = sqlx::query("DELETE FROM request_history_immutable_outbox WHERE revision=$1 AND source=$2 AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND delivery_snapshot=$6")
-                .bind(snapshot.revision).bind(&snapshot.identity.source).bind(snapshot.identity.request_id.to_string()).bind(snapshot.identity.tenant_id.to_string()).bind(snapshot.identity.key_id.to_string()).bind(&frozen)
-                .execute(&mut *transaction).await?;
-            let deleted = sqlx::query(ACK)
-                .bind(snapshot.revision)
-                .bind(&snapshot.identity.source)
-                .bind(snapshot.identity.request_id.to_string())
-                .bind(serde_json::to_string(snapshot)?)
-                .execute(&mut *transaction)
-                .await?;
-            let mut did_ack = immutable_deleted.rows_affected() != 0;
-            if deleted.rows_affected() != 0 {
-                acknowledged.push(snapshot.clone());
-                continue;
-            }
-            // Older frozen JSON may omit a newly defaulted read-model field.
-            // Compare decoded content, then still ACK the exact stored bytes.
-            // The final DELETE rechecks revision if a correction races us.
-            let frozen=sqlx::query_scalar::<_,Option<String>>("SELECT snapshot FROM request_history_export WHERE revision=$1 AND source=$2 AND request_id=$3")
-                .bind(snapshot.revision).bind(&snapshot.identity.source).bind(snapshot.identity.request_id.to_string())
-                .fetch_optional(&mut *transaction).await?.flatten();
-            if let Some(frozen) = frozen {
-                let decoded: HistorySnapshot = serde_json::from_str(&frozen)?;
-                if crate::request_history::canonical_hash(&decoded)?
-                    == crate::request_history::canonical_hash(snapshot)?
-                {
-                    let compatible_deleted = sqlx::query(ACK)
-                        .bind(snapshot.revision)
-                        .bind(&snapshot.identity.source)
-                        .bind(snapshot.identity.request_id.to_string())
-                        .bind(frozen)
-                        .execute(&mut *transaction)
-                        .await?;
-                    did_ack |= compatible_deleted.rows_affected() != 0;
-                }
-            }
-            if did_ack {
+            if acknowledgement::remove_delivery(&mut transaction, snapshot).await? {
                 acknowledged.push(snapshot.clone());
             }
         }

@@ -222,6 +222,49 @@
             "method": { "const": "post" },
             "decision": { "const": "forward" },
             "path": { "const": "host" },
+            "request_rules": {
+              "oneOf": [
+                {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["operation", "fields"],
+                  "properties": {
+                    "operation": { "const": "omit_response_options" },
+                    "fields": { "type": "array", "minItems": 1, "uniqueItems": true,
+                      "items": { "enum": ["temperature", "top_p", "truncation", "context_management", "generate", "prompt_cache_retention", "prompt_cache_options", "stream_options"] }
+                    }
+                  }
+                },
+                {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["operation", "infer_unique_tool_id", "reuse_previous_reasoning", "model_aliases"],
+                  "properties": {
+                    "operation": { "const": "repair_chat_history" },
+                    "infer_unique_tool_id": { "type": "boolean" },
+                    "reuse_previous_reasoning": { "type": "boolean" },
+                    "model_aliases": {
+                      "type": "object", "minProperties": 1, "additionalProperties": false,
+                      "properties": {
+                        "k2.7-code": { "const": "kimi-for-coding" },
+                        "for-coding": { "const": "kimi-for-coding" },
+                        "k2.7-code-highspeed": { "const": "kimi-for-coding-highspeed" },
+                        "for-coding-highspeed": { "const": "kimi-for-coding-highspeed" }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "websocket": {
+              "description": "Explicit Responses WebSocket permission for a bound Codex account. POST permission alone never authorizes an upgrade.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["protocol", "beta", "continuation_missing_code"],
+              "properties": {
+                "protocol": { "const": "responses-v2" },
+                "beta": { "type": "string", "pattern": "^responses_websockets=[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+                "continuation_missing_code": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" }
+              }
+            },
             "concurrency_refusal": {
               "description": "Match two literal strings from a complete native provider HTTP 403 error. The host owns response admission and any retry decision.",
               "type": "object",

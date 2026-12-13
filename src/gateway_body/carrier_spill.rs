@@ -124,6 +124,14 @@ impl ResponseGroups {
         &mut self,
         source: &BodyCarrier,
     ) -> Result<Option<PreparedSpill>, AppError> {
+        while self.next < source.segments.len()
+            && matches!(
+                &*source.segments[self.next].lock().unwrap(),
+                Segment::Packed(_)
+            )
+        {
+            self.next += 1;
+        }
         if self.next == source.segments.len() {
             return Ok(None);
         }
@@ -139,7 +147,19 @@ impl ResponseGroups {
         };
         let attempt = source.prepare_at(self.next, None, true, owner.clone())?;
         if let Some(group) = &attempt {
-            self.next += 1 + group.following.len();
+            // Packed blocks remain in their own positions. Nonadjacent raw
+            // fragments can share one PUT but must never collapse across them.
+            let last = group.following.last().map_or(&group.slot, |(slot, _)| slot);
+            let consumed = 1 + source.segments[self.next..]
+                .iter()
+                .position(|slot| Arc::ptr_eq(last, slot))
+                .expect("prepared slots belong to capture");
+            if consumed != 1 + group.following.len() {
+                group
+                    .preserve_layout
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            self.next += consumed;
             self.queued_bytes -= group.bytes.len()
                 + group
                     .following

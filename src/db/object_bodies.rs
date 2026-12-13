@@ -667,14 +667,16 @@ impl Database {
         else {
             return Ok(false);
         };
-        if !staging.validates_owner(exact.request_id)?
-            || !archive
-                .verified_legacy_source(&exact.old_locator, &exact.request)
-                .await?
-        {
+        if !staging.validates_owner(exact.request_id)? {
             return Ok(false);
         }
-        if !self.exact_request_archive_root_is_readable(exact).await? {
+        // Both streams verify against the reviewed copy. Finish both in this
+        // task and preserve the legacy source's mismatch/error precedence.
+        let (source_verified, root_readable) = tokio::join!(
+            archive.verified_legacy_source(&exact.old_locator, &exact.request),
+            self.exact_request_archive_root_is_readable(exact),
+        );
+        if !source_verified? || !root_readable? {
             return Ok(false);
         }
 

@@ -10,6 +10,7 @@ pub(in crate::api) use super::kimi_transport::responses::{
     Context, ResponsesViaChatDialect, Stream, buffered,
 };
 
+#[cfg(test)]
 pub(in crate::api) fn prepare_with_dialect(
     model: &str,
     request: &mut Value,
@@ -22,7 +23,7 @@ pub(in crate::api) fn prepare_with_dialect(
     translate_compaction: bool,
 ) -> Result<Context, AppError> {
     let (converted, context) =
-        prepare_owned_with_dialect(model, request.clone(), dialect, translate_compaction)?;
+        prepare_owned_with_dialect(model, request.clone(), dialect, translate_compaction, None)?;
     *request = converted;
     Ok(context)
 }
@@ -34,6 +35,7 @@ pub(in crate::api) fn prepare_owned_with_dialect(
     request: Value,
     dialect: ResponsesViaChatDialect,
     translate_compaction: bool,
+    rules: Option<&crate::plugin::provider_forward::RequestRules>,
 ) -> Result<(Value, Context), AppError> {
     let context = Context::with_dialect(&request, dialect);
     let producer_unavailable = context.is_compaction()
@@ -58,7 +60,7 @@ pub(in crate::api) fn prepare_owned_with_dialect(
         .ok_or_else(|| AppError::BadRequest("request body must be an object".into()))?;
     let model = match dialect {
         ResponsesViaChatDialect::OpenAiChatV1 => model.to_owned(),
-        ResponsesViaChatDialect::KimiV1 => super::kimi_transport::normalize_model(model),
+        ResponsesViaChatDialect::KimiV1 => super::kimi_transport::wire_model(model, rules)?,
     };
     object.insert("model".into(), Value::String(model));
     if object.get("stream").and_then(Value::as_bool) == Some(true) {

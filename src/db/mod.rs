@@ -342,6 +342,27 @@ pub(crate) enum DatabaseBackend {
     Sqlite,
 }
 
+/// Only completed reads may hand their checkout to an immediately following
+/// write. A skipped dispatch returns the idle socket normally; a cancelled
+/// read still drops the raw RequestConnection and detaches its socket.
+pub(crate) struct AdmissionConnection {
+    connection: Option<Box<request_connection::RequestConnection>>,
+    pool: std::sync::Arc<request_pool::PoolDiagnostics>,
+}
+
+impl Drop for AdmissionConnection {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            connection.finish();
+        }
+    }
+}
+
+enum AdmissionOwner {
+    Unowned,
+    Initialize(Option<AdmissionConnection>),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DatabaseSchemaStatus {
     pub(crate) required_version: i64,
@@ -865,11 +886,29 @@ impl Database {
         })
     }
 
-    pub(crate) async fn begin_write_transaction(
+    pub(crate) fn begin_write_transaction(
         &self,
+    ) -> impl std::future::Future<Output = Result<Transaction<'static, Any>, sqlx::Error>> {
+        self.begin_write_transaction_with(None)
+    }
+
+    fn completed_read(
+        &self,
+        connection: request_connection::RequestConnection,
+    ) -> AdmissionConnection {
+        AdmissionConnection {
+            connection: Some(Box::new(connection)),
+            pool: self.pool.diagnostics().clone(),
+        }
+    }
+
+    async fn begin_write_transaction_with(
+        &self,
+        checkout: Option<AdmissionConnection>,
     ) -> Result<Transaction<'static, Any>, sqlx::Error> {
         let started = tokio::time::Instant::now();
         if let Some(deadline) = self.gateway_archive_retry_deadline() {
+            drop(checkout);
             return Box::pin(self.begin_gateway_archive_transaction(deadline))
                 .await
                 .inspect_err(|error| {
@@ -885,7 +924,16 @@ impl Database {
         // Keep SQLx's acquisition state out of every enclosing write future.
         // Gateway completion awaits several layers of these futures on the
         // request task; retaining acquisition inline compounds stack pressure.
-        let connection = Box::pin(self.acquire_request_connection("write_transaction")).await?;
+        let connection = match checkout.and_then(|mut idle| {
+            if std::sync::Arc::ptr_eq(&idle.pool, self.pool.diagnostics()) {
+                idle.connection.take()
+            } else {
+                None
+            }
+        }) {
+            Some(connection) => *connection,
+            None => Box::pin(self.acquire_request_connection("write_transaction")).await?,
+        };
         let statement = match self.backend {
             DatabaseBackend::PostgreSql => "BEGIN",
             DatabaseBackend::Sqlite => "BEGIN IMMEDIATE",

@@ -83,9 +83,10 @@ pub(super) fn candidate_shape(
             .iter()
             .filter(|candidate| candidate.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER)
         {
-            let model = Value::String(crate::api::kimi_transport::normalize_model(
+            let model = Value::String(crate::api::kimi_transport::wire_model(
                 &candidate.upstream_model,
-            ));
+                None,
+            )?);
             let model_shape = crate::gateway_body::memory::json_encoded_shape(&model)?;
             let bytes = base
                 .0
@@ -125,12 +126,24 @@ pub(super) fn candidate_shape(
     result
 }
 
-pub(super) fn prepare_forwarded_request(
+#[cfg(test)]
+fn prepare_forwarded_request(
+    route: &ResolvedUpstream,
+    protocol: Protocol,
+    request: &Value,
+    bridge_multi_agent: bool,
+    dialect: Option<crate::provider::ResponsesViaChatDialect>,
+) -> Result<(Value, Option<responses_via_chat::Context>), AppError> {
+    prepare_with_rules(route, protocol, request, bridge_multi_agent, dialect, None)
+}
+
+pub(super) fn prepare_with_rules(
     route: &ResolvedUpstream,
     protocol: Protocol,
     request: &Value,
     bridge_multi_agent: bool,
     responses_via_chat_dialect: Option<crate::provider::ResponsesViaChatDialect>,
+    rules: Option<&crate::plugin::provider_forward::RequestRules>,
 ) -> Result<(Value, Option<responses_via_chat::Context>), AppError> {
     let mut forwarded = request.clone();
     crate::api::request_normalization::normalize_codex_multi_agent_v2(
@@ -161,11 +174,17 @@ pub(super) fn prepare_forwarded_request(
             forwarded,
             dialect,
             translate_compaction,
+            rules,
         )?;
-        crate::api::kimi_transport::repair_responses_messages(dialect, &mut forwarded);
+        crate::api::kimi_transport::repair_responses_messages(dialect, &mut forwarded, rules);
         return Ok((forwarded, Some(context)));
     }
-    crate::api::kimi_transport::prepare(protocol, &route.upstream_model, &mut forwarded)?;
+    crate::api::kimi_transport::prepare_with_rules(
+        protocol,
+        &route.upstream_model,
+        &mut forwarded,
+        rules,
+    )?;
     Ok((forwarded, None))
 }
 

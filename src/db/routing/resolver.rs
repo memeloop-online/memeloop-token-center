@@ -18,13 +18,7 @@ struct SnapshotPolicy {
 }
 
 impl Database {
-    /// Reloads one coherent account/config/credential snapshot immediately
-    /// before an outbound attempt. The expected revision and generation bind
-    /// this read to the tuple used during request preparation.
-    ///
-    /// `None` is a normal readiness transition (rotation, reconfiguration,
-    /// inactive, revoked, or expired); malformed encrypted/configured material
-    /// remains an explicit error and must not be hidden by failover.
+    #[cfg(test)]
     pub(crate) async fn reload_prepared_upstream_snapshot(
         &self,
         upstream_account_id: Uuid,
@@ -32,6 +26,33 @@ impl Database {
         expected_credential_generation: i64,
         key_material: &[u8],
     ) -> Result<Option<UpstreamTransportSnapshot>, AppError> {
+        Ok(self
+            .reload_dispatch_snapshot(
+                upstream_account_id,
+                expected_transport_revision,
+                expected_credential_generation,
+                key_material,
+            )
+            .await?
+            .map(|(snapshot, _)| snapshot))
+    }
+
+    /// Reloads one coherent account/config/credential snapshot immediately
+    /// before an outbound attempt. The expected revision and generation bind
+    /// this read to the tuple used during request preparation.
+    ///
+    /// `None` is a normal readiness transition (rotation, reconfiguration,
+    /// inactive, revoked, or expired); malformed encrypted/configured material
+    /// remains an explicit error and must not be hidden by failover.
+    pub(crate) async fn reload_dispatch_snapshot(
+        &self,
+        upstream_account_id: Uuid,
+        expected_transport_revision: i64,
+        expected_credential_generation: i64,
+        key_material: &[u8],
+    ) -> Result<Option<(UpstreamTransportSnapshot, crate::db::AdmissionConnection)>, AppError> {
+        let mut connection = Box::pin(self.acquire_request_connection("executor_acquire")).await?;
+        connection.query_phase(false);
         let now = unix_millis();
         let row = sqlx::query(
             "SELECT account.updated_at AS transport_revision,
@@ -51,8 +72,9 @@ impl Database {
         .bind(expected_transport_revision)
         .bind(expected_credential_generation)
         .bind(now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *connection)
         .await?;
+        let checkout = self.completed_read(connection);
         let Some(row) = row else {
             return Ok(None);
         };
@@ -70,14 +92,17 @@ impl Database {
             return Ok(None);
         }
         credential.validate(now)?;
-        Ok(Some(UpstreamTransportSnapshot {
-            transport_revision: row.try_get("transport_revision")?,
-            credential_generation: row.try_get("credential_generation")?,
-            driver: row.try_get("driver")?,
-            base_url,
-            config,
-            credential,
-        }))
+        Ok(Some((
+            UpstreamTransportSnapshot {
+                transport_revision: row.try_get("transport_revision")?,
+                credential_generation: row.try_get("credential_generation")?,
+                driver: row.try_get("driver")?,
+                base_url,
+                config,
+                credential,
+            },
+            checkout,
+        )))
     }
 
     pub async fn reload_persisted_generation_upstream(

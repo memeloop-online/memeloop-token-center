@@ -1380,6 +1380,14 @@ async fn resilient_route_fixture(
     label: &str,
     upstreams: &[(String, i64)],
 ) -> ResilientRouteFixture {
+    resilient_route_fixture_with_models(label, upstreams, |index| format!("upstream-{index}")).await
+}
+
+async fn resilient_route_fixture_with_models(
+    label: &str,
+    upstreams: &[(String, i64)],
+    model_for: fn(usize) -> String,
+) -> ResilientRouteFixture {
     let directory = tempfile::tempdir().unwrap();
     let database_url = crate::db::Database::sqlite_database_url(&format!(
         "sqlite://{}?mode=rwc",
@@ -1397,6 +1405,7 @@ async fn resilient_route_fixture(
     let mut routes = Vec::new();
     let mut accounts = Vec::new();
     for (index, (upstream_uri, priority)) in upstreams.iter().enumerate() {
+        let upstream_model = model_for(index);
         let account = state
             .db
             .create_upstream_account(
@@ -1423,7 +1432,7 @@ async fn resilient_route_fixture(
                 tenant_external_id: tenant.clone(),
                 public_model: model.clone(),
                 upstream_account_id: account.id,
-                upstream_model: format!("upstream-{index}"),
+                upstream_model: upstream_model.clone(),
                 protocol: "openai".to_owned(),
                 priority: *priority,
             })
@@ -1433,12 +1442,7 @@ async fn resilient_route_fixture(
         routes.push(route.id);
         state
             .db
-            .upsert_model_price(
-                &format!("upstream-{index}"),
-                "USD",
-                Decimal::ONE,
-                Decimal::ONE,
-            )
+            .upsert_model_price(&upstream_model, "USD", Decimal::ONE, Decimal::ONE)
             .await
             .unwrap();
     }

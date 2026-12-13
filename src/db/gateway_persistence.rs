@@ -198,6 +198,7 @@ impl Database {
         source: &Arc<crate::gateway_body::request_spool::RequestSpool>,
         upstream_model: Option<&str>,
         output_token_limit: Option<i64>,
+        checkout: Option<super::AdmissionConnection>,
     ) -> Result<StartedProxyRequest, AppError> {
         let request_id = input.request_id;
         let tenant_id = input.key.tenant_id;
@@ -208,7 +209,12 @@ impl Database {
             return Err(AppError::internal("gateway_request_source_identity"));
         }
         let started = self
-            .start_proxy_forwarding_admission(input, upstream_model, output_token_limit, true)
+            .start_proxy_forwarding_admission(
+                input,
+                upstream_model,
+                output_token_limit,
+                super::AdmissionOwner::Initialize(checkout),
+            )
             .await?;
         self.gateway_persistence
             .accepted

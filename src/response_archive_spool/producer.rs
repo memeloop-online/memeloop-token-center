@@ -560,7 +560,7 @@ impl CarrierCaptureInput {
         capacity: usize,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, CaptureOfferError> {
         let charged = capacity
-            .checked_add(256)
+            .checked_add(crate::gateway_body::memory::ProxyMemoryBudget::ARCHIVE_SOURCE_QUANTUM)
             .ok_or(CaptureOfferError::Capacity {
                 requested_bytes: capacity,
             })?;
