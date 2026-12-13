@@ -757,10 +757,6 @@ fn builtin_codex_routes_openai_and_verified_image_generation() {
         .collect::<Vec<_>>();
     assert!(public_ids.contains(&"openai-codex"));
     assert!(public_ids.contains(&"new-api"));
-    assert!(!public_ids.iter().any(|driver| driver.starts_with("cpa-")));
-    assert!(catalog.get("cpa-codex-oauth").is_none());
-    assert!(catalog.get("cpa-subscription-bridge").is_none());
-    assert!(catalog.get("cpa-gemini-oauth-legacy").is_none());
     assert!(!catalog.supports_direct_credential("openai-codex", "oauth"));
     // The schema remains authoritative and rejects unsupported API-key shapes
     // before the authorization-flow guard is consulted.

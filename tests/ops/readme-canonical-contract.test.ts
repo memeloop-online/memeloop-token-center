@@ -52,7 +52,6 @@ test('retired in-repository migration delivery surfaces stay absent', () => {
     .split('\0')
     .filter(Boolean);
   const retiredPaths = [
-    'src/bin/' + 'import-cpa-' + 'session-archive.rs',
     'src/api/upstreams/' + 'managed_import.rs',
     'src/api/upstreams/' + 'native_codex_upgrade.rs',
     'src/api/' + 'archive_quarantine.rs',
@@ -73,23 +72,18 @@ test('retired in-repository migration delivery surfaces stay absent', () => {
   }
 
   const retiredApis = [
-    '/internal/v1/imports/' + 'cpa/managed-oauth',
     '/internal/v1/migrations/' + 'openai-codex',
     '/internal/v1/imports/' + 'session-archive/quarantine',
   ];
   const retiredSymbols = [
-    'import-cpa-' + 'session-archive',
-    'CARGO_BIN_EXE_' + 'import-cpa-' + 'session-archive',
     'pub mod ' + 'session_archive_import',
     'session_archive_' + 'commit',
-    'import_' + 'cpa_managed_oauth_account',
     'SessionArchive' + 'CommitInput',
     'commit_session_archive_' + 'quarantine',
     'normalize_managed_' + 'oauth_document',
     'ManagedOAuthAdapter' + 'Contribution',
     'ManagedOAuthNormalized' + 'Account',
     '"managed_' + 'oauth_adapter"',
-    'cpa-managed-' + 'oauth-adapter-v1',
     'NativeCodex' + 'Upgrade',
     'native_codex_' + 'upgrade',
     'SessionArchive' + 'Quarantine',

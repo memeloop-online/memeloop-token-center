@@ -130,9 +130,10 @@ async fn refresh_oauth_batch(
 ) -> Result<(), AppError> {
     tracing::info!(stage = "oauth_scan_start", "OAuth renewal phase");
     let refresh_before = crate::db::unix_millis().saturating_add(OAUTH_REFRESH_AHEAD_MILLIS);
+    let pinned = state.clone().pin_application_plugins().await?;
     let accounts = state
         .routing_persistence_db
-        .list_managed_oauth_refresh_candidates(refresh_before, 20)
+        .oauth_refresh_candidates_for_catalog(refresh_before, 20, &pinned.providers)
         .await?;
     tracing::info!(
         stage = "oauth_scan_complete",

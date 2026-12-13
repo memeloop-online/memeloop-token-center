@@ -1095,6 +1095,17 @@ impl ProviderCatalog {
         &self.types
     }
 
+    pub(crate) fn stored_driver_ids(&self) -> impl Iterator<Item = &str> {
+        self.list()
+            .iter()
+            .map(|provider| provider.id.as_str())
+            .chain(
+                ["cbcnx", "openai-compatible", ONE_API_PROVIDER_ALIAS]
+                    .into_iter()
+                    .filter(|alias| self.is_public(alias)),
+            )
+    }
+
     /// Public provider types are the only drivers accepted for new accounts,
     /// OAuth sessions, and proxy routing.
     pub fn is_public(&self, driver: &str) -> bool {

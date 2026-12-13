@@ -84,10 +84,9 @@ documents in bounded chunks without collecting whole conversations.
 
 ## Migration tool ABI and ownership
 
-CPA and operational migration orchestration belongs exclusively to
-`memeloop-online/memeloop-token-center-migration-tools`. Product code owns the
-format, `ArchiveStore` methods and validation invariants. Do not add a CPA
-CLI, external source adapter or production cleanup script to this repository.
+Product code owns the format, `ArchiveStore` methods and validation invariants.
+Migration orchestration, source adapters and cleanup scripts belong in the
+separate migration tooling repository.
 The following is a proposed checkpoint ABI for coordination, not a new
 implemented command or an owner-acknowledged operational procedure:
 

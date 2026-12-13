@@ -30,7 +30,7 @@ async fn exercise_imported_account_without_usage_state(database_url: &str, label
     )
     .bind(principal_id.to_string())
     .bind(tenant_id.to_string())
-    .bind("cpamp-import")
+    .bind("ledger-import")
     .bind(now)
     .execute(&pool)
     .await
@@ -58,7 +58,7 @@ async fn exercise_imported_account_without_usage_state(database_url: &str, label
     for _ in 0..2 {
         assert_eq!(
             database
-                .grant(account_id, Decimal::from(3), "cpamp-import", &grant_key)
+                .grant(account_id, Decimal::from(3), "ledger-import", &grant_key)
                 .await
                 .expect("grant imported account"),
             "3"
@@ -87,7 +87,7 @@ async fn exercise_imported_account_without_usage_state(database_url: &str, label
                 .reverse_grant(
                     account_id,
                     &grant_key,
-                    "cpamp-import-reversal",
+                    "ledger-import-reversal",
                     &reversal_key,
                 )
                 .await
