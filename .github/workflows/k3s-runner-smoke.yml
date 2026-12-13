@@ -39,3 +39,35 @@ jobs:
             if [[ -r /sys/fs/cgroup/$limit ]]; then echo "$limit=$(cat /sys/fs/cgroup/$limit)"; fi
           done
           df -h "$RUNNER_TEMP" | awk 'NR==2 {print "available_disk=" $4}'
+      - name: Check pinned browser cache and launch
+        timeout-minutes: 5
+        working-directory: web
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: /home/user/.cache/ms-playwright
+        run: |
+          node --version
+          npm --version
+          if test -d "$PLAYWRIGHT_BROWSERS_PATH"; then
+            find "$PLAYWRIGHT_BROWSERS_PATH" -mindepth 1 -maxdepth 1 -type d -name 'chromium*' -printf '%f\n'
+          fi
+          npm ci --ignore-scripts --no-audit --fetch-retries=1 --fetch-timeout=30000
+          npx --no-install playwright install chromium --only-shell
+          node --input-type=module <<'NODE'
+          import {chromium} from 'playwright';
+          const browser = await chromium.launch();
+          console.log('Chromium launched', browser.version());
+          await browser.close();
+          NODE
+      - name: Verify repository scan in the isolated environment
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: 1
+          format: table
+          skip-dirs: target,web/node_modules
