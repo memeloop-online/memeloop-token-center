@@ -1,6 +1,6 @@
 # Documentation experience acceptance
 
-This is an operator handoff for the published VitePress site. It is excluded from the public site. Record the deployed revision, site URL, browser/version, viewport, date, and outcome for each check; do not call a check passed from a source read alone. Use synthetic data and redact credentials, personal information, account identifiers and request bodies before retaining screenshots.
+This is an operator handoff for the published Docusaurus site. It is excluded from the public site. Record the deployed revision, site URL, browser/version, viewport, date, and outcome for each check; do not call a check passed from a source read alone. Use synthetic data and redact credentials, personal information, account identifiers and request bodies before retaining screenshots.
 
 1. Open the site root with Chinese and English browser preferences in a fresh storage context. Confirm the matching home page, then explicitly switch languages and reload the root. Confirm the selected language persists. Repeat with storage disabled: navigation should remain usable. Check both the deployed base path and direct links to nested pages.
 2. On desktop and a narrow viewport, switch light/dark appearance, navigate with keyboard, open and close the menu, search for a guide in each language, and follow previous/next and home links. Confirm readable contrast, visible focus, no clipped controls, and working links. Record any missing equivalent translation rather than assuming all pages have one.

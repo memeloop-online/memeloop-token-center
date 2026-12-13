@@ -1,3 +1,7 @@
+---
+slug: /plugins/
+---
+
 # 插件概述
 
 MTC 插件是版本化的 WebAssembly 组件（Component Model），用于在明确边界内扩展路由、供应商适配、OAuth 流程和请求策略。每个插件包包含 `plugin.json` 清单、可选的 `.wasm` 组件、README 与图标。

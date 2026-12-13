@@ -1,35 +1,23 @@
 ---
-layout: home
-title: 统一模型入口
-titleTemplate: false
-hero:
-  name: Memeloop Token Center
-  text: 团队多模型 AI 网关
-  tagline: 集中连接上游账号、编排模型路由、签发客户端凭据，在同一工作台掌握请求、用量与费用。
-  actions:
-    - theme: brand
-      text: 开始使用
-      link: /zh/guide/getting-started
-    - theme: alt
-      text: 开发插件
-      link: /zh/plugins/
-features:
-  - title: 汇聚上游服务
-    details: 集中接入 OAuth 与 API Key 账号，用可复用的路由组组织模型。
-    link: /zh/guide/routing
-  - title: 跟踪每次请求
-    details: 在同一时间线对照模型、凭据、词元用量、本地结算与响应表现。
-    link: /zh/guide/requests
-  - title: 扩展网关能力
-    details: 通过版本化 Wasm 插件添加路由策略、OAuth 适配、协议支持与管理视图。
-    link: /zh/plugins/
+slug: /
+sidebar_label: 文档首页
 ---
+
+# 团队多模型 AI 网关
+
+Memeloop Token Center 集中连接上游账号、编排模型路由、签发客户端凭据，在同一工作台展示请求、用量与费用。
+
+[快速上手](./guide/getting-started.mdx) · [API 参考](./api/index.md) · [后端开户与每周额度](./guide/weekly-provisioning.md) · [开发插件](./plugins/development.md)
 
 ## 探索产品界面
 
 三个真实产品视图，呈现模型接入、请求和用量之间的使用动线。
 
-<ProductGallery locale="zh" />
+[![运行总览：请求趋势、用量、费用与主要上游额度](/images/overview.png)](./guide/upstreams.md)
+
+[![实时请求：模型、凭据、词元、费用与响应表现](/images/requests.png)](./guide/requests.md)
+
+[![上游服务：账号连接、模型目录与路由关系](/images/providers.png)](./guide/routing.md)
 
 ## 从你的工作入口开始
 
