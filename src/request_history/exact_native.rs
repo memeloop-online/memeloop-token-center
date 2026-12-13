@@ -6,7 +6,7 @@ use sqlx::Row;
 use super::{ClickHouse, ExactHistoryExport, HistoryError, HistoryIdentity, HistorySnapshot};
 use crate::db::Database;
 
-pub(super) fn parse_page(
+pub(crate) fn parse_page(
     input: impl std::io::Read,
     page_size: i64,
 ) -> Result<Vec<ExactHistoryExport>, HistoryError> {
@@ -26,7 +26,7 @@ pub(super) fn parse_page(
     Ok(scopes)
 }
 
-pub(super) async fn deliver_page(
+pub(crate) async fn deliver_page(
     database: &Database,
     writer: &ClickHouse,
     reader: &ClickHouse,
