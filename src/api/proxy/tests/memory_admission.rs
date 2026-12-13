@@ -145,17 +145,17 @@ async fn source_backed_conversation_releases_all_raw_request_permits() {
     routing.request_body = ConversationBody::RoutingOnly {
         source_backed: true,
     };
-    let memory = transition_budget.reservation();
-    assert!(memory.try_reserve_json(br#"{"input":"routing-only"}"#));
-    routing.release_working_copies(&memory);
+    let routing_memory = transition_budget.reservation();
+    assert!(routing_memory.try_reserve_json(br#"{"input":"routing-only"}"#));
+    routing.release_working_copies(&routing_memory);
     assert_eq!(transition_budget.snapshot().0, 0);
     assert!(routing.is_source_backed());
     assert_eq!(routing.hints.session_id.as_deref(), Some("routing-only"));
     assert!(routing.projection().is_none());
-    assert!(memory.reserve_buffered_response(64 * 1024, tokio::time::Instant::now()));
+    assert!(routing_memory.reserve_buffered_response(64 * 1024, tokio::time::Instant::now()));
     assert!(transition_budget.snapshot().0 > 0);
     assert_eq!(transition_budget.snapshot().2, 0);
-    drop(memory);
+    drop(routing_memory);
     assert_eq!(transition_budget.snapshot().0, 0);
 
     let invalid = std::sync::Arc::new(
