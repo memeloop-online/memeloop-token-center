@@ -17,7 +17,7 @@ const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t
 test('only trusted checks use the isolated runner and cancellation skips evidence aggregation', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const selector = jobs.changes?.['runs-on'] ?? '';
-  const downstreamChecks = ['api-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'web', 'web-browser', 'web-e2e'];
+  const downstreamChecks = ['api-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'signed-release-http', 'web', 'web-browser', 'web-e2e'];
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
   for (const key of downstreamChecks) assert.equal(jobs[key]?.['runs-on'], jobs['api-contract']?.['runs-on']);
   const isolated = (environment: string, status: string) => runInNewContext(
@@ -33,7 +33,7 @@ test('only trusted checks use the isolated runner and cancellation skips evidenc
   assert.equal(downstream('true', 'other'), 'ubuntu-latest');
   assert.equal(downstream('false'), 'ubuntu-latest');
   assert.equal(downstream(), 'ubuntu-latest');
-  for (const key of ['migration-smoke', 'rust-suite']) {
+  for (const key of ['migration-smoke', 'rust-suite', 'signed-host-contracts']) {
     const job = jobs[key] as WorkflowJob & { services: { postgres: { image: string } } };
     assert.equal(job.steps?.find(step => step.uses === './.github/actions/local-postgres')?.if, "runner.environment == 'self-hosted'");
     for (const [value, trigger] of [['true', 'author'], ['true', 'other'], ['false', 'author']] as const) {
@@ -82,6 +82,24 @@ test('only trusted checks use the isolated runner and cancellation skips evidenc
       cancelled: () => true,
     }), false, `${step.name} must stop on cancellation`);
   }
+});
+
+test('both signed fixture lanes verify the installer and preserve one signature policy', () => {
+  const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  for (const key of ['signed-host-contracts', 'signed-release-http']) {
+    const job = jobs[key]!;
+    assert.match(job.env!.MTC_FIXTURE_INSTALLER!, /@sha256:[0-9a-f]{64}$/);
+    assert.match(job.env!.MTC_FIXTURE_INSTALLER_REVISION!, /^[0-9a-f]{40}$/);
+    const setup = job.steps!.findIndex(step => step.uses === './.github/actions/prepare-signed-host');
+    const install = job.steps!.findIndex(step => step.uses === './.github/actions/install-signed-host-fixture');
+    assert.ok(setup >= 0 && install > setup);
+  }
+  const prepare = read('.github/actions/prepare-signed-host/action.yml');
+  assert.match(prepare, /sha256sum --check --strict[\s\S]*crane config[\s\S]*org\.opencontainers\.image\.revision[\s\S]*crane export[\s\S]*--mtc-cosign-runtime-check/);
+  const install = read('.github/actions/install-signed-host-fixture/action.yml');
+  assert.equal(occurrences(install, '--cosign-certificate-identity'), 1);
+  assert.equal(occurrences(install, '--cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com'), 1);
+  assert.equal(occurrences(install, '--allowed-source "$FIXTURE_SOURCE"'), 1);
 });
 
 test('real object storage runs once and partitioned tests keep their full proxy coverage', () => {
