@@ -35,6 +35,9 @@ test('GitHub workflow policy rejects malicious fixtures', () => {
       switch (mode) {
         case 'top-permissions': payload.permissions.actions = 'write'; break;
         case 'publish-permissions': publish.permissions.packages = 'read'; break;
+        case 'notes-write': payload.jobs['publish-github-release'].permissions['pull-requests'] = 'write'; break;
+        case 'preview-write': payload.jobs.packaging.permissions.contents = 'write'; break;
+        case 'other-pr-read': payload.jobs.rust.permissions = { contents: 'read', 'pull-requests': 'read' }; break;
         case 'other-packages-write': payload.jobs.rust.permissions = { contents: 'read', packages: 'write' }; break;
         case 'other-write-all': payload.jobs.rust.permissions = 'write-all'; break;
         case 'other-actions-write': payload.jobs.rust.permissions = { actions: 'write' }; break;
@@ -60,6 +63,7 @@ test('GitHub workflow policy rejects malicious fixtures', () => {
     writeGood(); verify();
     for (const mode of [
       'top-permissions', 'publish-permissions', 'other-packages-write', 'other-write-all',
+      'notes-write', 'preview-write', 'other-pr-read',
       'other-actions-write', 'other-extra-scope', 'rustsec-folded-ignore',
       'exporter-downgrade', 'push-shorthand-conflict',
       'verify-skipped-propagation', 'publish-dispatch-unprotected', 'publish-dispatch-any-ref',
