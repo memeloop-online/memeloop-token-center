@@ -6,7 +6,7 @@ import { parse } from 'yaml';
 import { contains, occurrences, read, repository, run } from './contract-helpers.ts';
 
 type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, unknown> };
-type WorkflowJob = { 'runs-on'?: string; outputs?: Record<string, string>; if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
+type WorkflowJob = { 'runs-on'?: string; env?: Record<string, string>; outputs?: Record<string, string>; if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
 type Workflow = {
   on?: Record<string, unknown>;
   concurrency?: { group?: string; 'cancel-in-progress'?: boolean | string };
@@ -14,11 +14,12 @@ type Workflow = {
 };
 const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
 
-test('only trusted lightweight checks use the isolated runner and cancellation skips evidence aggregation', () => {
+test('only trusted checks use the isolated runner and cancellation skips evidence aggregation', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const selector = jobs.changes?.['runs-on'] ?? '';
-  assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['api-contract', 'changes']);
-  assert.equal(jobs.web?.['runs-on'], 'ubuntu-latest');
+  const downstreamChecks = ['api-contract', 'migration-smoke', 'rust-suite', 'web'];
+  assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
+  for (const key of downstreamChecks) assert.equal(jobs[key]?.['runs-on'], jobs['api-contract']?.['runs-on']);
   const isolated = (environment: string, status: string) => runInNewContext(
     jobs.changes!.outputs!.isolated!.slice(3, -2), { job: { status }, runner: { environment } },
   );
@@ -32,6 +33,16 @@ test('only trusted lightweight checks use the isolated runner and cancellation s
   assert.equal(downstream('true', 'other'), 'ubuntu-latest');
   assert.equal(downstream('false'), 'ubuntu-latest');
   assert.equal(downstream(), 'ubuntu-latest');
+  for (const key of ['migration-smoke', 'rust-suite']) {
+    const job = jobs[key] as WorkflowJob & { services: { postgres: { image: string } } };
+    assert.equal(job.steps?.find(step => step.uses === './.github/actions/local-postgres')?.if, "runner.environment == 'self-hosted'");
+    for (const [value, trigger] of [['true', 'author'], ['true', 'other'], ['false', 'author']] as const) {
+      const image = runInNewContext(job.services.postgres.image.slice(3, -2), {
+        needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
+      });
+      assert.equal(image, downstream(value, trigger) === 'ubuntu-latest' ? 'postgres:16-alpine' : '');
+    }
+  }
   const repo = 'memeloop-online/memeloop-token-center';
   const runner = (event: string, ref: string, head = repo, user = 'User', repository = repo, sender = 'User', trigger = 'author') =>
     runInNewContext(selector.slice(3, -2), { github: {
@@ -57,12 +68,43 @@ test('only trusted lightweight checks use the isolated runner and cancellation s
   assert.equal(aggregate(false, true), true);
   assert.equal(aggregate(true, true), false);
   assert.equal(aggregate(false, false), false);
+  const browser = jobs['web-browser']!;
+  assert.equal(browser.env?.BROWSER_EVIDENCE_ARTIFACT, 'browser-shard-${{ matrix.shard }}-${{ github.sha }}');
+  const uploads = browser.steps!.filter(step => step.uses?.startsWith('actions/upload-artifact@'));
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0]?.with?.name, '${{ env.BROWSER_EVIDENCE_ARTIFACT }}');
+  assert.equal(uploads[0]?.with?.path, 'web/e2e-artifacts/');
+  assert.equal(uploads[0]?.with?.['retention-days'], 14);
+  assert.equal(uploads[0]?.if, '${{ !cancelled() }}');
   for (const step of jobs.web!.steps!) {
+    assert.equal(step.uses, undefined, 'Web gate must not download or re-upload shard evidence');
     assert.equal(runInNewContext(step.if!.slice(3, -2), {
-      cancelled: () => true, steps: { scratch: { outcome: 'success' }, collect: { outcome: 'success' } },
-      needs: { changes: { outputs: { browser_contracts: 'true' } } },
+      cancelled: () => true,
     }), false, `${step.name} must stop on cancellation`);
   }
+});
+
+test('real object storage runs once and partitioned tests keep their full proxy coverage', () => {
+  const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const suite = jobs['rust-suite']!;
+  const lanes = suite.strategy!.matrix!.include! as { name: string; args?: string }[];
+  assert.deepEqual(lanes.map(lane => lane.name), ['suite-1', 'suite-2', 'suite-3', 'suite-4', 'cucumber']);
+  for (const [index, lane] of lanes.slice(0, 4).entries()) {
+    assert.equal(lane.args, `--partition hash:${index + 1}/4 -E 'not (binary(=cucumber) or binary(=archive_s3))'`);
+  }
+  assert.equal(jobs['network-proxy-contracts'], undefined);
+  assert.equal(suite.env?.MTC_TEST_S3_ENDPOINT, undefined);
+  const storage = suite.steps!.filter(step => step.name?.startsWith('Start MinIO') || step.name?.startsWith('Start isolated RustFS'));
+  assert.equal(storage.length, 2);
+  for (const step of storage) {
+    assert.equal(step.if, "matrix.name == 'cucumber'");
+    assert.match(step.run!, /\/opt\/gha-fixtures\//);
+    assert.match(step.run!, /sha256sum --check --strict/);
+  }
+  const run = suite.steps!.find(step => step.name?.endsWith('of the locked test suite'))!.run!;
+  assert.match(run, /cargo test --locked --all-features --test archive_s3/);
+  assert.match(run, /cargo test --locked --all-features --test cucumber/);
+  assert.match(run, /cargo nextest run --locked --all-targets --all-features/);
 });
 
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {
