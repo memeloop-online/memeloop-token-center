@@ -46,7 +46,23 @@ When('管理员和下游用户验证凭据记忆与手动清空', async function
   await assertValue(clientCredentialInput(page), '');
   await assertNoCount(page.locator('.console-context'));
 
-  await this.open('/system-settings', { theme: 'dark', locale: 'zh-CN' });
+  // A hidden single-tenant picker is also absent before authentication. Prove
+  // the restored cookie can read both tenant resources before revoking it.
+  const settingsReads = ['/internal/v1/model-picker-options', '/internal/v1/filter-assistant/settings']
+    .map(path => page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return response.request().method() === 'GET' && url.origin === runtime.oidc?.origin
+        && url.pathname === path && url.searchParams.get('tenant_external_id') === tenant
+        && (path !== '/internal/v1/model-picker-options' || url.searchParams.get('selection_kind') === 'route');
+    }));
+  const [responses] = await Promise.all([
+    Promise.all(settingsReads),
+    this.open('/system-settings', { theme: 'dark', locale: 'zh-CN' }),
+  ]);
+  for (const response of responses) {
+    assert.equal(response.status(), 200);
+    assert.ifError(await response.finished());
+  }
   await assertNoCount(page.locator('form.operator-credential'));
   await assertOperatorTenantScope(page, tenant, 'hidden');
   const logout = page.waitForResponse(response => response.request().method() === 'POST'

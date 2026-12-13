@@ -787,15 +787,20 @@ async fn discover_models(
             None
         };
     let credential = selected_credential.as_ref().unwrap_or(credential);
-    // Native Cursor credentials never enter a compatibility/plugin catalog.
+    // Cursor's transport and public field projection stay in the host. Never
+    // enter the compatibility catalog for a native account.
     if account.driver == crate::cursor_native::DRIVER {
+        let binding = state
+            .providers
+            .bound_model_catalog(&account.driver, &account.config)
+            .map_err(|_| "model_catalog_plugin_unavailable")?;
         let body = crate::cursor_native::unary(
             state,
             credential,
             crate::cursor_native::Method::UsableModels,
         )
         .await?;
-        return crate::cursor_native::models::decode(&body).map(|models| ("cursor_native", models));
+        return cursor_catalog(&state.plugins, binding, &body, blocking).await;
     }
     if account.driver == crate::oauth::claude::PROVIDER_DRIVER {
         return discover_claude_models(state, account, credential).await;
@@ -804,13 +809,9 @@ async fn discover_models(
     let driver = account.driver.clone();
     let config = account.config.clone();
     let operation = move || plugins.list_provider_models(&driver, &config);
-    let plugin_result = match blocking {
-        Some(tasks) => tasks.run(operation).await.ok_or("upstream_unavailable")?,
-        None => tokio::task::spawn_blocking(operation)
-            .await
-            .map_err(|_| "upstream_unavailable")?,
-    }
-    .map_err(|_| "upstream_unavailable")?;
+    let plugin_result = run_catalog_operation(blocking, operation)
+        .await?
+        .map_err(|_| "upstream_unavailable")?;
     if let Some(value) = plugin_result {
         return parse_component_model_catalog(&value, require_complete)
             .map(|models| ("component", models));
@@ -1476,6 +1477,78 @@ fn require_complete_catalog(value: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+async fn run_catalog_operation<T: Send + 'static>(
+    blocking: Option<&crate::worker::BlockingTasks>,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, &'static str> {
+    match blocking {
+        Some(tasks) => tasks.run(operation).await.ok_or("upstream_unavailable"),
+        None => tokio::task::spawn_blocking(operation)
+            .await
+            .map_err(|_| "upstream_unavailable"),
+    }
+}
+
+async fn cursor_catalog(
+    plugins: &crate::plugin::PluginRuntime,
+    binding: Option<&str>,
+    body: &[u8],
+    blocking: Option<&crate::worker::BlockingTasks>,
+) -> Result<(&'static str, Vec<DiscoveredUpstreamModel>), &'static str> {
+    let ids = crate::cursor_native::models::project_public_ids(body)?;
+    if let Some(package) = binding {
+        let plugins = plugins.clone();
+        let package = package.to_owned();
+        let models = run_catalog_operation(blocking, move || {
+            let order =
+                plugins.decode_model_catalog(&package, crate::cursor_native::DRIVER, &ids)?;
+            collect_cursor_public_catalog(ids, order)
+        })
+        .await??;
+        return Ok(("component", models));
+    }
+    let models = ids
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(cursor_public_model)
+        .collect();
+    Ok(("cursor_native", models))
+}
+
+fn cursor_public_model(model_id: String) -> DiscoveredUpstreamModel {
+    DiscoveredUpstreamModel {
+        model_id,
+        protocol: "cursor_agent".into(),
+        context_window: None,
+        reservation_token_bound: None,
+        reservation_bound_source: None,
+    }
+}
+
+fn collect_cursor_public_catalog(
+    ids: Vec<String>,
+    order: Vec<u32>,
+) -> Result<Vec<DiscoveredUpstreamModel>, &'static str> {
+    let mut remaining: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut models = Vec::with_capacity(order.len());
+    for index in order {
+        let id = ids.get(index as usize).ok_or("invalid_response")?;
+        if models
+            .last()
+            .is_some_and(|last: &DiscoveredUpstreamModel| last.model_id.as_str() >= id.as_str())
+            || !remaining.remove(id.as_str())
+        {
+            return Err("invalid_response");
+        }
+        models.push(cursor_public_model(id.clone()));
+    }
+    if !remaining.is_empty() {
+        return Err("invalid_response");
+    }
+    Ok(models)
+}
+
 fn parse_component_model_catalog(
     value: &Value,
     require_complete: bool,
@@ -1607,6 +1680,111 @@ fn validate_model_id(id: &str) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    #[tokio::test]
+    #[ignore = "requires the external Cursor component built by the example repository"]
+    async fn cursor_catalog_external_component_projection() {
+        use crate::plugin::{
+            application::{ApplicationPlugins, PreinstalledInventory, PublishApplicationPlugin},
+            lifecycle::{PluginGrant, manifest_digest},
+        };
+        let path = std::env::var("MTC_CURSOR_READ_PACKAGE").expect("external component path");
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(crate::config::Config::for_test(format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("cursor-catalog.db").display()
+        )))
+        .await
+        .unwrap();
+        let root = directory.path().join("mtc-cursor-read");
+        std::fs::create_dir(&root).unwrap();
+        for name in ["plugin.json", "plugin.wasm"] {
+            std::fs::copy(std::path::Path::new(&path).join(name), root.join(name)).unwrap();
+        }
+        let digest = format!("sha256:{}", "a".repeat(64));
+        std::fs::write(
+            root.join(".mtc-oci-install.json"),
+            serde_json::to_vec(&json!({
+                "format_version":1, "source":"ghcr.io/example/mtc-cursor-read", "digest":digest,
+                "signature_policy":"cosign-public-key"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let plugins = crate::plugin::PluginRuntime::load(root.to_str(), state.db.clone()).unwrap();
+        let driver = crate::cursor_native::DRIVER;
+        let mut config = json!({"model_catalog_binding":{"package_id":"mtc-cursor-read","package_digest":digest}});
+        assert!(
+            state
+                .providers
+                .bound_model_catalog(driver, &config)
+                .is_err()
+        );
+        let manifest = plugins.manifests().pop().unwrap();
+        let grant = PluginGrant {
+            version: manifest.version.clone(),
+            capabilities: Vec::new(),
+            manifest_digest: manifest_digest(&manifest).unwrap(),
+            identity: plugins.package_identities().remove(&manifest.id).unwrap(),
+        };
+        let inventory = BTreeMap::from([(
+            "cursor".into(),
+            PreinstalledInventory {
+                root,
+                grants: BTreeMap::from([(manifest.id, vec![grant])]),
+            },
+        )]);
+        let cold = || {
+            std::sync::Arc::new(
+                ApplicationPlugins::new(state.db.clone(), inventory.clone(), &state.plugins)
+                    .unwrap(),
+            )
+        };
+        cold()
+            .publish(
+                PublishApplicationPlugin {
+                    inventory_id: "cursor".into(),
+                    expected_revision: 0,
+                },
+                "cursor-catalog-binding",
+            )
+            .await
+            .unwrap();
+        let snapshot = cold().request_snapshot().await.unwrap().unwrap();
+        let pinned = state.with_pinned_application_plugins(snapshot);
+        let providers = &pinned.providers;
+        let plugins = &pinned.plugins;
+        assert!(providers.bound_model_catalog("other", &config).is_err());
+        let pin = providers.bound_model_catalog(driver, &config).unwrap();
+        let body = [
+            10, 3, 10, 1, b'z', 10, 6, 10, 1, b'a', 66, 1, b'k', 10, 3, 10, 1, b'z',
+        ];
+        let ids = crate::cursor_native::models::project_public_ids(&body).unwrap();
+        let (source, models) = cursor_catalog(plugins, pin, &body, None).await.unwrap();
+        assert_eq!(source, "component");
+        let (source, native) = cursor_catalog(plugins, None, &body, None).await.unwrap();
+        assert_eq!(source, "cursor_native");
+        assert!(
+            models
+                .iter()
+                .map(|m| &m.model_id)
+                .eq(native.iter().map(|m| &m.model_id))
+        );
+        config["model_catalog_binding"]["package_digest"] =
+            json!(format!("sha256:{}", "b".repeat(64)));
+        assert!(providers.bound_model_catalog(driver, &config).is_err());
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "z"]
+        );
+        for invalid in [vec![0], vec![0, 1], vec![1, 0, 2], vec![99]] {
+            assert!(collect_cursor_public_catalog(ids.clone(), invalid).is_err());
+        }
+    }
 
     #[test]
     fn managed_pricing_requires_the_reconciled_catalog_to_remain_current() {

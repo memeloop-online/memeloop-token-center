@@ -497,17 +497,13 @@ struct CapturedResponse {
 struct CaptureChunk {
     bytes: Bytes,
     credit: Option<tokio::sync::OwnedSemaphorePermit>,
-    acknowledged: tokio::sync::oneshot::Sender<()>,
     #[cfg(test)]
-    pause: Option<(
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    )>,
+    receipt: CaptureReceipt,
 }
 
+#[cfg(test)]
 struct CaptureReceipt {
-    acknowledged: tokio::sync::oneshot::Sender<()>,
-    #[cfg(test)]
+    acknowledged: Option<tokio::sync::oneshot::Sender<()>>,
     pause: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -580,16 +576,17 @@ impl CarrierCaptureInput {
             OfferedCaptureBytes::Original(bytes) => bytes,
             OfferedCaptureBytes::Coalesced(bytes) => Bytes::from(bytes),
         };
-        let (acknowledged, _completion) = tokio::sync::oneshot::channel();
         self.source
             .as_ref()
             .ok_or(CaptureOfferError::Closed)?
             .send(CaptureChunk {
                 bytes,
                 credit: Some(offered.credit),
-                acknowledged,
                 #[cfg(test)]
-                pause: self.write_pause.take(),
+                receipt: CaptureReceipt {
+                    acknowledged: None,
+                    pause: self.write_pause.take(),
+                },
             })
             .map_err(|_| CaptureOfferError::Closed)
     }
@@ -597,7 +594,11 @@ impl CarrierCaptureInput {
     fn flush_offer(&mut self) -> Result<(), CaptureOfferError> {
         if let Some(offered) = self.pending.take() {
             if let OfferedCaptureBytes::Coalesced(bytes) = &offered.bytes {
-                self.block_bytes = (bytes.capacity() * 2).min(CAPTURE_COALESCE_BYTES);
+                // An incoming frame can force a partial flush. Grow from the
+                // actual payload, not unused capacity, so non-divisor frames
+                // still converge to large groups without doubling slack.
+                self.block_bytes =
+                    (bytes.len() * 2).clamp(self.block_bytes, CAPTURE_COALESCE_BYTES);
             }
             self.send_offer(offered)?;
         }
@@ -634,10 +635,9 @@ impl CarrierCaptureInput {
             && bytes.len() < CAPTURE_COALESCE_BYTES
             && pending.len() + bytes.len() <= CAPTURE_COALESCE_BYTES
         {
-            let capacity = self
-                .block_bytes
-                .max((pending.len() + bytes.len()).next_power_of_two())
-                .min(CAPTURE_COALESCE_BYTES);
+            // A pair larger than the current aggregation block can be sent
+            // now. Do not retain a power-of-two tail until a later frame/EOF.
+            let capacity = self.block_bytes.max(pending.len() + bytes.len());
             // Copying can keep old and new allocations alive simultaneously.
             // Acquire the entire new block before allocating; the original
             // credit remains held until both copies have completed.
@@ -687,9 +687,10 @@ impl CarrierCaptureInput {
                 .send(CaptureChunk {
                     bytes: bytes.slice(offset..end),
                     credit: None,
-                    acknowledged,
-                    #[cfg(test)]
-                    pause: self.write_pause.take(),
+                    receipt: CaptureReceipt {
+                        acknowledged: Some(acknowledged),
+                        pause: self.write_pause.take(),
+                    },
                 })
                 .map_err(|_| std::io::Error::other("capture closed"))?;
             // The receiver acknowledges only when capture has taken ownership
@@ -709,31 +710,34 @@ fn carrier_capture_stream(
 ) -> impl futures_util::Stream<
     Item = Result<(Bytes, Option<tokio::sync::OwnedSemaphorePermit>), AppError>,
 > + Send {
-    futures_util::stream::unfold(
+    #[cfg(not(test))]
+    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        let chunk = receiver.recv().await?;
+        Some((Ok((chunk.bytes, chunk.credit)), receiver))
+    });
+
+    // Only the test-only append-with-backpressure API observes consumption.
+    #[cfg(test)]
+    let stream = futures_util::stream::unfold(
         (receiver, None::<CaptureReceipt>),
         |(mut receiver, previous)| async move {
             if let Some(previous) = previous {
-                #[cfg(test)]
                 if let Some((entered, release)) = previous.pause {
                     let _ = entered.send(());
                     let _ = release.await;
                 }
-                let _ = previous.acknowledged.send(());
+                if let Some(acknowledged) = previous.acknowledged {
+                    let _ = acknowledged.send(());
+                }
             }
             let chunk = receiver.recv().await?;
             Some((
                 Ok((chunk.bytes, chunk.credit)),
-                (
-                    receiver,
-                    Some(CaptureReceipt {
-                        acknowledged: chunk.acknowledged,
-                        #[cfg(test)]
-                        pause: chunk.pause,
-                    }),
-                ),
+                (receiver, Some(chunk.receipt)),
             ))
         },
-    )
+    );
+    stream
 }
 
 struct CaptureQueueMemory {
@@ -1508,20 +1512,36 @@ async fn stage_captured_response(
     source: &Arc<crate::gateway_body::carrier::BodyCarrier>,
     staging: crate::archive_staging::ArchiveStagingKey,
     memory: &CaptureQueueMemory,
-) -> Result<
-    (
-        crate::archive::StagedArchiveObject,
-        Option<crate::archive::CarrierObjectOwner>,
-    ),
-    AppError,
-> {
+    acknowledged_owner: &mut Option<crate::archive::CarrierObjectOwner>,
+) -> Result<crate::archive::StagedArchiveObject, AppError> {
     // A single acknowledged spill is already the complete staged body. It
     // needs neither multipart credit nor an upload slot to proceed to CAS.
     if let Some(staged) = source.sealed_staged_reference() {
-        return Ok((staged.clone(), None));
+        return Ok(staged.clone());
+    }
+    let locator = format!(
+        "{}/carrier-{}",
+        staging.canonical_prefix(),
+        staging.attempt_id
+    );
+    // Owner PUT + readback need a bounded I/O slot, not multipart buffers.
+    // This attempt's immutable receipt survives a retry of the body upload.
+    let mut receipt_slot = None;
+    if acknowledged_owner.is_none() {
+        let owner = crate::archive::CarrierObjectOwner::from_identity(
+            staging,
+            locator.clone(),
+            source.len(),
+            source.digest().to_owned(),
+        )?;
+        if memory._archive_permit.is_none() {
+            receipt_slot = Some(response_upload_slot(state).await?);
+        }
+        state.archive.begin_carrier_object(&owner).await?;
+        *acknowledged_owner = Some(owner);
     }
     let workspace = if memory._archive_permit.is_none() {
-        Some(response_upload_workspace(state).await?)
+        Some(response_upload_workspace(state, receipt_slot).await?)
     } else {
         None
     };
@@ -1529,19 +1549,6 @@ async fn stage_captured_response(
         crate::metrics::MemoryComponent::StreamCapture,
         super::CAPTURE_MEMORY_BYTES,
     );
-    let locator = format!(
-        "{}/carrier-{}",
-        staging.canonical_prefix(),
-        staging.attempt_id
-    );
-    let owner = crate::archive::CarrierObjectOwner::from_identity(
-        staging,
-        locator.clone(),
-        source.len(),
-        source.digest().to_owned(),
-    )?;
-    // An unknown receipt acknowledgement must never authorize a body upload.
-    state.archive.begin_carrier_object(&owner).await?;
     let mut writer = state
         .archive
         .start_writer(&locator)
@@ -1574,46 +1581,63 @@ async fn stage_captured_response(
             "response_carrier_stage_identity_mismatch",
         ));
     }
-    Ok((staged, Some(owner)))
+    Ok(staged)
 }
 
-/// Join the same FIFO as request uploads. Never hold one scarce resource
-/// while waiting for the other: an unavailable upload slot releases workspace
-/// before waiting for a wakeup, then rejoins the workspace queue.
-async fn response_upload_workspace(state: &AppState) -> Result<Arc<CaptureQueueMemory>, AppError> {
-    loop {
-        let workspace = state
-            .persistence
-            .multipart_workspace(crate::api::proxy::persistence::WorkspaceRole::ResponseStage)
-            .await?;
+async fn response_upload_slot(
+    state: &AppState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, AppError> {
+    state
+        .proxy_archive_stream_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::internal("capture_upload_admission_closed"))
+}
+
+/// Pair a FIFO grant with a nonblocking attempt on the other resource.
+/// Never pass a granted slot straight to the next waiter if we can use it.
+async fn response_upload_workspace(
+    state: &AppState,
+    mut slot: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<Arc<CaptureQueueMemory>, AppError> {
+    use crate::api::proxy::persistence::WorkspaceRole::ResponseStage;
+    let mut retry_turn = None;
+    let (workspace, permit) = loop {
+        if let Some(permit) = slot.take() {
+            if let Ok(workspace) = state.persistence.try_multipart_workspace(ResponseStage) {
+                break (workspace, permit);
+            }
+            drop(permit);
+        }
+        let workspace = state.persistence.multipart_workspace(ResponseStage).await?;
         match state
             .proxy_archive_stream_permits
             .clone()
             .try_acquire_owned()
         {
-            Ok(permit) => {
-                return Ok(Arc::new(CaptureQueueMemory {
-                    _local_metrics: None,
-                    _archive_permit: Some(permit),
-                    reservation: None,
-                    _workspace: Some(workspace),
-                }));
-            }
+            Ok(permit) => break (workspace, permit),
             Err(tokio::sync::TryAcquireError::Closed) => {
                 return Err(AppError::internal("capture_upload_admission_closed"));
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 drop(workspace);
-                let wakeup = state
-                    .proxy_archive_stream_permits
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| AppError::internal("capture_upload_admission_closed"))?;
-                drop(wakeup);
+                // If both FIFOs are saturated, competing retries can keep
+                // handing opposite grants to each other. Let one retry pair
+                // them at a time, without owning either resource while queued.
+                if retry_turn.is_none() {
+                    retry_turn = Some(state.persistence.response_pair_retry.lock().await);
+                }
+                slot = Some(response_upload_slot(state).await?);
             }
         }
-    }
+    };
+    Ok(Arc::new(CaptureQueueMemory {
+        _local_metrics: None,
+        _archive_permit: Some(permit),
+        reservation: None,
+        _workspace: Some(workspace),
+    }))
 }
 
 async fn run_response_archive_writer(
@@ -1717,9 +1741,16 @@ async fn publish_captured_response(
                 None
             }
         };
-    let (staged, staging_owner) = loop {
-        let staged_attempt =
-            stage_captured_response(&state, &source, captured.staging, &memory).await;
+    let mut staging_owner = None;
+    let staged = loop {
+        let staged_attempt = stage_captured_response(
+            &state,
+            &source,
+            captured.staging,
+            &memory,
+            &mut staging_owner,
+        )
+        .await;
         match staged_attempt {
             Ok(staged) => break staged,
             Err(error @ AppError::Storage { .. }) => {
@@ -2003,6 +2034,15 @@ mod tests {
         let budget = Arc::new(
             crate::gateway_body::memory::ProxyMemoryBudget::new_archive_source(capacity as u64),
         );
+        offered_with_budget(budget)
+    }
+
+    fn offered_with_budget(
+        budget: Arc<crate::gateway_body::memory::ProxyMemoryBudget>,
+    ) -> (
+        CarrierCaptureInput,
+        tokio::sync::mpsc::UnboundedReceiver<CaptureChunk>,
+    ) {
         let (source, receiver) = tokio::sync::mpsc::unbounded_channel();
         let (progress, _) = tokio::sync::watch::channel((0, false));
         (
@@ -2027,6 +2067,7 @@ mod tests {
             .collect::<Vec<_>>();
         for distribution in [
             vec![1],
+            vec![1500],
             vec![1, 17, 1024, 8193],
             vec![super::super::CHUNK_BYTES - 1, 1],
             vec![super::super::CHUNK_BYTES, 1],
@@ -2059,6 +2100,40 @@ mod tests {
             );
             assert_eq!(input.budget.snapshot().0, 0);
         }
+    }
+
+    #[test]
+    fn concurrent_response_pairs_hold_only_their_paid_bytes_until_consumed() {
+        const STREAMS: usize = 1024;
+        const HEAD: usize = 4975;
+        const BODY: usize = 22419;
+        let budget = Arc::new(
+            crate::gateway_body::memory::ProxyMemoryBudget::new_archive_source(
+                super::super::RAW_SOURCE_MEMORY_BYTES as u64,
+            ),
+        );
+        let mut streams: Vec<_> = (0..STREAMS)
+            .map(|_| {
+                let (mut input, receiver) = offered_with_budget(budget.clone());
+                input.offer(Bytes::from(vec![b'a'; HEAD])).unwrap();
+                (input, receiver)
+            })
+            .collect();
+        // All receivers stay parked: no progress depends on an archive worker.
+        for (input, _) in &mut streams {
+            input.offer(Bytes::from(vec![b'b'; BODY - HEAD])).unwrap();
+            assert!(input.pending.is_none());
+        }
+        let per_stream = (BODY + 256).div_ceil(256) * 256;
+        assert_eq!(budget.snapshot().0, STREAMS * per_stream);
+        for (_, receiver) in &mut streams {
+            let chunk = receiver.try_recv().unwrap();
+            assert_eq!(chunk.bytes.len(), BODY);
+            assert!(chunk.bytes[..HEAD].iter().all(|b| *b == b'a'));
+            assert!(chunk.bytes[HEAD..].iter().all(|b| *b == b'b'));
+            assert!(receiver.try_recv().is_err());
+        }
+        assert_eq!(budget.snapshot().0, 0);
     }
 
     #[test]

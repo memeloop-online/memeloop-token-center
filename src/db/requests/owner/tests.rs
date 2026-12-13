@@ -211,6 +211,182 @@ fn terminal<'a>(
 }
 
 #[tokio::test]
+async fn postgres_owner_batch_renews_1024_across_partitions_without_waiting_for_a_locked_owner() {
+    let Some(fixture) = Fixture::postgres().await else {
+        return;
+    };
+    let db = &fixture.database;
+    let owners: Vec<_> = (0..1024)
+        .map(|_| ProxyRequestOwner {
+            request_id: Uuid::now_v7(),
+            tenant_id: fixture.key.tenant_id,
+            key_id: fixture.key.key_id,
+            reservation_id: Uuid::now_v7(),
+            token: Uuid::now_v7(),
+        })
+        .collect();
+    let input = serde_json::to_string(&owners).unwrap();
+    sqlx::query("CREATE TABLE request_records_batch_fixture PARTITION OF request_records FOR VALUES FROM (0) TO (86400000)")
+        .execute(&db.pool).await.unwrap();
+    let now = unix_millis();
+    let original_expiry = now + REQUEST_OWNER_LEASE_MILLIS - REQUEST_OWNER_HEARTBEAT_MILLIS;
+    sqlx::query(
+        "WITH inserted AS (
+          INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,input_tokens,
+            output_tokens,cost_micros,request_object,reservation_id,currency,proxy_owner_token,proxy_owner_expires_at)
+          SELECT o.request_id,o.tenant_id,o.key_id,CASE WHEN row_number() OVER () % 2=0 THEN 1 ELSE $2::bigint END,
+            'openai','fixture',0,0,0,'gap://fixture/request',o.reservation_id,'USD',o.token,$3
+          FROM jsonb_to_recordset($1::jsonb) AS o(request_id text,tenant_id text,key_id text,reservation_id text,token text)
+          RETURNING id,tenant_id,key_id,created_at
+        ) INSERT INTO request_record_locators(id,tenant_id,key_id,created_at)
+        SELECT id,tenant_id,key_id,created_at FROM inserted",
+    ).bind(input).bind(now).bind(original_expiry).execute(&db.pool).await.unwrap();
+    let mut gate = db.begin_write_transaction().await.unwrap();
+    sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+        .bind(owners[0].request_id.to_string())
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let heartbeat = db.independent_persistence_pool_for("early-terminals");
+    let start = std::time::Instant::now();
+    let first = tokio::time::timeout(
+        Duration::from_millis(REQUEST_OWNER_HEARTBEAT_MILLIS as u64),
+        heartbeat.renew_proxy_owner_batch(&owners),
+    )
+    .await
+    .expect("real batch must complete within the heartbeat interval")
+    .unwrap();
+    println!(
+        "PG owner heartbeat live={} renewed={} elapsed_ms={}",
+        owners.len(),
+        first.len(),
+        start.elapsed().as_millis()
+    );
+    assert_eq!(first.len(), owners.len() - 1);
+    assert!(
+        first
+            .iter()
+            .all(|(token, status)| *token != owners[0].token && *status == RenewalStatus::Active)
+    );
+    let (parts, renewed, skipped): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(DISTINCT tableoid), COUNT(*) FILTER (WHERE proxy_owner_expires_at>$1),
+         COUNT(*) FILTER (WHERE proxy_owner_expires_at=$1 AND id=$2)
+         FROM request_records WHERE tenant_id=$3",
+    )
+    .bind(original_expiry)
+    .bind(owners[0].request_id.to_string())
+    .bind(fixture.key.tenant_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((parts, renewed, skipped), (2, 1023, 1));
+    gate.rollback().await.unwrap();
+    let second = heartbeat.renew_proxy_owner_batch(&owners).await.unwrap();
+    assert_eq!(second.len(), owners.len());
+    assert!(
+        second
+            .iter()
+            .all(|(_, status)| *status == RenewalStatus::Active)
+    );
+    heartbeat.pool.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn postgres_owner_batch_skips_terminal_locks_and_preserves_fences() {
+    let Some(fixture) = Fixture::postgres().await else {
+        return;
+    };
+    let (available, reservation) = fixture.request().await;
+    let (locked, _) = fixture.request().await;
+    let (expired, _) = fixture.request().await;
+    fixture.expire(&expired).await;
+    let impostor = ProxyRequestOwner {
+        token: Uuid::now_v7(),
+        ..available.clone()
+    };
+    let owners = [
+        available.clone(),
+        locked.clone(),
+        expired.clone(),
+        impostor.clone(),
+    ];
+    let db = &fixture.database;
+    assert!(
+        db.begin_response_archive_spool(crate::db::ArchiveSpoolIdentity {
+            request_id: available.request_id,
+            tenant_id: available.tenant_id,
+            reservation_id: available.reservation_id,
+        })
+        .await
+        .unwrap()
+    );
+    sqlx::query("UPDATE response_archive_spools SET expires_at=$1 WHERE request_id=$2")
+        .bind(unix_millis() + REQUEST_OWNER_LEASE_MILLIS)
+        .bind(available.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut gate = db.begin_write_transaction().await.unwrap();
+    sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+        .bind(locked.request_id.to_string())
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let heartbeat = db.independent_persistence_pool_for("early-terminals");
+    // No serving connection can be acquired until this test releases them.
+    let mut held = Vec::new();
+    for _ in 1..db.pool.options().get_max_connections() {
+        held.push(db.pool.acquire().await.unwrap());
+    }
+    let outcomes = tokio::time::timeout(
+        Duration::from_secs(5),
+        heartbeat.renew_proxy_owner_batch(&owners),
+    )
+    .await
+    .expect("an unrelated owner must not wait for a terminal row or the serve pool")
+    .unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes.contains(&(available.token, RenewalStatus::Active)));
+    assert!(outcomes.contains(&(expired.token, RenewalStatus::Lost)));
+    assert!(outcomes.contains(&(impostor.token, RenewalStatus::Lost)));
+    drop(held);
+    gate.rollback().await.unwrap();
+    let expires: i64 =
+        sqlx::query_scalar("SELECT expires_at FROM response_archive_spools WHERE request_id=$1")
+            .bind(available.request_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(expires > unix_millis() + REQUEST_OWNER_LEASE_MILLIS);
+    assert!(
+        heartbeat
+            .renew_proxy_owner_batch(&owners)
+            .await
+            .unwrap()
+            .contains(&(locked.token, RenewalStatus::Active))
+    );
+    assert!(
+        db.claim_pending_proxy_settlement(&expired, 10, 20, None)
+            .await
+            .is_err()
+    );
+    db.finish_proxy_request(terminal(&available, &reservation, false))
+        .await
+        .unwrap();
+    assert!(
+        heartbeat
+            .renew_proxy_owner_batch(&owners)
+            .await
+            .unwrap()
+            .contains(&(available.token, RenewalStatus::Finished))
+    );
+    fixture.assert_once(&available, 200, 12).await;
+    heartbeat.pool.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn postgres_live_owner_survives_thirty_minutes_and_dead_owner_is_reaped_once() {
     let Some(fixture) = Fixture::postgres().await else {
         return;
@@ -442,9 +618,9 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
         1
     );
     let old_revision: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(revision),0) FROM request_history_export WHERE source='native' AND request_id=$1").bind(owner.request_id.to_string()).fetch_one(&mut *old).await.unwrap();
-    assert!(
-        old_revision > before_revision,
-        "the old UPDATE allocates a history revision"
+    assert_eq!(
+        old_revision, before_revision,
+        "the old lock still writes a tuple but changes no historical fact"
     );
     let old_leaf_families: i64 = sqlx::query_scalar("WITH leaves AS (SELECT relid FROM pg_partition_tree($2::regclass) WHERE isleaf), families AS (SELECT relid,relid AS owner_leaf FROM leaves UNION ALL SELECT i.indexrelid,l.relid FROM leaves l JOIN pg_index i ON i.indrelid=l.relid) SELECT COUNT(DISTINCT f.owner_leaf)::BIGINT FROM families f JOIN pg_locks p ON p.relation=f.relid WHERE p.pid=$1 AND p.granted")
         .bind(old_pid).bind(format!("{}.request_records",fixture.schema)).fetch_one(&fixture.admin).await.unwrap();

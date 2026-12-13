@@ -70,7 +70,7 @@ test('plugin catalog is usable without unrelated route code or unopened configur
       }
       if (url.pathname === '/internal/v1/plugins') {
         catalogReads += 1;
-        return route.fulfill({ json: [{
+        return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [{
           id: 'first', version: '1.0.0', wit_version: '0.2.0', capabilities: [],
           contributions: { configuration: { default: {}, schema: { type: 'object', properties: { mode: { type: 'string', title: 'Mode' } } } } },
         }] });

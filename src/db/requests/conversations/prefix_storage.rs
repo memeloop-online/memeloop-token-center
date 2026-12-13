@@ -48,6 +48,48 @@ fn invalid_path() -> AppError {
 }
 
 impl PrefixPaths {
+    pub(super) fn extend_rows(&mut self, rows: Vec<AnyRow>) -> Result<(), sqlx::Error> {
+        for row in rows {
+            self.nodes.insert(
+                row.try_get("node_hash")?,
+                StoredNode {
+                    parent: row.try_get("parent_hash")?,
+                    atom: row.try_get("atom_hash")?,
+                    depth: row.try_get("depth")?,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// RETURNING covers new nodes only. Read conflicts by their known keys
+    /// in the same bounded batch, never substituting input for stored content.
+    pub(super) async fn load_conflicts(
+        &mut self,
+        transaction: &mut Transaction<'_, Any>,
+        tenant_id: &str,
+        batch: &[PrefixNode],
+    ) -> Result<(), ConversationContentError> {
+        let missing: Vec<_> = batch
+            .iter()
+            .map(|n| &n.node_hash)
+            .filter(|hash| !self.nodes.contains_key(*hash))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut query =
+            sqlx::query(sqlx::AssertSqlSafe(select_nodes(missing.len()))).bind(tenant_id);
+        for hash in &missing {
+            query = query.bind(*hash);
+        }
+        self.extend_rows(query.fetch_all(&mut **transaction).await?)?;
+        if missing.iter().any(|hash| !self.nodes.contains_key(*hash)) {
+            return Err(invalid_path().into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn ancestors(&self, head: Option<&str>) -> Result<HashSet<String>, AppError> {
         let mut result = HashSet::new();
         let mut cursor = head;
@@ -123,9 +165,10 @@ impl PreparedCandidatePaths {
         tenant_id: String,
         candidates: &[AnyRow],
         leaf: Option<&str>,
+        mut paths: PrefixPaths,
     ) -> Result<Self, ConversationContentError> {
         let roots = candidate_roots(candidates, leaf)?;
-        let paths = load_paths(transaction, &tenant_id, roots.clone()).await?;
+        load_missing_paths(transaction, &tenant_id, &roots, &mut paths).await?;
         Ok(Self {
             tenant_id,
             roots,
@@ -187,40 +230,71 @@ pub(crate) async fn load_paths(
     tenant_id: &str,
     roots: std::collections::BTreeSet<String>,
 ) -> Result<PrefixPaths, ConversationContentError> {
-    if roots.is_empty() {
-        return Ok(PrefixPaths::default());
-    }
-    // At most 50 candidates plus the current path. UNION collapses common
-    // ancestors before recursion, so a shared 1024-atom prefix is visited once,
-    // rather than once per observation. Both seed and recursive PK lookups are
-    // tenant scoped. No context_nodes scan and no per-candidate SQL.
-    let placeholders = (2..roots.len() + 2)
+    let mut paths = PrefixPaths::default();
+    load_missing_paths(transaction, tenant_id, &roots, &mut paths).await?;
+    Ok(paths)
+}
+
+fn select_nodes(count: usize) -> String {
+    let placeholders = (2..count + 2)
         .map(|index| format!("${index}"))
         .collect::<Vec<_>>()
         .join(",");
-    let statement = format!(
-        "WITH RECURSIVE paths(node_hash, parent_hash, atom_hash, depth) AS (SELECT node_hash, parent_hash, atom_hash, depth FROM context_nodes WHERE tenant_id = $1 AND node_hash IN ({placeholders}) UNION SELECT parent.node_hash, parent.parent_hash, parent.atom_hash, parent.depth FROM context_nodes parent JOIN paths child ON parent.node_hash = child.parent_hash AND parent.depth = child.depth - 1 WHERE parent.tenant_id = $1) SELECT node_hash, parent_hash, atom_hash, depth FROM paths"
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(statement)).bind(tenant_id);
-    for root in &roots {
-        query = query.bind(root);
-    }
-    let rows = query.fetch_all(&mut **transaction).await?;
-    let mut paths = PrefixPaths::default();
-    for row in rows {
-        paths.nodes.insert(
-            row.try_get("node_hash")?,
-            StoredNode {
-                parent: row.try_get("parent_hash")?,
-                atom: row.try_get("atom_hash")?,
-                depth: row.try_get("depth")?,
-            },
+    format!(
+        "SELECT node_hash, parent_hash, atom_hash, depth FROM context_nodes WHERE tenant_id = $1 AND node_hash IN ({placeholders})"
+    )
+}
+
+async fn load_missing_paths(
+    transaction: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    roots: &std::collections::BTreeSet<String>,
+    paths: &mut PrefixPaths,
+) -> Result<(), ConversationContentError> {
+    let missing: Vec<_> = roots
+        .iter()
+        .filter(|hash| !paths.nodes.contains_key(*hash))
+        .collect();
+    if !missing.is_empty() {
+        // At most 50 candidates plus the current path. UNION collapses common
+        // ancestors before recursion, so a shared 1024-atom prefix is visited once,
+        // rather than once per observation. Both seed and recursive PK lookups are
+        // tenant scoped. No context_nodes scan and no per-candidate SQL.
+        let seed = select_nodes(missing.len());
+        // A different fingerprint may branch from the exact body. Stop when
+        // it rejoins the already stored chain; fingerprint depth is bounded.
+        let known: Vec<_> = if transaction.as_mut().backend_name() == "PostgreSQL" {
+            paths
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.depth <= MAX_CONVERSATION_FINGERPRINT_ATOMS as i64)
+                .map(|(hash, _)| hash)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut stop = String::new();
+        if !known.is_empty() {
+            let first = missing.len() + 2;
+            let keys = (first..first + known.len())
+                .map(|index| format!("${index}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            stop = format!(" AND child.parent_hash NOT IN ({keys})");
+        }
+        let statement = format!(
+            "WITH RECURSIVE paths(node_hash, parent_hash, atom_hash, depth) AS ({seed} UNION SELECT parent.node_hash, parent.parent_hash, parent.atom_hash, parent.depth FROM context_nodes parent JOIN paths child ON parent.node_hash = child.parent_hash AND parent.depth = child.depth - 1 WHERE parent.tenant_id = $1{stop}) SELECT node_hash, parent_hash, atom_hash, depth FROM paths"
         );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(statement)).bind(tenant_id);
+        for root in missing.into_iter().chain(known) {
+            query = query.bind(root);
+        }
+        paths.extend_rows(query.fetch_all(&mut **transaction).await?)?;
     }
     for root in roots {
-        paths.ancestors(Some(&root))?;
+        paths.ancestors(Some(root))?;
     }
-    Ok(paths)
+    Ok(())
 }
 
 #[cfg(test)]

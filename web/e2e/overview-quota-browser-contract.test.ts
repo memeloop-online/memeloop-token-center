@@ -57,7 +57,8 @@ test('production overview reads each leading account once and preserves unknown 
       }
       if (request.method() !== 'GET') { unexpected.push(`${request.method()} ${url.pathname}`); return route.abort(); }
       if (url.pathname === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [{ id: 'synthetic', external_id: 'default', name: 'Design acceptance' }] });
-      if (url.pathname === '/internal/v1/plugins' || url.pathname === '/internal/v1/requests') return json([]);
+      if (url.pathname === '/internal/v1/plugins') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [] });
+      if (url.pathname === '/internal/v1/requests') return json([]);
       if (url.pathname === '/internal/v1/monitoring-snapshot') return json(snapshot);
       if (url.pathname === '/internal/v1/usage-analysis/trends') return json({ from_created_at: now - 86_400_000, to_created_at: now, granularity: 'hour', time_zone: 'UTC', p95_is_approximate: true, p95_method: 'fixed_histogram_upper_bound_capped_60000ms', summary: { ...metrics, success: 28, failed: 4, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, cache_write_tokens: 0, generation_units: 0 }, time_series: [] });
       if (url.pathname === '/internal/v1/upstreams') return json(['known', 'unknown', 'not-in-overview'].map(id => ({ id, name: id, tenant_external_id: 'default', credential_generation: 1, status: 'active' })));

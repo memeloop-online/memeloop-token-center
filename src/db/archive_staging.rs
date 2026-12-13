@@ -566,7 +566,11 @@ impl Database {
             .map(|encoded| verified_historical_staging_locator(lease.attempt.key, encoded))
             .transpose()?;
         let request_copy = hold.as_ref().and_then(|hold| hold.request_copy_v1.as_ref());
-        let stale = if let Some(ack) = request_copy {
+        let stale = if let Some(ack) = hold.as_ref().and_then(|hold| hold.session_v1.as_ref()) {
+            !self
+                .reviewed_session_ack_current(&mut transaction, ack)
+                .await?
+        } else if let Some(ack) = request_copy {
             let expected = ack
                 .exact
                 .expected_history_target
@@ -940,6 +944,8 @@ pub(super) struct HistoricalStagingHold {
     pub(super) bare: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) request_copy_v1: Option<RequestCopyAck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) session_v1: Option<super::semantic_archive_binding::HistoricalRetirementReadback>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -961,6 +967,9 @@ fn verified_historical_staging_locator(
         || hold.attempt_id != key.attempt_id.to_string()
         || hold.purpose != key.purpose.as_str()
         || hold.backend_identity != key.backend_identity_text()
+        || hold.session_v1.as_ref().is_some_and(|ack| {
+            hold.request_copy_v1.is_some() || ack.history.request_id != key.owner.id()
+        })
         || hold.request_copy_v1.as_ref().is_some_and(|ack| {
             !hold.bare
                 || hold.purpose != "request"

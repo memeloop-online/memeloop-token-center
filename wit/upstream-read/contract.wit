@@ -1,0 +1,11 @@
+package memeloop:upstream-read@0.1.0;
+
+interface catalog {
+    // Only public model IDs projected by the host. Return indexes into this
+    // list so a component cannot introduce IDs, limits or protocol claims.
+    decode-model-catalog: func(ids: list<string>) -> result<list<u32>>;
+}
+
+world upstream-read-plugin {
+    export catalog;
+}

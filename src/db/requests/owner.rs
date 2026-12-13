@@ -8,7 +8,7 @@ pub(crate) const REQUEST_OWNER_LEASE_MILLIS: i64 =
 pub(crate) const REQUEST_OWNER_HEARTBEAT_MILLIS: i64 =
     crate::archive_staging::ARCHIVE_STAGING_WRITE_HEARTBEAT_MILLIS;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct ProxyRequestOwner {
     pub(crate) request_id: Uuid,
     pub(crate) tenant_id: Uuid,
@@ -17,12 +17,92 @@ pub(crate) struct ProxyRequestOwner {
     pub(crate) token: Uuid,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RenewalStatus {
+    Active,
+    Finished,
+    Lost,
+}
+
 pub(super) enum TerminalLockScope {
     Pending,
     Any,
 }
 
 impl Database {
+    pub(crate) fn batches_proxy_owners(&self) -> bool {
+        matches!(self.backend, DatabaseBackend::PostgreSql)
+    }
+
+    /// One atomic heartbeat for the live set. A locked request is neither
+    /// renewed nor declared lost; its original lease remains the deadline.
+    pub(crate) async fn renew_proxy_owner_batch(
+        &self,
+        owners: &[ProxyRequestOwner],
+    ) -> Result<Vec<(Uuid, RenewalStatus)>, AppError> {
+        let input = serde_json::to_string(owners)
+            .map_err(|_| AppError::internal("proxy_owner_batch_encoding"))?;
+        let rows = sqlx::query(
+            r#"WITH owners AS MATERIALIZED (
+                 SELECT o.*,p.created_at FROM jsonb_to_recordset($1::jsonb)
+                   AS o(request_id text,tenant_id text,key_id text,reservation_id text,token text)
+                 LEFT JOIN request_record_locators p ON p.id=o.request_id
+                   AND p.tenant_id=o.tenant_id AND p.key_id=o.key_id
+               ), locked AS MATERIALIZED (
+                 SELECT r.id,r.created_at,r.tenant_id,r.reservation_id,o.token
+                 FROM owners o JOIN request_records r
+                   ON r.id=o.request_id AND r.created_at=o.created_at AND r.tenant_id=o.tenant_id AND r.key_id=o.key_id
+                  AND r.reservation_id=o.reservation_id AND r.proxy_owner_token=o.token
+                 WHERE r.completed_at IS NULL AND r.submission_started_at IS NULL
+                 FOR NO KEY UPDATE OF r SKIP LOCKED
+               ), renewed AS (
+                 UPDATE request_records r
+                 SET proxy_owner_expires_at=(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint+$2
+                 FROM locked l WHERE r.id=l.id AND r.created_at=l.created_at
+                   AND r.proxy_owner_expires_at>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint
+                 RETURNING r.id,r.tenant_id,r.reservation_id,r.proxy_owner_token
+               ), captures AS MATERIALIZED (
+                 SELECT s.request_id,s.tenant_id,s.reservation_id
+                 FROM response_archive_spools s JOIN renewed r
+                   ON s.request_id=r.id AND s.tenant_id=r.tenant_id AND s.reservation_id=r.reservation_id
+                 WHERE s.state='capturing' AND s.expires_at>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint
+                 FOR NO KEY UPDATE OF s SKIP LOCKED
+               ), extended AS (
+                 UPDATE response_archive_spools s SET updated_at=(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint,
+                   expires_at=(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint+$3
+                 FROM captures c WHERE s.request_id=c.request_id AND s.tenant_id=c.tenant_id
+                   AND s.reservation_id=c.reservation_id AND s.state='capturing'
+                   AND s.expires_at>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint
+               )
+               SELECT o.token, CASE WHEN n.id IS NOT NULL THEN 'active'
+                   WHEN r.completed_at IS NOT NULL AND r.error_code IS DISTINCT FROM 'request_expired' THEN 'finished'
+                   WHEN r.id IS NULL OR r.completed_at IS NOT NULL OR r.submission_started_at IS NOT NULL
+                     OR l.id IS NOT NULL THEN 'lost'
+                   ELSE 'locked' END AS outcome
+               FROM owners o LEFT JOIN renewed n ON n.proxy_owner_token=o.token
+               LEFT JOIN locked l ON l.token=o.token
+               LEFT JOIN request_records r ON r.id=o.request_id AND r.created_at=o.created_at AND r.tenant_id=o.tenant_id
+                 AND r.key_id=o.key_id AND r.reservation_id=o.reservation_id AND r.proxy_owner_token=o.token"#,
+        )
+        .bind(input)
+        .bind(REQUEST_OWNER_LEASE_MILLIS)
+        .bind(super::super::archive_spool::CAPTURE_TTL)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut outcomes = Vec::with_capacity(rows.len());
+        for row in rows {
+            let status = match row.try_get::<String, _>("outcome")?.as_str() {
+                "active" => RenewalStatus::Active,
+                "finished" => RenewalStatus::Finished,
+                "lost" => RenewalStatus::Lost,
+                "locked" => continue,
+                _ => return Err(AppError::internal("proxy_owner_batch_status")),
+            };
+            outcomes.push((parse_uuid(row.try_get("token")?)?, status));
+        }
+        Ok(outcomes)
+    }
+
     /// Acquire the existing owner CAS without creating a PostgreSQL UPDATE
     /// event. SQLite keeps its first-statement write-lock semantics.
     pub(super) async fn lock_request_terminal_owner(

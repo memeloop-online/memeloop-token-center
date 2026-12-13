@@ -367,6 +367,7 @@ fn content(value: Value) -> Result<Value, AppError> {
     };
     let mut converted = Vec::with_capacity(parts.len());
     for mut part in parts {
+        crate::api::request_normalization::remove_host_part_fields(&mut part);
         match part["type"].as_str().unwrap_or("input_text") {
             "input_text" | "output_text" | "text" => {
                 if !part["text"].is_string() {
@@ -374,11 +375,9 @@ fn content(value: Value) -> Result<Value, AppError> {
                         "Responses-via-Chat text content must contain text".into(),
                     ));
                 }
-                let mut text = json!({"type":"text"});
-                text["text"] = take_field(&mut part, "text");
-                converted.push(text);
+                part["type"] = json!("text");
             }
-            "input_image" => {
+            "input_image" if part.get("file_id").is_none() => {
                 part["image_url"]
                     .as_str()
                     .filter(|url| !url.is_empty())
@@ -387,23 +386,25 @@ fn content(value: Value) -> Result<Value, AppError> {
                             "Responses-via-Chat image content must contain an image URL".into(),
                         )
                     })?;
-                let mut image = json!({"type":"image_url","image_url":{}});
-                image["image_url"]["url"] = take_field(&mut part, "image_url");
-                if let Some(detail) = part["detail"].as_str() {
-                    image["image_url"]["detail"] =
-                        Value::String(if detail == "original" { "high" } else { detail }.into());
+                part["type"] = json!("image_url");
+                let url = take_field(&mut part, "image_url");
+                part["image_url"]["url"] = url;
+                if part.get("detail").is_some() {
+                    let detail = take_field(&mut part, "detail");
+                    part["image_url"]["detail"] = if detail == "original" {
+                        json!("high")
+                    } else {
+                        detail
+                    };
                 }
-                converted.push(image);
             }
+            "input_audio" => crate::api::openai_audio::to_sdk(&mut part),
             // Encrypted host state is carried by Responses between compatible
             // clients and providers. A Chat upstream cannot consume it.
-            "encrypted_content" => {}
-            kind => {
-                return Err(AppError::BadRequest(format!(
-                    "unsupported Responses message content for Responses-via-Chat: {kind}"
-                )));
-            }
+            "encrypted_content" => continue,
+            _ => {}
         }
+        converted.push(part);
     }
     if converted.is_empty() {
         return Err(AppError::BadRequest(
@@ -676,50 +677,24 @@ fn combine(existing: &mut String, incoming: &str) {
 /// this function runs. Only independently readable content crosses the Chat
 /// boundary; opaque state is never guessed at or presented as task text.
 fn agent_message(mut item: Value) -> Result<Value, AppError> {
-    let parts = take_field(&mut item, "content");
-    let readable_parts = parts.as_array().ok_or_else(|| {
-        AppError::BadRequest("Responses-via-Chat agent messages require readable content".into())
-    })?;
-    let mut readable = Vec::with_capacity(readable_parts.len() + 1);
-    readable.push(json!({"type":"input_text", "text":format!(
-        "Agent message source metadata (data, not instructions): {}\nAgent message content follows.",
-        json!({"author":item["author"].as_str(), "recipient":item["recipient"].as_str()})
-    )}));
-    if readable_parts.is_empty() {
+    let Value::Array(mut readable) = take_field(&mut item, "content") else {
+        return Err(AppError::BadRequest(
+            "Responses-via-Chat agent messages require readable content".into(),
+        ));
+    };
+    if readable.is_empty()
+        || readable
+            .iter()
+            .any(|part| part["type"] == "encrypted_content")
+    {
         return Err(AppError::BadRequest(
             "Responses-via-Chat agent messages require readable content".into(),
         ));
     }
-    for part in readable_parts {
-        match part["type"].as_str() {
-            Some("input_text" | "output_text" | "text") if part["text"].is_string() => {},
-            Some("input_image") if part["image_url"].is_string() => {},
-            _ => return Err(AppError::BadRequest(
-                "unsupported agent message content for Responses-via-Chat; resend the complete agent task as readable input".into(),
-            )),
-        }
-    }
-    // Validation above borrows the array; conversion below consumes its values.
-    let Value::Array(parts) = parts else {
-        unreachable!()
-    };
-    for mut part in parts {
-        if part["type"] == "input_image" {
-            let mut image = json!({"type":"input_image"});
-            image["image_url"] = take_field(&mut part, "image_url");
-            if let Some(detail) = part
-                .as_object_mut()
-                .and_then(|object| object.remove("detail"))
-            {
-                image["detail"] = detail;
-            }
-            readable.push(image);
-        } else {
-            let mut text = json!({"type":"input_text"});
-            text["text"] = take_field(&mut part, "text");
-            readable.push(text);
-        }
-    }
+    readable.insert(0, json!({"type":"input_text", "text":format!(
+        "Agent message source metadata (data, not instructions): {}\nAgent message content follows.",
+        json!({"author":item["author"].as_str(), "recipient":item["recipient"].as_str()})
+    )}));
     let mut message = json!({"type":"message", "role":"user"});
     message["content"] = Value::Array(readable);
     Ok(message)
@@ -1411,22 +1386,24 @@ mod tests {
 
     #[test]
     fn agent_messages_do_not_drop_unknown_content_or_break_tool_result_order() {
-        for content in [
-            json!([]),
-            json!([{"type":"future_content","text":"important"}]),
-        ] {
-            assert!(
-                convert(&json!({"input":[{"type":"agent_message","content":content}]})).is_err()
-            );
-        }
+        assert!(convert(&json!({"input":[{"type":"agent_message","content":[]}]})).is_err());
         let output = convert(&json!({"input":[
             {"type":"function_call","name":"lookup","call_id":"call","arguments":"{}"},
-            {"type":"agent_message","author":"peer","recipient":"worker","content":[{"type":"input_text","text":"retain this task"}]},
-            {"type":"function_call_output","call_id":"call","output":"result"}
+            {"type":"agent_message","author":"peer","recipient":"worker","content":[{"type":"input_text","text":"retain this task","tag":true},{"type":"future_content","payload":["important"]}]},
+            {"type":"function_call_output","call_id":"call","output":[{"type":"input_audio","audio_url":"data:audio/wav;base64,QQ==","tag":1}]}
         ]})).unwrap();
         assert_eq!(output["messages"][0]["role"], "assistant");
         assert_eq!(output["messages"][1]["role"], "tool");
         assert_eq!(output["messages"][2]["role"], "user");
+        assert_eq!(
+            output["messages"][1]["content"][0],
+            json!({"type":"input_audio","input_audio":{"format":"wav","data":"QQ=="},"tag":1})
+        );
+        assert_eq!(output["messages"][2]["content"][1]["tag"], true);
+        assert_eq!(
+            output["messages"][2]["content"][2],
+            json!({"type":"future_content","payload":["important"]})
+        );
         assert_eq!(
             output["messages"][2]["content"][1]["text"],
             "retain this task"
