@@ -217,6 +217,10 @@ jobs:
           name: browser-app-${{ github.sha }}
           path: web/dist/
           retention-days: 3
+      - uses: ./.github/actions/local-debian-tools
+        if: runner.environment == 'self-hosted'
+        with:
+          profile: browser
       - name: Install the Chromium driver used by Cucumber.js steps
         timeout-minutes: 15
         run: |
@@ -252,6 +256,10 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci --no-audit
+      - uses: ./.github/actions/local-debian-tools
+        if: runner.environment == 'self-hosted'
+        with:
+          profile: browser
       - run: npx --no-install playwright install ${{ runner.environment == 'self-hosted' && 'chromium' || '--with-deps chromium' }}
       - name: Run browser-backed web contracts
         run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-shard=${{ matrix.shard }}/3 e2e/*-contract.test.ts e2e/live/*-contract.test.ts
@@ -813,20 +821,10 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
-      - name: Install SQLite from the signed distribution index in a job-local directory
+      - uses: ./.github/actions/local-debian-tools
         if: runner.environment == 'self-hosted'
-        run: |
-          set -euo pipefail
-          tools=$(mktemp -d "$RUNNER_TEMP/sql-tools.XXXXXXXX")
-          cd "$tools"
-          mkdir -p lists/partial archives/partial
-          test -s /etc/apt/sources.list.d/debian.sources
-          opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/debian.sources -o Dir::Etc::sourceparts=- -o Dir::State::lists="$tools/lists" -o Dir::Cache="$tools" -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o APT::Update::Error-Mode=any)
-          apt-get "${opts[@]}" update
-          apt-get "${opts[@]}" download sqlite3 libsqlite3-0
-          for package in *.deb; do dpkg-deb -x "$package" "$tools/root"; done
-          echo "$tools/root/usr/bin" >> "$GITHUB_PATH"
-          echo "LD_LIBRARY_PATH=$tools/root/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+        with:
+          profile: migration
       - name: Install PostgreSQL and SQLite clients for migration acceptance
         if: runner.environment != 'self-hosted'
         timeout-minutes: 15
