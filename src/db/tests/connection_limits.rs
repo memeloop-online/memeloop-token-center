@@ -19,7 +19,7 @@ async fn dedicated_projector_honors_main_and_independent_pool_budgets() {
     config.database_max_connections = 65;
     config.database_aux_pool_max_connections = 3;
     let state = crate::AppState::initialize_for_role(
-        config,
+        config.clone(),
         crate::config::RuntimeRole::ConversationProjector,
     )
     .await
@@ -36,6 +36,32 @@ async fn dedicated_projector_honors_main_and_independent_pool_budgets() {
             .get_max_connections(),
         1
     );
+    state.db.plugin_kv_put(
+        "system-settings",
+        crate::runtime_settings::KEY,
+        br#"{"revision":1,"settings":{"database_max_connections":9,"database_aux_pool_max_connections":5}}"#,
+    ).await.unwrap();
+    state.runtime_settings.refresh(&state.db).await.unwrap();
+    assert_eq!(state.db.pool.options().get_max_connections(), 65);
+    assert_eq!(state.db.auxiliary_pool_max_connections(), 3);
+    state.db.close().await;
+    let restarted = crate::AppState::initialize_for_role(
+        config,
+        crate::config::RuntimeRole::ConversationProjector,
+    )
+    .await
+    .unwrap();
+    assert_eq!(restarted.db.pool.options().get_max_connections(), 9);
+    assert_eq!(
+        restarted
+            .persistence_db
+            .pool
+            .options()
+            .get_max_connections(),
+        5
+    );
+    assert_eq!(restarted.db.auxiliary_pool_max_connections(), 5);
+    assert_eq!(restarted.config.database_max_connections, 65);
 }
 
 #[derive(Clone, Default)]

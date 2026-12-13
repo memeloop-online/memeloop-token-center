@@ -34,20 +34,27 @@ const CODEX_MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PLUGIN_SERVICE_DATA_INTERVAL: Duration = Duration::from_secs(5);
 const OAUTH_REFRESH_AHEAD_MILLIS: i64 = 5 * 60 * 1_000;
 const CODEX_MODEL_CATALOG_RETRY_MILLIS: i64 = 60 * 60 * 1_000;
+
 fn projection_batch_limit(state: &AppState, dedicated: bool) -> i64 {
     let default = if dedicated { 4 } else { 32 };
-    state
+    let fallback = state
         .config
         .projection_batch_limit
-        .map_or(default, |n| i64::from(n.get()))
+        .map_or(default, |n| u64::from(n.get()));
+    state
+        .runtime_settings
+        .resolve("projection_batch_limit", fallback) as i64
 }
 
 fn conversation_projection_capacity(state: &AppState, dedicated: bool, running: usize) -> i64 {
     let default = if dedicated { 2 } else { 32 };
-    let parallelism = state
+    let fallback = state
         .config
         .conversation_projection_concurrency
-        .map_or(default, |n| i64::from(n.get()));
+        .map_or(default, |n| u64::from(n.get()));
+    let parallelism = state
+        .runtime_settings
+        .resolve("conversation_projection_concurrency", fallback) as i64;
     // A smaller budget stops new claims without cancelling leases already in flight.
     (parallelism - running as i64).max(0)
 }
@@ -157,7 +164,7 @@ async fn refresh_oauth_batch(
         "OAuth renewal phase"
     );
     // Reuse the auxiliary pool budget, bounded by this selection page.
-    let concurrency = (state.config.database_aux_pool_max_connections as usize).min(accounts.len());
+    let concurrency = (state.db.auxiliary_pool_max_connections() as usize).min(accounts.len());
     if concurrency == 0 {
         return Ok(());
     }
@@ -2098,6 +2105,26 @@ mod tests {
             assert_eq!(conversation_projection_capacity(&state, dedicated, 1), 2);
             assert_eq!(conversation_projection_capacity(&state, dedicated, 4), 0);
         }
+        state
+            .runtime_settings
+            .publish(crate::runtime_settings::Document {
+                revision: 1,
+                settings: [
+                    ("projection_batch_limit".to_owned(), 1),
+                    ("conversation_projection_concurrency".to_owned(), 43),
+                ]
+                .into(),
+            });
+        assert_eq!(projection_batch_limit(&state, false), 1);
+        assert_eq!(conversation_projection_capacity(&state, true, 4), 39);
+        state
+            .runtime_settings
+            .publish(crate::runtime_settings::Document {
+                revision: 2,
+                settings: Default::default(),
+            });
+        assert_eq!(projection_batch_limit(&state, true), 47);
+        assert_eq!(conversation_projection_capacity(&state, true, 4), 0);
     }
 
     #[test]
