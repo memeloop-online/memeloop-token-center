@@ -368,8 +368,8 @@ fn content(value: Value) -> Result<Value, AppError> {
     let mut converted = Vec::with_capacity(parts.len());
     for mut part in parts {
         crate::api::request_normalization::remove_host_part_fields(&mut part);
-        match part["type"].as_str().unwrap_or("input_text") {
-            "input_text" | "output_text" | "text" => {
+        match part["type"].as_str() {
+            Some("input_text" | "output_text" | "text") => {
                 if !part["text"].is_string() {
                     return Err(AppError::BadRequest(
                         "Responses-via-Chat text content must contain text".into(),
@@ -377,7 +377,7 @@ fn content(value: Value) -> Result<Value, AppError> {
                 }
                 part["type"] = json!("text");
             }
-            "input_image" if part.get("file_id").is_none() => {
+            Some("input_image") if part.get("file_id").is_none() => {
                 part["image_url"]
                     .as_str()
                     .filter(|url| !url.is_empty())
@@ -398,10 +398,15 @@ fn content(value: Value) -> Result<Value, AppError> {
                     };
                 }
             }
-            "input_audio" => crate::api::openai_audio::to_sdk(&mut part),
+            Some("input_audio") => crate::api::openai_audio::to_sdk(&mut part),
             // Encrypted host state is carried by Responses between compatible
             // clients and providers. A Chat upstream cannot consume it.
-            "encrypted_content" => continue,
+            Some("encrypted_content") => continue,
+            None if part.as_object().is_none_or(|fields| fields.is_empty()) => {
+                return Err(AppError::BadRequest(
+                    "Responses-via-Chat message has no readable content".into(),
+                ));
+            }
             _ => {}
         }
         converted.push(part);
@@ -1382,6 +1387,20 @@ mod tests {
             assert!(names.contains(&expected));
         }
         assert!(!output.to_string().contains("encrypted"));
+    }
+
+    #[test]
+    fn extensions_are_not_retyped_as_text_during_chat_conversion() {
+        let parts = json!([
+            {"text":"untyped","ext":[1]},
+            {"type":{"version":2},"payload":"keep"},
+            {"type":"future","text":"opaque","tag":true},
+            {"type":"output_text","text":"answer","annotations":[1]}
+        ]);
+        let mut expected = parts.clone();
+        expected[3]["type"] = json!("text");
+        let output = convert(&json!({"input":[{"role":"assistant","content":parts}]})).unwrap();
+        assert_eq!(output["messages"][0]["content"], expected);
     }
 
     #[test]
