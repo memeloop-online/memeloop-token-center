@@ -119,10 +119,14 @@ where
         // A timed-out/cancelled caller cannot release capacity still occupied
         // by blocking Wasm. The runtime's own fuel/epoch limits remain in force.
         let _permit = permit;
-        tracing::dispatcher::with_default(&dispatch, || span.in_scope(work))
+        // Dropping the caller can detach this task before it leaves the
+        // blocking queue. Never start an expired plan, even without abort().
+        tracing::dispatcher::with_default(&dispatch, || {
+            span.in_scope(|| deadline.is_none_or(|at| Instant::now() < at).then(work))
+        })
     });
     match wait_for_optional_deadline(deadline, &mut task).await {
-        Err(_) => {
+        Err(_) | Ok(Ok(None)) => {
             // Skip work still queued on the blocking pool. Already running
             // components retain their permit until the guest exits.
             task.abort();
@@ -133,11 +137,11 @@ where
             observation.outcome = Outcome::TaskFailed;
             Err(AppError::upstream("plugin_task_failed"))
         }
-        Ok(Ok(Err(error))) => {
+        Ok(Ok(Some(Err(error)))) => {
             observation.outcome = Outcome::HookError;
             Err(error)
         }
-        Ok(Ok(Ok(value))) => {
+        Ok(Ok(Some(Ok(value)))) => {
             observation.outcome = Outcome::Returned;
             Ok(value)
         }
@@ -246,6 +250,47 @@ mod tests {
         .await;
         assert!(matches!(result, Err(AppError::Upstream { .. })));
         assert_eq!(permits.available_permits(), 1);
+    }
+
+    #[test]
+    fn detached_plan_expiring_in_the_blocking_queue_never_starts() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started_tx, started_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            started_rx.await.unwrap();
+            let permits = Arc::new(Semaphore::new(1));
+            let (executed_tx, executed_rx) = oneshot::channel();
+            let mut plan = Box::pin(run_with_limits(
+                Phase::GroupRoutingPlan,
+                move || {
+                    let _ = executed_tx.send(());
+                    Ok(())
+                },
+                permits.clone(),
+                Some(Instant::now() + Duration::from_millis(500)),
+                |event| assert_eq!(event.outcome, Outcome::CallerCancelled),
+            ));
+            assert!(futures_util::poll!(&mut plan).is_pending());
+            assert_eq!(permits.available_permits(), 0);
+            drop(plan);
+            tokio::time::advance(Duration::from_millis(501)).await;
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            assert!(executed_rx.await.is_err(), "expired work ran after detach");
+            let permit = permits.acquire().await.unwrap();
+            drop(permit);
+            assert_eq!(permits.available_permits(), 1);
+        });
     }
 
     #[tokio::test]
