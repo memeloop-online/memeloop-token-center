@@ -10,9 +10,14 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: 189aa84beb8a6ab43f31d82d6def851b5bb3ae5a
           persist-credentials: false
       - name: Check production Runner isolation
         run: |
           test -f .github/workflows/k3s-runner-smoke.yml
           test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
           test "${RUNNER_OS}" = Linux
+          test "$(git rev-parse HEAD)" = 189aa84beb8a6ab43f31d82d6def851b5bb3ae5a
+          npm ci --ignore-scripts --no-audit
+      - name: Enforce repository TypeScript-only script policy
+        run: node --test tests/ops/repository-script-language-contract.test.ts
