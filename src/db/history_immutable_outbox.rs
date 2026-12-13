@@ -11,6 +11,19 @@ pub(crate) use event_capture::{
 };
 pub(super) use summary_batch::SummaryBatch;
 
+// Finish every SQL/archive lookup in the window before freezing its rows.
+// A buffered successor can otherwise hold the last pool slot while the
+// consumer awaits UPDATE and no longer polls that successor.
+fn preparation_windows<F: std::future::Future>(
+    pending: impl futures_util::Stream<Item = F>,
+) -> impl futures_util::Stream<Item = F::Output> {
+    use futures_util::{StreamExt, stream};
+    pending
+        .chunks(4)
+        .then(futures_util::future::join_all)
+        .flat_map(stream::iter)
+}
+
 /// Preserve the original scalar types rather than coercing unknown money to zero.
 fn original_row(row: &AnyRow) -> Result<Value, AppError> {
     let mut result = serde_json::Map::new();
@@ -951,10 +964,7 @@ impl Database {
                 Ok((identity, revision, Some(original), frozen))
             }
         });
-        // Only preparation runs concurrently, with bounded ArchiveStore I/O.
-        // Filling the speculative window cannot change revision delivery order:
-        // persist each result in order, then append and ACK through the caller.
-        let prepared = prepared.buffered(4);
+        let prepared = preparation_windows(prepared);
         futures_util::pin_mut!(prepared);
         while let Some(result) = prepared.next().await {
             let (identity, revision, original, frozen) = result?;
@@ -978,6 +988,30 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn request_history_freeze_can_acquire_the_only_slot_after_preparation() {
+        use futures_util::{StreamExt, stream};
+        let pool = tokio::sync::Semaphore::new(1);
+        let pending = stream::iter(0..5).map(|index| {
+            let pool = &pool;
+            async move {
+                if index == 1 {
+                    let _connection = pool.acquire().await.unwrap();
+                    tokio::task::yield_now().await;
+                } else if index == 0 {
+                    tokio::task::yield_now().await;
+                }
+                index
+            }
+        });
+        let prepared = super::preparation_windows(pending);
+        futures_util::pin_mut!(prepared);
+        for index in 0..5 {
+            assert_eq!(prepared.next().await, Some(index));
+            let _freeze = pool.try_acquire().expect("no suspended pool owner");
+        }
+    }
+
     use super::*;
     use crate::request_history::{HistoryIdentity, HistorySnapshot};
 

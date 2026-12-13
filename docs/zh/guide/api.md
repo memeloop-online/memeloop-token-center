@@ -1,5 +1,7 @@
 # API 总览
 
+[查看自动生成的 API 参考](../api/index.md) · [后端开户与每周额度](weekly-provisioning.md)
+
 MTC 为客户端提供模型请求接口和凭证范围内的自助查询接口。完整的公开字段与协议定义见仓库中的 [OpenAPI](https://github.com/memeloop-online/memeloop-token-center/blob/master/openapi/openapi.yaml)。
 
 ## 客户端接口

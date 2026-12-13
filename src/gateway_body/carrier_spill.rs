@@ -8,7 +8,7 @@ pub(super) struct CaptureSpill {
     activity: Option<crate::api::proxy::persistence::ArchiveActivity>,
     runtime: tokio::runtime::Handle,
     grouped_slots: bool,
-    attach_allowed: Arc<std::sync::atomic::AtomicBool>,
+    preserve_layout: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CaptureSpill {
@@ -17,7 +17,7 @@ impl CaptureSpill {
         persistence: &Arc<crate::api::proxy::persistence::Persistence>,
     ) -> Self {
         let grouped_slots = !attempt.following.is_empty();
-        let attach_allowed = attempt.attach_allowed.clone();
+        let preserve_layout = attempt.preserve_layout.clone();
         let activity = persistence.register_archive();
         let archive = attempt.archive.clone();
         Self {
@@ -26,7 +26,7 @@ impl CaptureSpill {
             activity: Some(activity),
             runtime: tokio::runtime::Handle::current(),
             grouped_slots,
-            attach_allowed,
+            preserve_layout,
         }
     }
 
@@ -36,10 +36,10 @@ impl CaptureSpill {
         result.map_err(|_| AppError::storage("carrier_spill_task_failed"))?
     }
 
-    pub(super) fn freeze_group_attachment(&self) {
+    pub(super) fn preserve_group_layout(&self) {
         if self.grouped_slots {
-            self.attach_allowed
-                .store(false, std::sync::atomic::Ordering::Release);
+            self.preserve_layout
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -102,7 +102,7 @@ pub(super) struct PreparedSpill {
     pub(super) owned_objects: Weak<Mutex<OwnedCarrierObjects>>,
     pub(super) bytes: Bytes,
     pub(super) following: Vec<(Arc<Mutex<Segment>>, Bytes)>,
-    pub(super) attach_allowed: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) preserve_layout: Arc<std::sync::atomic::AtomicBool>,
     pub(super) owner: CarrierObjectOwner,
     pub(super) locator: String,
     pub(super) transport: SpillTransport,
@@ -183,7 +183,7 @@ impl PreparedSpill {
             owned_objects,
             bytes,
             following,
-            attach_allowed,
+            preserve_layout,
             owner,
             locator,
             transport,
@@ -234,9 +234,7 @@ impl PreparedSpill {
             // BodyCarrier::drop takes this same ledger. Exactly one side
             // keeps responsibility for releasing the confirmed object.
             let mut owned_objects = owned_objects.lock().unwrap();
-            if !attach_allowed.load(std::sync::atomic::Ordering::Acquire) {
-                false
-            } else if let Some((_, settled)) = owned_objects
+            if let Some((_, settled)) = owned_objects
                 .iter_mut()
                 .find(|(candidate, _)| candidate == &owner)
             {
@@ -253,9 +251,30 @@ impl PreparedSpill {
                         return Err(AppError::storage("carrier_spill_generation_changed"));
                     }
                 }
-                *current = Segment::Object(staged);
-                for (slot, _) in &following {
-                    *slot.lock().unwrap() = Segment::Ram(Bytes::new());
+                if preserve_layout.load(std::sync::atomic::Ordering::Acquire) {
+                    // A reader may already have consumed any RAM prefix. Each
+                    // replacement is equivalent on its own, with one PUT owner.
+                    let object = Arc::new(staged);
+                    let mut offset = 0;
+                    let mut part = |bytes: &Bytes| {
+                        let length = bytes.len() as u64;
+                        let segment = Segment::Object(ObjectSegment {
+                            object: object.clone(),
+                            offset,
+                            length,
+                        });
+                        offset += length;
+                        segment
+                    };
+                    *current = part(&bytes);
+                    for (slot, bytes) in &following {
+                        *slot.lock().unwrap() = part(bytes);
+                    }
+                } else {
+                    *current = Segment::Object(staged.into());
+                    for (slot, _) in &following {
+                        *slot.lock().unwrap() = Segment::Ram(Bytes::new());
+                    }
                 }
                 *settled = true;
                 true

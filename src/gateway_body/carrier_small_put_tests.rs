@@ -159,7 +159,7 @@ async fn real_s3_small_spill_lost_ack_retains_source_and_routes_both_backends() 
             );
         }
         let reference = match &*carrier.segments[0].lock().unwrap() {
-            Segment::Object(r) => r.clone(),
+            Segment::Object(r) => (*r.object).clone(),
             _ => panic!("confirmed PUT must replace segment"),
         };
         assert_eq!(
@@ -264,7 +264,7 @@ async fn real_s3_small_spill_compares_previous_multipart_at_same_distribution_an
                         assert!(carrier.offload_one().await.unwrap());
                         hold_us = began.elapsed().as_micros() as u64;
                         let locator = match &*carrier.segments[0].lock().unwrap() {
-                            Segment::Object(r) => r.object_locator.clone(),
+                            Segment::Object(r) => r.object.object_locator.clone(),
                             _ => unreachable!(),
                         };
                         assert_eq!(
@@ -361,7 +361,7 @@ async fn real_s3_workspace_range_round_trip_comparison() {
     assert!(carrier.offload_one().await.unwrap());
     assert_eq!(memory.snapshot().0, 0);
     let reference = match &*carrier.segments[0].lock().unwrap() {
-        Segment::Object(reference) => reference.clone(),
+        Segment::Object(reference) => (*reference.object).clone(),
         Segment::Ram(_) => panic!("fixture was not offloaded"),
     };
     for window in [64 * 1024, 256 * 1024, 256 * 1024, 64 * 1024] {

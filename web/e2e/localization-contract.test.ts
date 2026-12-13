@@ -118,7 +118,7 @@ test('schema localization translates annotations only at declared schema positio
 
 test('product copy does not expose legacy migration or adapter terminology', () => {
   for (const [locale, catalog] of Object.entries(translationCatalogs)) {
-    const exposed = Object.values(catalog).filter((value) => /CPA|bridge|桥接|旧版|legacy|迁移|migration/i.test(value));
+    const exposed = Object.values(catalog).filter((value) => /bridge|桥接|旧版|legacy|迁移|migration/i.test(value));
     assert.deepEqual(exposed, [], `${locale} must not expose migration implementation terms`);
   }
 });

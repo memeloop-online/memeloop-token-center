@@ -49,6 +49,34 @@ impl ArchiveStore {
         })
     }
 
+    /// Raw response placement follows the authenticated attempt, which may
+    /// select a different backend than the default tenant CAS.
+    pub(crate) async fn put_resident_response(
+        &self,
+        tenant: Uuid,
+        expected: &StagedArchiveObject,
+        segments: &[Bytes],
+    ) -> Result<CasArchiveObject, AppError> {
+        let object = self.staged_cas_reference(tenant, expected)?;
+        let mut hash = blake3::Hasher::new();
+        for segment in segments {
+            hash.update(segment);
+        }
+        let payload: PutPayload = segments.iter().cloned().collect();
+        if payload.content_length() as u64 != object.size_bytes
+            || hash.finalize().to_hex().as_str() != object.blake3_digest
+            || object.object_locator.ends_with(compressed::SUFFIX)
+        {
+            return Err(AppError::storage(
+                "response_carrier_stage_identity_mismatch",
+            ));
+        }
+        self.create_cas_payload(&object.object_locator, payload)
+            .await?;
+        self.verify_tenant_content(tenant, &object).await?;
+        Ok(object)
+    }
+
     /// Single-frame semantic bodies use the same immutable key and wire format
     /// as staged publication. Only a definitive miss permits a conditional PUT.
     pub(super) async fn publish_small_atom(

@@ -1562,6 +1562,62 @@ async fn source_contract(database_url: String) {
                     .unwrap();
             assert_eq!(retained, qualified);
             set_pointer(locator.clone()).await.unwrap();
+            if matches!(fixture.state.db.backend, DatabaseBackend::PostgreSql) {
+                let mut writer = fixture.state.db.pool.begin().await.unwrap();
+                sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+                    .bind(fixture.request_id.to_string())
+                    .fetch_one(&mut *writer)
+                    .await
+                    .unwrap();
+                let bound = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    fixture.state.db.bind_raw_capture_for_projection(
+                        fixture.identity.tenant_id,
+                        fixture.request_id,
+                        "request",
+                        &object,
+                        owner,
+                    ),
+                )
+                .await
+                .expect("projection must yield while gateway owns request")
+                .unwrap();
+                assert!(!bound);
+                let attempts: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM archive_staging_attempts WHERE attempt_id=$1",
+                )
+                .bind(fixture.request_id.to_string())
+                .fetch_one(&mut *writer)
+                .await
+                .unwrap();
+                assert_eq!(attempts, 0);
+                writer.rollback().await.unwrap();
+            }
+            sqlx::query("INSERT INTO request_archive_spools (request_id,tenant_id,reservation_id,state,next_attempt_at,created_at,updated_at,expires_at) VALUES ($1,$2,$3,'capturing',1,1,1,9223372036854775807)")
+                .bind(fixture.request_id.to_string())
+                .bind(fixture.identity.tenant_id.to_string())
+                .bind(fixture.identity.reservation_id.to_string())
+                .execute(&fixture.state.db.pool).await.unwrap();
+            assert!(
+                !fixture
+                    .state
+                    .db
+                    .bind_raw_capture_for_projection(
+                        fixture.identity.tenant_id,
+                        fixture.request_id,
+                        "request",
+                        &object,
+                        owner
+                    )
+                    .await
+                    .unwrap(),
+                "an active spool is not a missing registration"
+            );
+            sqlx::query("DELETE FROM request_archive_spools WHERE request_id=$1")
+                .bind(fixture.request_id.to_string())
+                .execute(&fixture.state.db.pool)
+                .await
+                .unwrap();
         }
         fixture.assert_completed_by(owner, true).await;
         let retained: String =
@@ -1570,10 +1626,6 @@ async fn source_contract(database_url: String) {
                 .fetch_one(&fixture.state.db.pool)
                 .await
                 .unwrap();
-        assert_eq!(
-            retained, locator,
-            "no attempt receipt means no source retirement"
-        );
         let root = fixture
             .state
             .archive
@@ -1581,6 +1633,43 @@ async fn source_contract(database_url: String) {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(retained, root.object_locator);
+        let marker: String = sqlx::query_scalar(
+            "SELECT historical_retirement FROM archive_staging_attempts WHERE attempt_id=$1
+             AND owner_kind='proxy_request' AND owner_id=$1 AND purpose='request'
+             AND backend_identity IS NULL AND state='cleanup_pending' AND lease_owner IS NULL
+             AND intent_digest=$2 AND writer_owner='projection-recovery'",
+        )
+        .bind(fixture.request_id.to_string())
+        .bind(&root.blake3_digest)
+        .fetch_one(&fixture.state.db.pool)
+        .await
+        .unwrap();
+        let hold: serde_json::Value = serde_json::from_str(&marker).unwrap();
+        assert_eq!(hold["old_locator"], locator);
+        assert_eq!(hold["bare"], true);
+        assert!(hold["session_v1"].is_null());
+        fixture
+            .state
+            .db
+            .recover_semantic_raw_retirement()
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.state.archive.get(&locator).await.unwrap(),
+            original,
+            "restoring the hold cannot stand in for history readback"
+        );
+        assert_eq!(
+            fixture
+                .state
+                .archive
+                .raw_capture_reference(fixture.identity.tenant_id, fixture.request_id, "request")
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&root)
+        );
         assert_eq!(root.size_bytes, original.len() as u64);
         assert_eq!(
             root.blake3_digest,
@@ -2113,7 +2202,11 @@ async fn sqlite_source_identity_recovers_after_request_drop_and_missing_binding(
 
 #[tokio::test]
 async fn postgres_source_identity_recovers_after_request_drop_and_missing_binding() {
-    run_postgres(None, source_contract).await;
+    run_postgres(
+        Some("missing source registration requires PostgreSQL"),
+        source_contract,
+    )
+    .await;
 }
 
 fn archive_bodies() -> [(BufferedArchivePurpose, Bytes); 2] {
@@ -3915,6 +4008,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             let created_at = sqlx::query_scalar("SELECT created_at FROM request_record_locators WHERE id=$1")
                 .bind(request.to_string()).fetch_one(&db.pool).await.unwrap();
             let mut exact = super::ExactSecondaryBodyClaim {
+                bound_sources: None,
                 expected_history_target: None,
                 tenant_id: tenant,
                 key_id: fixture.key.key_id,
@@ -4078,24 +4172,26 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             assert!(db.historical_staging_retirement_held(lease.key).await.unwrap(),
                 "ordinary recovery cannot authorize a Shadow deletion");
             }
-            let reaper = if handoff_mode {
+            let isolated_reaper;
+            let cleanup = if handoff_mode {
                 // The cleanup worker can read the original manifest and staging
                 // object, but its read store cannot fetch either remote CAS.
                 let local = crate::archive::ArchiveStore::memory_for_test();
                 assert_eq!(local.put_tenant_content(tenant, manifest.clone()).await.unwrap(), publication.manifest);
                 assert!(local.verify_tenant_content(tenant, &sources[0]).await.is_err());
                 assert!(local.verify_tenant_content(tenant, &sources[1]).await.is_err());
-                ArchiveReaper::new(db.clone().with_archive(local), archive.clone(),
-                    ArchiveStagingLeaseOwner::new("isolated-staging-reaper").unwrap())
-            } else { reaper };
+                isolated_reaper = ArchiveReaper::new(db.clone().with_archive(local), archive.clone(),
+                    ArchiveStagingLeaseOwner::new("isolated-staging-reaper").unwrap());
+                &isolated_reaper
+            } else { &reaper };
             let history_head: (i64, Option<i64>, Option<String>) = sqlx::query_as(
                 "SELECT head_revision, acknowledged_revision, acknowledged_hash FROM request_history_identities WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3",
             ).bind(request.to_string()).bind(tenant.to_string()).bind(fixture.key.key_id.to_string())
                 .fetch_one(&db.pool).await.expect("real delivery must create the exact native history head");
             assert_eq!(history_head.1, Some(history_head.0), "real delivery must acknowledge the current native revision");
             assert!(history_head.2.is_some(), "current native acknowledgement must carry its immutable digest");
-            assert_eq!(reaper.reap_reviewed_staging(&exact, carrier.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::Protected);
-            assert_eq!(reaper.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::FirstEmpty);
+            assert_eq!(cleanup.reap_reviewed_staging(&exact, carrier.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::Protected);
+            assert_eq!(cleanup.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::FirstEmpty);
             if !handoff_mode {
                 exact.expected_history_target = Some(reader.target_identity().await.unwrap());
                 assert!(!reaper.prepare_reviewed_staging(&exact, lease.key.attempt_id, handoff.path()).await.unwrap(),
@@ -4125,7 +4221,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             let retry_at = first.next_cleanup_at.unwrap();
             let wait = retry_at.saturating_sub(unix_millis()).saturating_add(100);
             tokio::time::sleep(std::time::Duration::from_millis(wait.max(0) as u64)).await;
-            assert_eq!(reaper.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::Cleaned);
+            assert_eq!(cleanup.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::Cleaned);
             let second = db
                 .archive_staging_attempt(lease.key.attempt_id)
                 .await
@@ -4145,6 +4241,57 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             );
             assert_eq!(archive.get(&initial.object_locator).await.unwrap(), bytes);
             assert_eq!(archive.get(&carrier_locator).await.unwrap(), bytes);
+            if handoff_mode {
+                // Emulate a completed projection whose bare request was never
+                // registered. The raw roots have already retired.
+                use sha2::{Digest, Sha256};
+                let bare = format!("staging/proxy/{request}/request/{request}/body.json");
+                archive.put(&bare, bytes.clone()).await.unwrap();
+                change_fixture_source(bare.clone()).await;
+                let snapshot: String = sqlx::query_scalar(
+                    "UPDATE conversation_projection_outbox SET lease_owner=NULL, lease_expires_at=NULL,
+                     terminal_lease_owner=NULL, terminal_lease_expires_at=NULL
+                     WHERE request_id=$1 RETURNING semantic_snapshot_json")
+                    .bind(request.to_string()).fetch_one(&db.pool).await.unwrap();
+                exact.request.object_locator = bare.clone();
+                exact.response = sources[1].clone();
+                exact.expected_history_target = Some(reader.target_identity().await.unwrap());
+                assert!(!db.bind_reviewed_projected_request(&exact, Some(handoff.path())).await.unwrap(),
+                    "the snapshot digest must be reviewed");
+                exact.semantic_snapshot_sha256 = format!("{:x}", Sha256::digest(snapshot.as_bytes()));
+                let mut locked = db.begin_write_transaction().await.unwrap();
+                sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+                    .bind(request.to_string()).fetch_one(&mut *locked).await.unwrap();
+                assert!(!db.bind_reviewed_projected_request(&exact, Some(handoff.path())).await.unwrap());
+                locked.rollback().await.unwrap();
+                assert!(db.archive_staging_attempt(request).await.unwrap().is_none());
+                assert!(!db.bind_reviewed_projected_request(&exact, None).await.unwrap());
+                let mut input = serde_json::json!({
+                    "publication": publication, "key_id": exact.key_id, "created_at": created_at,
+                    "semantic_snapshot_sha256": exact.semantic_snapshot_sha256,
+                    "expected_history_target": exact.expected_history_target,
+                });
+                input["publication"]["revision"] = serde_json::json!(publication.revision + 1);
+                assert!(db.reviewed_session_input(input.to_string().as_bytes()).await.is_err());
+                input["publication"]["revision"] = serde_json::json!(publication.revision);
+                let input = serde_json::to_vec(&input).unwrap();
+                let reviewed = db.reviewed_session_input(&input).await.unwrap();
+                assert!(db.bind_reviewed_projected_request(&reviewed, None).await.unwrap());
+                assert!(db.bind_reviewed_projected_request(&exact, Some(handoff.path())).await.unwrap());
+                let exact = db.reviewed_session_input(&input).await.unwrap();
+                assert!(db.bind_reviewed_projected_request(&exact, None).await.unwrap());
+                assert_eq!(db.reviewed_session_body_history_sources(&exact, None).await.unwrap().unwrap().1, sources);
+                assert_eq!(reaper.reap_reviewed_staging(&exact, request).await.unwrap(),
+                    ReviewedStagingCleanup::Protected, "a previous history ACK cannot release the new hold");
+                assert_eq!(archive.get(&bare).await.unwrap(), bytes);
+                let current = crate::request_history::exact_native::deliver(db, &writer, &reader, &identity)
+                    .await.unwrap();
+                assert!(current.revision > delivered.revision);
+                assert!(db.prepare_reviewed_staging_cleanup(&exact, request, None).await.unwrap().is_some());
+                assert_eq!(archive.get(&bare).await.unwrap(), bytes);
+                assert_eq!(cleanup.reap_reviewed_staging(&exact, request).await.unwrap(),
+                    ReviewedStagingCleanup::FirstEmpty);
+            }
             fixture.state.db.close().await;
         },
     )
@@ -4234,24 +4381,46 @@ async fn exact_prefix_contract(url: String) {
 
     let mut tx = db.pool.begin().await.unwrap();
     let mut branch = atoms[..=split].to_vec();
-    branch[split] = atoms[split + 1].clone();
+    let shared = 40;
+    branch[shared] = atoms[split + 1].clone();
     let fork = build_prefix(&branch);
     materialize_conversation_content_in_transaction(
         &mut tx,
         &tenant,
-        &branch[split..],
-        &fork[split..],
+        &branch[shared..],
+        &fork[shared..],
+        2,
+    )
+    .await
+    .unwrap();
+    // Two different depths share most of their missing ancestry. Both
+    // branches diverge from the stored exact chain well beyond one page.
+    let fork_at = 805;
+    let mut sibling = branch[..972].to_vec();
+    sibling[fork_at] = atoms[split + 2].clone();
+    let sibling_nodes = build_prefix(&sibling);
+    materialize_conversation_content_in_transaction(
+        &mut tx,
+        &tenant,
+        &sibling[fork_at..],
+        &sibling_nodes[fork_at..],
         2,
     )
     .await
     .unwrap();
     let stored = materialize(&mut tx).await;
     let hashes = bounded_atom_hashes(&branch);
-    let candidates = sqlx::query("SELECT CAST($1 AS TEXT) AS atom_hashes_json")
-        .bind(serde_json::to_string(&prefix_storage::Fingerprint::from_hashes(&hashes)).unwrap())
-        .fetch_all(&mut *tx)
-        .await
-        .unwrap();
+    let sibling_hashes = bounded_atom_hashes(&sibling);
+    let candidates = sqlx::query(
+        "SELECT CAST($1 AS TEXT) AS atom_hashes_json UNION ALL SELECT CAST($2 AS TEXT)",
+    )
+    .bind(serde_json::to_string(&prefix_storage::Fingerprint::from_hashes(&hashes)).unwrap())
+    .bind(
+        serde_json::to_string(&prefix_storage::Fingerprint::from_hashes(&sibling_hashes)).unwrap(),
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
     let prepared = prefix_storage::PreparedCandidatePaths::load(
         &mut tx,
         tenant.clone(),
@@ -4268,6 +4437,16 @@ async fn exact_prefix_contract(url: String) {
         prefix_storage::candidate_hashes(&candidates[0], graph).unwrap(),
         hashes
     );
+    assert_eq!(
+        prefix_storage::candidate_hashes(&candidates[1], graph).unwrap(),
+        sibling_hashes
+    );
+    let expected = branch.len() - shared + sibling.len() - fork_at;
+    assert_eq!(graph.nodes.len(), nodes.len() + expected);
+    assert_eq!(graph.page_sizes.iter().sum::<usize>(), expected);
+    let budget = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
+    assert!(graph.page_sizes.iter().all(|count| *count <= budget));
+    assert!(graph.page_sizes.len() > 1);
     sqlx::query("UPDATE context_nodes SET atom_hash='corrupt' WHERE tenant_id=$1 AND depth=2")
         .bind(&tenant)
         .execute(&mut *tx)
@@ -4357,6 +4536,7 @@ async fn exact_secondary_claim_contract(url: String) {
     sqlx::query("UPDATE conversation_projection_outbox SET projected_at=NULL,semantic_snapshot_json=$1,lease_owner='terminal-v118',lease_expires_at=9223372036854775807,terminal_lease_owner=NULL,terminal_lease_expires_at=NULL WHERE request_id=$2")
         .bind(snapshot).bind(&id).execute(&db.pool).await.unwrap();
     let mut exact = super::ExactSecondaryBodyClaim {
+        bound_sources: None,
         expected_history_target: None,
         tenant_id: fixture.key.tenant_id,
         key_id: fixture.key.key_id,

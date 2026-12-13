@@ -144,7 +144,7 @@ pub(in crate::api) async fn list_keys(
     if query
         .creation_source
         .as_deref()
-        .is_some_and(|value| !matches!(value, "manual" | "api" | "unknown" | "manual_or_unknown"))
+        .is_some_and(|value| !matches!(value, "manual" | "api" | "unknown"))
     {
         return Err(AppError::BadRequest("invalid creation_source".into()));
     }

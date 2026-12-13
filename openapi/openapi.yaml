@@ -436,7 +436,7 @@ paths:
         - name: creation_source
           in: query
           description: Creation origin, applied before pagination. Historical identities retain unknown provenance. Deleted identities are excluded.
-          schema: { type: string, enum: [manual, api, unknown, manual_or_unknown] }
+          schema: { type: string, enum: [manual, api, unknown] }
         - $ref: '#/components/parameters/CredentialListLimit500'
         - $ref: '#/components/parameters/BeforeCreatedAt'
         - $ref: '#/components/parameters/BeforeId'
@@ -472,6 +472,13 @@ paths:
         content:
           application/json:
             schema: { $ref: '#/components/schemas/CreateClientCredentialRequest' }
+            example:
+              tenant_external_id: example-app
+              principal_external_id: member-42
+              alias: member-42
+              currency: USD
+              initial_balance: '0'
+              route_group_ids: ['00000000-0000-4000-8000-000000000042']
       responses:
         '201':
           description: Newly issued or idempotently replayed one-time credential.
@@ -5174,6 +5181,18 @@ paths:
         content:
           application/json:
             schema: { $ref: '#/components/schemas/ReconcileEntitlementRequest' }
+            example:
+              tenant_external_id: example-app
+              account_id: '00000000-0000-4000-8000-000000000043'
+              provider: example-app
+              external_subscription_id: member-42
+              external_cycle_id: week-2026-01-05
+              period_start: 1767571200000
+              period_end: 1768176000000
+              currency: USD
+              desired: '10.00'
+              version: 1
+              source: weekly-plan
       responses:
         '201':
           description: Created or updated entitlement snapshot, including its exact net ledger movement.
@@ -9865,12 +9884,20 @@ components:
     CredentialPolicy:
       type: object
       additionalProperties: false
+      description: Omitted or null rate and concurrency limits impose no credential-level cap.
       properties:
-        requests_per_minute: { type: integer, format: int64, minimum: 1, maximum: 4294967295, default: 60 }
-        tokens_per_minute: { type: integer, format: int64, minimum: 1, maximum: 9007199254740991, default: 100000 }
-        max_concurrency: { type: integer, format: int64, minimum: 1, maximum: 4294967295, default: 4 }
+        requests_per_minute: { type: [integer, 'null'], format: int64, minimum: 1, maximum: 4294967295 }
+        tokens_per_minute: { type: [integer, 'null'], format: int64, minimum: 1, maximum: 9007199254740991 }
+        max_concurrency: { type: [integer, 'null'], format: int64, minimum: 1, maximum: 4294967295 }
+        enforcement_mode:
+          type: string
+          enum: [prepaid, metered_unlimited]
+          default: prepaid
+          description: Prepaid enforces balance and policy limits synchronously. Metered unlimited records exact postpaid usage without those shared admission limits.
         daily_budget: { oneOf: [{ $ref: '#/components/schemas/NonNegativeMoney' }, { type: 'null' }] }
-        weekly_budget: { oneOf: [{ $ref: '#/components/schemas/NonNegativeMoney' }, { type: 'null' }] }
+        weekly_budget:
+          description: Rolling 168-hour spending limit in the account currency. This does not fund the account or reset at a calendar boundary.
+          oneOf: [{ $ref: '#/components/schemas/NonNegativeMoney' }, { type: 'null' }]
         lifetime_budget: { oneOf: [{ $ref: '#/components/schemas/NonNegativeMoney' }, { type: 'null' }] }
     CreateClientCredentialRequest:
       type: object

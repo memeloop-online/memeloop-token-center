@@ -33,6 +33,7 @@ mod conversation_stream;
 mod download;
 mod durable_roots;
 mod history_roots;
+mod memory_transport;
 mod multipart;
 mod objects;
 mod path;
@@ -41,8 +42,6 @@ mod raw_cache;
 mod raw_capture;
 mod raw_reader_authority;
 pub(crate) mod request_source_recovery;
-#[cfg(test)]
-mod single_put_test_transport;
 mod write_observation;
 pub(crate) use raw_capture::RawPublicationSettlement;
 pub use raw_reader_authority::{CanonicalRawProof, RawReaderAuthority};

@@ -24,12 +24,14 @@ test('pricing comparison, deferred usage, provenance and editor drafts remain tr
     assert.match(prepaid, /9,007,199,254,740,991/);
     assert.match(prepaid, /Not set/);
     assert.doesNotMatch(prepaid, /Unlimited/);
-    assert.doesNotMatch(await page.locator('body').innerText(), /cpamp:|copied:/);
+    assert.doesNotMatch(await page.locator('body').innerText(), /archive:|copied:/);
+    assert.equal(await page.getByText('Imported', { exact: true }).count(), 2);
+    assert.equal(await page.getByText('https://prices.example/catalog', { exact: true }).isVisible(), true);
     assert.equal(await page.getByText('models.dev', { exact: true }).isVisible(), true);
     const details = page.locator('.price-provenance').first();
     await details.focus();
     await page.getByRole('tooltip').waitFor();
-    assert.match(await page.getByRole('tooltip').innerText(), /cpamp:import-run/);
+    assert.equal(await page.getByRole('tooltip').innerText(), 'Original source record: Imported');
     assert.equal(await page.locator('details').count(), 0);
     for (const width of [390, 1440]) {
       await page.setViewportSize({ width, height: 900 });

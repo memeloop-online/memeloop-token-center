@@ -344,7 +344,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         { ...credential('Manual workspace', 'default', 'key-manual'), creation_source: 'manual' },
         { ...credential('API workspace', 'default', 'key-api'), creation_source: 'api' },
       ];
-      return json(rows.filter(row => !deletedClientIds.has(row.key_id) && (!source || row.creation_source === source || (source === 'manual_or_unknown' && row.creation_source === 'manual'))));
+      return json(rows.filter(row => !deletedClientIds.has(row.key_id) && (!source || row.creation_source === source)));
     }
     if (scenario === 'client-filter') {
       const search = url.searchParams.get('search');
