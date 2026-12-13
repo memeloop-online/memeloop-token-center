@@ -24,9 +24,19 @@ pub(crate) mod pending_terminal;
 pub(crate) struct ProxyLifecycleCounter {
     active: AtomicUsize,
     idle: tokio::sync::Notify,
+    renewals: Option<Arc<owner::OwnerRenewals>>,
 }
 
 impl ProxyLifecycleCounter {
+    pub(crate) fn with_renewals(database: Database) -> Self {
+        Self {
+            renewals: database
+                .batches_proxy_owners()
+                .then(|| owner::OwnerRenewals::start(database)),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn start(self: &Arc<Self>) -> ProxyLifecycleActivity {
         self.active.fetch_add(1, Ordering::AcqRel);
         ProxyLifecycleActivity {
@@ -65,9 +75,11 @@ impl ProxyLifecycleActivity {
         started: tokio::time::Instant,
         lost: tokio::sync::watch::Sender<bool>,
     ) {
-        self.owner = Some(owner::RequestOwnerLease::from_admission(
-            database, identity, started, lost,
-        ));
+        self.owner = Some(if let Some(renewals) = &self.counter.renewals {
+            renewals.track(identity, started, lost)
+        } else {
+            owner::RequestOwnerLease::from_admission(database, identity, started, lost)
+        });
     }
 }
 
