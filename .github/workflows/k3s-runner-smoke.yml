@@ -4,40 +4,16 @@ on:
 permissions:
   contents: read
 jobs:
-  fonts:
+  endpoints:
     runs-on: k3s-staging-runner
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: web
+    timeout-minutes: 4
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/local-debian-tools
-        with:
-          profile: browser
-      - name: Report actual font metrics and browser fallback
+      - name: Measure official registry and signing endpoints through existing runner routes
         run: |
+          set -euo pipefail
           test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
-          npm ci --no-audit
-          npx --no-install playwright install chromium
-          echo "LANG=$LANG"
-          for family in 'system-ui' sans-serif 'sans-serif:lang=zh-cn' 'Arial' 'Inter'; do fc-match "$family" || true; done
-          dpkg-query -W -f='${Package} ${Version}\n' 'fonts-*' | sort
-          node --input-type=module <<'NODE'
-          import { chromium } from 'playwright';
-          const browser = await chromium.launch();
-          const page=await browser.newPage();
-          const session=await page.context().newCDPSession(page);
-          await session.send('DOM.enable');
-          await session.send('CSS.enable');
-          await page.setContent(`<html lang="zh-CN"><div id="a" style="width:max-content;font:600 12px / 20px Inter,ui-sans-serif,system-ui,sans-serif">编辑</div><div id="b" style="width:max-content;font:400 12px / 20px Inter,ui-sans-serif,system-ui,sans-serif">Production Codex · csil.ai.automation@example.test</div></html>`);
-          const {root}=await session.send('DOM.getDocument');
-          for(const selector of ['#a','#b']) {
-            const {nodeId}=await session.send('DOM.querySelector',{nodeId:root.nodeId,selector});
-            console.log(selector,await page.locator(selector).boundingBox(),await session.send('CSS.getPlatformFontsForNode',{nodeId}));
-          }
-          await browser.close();
-          NODE
-          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/usage-numeric-metric-contract.test.ts e2e/request-diagnostics-browser-contract.test.ts e2e/shared-controls-browser-contract.test.ts e2e/operator-directory-browser-contract.test.ts
+          for endpoint in https://ghcr.io/v2/ https://tuf-repo-cdn.sigstore.dev/timestamp.json https://rekor.sigstore.dev/api/v1/log; do
+            for attempt in 1 2; do
+              curl -sS --max-time 25 -o /dev/null -w "$endpoint $attempt http=%{http_code} connect=%{time_connect} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total}\n" "$endpoint" || echo "curl status=$?"
+            done
+          done
