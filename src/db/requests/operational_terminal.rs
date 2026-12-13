@@ -228,7 +228,7 @@ impl Database {
                 return Err(conflict());
             }
             super::terminal_projection::enqueue_unknown_terminal_projection_in_transaction(
-                &mut tx, &claim.request_id.to_string(),
+                &mut tx, &claim.request_id.to_string(), Some(created_at),
             ).await?;
         } else {
             // Use the frozen contract, not a mutable request/candidate lookup,
@@ -278,6 +278,7 @@ impl Database {
         super::terminal_projection::enqueue_unknown_terminal_projection_in_transaction(
             &mut tx,
             &claim.request_id.to_string(),
+            Some(created_at),
         )
         .await?;
             let draft_cursor = crate::db::RequestEventCursor { event_id: Uuid::nil().to_string(), event_at: terminal.completed_at };
