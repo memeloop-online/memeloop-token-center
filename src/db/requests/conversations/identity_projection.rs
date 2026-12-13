@@ -52,8 +52,7 @@ impl Database {
             Err(error) => {
                 let rolled_back = transaction.rollback().await.is_ok();
                 if rolled_back && error.is_projection_busy() {
-                    self.defer_busy_projection(lease_owner, request_id)
-                        .await?;
+                    self.defer_busy_projection(lease_owner, request_id).await?;
                 } else if rolled_back && error.retry_after_confirmed_rollback() {
                     self.try_schedule_rolled_back_conversation_retry(
                         request_id,

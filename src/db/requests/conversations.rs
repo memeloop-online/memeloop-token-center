@@ -2052,8 +2052,7 @@ impl Database {
                     "conversation projection transaction failed"
                 );
                 if exact.is_none() && rollback_confirmed && error.is_projection_busy() {
-                    self.defer_busy_projection(lease_owner, request_id)
-                        .await?;
+                    self.defer_busy_projection(lease_owner, request_id).await?;
                 } else if exact.is_none()
                     && rollback_confirmed
                     && error.retry_after_confirmed_rollback()
