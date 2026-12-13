@@ -1589,7 +1589,7 @@ async fn exhausted_archival_credit_records_failure_without_a_prefix_root() {
     let source_owner = producer.local_source_owner_for_test();
     // This paid prefix is still pending in the real producer when the next
     // frame exhausts source credit. It must drain without becoming a raw root.
-    assert!(producer.try_offer(Bytes::from(vec![b'p'; 64 * 1024])));
+    assert!(producer.try_offer(Bytes::from(vec![b'p'; super::CHUNK_BYTES - 1])));
     let paid_prefix = state.persistence.stream_memory.snapshot().0;
     assert!(paid_prefix > 0);
     let occupied_bytes = capacity - paid_prefix;

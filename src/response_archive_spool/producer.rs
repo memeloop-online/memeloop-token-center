@@ -616,6 +616,17 @@ impl CarrierCaptureInput {
     }
 
     fn offer(&mut self, bytes: Bytes) -> Result<(), CaptureOfferError> {
+        // The spill writer groups native frames as a scatter/gather payload.
+        // Preserve their allocation rather than copying them into a second
+        // prepaid block or leaving an unused coalescing tail behind.
+        if bytes.len() >= super::CHUNK_BYTES {
+            self.flush_offer()?;
+            let credit = self.reserve_offer(bytes.len())?;
+            return self.send_offer(OfferedCaptureChunk {
+                bytes: OfferedCaptureBytes::Original(bytes),
+                credit,
+            });
+        }
         if let Some(OfferedCaptureChunk {
             bytes: OfferedCaptureBytes::Coalesced(pending),
             ..
@@ -632,7 +643,6 @@ impl CarrierCaptureInput {
         }
         if let Some(pending) = self.pending.as_ref()
             && matches!(pending.bytes, OfferedCaptureBytes::Original(_))
-            && bytes.len() < CAPTURE_COALESCE_BYTES
             && pending.len() + bytes.len() <= CAPTURE_COALESCE_BYTES
         {
             // A pair larger than the current aggregation block can be sent
@@ -662,16 +672,11 @@ impl CarrierCaptureInput {
         }
         self.flush_offer()?;
         let credit = self.reserve_offer(bytes.len())?;
-        let offered = OfferedCaptureChunk {
+        self.pending = Some(OfferedCaptureChunk {
             bytes: OfferedCaptureBytes::Original(bytes),
             credit,
-        };
-        if offered.len() >= CAPTURE_COALESCE_BYTES {
-            self.send_offer(offered)
-        } else {
-            self.pending = Some(offered);
-            Ok(())
-        }
+        });
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2188,7 +2193,7 @@ mod tests {
     }
 
     #[test]
-    fn native_chunks_keep_original_credit_and_fall_back_without_copy_headroom() {
+    fn native_chunks_keep_original_credit_without_copy_headroom() {
         let a = Bytes::from(vec![b'a'; super::super::CHUNK_BYTES]);
         let b = Bytes::from(vec![b'b'; super::super::CHUNK_BYTES]);
         let addresses = (a.as_ptr(), b.as_ptr());
@@ -2196,10 +2201,9 @@ mod tests {
         let (mut input, mut receiver) = offered_input(2 * charged);
         input.offer(a).unwrap();
         assert_eq!(input.budget.snapshot().0, charged);
-        assert!(receiver.try_recv().is_err());
+        let a = receiver.try_recv().unwrap();
         input.offer(b).unwrap();
         input.flush_offer().unwrap();
-        let a = receiver.try_recv().unwrap();
         let b = receiver.try_recv().unwrap();
         assert_eq!((a.bytes.as_ptr(), b.bytes.as_ptr()), addresses);
         assert_eq!(input.budget.snapshot().0, 2 * charged);
@@ -2208,27 +2212,32 @@ mod tests {
     }
 
     #[test]
-    fn native_chunks_coalesce_to_the_bound_and_partial_cancel_returns_credit() {
+    fn native_chunks_keep_their_allocations_even_with_copy_headroom() {
         let (mut input, mut receiver) = offered_input(1024 * 1024);
         let chunk = super::super::CHUNK_BYTES;
+        let mut addresses = Vec::new();
         for index in 0..8 {
-            input.offer(Bytes::from(vec![index as u8; chunk])).unwrap();
+            let bytes = Bytes::from(vec![index as u8; chunk]);
+            addresses.push(bytes.as_ptr());
+            input.offer(bytes).unwrap();
         }
         input.flush_offer().unwrap();
         let mut actual = Vec::new();
         let mut count = 0;
         while let Ok(offered) = receiver.try_recv() {
-            assert!(offered.bytes.len() <= super::CAPTURE_COALESCE_BYTES);
+            assert_eq!(offered.bytes.as_ptr(), addresses[count]);
+            assert_eq!(offered.bytes.len(), chunk);
             actual.extend_from_slice(&offered.bytes);
             count += 1;
         }
-        assert_eq!(count, 3);
+        assert_eq!(count, 8);
         let expected = (0..8)
             .flat_map(|index| vec![index as u8; chunk])
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
         assert_eq!(input.budget.snapshot().0, 0);
-        input.offer(Bytes::from(vec![b'x'; chunk])).unwrap();
+        input.block_bytes = super::CAPTURE_COALESCE_BYTES;
+        input.offer(Bytes::from(vec![b'x'; chunk / 2])).unwrap();
         input.offer(Bytes::from(vec![b'y'; chunk / 2])).unwrap();
         let budget = input.budget.clone();
         assert_eq!(budget.snapshot().0, super::CAPTURE_COALESCE_BYTES + 256);
