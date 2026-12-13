@@ -33,7 +33,7 @@ impl server::Callback for CheckAccount {
 
 #[test]
 fn signed_post_alone_does_not_authorize_a_websocket() {
-    use crate::api::codex_transport::websocket::WireSession;
+    use crate::api::proxy::codex_transport::websocket::WireSession;
     use crate::plugin::provider_forward::ForwardRequest;
     let approved = ForwardRequest {
         path: "/responses",
