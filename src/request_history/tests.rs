@@ -2,6 +2,84 @@ use super::*;
 use serde_json::json;
 use uuid::Uuid;
 
+#[tokio::test]
+async fn maintenance_retries_only_the_overloaded_read() {
+    use axum::http::StatusCode;
+    use std::sync::{Arc, Mutex};
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let received = calls.clone();
+    let router = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |body: String| {
+            let mut log = received.lock().unwrap();
+            log.push(body);
+            let nth = log.len();
+            async move {
+                match nth {
+                    2 => (StatusCode::OK, [("X-ClickHouse-Exception-Code", "0")]),
+                    3 => (
+                        StatusCode::FORBIDDEN,
+                        [("X-ClickHouse-Exception-Code", "497")],
+                    ),
+                    _ => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [("X-ClickHouse-Exception-Code", "745")],
+                    ),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = ClickHouse::new(
+        reqwest::Client::new(),
+        &endpoint,
+        "default".into(),
+        "default".into(),
+        String::new(),
+    )
+    .unwrap();
+    let identity = HistoryIdentity {
+        source: "native".into(),
+        request_id: Uuid::now_v7(),
+        tenant_id: Uuid::now_v7(),
+        key_id: Uuid::now_v7(),
+        created_at: 42,
+    };
+    assert!(client.baseline_snapshot(&identity).await.unwrap().is_none());
+    assert!(matches!(
+        client.target_identity().await,
+        Err(HistoryError::Rejected {
+            code: Some(497),
+            ..
+        })
+    ));
+    assert!(matches!(
+        client.target_identity().await,
+        Err(HistoryError::Rejected {
+            code: Some(745),
+            ..
+        })
+    ));
+    assert!(
+        client
+            .rows::<serde_json::Value>(query::BoundQuery::new("SELECT 1"))
+            .await
+            .is_err()
+    );
+    assert!(client.initialize().await.is_err());
+    server.abort();
+    let log = calls.lock().unwrap();
+    assert_eq!(log.len(), 9);
+    assert!(log[0].contains("FINAL PREWHERE"));
+    assert_eq!(log[0], log[1]);
+    assert!(log[2..7].iter().all(|sql| sql.contains("system.tables")));
+    assert_eq!(log[7], "SELECT 1");
+    assert_eq!(log[8], SCHEMA);
+}
+
 #[test]
 fn history_integer_decoding_preserves_precision_and_nulls() {
     let mut row = json!({
