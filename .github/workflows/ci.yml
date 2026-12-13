@@ -38,6 +38,16 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /Cargo.toml
+            /Cargo.lock
+            /package.json
+            /package-lock.json
+            /web/package.json
+            /web/package-lock.json
+            /web/operator-ui-sdk/package.json
+            /charts/memeloop-token-center/Chart.yaml
+            /charts/memeloop-token-center/values.yaml
+            /openapi/openapi.json
+            /openapi/openapi.yaml
             /scripts/ci/detect-expensive-ci-scopes.ts
             /scripts/ci/resolve-release-metadata.ts
       - name: Fetch the exact pre-push commit if missing
@@ -1417,9 +1427,11 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      pull-requests: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -1471,6 +1483,8 @@ jobs:
             echo "Release $VERSION_TAG already exists; refusing to overwrite immutable assets" >&2
             exit 1
           fi
+          test "$(git rev-parse "refs/tags/$VERSION_TAG^{commit}")" = "$GITHUB_SHA"
+          node scripts/ci/github-release-notes.ts "$VERSION_TAG" "$GITHUB_SHA" "$RUNNER_TEMP/github-release-assets"
           mapfile -d '' assets < <(find "$RUNNER_TEMP/github-release-assets" -maxdepth 1 -type f ! -name RELEASE.md -print0 | sort -z)
           gh release create "$VERSION_TAG" "${assets[@]}" \
             --verify-tag \
