@@ -102,6 +102,12 @@ async fn pending_api_key_has_no_credential_or_traffic_until_separate_activation(
             .any(|a| a.id == id && a.can_rotate && a.credential_generation == 0)
     );
     let activate = json!({"tenant_external_id":"pending-tenant","status":"active","expected_updated_at":created["updated_at"]});
+    let mut disable = activate.clone();
+    disable["status"] = json!("disabled");
+    assert_eq!(
+        request(&state, "PATCH", &path, disable).await.0,
+        StatusCode::OK
+    );
     assert_eq!(
         request(&state, "PATCH", &path, activate).await.0,
         StatusCode::CONFLICT
@@ -129,6 +135,24 @@ async fn pending_api_key_has_no_credential_or_traffic_until_separate_activation(
     assert_eq!(saved["credential_generation"], 1);
     assert_eq!(saved["status"], "disabled");
     assert!(!saved.to_string().contains("synthetic-first-key"));
+    let (status, saved) = request(
+        &state,
+        "PUT",
+        &rotate,
+        json!({
+            "credential":{"type":"api_key","value":"synthetic-second-key"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["credential_generation"], 2);
+    assert_eq!(saved["status"], "disabled");
+    assert_eq!(
+        request(&state, "POST", &format!("{path}/models/sync"), json!({}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
     assert!(mock.received_requests().await.unwrap().is_empty());
     let activate = json!({"tenant_external_id":"pending-tenant","status":"active","expected_updated_at":saved["updated_at"]});
     let (status, active) = request(&state, "PATCH", &path, activate).await;

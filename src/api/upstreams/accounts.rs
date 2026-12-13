@@ -987,14 +987,28 @@ pub(in crate::api) async fn set_upstream_status(
         .db
         .require_upstream_tenant(account_id, &body.tenant_external_id)
         .await?;
-    if body.status == "active"
-        && state
-            .db
-            .upstream_rotation_target(account_id)
-            .await?
-            .1
-            .is_some()
+    if state
+        .db
+        .upstream_rotation_target(account_id)
+        .await?
+        .1
+        .is_some()
     {
+        if body.status == "disabled" {
+            let mut account = state
+                .db
+                .upstream_account_for_reauthorization(account_id, &body.tenant_external_id)
+                .await?;
+            if account.credential_generation != 0 {
+                return Err(AppError::Conflict(
+                    "reload the updated upstream account".into(),
+                ));
+            }
+            account.can_update_transport_proxy = false;
+            return Ok(Json(super::config_secrets::public_account(
+                &state, account,
+            )?));
+        }
         return Err(AppError::Conflict(
             "set an API key before enabling this upstream".into(),
         ));
@@ -1118,7 +1132,6 @@ pub(in crate::api) async fn rotate_upstream_credential(
         ));
     }
     let changes_proxy = credential.proxy().is_some();
-    let first_key = pending_config.is_some();
     let (credential, expected_generation) = if let Some(config) = pending_config {
         if !matches!(&credential, UpstreamCredential::ApiKey { .. }) {
             return Err(AppError::BadRequest(
@@ -1172,7 +1185,7 @@ pub(in crate::api) async fn rotate_upstream_credential(
         .await?;
     account.attach_proxy_metadata(&response_credential, state.config.key_pepper.as_bytes())?;
     super::restrict_transport_proxy_capability(&service, &mut account);
-    if changed && !first_key {
+    if changed && account.status == "active" {
         super::trigger_upstream_model_sync(state.clone(), account_id);
     }
     Ok(Json(super::config_secrets::public_account(
