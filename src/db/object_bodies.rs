@@ -545,12 +545,36 @@ impl Database {
                 return Ok(false);
             }
         }
-        if let Some(proof) = legacy.as_ref()
-            && !Self::hold_verified_legacy_staging(&mut transaction, request_id, &proof.staging)
+        if let Some(proof) = legacy.as_ref() {
+            // Gateway registration locks the request before inserting the
+            // attempt. Yield to it rather than racing the same unique key.
+            // SQLite already owns the write lock through BEGIN IMMEDIATE.
+            if matches!(self.backend, DatabaseBackend::PostgreSql)
+                && matches!(
+                    proof.staging.origin,
+                    StagingOrigin::PublishedBareRequest { .. }
+                )
+                && sqlx::query(
+                    "SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3
+                     AND created_at=$4 AND request_object=$5 FOR UPDATE SKIP LOCKED",
+                )
+                .bind(request_id.to_string())
+                .bind(tenant_id.to_string())
+                .bind(&proof.key_id)
+                .bind(proof.created_at)
+                .bind(&proof.staging.hold.old_locator)
+                .fetch_optional(&mut *transaction)
                 .await?
-        {
-            transaction.rollback().await?;
-            return Ok(false);
+                .is_none()
+            {
+                return Ok(false);
+            }
+            if !Self::hold_verified_legacy_staging(&mut transaction, request_id, &proof.staging)
+                .await?
+            {
+                transaction.rollback().await?;
+                return Ok(false);
+            }
         }
         let changed = sqlx::query(statement)
             .bind(&effective.object_locator)

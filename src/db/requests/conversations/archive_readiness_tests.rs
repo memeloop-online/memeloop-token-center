@@ -1562,6 +1562,37 @@ async fn source_contract(database_url: String) {
                     .unwrap();
             assert_eq!(retained, qualified);
             set_pointer(locator.clone()).await.unwrap();
+            if matches!(fixture.state.db.backend, DatabaseBackend::PostgreSql) {
+                let mut writer = fixture.state.db.pool.begin().await.unwrap();
+                sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+                    .bind(fixture.request_id.to_string())
+                    .fetch_one(&mut *writer)
+                    .await
+                    .unwrap();
+                let bound = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    fixture.state.db.bind_raw_capture_for_projection(
+                        fixture.identity.tenant_id,
+                        fixture.request_id,
+                        "request",
+                        &object,
+                        owner,
+                    ),
+                )
+                .await
+                .expect("projection must yield while gateway owns request")
+                .unwrap();
+                assert!(!bound);
+                let attempts: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM archive_staging_attempts WHERE attempt_id=$1",
+                )
+                .bind(fixture.request_id.to_string())
+                .fetch_one(&mut *writer)
+                .await
+                .unwrap();
+                assert_eq!(attempts, 0);
+                writer.rollback().await.unwrap();
+            }
             sqlx::query("INSERT INTO request_archive_spools (request_id,tenant_id,reservation_id,state,next_attempt_at,created_at,updated_at,expires_at) VALUES ($1,$2,$3,'capturing',1,1,1,9223372036854775807)")
                 .bind(fixture.request_id.to_string())
                 .bind(fixture.identity.tenant_id.to_string())
