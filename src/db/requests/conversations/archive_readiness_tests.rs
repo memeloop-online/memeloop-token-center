@@ -4238,6 +4238,43 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             );
             assert_eq!(archive.get(&initial.object_locator).await.unwrap(), bytes);
             assert_eq!(archive.get(&carrier_locator).await.unwrap(), bytes);
+            if handoff_mode {
+                // Emulate a completed projection whose bare request was never
+                // registered. The raw roots have already retired.
+                use sha2::{Digest, Sha256};
+                let bare = format!("staging/proxy/{request}/request/{request}/body.json");
+                archive.put(&bare, bytes.clone()).await.unwrap();
+                change_fixture_source(bare.clone()).await;
+                let snapshot: String = sqlx::query_scalar(
+                    "UPDATE conversation_projection_outbox SET lease_owner=NULL, lease_expires_at=NULL,
+                     terminal_lease_owner=NULL, terminal_lease_expires_at=NULL
+                     WHERE request_id=$1 RETURNING semantic_snapshot_json")
+                    .bind(request.to_string()).fetch_one(&db.pool).await.unwrap();
+                exact.request.object_locator = bare.clone();
+                exact.response = sources[1].clone();
+                exact.expected_history_target = Some(reader.target_identity().await.unwrap());
+                assert!(!db.bind_reviewed_projected_request(&exact, handoff.path()).await.unwrap(),
+                    "the snapshot digest must be reviewed");
+                exact.semantic_snapshot_sha256 = format!("{:x}", Sha256::digest(snapshot.as_bytes()));
+                let mut locked = db.begin_write_transaction().await.unwrap();
+                sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+                    .bind(request.to_string()).fetch_one(&mut *locked).await.unwrap();
+                assert!(!db.bind_reviewed_projected_request(&exact, handoff.path()).await.unwrap());
+                locked.rollback().await.unwrap();
+                assert!(db.archive_staging_attempt(request).await.unwrap().is_none());
+                assert!(db.bind_reviewed_projected_request(&exact, handoff.path()).await.unwrap());
+                assert!(db.bind_reviewed_projected_request(&exact, handoff.path()).await.unwrap());
+                assert_eq!(reaper.reap_reviewed_staging(&exact, request).await.unwrap(),
+                    ReviewedStagingCleanup::Protected, "a previous history ACK cannot release the new hold");
+                assert_eq!(archive.get(&bare).await.unwrap(), bytes);
+                let current = crate::request_history::exact_native::deliver(db, &writer, &reader, &identity)
+                    .await.unwrap();
+                assert!(current.revision > delivered.revision);
+                assert!(reaper.prepare_reviewed_staging(&exact, request, handoff.path()).await.unwrap());
+                assert_eq!(archive.get(&bare).await.unwrap(), bytes);
+                assert_eq!(reaper.reap_reviewed_staging(&exact, request).await.unwrap(),
+                    ReviewedStagingCleanup::FirstEmpty);
+            }
             fixture.state.db.close().await;
         },
     )

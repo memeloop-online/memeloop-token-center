@@ -1,5 +1,5 @@
 //! SQL acknowledgement of semantic content is distinct from financial ACK and
-//! from object upload. No locator, receipt digest, claim or balance is changed.
+//! from object upload. Reviewed pointer repair is separate from retirement.
 use super::*;
 
 #[cfg(test)]
@@ -433,14 +433,19 @@ impl Database {
         &self,
         exact: &crate::db::ExactSecondaryBodyClaim,
     ) -> Result<Option<ReviewedHistoryBinding>, AppError> {
-        let history = crate::request_history::HistoryIdentity {
+        Self::read_session_binding(&self.pool, &Self::reviewed_identity(exact), false).await
+    }
+
+    fn reviewed_identity(
+        exact: &super::ExactSecondaryBodyClaim,
+    ) -> crate::request_history::HistoryIdentity {
+        crate::request_history::HistoryIdentity {
             tenant_id: exact.tenant_id,
             request_id: exact.request_id,
             key_id: exact.key_id,
             created_at: exact.created_at,
             source: "native".into(),
-        };
-        Self::read_session_binding(&self.pool, &history, false).await
+        }
     }
 
     async fn read_session_binding<'e>(
@@ -514,6 +519,22 @@ impl Database {
         if published_manifest.is_none() {
             self.recover_semantic_coverage_scoped(Some(exact)).await?;
         }
+        self.reviewed_session_sources(exact, published_manifest, false)
+            .await
+    }
+
+    async fn reviewed_session_sources(
+        &self,
+        exact: &super::ExactSecondaryBodyClaim,
+        published_manifest: Option<&std::path::Path>,
+        repair_request: bool,
+    ) -> Result<
+        Option<(
+            ReviewedHistoryBinding,
+            [crate::archive::CasArchiveObject; 2],
+        )>,
+        AppError,
+    > {
         let Some(binding) = self.reviewed_history_binding(exact).await? else {
             return Ok(None);
         };
@@ -536,7 +557,8 @@ impl Database {
         let Some(response) = raw.response else {
             return Ok(None);
         };
-        if binding.request != raw.request.object_locator
+        if (binding.request != raw.request.object_locator
+            && !(repair_request && binding.request == exact.request.object_locator))
             || binding.response != response.object_locator
             || !crate::archive::same_raw_bytes(&exact.request, &raw.request)
             || !crate::archive::same_raw_bytes(&exact.response, &response)
@@ -553,6 +575,101 @@ impl Database {
             return Ok(None);
         }
         Ok(Some((binding, [raw.request, response])))
+    }
+
+    /// Repair only the reviewed bare pointer behind an acknowledged publication.
+    /// Raw roots may already be retired; the manifest and both CAS bodies must
+    /// still be readable. The unverified hold cannot authorize deletion.
+    pub async fn bind_reviewed_projected_request(
+        &self,
+        exact: &super::ExactSecondaryBodyClaim,
+        manifest: &std::path::Path,
+    ) -> Result<bool, AppError> {
+        use sha2::{Digest, Sha256};
+        let Some(expected) = exact.expected_history_target.as_ref() else {
+            return Ok(false);
+        };
+        let id = exact.request_id;
+        let old = &exact.request.object_locator;
+        let Some(proof) = super::object_bodies::VerifiedLegacyStaging::published_request(
+            id,
+            old,
+            &exact.request.blake3_digest,
+        ) else {
+            return Ok(false);
+        };
+        if !proof.validates_owner(id)?
+            || exact.expected_terminal_lease_owner.is_some()
+            || exact.expected_terminal_lease_expires_at.is_some()
+        {
+            return Ok(false);
+        }
+        let Some((binding, [request, response])) = self
+            .reviewed_session_sources(exact, Some(manifest), true)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if exact.response != response
+            || !self
+                .body_archive()?
+                .verified_legacy_source(old, &request)
+                .await?
+            || self.reviewed_history_reader(expected).await?.is_none()
+        {
+            return Ok(false);
+        }
+        let mut tx = self.begin_write_transaction().await?;
+        if self
+            .lock_request_copy_authority(&mut tx, expected)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let snapshot = sqlx::query_scalar::<_, String>(
+            "SELECT o.semantic_snapshot_json FROM conversation_projection_outbox o
+             JOIN request_records r ON r.id=o.request_id AND r.tenant_id=o.tenant_id AND r.key_id=o.key_id
+             WHERE o.request_id=$1 AND o.tenant_id=$2 AND o.key_id=$3 AND r.created_at=$4
+               AND o.lease_owner IS NULL AND o.lease_expires_at IS NULL
+               AND o.terminal_lease_owner IS NULL AND o.terminal_lease_expires_at IS NULL
+               AND o.semantic_snapshot_json IS NOT NULL
+             FOR UPDATE OF o,r SKIP LOCKED")
+            .bind(id.to_string()).bind(exact.tenant_id.to_string()).bind(exact.key_id.to_string())
+            .bind(exact.created_at).fetch_optional(&mut *tx).await?;
+        let Some(snapshot) = snapshot else {
+            return Ok(false);
+        };
+        if format!("{:x}", Sha256::digest(snapshot.as_bytes())) != exact.semantic_snapshot_sha256
+            || Self::read_session_binding(&mut *tx, &Self::reviewed_identity(exact), true)
+                .await?
+                .as_ref()
+                != Some(&binding)
+        {
+            return Ok(false);
+        }
+        if binding.request == request.object_locator {
+            return Ok(sqlx::query(
+                "SELECT 1 FROM archive_staging_attempts WHERE attempt_id=$1 AND owner_id=$1
+                 AND owner_kind='proxy_request' AND purpose='request' AND intent_digest=$2
+                 AND backend_identity IS NULL AND historical_retirement=$3 AND state='cleanup_pending'")
+                .bind(id.to_string()).bind(&request.blake3_digest).bind(proof.marker()?).fetch_optional(&mut *tx).await?.is_some());
+        }
+        if !Self::hold_verified_legacy_staging(&mut tx, id, &proof).await? {
+            return Ok(false);
+        }
+        let changed = sqlx::query("UPDATE request_records SET request_object=$1
+            WHERE id=$2 AND tenant_id=$3 AND key_id=$4 AND created_at=$5 AND request_object=$6 AND response_object=$7")
+            .bind(&request.object_locator).bind(id.to_string()).bind(exact.tenant_id.to_string())
+            .bind(exact.key_id.to_string()).bind(exact.created_at).bind(old).bind(&response.object_locator)
+            .execute(&mut *tx).await?;
+        if changed.rows_affected() != 1 {
+            return Ok(false);
+        }
+        super::history_immutable_outbox::capture_request_in_transaction(&mut tx, &id.to_string())
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Reuse the current product readback before authorizing exactly one old staging attempt.

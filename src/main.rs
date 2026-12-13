@@ -87,6 +87,9 @@ enum Command {
         /// Verify body readback and deliver this exact native history head before retirement.
         #[arg(long, conflicts_with = "retire_staging_attempt")]
         deliver_history: bool,
+        /// Bind an already projected legacy request; never deliver history or delete staging.
+        #[arg(long, requires = "published_manifest", conflicts_with_all = ["deliver_history", "retire_staging_attempt"])]
+        bind_projected_request: bool,
         /// Original published manifest bytes, checked against the current acknowledged CAS reference.
         #[arg(long)]
         published_manifest: Option<std::path::PathBuf>,
@@ -360,10 +363,14 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             manifest_sha256,
             retire_staging_attempt,
             deliver_history,
+            bind_projected_request,
             published_manifest,
         } => {
             use sha2::{Digest, Sha256};
-            if published_manifest.is_some() && !deliver_history && retire_staging_attempt.is_none()
+            if published_manifest.is_some()
+                && !deliver_history
+                && !bind_projected_request
+                && retire_staging_attempt.is_none()
             {
                 return Err("session_body_manifest_requires_history_or_retirement");
             }
@@ -376,6 +383,19 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             let (db, archive) = worker::connect_reviewed_session_archive(&config)
                 .await
                 .map_err(|_| "session_body_recovery_initialization_failed")?;
+            if bind_projected_request {
+                let bound = db
+                    .bind_reviewed_projected_request(
+                        &exact,
+                        published_manifest
+                            .as_deref()
+                            .ok_or("session_body_manifest_required")?,
+                    )
+                    .await
+                    .map_err(|_| "session_body_binding_failed")?;
+                println!("{}", serde_json::json!({"request_bound": bound}));
+                return Ok(());
+            }
             if let Some(attempt) = retire_staging_attempt {
                 let owner = memeloop_token_center::archive_staging::ArchiveStagingLeaseOwner::new(
                     "reviewed-session-body",
