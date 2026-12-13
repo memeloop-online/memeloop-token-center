@@ -111,6 +111,8 @@ jobs:
           persist-credentials: false
       - name: Reject secrets, high-risk dependency vulnerabilities and infrastructure misconfiguration
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2
         with:
           scan-type: fs
           scan-ref: .
@@ -446,7 +448,7 @@ jobs:
   signed-release-http:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 80
     env:
       CARGO_BUILD_JOBS: "2"
@@ -464,13 +466,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - name: Verify the official fixture installer pinned by the example release
-        run: |
-          set -euo pipefail
-          docker pull "$MTC_FIXTURE_INSTALLER"
-          revision=$(docker image inspect "$MTC_FIXTURE_INSTALLER" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
-          test "$revision" = "$MTC_FIXTURE_INSTALLER_REVISION"
-          mkdir -p "$RUNNER_TEMP/host-plugin-fixtures"
+      - uses: ./.github/actions/prepare-signed-host
       - name: Install the same fixed signed Soonest Reset fixture
         uses: ./.github/actions/install-signed-host-fixture
         with:
@@ -509,7 +505,7 @@ jobs:
   signed-host-contracts:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 80
     env:
       CARGO_BUILD_JOBS: "2"
@@ -520,7 +516,7 @@ jobs:
       MTC_FIXTURE_INSTALLER_REVISION: 1368aae3569989bf268af1c41e2a9c2291f8a36b
     services:
       postgres:
-        image: postgres:16-alpine
+        image: ${{ (needs.changes.outputs.isolated != 'true' || github.triggering_actor != github.actor) && 'postgres:16-alpine' || '' }}
         env:
           POSTGRES_DB: memeloop_token_center_test
           POSTGRES_USER: token_center
@@ -538,13 +534,9 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - name: Verify the official fixture installer pinned by the example release
-        run: |
-          set -euo pipefail
-          docker pull "$MTC_FIXTURE_INSTALLER"
-          revision=$(docker image inspect "$MTC_FIXTURE_INSTALLER" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
-          test "$revision" = "$MTC_FIXTURE_INSTALLER_REVISION"
-          mkdir -p "$RUNNER_TEMP/host-plugin-fixtures"
+      - uses: ./.github/actions/local-postgres
+        if: runner.environment == 'self-hosted'
+      - uses: ./.github/actions/prepare-signed-host
       - name: Install signed Preferred Account
         uses: ./.github/actions/install-signed-host-fixture
         with:

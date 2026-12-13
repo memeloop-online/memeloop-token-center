@@ -21,10 +21,16 @@ runs:
       run: |
         set -euo pipefail
         printf 'Installing signed fixture %s@%s\n' "$FIXTURE_SOURCE" "$FIXTURE_DIGEST"
-        docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
-          --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m \
-          --mount "type=bind,src=$RUNNER_TEMP/host-plugin-fixtures,dst=/plugins" \
-          --entrypoint /usr/local/bin/install-plugin-oci "$MTC_FIXTURE_INSTALLER" \
-          "$FIXTURE_SOURCE@$FIXTURE_DIGEST" --plugin-dir /plugins --allowed-source "$FIXTURE_SOURCE" \
+        plugins="$RUNNER_TEMP/host-plugin-fixtures"
+        if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+          installer=(env HOME="$(mktemp -d "$RUNNER_TEMP/fixture-home.XXXXXXXX")" "${MTC_FIXTURE_BIN:?}")
+        else
+          installer=(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges
+            --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m
+            --mount "type=bind,src=$plugins,dst=/plugins"
+            --entrypoint /usr/local/bin/install-plugin-oci "$MTC_FIXTURE_INSTALLER")
+          plugins=/plugins
+        fi
+        "${installer[@]}" "$FIXTURE_SOURCE@$FIXTURE_DIGEST" --plugin-dir "$plugins" --allowed-source "$FIXTURE_SOURCE" \
           --cosign-certificate-identity "https://github.com/memeloop-online/memeloop-token-center-example-plugins/.github/workflows/$FIXTURE_WORKFLOW@refs/heads/master" \
           --cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com
