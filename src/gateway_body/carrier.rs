@@ -447,6 +447,12 @@ impl BodyCarrier {
         let mut hash = blake3::Hasher::new();
         let mut pending_spill: Option<CaptureSpill> = None;
         let mut groups = spill::ResponseGroups::default();
+        // Single PUTs have no multipart minimum. Start returning paid source
+        // credit before concurrent streams together consume the retained pool.
+        // This is a dispatch point, not a per-stream reservation or limit.
+        let response_group_bytes = (source.memory.snapshot().3
+            / crate::PROXY_ARCHIVE_STREAM_CONCURRENCY)
+            .clamp(1, crate::archive::ARCHIVE_MULTIPART_PART_BYTES);
         let mut spill_error = None;
         let mut pressure = false;
         futures_util::pin_mut!(input);
@@ -529,8 +535,8 @@ impl BodyCarrier {
                 if response_spill_groups {
                     groups.queued_bytes += length;
                 }
-                let full_group = response_spill_groups
-                    && groups.queued_bytes >= crate::archive::ARCHIVE_MULTIPART_PART_BYTES;
+                let full_group =
+                    response_spill_groups && groups.queued_bytes >= response_group_bytes;
                 if (full_group || (needs_spill && pending_spill.is_none()))
                     && spill_error.is_none()
                     && let Some(persistence) = &background_spill
@@ -1641,6 +1647,65 @@ mod tests {
         drop(source);
         assert_eq!(memory.snapshot().0, 0);
         assert_eq!(memory.snapshot().2, 0);
+    }
+
+    #[tokio::test]
+    async fn paid_response_returns_ingress_credit_before_a_multipart_part_or_eof() {
+        use crate::api::proxy::persistence::{Persistence, WorkspaceRole};
+        let persistence = Arc::new(Persistence::default());
+        let memory = persistence.stream_memory.reservation().shared_budget();
+        let archive = ArchiveStore::single_put_memory_transport_for_test();
+        let staging = archive
+            .new_response_staging_key(uuid::Uuid::now_v7(), None)
+            .unwrap();
+        let _first = persistence
+            .multipart_workspace(WorkspaceRole::RequestRaw)
+            .await
+            .unwrap();
+        let _second = persistence
+            .multipart_workspace(WorkspaceRole::RequestRaw)
+            .await
+            .unwrap();
+        let mut expected = Vec::new();
+        let chunks = (0..5u8)
+            .map(|tag| {
+                let bytes = Bytes::from(vec![tag; 417_792]);
+                expected.extend_from_slice(&bytes);
+                let credit = memory.try_reserve_ingress_bytes(bytes.len() + 256).unwrap();
+                Ok::<_, std::io::Error>((bytes, Some(credit)))
+            })
+            .collect::<Vec<_>>();
+        assert!(expected.len() < crate::archive::ARCHIVE_MULTIPART_PART_BYTES);
+        let (eof, wait) = tokio::sync::oneshot::channel::<()>();
+        let input = stream::iter(chunks).chain(stream::once(async move {
+            wait.await.unwrap();
+            Ok((Bytes::new(), None))
+        }));
+        let capture = tokio::spawn(BodyCarrier::capture_owned(
+            input,
+            CarrierCapture::new(memory.clone(), Some(archive), staging)
+                .with_upload_workspace(persistence.clone())
+                .with_background_spill(persistence.clone())
+                .with_response_spill_groups(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while memory.snapshot().0 != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first paid group must release credit while input is still open");
+        assert!(!capture.is_finished());
+        eof.send(()).unwrap();
+        let source = capture.await.unwrap().unwrap();
+        assert_eq!(source.object_segments_for_test().len(), 1);
+        let mut replay = source.open_stream();
+        let mut actual = Vec::new();
+        while let Some(chunk) = replay.next().await {
+            actual.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(memory.snapshot().0, 0);
     }
 
     #[tokio::test]
