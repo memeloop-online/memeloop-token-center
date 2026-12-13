@@ -2,6 +2,7 @@
 //! conversation here: Codex sends either a full first input or the exact delta.
 use crate::{
     api::responses_ws::upstream::{self, Socket},
+    plugin::provider_forward::{ForwardRequest, WebSocketPlan},
     provider::ResolvedUpstream,
 };
 use serde_json::Value;
@@ -31,6 +32,7 @@ struct Idle {
 
 #[derive(PartialEq)]
 struct Identity {
+    protocol: Option<WebSocketPlan>,
     account: Uuid,
     route: Uuid,
     credential: i64,
@@ -50,6 +52,26 @@ pub(in crate::api) struct Turn {
 }
 
 const MISSING: &str = "previous_response_not_found";
+
+#[derive(Clone, Copy)]
+pub(in crate::api) struct WireSession<'a> {
+    pub(in crate::api) id: &'a str,
+    protocol: Option<&'a WebSocketPlan>,
+}
+
+impl<'a> WireSession<'a> {
+    pub(in crate::api) fn resolve(
+        id: &'a str,
+        approved: Option<&ForwardRequest<'a>>,
+        websocket: bool,
+    ) -> Option<Self> {
+        let protocol = match (approved, websocket) {
+            (Some(request), true) => Some(request.websocket?),
+            _ => None,
+        };
+        Some(Self { id, protocol })
+    }
+}
 
 impl Session {
     pub(in crate::api) fn prepare(
@@ -149,7 +171,7 @@ impl Turn {
         mut request: reqwest::Request,
         route: &ResolvedUpstream,
         transport: Uuid,
-        session_id: &str,
+        session: WireSession<'_>,
         body: &bytes::Bytes,
     ) -> Result<reqwest::Response, &'static str> {
         let identity = Identity {
@@ -157,7 +179,8 @@ impl Turn {
             route: route.route_id,
             credential: route.credential_generation,
             transport,
-            session: session_id.to_owned(),
+            session: session.id.to_owned(),
+            protocol: session.protocol.cloned(),
             model: route.upstream_model.clone(),
         };
         let idle = self.session.idle.lock().map_err(|_| MISSING)?.take();
@@ -172,7 +195,10 @@ impl Turn {
             _ => {
                 request.headers_mut().insert(
                     "openai-beta",
-                    http::HeaderValue::from_static("responses_websockets=2026-02-06"),
+                    session.protocol.map_or_else(
+                        || http::HeaderValue::from_static("responses_websockets=2026-02-06"),
+                        |rule| rule.beta.clone(),
+                    ),
                 );
                 match upstream::connect(client, request).await? {
                     upstream::Handshake::Connected(socket) => *socket,
@@ -195,11 +221,15 @@ impl Turn {
                     event = upstream::read(&mut socket) => event?,
                     _ = turn.downstream.changed() => return Err(std::io::Error::other("downstream_disconnected")),
                 };
-                if event.pointer("/error/code").and_then(Value::as_str) == Some(MISSING)
+                let missing = identity
+                    .protocol
+                    .as_ref()
+                    .map_or(MISSING, |rule| rule.continuation_missing_code.as_ref());
+                if event.pointer("/error/code").and_then(Value::as_str) == Some(missing)
                     || event
                         .pointer("/response/error/code")
                         .and_then(Value::as_str)
-                        == Some(MISSING)
+                        == Some(missing)
                 {
                     let _ = turn.failure.set((400, MISSING));
                 }

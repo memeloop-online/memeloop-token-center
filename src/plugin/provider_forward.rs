@@ -8,6 +8,8 @@ use serde_json::Value;
 use crate::error::AppError;
 
 pub(crate) const CONFIG_KEY: &str = "provider_forward";
+mod websocket;
+pub(crate) use websocket::WebSocketPlan;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +24,8 @@ pub struct ProviderForwardContribution {
     request_rules: Option<RequestRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    websocket: Option<websocket::WebSocketRule>,
 }
 
 /// Operations are evaluated locally against the already-owned wire tree.
@@ -142,6 +146,7 @@ pub(crate) struct ProviderForwardPlan {
     headers: HeaderMap,
     account_identity_header: Option<&'static str>,
     pub(crate) request_rules: Option<RequestRules>,
+    websocket: Option<WebSocketPlan>,
     concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
 }
 
@@ -153,6 +158,7 @@ pub(crate) struct ForwardRequestMetadata {
 }
 
 pub(crate) struct ForwardRequest<'a> {
+    pub(crate) websocket: Option<&'a WebSocketPlan>,
     pub(crate) path: &'static str,
     pub(crate) headers: &'a HeaderMap,
 }
@@ -205,6 +211,11 @@ impl ProviderForwardContribution {
             account_identity_header: native_kimi
                 .then_some(crate::oauth::managed::kimi::DEVICE_ID_HEADER),
             concurrency_refusal: self.concurrency_refusal.clone(),
+            websocket: self
+                .websocket
+                .as_ref()
+                .map(|rule| rule.compile(&self.provider_id))
+                .transpose()?,
         };
         plan.validate_header_ownership()?;
         Ok(plan)
@@ -259,6 +270,7 @@ impl ProviderForwardPlan {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match (self.decision, self.path) {
             (ForwardDecision::Forward, ForwardPath::Host) => Ok(ForwardRequest {
+                websocket: self.websocket.as_ref(),
                 path: request.path,
                 headers: &self.headers,
             }),

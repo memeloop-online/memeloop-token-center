@@ -16,11 +16,33 @@ impl server::Callback for CheckAccount {
     ) -> Result<server::Response, server::ErrorResponse> {
         assert_eq!(request.headers()["chatgpt-account-id"], "account-123");
         assert_eq!(
+            request.headers()["openai-beta"],
+            if cfg!(feature = "experimental-plugin-revisions") {
+                "responses_websockets=2026-02-07"
+            } else {
+                "responses_websockets=2026-02-06"
+            }
+        );
+        assert_eq!(
             request.headers()[header::AUTHORIZATION],
             "Bearer upstream-access-secret"
         );
         Ok(response)
     }
+}
+
+#[test]
+fn signed_post_alone_does_not_authorize_a_websocket() {
+    use crate::api::codex_transport::websocket::WireSession;
+    use crate::plugin::provider_forward::ForwardRequest;
+    let approved = ForwardRequest {
+        path: "/responses",
+        headers: &reqwest::header::HeaderMap::new(),
+        websocket: None,
+    };
+    assert!(WireSession::resolve("id", Some(&approved), true).is_none());
+    assert!(WireSession::resolve("id", Some(&approved), false).is_some());
+    assert!(WireSession::resolve("id", None, true).is_some());
 }
 
 #[tokio::test]

@@ -47,10 +47,12 @@ pub(super) async fn bind(
     let root = fixture._directory.path().join(id);
     std::fs::create_dir(&root).unwrap();
     let mut manifest = json!({
-        "id":id,"version":"1.1.0","wit_version":"0.2.0","wasm":null,
+        "id":id,"version":"1.2.0","wit_version":"0.2.0","wasm":null,
         "contributions":{"provider_forward":{
             "provider_id":"openai-codex","api_version":"provider-forward-v1",
-            "method":"post","decision":"forward","path":"host","headers":{}
+            "method":"post","decision":"forward","path":"host","headers":{},
+            "websocket":{"protocol":"responses-v2","beta":"responses_websockets=2026-02-07",
+                "continuation_missing_code":"previous_response_not_found"}
         }}
     });
     let path = root.join("plugin.json");
