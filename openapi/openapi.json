@@ -21214,27 +21214,31 @@
       "CredentialPolicy": {
         "type": "object",
         "additionalProperties": false,
+        "description": "Omitted or null rate and concurrency limits impose no credential-level cap.",
         "properties": {
           "requests_per_minute": {
-            "type": "integer",
+            "type": ["integer", "null"],
             "format": "int64",
             "minimum": 1,
-            "maximum": 4294967295,
-            "default": 60
+            "maximum": 4294967295
           },
           "tokens_per_minute": {
-            "type": "integer",
+            "type": ["integer", "null"],
             "format": "int64",
             "minimum": 1,
-            "maximum": 9007199254740991,
-            "default": 100000
+            "maximum": 9007199254740991
           },
           "max_concurrency": {
-            "type": "integer",
+            "type": ["integer", "null"],
             "format": "int64",
             "minimum": 1,
-            "maximum": 4294967295,
-            "default": 4
+            "maximum": 4294967295
+          },
+          "enforcement_mode": {
+            "type": "string",
+            "enum": ["prepaid", "metered_unlimited"],
+            "default": "prepaid",
+            "description": "Prepaid enforces balance and policy limits synchronously. Metered unlimited records exact postpaid usage without those shared admission limits."
           },
           "daily_budget": {
             "oneOf": [
