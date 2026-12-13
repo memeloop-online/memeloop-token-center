@@ -85,6 +85,8 @@ jobs:
             sleep 2
           done
           exit 1
+      - run: cargo test --locked --lib db::request_pool::tests -- --test-threads=1
+      - run: cargo test --locked --lib request_pool_wait_survives_timeout_and_cancels_cleanly
       - run: cargo test --locked --lib api::proxy::request_source
       - run: cargo test --locked --lib api::proxy::buffered_upstream
       - run: cargo test --locked --lib api::proxy::tests::memory_metrics
