@@ -784,15 +784,32 @@ mod tests {
             .bind(backlog_tenant.to_string()).bind(now).execute(&restarted.pool).await.unwrap();
         sqlx::query("INSERT INTO group_allocation_pending(tenant_id,account_id,hour_bucket,requests) VALUES($1,'a',$2,25000)")
             .bind(backlog_tenant.to_string()).bind(now/HOUR_MS).execute(&restarted.pool).await.unwrap();
+        // SQLx returns connections asynchronously. Populate every slot before
+        // measuring so a serial read cannot race a return and open a new socket.
+        if matches!(restarted.backend, DatabaseBackend::PostgreSql) {
+            for mut connection in restarted.hold_group_snapshot_pool_for_tests().await {
+                connection.return_to_pool().await;
+            }
+        }
         let started = std::time::Instant::now();
-        for _ in 0..32 {
-            let (_, usage) = tokio::time::timeout(
-                std::time::Duration::from_millis(25),
-                restarted.allocation_revision_and_usage(backlog_tenant, &accounts, now),
-            )
-            .await
-            .expect("compact history stays inside allocation budget with 25000 pending requests")
-            .unwrap();
+        for sample in 1..=32 {
+            let pool = &restarted.pool;
+            let idle_before = pool.num_idle();
+            let read = restarted.allocation_revision_and_usage(backlog_tenant, &accounts, now);
+            // Keep the pending read alive until its phase has been recorded.
+            let mut read = std::pin::pin!(read);
+            let (_, usage) = tokio::time::timeout(std::time::Duration::from_millis(25), &mut read)
+                .await
+                .unwrap_or_else(|_| {
+                    let diagnostics = pool.diagnostics();
+                    let (waiters, initializing, ..) = diagnostics.snapshot();
+                    let streaming = diagnostics.direct_stream.load(std::sync::atomic::Ordering::Relaxed);
+                    panic!(
+                        "compact history exceeded 25ms with 25000 pending requests: sample={sample}/32 idle_before={idle_before} idle={} waiters={waiters} initializing={initializing} streaming={streaming}",
+                        pool.num_idle()
+                    )
+                })
+                .unwrap();
             assert_eq!(usage.len(), 1);
             assert_eq!(usage[0].requests, 25000);
         }

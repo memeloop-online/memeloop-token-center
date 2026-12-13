@@ -1,4 +1,5 @@
 import { WindowedTableBody } from './tables/WindowedTableBody';
+import { siteIconUrl, siteName } from './siteBrand';
 import { TableColumnHeader } from './tables/TableColumnHeader';
 import { useTableRows, type TableColumn } from './tables/useTableRows';
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -28,7 +29,7 @@ export function Shell({ children, operator = false }: { children: ReactNode; ope
   return (
     <div className="app-shell">
       <aside className="rail">
-        <div className="brand-mark"><img src="/ui-assets/token-center-icon-32.png" alt="Memeloop Token Center" /></div>
+        <div className="brand-mark"><img src={siteIconUrl} alt={siteName} /></div>
         <div className="rail-line" />
         <button
           className="theme-toggle"

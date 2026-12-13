@@ -23,6 +23,11 @@
   border-radius: 9px;
 }
 
+.brand-mark img, .app-brand img {
+  object-fit: cover;
+  object-position: center;
+}
+
 .brand-mark img {
   display: block;
   width: 100%;

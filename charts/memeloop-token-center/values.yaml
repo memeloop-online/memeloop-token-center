@@ -154,6 +154,12 @@ roles:
       behavior: {}
     podDisruptionBudget: { enabled: false, minAvailable: 1 }
 
+# Public web identity. Supply a small square PNG as bare base64, without a data URL prefix.
+site:
+  name: ""
+  iconPngBase64: ""
+  landingHtml: ""
+
 config:
   terminalProjectionEnabled: false
   deferredRequestEvents: "off"

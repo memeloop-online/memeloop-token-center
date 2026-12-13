@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type React
 import { api } from '../api';
 import { CopyButton } from '../CopyButton.js';
 import { Shell } from '../components';
+import { PublicLanding } from '../app/PublicLanding';
 import { Button, Field, Input, LoadingState, PageLoadingRegion } from '../design-system';
 import { clearRememberedCredential, readRememberedCredential, rememberCredential } from '../credentialStorage';
 import { useI18n } from '../i18n';
@@ -31,9 +32,10 @@ export interface SelfPortalProps {
   showNavigation?: boolean;
   /** Render content only when a surrounding application shell already provides Shell. */
   embedded?: boolean;
+  renderWorkspace?: (content: ReactNode) => ReactNode;
 }
 
-export function SelfPortal({ route, onRouteChange, showNavigation = true, embedded = false }: SelfPortalProps = {}) {
+export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigation = true, embedded = false }: SelfPortalProps = {}) {
   const { t } = useI18n();
   const [internalRoute, setInternalRoute] = useState<SelfPortalRoute>('overview');
   const activeRoute = route ?? internalRoute;
@@ -44,7 +46,7 @@ export function SelfPortal({ route, onRouteChange, showNavigation = true, embedd
   const [requestDetail, setRequestDetail] = useState<RequestDetail>();
   const [sessionFocus, setSessionFocus] = useState<string>();
   const [error, setError] = useState('');
-  const [authenticating, setAuthenticating] = useState(false);
+  const [authenticating, setAuthenticating] = useState(Boolean(credential));
   const [credentialScopeGeneration, setCredentialScopeGeneration] = useState(0);
   const credentialScopeRef = useRef(0);
   const authSequence = useRef(0);
@@ -113,8 +115,6 @@ export function SelfPortal({ route, onRouteChange, showNavigation = true, embedd
     setAuthenticating(false);
     credentialScopeRef.current += 1;
     setCredentialScopeGeneration((current) => current + 1);
-    setInternalRoute('overview');
-    onRouteChange?.('overview');
   }
 
   async function openRequest(request: RequestView) {
@@ -147,51 +147,51 @@ export function SelfPortal({ route, onRouteChange, showNavigation = true, embedd
     };
   }, []);
 
-  let page: ReactNode = null;
-  if (credentialView) {
-    const pageProps = { credential, credentialView, onError: setError };
-    switch (activeRoute) {
-      case 'overview':
-        page = <OverviewPage {...pageProps} onOpenRequest={(request) => void openRequest(request)} onOpenSession={openSession} />;
-        break;
-      case 'requests':
-        page = <RequestsPage {...pageProps} onOpenRequest={(request) => void openRequest(request)} onOpenSession={openSession} />;
-        break;
-      case 'sessions':
-        page = <SessionsPage {...pageProps} focusSessionId={sessionFocus} onOpenRequest={(request) => void openRequest(request)} />;
-        break;
-      case 'usage':
-        page = <UsagePage {...pageProps} />;
-        break;
-      case 'generations':
-        page = <GenerationsPage {...pageProps} />;
-        break;
-      case 'generate':
-        page = <GeneratePage credential={credential} onError={setError} />;
-        break;
-    }
-  }
-  const credentialScopeKey = credentialView
-    ? `${credentialView.key_id}:${credentialView.credential_generation}:${credentialScopeGeneration}`
-    : `signed-out:${credentialScopeGeneration}`;
-
-  const content = <PageLoadingRegion scopeKey={`${credential}\0${credentialScopeKey}\0${activeRoute}`} label={t('common.loading')} busy={authenticating && !credentialView}><div className="self-portal" data-self-route={activeRoute}>
-    {!credentialView ? <header className="hero self-sign-in">
-      <div><h1>{t('self.title')}</h1></div>
+  if (!credentialView) {
+    if (credential && authenticating && !credentialInput) return <LoadingState label={t('common.loading')} level="page" />;
+    return <PublicLanding surface="portal">
       <form className="credential" onSubmit={submitCredential}>
         <Field label={t('self.credential')}><Input autoComplete="off" type={credentialVisible ? 'text' : 'password'} value={credentialInput} onChange={(event) => setCredentialInput(event.target.value)} placeholder={t('self.placeholder')} contentAfter={<Button type="button" appearance="subtle" className="credential-visibility" aria-pressed={credentialVisible} onClick={() => setCredentialVisible((visible) => !visible)}>{t(credentialVisible ? 'common.hide' : 'common.show')}</Button>} /></Field>
         <Button appearance="primary" type="submit" disabled={authenticating || !credentialInput.trim()}>{authenticating ? t('common.loading') : t('common.load')}</Button>
         {credentialInput.trim() && <CopyButton value={credentialInput} label={t('common.copySecret')} />}
         {credential && <><CopyButton value={credential} label={t('common.copySecret')} /><Button type="button" appearance="secondary" className="clear-credential" onClick={clearCredential}>{t('common.clearCredential')}</Button></>}
       </form>
-    </header> : <>
-      <div className="console-context self-account-status"><div><b>{credentialView.alias}</b><span>{t('common.savedCredentialInUse')}</span></div><div className="button-row"><CopyButton value={credential} label={t('common.copySecret')} /><Button type="button" appearance="secondary" className="clear-credential" onClick={clearCredential}>{t('common.clearCredential')}</Button></div></div>
-      {showNavigation && <SelfPortalNavigation activeRoute={activeRoute} onNavigate={navigate} />}
-    </>}
+      {error && <div className="notice error" role="alert">{error}</div>}
+    </PublicLanding>;
+  }
+
+  let page: ReactNode = null;
+  const pageProps = { credential, credentialView, onError: setError };
+  switch (activeRoute) {
+    case 'overview':
+      page = <OverviewPage {...pageProps} onOpenRequest={(request) => void openRequest(request)} onOpenSession={openSession} />;
+      break;
+    case 'requests':
+      page = <RequestsPage {...pageProps} onOpenRequest={(request) => void openRequest(request)} onOpenSession={openSession} />;
+      break;
+    case 'sessions':
+      page = <SessionsPage {...pageProps} focusSessionId={sessionFocus} onOpenRequest={(request) => void openRequest(request)} />;
+      break;
+    case 'usage':
+      page = <UsagePage {...pageProps} />;
+      break;
+    case 'generations':
+      page = <GenerationsPage {...pageProps} />;
+      break;
+    case 'generate':
+      page = <GeneratePage credential={credential} onError={setError} />;
+      break;
+  }
+  const credentialScopeKey = `${credentialView.key_id}:${credentialView.credential_generation}:${credentialScopeGeneration}`;
+
+  const content = <PageLoadingRegion scopeKey={`${credential}\0${credentialScopeKey}\0${activeRoute}`} label={t('common.loading')}><div className="self-portal" data-self-route={activeRoute}>
+    <div className="console-context self-account-status"><div><b>{credentialView.alias}</b><span>{t('common.savedCredentialInUse')}</span></div><div className="button-row"><CopyButton value={credential} label={t('common.copySecret')} /><Button type="button" appearance="secondary" className="clear-credential" onClick={clearCredential}>{t('common.clearCredential')}</Button></div></div>
+    {showNavigation && <SelfPortalNavigation activeRoute={activeRoute} onNavigate={navigate} />}
     {error && <div className="notice error" role="alert">{error}</div>}
     {page && <Suspense key={credentialScopeKey} fallback={<LoadingState label={t('common.loading')} level="page" />}>{page}</Suspense>}
     {requestDetail && <RequestDetailDrawer detail={requestDetail} currency={credentialView?.currency} onOpenSession={(sessionId) => { setRequestDetail(undefined); openSession(sessionId); }} onClose={() => setRequestDetail(undefined)} />}
   </div></PageLoadingRegion>;
 
+  if (renderWorkspace) return renderWorkspace(content);
   return embedded ? content : <Shell>{content}</Shell>;
 }
