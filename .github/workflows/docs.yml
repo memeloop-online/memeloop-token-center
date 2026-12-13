@@ -50,6 +50,12 @@ jobs:
             echo "base=/${repo}/" >> "$GITHUB_OUTPUT"
           fi
 
+      - run: npm install --prefix docs --package-lock-only --ignore-scripts --no-audit
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: docs-lockfile
+          path: docs/package-lock.json
+
       - name: Install dependencies
         run: npm ci --prefix docs --no-audit
 
