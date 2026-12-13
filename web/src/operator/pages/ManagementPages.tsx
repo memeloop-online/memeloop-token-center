@@ -982,7 +982,10 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   </div>;
 }
 
-function Pricing({ token, tenant, writeTenant = tenant, schemas, schemasLoading = false, onRequestSchemas }: {
+type PricingAccess = { models: boolean; generations: boolean };
+
+function Pricing({ token, tenant, writeTenant = tenant, schemas, schemasLoading = false, onRequestSchemas, pricingAccess }: {
+  pricingAccess: PricingAccess;
   token: string;
   tenant: string;
   writeTenant?: string;
@@ -997,7 +1000,8 @@ function Pricing({ token, tenant, writeTenant = tenant, schemas, schemasLoading 
   const [syncResult, setSyncResult] = useState<ModelPriceSyncResult>();
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState('');
-  const [kind, setKind] = useState<'token' | 'generation'>('token');
+  const initialKind = pricingAccess.models ? 'token' : 'generation';
+  const [kind, setKind] = useState<'token' | 'generation'>(initialKind);
   const [model, setModel] = useState('');
   const [currency, setCurrency] = useState('USD');
   const [displayCurrency, setDisplayCurrency] = useState('USD');
@@ -1030,19 +1034,19 @@ function Pricing({ token, tenant, writeTenant = tenant, schemas, schemasLoading 
     // Usage is invariant for a tenant/token scope. Start its independent read
     // with the first price page rather than holding it behind a long catalog
     // walk (or re-reading it for every currency switch).
-    setBasePricingScope(loadScope);
+    if (pricingAccess.models) setBasePricingScope(loadScope);
     setPricingLoading(true); setPriceCatalogFailed(false); setPrices([]); setGenerationPrices([]);
     // Publish each independent price table as soon as it arrives. Usage does
     // not vary by currency and must never gate price rendering.
     const results = await Promise.allSettled([
-      loadModelPricePages(
+      pricingAccess.models ? loadModelPricePages(
         requestedCurrency,
         controller.signal,
         (path, pageSignal) => api<ModelPriceView[]>(path, loadToken, { signal: AbortSignal.any([pageSignal, AbortSignal.timeout(10_000)]) }),
         (value) => { if (current()) { setPrices(value); setLoadedCurrency(requestedCurrency); } },
-      ),
-      api<GenerationPriceView[]>(`/internal/v1/generation-prices?currency=${encodeURIComponent(requestedCurrency)}`, loadToken, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]) })
-        .then((value) => { if (current()) setGenerationPrices(value); }),
+      ) : undefined,
+      pricingAccess.generations ? api<GenerationPriceView[]>(`/internal/v1/generation-prices?currency=${encodeURIComponent(requestedCurrency)}`, loadToken, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]) })
+        .then((value) => { if (current()) setGenerationPrices(value); }) : undefined,
     ]);
     if (!current()) return;
     setLoadedCurrency(requestedCurrency); setPricingLoading(false);
@@ -1054,7 +1058,7 @@ function Pricing({ token, tenant, writeTenant = tenant, schemas, schemasLoading 
     loadSequence.current += 1;
     syncSequence.current += 1;
     setPrices([]); setGenerationPrices([]); setSyncResult(undefined); setLoadedCurrency('');
-    setPricingLoading(false); setSyncing(false); setError(''); setMessage(''); setKind('token'); setModel('');
+    setPricingLoading(false); setSyncing(false); setError(''); setMessage(''); setKind(initialKind); setModel('');
     setUsageLoading(false); setBasePricingScope('');
   }, [token, tenant, writeTenant]);
   useEffect(() => {
@@ -1122,8 +1126,9 @@ function Pricing({ token, tenant, writeTenant = tenant, schemas, schemasLoading 
   return <div className="pricing-page"><WriteScopeNotice tenant={writeTenant} />
     <LoadingProgress active={pricingLoading || usageLoading || schemasLoading} label={t('common.loading')} level="page" />
     {usageFailed && <div className="notice error" role="alert">{t('pricing.usageUnavailable')}</div>}
-    <article className="panel pricing-overview"><div className="panel-title"><div><h2>{t('pricing.title')}</h2><p className="muted">{t('pricing.description')}</p></div><div className="pricing-heading-actions"><label>{t('pricing.viewCurrency')}<select aria-label={t('pricing.viewCurrency')} value={displayCurrency} onChange={(event) => { const next = event.target.value; syncSequence.current += 1; setSyncing(false); setSyncResult(undefined); setMessage(''); setDisplayCurrency(next); setCurrency(next); }}><option value="USD">USD</option><option value="CNY">CNY</option></select></label><DetailTooltip content={t('pricing.syncHint')}><span><Button appearance="secondary" type="button" onClick={() => void sync()} disabled={!writeTenant || syncing || usageLoading || usageFailed}>{syncing ? t('pricing.syncing') : t('pricing.sync')}</Button></span></DetailTooltip></div></div>
-      <div className="pricing-summary">{usageLoading && usage.models.length === 0 ? <LoadingState label={t('pricing.usageLoading')} variant="inline" /> : <span>{usageFailed ? t('pricing.usageUnavailable') : t('pricing.usedModels', { count: formatNumber(usage.models.length, locale) })}</span>}<span>{t('pricing.saved', { count: formatNumber(prices.length, locale) })}</span><span>{t('pricing.sourceOrder')}: models.dev → LiteLLM → OpenRouter</span></div>
+    <article className="panel pricing-overview"><div className="panel-title"><div><h2>{t('pricing.title')}</h2><p className="muted">{t('pricing.description')}</p></div><div className="pricing-heading-actions"><label>{t('pricing.viewCurrency')}<select aria-label={t('pricing.viewCurrency')} value={displayCurrency} onChange={(event) => { const next = event.target.value; syncSequence.current += 1; setSyncing(false); setSyncResult(undefined); setMessage(''); setDisplayCurrency(next); setCurrency(next); }}><option value="USD">USD</option><option value="CNY">CNY</option></select></label>
+      {pricingAccess.models && <DetailTooltip content={t('pricing.syncHint')}><span><Button appearance="secondary" type="button" onClick={() => void sync()} disabled={!writeTenant || syncing || usageLoading || usageFailed}>{syncing ? t('pricing.syncing') : t('pricing.sync')}</Button></span></DetailTooltip>}</div></div>
+      {pricingAccess.models && <div className="pricing-summary">{usageLoading && usage.models.length === 0 ? <LoadingState label={t('pricing.usageLoading')} variant="inline" /> : <span>{usageFailed ? t('pricing.usageUnavailable') : t('pricing.usedModels', { count: formatNumber(usage.models.length, locale) })}</span>}<span>{t('pricing.saved', { count: formatNumber(prices.length, locale) })}</span><span>{t('pricing.sourceOrder')}: models.dev → LiteLLM → OpenRouter</span></div>}
       <CreateJourney className="manual-pricing" title={t('pricing.manual')} description={t('pricing.manualHint')} open={editorOpen} onOpenChange={setEditorOpen} onOpen={() => onRequestSchemas?.()} busy={savingPrice}><div className="manual-pricing-body">
         {error && <div className="notice error" role="alert">{error}</div>}
         <label>{t('pricing.type')}<select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}><option value="token">{t('pricing.tokenModel')}</option><option value="generation">{t('pricing.generationModel')}</option></select></label><label>{t('pricing.model')}<Combobox aria-label={t('pricing.model')} freeform value={model} onChange={event => setModel(event.target.value)} onOptionSelect={(_, data) => { if (data.optionValue) setModel(data.optionValue); }} disabled={savingPrice}>{modelOptions.filter(name => name.toLocaleLowerCase(locale).includes(model.toLocaleLowerCase(locale))).map(name => <Option key={name} value={name}>{name}</Option>)}</Combobox></label><label>{t('pricing.currency')}<select value={currency} onChange={(event) => setCurrency(event.target.value)}><option value="USD">USD</option><option value="CNY">CNY</option></select></label>{pricingSchema ? <Form key={`${kind}-${locale}`} schema={pricingSchema} validator={validator} templates={schemaFormTemplates} widgets={fluentFormWidgets} onSubmit={async ({ formData }) => { if (!writeTenant || priceSaveLock.current) return; priceSaveLock.current = true; setSavingPrice(true); setError(''); const current = () => scopeRef.current.token === token && scopeRef.current.tenant === tenant && scopeRef.current.writeTenant === writeTenant; try { const prefix = kind === 'generation' ? 'generation-prices' : 'prices'; await api(`/internal/v1/${prefix}/${encodeURIComponent(currency)}/${encodeURIComponent(model)}`, token, { method: 'POST', body: JSON.stringify(formData) }); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant || scopeRef.current.writeTenant !== writeTenant) return; setMessage(t('pricing.savedMessage')); if (currency === displayCurrency) await load(currency); else setDisplayCurrency(currency); } catch (reason) { if (current()) setError(messageOf(reason, t('common.requestFailed'))); } finally { priceSaveLock.current = false; if (current()) setSavingPrice(false); } }}><Button appearance="primary" type="submit" disabled={!writeTenant || !model.trim() || savingPrice}>{savingPrice ? t('common.loading') : t('pricing.save')}</Button></Form> : schemasLoading ? <LoadingState label={t('common.loading')} variant="detail" /> : <div className="empty">{t('providers.schemaMissing')}</div>}</div></CreateJourney>
@@ -1131,9 +1136,9 @@ function Pricing({ token, tenant, writeTenant = tenant, schemas, schemasLoading 
       {syncResult && <><div className="source-status">{syncResult.sourceResults.map((source) => <div className={`source-card ${source.error ? 'failed' : 'healthy'}`} key={source.source}><b>{source.source}</b><span>{source.error ? t('pricing.sourceFailed') : t('pricing.sourceHealthy', { count: formatNumber(source.models, locale) })}</span>{source.error && <small>{source.error}</small>}</div>)}</div><div className="notice success"><b>{t('pricing.result')}</b> · {t('pricing.imported', { count: formatNumber(syncResult.imported, locale) })} · {t('pricing.candidates', { count: formatNumber(syncResult.candidates.length, locale) })} · {t('pricing.unmatched', { count: formatNumber(syncResult.unmatched.length, locale) })} · {t('pricing.preserved', { count: formatNumber(syncResult.preserved.length, locale) })}</div>
         {(syncResult.candidates.length > 0 || syncResult.unmatched.length > 0) && <div className="sync-details"><h3>{t('pricing.candidateDetails')}</h3>{syncResult.candidates.map((candidate) => <Disclosure key={candidate.model} title={`${candidate.model} · ${t('pricing.candidateCount', { count: formatNumber(candidate.candidates.length, locale) })}`}><div className="candidate-list">{candidate.candidates.map((match) => <div key={`${match.source}-${match.sourceModelId}-${match.serviceTier}`}><b>{match.sourceModelId}</b><span>{match.source} · {match.serviceTier} · {match.reason}</span><code>{t('pricing.input')}: {formatCurrency(match.inputPerMillion, renderCurrency, locale)} · {t('pricing.output')}: {formatCurrency(match.outputPerMillion, renderCurrency, locale)}</code></div>)}</div></Disclosure>)}{syncResult.unmatched.length > 0 && <Disclosure title={t('pricing.unmatchedModels')}><div className="model-name-list">{syncResult.unmatched.map((name) => <code key={name}>{name}</code>)}</div></Disclosure>}</div>}
       </>}
-      <PricingTable rows={rows} currency={renderCurrency} loading={pricingLoading} catalogFailed={priceCatalogFailed} usageLoading={usageLoading} usageFailed={usageFailed} />
+      {pricingAccess.models && <PricingTable rows={rows} currency={renderCurrency} loading={pricingLoading} catalogFailed={priceCatalogFailed} usageLoading={usageLoading} usageFailed={usageFailed} />}
     </article>
-    <article className="panel"><div className="panel-title"><h2>{t('pricing.generationPrices')}</h2><span>{formatNumber(generationPrices.length, locale)}</span></div><div className="table-scroll"><table><thead><tr><th>{t('pricing.model')}</th><th>{t('pricing.currency')}</th><th>{t('self.units')}</th><th>{t('pricing.unitPrice')}</th></tr></thead><tbody>{generationPrices.map((price) => <tr key={`${price.currency}-${price.model}`}><td><code>{price.model}</code></td><td>{price.currency}</td><td>{enumLabel(t, 'billingUnit', price.billing_unit)}</td><td>{formatCurrency(price.price_per_unit, price.currency, locale)}</td></tr>)}</tbody></table>{pricingLoading && generationPrices.length === 0 && <LoadingState label={t('common.loading')} variant="list" />}{!pricingLoading && generationPrices.length === 0 && <div className="empty">{t('pricing.noGenerationPrices')}</div>}</div></article>
+    {pricingAccess.generations && <article className="panel"><div className="panel-title"><h2>{t('pricing.generationPrices')}</h2><span>{formatNumber(generationPrices.length, locale)}</span></div><div className="table-scroll"><table><thead><tr><th>{t('pricing.model')}</th><th>{t('pricing.currency')}</th><th>{t('self.units')}</th><th>{t('pricing.unitPrice')}</th></tr></thead><tbody>{generationPrices.map((price) => <tr key={`${price.currency}-${price.model}`}><td><code>{price.model}</code></td><td>{price.currency}</td><td>{enumLabel(t, 'billingUnit', price.billing_unit)}</td><td>{formatCurrency(price.price_per_unit, price.currency, locale)}</td></tr>)}</tbody></table>{pricingLoading && generationPrices.length === 0 && <LoadingState label={t('common.loading')} variant="list" />}{!pricingLoading && generationPrices.length === 0 && <div className="empty">{t('pricing.noGenerationPrices')}</div>}</div></article>}
 
   </div>;
 }
@@ -2356,7 +2361,7 @@ export function ProvidersPage({ renderResetSettings, token, tenant, writeTenant,
   }</ResourceBoundary>;
 }
 
-export function PricingPage({ token, tenant, writeTenant }: OperatorPageProps) {
+export function PricingPage({ token, tenant, writeTenant, pricingAccess = { models: true, generations: true } }: OperatorPageProps & { pricingAccess?: PricingAccess }) {
   const { t } = useI18n();
   const [schemasRequested, setSchemasRequested] = useState(false);
   const resource = useOperatorResource(
@@ -2368,7 +2373,7 @@ export function PricingPage({ token, tenant, writeTenant }: OperatorPageProps) {
   // Keep it mounted while schema discovery completes or fails.
   return <>
     {resource.state.kind === 'failed' && <div className="notice error" role="alert">{resource.state.message}</div>}
-    <Pricing key={`${token}\0${tenant}`} token={token} tenant={tenant} writeTenant={writeTenant} schemas={resource.state.kind === 'ready' ? resource.state.value : undefined} schemasLoading={schemasRequested && (resource.state.kind === 'idle' || resource.state.kind === 'loading')} onRequestSchemas={() => setSchemasRequested(true)} />
+    <Pricing key={`${token}\0${tenant}\0${pricingAccess.models}\0${pricingAccess.generations}`} pricingAccess={pricingAccess} token={token} tenant={tenant} writeTenant={writeTenant} schemas={resource.state.kind === 'ready' ? resource.state.value : undefined} schemasLoading={schemasRequested && (resource.state.kind === 'idle' || resource.state.kind === 'loading')} onRequestSchemas={() => setSchemasRequested(true)} />
   </>;
 }
 

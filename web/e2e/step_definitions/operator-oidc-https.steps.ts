@@ -108,48 +108,45 @@ When('the operator explicitly signs in through the synthetic HTTPS identity prov
 Then('the canonical operator links survive legacy migration, reload, and browser history', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const origin = runtime.oidc!.origin;
-  const tenantsLink = page.locator('.app-navigation a[href="/tenants"]');
+  const providersLink = page.locator('.app-navigation a[href="/providers"]');
   // The sidebar renders before the lazy overview and its trends request. Wait
   // for the rendered trends before leaving each visit to the overview.
   const overviewReady = page.locator('.overview-trends .overview-trend-grid');
   const selected = (path: string) => page.locator(`.app-navigation a[href="${path}"][aria-current="page"]`);
   await overviewReady.waitFor();
-  await beforeLeaving(this, 'open tenants from overview');
-  await tenantsLink.click();
-  await selected('/tenants').waitFor();
-  await page.waitForURL(`${origin}/tenants`);
+  assert.equal(await page.locator('.app-navigation a[href="/tenants"], .app-navigation a[href="/service-credentials"]').count(), 0);
+  await beforeLeaving(this, 'open providers from overview');
+  await providersLink.click();
+  await selected('/providers').waitFor();
+  await page.waitForURL(`${origin}/providers`);
+  await accountListQuotaSettled(page).waitFor();
   await beforeLeaving(this, 'back to overview');
   await page.goBack();
   await selected('/').waitFor();
   await page.waitForURL(`${origin}/`);
   await overviewReady.waitFor();
-  await beforeLeaving(this, 'forward to tenants');
+  await beforeLeaving(this, 'forward to providers');
   await page.goForward();
-  await selected('/tenants').waitFor();
+  await selected('/providers').waitFor();
+  await accountListQuotaSettled(page).waitFor();
 
-  await beforeLeaving(this, 'open legacy tenants bookmark');
-  const legacy = await page.goto('/operator?view=tenants&discard=fixture');
+  await beforeLeaving(this, 'open legacy providers bookmark');
+  const legacy = await page.goto('/operator?view=providers&discard=fixture');
   assert.equal(legacy?.status(), 200);
-  await page.waitForURL(`${origin}/tenants`);
-  await selected('/tenants').waitFor();
-  await beforeLeaving(this, 'reload canonical tenants');
+  await page.waitForURL(`${origin}/providers`);
+  await selected('/providers').waitFor();
+  await accountListQuotaSettled(page).waitFor();
+  await beforeLeaving(this, 'reload canonical providers');
   assert.equal((await page.reload())?.status(), 200, 'direct GET serves the canonical document');
-  await selected('/tenants').waitFor();
-  const identity = page.getByRole('region', { name: 'Current session', exact: true });
-  await identity.getByText(sessionDisplayName, { exact: true }).waitFor();
-  await identity.getByText('Read providers', { exact: true }).waitFor();
-  await identity.getByText('Read requests and usage', { exact: true }).waitFor();
-  await identity.getByText('synthetic-stable-operator-group-id', { exact: true }).waitFor();
-  await identity.getByText('No roles', { exact: true }).waitFor();
-  for (const label of ['Statistics and requests', 'Credentials and credits', 'Platform configuration', 'System and operations']) {
-    await identity.getByRole('heading', { name: label, level: 4, exact: true }).waitFor();
-  }
-  assert.equal(await identity.getByText('Not provided by the identity provider', { exact: true }).count(), 0);
-  assert.equal(await identity.getByText('Manage service credentials', { exact: true }).count(), 0);
-  await beforeLeaving(this, 'back to previous tenant entry');
+  await selected('/providers').waitFor();
+  await accountListQuotaSettled(page).waitFor();
+  await page.locator('.operator-session-display').getByText(sessionDisplayName, { exact: true }).waitFor();
+  assert.equal(await page.getByRole('region', { name: 'Current session', exact: true }).count(), 0);
+  await beforeLeaving(this, 'back to previous provider entry');
   await page.goBack();
-  await page.waitForURL(`${origin}/tenants`);
-  await selected('/tenants').waitFor();
+  await page.waitForURL(`${origin}/providers`);
+  await selected('/providers').waitFor();
+  await accountListQuotaSettled(page).waitFor();
   await beforeLeaving(this, 'back to initial overview');
   await page.goBack();
   await page.waitForURL(`${origin}/`);
@@ -178,11 +175,12 @@ Then('the existing scoped accounts remain authorized after reloading', async fun
     await identity.getByText(tenantScopeLabel, { exact: true }).waitFor();
     const context = await page.evaluate(async () => {
       const response = await fetch('/operator/auth/session', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
-      return { status: response.status, value: await response.json() as { session_epoch: string; authorization_scope: string; groups: string[]; roles: string[]; scopes: string[] } };
+      return { status: response.status, value: await response.json() as { session_epoch: string; authorization_scope: string; tenant_external_id: string; groups: string[]; roles: string[]; scopes: string[] } };
     });
     assert.equal(context.status, 200);
     assert.equal(typeof context.value.session_epoch, 'string');
     assert.equal(context.value.authorization_scope, 'tenant');
+    assert.equal(context.value.tenant_external_id, tenant);
     assert.deepEqual(context.value.groups, ['synthetic-stable-operator-group-id']);
     assert.deepEqual(context.value.roles, []);
     assert.deepEqual([...context.value.scopes].sort(), ['credits:read', 'oauth:write', 'plugins:read', 'providers:read', 'requests:read', 'schemas:read'], 'the signed group grant supplies permissions beyond the machine token');
@@ -251,10 +249,8 @@ Then('the operator refreshes the synthetic managed account through its existing 
 
 Then('signing out revokes the same browser session', async function (this: DogfoodWorld) {
   const page = this.requirePage();
-  await beforeLeaving(this, 'open tenants before logout');
-  await page.locator('.app-navigation a[href="/tenants"]').click();
-  const identity = page.getByRole('region', { name: 'Current session', exact: true });
-  await identity.getByText('Read providers', { exact: true }).waitFor();
+  const identity = page.locator('.operator-session-display');
+  await identity.getByText(sessionDisplayName, { exact: true }).waitFor();
   await beforeLeaving(this, 'sign out');
   const logout = page.waitForResponse(response => new URL(response.url()).pathname === '/operator/auth/logout');
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
@@ -262,7 +258,6 @@ Then('signing out revokes the same browser session', async function (this: Dogfo
   assert.equal(logoutResponse.request().method(), 'POST');
   assert.equal(logoutResponse.status(), 204);
   await page.getByRole('link', { name: 'Sign in', exact: true }).waitFor();
-  assert.equal(await page.locator('.operator-session-display').count(), 0);
   assert.equal(await identity.count(), 0);
   assert.equal(await page.getByText(sessionDisplayName, { exact: true }).count(), 0);
   const statuses = await page.evaluate(async () => Promise.all(['/operator/auth/session', '/internal/v1/tenants', '/internal/v1/upstreams'].map(async path => (

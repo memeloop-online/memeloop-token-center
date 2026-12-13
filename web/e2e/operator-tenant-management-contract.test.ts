@@ -63,7 +63,7 @@ test('tenant management has one sidebar route and single-default scope stays imp
     const session = page.getByRole('region', { name: 'Current session', exact: true });
     await session.getByText('No groups', { exact: true }).waitFor();
     await session.getByText('Not provided by the identity provider', { exact: true }).waitFor();
-    await session.getByText('No permissions', { exact: true }).waitFor();
+    await session.getByText('Read tenants', { exact: true }).waitFor();
     assert.equal(await session.getByText('No roles', { exact: true }).count(), 0);
     assert.ok((await fixtureCalls(page)).some((call) => call === 'GET /internal/v1/tenant-management'));
     assert.equal(new URL(page.url()).pathname, '/tenants');

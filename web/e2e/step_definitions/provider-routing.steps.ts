@@ -331,19 +331,23 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   }
   const proxyGroupsLink = page.locator('.app-navigation a[href="/proxy-groups"]');
   const firstQuotaCount = await firstQuotaBatch();
-  await proxyGroupsLink.click();
+  await assertNoCount(proxyGroupsLink);
+  // A tenant operator cannot navigate to global proxy groups. A saved URL
+  // must resolve to the first permitted page without mounting the workspace.
+  const bookmarked = await page.goto(new URL('/proxy-groups', page.url()).href);
+  assert.equal(bookmarked?.status(), 200);
+  await page.waitForURL(url => url.pathname === '/');
+  await page.locator('.overview-trends .overview-trend-grid').waitFor();
   assertQuotaBatchClosed(firstQuotaCount);
   const proxyGroups = page.locator('.proxy-groups-page');
-  const proxyGroupDenial = proxyGroups.getByRole('alert');
-  await assertVisible(proxyGroupDenial);
-  await assertExactText(proxyGroupDenial, '你没有管理代理组的权限，请联系管理员开通。');
-  assert.equal(await proxyGroupsLink.getAttribute('aria-current'), 'page');
-  assert.equal(new URL(page.url()).pathname, '/proxy-groups');
+  await assertNoCount(proxyGroupsLink);
+  await assertNoCount(proxyGroups);
+  assert.equal(await page.locator('.app-navigation a[href="/"]').getAttribute('aria-current'), 'page');
   await assertNoCount(proxyGroups.getByRole('button', { name: '新建代理组', exact: true }));
   await assertNoCount(proxyGroups.locator('form'));
   assert.deepEqual(groupListRequests, []);
   const returnedQuotaBatch = expectQuotaBatch(quotaPaths);
-  await proxyGroups.getByRole('button', { name: '返回上游账号', exact: true }).click();
+  await openAppRoute(page, 'operator', 'providers');
   await assertVisible(page.locator('.provider-list'));
   assert.equal(new URL(page.url()).pathname, '/providers');
   await returnedQuotaBatch();
