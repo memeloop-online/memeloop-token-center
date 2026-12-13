@@ -16,6 +16,19 @@ pub struct SelectedEgress {
 }
 
 impl SelectedEgress {
+    fn stored_snapshot(&self) -> Result<String, AppError> {
+        let mut value = serde_json::to_value(self)
+            .map_err(|_| AppError::internal("egress_record_request_egress_attempt_1"))?;
+        // The only required field is `kind`; missing Option fields read as
+        // None. Keep the external API and immutable history encoding intact.
+        if let Some(fields) = value.as_object_mut() {
+            fields.retain(|_, field| !field.is_null());
+            // Keep equality stable across serde_json feature unification.
+            fields.sort_keys();
+        }
+        Ok(value.to_string())
+    }
+
     /// One address shared by several group members is one actual proxy.
     /// Hash only the sanitized endpoint, never proxy authentication material.
     pub(crate) fn concurrency_identity(&self) -> Option<String> {
@@ -112,8 +125,7 @@ impl Database {
         &self,
         attempt: &RequestEgressAttempt,
     ) -> Result<(), AppError> {
-        let snapshot = serde_json::to_string(&attempt.selected)
-            .map_err(|_| AppError::internal("egress_record_request_egress_attempt_1"))?;
+        let snapshot = attempt.selected.stored_snapshot()?;
         let transport = serde_json::to_string(&attempt.transport)
             .map_err(|_| AppError::internal("egress_record_request_egress_attempt_2"))?;
         let binding = attempt
@@ -128,8 +140,7 @@ impl Database {
         {
             return Err(AppError::internal("egress_record_request_egress_attempt_1"));
         }
-        let result = sqlx::query(
-            "INSERT INTO request_egress_attempts (
+        let statement = "INSERT INTO request_egress_attempts (
                 request_id, outbound_attempt, connect_attempt, route_id, upstream_account_id,
                 credential_generation, transport_revision, observed_at, snapshot_json,
                 request_payload_bytes, response_payload_bytes, completed, final_response,
@@ -159,29 +170,35 @@ impl Database {
                 AND request_egress_attempts.transport_revision = excluded.transport_revision
                 AND request_egress_attempts.observed_at = excluded.observed_at
                 AND request_egress_attempts.snapshot_json = excluded.snapshot_json
-                AND request_egress_attempts.transport_json = excluded.transport_json",
-        )
-        .bind(attempt.request_id.to_string())
-        .bind(attempt.outbound_attempt)
-        .bind(attempt.connect_attempt)
-        .bind(attempt.route_id.to_string())
-        .bind(attempt.upstream_account_id.to_string())
-        .bind(attempt.credential_generation)
-        .bind(attempt.transport_revision)
-        .bind(attempt.observed_at)
-        .bind(snapshot)
-        .bind(attempt.request_payload_bytes)
-        .bind(attempt.response_payload_bytes)
-        .bind(i64::from(attempt.completed))
-        .bind(i64::from(attempt.final_response))
-        .bind(attempt.attempt_id.to_string())
-        .bind(transport)
-        .bind(i64::from(attempt.response_body_complete))
-        .bind(binding)
-        .execute(&self.pool)
-        .await?;
-        if result.rows_affected() != 1 {
-            return Err(AppError::storage("egress_attempt_snapshot_conflict"));
+                AND request_egress_attempts.transport_json = excluded.transport_json";
+        let write = |snapshot: String| {
+            sqlx::query(statement)
+                .bind(attempt.request_id.to_string())
+                .bind(attempt.outbound_attempt)
+                .bind(attempt.connect_attempt)
+                .bind(attempt.route_id.to_string())
+                .bind(attempt.upstream_account_id.to_string())
+                .bind(attempt.credential_generation)
+                .bind(attempt.transport_revision)
+                .bind(attempt.observed_at)
+                .bind(snapshot)
+                .bind(attempt.request_payload_bytes)
+                .bind(attempt.response_payload_bytes)
+                .bind(i64::from(attempt.completed))
+                .bind(i64::from(attempt.final_response))
+                .bind(attempt.attempt_id.to_string())
+                .bind(&transport)
+                .bind(i64::from(attempt.response_body_complete))
+                .bind(&binding)
+        };
+        if write(snapshot).execute(&self.pool).await?.rows_affected() != 1 {
+            // A retry may straddle an upgrade. Match the exact legacy bytes
+            // only on conflict; never overwrite the recorded selection.
+            let legacy = serde_json::to_string(&attempt.selected)
+                .map_err(|_| AppError::internal("egress_record_request_egress_attempt_1"))?;
+            if write(legacy).execute(&self.pool).await?.rows_affected() != 1 {
+                return Err(AppError::storage("egress_attempt_snapshot_conflict"));
+            }
         }
         crate::db::network_proxies::signals::stage_attempt(&self.pool, attempt).await?;
         Ok(())
@@ -364,23 +381,58 @@ impl Database {
             .fetch_all(&self.pool)
             .await?
         };
-        rows.into_iter()
-            .map(|row| {
-                Ok(RequestEgressSummary {
-                    selected: decode_selected(&row.try_get::<String, _>("snapshot_json")?)?,
-                    recorded_attempts: row.try_get("recorded_attempts")?,
-                    completed_attempts: row.try_get("completed_attempts")?,
-                    final_response_attempts: row.try_get("final_response_attempts")?,
-                    request_known_attempts: row.try_get("request_known_attempts")?,
-                    response_known_attempts: row.try_get("response_known_attempts")?,
-                    request_payload_bytes: row.try_get("request_payload_bytes")?,
-                    response_payload_bytes: row.try_get("response_payload_bytes")?,
-                    measurement_basis: "application_payload_estimate",
-                    wire_bytes: None,
-                    supplier_billed_bytes: None,
-                })
-            })
-            .collect()
+        // SQL aggregates by stored bytes. Fold legacy and sparse encodings
+        // of the same endpoint together, just like the history reader.
+        let mut groups = std::collections::BTreeMap::new();
+        for row in rows {
+            let selected = decode_selected(&row.try_get::<String, _>("snapshot_json")?)?;
+            let key = serde_json::to_string(&selected)
+                .map_err(|_| AppError::storage("egress_snapshot_is_malformed"))?;
+            let group = groups.entry(key).or_insert_with(|| RequestEgressSummary {
+                selected,
+                recorded_attempts: 0,
+                completed_attempts: 0,
+                final_response_attempts: 0,
+                request_known_attempts: 0,
+                response_known_attempts: 0,
+                request_payload_bytes: None,
+                response_payload_bytes: None,
+                measurement_basis: "application_payload_estimate",
+                wire_bytes: None,
+                supplier_billed_bytes: None,
+            });
+            for (field, total) in [
+                ("recorded_attempts", &mut group.recorded_attempts),
+                ("completed_attempts", &mut group.completed_attempts),
+                (
+                    "final_response_attempts",
+                    &mut group.final_response_attempts,
+                ),
+                ("request_known_attempts", &mut group.request_known_attempts),
+                (
+                    "response_known_attempts",
+                    &mut group.response_known_attempts,
+                ),
+            ] {
+                *total = total
+                    .checked_add(row.try_get(field)?)
+                    .ok_or_else(|| AppError::storage("egress_summary_overflow"))?;
+            }
+            for (field, total) in [
+                ("request_payload_bytes", &mut group.request_payload_bytes),
+                ("response_payload_bytes", &mut group.response_payload_bytes),
+            ] {
+                if let Some(bytes) = row.try_get::<Option<i64>, _>(field)? {
+                    *total = Some(
+                        total
+                            .unwrap_or_default()
+                            .checked_add(bytes)
+                            .ok_or_else(|| AppError::storage("egress_summary_overflow"))?,
+                    );
+                }
+            }
+        }
+        Ok(groups.into_values().collect())
     }
 }
 
