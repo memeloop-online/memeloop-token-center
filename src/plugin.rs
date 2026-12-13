@@ -29,6 +29,7 @@ pub(crate) mod background_actions;
 mod configuration;
 #[cfg(target_os = "linux")]
 mod descriptor_assets;
+pub(crate) mod image_wire;
 /// Experimental lifecycle primitives; application integration is separately
 /// host-opted-in through `application` and never enabled by the production binary.
 #[cfg(feature = "experimental-plugin-revisions")]
@@ -186,6 +187,9 @@ pub struct PluginContributions {
     pub wire_shim: Option<WireShimContribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_read: Option<upstream_read::UpstreamReadContribution>,
+    /// Loaded from the package's optional, signed image-wire.json asset.
+    #[serde(skip)]
+    pub(crate) image_wire: BTreeMap<String, image_wire::ImageWire>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -1026,7 +1030,17 @@ impl PluginRuntime {
             };
             let mut manifest = if hardened_assets {
                 let bytes = read_asset("plugin.json", PLUGIN_MANIFEST_BYTES, "plugin manifest")?;
-                parse_plugin_manifest(&bytes)?
+                let mut manifest = parse_plugin_manifest(&bytes)?;
+                #[cfg(target_os = "linux")]
+                let mapping = if let Some((assets, _)) = &checked_assets {
+                    assets.read_optional(&directory, image_wire::ASSET, image_wire::MAX_BYTES)?
+                } else {
+                    image_wire::read_asset(&directory)?
+                };
+                #[cfg(not(target_os = "linux"))]
+                let mapping = image_wire::read_asset(&directory)?;
+                image_wire::load_contributions(mapping, &mut manifest)?;
+                manifest
             } else {
                 validate_plugin_package(&directory)?
             };
@@ -2551,7 +2565,8 @@ pub fn validate_plugin_package(directory: &Path) -> Result<PluginManifest, AppEr
     require_file_size(&manifest_path, PLUGIN_MANIFEST_BYTES, "plugin manifest")?;
     let manifest_bytes =
         fs::read(&manifest_path).map_err(|_| plugin_runtime_failure("manifest_read"))?;
-    let manifest = parse_plugin_manifest(&manifest_bytes)?;
+    let mut manifest = parse_plugin_manifest(&manifest_bytes)?;
+    image_wire::load_contributions(image_wire::read_asset(directory)?, &mut manifest)?;
     if let Some(wasm) = manifest.wasm.as_deref() {
         let wasm_path = safe_child(directory, wasm)?;
         require_file_size(&wasm_path, PLUGIN_COMPONENT_BYTES, "plugin component")?;

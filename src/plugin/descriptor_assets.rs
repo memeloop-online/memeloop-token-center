@@ -80,9 +80,17 @@ impl PackageAssets {
         &self,
         directory: &Path,
     ) -> Result<Option<Vec<u8>>, AppError> {
-        const NAME: &str = ".mtc-oci-install.json";
-        match rustix::fs::statat(&self.0, NAME, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => self.read(directory, NAME, 16 * 1024).map(Some),
+        self.read_optional(directory, ".mtc-oci-install.json", 16 * 1024)
+    }
+
+    pub(super) fn read_optional(
+        &self,
+        directory: &Path,
+        name: &'static str,
+        maximum: u64,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        match rustix::fs::statat(&self.0, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => self.read(directory, name, maximum).map(Some),
             Err(Errno::NOENT) => Ok(None),
             Err(_) => Err(AppError::Forbidden),
         }
