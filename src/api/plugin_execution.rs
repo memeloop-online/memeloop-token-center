@@ -59,31 +59,24 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, AppError> + Send + 'static,
 {
-    run_with_limits(phase, work, PERMITS.clone(), None, None, move |event| {
-        metrics.observe_plugin_execution(event.phase, event.outcome);
-        emit_event(event);
-    })
-    .await
+    run_until(metrics, phase, None, work).await
 }
 
-/// Scheduling shares the existing process-wide component capacity; it cannot
-/// create an independent unbounded blocking pool after request cancellation.
-pub(crate) async fn run_group<T, F>(metrics: Metrics, phase: Phase, work: F) -> Result<T, AppError>
+/// Queueing and execution consume the same caller-owned scheduling window.
+pub(crate) async fn run_until<T, F>(
+    metrics: Metrics,
+    phase: Phase,
+    deadline: Option<Instant>,
+    work: F,
+) -> Result<T, AppError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, AppError> + Send + 'static,
 {
-    run_with_limits(
-        phase,
-        work,
-        PERMITS.clone(),
-        Some(Duration::from_millis(25)),
-        Some(Duration::from_millis(150)),
-        move |event| {
-            metrics.observe_plugin_execution(event.phase, event.outcome);
-            emit_event(event);
-        },
-    )
+    run_with_limits(phase, work, PERMITS.clone(), deadline, move |event| {
+        metrics.observe_plugin_execution(event.phase, event.outcome);
+        emit_event(event);
+    })
     .await
 }
 
@@ -91,8 +84,7 @@ async fn run_with_limits<T, F, O>(
     phase: Phase,
     work: F,
     permits: Arc<Semaphore>,
-    capacity_timeout: Option<Duration>,
-    execution_timeout: Option<Duration>,
+    deadline: Option<Instant>,
     report: O,
 ) -> Result<T, AppError>
 where
@@ -107,8 +99,9 @@ where
         outcome: Outcome::CallerCancelled,
         report: Some(report),
     };
-    let permit = match wait_for_optional_deadline(capacity_timeout, permits.acquire_owned()).await {
-        Err(_) => {
+    let permit = match wait_for_optional_deadline(deadline, permits.acquire_owned()).await {
+        Ok(Ok(permit)) if deadline.is_none_or(|at| Instant::now() < at) => permit,
+        Err(_) | Ok(Ok(_)) => {
             observation.outcome = Outcome::CapacityTimeout;
             return Err(AppError::upstream_with(
                 "upstream_unavailable",
@@ -119,18 +112,20 @@ where
             observation.outcome = Outcome::CapacityClosed;
             return Err(AppError::internal("plugin_execution_run_with_limits_1"));
         }
-        Ok(Ok(permit)) => permit,
     };
     let span = tracing::info_span!("plugin_invocation", invocation_id = %observation.invocation_id, phase = phase.as_str());
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    let task = tokio::task::spawn_blocking(move || {
+    let mut task = tokio::task::spawn_blocking(move || {
         // A timed-out/cancelled caller cannot release capacity still occupied
         // by blocking Wasm. The runtime's own fuel/epoch limits remain in force.
         let _permit = permit;
         tracing::dispatcher::with_default(&dispatch, || span.in_scope(work))
     });
-    match wait_for_optional_deadline(execution_timeout, task).await {
+    match wait_for_optional_deadline(deadline, &mut task).await {
         Err(_) => {
+            // Skip work still queued on the blocking pool. Already running
+            // components retain their permit until the guest exits.
+            task.abort();
             observation.outcome = Outcome::ExecutionTimeout;
             Err(AppError::upstream("plugin_execution_timed_out"))
         }
@@ -152,11 +147,11 @@ where
 // Request hooks wait for their actual result or caller cancellation. Scheduling
 // hints may still use a deadline because their caller has a built-in fallback.
 async fn wait_for_optional_deadline<F: std::future::Future>(
-    deadline: Option<Duration>,
+    deadline: Option<Instant>,
     future: F,
 ) -> Result<F::Output, tokio::time::error::Elapsed> {
     match deadline {
-        Some(deadline) => tokio::time::timeout(deadline, future).await,
+        Some(deadline) => tokio::time::timeout_at(deadline, future).await,
         None => Ok(future.await),
     }
 }
@@ -182,7 +177,6 @@ mod tests {
                 Ok(42)
             },
             permits.clone(),
-            None,
             None,
             |_| {},
         ));
@@ -210,7 +204,6 @@ mod tests {
             || Err(AppError::upstream("private_fixture_payload")),
             Arc::new(Semaphore::new(1)),
             None,
-            None,
             move |event| {
                 let _ = send.send(event);
             },
@@ -230,8 +223,7 @@ mod tests {
             Phase::PostAuth,
             || -> Result<(), AppError> { panic!("capacity denied hook must not execute") },
             Arc::new(Semaphore::new(0)),
-            Some(Duration::from_secs(1)),
-            Some(Duration::from_secs(35)),
+            Some(Instant::now() + Duration::from_secs(1)),
             move |event| {
                 let _ = send.send(event);
             },
@@ -239,6 +231,21 @@ mod tests {
         .await;
         assert!(matches!(result, Err(AppError::Upstream { .. })));
         assert_eq!(receive.await.unwrap().outcome, Outcome::CapacityTimeout);
+    }
+
+    #[tokio::test]
+    async fn expired_plan_cannot_start_even_with_idle_capacity() {
+        let permits = Arc::new(Semaphore::new(1));
+        let result = run_with_limits(
+            Phase::GroupRoutingPlan,
+            || -> Result<(), AppError> { panic!("expired plan must not start") },
+            permits.clone(),
+            Some(Instant::now()),
+            |event| assert_eq!(event.outcome, Outcome::CapacityTimeout),
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::Upstream { .. })));
+        assert_eq!(permits.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -257,7 +264,6 @@ mod tests {
                 Ok(())
             },
             permits.clone(),
-            None,
             None,
             move |event| {
                 let _ = event_tx.send(event);
@@ -286,7 +292,6 @@ mod tests {
             || Ok(false),
             permits.clone(),
             None,
-            None,
             move |event| {
                 let _ = send.send(event);
             },
@@ -301,14 +306,16 @@ mod tests {
         assert_eq!(permits.available_permits(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn execution_timeout_does_not_free_capacity_owned_by_a_blocked_hook() {
         let permits = Arc::new(Semaphore::new(1));
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let (event_tx, event_rx) = oneshot::channel();
-        let result = run_with_limits(
-            Phase::Prepare,
+        let held = permits.clone().acquire_owned().await.unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut task = Box::pin(run_with_limits(
+            Phase::GroupRoutingPlan,
             move || {
                 let _ = started_tx.send(());
                 release_rx
@@ -317,21 +324,31 @@ mod tests {
                 Ok(())
             },
             permits.clone(),
-            Some(Duration::from_secs(1)),
-            Some(Duration::ZERO),
+            Some(deadline),
             move |event| {
                 let _ = event_tx.send(event);
             },
-        )
-        .await;
+        ));
+        assert!(futures_util::poll!(&mut task).is_pending());
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(
+            futures_util::poll!(&mut task).is_pending(),
+            "capacity wait may exceed 25 ms"
+        );
+        drop(held);
+        assert!(futures_util::poll!(&mut task).is_pending());
+        started_rx.await.unwrap();
+        tokio::time::advance(Duration::from_millis(300)).await;
+        assert!(
+            futures_util::poll!(&mut task).is_pending(),
+            "execution wait may exceed 150 ms"
+        );
+        tokio::time::advance(Duration::from_millis(101)).await;
+        let std::task::Poll::Ready(result) = futures_util::poll!(&mut task) else {
+            panic!("queueing cannot renew the deadline");
+        };
         assert!(matches!(result, Err(AppError::Upstream { .. })));
         assert_eq!(event_rx.await.unwrap().outcome, Outcome::ExecutionTimeout);
-        // The worker may begin before or after the zero-duration timeout;
-        // neither ordering is assumed. It cannot finish before this release.
-        tokio::time::timeout(Duration::from_secs(5), started_rx)
-            .await
-            .unwrap()
-            .unwrap();
         assert_eq!(permits.available_permits(), 0);
         release_tx.send(()).unwrap();
         let permit = tokio::time::timeout(Duration::from_secs(5), permits.acquire())
@@ -351,7 +368,6 @@ mod tests {
             Phase::PostAuth,
             || -> Result<(), AppError> { panic!("closed capacity must not execute") },
             permits,
-            None,
             None,
             move |event| {
                 let _ = send.send(event);
