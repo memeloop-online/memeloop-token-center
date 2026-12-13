@@ -263,7 +263,8 @@ jobs:
   web:
     needs: [changes, web-e2e, web-browser]
     if: always() && needs.changes.outputs.web == 'true' && !cancelled()
-    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    # Keep cross-job browser evidence transfers on the hosted artifact network.
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Verify runner isolation and allocate a job-local directory

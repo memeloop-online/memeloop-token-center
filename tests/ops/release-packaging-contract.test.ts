@@ -17,22 +17,21 @@ const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t
 test('only trusted lightweight checks use the isolated runner and cancellation skips evidence aggregation', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const selector = jobs.changes?.['runs-on'] ?? '';
-  assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['api-contract', 'changes', 'web']);
+  assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['api-contract', 'changes']);
+  assert.equal(jobs.web?.['runs-on'], 'ubuntu-latest');
   const isolated = (environment: string, status: string) => runInNewContext(
     jobs.changes!.outputs!.isolated!.slice(3, -2), { job: { status }, runner: { environment } },
   );
   assert.equal(isolated('self-hosted', 'success'), 'true');
   assert.equal(isolated('github-hosted', 'success'), 'false');
   assert.equal(isolated('self-hosted', 'failure'), 'false');
-  for (const name of ['api-contract', 'web']) {
-    const downstream = (value?: string, trigger = 'author') => runInNewContext(jobs[name]!['runs-on']!.slice(3, -2), {
-      needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
-    });
-    assert.equal(downstream('true'), 'k3s-staging-runner');
-    assert.equal(downstream('true', 'other'), 'ubuntu-latest');
-    assert.equal(downstream('false'), 'ubuntu-latest');
-    assert.equal(downstream(), 'ubuntu-latest');
-  }
+  const downstream = (value?: string, trigger = 'author') => runInNewContext(jobs['api-contract']!['runs-on']!.slice(3, -2), {
+    needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
+  });
+  assert.equal(downstream('true'), 'k3s-staging-runner');
+  assert.equal(downstream('true', 'other'), 'ubuntu-latest');
+  assert.equal(downstream('false'), 'ubuntu-latest');
+  assert.equal(downstream(), 'ubuntu-latest');
   const repo = 'memeloop-online/memeloop-token-center';
   const runner = (event: string, ref: string, head = repo, user = 'User', repository = repo, sender = 'User', trigger = 'author') =>
     runInNewContext(selector.slice(3, -2), { github: {
