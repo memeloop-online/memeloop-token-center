@@ -445,8 +445,8 @@ pub(super) fn prepare_request_with_id(
         });
     }
     object.insert("store".to_owned(), Value::Bool(false));
-    audio::normalize_responses_input(object);
     if matches!(protocol, Protocol::OpenAiResponses) {
+        audio::normalize_responses_input(object);
         ensure_image_generation_tool(object, upstream_model);
     }
     if object
@@ -618,74 +618,69 @@ fn translate_chat_request(
     let mut input = Vec::new();
     let mut conversation_started = false;
     for message in messages {
-        let message = message.as_object().ok_or_else(|| {
-            AppError::BadRequest("Codex text Chat each message must be an object".into())
-        })?;
-        let role = message.get("role").and_then(Value::as_str).ok_or_else(|| {
-            AppError::BadRequest("Codex text Chat message role must be a string".into())
-        })?;
-        chat_request::validate_message(message, role)?;
+        let Value::Object(mut message) = message else {
+            return Err(AppError::BadRequest(
+                "Codex text Chat each message must be an object".into(),
+            ));
+        };
+        let Some(Value::String(role)) = message.remove("role") else {
+            return Err(AppError::BadRequest(
+                "Codex text Chat message role must be a string".into(),
+            ));
+        };
+        let role = role.as_str();
+        chat_request::validate_message(&message, role)?;
+        let audio = crate::api::openai_audio::assistant_reference(
+            role,
+            message.remove("audio").unwrap_or_default(),
+        )?;
         if role == "tool" {
             input.push(chat_request::tool_result(message, &input)?);
             conversation_started = true;
             continue;
         }
-        if role == "user" {
-            input.push(json!({"type": "message", "role": role,
-                "content": chat_request::user_content(message.get("content"))?}));
-            conversation_started = true;
-            continue;
-        }
-        let calls = chat_request::assistant_calls(message, role)?;
-        if let Some(refusal) = message.get("refusal").filter(|value| !value.is_null()) {
-            let mut content = Vec::new();
-            if let Some(text) = message.get("content").filter(|value| !value.is_null()) {
-                content.push(json!({"type": "output_text", "text": chat_text_content(text)?}));
+        let calls = chat_request::assistant_calls(&message)?;
+        let refusal = message.remove("refusal").filter(|value| !value.is_null());
+        let instruction = matches!(role, "system" | "developer");
+        let mut content = match message.remove("content") {
+            None | Some(Value::Null)
+                if !calls.is_empty() || refusal.is_some() || audio.is_some() =>
+            {
+                Vec::new()
             }
-            content.push(json!({"type": "refusal", "refusal": refusal}));
-            input.push(json!({"type": "message", "role": role, "content": content}));
-            input.extend(calls);
-            conversation_started = true;
-            continue;
-        }
-        let content = match message.get("content") {
-            None | Some(Value::Null) if !calls.is_empty() => None,
-            Some(content) => Some(chat_text_content(content)?),
+            Some(content) => chat_request::content_parts(content, role)?,
             None => {
                 return Err(AppError::BadRequest(
                     "Codex text Chat message requires content or tool_calls".into(),
                 ));
             }
         };
-        match role {
-            "system" | "developer" if !conversation_started => {
-                instructions.push(content.unwrap_or_default())
-            }
-            "system" | "developer" | "user" | "assistant" => {
-                conversation_started = true;
-                let content_type = if role == "assistant" {
-                    "output_text"
-                } else {
-                    "input_text"
-                };
-                if let Some(content) = content {
-                    input.push(json!({
-                    "type": "message",
-                    "role": role,
-                    "content": [{"type": content_type, "text": content}]
-                    }));
-                }
-                input.extend(calls);
-            }
-            _ => {
-                return Err(AppError::BadRequest(
-                    "Codex text Chat supports system, developer, user, and assistant roles only"
-                        .into(),
-                ));
-            }
+        if instruction
+            && input.is_empty()
+            && let Some(text) = chat_request::plain_text(&content)
+        {
+            instructions.push(text);
+            continue;
         }
+        if let Some(refusal) = refusal {
+            content.push(json!({"type": "refusal", "refusal": refusal}));
+        }
+        if !content.is_empty() || audio.is_some() {
+            let mut item = json!({"type":"message", "role":role});
+            if !content.is_empty() {
+                item["content"] = Value::Array(content);
+            }
+            // A previous output reference is not new input audio. Forward
+            // it as an opaque message field without fetching or replaying it.
+            if let Some(audio) = audio {
+                item["audio"] = audio;
+            }
+            input.push(item);
+        }
+        input.extend(calls);
+        conversation_started |= !instruction;
     }
-    if input.is_empty() {
+    if !conversation_started {
         return Err(AppError::BadRequest(
             "Codex text Chat requires at least one user or assistant message".into(),
         ));
@@ -830,32 +825,6 @@ fn chat_output_limit(value: Option<&Value>, field: &str) -> Result<Option<i64>, 
                 "Codex text Chat {field} must be a positive bounded integer"
             ))
         })
-}
-
-fn chat_text_content(content: &Value) -> Result<String, AppError> {
-    match content {
-        Value::String(text) => Ok(text.clone()),
-        Value::Array(parts) if !parts.is_empty() => {
-            let mut text = String::new();
-            for part in parts {
-                let part = part.as_object().ok_or_else(|| {
-                    AppError::BadRequest("Codex text Chat content parts must be objects".into())
-                })?;
-                if part.get("type").and_then(Value::as_str) != Some("text")
-                    || part.get("text").and_then(Value::as_str).is_none()
-                {
-                    return Err(AppError::BadRequest(
-                        "Codex text Chat supports text content parts only".into(),
-                    ));
-                }
-                text.push_str(part.get("text").and_then(Value::as_str).unwrap());
-            }
-            Ok(text)
-        }
-        _ => Err(AppError::BadRequest(
-            "Codex text Chat message content must be text".into(),
-        )),
-    }
 }
 
 fn ensure_image_generation_tool(object: &mut Map<String, Value>, upstream_model: &str) {

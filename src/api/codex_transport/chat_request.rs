@@ -177,12 +177,13 @@ fn translate_tool(value: &Value) -> Result<Value, AppError> {
 }
 
 pub(super) fn validate_message(message: &Map<String, Value>, role: &str) -> Result<(), AppError> {
-    for field in ["function_call", "audio"] {
-        if non_null(message, field).is_some() {
-            return Err(invalid(&format!(
-                "cannot preserve message.{field} semantics on this route"
-            )));
-        }
+    if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool") {
+        return Err(invalid("unsupported message role"));
+    }
+    if non_null(message, "function_call").is_some() {
+        return Err(invalid(
+            "cannot preserve message.function_call semantics on this route",
+        ));
     }
     if non_null(message, "name").is_some() && role != "tool" {
         return Err(invalid(
@@ -203,16 +204,10 @@ pub(super) fn validate_message(message: &Map<String, Value>, role: &str) -> Resu
     Ok(())
 }
 
-pub(super) fn assistant_calls(
-    message: &Map<String, Value>,
-    role: &str,
-) -> Result<Vec<Value>, AppError> {
+pub(super) fn assistant_calls(message: &Map<String, Value>) -> Result<Vec<Value>, AppError> {
     let Some(calls) = non_null(message, "tool_calls") else {
         return Ok(Vec::new());
     };
-    if role != "assistant" {
-        return Err(invalid("tool_calls requires the assistant role"));
-    }
     let calls = calls
         .as_array()
         .ok_or_else(|| invalid("tool_calls must be an array"))?;
@@ -245,11 +240,11 @@ pub(super) fn assistant_calls(
 }
 
 pub(super) fn tool_result(
-    message: &Map<String, Value>,
+    mut message: Map<String, Value>,
     input: &[Value],
 ) -> Result<Value, AppError> {
-    let call_id = required_string(message, "tool_call_id")?;
-    if let Some(name) = non_null(message, "name") {
+    let call_id = required_string(&message, "tool_call_id")?;
+    if let Some(name) = non_null(&message, "name") {
         let call = input
             .iter()
             .rev()
@@ -260,67 +255,75 @@ pub(super) fn tool_result(
             ));
         }
     }
-    let content = message
-        .get("content")
-        .ok_or_else(|| invalid("tool result requires content"))?;
     let mut result = json!({"type": "function_call_output", "call_id": call_id});
-    result["output"] = if content.as_array().is_some_and(|parts| {
-        parts.iter().any(|part| {
-            part["type"] != "text" || part.as_object().is_some_and(|fields| fields.len() > 2)
-        })
-    }) {
-        user_content(Some(content))?
-    } else {
-        Value::String(chat_text_content(content)?)
-    };
+    let content = message
+        .remove("content")
+        .ok_or_else(|| invalid("tool result requires content"))?;
+    let parts = content_parts(content, "tool")?;
+    result["output"] = plain_text(&parts).map_or_else(|| Value::Array(parts), Value::String);
     Ok(result)
 }
 
-pub(super) fn user_content(content: Option<&Value>) -> Result<Value, AppError> {
-    let content = content.ok_or_else(|| invalid("user message requires content"))?;
-    if let Some(text) = content.as_str() {
-        return Ok(json!([{"type": "input_text", "text": text}]));
-    }
-    let parts = content
-        .as_array()
-        .filter(|parts| !parts.is_empty())
-        .ok_or_else(|| invalid("user content must be text or content parts"))?;
-    let parts = parts
+// Only plain instructions and tool strings can be folded without losing
+// structured content. Preserve annotations, future parts and ordering.
+pub(super) fn plain_text(parts: &[Value]) -> Option<String> {
+    parts
         .iter()
-        .map(|part| match part.get("type").and_then(Value::as_str) {
+        .map(|part| {
+            if part["type"] != "input_text" || part.as_object()?.len() != 2 {
+                return None;
+            }
+            part["text"].as_str()
+        })
+        .collect()
+}
+
+pub(super) fn content_parts(content: Value, role: &str) -> Result<Vec<Value>, AppError> {
+    let text_type = if role == "assistant" {
+        "output_text"
+    } else {
+        "input_text"
+    };
+    let mut parts = match content {
+        Value::String(text) => {
+            let mut part = json!({"type":text_type});
+            part["text"] = Value::String(text);
+            return Ok(vec![part]);
+        }
+        Value::Array(parts) if !parts.is_empty() => parts,
+        _ => return Err(invalid("content must be text or content parts")),
+    };
+    for part in &mut parts {
+        match part.get("type").and_then(Value::as_str) {
             Some("text") => {
                 if !part["text"].is_string() {
                     return Err(invalid("text content part requires text"));
                 }
-                let mut result = part.clone();
-                result["type"] = json!("input_text");
-                Ok(result)
+                part["type"] = json!(text_type);
             }
             Some("image_url") => {
                 let image = part
                     .get("image_url")
                     .and_then(Value::as_object)
                     .ok_or_else(|| invalid("image_url content part requires an object"))?;
-                let url = required_string(image, "url")?;
+                required_string(image, "url")?;
                 if image
                     .keys()
                     .any(|key| !matches!(key.as_str(), "url" | "detail"))
                     || part.get("detail").is_some()
                 {
-                    return Ok(part.clone());
+                    continue;
                 }
                 let detail = non_null(image, "detail").cloned().unwrap_or(json!("auto"));
-                let mut result = part.clone();
-                result["type"] = json!("input_image");
-                result["image_url"] = json!(url);
-                result["detail"] = detail;
-                Ok(result)
+                let url = part["image_url"]["url"].take();
+                part["type"] = json!("input_image");
+                part["image_url"] = url;
+                part["detail"] = detail;
             }
-            // Native parts, including input_audio, are already Responses-shaped.
-            // The common audio adapter handles the nested public SDK variant.
-            Some(_) => Ok(part.clone()),
-            None => Err(invalid("user content part requires a type")),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Value::Array(parts))
+            Some("input_audio") => crate::api::openai_audio::to_inline(part),
+            Some(_) => {}
+            None => return Err(invalid("content part requires a type")),
+        }
+    }
+    Ok(parts)
 }

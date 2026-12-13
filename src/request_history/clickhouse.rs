@@ -158,6 +158,25 @@ impl ClickHouse {
         Ok(response)
     }
 
+    // Only proof SELECTs opt in. A 745 rejects the individual HTTP query at
+    // admission; never replay an insert, the whole proof, or an online read.
+    pub(super) async fn maintenance_rows<Row: DeserializeOwned>(
+        &self,
+        query: BoundQuery,
+    ) -> Result<Vec<Row>, HistoryError> {
+        for delay_ms in [100, 300, 600] {
+            match self.rows(query.clone()).await {
+                Err(HistoryError::Rejected {
+                    code: Some(745), ..
+                }) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                result => return result,
+            }
+        }
+        self.rows(query).await
+    }
+
     pub(crate) async fn rows<Row: DeserializeOwned>(
         &self,
         query: BoundQuery,
@@ -333,11 +352,13 @@ impl ClickHouse {
             let created = query.bind(identity.created_at, "Int64");
             clauses.push(format!("(tenant_id={tenant} AND key_id={key} AND request_id={request} AND source={source} AND created_at={created})"));
         }
+        // All five identity fields are sorting keys, so PREWHERE cannot
+        // discard a newer revision before FINAL resolves the winner.
         query.sql = format!(
-            "SELECT tenant_id,key_id,request_id,source,toString(created_at) AS physical_created_at,snapshot,snapshot_hash FROM request_history_v1 FINAL WHERE {} FORMAT JSONEachRow",
+            "SELECT tenant_id,key_id,request_id,source,toString(created_at) AS physical_created_at,snapshot,snapshot_hash FROM request_history_v1 FINAL PREWHERE {} FORMAT JSONEachRow",
             clauses.join(" OR ")
         );
-        let rows = self.rows::<Stored>(query).await?;
+        let rows = self.maintenance_rows::<Stored>(query).await?;
         let mut result = vec![None; identities.len()];
         for row in rows {
             let snapshot: HistorySnapshot = serde_json::from_str(&row.snapshot)?;

@@ -1,7 +1,7 @@
 //! The observation fingerprint is a view of existing immutable prefix nodes.
 //! It is deliberately distinct from the full semantic leaf: inference has
 //! used at most 1024 atoms in the current writer; the leaf retains the entire sequence.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::*;
 
@@ -41,6 +41,8 @@ pub(crate) struct StoredNode {
 #[derive(Default)]
 pub(crate) struct PrefixPaths {
     pub(crate) nodes: HashMap<String, StoredNode>,
+    #[cfg(test)]
+    pub(super) page_sizes: Vec<usize>,
 }
 
 fn invalid_path() -> AppError {
@@ -156,7 +158,7 @@ pub(crate) fn candidate_hashes(row: &AnyRow, paths: &PrefixPaths) -> Result<Vec<
 
 pub(crate) struct PreparedCandidatePaths {
     tenant_id: String,
-    roots: std::collections::BTreeSet<String>,
+    roots: BTreeMap<String, usize>,
     paths: PrefixPaths,
 }
 impl PreparedCandidatePaths {
@@ -189,7 +191,7 @@ impl PreparedCandidatePaths {
             )
             .into());
         }
-        if !required.is_subset(&self.roots) {
+        if !required.keys().all(|key| self.roots.contains_key(key)) {
             return Err(ConversationContentError::CandidatesChanged);
         }
         // Candidate metadata is always the freshly selected, locked-scope row.
@@ -201,15 +203,16 @@ impl PreparedCandidatePaths {
 fn candidate_roots(
     candidates: &[AnyRow],
     current_leaf: Option<&str>,
-) -> Result<std::collections::BTreeSet<String>, ConversationContentError> {
-    let mut roots = std::collections::BTreeSet::new();
+) -> Result<BTreeMap<String, usize>, ConversationContentError> {
+    let mut roots = BTreeMap::new();
     if let Some(leaf) = current_leaf {
-        roots.insert(leaf.to_owned());
+        roots.insert(leaf.to_owned(), 0);
     }
     for row in candidates {
         let encoded: String = row.try_get("atom_hashes_json")?;
-        if let Some(head) = decode(&encoded)?.context_prefix_v1 {
-            roots.insert(head);
+        let fingerprint = decode(&encoded)?;
+        if let Some(head) = fingerprint.context_prefix_v1 {
+            roots.insert(head, fingerprint.atom_count);
         }
     }
     Ok(roots)
@@ -222,14 +225,17 @@ pub(crate) async fn load_candidate_paths(
     current_leaf: Option<&str>,
 ) -> Result<PrefixPaths, ConversationContentError> {
     let roots = candidate_roots(candidates, current_leaf)?;
-    load_paths(transaction, tenant_id, roots).await
+    let mut paths = PrefixPaths::default();
+    load_missing_paths(transaction, tenant_id, &roots, &mut paths).await?;
+    Ok(paths)
 }
 
 pub(crate) async fn load_paths(
     transaction: &mut Transaction<'_, Any>,
     tenant_id: &str,
-    roots: std::collections::BTreeSet<String>,
+    roots: BTreeSet<String>,
 ) -> Result<PrefixPaths, ConversationContentError> {
+    let roots = roots.into_iter().map(|hash| (hash, 0)).collect();
     let mut paths = PrefixPaths::default();
     load_missing_paths(transaction, tenant_id, &roots, &mut paths).await?;
     Ok(paths)
@@ -248,50 +254,99 @@ fn select_nodes(count: usize) -> String {
 async fn load_missing_paths(
     transaction: &mut Transaction<'_, Any>,
     tenant_id: &str,
-    roots: &std::collections::BTreeSet<String>,
+    roots: &BTreeMap<String, usize>,
     paths: &mut PrefixPaths,
 ) -> Result<(), ConversationContentError> {
-    let missing: Vec<_> = roots
+    let mut missing: BTreeMap<_, _> = roots
         .iter()
-        .filter(|hash| !paths.nodes.contains_key(*hash))
+        .filter(|(hash, _)| !paths.nodes.contains_key(*hash))
+        .map(|(hash, depth)| (hash.clone(), *depth))
         .collect();
-    if !missing.is_empty() {
+    let paged = !paths.nodes.is_empty() && transaction.as_mut().backend_name() == "PostgreSQL";
+    // Only exact replay starts with a materialized chain. Unresolved roots
+    // must then be bounded candidate fingerprints, never the full leaf.
+    if paged && missing.values().any(|depth| *depth == 0) {
+        return Err(invalid_path().into());
+    }
+    let mut known = BTreeMap::new();
+    if paged && !missing.is_empty() {
+        for (hash, node) in &paths.nodes {
+            if (1..=MAX_CONVERSATION_FINGERPRINT_ATOMS as i64).contains(&node.depth) {
+                known.insert(node.depth as usize, hash.clone());
+            }
+        }
+    }
+    while !missing.is_empty() {
         // At most 50 candidates plus the current path. UNION collapses common
         // ancestors before recursion, so a shared 1024-atom prefix is visited once,
         // rather than once per observation. Both seed and recursive PK lookups are
         // tenant scoped. No context_nodes scan and no per-candidate SQL.
-        let seed = select_nodes(missing.len());
-        // A different fingerprint may branch from the exact body. Stop when
-        // it rejoins the already stored chain; fingerprint depth is bounded.
-        let known: Vec<_> = if transaction.as_mut().backend_name() == "PostgreSQL" {
-            paths
-                .nodes
-                .iter()
-                .filter(|(_, node)| node.depth <= MAX_CONVERSATION_FINGERPRINT_ATOMS as i64)
-                .map(|(hash, _)| hash)
-                .collect()
+        // Descending, non-overlapping depth bands let unequal branches join
+        // before the next page. Even disjoint roots share one node batch.
+        let high = missing.values().copied().max().unwrap();
+        let budget = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
+        let low = if paged {
+            high.saturating_sub((budget / missing.len()).saturating_sub(1))
+                .max(1)
         } else {
-            Vec::new()
+            0
         };
+        let batch: Vec<_> = missing
+            .extract_if(.., |_, depth| *depth >= low)
+            .map(|(hash, _)| hash)
+            .collect();
+        let mut seed = select_nodes(batch.len());
         let mut stop = String::new();
-        if !known.is_empty() {
-            let first = missing.len() + 2;
-            let keys = (first..first + known.len())
+        if paged {
+            seed.push_str(&format!(" AND depth BETWEEN {low} AND {high}"));
+            stop = format!(" AND child.depth > {low}");
+        }
+        let shared: Vec<_> = known.range(low..=high).map(|(_, hash)| hash).collect();
+        if !shared.is_empty() {
+            let first = batch.len() + 2;
+            let keys = (first..first + shared.len())
                 .map(|index| format!("${index}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            stop = format!(" AND child.parent_hash NOT IN ({keys})");
+            stop.push_str(&format!(" AND child.parent_hash NOT IN ({keys})"));
         }
         let statement = format!(
             "WITH RECURSIVE paths(node_hash, parent_hash, atom_hash, depth) AS ({seed} UNION SELECT parent.node_hash, parent.parent_hash, parent.atom_hash, parent.depth FROM context_nodes parent JOIN paths child ON parent.node_hash = child.parent_hash AND parent.depth = child.depth - 1 WHERE parent.tenant_id = $1{stop}) SELECT node_hash, parent_hash, atom_hash, depth FROM paths"
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(statement)).bind(tenant_id);
-        for root in missing.into_iter().chain(known) {
+        for root in batch.iter().chain(shared) {
             query = query.bind(root);
         }
-        paths.extend_rows(query.fetch_all(&mut **transaction).await?)?;
+        let started = std::time::Instant::now();
+        let rows = query.fetch_all(&mut **transaction).await?;
+        if paged {
+            tracing::debug!(
+                stage = "prefix_branch_page",
+                low,
+                high,
+                roots = batch.len(),
+                rows = rows.len(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "conversation projection stage"
+            );
+        }
+        #[cfg(test)]
+        paths.page_sizes.push(rows.len());
+        if paged && low > 1 {
+            for row in &rows {
+                if row.try_get::<i64, _>("depth")? == low as i64 {
+                    let parent = row
+                        .try_get::<Option<String>, _>("parent_hash")?
+                        .ok_or_else(invalid_path)?;
+                    if !paths.nodes.contains_key(&parent) {
+                        missing.insert(parent, low - 1);
+                    }
+                }
+            }
+        }
+        paths.extend_rows(rows)?;
     }
-    for root in roots {
+    for root in roots.keys() {
         paths.ancestors(Some(root))?;
     }
     Ok(())

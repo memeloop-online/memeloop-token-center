@@ -94,6 +94,111 @@ fn workbuddy_chat_request_preserves_agent_history_tools_and_controls() {
 }
 
 #[test]
+fn structured_history_keeps_roles_extensions_refusal_and_call_order() {
+    let mut body = json!({"model":"gpt-6-sol","messages":[
+        {"role":"system","content":[{"type":"text","text":"first"}]},
+        {"role":"developer","content":[{"type":"text","text":"second","tag":1}]},
+        {"role":"system","content":"third"},
+        {"role":"user","content":"question"},
+        {"role":"assistant","content":[
+            {"type":"text","text":"one","annotations":[{"tag":1}]},
+            {"type":"future_content","payload":{"keep":true}},
+            {"type":"input_audio","input_audio":{"format":"wav","data":"QQ==","extra":true}},
+            {"type":"text","text":"two"}
+        ],"refusal":"declined","tool_calls":[{"type":"function","id":"a","function":{"name":"lookup","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"a","content":"done"}
+    ]});
+    prepare(&mut body, "strict").unwrap();
+    assert_eq!(body["instructions"], "first");
+    assert_eq!(
+        body["input"][0],
+        json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"second","tag":1}]})
+    );
+    // Codex normalizes in-history system messages to developer messages.
+    assert_eq!(
+        body["input"][1],
+        json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"third"}]})
+    );
+    assert_eq!(body["input"][2]["role"], "user");
+    assert_eq!(
+        body["input"][3],
+        json!({"type":"message","role":"assistant","content":[
+            {"type":"output_text","text":"one","annotations":[{"tag":1}]},
+            {"type":"future_content","payload":{"keep":true}},
+            {"type":"input_audio","audio_url":"data:audio/wav;base64,QQ==","input_audio":{"extra":true}},
+            {"type":"output_text","text":"two"},
+            {"type":"refusal","refusal":"declined"}
+        ]})
+    );
+    assert_eq!(body["input"][4]["type"], "function_call");
+    assert_eq!(body["input"][5]["call_id"], "a");
+    assert_eq!(body["input"][5]["output"], "done");
+}
+
+#[test]
+fn assistant_audio_references_round_trip_without_becoming_new_input() {
+    let audio = json!({"id":"audio-previous","ext":{"keep":1}});
+    let mut body = json!({"model":"gpt-6-sol","messages":[
+        {"role":"assistant","content":null,"audio":audio},
+        {"role":"assistant","content":"earlier","audio":audio},
+        {"role":"user","content":"continue"}
+    ]});
+    prepare(&mut body, "strict").unwrap();
+    let items = &body["input"];
+    assert_eq!(
+        items[0],
+        json!({"type":"message","role":"assistant","audio":audio})
+    );
+    assert_eq!(items[1]["audio"], audio);
+    assert_eq!(
+        items[1]["content"],
+        json!([{"type":"output_text","text":"earlier"}])
+    );
+    let chat =
+        crate::api::kimi_transport::responses_request::convert(&json!({"input":items})).unwrap();
+    assert_eq!(
+        chat["messages"][0],
+        json!({"role":"assistant","content":null,"audio":audio})
+    );
+    assert_eq!(chat["messages"][1]["audio"], audio);
+    assert_eq!(
+        chat["messages"][1]["content"],
+        json!([{"type":"text","text":"earlier"}])
+    );
+}
+
+#[test]
+fn invalid_audio_references_never_disappear_or_create_empty_history() {
+    for message in [
+        json!({"role":"user","content":"x","audio":{"id":"audio-previous"}}),
+        json!({"role":"assistant","audio":{}}),
+        json!({"role":"assistant","audio":false}),
+        json!({"role":"assistant","audio":{"id":" "}}),
+    ] {
+        let mut body = json!({"model":"gpt-6-sol","messages":[message]});
+        assert!(prepare(&mut body, "strict").is_err());
+        assert!(
+            crate::api::kimi_transport::responses_request::convert(&json!({"input":[message]}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn structured_content_cannot_bypass_message_role_or_call_checks() {
+    for message in [
+        json!({"role":"unknown","content":[{"type":"future","data":1}]}),
+        json!({"role":"system","content":[{"type":"future","data":1}]}),
+        json!({"role":"user","content":"hello","refusal":"no"}),
+        json!({"role":"developer","content":"hello","tool_calls":[]}),
+        json!({"role":"assistant","content":[{"type":"text","text":null}]}),
+    ] {
+        let mut body = json!({"model":"gpt-6-sol","messages":[message]});
+        assert!(prepare(&mut body, "strict").is_err());
+    }
+}
+
+#[test]
 fn tool_result_maps_audio_and_keeps_opaque_parts_in_order() {
     let mut body = json!({"model":"gpt-6-sol","stream":true,"messages":[
         {"role":"user","content":"lookup"},

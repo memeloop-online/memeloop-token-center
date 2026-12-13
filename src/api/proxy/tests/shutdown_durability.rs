@@ -81,6 +81,8 @@ async fn response_writer_transfers_real_cas_without_waiting_for_shutdown() {
             assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), input);
         } else {
             assert_eq!(raw.as_ref(), supplier.as_bytes());
+            assert!(receipt.staged_locator.is_empty());
+            assert!(receipt.cleanup_attempt.is_none());
         }
         db.replay_source_receipt(&receipt_key).await.unwrap();
         assert_eq!(
