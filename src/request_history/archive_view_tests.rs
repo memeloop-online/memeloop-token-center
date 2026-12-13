@@ -128,7 +128,9 @@ async fn request_history_real_services_acceptance_archive_view_lz4() {
     let table = format!("history_wire_{}", Uuid::new_v4().simple());
     let http = reqwest::Client::new();
     let execute = |statement: String| http.post(&endpoint).body(statement).send();
-    execute(format!("CREATE TABLE {table} (legacy String CODEC(LZ4), compact String CODEC(LZ4)) ENGINE=MergeTree ORDER BY tuple()"))
+    // Small compact parts share one file and report zero per-column bytes.
+    // Force separate streams so both codecs see the same single insert.
+    execute(format!("CREATE TABLE {table} (legacy String CODEC(LZ4), compact String CODEC(LZ4)) ENGINE=MergeTree ORDER BY tuple() SETTINGS min_bytes_for_wide_part=0, min_rows_for_wide_part=0"))
         .await.unwrap().error_for_status().unwrap();
     let mut body = format!("INSERT INTO {table} FORMAT JSONEachRow\n");
     for revision in 1..=2048 {
