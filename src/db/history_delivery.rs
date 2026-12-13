@@ -14,17 +14,29 @@ impl Database {
             "ceiling":row.try_get::<Option<i64>,_>("ceiling")?,"quiescent":false}))
     }
 
+    pub(crate) async fn history_delivery_ceiling(&self) -> Result<Option<i64>, HistoryError> {
+        if matches!(self.backend, DatabaseBackend::Sqlite) {
+            return Ok(None);
+        }
+        Ok(
+            sqlx::query_scalar("SELECT ceiling FROM request_history_delivery_control WHERE id=1")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
     /// Called on a dedicated, reused one-connection maintenance pool. Holding
     /// this transaction across append/ACK cannot occupy a request pool slot.
     pub(crate) async fn history_delivery_lease(
         &self,
-    ) -> Result<(Option<Transaction<'static, Any>>, Option<i64>), HistoryError> {
+        prepared_ceiling: Option<i64>,
+    ) -> Result<Option<Transaction<'static, Any>>, HistoryError> {
         if matches!(self.backend, DatabaseBackend::Sqlite) {
-            return Ok((None, None));
+            return Ok(None);
         }
         let mut transaction = self.pool.begin().await?;
-        // Only this delivery-control socket may be idle across the CH request.
-        // Business/request sessions retain their configured idle timeout.
+        // This dedicated lease must survive append and ACK. Preparation
+        // never holds this transaction.
         sqlx::query("SET LOCAL idle_in_transaction_session_timeout='0'")
             .execute(&mut *transaction)
             .await?;
@@ -33,7 +45,11 @@ impl Database {
         )
         .fetch_one(&mut *transaction)
         .await?;
-        Ok((Some(transaction), ceiling))
+        if ceiling != prepared_ceiling {
+            transaction.rollback().await?;
+            return Err(HistoryError::Changed);
+        }
+        Ok(Some(transaction))
     }
 
     /// Existing source triggers hold state FOR SHARE through commit. Obtaining
@@ -257,6 +273,12 @@ mod tests {
         assert_eq!(*sent.lock().unwrap(), vec![first]);
         let second = reserve(&database).await;
         let fence = database.history_fence_delivery(owner).await.unwrap();
+        // A fence installed while preparing the page invalidates the old
+        // selection before any append, even on a one-connection pool.
+        assert!(matches!(
+            database.history_delivery_lease(None).await,
+            Err(HistoryError::Changed)
+        ));
         assert_eq!(fence["ceiling"], second);
         assert_eq!(fence["quiescent"], false);
         let epoch = fence["epoch"].as_i64().unwrap();

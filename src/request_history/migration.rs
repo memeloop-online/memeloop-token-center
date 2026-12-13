@@ -470,11 +470,11 @@ pub(super) async fn export_batch_scoped(
         .history_check_export_target(client)
         .await
         .map_err(|error| failure("target", error))?;
-    let (mut lease, ceiling) = lease_database
-        .history_delivery_lease()
+    let ceiling = lease_database
+        .history_delivery_ceiling()
         .await
         .map_err(|error| failure("lease", error))?;
-    let lease_ms = started.elapsed().as_millis() as u64;
+    let selection_ms = started.elapsed().as_millis() as u64;
     let phase = std::time::Instant::now();
     let snapshots = database
         .history_pending_scoped(page_size, ceiling, scope)
@@ -492,12 +492,14 @@ pub(super) async fn export_batch_scoped(
         revision: snapshots.first().map(|row| row.revision),
         error,
     };
-    if let Some(lease) = lease.as_mut() {
-        sqlx::query("SELECT 1")
-            .execute(&mut **lease)
-            .await
-            .map_err(|error| failure("lease_validate", error.into()))?;
-    }
+    // Archive reads can be slow. Only the append/ACK interval needs to
+    // exclude fence changes; recheck the selection under the shared lock.
+    let phase = std::time::Instant::now();
+    let lease = lease_database
+        .history_delivery_lease(ceiling)
+        .await
+        .map_err(|error| failure("lease_validate", error))?;
+    let lease_ms = phase.elapsed().as_millis() as u64;
     let phase = std::time::Instant::now();
     client
         .append(&snapshots)
@@ -525,6 +527,7 @@ pub(super) async fn export_batch_scoped(
         tracing::info!(
             attempted = snapshots.len(),
             acked,
+            selection_ms,
             lease_ms,
             materialize_ms,
             append_ms,
