@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { rejected, repository, run } from './contract-helpers.ts';
+import { previousTag, renderChanges } from '../../scripts/ci/github-release-notes.ts';
 
 const revision = 'a'.repeat(40);
 const cargoManifest = readFileSync(join(repository, 'Cargo.toml'), 'utf8');
@@ -91,6 +92,33 @@ test('GitHub release assets contain raw binaries, runnable archives, checksums, 
     }
     const sums = readFileSync(join(output, 'SHA256SUMS'), 'utf8');
     assert.match(sums, /memeloop-token-center-linux-amd64$/m);
+    assert.match(sums, /release-identity\.json$/m);
+    assert.deepEqual(JSON.parse(readFileSync(join(output, 'release-identity.json'), 'utf8')), {
+      schema_version: 1, version: releaseVersion, tag: `v${releaseVersion}`, revision,
+      images: JSON.parse(readFileSync(manifest, 'utf8')),
+    });
     assert.doesNotMatch(sums, /SHA256SUMS|RELEASE\.md/);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
+});
+
+test('release notes use the preceding published stable version and only merged commits in the range', () => {
+  const stable = { draft: false, prerelease: false };
+  const base = previousTag('v1.0.0', [
+    { ...stable, tag_name: 'v0.1.10' }, { ...stable, tag_name: 'v0.1.9' },
+    { ...stable, tag_name: 'v0.2.0', draft: true }, { ...stable, tag_name: 'v0.3.0', prerelease: true },
+    { ...stable, tag_name: 'v1.0.1' },
+  ]);
+  assert.equal(base, 'v0.1.10');
+  const pull = { number: 20, title: 'fix(archive): <img> [link](url) @team', merge_commit_sha: revision };
+  const notes = renderChanges('org/repo', base, revision, new Set([revision]), [
+    pull, pull, { ...pull, number: 21, merge_commit_sha: 'b'.repeat(40) },
+  ]);
+  assert.match(notes.index, /历史与归档 \/ History & archives \(1\): #20/);
+  assert.match(notes.details, /compare\/v0\.1\.10\.\.\./);
+  assert.equal(notes.details.match(/org\/repo\/pull\/20/g)?.length, 1);
+  assert.doesNotMatch(notes.details, /#21|<img>|\[link\]|@team/);
+  assert.throws(() => renderChanges('org/repo', base, revision, new Set([revision]), [pull], '#21'), /outside/);
+  const first = renderChanges('org/repo', previousTag('v1.0.0', []), revision, new Set(), []);
+  assert.match(first.index, /首次发布 \/ Initial release/);
+  assert.match(first.details, /Merged pull requests \(0\)/);
 });
