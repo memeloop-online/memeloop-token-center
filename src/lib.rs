@@ -60,6 +60,7 @@ mod request_event_stream;
 pub mod request_history;
 pub mod request_history_api;
 mod response_archive_spool;
+pub mod runtime_settings;
 pub mod schema;
 pub mod server;
 mod session_response;
@@ -96,6 +97,7 @@ const PROXY_ARCHIVE_STREAM_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
 pub struct AppState {
+    pub runtime_settings: Arc<runtime_settings::RuntimeSettings>,
     pub config: Arc<Config>,
     pub(crate) service_auth_role: Option<config::RuntimeRole>,
     // Enabled only on explicitly assembled human-facing control routes.
@@ -317,6 +319,9 @@ impl AppState {
         let db = db
             .with_deferred_request_events(config.deferred_request_events)
             .map_err(InitializationError::Database)?;
+        let runtime_settings = runtime_settings::RuntimeSettings::initialize(&db, background)
+            .await
+            .map_err(InitializationError::Database)?;
         db.refresh_http_settings()
             .await
             .map_err(InitializationError::Database)?;
@@ -483,6 +488,7 @@ impl AppState {
             proxy_archive_stream_permits: Arc::new(tokio::sync::Semaphore::new(
                 PROXY_ARCHIVE_STREAM_CONCURRENCY,
             )),
+            runtime_settings,
             http: http_clients.handle(http_settings::HttpPurpose::General),
             codex_clients: Arc::new(codex_clients::CodexClients::with_http_clients(http_clients)),
             transport_proxy_groups,
