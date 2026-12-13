@@ -236,11 +236,20 @@
                 },
                 {
                   "type": "object", "additionalProperties": false,
-                  "required": ["operation", "infer_unique_tool_id", "reuse_previous_reasoning"],
+                  "required": ["operation", "infer_unique_tool_id", "reuse_previous_reasoning", "model_aliases"],
                   "properties": {
                     "operation": { "const": "repair_chat_history" },
                     "infer_unique_tool_id": { "type": "boolean" },
-                    "reuse_previous_reasoning": { "type": "boolean" }
+                    "reuse_previous_reasoning": { "type": "boolean" },
+                    "model_aliases": {
+                      "type": "object", "minProperties": 1, "additionalProperties": false,
+                      "properties": {
+                        "k2.7-code": { "const": "kimi-for-coding" },
+                        "for-coding": { "const": "kimi-for-coding" },
+                        "k2.7-code-highspeed": { "const": "kimi-for-coding-highspeed" },
+                        "for-coding-highspeed": { "const": "kimi-for-coding-highspeed" }
+                      }
+                    }
                   }
                 }
               ]

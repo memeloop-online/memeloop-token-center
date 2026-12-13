@@ -17,7 +17,9 @@ impl server::Callback for CheckAccount {
         assert_eq!(request.headers()["chatgpt-account-id"], "account-123");
         assert_eq!(
             request.headers()["openai-beta"],
-            if cfg!(feature = "experimental-plugin-revisions") {
+            if cfg!(feature = "experimental-plugin-revisions")
+                && std::env::var_os("MTC_VERIFIED_PROVIDER_ROOT").is_none()
+            {
                 "responses_websockets=2026-02-07"
             } else {
                 "responses_websockets=2026-02-06"

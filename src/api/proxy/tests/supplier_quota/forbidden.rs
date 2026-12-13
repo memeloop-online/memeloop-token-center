@@ -741,6 +741,7 @@ async fn bind_signed_kimi_refusal(
     pool: &sqlx::AnyPool,
     error_type: &str,
     message: &str,
+    installed: bool,
 ) {
     use crate::plugin::{
         PluginRuntime,
@@ -759,6 +760,8 @@ async fn bind_signed_kimi_refusal(
             "provider_id": "kimi-oauth", "api_version": "provider-forward-v1",
             "method": "post", "decision": "forward", "path": "host",
             "headers": {"x-fixture-signed-forward": "selected"},
+            "request_rules":{"operation":"repair_chat_history","infer_unique_tool_id":true,
+                "reuse_previous_reasoning":true,"model_aliases":{"k2.7-code":"kimi-for-coding"}},
             "concurrency_refusal": {"type": error_type, "message": message}
         }}
     });
@@ -774,13 +777,19 @@ async fn bind_signed_kimi_refusal(
     ] {
         std::fs::write(root.join(file), serde_json::to_vec(&value).unwrap()).unwrap();
     }
+    let (root, digest, id) = if installed {
+        let (root, digest) = crate::api::proxy::tests::codex_forward::installed("kimi-provider");
+        (root, digest, "kimi-provider")
+    } else {
+        (root, digest, PACKAGE_ID)
+    };
     let runtime = PluginRuntime::load(root.to_str(), fixture.state.db.clone()).unwrap();
     let manifest = runtime.manifests().pop().unwrap();
     let grant = PluginGrant {
         version: manifest.version.clone(),
         capabilities: Vec::new(),
         manifest_digest: manifest_digest(&manifest).unwrap(),
-        identity: runtime.package_identities().remove(PACKAGE_ID).unwrap(),
+        identity: runtime.package_identities().remove(id).unwrap(),
     };
     let authority = Arc::new(
         ApplicationPlugins::new(
@@ -789,7 +798,7 @@ async fn bind_signed_kimi_refusal(
                 "signed-refusal".into(),
                 PreinstalledInventory {
                     root,
-                    grants: BTreeMap::from([(PACKAGE_ID.into(), vec![grant])]),
+                    grants: BTreeMap::from([(id.into(), vec![grant])]),
                 },
             )]),
             &fixture.state.plugins,
@@ -810,13 +819,73 @@ async fn bind_signed_kimi_refusal(
         .state
         .clone()
         .with_pinned_application_plugins(authority.request_snapshot().await.unwrap().unwrap());
-    let binding = json!({"package_id": PACKAGE_ID, "package_digest": digest});
+    let binding = json!({"package_id": id, "package_digest": digest});
     sqlx::query("UPDATE upstream_accounts SET config_json=json_set(config_json,'$.provider_forward',json($1)) WHERE id=$2")
         .bind(binding.to_string())
         .bind(fixture.accounts[0].to_string())
         .execute(pool)
         .await
         .unwrap();
+}
+
+#[cfg(feature = "experimental-plugin-revisions")]
+#[tokio::test]
+async fn pinned_kimi_chat_applies_wire_alias_and_history_before_loopback() {
+    let upstream = MockServer::start().await;
+    let installed = std::env::var_os("MTC_VERIFIED_PROVIDER_ROOT").is_some();
+    let (name, value) = if installed {
+        ("x-msh-platform", "MemeLoop")
+    } else {
+        ("x-fixture-signed-forward", "selected")
+    };
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::header(name, value))
+        .and(wiremock::matchers::header(
+            "x-msh-device-id",
+            "fixture-device",
+        ))
+        .respond_with(successful_chat_response())
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let mut fixture = resilient_route_fixture("kimi-wire-alias", &[(upstream.uri(), 0)]).await;
+    let pool = install_native_kimi_primary(&fixture).await;
+    let model = "kimi-k2.7-code";
+    fixture
+        .state
+        .db
+        .upsert_model_price(model, "USD", Decimal::ONE, Decimal::ONE)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE model_routes SET upstream_model=$1 WHERE upstream_account_id=$2")
+        .bind(model)
+        .bind(fixture.accounts[0].to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    bind_signed_kimi_refusal(&mut fixture, &pool, "fixture", "fixture", installed).await;
+    let request = Request::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE,"application/json")
+        .header(header::AUTHORIZATION,format!("Bearer {}",fixture.key))
+        .body(Body::from(json!({"model": fixture.model, "messages":[
+            {"role":"user","content":"request"},
+            {"role":"assistant","reasoning_content":"prior","content":"starting"},
+            {"role":"assistant","tool_calls":[{"id":"call-a","type":"function","function":{"name":"check","arguments":"{}"}}]},
+            {"role":"tool","content":"result"}
+        ]}).to_string())).unwrap();
+    let response = routing::with_native_kimi_mock_target(
+        upstream.uri(),
+        send_proxy_test_request(fixture.state.clone(), request),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    upstream.verify().await;
+    let requests = upstream.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body["model"], "kimi-for-coding");
+    assert_eq!(body["messages"][2]["reasoning_content"], "prior");
+    assert_eq!(body["messages"][3]["tool_call_id"], "call-a");
 }
 
 #[cfg(feature = "experimental-plugin-revisions")]
@@ -880,7 +949,7 @@ async fn signed_kimi_refusal_controls_only_the_existing_bounded_retry() {
         )
         .await;
         let pool = install_native_kimi_primary(&fixture).await;
-        bind_signed_kimi_refusal(&mut fixture, &pool, error_type, SIGNED_MESSAGE).await;
+        bind_signed_kimi_refusal(&mut fixture, &pool, error_type, SIGNED_MESSAGE, false).await;
         let request = routing::with_native_kimi_mock_target(
             upstream.uri(),
             send_resilient_chat(&fixture, None, false),

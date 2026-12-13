@@ -45,6 +45,7 @@ pub(super) fn repair_with_rules(
         Some(crate::plugin::provider_forward::RequestRules::RepairChatHistory {
             infer_unique_tool_id,
             reuse_previous_reasoning,
+            ..
         }) => (*infer_unique_tool_id, *reuse_previous_reasoning),
         _ => (true, true),
     };
@@ -155,6 +156,7 @@ mod tests {
         let rules = crate::plugin::provider_forward::RequestRules::RepairChatHistory {
             infer_unique_tool_id: false,
             reuse_previous_reasoning: false,
+            model_aliases: Default::default(),
         };
         repair_with_rules(&mut request, Some(&rules));
         assert_eq!(request["messages"][1]["reasoning_content"], "current");

@@ -83,9 +83,10 @@ pub(super) fn candidate_shape(
             .iter()
             .filter(|candidate| candidate.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER)
         {
-            let model = Value::String(crate::api::kimi_transport::normalize_model(
+            let model = Value::String(crate::api::kimi_transport::wire_model(
                 &candidate.upstream_model,
-            ));
+                None,
+            )?);
             let model_shape = crate::gateway_body::memory::json_encoded_shape(&model)?;
             let bytes = base
                 .0
@@ -173,6 +174,7 @@ pub(super) fn prepare_with_rules(
             forwarded,
             dialect,
             translate_compaction,
+            rules,
         )?;
         crate::api::kimi_transport::repair_responses_messages(dialect, &mut forwarded, rules);
         return Ok((forwarded, Some(context)));

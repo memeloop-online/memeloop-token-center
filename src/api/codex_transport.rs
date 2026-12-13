@@ -2211,7 +2211,7 @@ impl BufferedResponsesParser {
                     .ok_or("upstream_response_memory_capacity")
             })
             .transpose()?;
-        let value = parse_unique_json(data)?;
+        let mut value = parse_unique_json(data)?;
         let payload_kind = value
             .get("type")
             .and_then(Value::as_str)
@@ -2264,9 +2264,9 @@ impl BufferedResponsesParser {
                     .filter(|value| *value < MAX_OUTPUT_ITEMS)
                     .ok_or("upstream_invalid_response")?;
                 let item = value
-                    .get("item")
+                    .get_mut("item")
                     .filter(|item| item.is_object())
-                    .cloned()
+                    .map(Value::take)
                     .ok_or("upstream_invalid_response")?;
                 if self.output_items.insert(index, item).is_some() {
                     self.invalid = true;
@@ -2279,9 +2279,9 @@ impl BufferedResponsesParser {
                 }
                 self.terminal_response = Some((
                     value
-                        .get("response")
+                        .get_mut("response")
                         .filter(|response| response.is_object())
-                        .cloned()
+                        .map(Value::take)
                         .ok_or("upstream_invalid_response")?,
                     BufferedCodexTerminal::Completed,
                 ));
@@ -2292,7 +2292,7 @@ impl BufferedResponsesParser {
                     return Ok(());
                 }
                 let response = value
-                    .get("response")
+                    .get_mut("response")
                     .filter(|response| response.is_object())
                     .ok_or("upstream_invalid_response")?;
                 if response.get("status").and_then(Value::as_str) != Some("incomplete")
@@ -2302,16 +2302,15 @@ impl BufferedResponsesParser {
                     self.terminal_failure = true;
                     return Ok(());
                 }
-                let reason = response
+                let content_filtered = response
                     .pointer("/incomplete_details/reason")
                     .and_then(Value::as_str)
                     .filter(|reason| !reason.is_empty())
-                    .ok_or("upstream_invalid_response")?;
+                    .ok_or("upstream_invalid_response")?
+                    == "content_filter";
                 self.terminal_response = Some((
-                    response.clone(),
-                    BufferedCodexTerminal::Incomplete {
-                        content_filtered: reason == "content_filter",
-                    },
+                    response.take(),
+                    BufferedCodexTerminal::Incomplete { content_filtered },
                 ));
             }
             "response.failed" | "response.error" | "error" => {

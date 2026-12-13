@@ -128,7 +128,8 @@ pub(super) fn plan_proxy_route(
     let compatibility = &provider.request_compatibility;
     let rules = state
         .providers
-        .bound_forward_plan(&route.driver, &route.config)?
+        .bound_forward_plan(&route.driver, &route.config)
+        .map_err(|_| AppError::upstream("provider_forward_binding_unavailable"))?
         .and_then(|plan| plan.request_rules.as_ref());
     route.credential.validate(preparation_now)?;
     let is_codex = codex_transport::is_driver(&route.driver);

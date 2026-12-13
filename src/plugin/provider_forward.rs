@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::error::AppError;
 
 pub(crate) const CONFIG_KEY: &str = "provider_forward";
+pub(crate) mod model;
 mod websocket;
 pub(crate) use websocket::WebSocketPlan;
 
@@ -39,6 +40,7 @@ pub(crate) enum RequestRules {
     RepairChatHistory {
         infer_unique_tool_id: bool,
         reuse_previous_reasoning: bool,
+        model_aliases: BTreeMap<String, String>,
     },
 }
 
@@ -64,10 +66,10 @@ impl RequestRules {
             {
                 Ok(())
             }
-            Self::RepairChatHistory { .. }
+            Self::RepairChatHistory { model_aliases, .. }
                 if provider == crate::oauth::managed::kimi::PROVIDER_DRIVER =>
             {
-                Ok(())
+                model::validate(model_aliases)
             }
             _ => Err(invalid_contribution()),
         }
