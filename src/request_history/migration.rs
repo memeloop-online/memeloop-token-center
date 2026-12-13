@@ -154,18 +154,32 @@ pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, 
     let database =
         Database::connect_for_migration(&config.database_url, config.database_max_connections)
             .await?;
-    // Proof and watermark commands require the verified receipt schema before
-    // they acquire a delivery fence or begin a baseline. Legacy queries and
-    // SQLite's existing verification path keep their original requirements.
-    if matches!(
+    let proof = matches!(
         &command,
         HistoryCommand::BaselineSource { .. } | HistoryCommand::Verify | HistoryCommand::Switch
-    ) {
+    );
+    let capture = matches!(
+        &command,
+        HistoryCommand::Start
+            | HistoryCommand::Refresh
+            | HistoryCommand::Bootstrap
+            | HistoryCommand::PrepareActivation
+            | HistoryCommand::Activate
+    );
+    // Each CLI invocation opens a fresh pool. Install the verified track before
+    // deriving capture definitions, without requiring already-installed triggers
+    // or enabling deferred producers in this maintenance process.
+    let database = if proof || capture {
         let report = database
             .verify_capabilities(crate::db::capability::CapabilityRole::HistoryReader)
             .await?;
-        require_receipt_capability(&config.database_url, report.as_ref())?;
-    }
+        if proof {
+            require_receipt_capability(&config.database_url, report.as_ref())?;
+        }
+        database.with_deferred_request_events(crate::config::DeferredRequestEvents::Off)?
+    } else {
+        database
+    };
     if matches!(command, HistoryCommand::Rollback) {
         database.history_switch(false).await?;
         return Ok(json!({"mode": "shadow"}));
