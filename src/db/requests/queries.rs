@@ -550,7 +550,7 @@ impl Database {
                 ..RequestListFilter::default()
             },
             Some(identity),
-            (identity.source == "native").then_some(identity.created_at),
+            transaction.as_mut().backend_name() == "PostgreSQL",
         );
         let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.statement)).persistent(false);
         for value in query.binds {
@@ -1072,29 +1072,35 @@ fn build_request_list_query_for_history(
     filter: &RequestListFilter,
     identity: Option<&crate::request_history::HistoryIdentity>,
 ) -> PortableRequestListQuery {
-    build_request_list_query_with_partition(scope, filter, identity, None)
+    build_request_list_query_with_partition(scope, filter, identity, false)
 }
 
 fn build_request_list_query_with_partition(
     scope: RequestListScope<'_>,
     filter: &RequestListFilter,
     identity: Option<&crate::request_history::HistoryIdentity>,
-    native_partition: Option<i64>,
+    prune_postgres: bool,
 ) -> PortableRequestListQuery {
     let page_limit = filter.limit + i64::from(filter.lookahead);
     let mut query = PortableRequestListQuery::new(
         "SELECT id, created_at, completed_at, operational_completed_at, operational_stage, financial_state, source_completed_at, protocol, model, upstream_model, upstream_account_id, route_id, status_code, generation_status, duration_ms, first_output_ms, generation_duration_ms, usage_basis, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, billed_units, billing_unit, cost_micros, currency, billable, error_code, terminal_cause_code, in_flight_stage, supplier_error_inline_json, native_terminal, archive_state, archive_reason, session_id, session_association, compaction, session_name, task_kind, agent_id, semantics_source, captured_hints_json, tenant_external_id, credential_key_id, key_alias, principal_external_id FROM (SELECT * FROM (SELECT r.id, r.created_at, r.completed_at, op.completed_at AS operational_completed_at, op.stage AS operational_stage, CASE WHEN financial.state = 'applied' THEN 'applied' WHEN financial.unknown_reason IS NOT NULL THEN 'unknown' WHEN financial.state = 'pending' THEN 'pending' ELSE NULL END AS financial_state, CAST(NULL AS BIGINT) AS source_completed_at, r.protocol, r.model, r.upstream_model, __REQUEST_UPSTREAM_ACCOUNT_ID__ AS upstream_account_id, (CASE WHEN op.request_id IS NOT NULL THEN op.model_route_id ELSE r.model_route_id END) AS route_id, __REQUEST_STATUS_CODE__ AS status_code, CAST(NULL AS TEXT) AS generation_status, __REQUEST_DURATION_MS__ AS duration_ms, __REQUEST_FIRST_OUTPUT_MS__ AS first_output_ms, __REQUEST_GENERATION_DURATION_MS__ AS generation_duration_ms, r.usage_basis, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.input_tokens END AS input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cached_input_tokens END AS cached_input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cache_write_tokens END AS cache_write_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.output_tokens END AS output_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.billed_units END AS billed_units, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.billing_unit, '') END AS billing_unit, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cost_micros END AS cost_micros, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.currency, '') END AS currency, CAST(1 AS BIGINT) AS billable, __REQUEST_ERROR_CODE__ AS error_code, __REQUEST_TERMINAL_CAUSE_CODE__ AS terminal_cause_code, r.in_flight_stage, __REQUEST_SUPPLIER_ERROR_INLINE_JSON__ AS supplier_error_inline_json, CAST(1 AS BIGINT) AS native_terminal, __REQUEST_ARCHIVE_STATE__ AS archive_state, CASE WHEN request_spool.state IN ('capturing', 'pending', 'uploading') OR spool.state IN ('capturing', 'pending', 'uploading') OR (r.completed_at IS NULL AND op.request_id IS NULL) THEN NULL WHEN request_spool.state = 'gap' THEN COALESCE(request_spool.gap_reason, request_spool.last_error_code, 'archive_object_unavailable') WHEN spool.state = 'gap' THEN COALESCE(spool.last_error_code, 'archive_object_unavailable') WHEN r.request_object LIKE 'gap://%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) IS NULL OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'gap://%' THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, r.conversation_cluster_id AS session_id, CASE WHEN r.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, __REQUEST_CAPTURED_HINTS_JSON__ AS captured_hints_json",
     );
     push_identity_projection(&mut query, scope, "r");
-    query.push(" FROM (SELECT r.* FROM request_records r LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id");
+    query.push(" FROM (SELECT r.* FROM ");
+    if prune_postgres && identity.is_some_and(|identity| identity.source != "native") {
+        query.push("ONLY ");
+    }
+    query.push("request_records r LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id");
     push_identity_filter_joins(&mut query, "r", filter);
     query.push(" WHERE 1 = 1");
     push_request_record_filters(&mut query, scope, filter);
     push_history_identity(&mut query, identity, "native", "r.id");
-    if let Some(created_at) = native_partition {
+    if prune_postgres
+        && let Some(identity) = identity.filter(|identity| identity.source == "native")
+    {
         // Keep the full bound identity check, including time. This additional
         // typed constant permits plan-time pruning even under force_generic_plan.
-        query.push(&format!(" AND r.created_at = {created_at}"));
+        query.push(&format!(" AND r.created_at = {}", identity.created_at));
     }
     query.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
     query.bind_i64(page_limit);
