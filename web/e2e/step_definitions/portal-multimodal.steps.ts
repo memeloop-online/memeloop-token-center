@@ -226,7 +226,8 @@ When('下游用户输入无效凭据并切换英文', async function (this: Dogf
   await rejectInvalidSelfCredential(page,
     () => page.getByRole('button', { name: '进入', exact: true }).click());
   await assertContains(page.getByRole('alert'), '凭据无效或已失效');
-  await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
+  assert.equal(await page.locator('.app-sidebar, .app-mobile-preferences').count(), 0);
+  await page.locator('.public-landing-header').getByRole('button', { name: 'English', exact: true }).click();
   await rejectInvalidSelfCredential(page,
     () => page.getByRole('button', { name: 'Continue', exact: true }).click());
 });
