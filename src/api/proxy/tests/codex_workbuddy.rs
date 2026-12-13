@@ -83,6 +83,8 @@ async fn workbuddy_agent_authentication_and_credit_admission_are_required() {
 async fn workbuddy_agent_tool_round_trip_streaming_and_buffered_settles_once_per_turn() {
     for stream in [false, true] {
         let fixture = codex_route_fixture(&format!("workbuddy-{stream}")).await;
+        #[cfg(feature = "experimental-plugin-revisions")]
+        let (fixture, preparations) = super::codex_forward::bind(fixture).await;
         codex_output_limits::enable_provider_default_limits(&fixture).await;
         let upstream = MockServer::start().await;
         Mock::given(method("POST"))
@@ -145,6 +147,7 @@ async fn workbuddy_agent_tool_round_trip_streaming_and_buffered_settles_once_per
         );
         let requests = upstream.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].headers["chatgpt-account-id"], "account-123");
         assert_eq!(
             requests[0].headers[header::AUTHORIZATION],
             "Bearer upstream-access-secret"
@@ -200,6 +203,8 @@ async fn workbuddy_agent_tool_round_trip_streaming_and_buffered_settles_once_per
             json!({"type": "function_call_output", "call_id": "call_synthetic", "output": "{\"value\":7}"})
         );
         wait_for_request_settlement(&fixture, 2).await;
+        #[cfg(feature = "experimental-plugin-revisions")]
+        assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 2);
         let rows = fixture
             .state
             .db

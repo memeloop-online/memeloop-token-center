@@ -1508,20 +1508,36 @@ async fn stage_captured_response(
     source: &Arc<crate::gateway_body::carrier::BodyCarrier>,
     staging: crate::archive_staging::ArchiveStagingKey,
     memory: &CaptureQueueMemory,
-) -> Result<
-    (
-        crate::archive::StagedArchiveObject,
-        Option<crate::archive::CarrierObjectOwner>,
-    ),
-    AppError,
-> {
+    acknowledged_owner: &mut Option<crate::archive::CarrierObjectOwner>,
+) -> Result<crate::archive::StagedArchiveObject, AppError> {
     // A single acknowledged spill is already the complete staged body. It
     // needs neither multipart credit nor an upload slot to proceed to CAS.
     if let Some(staged) = source.sealed_staged_reference() {
-        return Ok((staged.clone(), None));
+        return Ok(staged.clone());
+    }
+    let locator = format!(
+        "{}/carrier-{}",
+        staging.canonical_prefix(),
+        staging.attempt_id
+    );
+    // Owner PUT + readback need a bounded I/O slot, not multipart buffers.
+    // This attempt's immutable receipt survives a retry of the body upload.
+    let mut receipt_slot = None;
+    if acknowledged_owner.is_none() {
+        let owner = crate::archive::CarrierObjectOwner::from_identity(
+            staging,
+            locator.clone(),
+            source.len(),
+            source.digest().to_owned(),
+        )?;
+        if memory._archive_permit.is_none() {
+            receipt_slot = Some(response_upload_slot(state).await?);
+        }
+        state.archive.begin_carrier_object(&owner).await?;
+        *acknowledged_owner = Some(owner);
     }
     let workspace = if memory._archive_permit.is_none() {
-        Some(response_upload_workspace(state).await?)
+        Some(response_upload_workspace(state, receipt_slot).await?)
     } else {
         None
     };
@@ -1529,19 +1545,6 @@ async fn stage_captured_response(
         crate::metrics::MemoryComponent::StreamCapture,
         super::CAPTURE_MEMORY_BYTES,
     );
-    let locator = format!(
-        "{}/carrier-{}",
-        staging.canonical_prefix(),
-        staging.attempt_id
-    );
-    let owner = crate::archive::CarrierObjectOwner::from_identity(
-        staging,
-        locator.clone(),
-        source.len(),
-        source.digest().to_owned(),
-    )?;
-    // An unknown receipt acknowledgement must never authorize a body upload.
-    state.archive.begin_carrier_object(&owner).await?;
     let mut writer = state
         .archive
         .start_writer(&locator)
@@ -1574,46 +1577,63 @@ async fn stage_captured_response(
             "response_carrier_stage_identity_mismatch",
         ));
     }
-    Ok((staged, Some(owner)))
+    Ok(staged)
 }
 
-/// Join the same FIFO as request uploads. Never hold one scarce resource
-/// while waiting for the other: an unavailable upload slot releases workspace
-/// before waiting for a wakeup, then rejoins the workspace queue.
-async fn response_upload_workspace(state: &AppState) -> Result<Arc<CaptureQueueMemory>, AppError> {
-    loop {
-        let workspace = state
-            .persistence
-            .multipart_workspace(crate::api::proxy::persistence::WorkspaceRole::ResponseStage)
-            .await?;
+async fn response_upload_slot(
+    state: &AppState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, AppError> {
+    state
+        .proxy_archive_stream_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::internal("capture_upload_admission_closed"))
+}
+
+/// Pair a FIFO grant with a nonblocking attempt on the other resource.
+/// Never pass a granted slot straight to the next waiter if we can use it.
+async fn response_upload_workspace(
+    state: &AppState,
+    mut slot: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Result<Arc<CaptureQueueMemory>, AppError> {
+    use crate::api::proxy::persistence::WorkspaceRole::ResponseStage;
+    let mut retry_turn = None;
+    let (workspace, permit) = loop {
+        if let Some(permit) = slot.take() {
+            if let Ok(workspace) = state.persistence.try_multipart_workspace(ResponseStage) {
+                break (workspace, permit);
+            }
+            drop(permit);
+        }
+        let workspace = state.persistence.multipart_workspace(ResponseStage).await?;
         match state
             .proxy_archive_stream_permits
             .clone()
             .try_acquire_owned()
         {
-            Ok(permit) => {
-                return Ok(Arc::new(CaptureQueueMemory {
-                    _local_metrics: None,
-                    _archive_permit: Some(permit),
-                    reservation: None,
-                    _workspace: Some(workspace),
-                }));
-            }
+            Ok(permit) => break (workspace, permit),
             Err(tokio::sync::TryAcquireError::Closed) => {
                 return Err(AppError::internal("capture_upload_admission_closed"));
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 drop(workspace);
-                let wakeup = state
-                    .proxy_archive_stream_permits
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| AppError::internal("capture_upload_admission_closed"))?;
-                drop(wakeup);
+                // If both FIFOs are saturated, competing retries can keep
+                // handing opposite grants to each other. Let one retry pair
+                // them at a time, without owning either resource while queued.
+                if retry_turn.is_none() {
+                    retry_turn = Some(state.persistence.response_pair_retry.lock().await);
+                }
+                slot = Some(response_upload_slot(state).await?);
             }
         }
-    }
+    };
+    Ok(Arc::new(CaptureQueueMemory {
+        _local_metrics: None,
+        _archive_permit: Some(permit),
+        reservation: None,
+        _workspace: Some(workspace),
+    }))
 }
 
 async fn run_response_archive_writer(
@@ -1717,9 +1737,16 @@ async fn publish_captured_response(
                 None
             }
         };
-    let (staged, staging_owner) = loop {
-        let staged_attempt =
-            stage_captured_response(&state, &source, captured.staging, &memory).await;
+    let mut staging_owner = None;
+    let staged = loop {
+        let staged_attempt = stage_captured_response(
+            &state,
+            &source,
+            captured.staging,
+            &memory,
+            &mut staging_owner,
+        )
+        .await;
         match staged_attempt {
             Ok(staged) => break staged,
             Err(error @ AppError::Storage { .. }) => {

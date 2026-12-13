@@ -38,6 +38,7 @@ use projection_retry::ConversationContentError;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExactSecondaryBodyClaim {
+    pub(crate) expected_history_target: Option<crate::request_history::HistoryTargetIdentity>,
     pub tenant_id: Uuid,
     pub key_id: Uuid,
     pub request_id: Uuid,
@@ -51,6 +52,18 @@ pub struct ExactSecondaryBodyClaim {
 
 // The legacy terminal owner is intentionally left in place by both claim lanes.
 const LEGACY_TERMINAL_BODY: &str = "lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)";
+
+pub(in crate::db) struct ReviewedTerminalBody<'a> {
+    pub tenant_id: Uuid,
+    pub key_id: Uuid,
+    pub request_id: Uuid,
+    pub created_at: i64,
+    pub expected_terminal_lease_owner: Option<&'a str>,
+    pub expected_terminal_lease_expires_at: Option<i64>,
+    pub semantic_snapshot_sha256: &'a str,
+    pub request_locator: &'a str,
+    pub response_locator: Option<&'a str>,
+}
 
 struct ExactRebuildClaim<'a> {
     tenant_id: Uuid,
@@ -505,23 +518,22 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) async fn claim_exact_secondary_session_body(
+    pub(in crate::db) async fn lock_reviewed_terminal_body(
         &self,
-        exact: &ExactSecondaryBodyClaim,
-        owner: Uuid,
+        tx: &mut Transaction<'_, Any>,
+        exact: ReviewedTerminalBody<'_>,
+        now: i64,
     ) -> Result<bool, AppError> {
         use sha2::{Digest, Sha256};
-        let now = unix_millis();
         let request = exact.request_id.to_string();
         let tenant = exact.tenant_id.to_string();
         let key = exact.key_id.to_string();
-        let mut tx = self.begin_write_transaction().await?;
         let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             sqlx::query("SET LOCAL lock_timeout = '1s'")
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             sqlx::query("SET LOCAL statement_timeout = '3s'")
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             " FOR UPDATE OF o SKIP LOCKED"
         } else {
@@ -537,7 +549,7 @@ impl Database {
               AND EXISTS (SELECT 1 FROM request_record_locators l JOIN request_records r
                 ON r.id=l.id AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id AND r.created_at=l.created_at
                 WHERE l.id=$1 AND l.tenant_id=$2 AND l.key_id=$3 AND l.created_at=$7
-                  AND r.request_object=$8 AND r.response_object=$9
+                  AND r.request_object=$8 AND r.response_object IS NOT DISTINCT FROM $9
                   AND r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 299 AND r.error_code IS NULL)
             {lock}");
         let snapshot: Option<String> =
@@ -545,21 +557,45 @@ impl Database {
                 .bind(&request)
                 .bind(&tenant)
                 .bind(&key)
-                .bind(exact.expected_terminal_lease_owner.as_deref())
+                .bind(exact.expected_terminal_lease_owner)
                 .bind(exact.expected_terminal_lease_expires_at)
                 .bind(now)
                 .bind(exact.created_at)
-                .bind(&exact.request.object_locator)
-                .bind(&exact.response.object_locator)
-                .fetch_optional(&mut *tx)
+                .bind(exact.request_locator)
+                .bind(exact.response_locator)
+                .fetch_optional(&mut **tx)
                 .await?
                 .flatten();
         let Some(snapshot) = snapshot else {
             return Ok(false);
         };
-        if snapshot.is_empty()
-            || format!("{:x}", Sha256::digest(snapshot.as_bytes()))
-                != exact.semantic_snapshot_sha256
+        Ok(!snapshot.is_empty()
+            && format!("{:x}", Sha256::digest(snapshot.as_bytes()))
+                == exact.semantic_snapshot_sha256)
+    }
+
+    pub(crate) async fn claim_exact_secondary_session_body(
+        &self,
+        exact: &ExactSecondaryBodyClaim,
+        owner: Uuid,
+    ) -> Result<bool, AppError> {
+        let now = unix_millis();
+        let request = exact.request_id.to_string();
+        let mut tx = self.begin_write_transaction().await?;
+        let reviewed = ReviewedTerminalBody {
+            tenant_id: exact.tenant_id,
+            key_id: exact.key_id,
+            request_id: exact.request_id,
+            created_at: exact.created_at,
+            expected_terminal_lease_owner: exact.expected_terminal_lease_owner.as_deref(),
+            expected_terminal_lease_expires_at: exact.expected_terminal_lease_expires_at,
+            semantic_snapshot_sha256: &exact.semantic_snapshot_sha256,
+            request_locator: &exact.request.object_locator,
+            response_locator: Some(&exact.response.object_locator),
+        };
+        if !self
+            .lock_reviewed_terminal_body(&mut tx, reviewed, now)
+            .await?
         {
             return Ok(false);
         }

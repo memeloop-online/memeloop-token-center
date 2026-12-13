@@ -618,9 +618,9 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
         1
     );
     let old_revision: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(revision),0) FROM request_history_export WHERE source='native' AND request_id=$1").bind(owner.request_id.to_string()).fetch_one(&mut *old).await.unwrap();
-    assert!(
-        old_revision > before_revision,
-        "the old UPDATE allocates a history revision"
+    assert_eq!(
+        old_revision, before_revision,
+        "the old lock still writes a tuple but changes no historical fact"
     );
     let old_leaf_families: i64 = sqlx::query_scalar("WITH leaves AS (SELECT relid FROM pg_partition_tree($2::regclass) WHERE isleaf), families AS (SELECT relid,relid AS owner_leaf FROM leaves UNION ALL SELECT i.indexrelid,l.relid FROM leaves l JOIN pg_index i ON i.indrelid=l.relid) SELECT COUNT(DISTINCT f.owner_leaf)::BIGINT FROM families f JOIN pg_locks p ON p.relation=f.relid WHERE p.pid=$1 AND p.granted")
         .bind(old_pid).bind(format!("{}.request_records",fixture.schema)).fetch_one(&fixture.admin).await.unwrap();

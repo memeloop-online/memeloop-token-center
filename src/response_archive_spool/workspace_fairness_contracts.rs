@@ -138,7 +138,7 @@ async fn response_upload_joins_fifo_between_raw_writers_and_releases_cancelled_w
             .multipart_workspace(WorkspaceRole::RequestRaw),
     );
     assert!(futures_util::poll!(&mut front).is_pending());
-    let mut response = Box::pin(response_upload_workspace(&state));
+    let mut response = Box::pin(response_upload_workspace(&state, None));
     assert!(futures_util::poll!(&mut response).is_pending());
     let mut after = Box::pin(
         state
@@ -166,7 +166,7 @@ async fn response_upload_joins_fifo_between_raw_writers_and_releases_cancelled_w
         .acquire_many_owned(crate::PROXY_ARCHIVE_STREAM_CONCURRENCY as u32)
         .await
         .unwrap();
-    let mut unavailable_upload = Box::pin(response_upload_workspace(&state));
+    let mut unavailable_upload = Box::pin(response_upload_workspace(&state, None));
     assert!(futures_util::poll!(&mut unavailable_upload).is_pending());
     assert_eq!(
         state.persistence.upload_workspace.snapshot().0,
@@ -186,6 +186,87 @@ async fn response_upload_joins_fifo_between_raw_writers_and_releases_cancelled_w
         crate::PROXY_ARCHIVE_STREAM_CONCURRENCY
     );
     assert_eq!(state.persistence.upload_workspace.snapshot().0, 0);
+}
+
+#[tokio::test]
+async fn one_upload_slot_serves_two_waiters_in_order_and_recovers_a_cancelled_grant() {
+    let (_directory, state, _pool, _) = crate::response_archive_spool::tests::fixture().await;
+    let slots = &state.proxy_archive_stream_permits;
+    let held = slots
+        .clone()
+        .acquire_many_owned(crate::PROXY_ARCHIVE_STREAM_CONCURRENCY as u32 - 1)
+        .await
+        .unwrap();
+    for cancel_first in [false, true] {
+        let last = slots.clone().acquire_owned().await.unwrap();
+        let mut first = Box::pin(response_upload_workspace(&state, None));
+        let mut second = Box::pin(response_upload_workspace(&state, None));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(state.persistence.upload_workspace.snapshot().0, 0);
+        drop(last);
+        if cancel_first {
+            drop(first);
+        } else {
+            let std::task::Poll::Ready(Ok(admitted)) = futures_util::poll!(&mut first) else {
+                panic!("the first waiter passed its only usable grant to the second");
+            };
+            assert!(futures_util::poll!(&mut second).is_pending());
+            drop(admitted);
+        }
+        let std::task::Poll::Ready(Ok(admitted)) = futures_util::poll!(&mut second) else {
+            panic!("the second waiter must make progress after release or cancellation");
+        };
+        assert_eq!(slots.available_permits(), 0);
+        drop(admitted);
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(state.persistence.upload_workspace.snapshot().0, 0);
+    }
+    drop(held);
+    assert_eq!(
+        slots.available_permits(),
+        crate::PROXY_ARCHIVE_STREAM_CONCURRENCY
+    );
+}
+
+#[tokio::test]
+async fn acknowledged_owner_returns_upload_slot_before_joining_workspace_fifo() {
+    let (_directory, state, _pool, _) = crate::response_archive_spool::tests::fixture().await;
+    let slots = &state.proxy_archive_stream_permits;
+    let receipt_slot = slots.clone().acquire_owned().await.unwrap();
+    let held = state
+        .persistence
+        .multipart_workspace(WorkspaceRole::RequestRaw)
+        .await
+        .unwrap();
+    let other = state
+        .persistence
+        .multipart_workspace(WorkspaceRole::RequestRaw)
+        .await
+        .unwrap();
+    let mut earlier = Box::pin(
+        state
+            .persistence
+            .multipart_workspace(WorkspaceRole::RequestRaw),
+    );
+    assert!(futures_util::poll!(&mut earlier).is_pending());
+    let mut response = Box::pin(response_upload_workspace(&state, Some(receipt_slot)));
+    assert!(futures_util::poll!(&mut response).is_pending());
+    assert_eq!(
+        slots.available_permits(),
+        crate::PROXY_ARCHIVE_STREAM_CONCURRENCY
+    );
+    drop(held);
+    let earlier = earlier.await.unwrap();
+    assert!(futures_util::poll!(&mut response).is_pending());
+    drop(response);
+    drop(earlier);
+    drop(other);
+    assert_eq!(state.persistence.upload_workspace.snapshot().0, 0);
+    assert_eq!(
+        slots.available_permits(),
+        crate::PROXY_ARCHIVE_STREAM_CONCURRENCY
+    );
 }
 
 #[tokio::test]
