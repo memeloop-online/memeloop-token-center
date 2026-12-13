@@ -4171,24 +4171,26 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             assert!(db.historical_staging_retirement_held(lease.key).await.unwrap(),
                 "ordinary recovery cannot authorize a Shadow deletion");
             }
-            let reaper = if handoff_mode {
+            let isolated_reaper;
+            let cleanup = if handoff_mode {
                 // The cleanup worker can read the original manifest and staging
                 // object, but its read store cannot fetch either remote CAS.
                 let local = crate::archive::ArchiveStore::memory_for_test();
                 assert_eq!(local.put_tenant_content(tenant, manifest.clone()).await.unwrap(), publication.manifest);
                 assert!(local.verify_tenant_content(tenant, &sources[0]).await.is_err());
                 assert!(local.verify_tenant_content(tenant, &sources[1]).await.is_err());
-                ArchiveReaper::new(db.clone().with_archive(local), archive.clone(),
-                    ArchiveStagingLeaseOwner::new("isolated-staging-reaper").unwrap())
-            } else { reaper };
+                isolated_reaper = ArchiveReaper::new(db.clone().with_archive(local), archive.clone(),
+                    ArchiveStagingLeaseOwner::new("isolated-staging-reaper").unwrap());
+                &isolated_reaper
+            } else { &reaper };
             let history_head: (i64, Option<i64>, Option<String>) = sqlx::query_as(
                 "SELECT head_revision, acknowledged_revision, acknowledged_hash FROM request_history_identities WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3",
             ).bind(request.to_string()).bind(tenant.to_string()).bind(fixture.key.key_id.to_string())
                 .fetch_one(&db.pool).await.expect("real delivery must create the exact native history head");
             assert_eq!(history_head.1, Some(history_head.0), "real delivery must acknowledge the current native revision");
             assert!(history_head.2.is_some(), "current native acknowledgement must carry its immutable digest");
-            assert_eq!(reaper.reap_reviewed_staging(&exact, carrier.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::Protected);
-            assert_eq!(reaper.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::FirstEmpty);
+            assert_eq!(cleanup.reap_reviewed_staging(&exact, carrier.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::Protected);
+            assert_eq!(cleanup.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::FirstEmpty);
             if !handoff_mode {
                 exact.expected_history_target = Some(reader.target_identity().await.unwrap());
                 assert!(!reaper.prepare_reviewed_staging(&exact, lease.key.attempt_id, handoff.path()).await.unwrap(),
@@ -4218,7 +4220,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             let retry_at = first.next_cleanup_at.unwrap();
             let wait = retry_at.saturating_sub(unix_millis()).saturating_add(100);
             tokio::time::sleep(std::time::Duration::from_millis(wait.max(0) as u64)).await;
-            assert_eq!(reaper.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::Cleaned);
+            assert_eq!(cleanup.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::Cleaned);
             let second = db
                 .archive_staging_attempt(lease.key.attempt_id)
                 .await
@@ -4272,7 +4274,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
                 assert!(current.revision > delivered.revision);
                 assert!(reaper.prepare_reviewed_staging(&exact, request, handoff.path()).await.unwrap());
                 assert_eq!(archive.get(&bare).await.unwrap(), bytes);
-                assert_eq!(reaper.reap_reviewed_staging(&exact, request).await.unwrap(),
+                assert_eq!(cleanup.reap_reviewed_staging(&exact, request).await.unwrap(),
                     ReviewedStagingCleanup::FirstEmpty);
             }
             fixture.state.db.close().await;
