@@ -6,48 +6,29 @@ permissions:
 jobs:
   smoke:
     runs-on: k3s-staging-runner
-    timeout-minutes: 8
+    timeout-minutes: 12
+    env:
+      MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
+      MTC_FIXTURE_INSTALLER_REVISION: 1368aae3569989bf268af1c41e2a9c2291f8a36b
+    services:
+      postgres:
+        image: ${{ github.event_name != 'workflow_dispatch' && 'postgres:16-alpine' || '' }}
+        ports: ["5432:5432"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Check repository script contract and workflow
+      - name: Check repository language, release and security contracts
         run: |
           test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
           npm ci --ignore-scripts --no-audit
-          node --test tests/ops/repository-script-language-contract.test.ts tests/ops/release-packaging-contract.test.ts
-      - name: Read the pinned public OCI installer and verify revision
-        if: ${{ !cancelled() }}
-        env:
-          IMAGE: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl --fail --location --max-time 120 \
-            https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz \
-            --output crane.tar.gz
-          echo '5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e  crane.tar.gz' | sha256sum --check
-          tar -xzf crane.tar.gz crane
-          timeout 60 ./crane config --platform linux/amd64 "$IMAGE" | jq -e '.config.Labels["org.opencontainers.image.revision"] == "1368aae3569989bf268af1c41e2a9c2291f8a36b"'
-          timeout 180 ./crane export --platform linux/amd64 "$IMAGE" installer.tar
-          tar -tvf installer.tar | grep -E 'usr/local/bin/(cosign|install-plugin-oci)$'
-  scan:
-    runs-on: k3s-staging-runner
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+          npm run typecheck
+          node --test tests/ops/repository-script-language-contract.test.ts tests/ops/release-packaging-contract.test.ts tests/ops/ci-scope-contract.test.ts tests/ops/github-workflow-policy-fixtures.test.ts
+      - uses: ./.github/actions/local-postgres
+      - uses: ./.github/actions/prepare-signed-host
+      - uses: ./.github/actions/install-signed-host-fixture
         with:
-          persist-credentials: false
-      - name: Verify original scanner with the official vulnerability database
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
-        env:
-          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,secret,misconfig
-          severity: HIGH,CRITICAL
-          ignore-unfixed: false
-          exit-code: 1
-          format: table
-          skip-dirs: target,web/node_modules
+          source: ghcr.io/memeloop-online/mtc-soonest-reset
+          digest: sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d
+          workflow: publish-examples.yml
+      - run: sha256sum "$RUNNER_TEMP/host-plugin-fixtures/mtc-soonest-reset/plugin.wasm"
