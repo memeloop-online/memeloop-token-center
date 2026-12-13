@@ -19,7 +19,55 @@ pub struct ProviderForwardContribution {
     path: ForwardPath,
     headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_rules: Option<RequestRules>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
+}
+
+/// Operations are evaluated locally against the already-owned wire tree.
+/// Neither arbitrary JSON pointers nor replacement payloads are accepted.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum RequestRules {
+    OmitResponseOptions {
+        fields: Vec<String>,
+    },
+    RepairChatHistory {
+        infer_unique_tool_id: bool,
+        reuse_previous_reasoning: bool,
+    },
+}
+
+impl RequestRules {
+    fn validate(&self, provider: &str) -> Result<(), AppError> {
+        match self {
+            Self::OmitResponseOptions { fields }
+                if provider == crate::oauth::codex_device::PROVIDER_DRIVER
+                    && !fields.is_empty()
+                    && fields.iter().enumerate().all(|(i, key)| {
+                        matches!(
+                            key.as_str(),
+                            "temperature"
+                                | "top_p"
+                                | "truncation"
+                                | "context_management"
+                                | "generate"
+                                | "prompt_cache_retention"
+                                | "prompt_cache_options"
+                                | "stream_options"
+                        ) && !fields[..i].contains(key)
+                    }) =>
+            {
+                Ok(())
+            }
+            Self::RepairChatHistory { .. }
+                if provider == crate::oauth::managed::kimi::PROVIDER_DRIVER =>
+            {
+                Ok(())
+            }
+            _ => Err(invalid_contribution()),
+        }
+    }
 }
 
 /// Match only decoded fields from the host's complete bounded error envelope.
@@ -93,6 +141,7 @@ pub(crate) struct ProviderForwardPlan {
     path: ForwardPath,
     headers: HeaderMap,
     account_identity_header: Option<&'static str>,
+    pub(crate) request_rules: Option<RequestRules>,
     concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
 }
 
@@ -132,6 +181,9 @@ impl ProviderForwardContribution {
             );
         }
         let native_kimi = self.provider_id == crate::oauth::managed::kimi::PROVIDER_DRIVER;
+        if let Some(rules) = &self.request_rules {
+            rules.validate(&self.provider_id)?;
+        }
         // Codex HTTP and WebSocket requests share a host-owned wire identity.
         if self.provider_id == crate::oauth::codex_device::PROVIDER_DRIVER && !headers.is_empty() {
             return Err(invalid_contribution());
@@ -149,6 +201,7 @@ impl ProviderForwardContribution {
             decision: self.decision,
             path: self.path,
             headers,
+            request_rules: self.request_rules.clone(),
             account_identity_header: native_kimi
                 .then_some(crate::oauth::managed::kimi::DEVICE_ID_HEADER),
             concurrency_refusal: self.concurrency_refusal.clone(),
@@ -234,6 +287,28 @@ impl<'a> ForwardBinding<'a> {
                     .map_err(|_| AppError::BadRequest("invalid provider package binding".into()))
             })
             .transpose()
+    }
+}
+
+#[test]
+fn signed_operations_cannot_target_unrelated_providers_or_protected_fields() {
+    let compile = |provider: &str, fields: Value| {
+        serde_json::from_value::<ProviderForwardContribution>(serde_json::json!({
+            "provider_id": provider, "api_version": "provider-forward-v1", "method":"post",
+            "decision":"forward","path":"host","headers":{},
+            "request_rules":{"operation":"omit_response_options","fields":fields}
+        }))
+        .unwrap()
+        .compile()
+    };
+    assert!(compile("openai-codex", serde_json::json!(["temperature"])).is_ok());
+    assert!(compile("kimi-oauth", serde_json::json!(["temperature"])).is_err());
+    for fields in [
+        serde_json::json!([]),
+        serde_json::json!(["input"]),
+        serde_json::json!(["temperature", "temperature"]),
+    ] {
+        assert!(compile("openai-codex", fields).is_err());
     }
 }
 

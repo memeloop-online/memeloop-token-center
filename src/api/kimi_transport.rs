@@ -36,10 +36,20 @@ pub(super) fn normalize_model(model: &str) -> String {
     format!("{normalized}{suffix}")
 }
 
+#[cfg(test)]
 pub(super) fn prepare(
     protocol: Protocol,
     model: &str,
     request: &mut Value,
+) -> Result<(), AppError> {
+    prepare_with_rules(protocol, model, request, None)
+}
+
+pub(super) fn prepare_with_rules(
+    protocol: Protocol,
+    model: &str,
+    request: &mut Value,
+    rules: Option<&crate::plugin::provider_forward::RequestRules>,
 ) -> Result<(), AppError> {
     if !supports(protocol) {
         return Err(AppError::BadRequest(
@@ -47,7 +57,7 @@ pub(super) fn prepare(
         ));
     }
     if matches!(protocol, Protocol::OpenAiResponses) {
-        let _ = prepare_kimi_responses(model, request)?;
+        let _ = prepare_kimi_responses(model, request, rules)?;
         return Ok(());
     }
     let object = request
@@ -66,7 +76,7 @@ pub(super) fn prepare(
         options.insert("include_usage".into(), Value::Bool(true));
     }
     if matches!(protocol, Protocol::OpenAiChat | Protocol::OpenAiResponses) {
-        messages::repair(request);
+        messages::repair_with_rules(request, rules);
     }
     Ok(())
 }
@@ -74,6 +84,7 @@ pub(super) fn prepare(
 pub(super) fn prepare_kimi_responses(
     model: &str,
     request: &mut Value,
+    rules: Option<&crate::plugin::provider_forward::RequestRules>,
 ) -> Result<super::responses_via_chat::Context, AppError> {
     let context = super::responses_via_chat::prepare_with_dialect(
         &normalize_model(model),
@@ -84,16 +95,17 @@ pub(super) fn prepare_kimi_responses(
         // account and applied by the routing bridge instead.
         false,
     )?;
-    messages::repair(request);
+    messages::repair_with_rules(request, rules);
     Ok(context)
 }
 
 pub(super) fn repair_responses_messages(
     dialect: crate::provider::ResponsesViaChatDialect,
     request: &mut Value,
+    rules: Option<&crate::plugin::provider_forward::RequestRules>,
 ) {
     if dialect == crate::provider::ResponsesViaChatDialect::KimiV1 {
-        messages::repair(request);
+        messages::repair_with_rules(request, rules);
     }
 }
 

@@ -32,7 +32,22 @@ fn empty_part(value: &Value) -> bool {
 /// Source-compatible repair within this request only. A missing tool result ID
 /// is inferred only when there is exactly one pending call; ambiguity is never
 /// resolved by selecting an arbitrary call.
-pub(super) fn repair(request: &mut Value) {
+#[cfg(test)]
+fn repair(request: &mut Value) {
+    repair_with_rules(request, None);
+}
+
+pub(super) fn repair_with_rules(
+    request: &mut Value,
+    rules: Option<&crate::plugin::provider_forward::RequestRules>,
+) {
+    let (infer, reuse) = match rules {
+        Some(crate::plugin::provider_forward::RequestRules::RepairChatHistory {
+            infer_unique_tool_id,
+            reuse_previous_reasoning,
+        }) => (*infer_unique_tool_id, *reuse_previous_reasoning),
+        _ => (true, true),
+    };
     let Some(messages) = request.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
@@ -43,12 +58,22 @@ pub(super) fn repair(request: &mut Value) {
             "assistant" => {
                 let calls = message["tool_calls"]
                     .as_array()
-                    .cloned()
+                    .map(Vec::as_slice)
                     .unwrap_or_default();
+                let has_calls = !calls.is_empty();
+                if infer {
+                    pending.extend(
+                        calls
+                            .iter()
+                            .map(|call| text(&call["id"]))
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned),
+                    );
+                }
                 let reasoning = text(&message["reasoning_content"]);
                 let has_legacy_call =
                     !message["function_call"].is_null() && message["function_call"] != json!({});
-                if calls.is_empty()
+                if !has_calls
                     && reasoning.is_empty()
                     && !has_legacy_call
                     && empty_content(&message["content"])
@@ -69,34 +94,31 @@ pub(super) fn repair(request: &mut Value) {
                     return false;
                 }
                 if !reasoning.is_empty() {
-                    latest_reasoning = reasoning.to_owned();
-                } else if !calls.is_empty() {
-                    let content = match &message["content"] {
-                        Value::String(value) => value.trim().to_owned(),
-                        Value::Array(parts) => parts
-                            .iter()
-                            .map(|part| text(&part["text"]))
-                            .filter(|text| !text.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        _ => String::new(),
-                    };
+                    if reuse {
+                        reasoning.clone_into(&mut latest_reasoning);
+                    }
+                } else if has_calls {
                     let fallback = if !latest_reasoning.is_empty() {
                         latest_reasoning.clone()
-                    } else if !content.is_empty() {
-                        content
                     } else {
-                        "[reasoning unavailable]".into()
+                        let content = match &message["content"] {
+                            Value::String(value) => value.trim().to_owned(),
+                            Value::Array(parts) => parts
+                                .iter()
+                                .map(|part| text(&part["text"]))
+                                .filter(|text| !text.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            _ => String::new(),
+                        };
+                        if !content.is_empty() {
+                            content
+                        } else {
+                            "[reasoning unavailable]".into()
+                        }
                     };
                     message["reasoning_content"] = Value::String(fallback);
                 }
-                pending.extend(
-                    calls
-                        .iter()
-                        .map(|call| text(&call["id"]))
-                        .filter(|id| !id.is_empty())
-                        .map(str::to_owned),
-                );
             }
             "tool" => {
                 let mut id = text(&message["tool_call_id"]).to_owned();
@@ -122,6 +144,26 @@ pub(super) fn repair(request: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_history_policy_can_disable_inference_and_reasoning_reuse() {
+        let mut request = json!({"messages":[
+            {"role":"assistant","reasoning_content":"prior"},
+            {"role":"assistant","content":"current","tool_calls":[{"id":"a","arguments":"payload"}]},
+            {"role":"tool","content":"result"}
+        ]});
+        let rules = crate::plugin::provider_forward::RequestRules::RepairChatHistory {
+            infer_unique_tool_id: false,
+            reuse_previous_reasoning: false,
+        };
+        repair_with_rules(&mut request, Some(&rules));
+        assert_eq!(request["messages"][1]["reasoning_content"], "current");
+        assert_eq!(
+            request["messages"][1]["tool_calls"][0]["arguments"],
+            "payload"
+        );
+        assert!(request["messages"][2].get("tool_call_id").is_none());
+    }
 
     #[test]
     fn repairs_unique_links_and_preserves_ambiguous_results() {

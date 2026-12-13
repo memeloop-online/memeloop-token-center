@@ -371,12 +371,24 @@ pub(super) fn prepare_request(
     )
 }
 
+#[cfg(test)]
 pub(super) fn prepare_request_with_id(
     request: &mut Value,
     upstream_model: &str,
     config: &Value,
     request_id: Uuid,
     protocol: Protocol,
+) -> Result<PreparedCodexRequest, AppError> {
+    prepare_with_rules(request, upstream_model, config, request_id, protocol, None)
+}
+
+pub(super) fn prepare_with_rules(
+    request: &mut Value,
+    upstream_model: &str,
+    config: &Value,
+    request_id: Uuid,
+    protocol: Protocol,
+    rules: Option<&crate::plugin::provider_forward::RequestRules>,
 ) -> Result<PreparedCodexRequest, AppError> {
     validate_route_config(config)?;
     let transport_policy = crate::provider::CodexTransportPolicy::parse(
@@ -471,8 +483,25 @@ pub(super) fn prepare_request_with_id(
             ));
         }
     }
-    for field in UNSUPPORTED_FIELDS {
-        object.remove(*field);
+    if let Some(crate::plugin::provider_forward::RequestRules::OmitResponseOptions { fields }) =
+        rules
+    {
+        // Privacy and continuation boundaries cannot be relaxed by a package.
+        for field in [
+            "metadata",
+            "user",
+            "previous_response_id",
+            "safety_identifier",
+        ] {
+            object.remove(field);
+        }
+        for field in fields {
+            object.remove(field);
+        }
+    } else {
+        for field in UNSUPPORTED_FIELDS {
+            object.remove(*field);
+        }
     }
     normalize_include(object)?;
     let session_id = normalize_prompt_cache_key(object, request_id)?;
@@ -1461,10 +1490,10 @@ impl CodexChatStreamTranslator {
                 .any(|window| window == SAFE_SSE_HEARTBEAT_COMMENT)
                 .then(|| Bytes::copy_from_slice(frame)));
         };
-        if data == b"[DONE]" {
+        if data.as_ref() == b"[DONE]" {
             return Ok(None);
         }
-        let value: Value =
+        let mut value: Value =
             serde_json::from_slice(&data).map_err(|_| "upstream_invalid_response")?;
         let kind = value
             .get("type")
@@ -1515,7 +1544,8 @@ impl CodexChatStreamTranslator {
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let item = value.get("item").ok_or("upstream_invalid_response")?;
-                if kind == "response.output_item.done" {
+                let done = kind == "response.output_item.done";
+                let index = if done {
                     let index = value
                         .get("output_index")
                         .and_then(Value::as_u64)
@@ -1525,19 +1555,22 @@ impl CodexChatStreamTranslator {
                     if self.completed_items.contains_key(&index) {
                         return Err("upstream_invalid_response");
                     }
-                    let bytes = serde_json::to_vec(item)
-                        .map_err(|_| "upstream_invalid_response")?
-                        .len();
+                    let bytes = crate::gateway_body::memory::json_encoded_length(item)
+                        .map_err(|_| "upstream_invalid_response")?;
                     self.retain_bytes(bytes)?;
-                    self.completed_items.insert(index, item.clone());
-                }
-                match item.get("type").and_then(Value::as_str) {
+                    Some(index)
+                } else {
+                    None
+                };
+                let output = match item.get("type").and_then(Value::as_str) {
                     Some("message" | "reasoning") => Ok(None),
-                    Some("function_call") => {
-                        self.translate_tool_item(&value, kind == "response.output_item.done")
-                    }
+                    Some("function_call") => self.translate_tool_item(&value, done),
                     _ => Err("upstream_unsupported_chat_output"),
+                }?;
+                if let Some(index) = index {
+                    self.completed_items.insert(index, value["item"].take());
                 }
+                Ok(output)
             }
             "response.function_call_arguments.delta" => {
                 self.translate_tool_arguments(&value, false)
@@ -1772,9 +1805,8 @@ fn chat_sse_chunk(
     Ok(Bytes::from(encoded))
 }
 
-fn sse_data(frame: &[u8]) -> Option<Vec<u8>> {
-    let mut data = Vec::new();
-    let mut found = false;
+fn sse_data(frame: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    let mut data: Option<std::borrow::Cow<'_, [u8]>> = None;
     let mut start = 0_usize;
     let mut index = 0_usize;
     while index <= frame.len() {
@@ -1796,11 +1828,14 @@ fn sse_data(frame: &[u8]) -> Option<Vec<u8>> {
             start = index;
             continue;
         };
-        if found {
-            data.push(b'\n');
+        let value = value.strip_prefix(b" ").unwrap_or(value);
+        if let Some(data) = &mut data {
+            let joined = data.to_mut();
+            joined.push(b'\n');
+            joined.extend_from_slice(value);
+        } else {
+            data = Some(std::borrow::Cow::Borrowed(value));
         }
-        data.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
-        found = true;
         if at_end {
             break;
         }
@@ -1810,7 +1845,7 @@ fn sse_data(frame: &[u8]) -> Option<Vec<u8>> {
         index = index.saturating_add(1);
         start = index;
     }
-    found.then_some(data)
+    data
 }
 
 fn response_chat_content(
@@ -2393,6 +2428,42 @@ pub(super) fn parse_buffered_sse_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_line_events_borrow_and_multiline_events_join() {
+        let frame = b"event: update\r\ndata: hello\r\n\r\n";
+        let data = sse_data(frame).unwrap();
+        assert!(matches!(data, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(data.as_ref(), b"hello");
+        assert_eq!(
+            sse_data(b"data:\ndata: two\rdata: three").unwrap().as_ref(),
+            b"\ntwo\nthree"
+        );
+        assert!(sse_data(b": heartbeat\n").is_none());
+    }
+
+    #[test]
+    fn signed_omissions_preserve_host_privacy_and_reservations() {
+        let mut body = json!({"input":"hi","temperature":0.5,"top_p":1,"metadata":{},"user":"user","previous_response_id":"a","store":true});
+        let rules = crate::plugin::provider_forward::RequestRules::OmitResponseOptions {
+            fields: vec!["temperature".into()],
+        };
+        let plan = prepare_with_rules(
+            &mut body,
+            "gpt-codex",
+            &config("gpt-codex", 65536),
+            Uuid::nil(),
+            Protocol::OpenAiResponses,
+            Some(&rules),
+        )
+        .unwrap();
+        assert_eq!(plan.output_token_ceiling, 65536);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["top_p"], 1);
+        for field in ["temperature", "metadata", "user", "previous_response_id"] {
+            assert!(body.get(field).is_none());
+        }
+    }
 
     #[test]
     fn canonical_responses_cache_presence_preserves_financial_validation() {
