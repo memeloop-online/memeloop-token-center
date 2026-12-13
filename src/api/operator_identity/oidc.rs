@@ -6,7 +6,21 @@ use sha2::{Digest, Sha256};
 
 const COOKIE: &str = "__Host-mtc-operator";
 const FLOW_COOKIE: &str = "__Host-mtc-operator-flow";
-const SESSION_SECONDS: i64 = 900;
+// Cover three calendar months even across a daylight-saving change.
+const SESSION_SECONDS: i64 = 93 * 24 * 60 * 60;
+const MEMBERSHIP_SNAPSHOT_SECONDS: i64 = 900;
+
+fn session_seconds(session: &Session, now: i64, id_token_exp: i64) -> Result<i64, AppError> {
+    if id_token_exp <= now {
+        return Err(AppError::Unauthorized);
+    }
+    // Subject grants are checked against the database on every request.
+    // External memberships are snapshots and require fresh signed claims.
+    if session.groups.is_some() || session.roles.is_some() {
+        return Ok(MEMBERSHIP_SNAPSHOT_SECONDS.min(id_token_exp - now));
+    }
+    Ok(SESSION_SECONDS)
+}
 
 pub(super) struct OidcConfig {
     pub origin: url::Url,
@@ -417,21 +431,29 @@ pub(in crate::api) async fn callback(
         groups,
         roles,
     };
-    let token = random()?;
-    state
-        .db
-        .save_operator_session(
-            &format!("session:{}", digest(&token)),
-            &serde_json::to_string(&session)
-                .map_err(|_| AppError::internal("oidc_serialization"))?,
-            (now + SESSION_SECONDS).min(claims.exp),
-        )
-        .await?;
     let return_to = flow.return_to.as_deref().and_then(operator_return_to);
     let mut response = Redirect::to(return_to.as_deref().unwrap_or("/")).into_response();
-    set_cookie(&mut response, COOKIE, &token, SESSION_SECONDS, "Strict")?;
+    issue_session(&state.db, &session, &mut response, claims.exp).await?;
     set_cookie(&mut response, FLOW_COOKIE, "", 0, "Lax")?;
     Ok(response)
+}
+
+async fn issue_session(
+    db: &crate::db::Database,
+    session: &Session,
+    response: &mut Response,
+    id_token_exp: i64,
+) -> Result<(), AppError> {
+    let now = crate::db::unix_millis() / 1000;
+    let age = session_seconds(session, now, id_token_exp)?;
+    let token = random()?;
+    db.save_operator_session(
+        &format!("session:{}", digest(&token)),
+        &serde_json::to_string(session).map_err(|_| AppError::internal("oidc_serialization"))?,
+        now + age,
+    )
+    .await?;
+    set_cookie(response, COOKIE, &token, age, "Strict")
 }
 pub(super) async fn authenticate_context(
     headers: &HeaderMap,
@@ -617,6 +639,40 @@ fn basic_component(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn subject_session_outlives_login_proof_but_not_its_cookie() {
+        let (state, _directory) = crate::api::tests::test_state().await;
+        let mut session = Session {
+            session_epoch: Uuid::new_v4(),
+            issuer: "https://issuer.example.test/".into(),
+            subject: "direct".into(),
+            principal: Uuid::new_v4(),
+            human_grant_id: Uuid::new_v4(),
+            groups: None,
+            roles: None,
+        };
+        let mut response = Redirect::to("/").into_response();
+        let before = crate::db::unix_millis() / 1000;
+        issue_session(&state.db, &session, &mut response, before + 60)
+            .await
+            .unwrap();
+        let after = crate::db::unix_millis() / 1000;
+        let header = response.headers()["set-cookie"].to_str().unwrap();
+        assert!(header.ends_with("Max-Age=8035200"));
+        let token = header.split_once(';').unwrap().0.split_once('=').unwrap().1;
+        let key = format!("session:{}", digest(token));
+        let read = |now| state.db.read_operator_session(&key, now, false);
+        assert!(read(before + 8_035_199).await.is_ok());
+        assert!(read(after + 8_035_200).await.is_err());
+        assert!(session_seconds(&session, 100, 100).is_err());
+        session.groups = Some(vec!["group".into()]);
+        assert_eq!(session_seconds(&session, 100, 160).unwrap(), 60);
+        session.groups = None;
+        session.roles = Some(vec!["role".into()]);
+        assert_eq!(session_seconds(&session, 100, 2000).unwrap(), 900);
+    }
+
     #[tokio::test]
     async fn browser_sessions_do_not_authorize_machine_integrations() {
         // Re-exec with settings fixed before any runtime threads start. Never
