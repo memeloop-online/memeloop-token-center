@@ -20,7 +20,7 @@ export function OverviewUpstreamQuota({ token, tenant, snapshot }: {
   const accounts = useMemo(() => resource.state.kind === 'ready' ? resource.state.value.filter(account => names.has(account.id)) : [], [resource.state, names]);
   const reads = useUpstreamQuotaReads(token, tenant, accounts);
   const signature = JSON.stringify(accounts.map(account => [account.id, account.credential_generation, account.tenant_external_id, account.status]));
-  useEffect(() => { void reads.readAll(); }, [token, tenant, signature]);
+  useEffect(() => { void reads.readAll({ fresh: false }); }, [token, tenant, signature]);
   if (!names.size) return null;
   return <section className="overview-upstream-quota" aria-label={t('monitoring.upstreamQuota')}>
     <div className="panel-title"><div><h2>{t('monitoring.upstreamQuota')}</h2><p className="muted">{t('monitoring.upstreamQuotaScope')}</p></div>
