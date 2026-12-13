@@ -6,7 +6,7 @@ permissions:
 jobs:
   smoke:
     runs-on: k3s-staging-runner
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -47,14 +47,39 @@ jobs:
           for var in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy NO_PROXY no_proxy; do
             if [[ -n "${!var:-}" ]]; then echo "$var=set"; else echo "$var=absent"; fi
           done
-          proxy="http://${GITHUB_CHECKOUT_PROXY_SERVICE_HOST:?}:${RUNNER_GITHUB_CHECKOUT_PROXY_PORT:?}"
+          [[ "$https_proxy" == http://127.0.0.1:* && "$HTTPS_PROXY" == "$https_proxy" ]]
           archive=$(mktemp "$RUNNER_TEMP/action.XXXXXXXX")
-          curl -fsS --proxy "$proxy" --noproxy '' --connect-timeout 30 --max-time 110 \
+          curl -fsS --connect-timeout 30 --max-time 110 \
             -w 'proxy=%{proxy_used} connect=%{http_connect} status=%{response_code} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total} size=%{size_download}\n' \
             -o "$archive" https://codeload.github.com/actions/cache/tar.gz/9255dc7a253b0ccc959486e2bca901246202afeb
           tar tzf "$archive" >/dev/null
-          curl -fsSL --proxy "$proxy" --noproxy '' --max-time 110 \
-            https://codeload.github.com/actions/cache/legacy.tar.gz/9255dc7a253b0ccc959486e2bca901246202afeb | sha256sum
+      - name: Check local PostgreSQL 16 without service privileges
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source=/opt/gha-fixtures/postgres/usr
+          pg=$(mktemp -d "$RUNNER_TEMP/pg.XXXXXXXX")
+          mkdir -p "$pg/usr/lib/postgresql" "$pg/usr/share/postgresql"
+          cp -R "$source/lib/postgresql/16" "$pg/usr/lib/postgresql/"
+          cp -R "$source/share/postgresql/16" "$pg/usr/share/postgresql/"
+          export PATH="$pg/usr/lib/postgresql/16/bin:$PATH"
+          mkdir "$pg/lib"
+          export LD_LIBRARY_PATH="$pg/lib"
+          for pass in 1 2 3; do
+            for cmd in postgres psql initdb pg_ctl createdb; do
+              while read -r lib; do
+                echo "Copy required library: $lib"
+                cp -L "$source/lib/x86_64-linux-gnu/$lib" "$pg/lib/"
+              done < <(ldd "$(command -v "$cmd")" | awk '/not found/ { print $1 }')
+            done
+          done
+          postgres --version
+          printf '%s\n' token_center > "$pg/password"
+          initdb -U token_center --auth-local=trust --auth-host=scram-sha-256 --pwfile="$pg/password" -D "$pg/data"
+          pg_ctl -D "$pg/data" -l "$pg/server.log" -o "-h 127.0.0.1 -k $pg -p 5432" -w start
+          createdb -h "$pg" -U token_center memeloop_token_center_test
+          psql -X -v ON_ERROR_STOP=1 postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test -c 'SELECT version()'
       - name: Verify isolated object storage processes
         if: ${{ !cancelled() }}
         timeout-minutes: 3
@@ -99,3 +124,15 @@ jobs:
           export LD_LIBRARY_PATH="$tools/root/usr/lib/x86_64-linux-gnu"
           "$tools/root/usr/bin/sqlite3" --version
           "$tools/root/usr/bin/zstd" --version
+      - name: Verify repository scan in the isolated environment
+        if: ${{ !cancelled() }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: 1
+          format: table
+          skip-dirs: target,web/node_modules
