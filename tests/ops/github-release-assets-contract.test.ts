@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -100,8 +101,32 @@ test('GitHub release assets contain raw binaries, runnable archives, checksums, 
       images: JSON.parse(readFileSync(manifest, 'utf8')),
     });
     assert.doesNotMatch(sums, /SHA256SUMS|RELEASE\.md/);
-    const rollback = run(process.execPath, ['scripts/ci/resolve-rollback-images.ts', output, `v${releaseVersion}`, revision], { cwd: repository });
+    const resolveImages = () => run(process.execPath, ['scripts/ci/resolve-rollback-images.ts', output, `v${releaseVersion}`, revision]);
+    const rollback = resolveImages();
     for (const image of images) assert.ok(rollback.includes(image.reference));
+
+    for (const name of ['release-identity.json', 'ghcr-release-manifest.json']) {
+      const path = join(output, name);
+      const original = readFileSync(path, 'utf8');
+      // Keep JSON semantically identical so only the checksum can detect the edit.
+      writeFileSync(path, `${original} `);
+      assert.throws(resolveImages, (error: Error) => error.message.includes(`checksum mismatch for ${name}`));
+      writeFileSync(path, original);
+    }
+
+    // Consistent checksums and manifests must not substitute a second service for the installer.
+    const duplicate = [images[0], images[0]];
+    const files = {
+      'release-identity.json': { schema_version: 1, version: releaseVersion, tag: `v${releaseVersion}`, revision, images: duplicate },
+      'ghcr-release-manifest.json': duplicate,
+    };
+    const duplicateSums = Object.entries(files).map(([name, value]) => {
+      const data = JSON.stringify(value);
+      writeFileSync(join(output, name), data);
+      return `${createHash('sha256').update(data).digest('hex')}  ${name}`;
+    });
+    writeFileSync(join(output, 'SHA256SUMS'), `${duplicateSums.join('\n')}\n`);
+    assert.throws(resolveImages, /unexpected image identity/);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
