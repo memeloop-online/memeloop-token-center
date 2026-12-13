@@ -16926,7 +16926,7 @@
         ],
         "operationId": "putRuntimeSettings",
         "summary": "Replace global runtime overrides and record an audit receipt",
-        "description": "Omit a key to inherit its Helm value or, when absent, the role-specific application default. Effective values include the allowed range. Only the routing preparation timeout accepts zero.",
+        "description": "Omit a key to inherit its Helm value or, when absent, the role-specific application default. Zero disables raw body backup or skips routing preparation, depending on the key.",
         "security": [
           {
             "serviceBearer": []
@@ -33544,6 +33544,14 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "raw_body_backup_enabled": {
+            "type": "integer",
+            "enum": [
+              0,
+              1
+            ],
+            "description": "Set to 0 to stop storing raw request and response bodies and conversation content for new requests. Statistics, billing and existing data are retained. Default is enabled."
+          },
           "operator_oidc_session_seconds": {
             "type": "integer",
             "minimum": 1,
@@ -33607,6 +33615,7 @@
               "type": "object",
               "required": [
                 "value",
+                "inherited_value",
                 "source",
                 "min",
                 "max"
@@ -33614,6 +33623,10 @@
               "properties": {
                 "value": {
                   "type": "integer"
+                },
+                "inherited_value": {
+                  "type": "integer",
+                  "description": "Value used when the operator override is cleared."
                 },
                 "projector_value": {
                   "type": "integer"
