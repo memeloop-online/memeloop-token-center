@@ -10454,7 +10454,16 @@ components:
           additionalProperties: true
           properties:
             base_url: { type: string, format: uri }
-        credential: { $ref: '#/components/schemas/UpstreamCredential' }
+        credential:
+          description: Only http-json accepts a pending API key. It creates a disabled account without a credential. Set the first key through the credential endpoint, then enable the account separately.
+          oneOf:
+            - { $ref: '#/components/schemas/UpstreamCredential' }
+            - type: object
+              required: [type, pending]
+              additionalProperties: false
+              properties:
+                type: { const: api_key }
+                pending: { const: true }
     ReplaceUpstreamProviderRequest:
       type: object
       additionalProperties: false
@@ -10567,7 +10576,7 @@ components:
         driver: { type: string }
         auth_kind: { type: string, enum: [none, api_key, oauth], description: Stored authentication family. }
         connection_method: { type: string, enum: [none, api_key, oauth, legacy], description: Presentation metadata for the unified upstream resource; legacy is read-only historical data. }
-        credential_generation: { type: integer, format: int64, minimum: 1 }
+        credential_generation: { type: integer, format: int64, minimum: 0, description: Zero only for a disabled account awaiting its first API key. }
         status: { type: string, enum: [active, disabled] }
         config: { type: object, additionalProperties: true }
         credential_expires_at: { type: [integer, 'null'], format: int64 }

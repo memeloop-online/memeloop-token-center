@@ -46,6 +46,31 @@ pub(in crate::api) async fn create_upstream(
         return Err(AppError::BadRequest("unknown provider driver".into()));
     }
     validate_provider_config_schema(&state, &driver, &body.config)?;
+    if driver == "http-json" && body.credential.get("pending").is_some() {
+        if body.credential != serde_json::json!({"type": "api_key", "pending": true})
+            || !state
+                .providers
+                .supports_direct_credential(&driver, "api_key")
+        {
+            return Err(AppError::BadRequest(
+                "a pending API key cannot include a credential value or other fields".into(),
+            ));
+        }
+        validate_upstream_destination(&driver, &body.config, &service, &state).await?;
+        let account = state
+            .db
+            .create_pending_http_api_key(
+                body.tenant_external_id,
+                body.name,
+                body.config,
+                state.config.key_pepper.as_bytes(),
+            )
+            .await?;
+        return Ok((
+            StatusCode::CREATED,
+            Json(super::config_secrets::public_account(&state, account)?),
+        ));
+    }
     validate_provider_credential_schema(&state, &driver, &body.credential)?;
     let credential: UpstreamCredential = serde_json::from_value(body.credential)
         .map_err(|error| AppError::BadRequest(format!("invalid upstream credential: {error}")))?;
@@ -962,6 +987,18 @@ pub(in crate::api) async fn set_upstream_status(
         .db
         .require_upstream_tenant(account_id, &body.tenant_external_id)
         .await?;
+    if body.status == "active"
+        && state
+            .db
+            .upstream_rotation_target(account_id)
+            .await?
+            .1
+            .is_some()
+    {
+        return Err(AppError::Conflict(
+            "set an API key before enabling this upstream".into(),
+        ));
+    }
     let (account_before_status, credential, credential_active, _) = state
         .db
         .upstream_account_with_current_credential(account_id, state.config.key_pepper.as_bytes())
@@ -1067,7 +1104,7 @@ pub(in crate::api) async fn rotate_upstream_credential(
     if let Some(tenant) = service.tenant_external_id.as_deref() {
         state.db.require_upstream_tenant(account_id, tenant).await?;
     }
-    let driver = state.db.upstream_driver(account_id).await?;
+    let (driver, pending_config) = state.db.upstream_rotation_target(account_id).await?;
     let provider = state
         .providers
         .get(&driver)
@@ -1081,31 +1118,47 @@ pub(in crate::api) async fn rotate_upstream_credential(
         ));
     }
     let changes_proxy = credential.proxy().is_some();
-    let (account_before_rotation, current_credential, _, _) = state
-        .db
-        .upstream_account_with_current_credential(account_id, state.config.key_pepper.as_bytes())
+    let first_key = pending_config.is_some();
+    let (credential, expected_generation) = if let Some(config) = pending_config {
+        if !matches!(&credential, UpstreamCredential::ApiKey { .. }) {
+            return Err(AppError::BadRequest(
+                "a pending API key account requires an API key".into(),
+            ));
+        }
+        validate_upstream_destination(&driver, &config, &service, &state).await?;
+        credential.validate(unix_millis())?;
+        (credential, 0)
+    } else {
+        let (account_before_rotation, current_credential, _, _) = state
+            .db
+            .upstream_account_with_current_credential(
+                account_id,
+                state.config.key_pepper.as_bytes(),
+            )
+            .await?;
+        if driver == crate::oauth::codex_device::PROVIDER_DRIVER
+            && credential
+                .proxy()
+                .is_some_and(|proxy| Some(proxy) != current_credential.proxy())
+        {
+            return Err(AppError::BadRequest(
+                "use the transport-proxy endpoint to change an OpenAI Codex proxy".into(),
+            ));
+        }
+        require_proxied_rotation_kind(&current_credential, &credential)?;
+        let credential = credential.preserve_proxy_from(&current_credential);
+        credential.validate(unix_millis())?;
+        validate_upstream_proxy(
+            &driver,
+            &account_before_rotation.config,
+            &credential,
+            &service,
+            &state,
+            changes_proxy,
+        )
         .await?;
-    if driver == crate::oauth::codex_device::PROVIDER_DRIVER
-        && credential
-            .proxy()
-            .is_some_and(|proxy| Some(proxy) != current_credential.proxy())
-    {
-        return Err(AppError::BadRequest(
-            "use the transport-proxy endpoint to change an OpenAI Codex proxy".into(),
-        ));
-    }
-    require_proxied_rotation_kind(&current_credential, &credential)?;
-    let credential = credential.preserve_proxy_from(&current_credential);
-    credential.validate(unix_millis())?;
-    validate_upstream_proxy(
-        &driver,
-        &account_before_rotation.config,
-        &credential,
-        &service,
-        &state,
-        changes_proxy,
-    )
-    .await?;
+        (credential, account_before_rotation.credential_generation)
+    };
     let response_credential = credential.clone();
     let (mut account, changed) = state
         .db
@@ -1113,13 +1166,13 @@ pub(in crate::api) async fn rotate_upstream_credential(
             account_id,
             credential,
             idempotency_key,
-            Some(account_before_rotation.credential_generation),
+            Some(expected_generation),
             state.config.key_pepper.as_bytes(),
         )
         .await?;
     account.attach_proxy_metadata(&response_credential, state.config.key_pepper.as_bytes())?;
     super::restrict_transport_proxy_capability(&service, &mut account);
-    if changed {
+    if changed && !first_key {
         super::trigger_upstream_model_sync(state.clone(), account_id);
     }
     Ok(Json(super::config_secrets::public_account(
