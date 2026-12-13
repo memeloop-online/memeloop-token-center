@@ -1,6 +1,7 @@
 import { emptyTypedFilterAst } from './traffic/requestTraffic';
 import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Shell } from '../components';
+import { PublicLanding } from '../app/PublicLanding';
 import { useI18n } from '../i18n';
 import { tenantDisplayName } from '../tenantDisplayName';
 import type { TypedFilterAst, UsageAnalysisSessionBucket } from '../types';
@@ -56,6 +57,7 @@ export interface OperatorProps {
   route?: OperatorApplicationRoute;
   onRouteChange?: (route: OperatorApplicationRoute, context?: ProxyGroupNavigationContext) => void;
   onPluginNavigation?: (navigation: PluginNavigationSection[]) => void;
+  renderWorkspace?: (content: ReactNode, navigation: PluginNavigationSection[]) => ReactNode;
   navigationContext?: ProxyGroupNavigationContext;
   embedded?: boolean;
   showNavigation?: boolean;
@@ -82,7 +84,7 @@ function pageId(route: OperatorApplicationRoute) {
   return navigation.find((item) => item.route === route)?.domId ?? route;
 }
 
-export function Operator({ route, onRouteChange, onPluginNavigation, navigationContext, embedded = false, showNavigation = true }: OperatorProps = {}) {
+export function Operator({ route, onRouteChange, onPluginNavigation, renderWorkspace, navigationContext, embedded = false, showNavigation = true }: OperatorProps = {}) {
   const { t, locale } = useI18n();
   const scope = useOperatorScope();
   const guardedNavigation = useGuardedNavigation();
@@ -287,11 +289,21 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
     ? requestDrilldown
     : undefined;
 
-  const loginHref = operatorLoginHref(activeRoute, navigationContext ?? proxyContext);
+  const signOut = scope.sessionKey && <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>;
+  const notices = <>
+    {scope.error && <div className="notice error" role="alert">{scope.error}</div>}
+    {scope.serviceFault && <div className="notice error" role="alert">{scope.serviceFault}<Button appearance="secondary" onClick={scope.retry} disabled={scope.authenticating || scope.signingOut}>{t('common.retry')}</Button></div>}
+  </>;
+  if (!scope.activeSessionKey) {
+    if (scope.authenticating) return <LoadingState label={t('common.loading')} level="page" />;
+    const loginHref = operatorLoginHref(activeRoute, navigationContext ?? proxyContext);
+    return <PublicLanding surface="operator">
+      {notices}
+      {scope.status.kind === 'disconnected' && loginHref && <Button as="a" appearance="primary" href={loginHref}>{t('operator.signIn')}</Button>}
+      {signOut}
+    </PublicLanding>;
+  }
   const sessionDisplay = scope.status.kind === 'ready' && !scope.revalidating ? scope.sessionDisplay : undefined;
-  const accessSettings = scope.status.kind === 'disconnected' && loginHref ? (
-    <Button as="a" appearance="secondary" href={loginHref}>{t('operator.signIn')}</Button>
-  ) : null;
 
   const emptyTenantScope = Boolean(scope.activeSessionKey && scope.validated
     && scope.status.kind === 'ready' && !scope.tenant && scope.tenants.length === 0);
@@ -322,7 +334,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
         case 'credentials': page = <CredentialsPage {...pageProps} />; break;
         case 'service-credentials': page = <IdentityPage session={sessionDisplay} tab="service-credentials" onNavigate={navigateIdentityTab}><ServiceCredentialsPage {...pageProps} /></IdentityPage>; break;
         case 'plugins': page = <PluginsPage {...pageProps} catalog={pluginCatalog.state} reloadCatalog={pluginCatalog.reload} />; break;
-        case 'system-settings': page = <>{accessSettings}<SystemSettingsPage {...pageProps} /></>; break;
+        case 'system-settings': page = <SystemSettingsPage {...pageProps} />; break;
       }
       const extensions = pluginRegistry.pageExtensions.get(activeRoute);
       if (page && extensions && scope.tenant) {
@@ -342,7 +354,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
             ? <div className="notice" role="status">{t('operator.directoryAbsent')}</div>
             : <div className="notice" role="status">{t('operator.directoryLoading')}</div>;
     }
-  } else if (!scope.authenticating) page = accessSettings;
+  }
 
   const content = <>
     {emptyTenantScope && <div className="console-context"><div><b>{t('operator.noTenants')}</b></div>{activeRoute !== 'tenants' && <Button appearance="secondary" onClick={() => void navigate('tenants')}>{t('tenants.create')}</Button>}</div>}
@@ -359,18 +371,16 @@ export function Operator({ route, onRouteChange, onPluginNavigation, navigationC
         <b>{sessionDisplay.displayName}</b>
         <span>{t(sessionDisplay.authorizationScope === 'global' ? 'operator.sessionScopeGlobal' : 'operator.sessionScopeTenant')}</span>
       </div>}
-      <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>
+      {signOut}
     </div>}
     {scope.revalidating && scope.validated && <div className="notice" role="status">{t('operator.sessionRevalidating')}</div>}
-    {scope.error && <div className="notice error" role="alert">{scope.error}</div>}
-    {scope.serviceFault && <div className="notice error" role="alert">{scope.serviceFault}<Button appearance="secondary" onClick={scope.retry} disabled={scope.authenticating || scope.signingOut}>{t('common.retry')}</Button></div>}
+    {notices}
     <section id={`operator-panel-${pageId(activeRoute)}`} role="tabpanel" aria-labelledby={showNavigation ? `operator-tab-${pageId(activeRoute)}` : undefined} tabIndex={0}>
-      {scope.authenticating && !scope.activeSessionKey && activeRoute !== 'system-settings'
-        ? <LoadingState label={t('common.loading')} level="page" />
-        : <Fragment key={pageScopeKey}><Suspense fallback={<LoadingState label={t('common.loading')} level="page" />}>{page}</Suspense></Fragment>}
+      <Fragment key={pageScopeKey}><Suspense fallback={<LoadingState label={t('common.loading')} level="page" />}>{page}</Suspense></Fragment>
     </section>
   </>;
 
   const workspace = <PageLoadingRegion scopeKey={pageScopeKey} label={t('common.loading')} busy={scope.authenticating}>{content}</PageLoadingRegion>;
+  if (renderWorkspace) return renderWorkspace(workspace, pluginRegistry.navigation);
   return embedded ? workspace : <Shell operator>{workspace}</Shell>;
 }

@@ -121,7 +121,7 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
       const discoveryStarted = Promise.all(discovery.map(path => page.waitForRequest(request => new URL(request.url()).pathname === path)));
       await page.goto(`http://127.0.0.1:${address.port}/?view=${view}`);
       await discoveryStarted;
-      await page.locator('[id^="operator-panel-"]').waitFor({ state: 'attached' });
+      assert.equal(await page.locator('[id^="operator-panel-"], .app-sidebar').count(), 0);
       assertDiscoveryOnly();
       assert.equal(await page.getByText('No tenants are available to this credential.', { exact: true }).count(), 0, 'loading is not an empty scope');
       release();
