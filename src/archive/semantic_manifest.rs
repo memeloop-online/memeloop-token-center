@@ -218,6 +218,18 @@ impl super::ArchiveStore {
         Ok(manifest)
     }
 
+    pub(crate) async fn read_bound_manifest(
+        &self,
+        publication: &super::SemanticPublication,
+        leaf: &str,
+    ) -> Result<SemanticManifestV2, AppError> {
+        let manifest = self
+            .get_semantic_manifest_streamed(publication.tenant_id, &publication.manifest)
+            .await?;
+        manifest.check_publication(publication, leaf)?;
+        Ok(manifest)
+    }
+
     /// The file is only a transport for the immutable logical CAS bytes. The
     /// configured original backend and the SQL publication remain authoritative.
     pub(crate) async fn read_reviewed_manifest(
@@ -246,17 +258,26 @@ impl super::ArchiveStore {
         }
         let manifest: SemanticManifestV2 = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         manifest.validate_reference(publication.tenant_id, object)?;
-        if publication.format_version != manifest.format_version
-            || manifest.coverage.projection_state != SemanticProjectionState::Complete
-        {
-            return Err(invalid());
-        }
-        super::semantic_publication::authority_for_leaf(publication.clone(), &manifest, leaf)?;
+        manifest.check_publication(publication, leaf)?;
         Ok(manifest)
     }
 }
 
 impl SemanticManifestV2 {
+    fn check_publication(
+        &self,
+        publication: &super::SemanticPublication,
+        leaf: &str,
+    ) -> Result<(), AppError> {
+        if publication.format_version != self.format_version
+            || self.coverage.projection_state != SemanticProjectionState::Complete
+        {
+            return Err(AppError::storage("reviewed_semantic_manifest_invalid"));
+        }
+        super::semantic_publication::authority_for_leaf(publication.clone(), self, leaf)?;
+        Ok(())
+    }
+
     fn validate_reference(&self, tenant: Uuid, object: &CasArchiveObject) -> Result<(), AppError> {
         self.validate(tenant)?;
         let actual = super::routing::split(&object.object_locator)?.map(|(identity, _)| identity);

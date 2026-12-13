@@ -72,6 +72,7 @@ pub(super) fn operator_host(headers: &HeaderMap) -> bool {
 }
 
 mod asset_encoding;
+mod branding;
 mod disk_encoding_cache;
 mod plugin_encoding_cache;
 
@@ -124,7 +125,11 @@ pub(super) async fn operator_index_at(root: PathBuf) -> Response {
 
 fn document_response(document: std::io::Result<Vec<u8>>) -> Response {
     let mut response = match document {
-        Ok(body) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response(),
+        Ok(body) => (
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            branding::apply(body),
+        )
+            .into_response(),
         Err(error) => {
             tracing::error!(%error, "built web application is unavailable");
             (
@@ -137,7 +142,7 @@ fn document_response(document: std::io::Result<Vec<u8>>) -> Response {
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'self' 'sha256-XON9Vo1xKu4g0Ro9kQujwC0clU/XLRu/4dTJ6h2ZH0c='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+            "default-src 'none'; script-src 'self' 'sha256-XON9Vo1xKu4g0Ro9kQujwC0clU/XLRu/4dTJ6h2ZH0c='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
         ),
     );
     response

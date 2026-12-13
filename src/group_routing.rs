@@ -674,12 +674,19 @@ async fn prepare_inner(
                 } else {
                     let runtime = state.plugins.clone();
                     let execute_id = plugin_id.clone();
-                    let execute_input = input.clone();
+                    let mut execute_input = input.clone();
                     let execute_signals = transient_signals.clone();
-                    crate::api::plugin_execution::run_group(
+                    crate::api::plugin_execution::run_until(
                         state.metrics.clone(),
                         crate::metrics::plugin_execution::Phase::GroupRoutingPlan,
+                        Some(hook_deadline),
                         move || {
+                            // The native recovery window also spent time in
+                            // allocation and the shared component queue.
+                            execute_input.remaining_deadline_ms = deadline
+                                .saturating_duration_since(tokio::time::Instant::now())
+                                .as_millis()
+                                as u64;
                             runtime.execute_group_routing_plan_with_health(
                                 &execute_id,
                                 &execute_input,
@@ -848,9 +855,10 @@ pub(crate) async fn observe_with_signal(
         | GroupRoutingOutcome::Cancelled => policy.current_transient_signal(),
         GroupRoutingOutcome::Success | GroupRoutingOutcome::TransientFailure => None,
     });
-    match crate::api::plugin_execution::run_group(
+    match crate::api::plugin_execution::run_until(
         state.metrics.clone(),
         crate::metrics::plugin_execution::Phase::GroupRoutingObserve,
+        None,
         move || {
             runtime.execute_group_routing_observe_with_health(&plugin_id, &input, execution_signal)
         },

@@ -1,16 +1,44 @@
 # Memeloop Token Center
 
-[简体中文](README.zh-CN.md)
+**[简体中文](README.zh-CN.md)** · **[Documentation](https://memeloop-online.github.io/memeloop-token-center/en/)**
 
-Memeloop Token Center (MTC) is a team-oriented AI gateway for connecting clients to authorized model services through one endpoint.
+Memeloop Token Center (MTC) is an open-source AI gateway for teams. Connect
+your apps and coding agents to one endpoint, then choose which models each
+client can use. Administrators manage provider accounts and routes in the
+console. Team members can check their own requests, token usage, and costs
+without access to provider credentials.
 
-The [English documentation](https://memeloop-online.github.io/memeloop-token-center/en/) covers client setup, supported protocols, routing concepts, usage, and plugins. For the complete Chinese overview, see [README.zh-CN.md](README.zh-CN.md).
+![Self-service portal showing daily usage, model distribution, and recent requests](docs/screenshots/portal-en.png)
 
-## What MTC provides
+*Screenshots show the MTC interface with sample data.*
 
-- One endpoint for OpenAI-compatible, Anthropic-compatible, audio, and generation requests.
-- Explicit model routes and client permissions, with a self-service view for each client credential.
-- Request history, sessions, usage, and cost information in the same product surface.
-- WebAssembly plugins for routing, provider integrations, and request policies.
+## Capabilities
 
-Start with the [English documentation](https://memeloop-online.github.io/memeloop-token-center/en/) or read the [Chinese README](README.zh-CN.md).
+- **Client APIs** — send OpenAI-compatible and Anthropic-compatible requests,
+  transcribe audio, or submit image and video generation jobs.
+- **Model routing** — map a public model name to authorized upstream accounts
+  and grant client credentials access to specific routes.
+- **Request history** — follow live requests, inspect failures, and review
+  related requests in a session.
+- **Usage analysis** — compare token usage, latency, and costs by model,
+  client credential, or upstream account.
+- **Tenant isolation** — organize accounts, credentials, routes, and usage by tenant.
+- **WebAssembly plugins** — extend routing policies, provider integrations,
+  and the management console.
+
+![Client credentials in dark mode showing search filters, access status, and available credit](docs/screenshots/credentials-en.png)
+
+## Quick start
+
+With a gateway URL and a client credential, call `GET /v1/models` to see
+which models you can use. [Connect a client and send your first request](https://memeloop-online.github.io/memeloop-token-center/en/guide/getting-started).
+
+## Documentation
+
+- [Upstream accounts](https://memeloop-online.github.io/memeloop-token-center/en/guide/upstreams) · [Model routing](https://memeloop-online.github.io/memeloop-token-center/en/guide/routing) · [Client credentials](https://memeloop-online.github.io/memeloop-token-center/en/guide/credentials)
+- [Requests and sessions](https://memeloop-online.github.io/memeloop-token-center/en/guide/requests) · [API guide](https://memeloop-online.github.io/memeloop-token-center/en/guide/api) · [Plugins](https://memeloop-online.github.io/memeloop-token-center/en/plugins/)
+
+## License
+
+Memeloop Token Center 0.1.0 and later are licensed under the [Apache License 2.0](LICENSE).
+See [third-party notices](THIRD_PARTY_NOTICES.md) for component licenses.

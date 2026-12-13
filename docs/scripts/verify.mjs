@@ -2,6 +2,9 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 
 function page(route, ...markers) {
   const html = readFileSync(`build/${route}index.html`, 'utf8');
+  if (route && html.match(/<html\b[^>]*\blang="([^"]+)"/)?.[1] !== route.split('/')[0]) {
+    throw new Error(`${route} has the wrong document language`);
+  }
   for (const marker of markers) {
     if (!html.includes(marker)) throw new Error(`${route} missing ${marker}`);
   }

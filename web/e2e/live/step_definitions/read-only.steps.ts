@@ -21,7 +21,9 @@ Then('操作台 favicon 和暗色主题正确', async function (this: LiveWorld)
   const page = this.requirePage();
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   assert.equal(await page.locator('meta[name="theme-color"]').getAttribute('content'), '#071014');
-  assert.equal(await page.locator('link[rel="icon"]').getAttribute('href'), '/ui-assets/token-center-icon-32.png');
+  const icon = await page.locator('link[rel="icon"]').getAttribute('href');
+  assert.ok(icon);
+  assert.equal(await page.locator('.app-brand img').getAttribute('src'), icon);
   await page.locator('.app-brand img').waitFor({ state: 'visible' });
   assert.ok(await page.locator('.app-brand img').evaluate((image) => (image as HTMLImageElement).naturalWidth > 0));
 });
