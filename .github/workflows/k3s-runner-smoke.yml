@@ -53,6 +53,32 @@ jobs:
             -w 'proxy=%{proxy_used} connect=%{http_connect} status=%{response_code} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total} size=%{size_download}\n' \
             -o "$archive" https://codeload.github.com/actions/cache/tar.gz/9255dc7a253b0ccc959486e2bca901246202afeb
           tar tzf "$archive" >/dev/null
+          curl -fsSL --proxy "$proxy" --noproxy '' --max-time 110 \
+            https://codeload.github.com/actions/cache/legacy.tar.gz/9255dc7a253b0ccc959486e2bca901246202afeb | sha256sum
+      - name: Verify isolated object storage processes
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools=$(mktemp -d "$RUNNER_TEMP/fixture.XXXXXXXX")
+          cd "$tools"
+          install -m 0500 /opt/gha-fixtures/minio/usr/bin/{minio,mc} /opt/gha-fixtures/rustfs/usr/bin/rustfs .
+          sha256sum minio mc rustfs
+          mkdir data rust-data
+          export MINIO_ROOT_USER=token-center-test MINIO_ROOT_PASSWORD=token-center-test-secret
+          export RUSTFS_ACCESS_KEY=rustfs-test-fixture RUSTFS_SECRET_KEY=synthetic-test-only-secret-707
+          export RUSTFS_ADDRESS=127.0.0.1:19000 RUSTFS_CONSOLE_ENABLE=false RUSTFS_OBS_LOG_DIRECTORY=
+          ./minio server --address 127.0.0.1:9000 --console-address 127.0.0.1:9001 "$tools/data" > minio.log 2>&1 &
+          minio_pid=$!
+          ./rustfs "$tools/rust-data" > rustfs.log 2>&1 &
+          rustfs_pid=$!
+          trap 'kill "$rustfs_pid" "$minio_pid" || true' EXIT
+          curl -fsS --retry-connrefused --retry 6 --max-time 5 http://127.0.0.1:9000/minio/health/live
+          ./mc --config-dir "$tools/cfg" alias set test http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"
+          ./mc --config-dir "$tools/cfg" mb test/memeloop-token-center-test
+          curl -fsS --retry-connrefused --retry 6 --max-time 5 --aws-sigv4 'aws:amz:us-east-1:s3' \
+            --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" --request PUT http://127.0.0.1:19000/mtc-cucumber-recovery
       - name: Verify unprivileged signed SQL client installation
         if: ${{ !cancelled() }}
         timeout-minutes: 4
