@@ -15,8 +15,10 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
         .append_pair("options", &format!("-csearch_path={schema}"));
     let database = Database::connect_with_max(url.as_str(), 4).await.unwrap();
     database.migrate().await.unwrap();
+    sqlx::query("CREATE TABLE request_records_guard_fixture PARTITION OF request_records FOR VALUES FROM (0) TO (86400000)")
+        .execute(&database.pool).await.unwrap();
     database.history_start().await.unwrap();
-    for old in database
+    let old_definitions: Vec<_> = database
         .history_capture_definitions_with_projection_guards(true, false)
         .unwrap()
         .into_iter()
@@ -27,7 +29,8 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
                     "terminal_projection_outbox" | "request_records" | "response_archive_spools"
                 )
         })
-    {
+        .collect();
+    for old in &old_definitions {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $history${}$history$; COMMENT ON FUNCTION {}() IS '{}';",old.name,old.body,old.name,old.manifest))).execute(&database.pool).await.unwrap();
     }
     let clones = || async {
@@ -35,7 +38,33 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
             .fetch_all(&database.pool).await.unwrap()
     };
     let before_clones = clones().await;
-    assert!(!before_clones.is_empty());
+    assert!(before_clones.len() >= 2);
+    // Corrupt only the last manifest. Even the two earlier replacements
+    // must be rolled back; unknown catalogs are never overwritten.
+    let spool = old_definitions
+        .iter()
+        .find(|d| d.table == "response_archive_spools")
+        .unwrap();
+    sqlx::query("COMMENT ON FUNCTION history_response_archive_spools_update() IS 'unknown'")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    assert!(database.history_upgrade_terminal_capture().await.is_err());
+    let mut check = database.pool.begin().await.unwrap();
+    for old in &old_definitions {
+        assert_eq!(
+            old.matches(&mut check).await.unwrap(),
+            old.table != spool.table
+        );
+    }
+    check.rollback().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "COMMENT ON FUNCTION {}() IS '{}'",
+        spool.name, spool.manifest
+    )))
+    .execute(&database.pool)
+    .await
+    .unwrap();
     let oid: i64 = sqlx::query_scalar("SELECT oid::BIGINT FROM pg_trigger WHERE tgrelid='terminal_projection_outbox'::regclass AND tgname='history_terminal_projection_outbox_update'").fetch_one(&database.pool).await.unwrap();
     database.history_upgrade_terminal_capture().await.unwrap();
     database.history_upgrade_terminal_capture().await.unwrap();
@@ -44,6 +73,7 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
     assert_eq!(before_clones, clones().await);
     let id = Uuid::now_v7().to_string();
     sqlx::query("INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,input_tokens,output_tokens,cost_micros,request_object,reservation_id,currency) VALUES ($1,'tenant','key',1,'openai','fixture',1,1,1,'gap://fixture/request',$2,'USD')").bind(&id).bind(Uuid::now_v7().to_string()).execute(&database.pool).await.unwrap();
+    sqlx::query("INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,input_tokens,output_tokens,cost_micros,request_object,reservation_id,currency) VALUES ($1,'tenant','key',86400001,'openai','fixture',1,1,1,'gap://fixture/request',$2,'USD')").bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string()).execute(&database.pool).await.unwrap();
     sqlx::query("INSERT INTO terminal_projection_outbox (request_id,reservation_id,tenant_id,key_id,account_id,created_at,completed_at,model,protocol,status_code,error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,cached_input_tokens,cache_write_tokens,generation_units,billing_unit,service_tier,currency,cost_micros,usage_basis,session_id,response_object) VALUES ($1,$2,'tenant','key','account',1,2,'fixture','openai',200,'','','',1,1,1,0,0,0,'','default','USD',1,'provider_reported','session','gap://fixture/response')").bind(&id).bind(Uuid::now_v7().to_string()).execute(&database.pool).await.unwrap();
     let event = Uuid::now_v7().to_string();
     sqlx::query("INSERT INTO request_events (event_id,tenant_id,key_id,request_id,event_at,event_kind,protocol,model,input_tokens,output_tokens,cost_micros) VALUES ($1,'tenant','key',$2,1,'started','openai','fixture',0,0,0)")
@@ -70,14 +100,16 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
     .unwrap();
     assert_eq!(tasks, vec![Uuid::parse_str(&id).unwrap()]);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        sqlx::query(
-            "UPDATE request_records SET proxy_owner_token=$1,proxy_owner_expires_at=3 WHERE id=$2",
+        let updated = sqlx::query(
+            "UPDATE request_records SET proxy_owner_token=$1,proxy_owner_expires_at=3 WHERE tenant_id='tenant'",
         )
         .bind(owner.to_string())
-        .bind(&id)
         .execute(&database.pool)
         .await
         .unwrap();
+        assert_eq!(updated.rows_affected(),2);
+        sqlx::query("UPDATE request_records SET proxy_owner_expires_at=4 WHERE tenant_id='tenant'")
+            .execute(&database.pool).await.unwrap();
         sqlx::query(
             "UPDATE response_archive_spools SET expires_at=4,updated_at=3 WHERE request_id=$1",
         )
