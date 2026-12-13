@@ -4,16 +4,33 @@ on:
 permissions:
   contents: read
 jobs:
-  endpoints:
+  fixture:
     runs-on: k3s-staging-runner
-    timeout-minutes: 4
+    timeout-minutes: 12
+    env:
+      MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
+      MTC_FIXTURE_INSTALLER_REVISION: 1368aae3569989bf268af1c41e2a9c2291f8a36b
     steps:
-      - name: Measure official registry and signing endpoints through existing runner routes
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/local-debian-tools
+        with:
+          profile: browser-oidc
+      - name: Start and close the actual synthetic HTTPS identity provider
         run: |
           set -euo pipefail
           test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
-          for endpoint in https://ghcr.io/v2/ https://tuf-repo-cdn.sigstore.dev/timestamp.json https://rekor.sigstore.dev/api/v1/log; do
-            for attempt in 1 2; do
-              curl -sS --max-time 25 -o /dev/null -w "$endpoint $attempt http=%{http_code} connect=%{time_connect} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total}\n" "$endpoint" || echo "curl status=$?"
-            done
-          done
+          command -v openssl
+          command -v certutil
+          node --input-type=module <<'NODE'
+          import {startOidcHttpsFixture} from './web/e2e/support/oidc-https-fixture.mjs';
+          const fixture = await startOidcHttpsFixture({directory:process.env.RUNNER_TEMP,controlPort:41743});
+          await fixture.close();
+          NODE
+      - uses: ./.github/actions/prepare-signed-host
+      - uses: ./.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/mtc-soonest-reset
+          digest: sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d
+          workflow: publish-examples.yml
