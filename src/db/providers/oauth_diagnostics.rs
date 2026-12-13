@@ -181,6 +181,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn retired_driver_cannot_displace_a_registered_alias_from_the_refresh_page() {
+        let (database, _directory, account) = setup().await;
+        sqlx::query("UPDATE upstream_accounts SET driver = 'retired-historical' WHERE id = $1")
+            .bind(account.id.to_string())
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        let alias = database
+            .create_upstream_account(
+                CreateUpstreamAccountInput {
+                    tenant_external_id: "diagnostic-tenant".into(),
+                    name: "Registered alias".into(),
+                    driver: "openai-compatible".into(),
+                    config: json!({"base_url":"https://example.test"}),
+                    credential: credential(20),
+                    oauth_session_id: Some(Uuid::now_v7()),
+                    oauth_driver: Some("cursor".into()),
+                    oauth_refresh_url: Some("https://example.test/refresh".into()),
+                },
+                PEPPER,
+            )
+            .await
+            .unwrap();
+        let candidates = database
+            .list_managed_oauth_refresh_candidates(unix_millis(), 1)
+            .await
+            .unwrap();
+        assert_eq!(candidates, vec![(alias.id, alias.credential_generation)]);
+    }
+
     async fn claim(database: &Database, account: &UpstreamAccountView, key: &str) -> i64 {
         let ClaimUpstreamOAuthRefreshResult::Claimed(claimed) = database
             .claim_upstream_oauth_refresh(account.id, key, PEPPER)

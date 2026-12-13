@@ -156,7 +156,7 @@ fn row(id: String, item: &Value, now: i64) -> Result<QuotaWindow, &'static str> 
         .unwrap_or("")
         .trim()
         .to_ascii_uppercase();
-    // CPA's Kimi usages contract treats an omitted timeUnit as minutes.
+    // An omitted timeUnit denotes minutes.
     // An explicitly unknown unit is not evidence for any particular period.
     let multiplier = match unit.trim_start_matches("TIME_UNIT_") {
         "SECOND" | "SECONDS" => Some(1),
@@ -372,9 +372,8 @@ mod tests {
     }
 
     #[test]
-    fn cpa_usage_contract_preserves_weekly_and_minute_windows_without_guessing_dates() {
-        // CPA's usages schema, not a captured production body. Absolute dates
-        // deliberately have different countdowns: they do not define cadence.
+    fn usage_contract_preserves_weekly_and_minute_windows_without_guessing_dates() {
+        // Different countdowns deliberately exercise the same cadence.
         for (short_reset, weekly_reset) in [
             (1789428406870_i64, 1789655206870_i64),
             (1789432686257_i64, 1789465086257_i64),

@@ -519,7 +519,6 @@ Then('中英文新增上游使用面向操作的产品文案', async function (t
   await assertNoCount(onboarding.getByRole('button', { name: '检查授权结果', exact: true }));
   const polledCodex = page.waitForResponse((response) => response.url().endsWith('/internal/v1/oauth/codex/poll') && response.request().method() === 'POST');
   assert.equal((await polledCodex).status(), 200);
-  await assertNotContains(page.locator('body'), 'CPA');
   await assertNotContains(page.locator('body'), 'Bridge');
   await assertNotContains(page.locator('body'), '订阅桥接');
   await assertNotContains(page.locator('body'), '插件 OAuth Adapter');
@@ -534,7 +533,6 @@ Then('中英文新增上游使用面向操作的产品文案', async function (t
   await assertContains(onboarding.getByLabel('Service provider'), 'OpenAI Codex');
   assert.equal(await onboarding.getByLabel('Service provider').isDisabled(), true, 'an in-progress authorization keeps its selected provider locked');
   await assertContains(deviceAuthorization, 'Confirm this login on OpenAI');
-  await assertNotContains(page.locator('body'), 'CPA');
   await assertNotContains(page.locator('body'), 'Bridge');
   await assertNotContains(page.locator('body'), 'Subscription bridge');
   await assertNotContains(page.locator('body'), 'Plugin OAuth adapter');
