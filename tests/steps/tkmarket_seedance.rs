@@ -218,24 +218,27 @@ async fn submit(world: &mut TokenCenterWorld) {
     restart_test_worker(world);
 }
 
+async fn read_job(world: &TokenCenterWorld, job_id: Uuid) -> Value {
+    let response = world
+        .client
+        .get(format!(
+            "{}/self/v1/generations/{job_id}",
+            world.service_url
+        ))
+        .bearer_auth(&world.current_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.json().await.unwrap()
+}
+
 #[then(expr = "the tkmarket job retains {string} usage and one independent customer settlement")]
 async fn settled(world: &mut TokenCenterWorld, terminal: String) {
     let job_id = world.generation_job_id.unwrap();
     let mut value = Value::Null;
     for _ in 0..160 {
-        value = world
-            .client
-            .get(format!(
-                "{}/self/v1/generations/{job_id}",
-                world.service_url
-            ))
-            .bearer_auth(&world.current_key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        value = read_job(world, job_id).await;
         if matches!(value["status"].as_str(), Some("succeeded" | "failed"))
             || (matches!(terminal.as_str(), "unknown-ack" | "wrong-task")
                 && value["error_code"].is_string())
@@ -336,6 +339,16 @@ async fn settled(world: &mut TokenCenterWorld, terminal: String) {
         }
     }
     stop_test_worker(world).await;
+    if terminal == "unknown-ack" {
+        // The worker records unknown delivery before releasing its lease. The
+        // release updates updated_at, so compare replay to the quiescent row.
+        assert_eq!(value["error_code"], "shutdown_delivery_unknown");
+        let released = read_job(world, job_id).await;
+        assert!(released["updated_at"].as_i64().unwrap() >= value["updated_at"].as_i64().unwrap());
+        value["updated_at"] = released["updated_at"].clone();
+        assert_eq!(released, value);
+        value = released;
+    }
     // Exercise the database's terminal replay path with exactly the delivered
     // metadata, then reject a different usage count. Neither can debit twice.
     if success {
