@@ -220,7 +220,7 @@ jobs:
       - uses: ./.github/actions/local-debian-tools
         if: runner.environment == 'self-hosted'
         with:
-          profile: browser
+          profile: browser-oidc
       - name: Install the Chromium driver used by Cucumber.js steps
         timeout-minutes: 15
         run: |
