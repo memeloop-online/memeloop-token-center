@@ -1015,7 +1015,7 @@ async fn paid_capture_group_uses_one_owner_and_keeps_all_frames_on_unknown_ack()
         if expose_before_ack {
             {
                 let _ledger = source.owned_objects.lock().unwrap();
-                spill.freeze_group_attachment();
+                spill.preserve_group_layout();
             }
             // The original ordered RAM is readable while PUT is still gated.
             let mut replay = source.open_stream();
@@ -1028,6 +1028,8 @@ async fn paid_capture_group_uses_one_owner_and_keeps_all_frames_on_unknown_ack()
             spill.handoff(source.clone());
             put.release();
             persistence.drain_for_test().await;
+            assert_eq!(memory.snapshot().0, 0);
+            assert_eq!(source.object_segments_for_test().len(), 1);
         } else {
             put.release();
             let result = spill.completed().await;
@@ -1053,7 +1055,7 @@ async fn paid_capture_group_uses_one_owner_and_keeps_all_frames_on_unknown_ack()
                 1,
                 "one typed owner covers the complete ordered group"
             );
-            assert_eq!(ledger[0].1, !lose_ack && !expose_before_ack);
+            assert_eq!(ledger[0].1, !lose_ack);
         }
         let mut replay = source.open_stream();
         let mut actual = Vec::new();

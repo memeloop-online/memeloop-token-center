@@ -139,7 +139,24 @@ impl AsRef<[u8]> for AllocationView {
 #[derive(Clone)]
 enum Segment {
     Ram(Bytes),
-    Object(StagedArchiveObject),
+    Object(ObjectSegment),
+}
+
+#[derive(Clone)]
+struct ObjectSegment {
+    object: Arc<StagedArchiveObject>,
+    offset: u64,
+    length: u64,
+}
+
+impl From<StagedArchiveObject> for ObjectSegment {
+    fn from(object: StagedArchiveObject) -> Self {
+        Self {
+            offset: 0,
+            length: object.size_bytes,
+            object: Arc::new(object),
+        }
+    }
 }
 
 type OwnedCarrierObjects = Vec<(CarrierObjectOwner, bool)>;
@@ -250,7 +267,7 @@ impl BodyCarrier {
             workspace: self.workspace.clone(),
             archive: Some(archive),
             staging: self.staging,
-            segments: vec![Arc::new(Mutex::new(Segment::Object(staged.clone())))],
+            segments: vec![Arc::new(Mutex::new(Segment::Object(staged.clone().into())))],
             offload: Arc::new(tokio::sync::Mutex::new(())),
             sealed_reference: Some(staged),
             parent: None,
@@ -374,7 +391,9 @@ impl BodyCarrier {
             staging,
             length: reference.size_bytes,
             digest: reference.blake3_digest.clone(),
-            segments: vec![Arc::new(Mutex::new(Segment::Object(reference.clone())))],
+            segments: vec![Arc::new(Mutex::new(Segment::Object(
+                reference.clone().into(),
+            )))],
             offload: Arc::new(tokio::sync::Mutex::new(())),
             sealed_reference: Some(reference),
             parent: capture.parent,
@@ -719,13 +738,12 @@ impl BodyCarrier {
         if let Some(page) = page.take() {
             source.finish_capture_page(page, &mut capture_json).await;
         }
-        // No reader can see a partially attached group. Under the same ledger
-        // lock as ACK attachment, freeze any still-running group to cleanup-only.
-        // Its real PUT continues; EOF keeps the original RAM without joining I/O.
+        // A reader may start at EOF without waiting for PUT. A later ACK must
+        // preserve every slot's logical extent, even for a reader mid-group.
         if pending_spill.is_some() || !groups.writers.is_empty() {
             let _ledger = source.owned_objects.lock().unwrap();
             for spill in pending_spill.iter().chain(&groups.writers) {
-                spill.freeze_group_attachment();
+                spill.preserve_group_layout();
             }
         }
         source.segments.retain(
@@ -739,8 +757,12 @@ impl BodyCarrier {
         }
         source.sealed_reference = match source.segments.as_slice() {
             [segment] => match &*segment.lock().unwrap() {
-                Segment::Object(reference) => Some(reference.clone()),
-                Segment::Ram(_) => None,
+                Segment::Object(reference)
+                    if reference.offset == 0 && reference.length == reference.object.size_bytes =>
+                {
+                    Some((*reference.object).clone())
+                }
+                _ => None,
             },
             _ => None,
         };
@@ -964,7 +986,7 @@ impl BodyCarrier {
             owned_objects: Arc::downgrade(&self.owned_objects),
             bytes,
             following,
-            attach_allowed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            preserve_layout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             owner,
             locator,
             transport,
@@ -1199,8 +1221,10 @@ impl BodyCarrier {
         self.segments
             .iter()
             .filter_map(|segment| match &*segment.lock().unwrap() {
-                Segment::Object(reference) => Some(reference.clone()),
-                Segment::Ram(_) => None,
+                Segment::Object(reference) if reference.offset == 0 => {
+                    Some((*reference.object).clone())
+                }
+                _ => None,
             })
             .collect()
     }
@@ -1300,10 +1324,10 @@ impl BodyCarrier {
                                     move |(source, reference, offset)| {
                                         let workspace = workspace.clone();
                                         async move {
-                                            if offset == reference.size_bytes {
+                                            if offset == reference.length {
                                                 return Ok(None);
                                             }
-                                            let count = (reference.size_bytes - offset)
+                                            let count = (reference.length - offset)
                                                 .min(range_bytes as u64)
                                                 as usize;
                                             // Reserve application destination before receiving the SDK
@@ -1318,10 +1342,11 @@ impl BodyCarrier {
                                                 source.archive.as_ref().ok_or_else(|| {
                                                     AppError::storage("carrier_backend_missing")
                                                 })?;
+                                            let start = reference.offset + offset;
                                             let mut download = archive
                                                 .open_stream(
-                                                    &reference.object_locator,
-                                                    Some(offset..offset + count as u64),
+                                                    &reference.object.object_locator,
+                                                    Some(start..start + count as u64),
                                                 )
                                                 .await?
                                                 .stream;
@@ -1433,7 +1458,7 @@ impl BodyCarrier {
             let segment = segment.lock().unwrap().clone();
             let size = match &segment {
                 Segment::Ram(bytes) => bytes.len() as u64,
-                Segment::Object(reference) => reference.size_bytes,
+                Segment::Object(reference) => reference.length,
             };
             if offset >= position
                 && end <= position + size
@@ -1477,7 +1502,7 @@ impl BodyCarrier {
             let segment = segment.lock().unwrap().clone();
             let size = match &segment {
                 Segment::Ram(bytes) => bytes.len() as u64,
-                Segment::Object(reference) => reference.size_bytes,
+                Segment::Object(reference) => reference.length,
             };
             let next = position + size;
             if next > offset && position < end {
@@ -1495,7 +1520,10 @@ impl BodyCarrier {
                             .as_ref()
                             .ok_or_else(|| AppError::storage("carrier_backend_missing"))?;
                         let mut download = archive
-                            .open_stream(&reference.object_locator, Some(start..stop))
+                            .open_stream(
+                                &reference.object.object_locator,
+                                Some(reference.offset + start..reference.offset + stop),
+                            )
                             .await?
                             .stream;
                         let expected = written + (stop - start) as usize;
@@ -1706,6 +1734,132 @@ mod tests {
         }
         assert_eq!(actual, expected);
         assert_eq!(memory.snapshot().0, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_response_groups_replay_three_large_wire_bodies() {
+        use crate::api::proxy::persistence::Persistence;
+        const TOTAL: usize = 26_435_241;
+        const FRAME: usize = 417_792;
+        let persistence = Arc::new(Persistence::default());
+        let memory = persistence.stream_memory.reservation().shared_budget();
+        let archive = ArchiveStore::single_put_memory_transport_for_test();
+        let capture = |base: u8| {
+            let staging = archive
+                .new_response_staging_key(uuid::Uuid::now_v7(), None)
+                .unwrap();
+            let config = CarrierCapture::new(memory.clone(), Some(archive.clone()), staging)
+                .with_upload_workspace(persistence.clone())
+                .with_background_spill(persistence.clone())
+                .with_response_spill_groups();
+            let memory = memory.clone();
+            async move {
+                let frames = stream::unfold(0usize, move |offset| {
+                    let memory = memory.clone();
+                    async move {
+                        if offset == TOTAL {
+                            return None;
+                        }
+                        // Allow scheduled PUTs to make progress between network
+                        // bursts, without waiting for a credit or an ACK.
+                        if offset % (5 * FRAME) == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                        let len = FRAME.min(TOTAL - offset);
+                        let credit = memory.try_reserve_ingress_bytes(len + 256).unwrap();
+                        let frame = Bytes::from(vec![base + (offset / FRAME) as u8; len]);
+                        Some((Ok::<_, std::io::Error>((frame, Some(credit))), offset + len))
+                    }
+                });
+                BodyCarrier::capture_owned(frames, config).await.unwrap()
+            }
+        };
+        let (a, b, c) = tokio::join!(capture(0), capture(64), capture(128));
+        persistence.drain_for_test().await;
+        assert!(memory.snapshot().0 < 3 * 5 * (FRAME + 256));
+        for (base, source) in [(0u8, a), (64, b), (128, c)] {
+            let mut reader = source.open_stream();
+            let mut offset = 0;
+            let mut digest = blake3::Hasher::new();
+            while let Some(chunk) = reader.next().await {
+                let chunk = chunk.unwrap();
+                digest.update(&chunk);
+                assert!(
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .all(|(i, byte)| *byte == base + ((offset + i) / FRAME) as u8)
+                );
+                offset += chunk.len();
+            }
+            assert_eq!(offset, TOTAL);
+            assert_eq!(source.digest(), digest.finalize().to_hex().as_str());
+        }
+        assert_eq!(memory.snapshot().0, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_response_groups_release_late_ack_credit_during_replay() {
+        use crate::api::proxy::persistence::Persistence;
+        const FRAME: usize = 417_792;
+        let persistence = Arc::new(Persistence::default());
+        let memory = persistence.stream_memory.reservation().shared_budget();
+        let archive = ArchiveStore::single_put_memory_transport_for_test();
+        let mut readers = Vec::new();
+        // All input is ready. On this runtime none of the three spawned PUTs
+        // can run before we expose the sources and consume their first frames.
+        for stream_id in 0..3u8 {
+            let staging = archive
+                .new_response_staging_key(uuid::Uuid::now_v7(), None)
+                .unwrap();
+            let frames = (0..5u8).map(|tag| {
+                Ok::<_, std::io::Error>((
+                    Bytes::from(vec![stream_id * 5 + tag; FRAME]),
+                    Some(memory.try_reserve_ingress_bytes(FRAME + 256).unwrap()),
+                ))
+            });
+            let source = BodyCarrier::capture_owned(
+                stream::iter(frames),
+                CarrierCapture::new(memory.clone(), Some(archive.clone()), staging)
+                    .with_upload_workspace(persistence.clone())
+                    .with_background_spill(persistence.clone())
+                    .with_response_spill_groups(),
+            )
+            .await
+            .unwrap();
+            let mut reader = source.open_stream();
+            let first = reader.next().await.unwrap().unwrap();
+            assert_eq!(first.len(), FRAME);
+            readers.push((stream_id * 5, source, reader, first));
+        }
+        assert_eq!(memory.snapshot().0, 15 * (FRAME + 256));
+        persistence.drain_for_test().await;
+        assert_eq!(memory.snapshot().0, 3 * (FRAME + 256));
+        for (base, source, mut reader, first) in readers {
+            assert_eq!(source.object_segments_for_test().len(), 1);
+            assert!(first.iter().all(|byte| *byte == base));
+            drop(first);
+            let mut boundary = [0; 4];
+            source
+                .read_into((2 * FRAME - 2) as u64, &mut boundary)
+                .await
+                .unwrap();
+            assert_eq!(boundary, [base + 1, base + 1, base + 2, base + 2]);
+            let mut offset = FRAME;
+            while let Some(chunk) = reader.next().await {
+                let chunk = chunk.unwrap();
+                assert!(
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .all(|(i, byte)| *byte == base + ((offset + i) / FRAME) as u8)
+                );
+                offset += chunk.len();
+            }
+            assert_eq!(offset, 5 * FRAME);
+        }
+        assert_eq!(memory.snapshot().0, 0);
+        assert_eq!(memory.snapshot().2, 0);
     }
 
     #[tokio::test]
