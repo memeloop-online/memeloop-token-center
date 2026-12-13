@@ -1,5 +1,13 @@
 use super::*;
 
+// Both model discovery formats consume the same pinned native capabilities.
+pub(in crate::api) fn input_modalities(
+    driver: &str,
+    model: &str,
+) -> Option<&'static [&'static str]> {
+    catalog::profile(driver, model).map(|profile| profile.inputs)
+}
+
 // Both public SDKs use nested input_audio; Codex uses an inline audio_url.
 fn inline_part(part: &mut Value) -> Result<(), AppError> {
     let invalid =

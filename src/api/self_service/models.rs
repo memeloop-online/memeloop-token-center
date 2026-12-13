@@ -25,7 +25,7 @@ struct ModelCapabilities {
 
 impl ModelCapabilities {
     fn observe_openai_inputs(&mut self, driver: &str, upstream_model: &str) {
-        let inputs = catalog::profile(driver, upstream_model).map(|profile| profile.inputs);
+        let inputs = crate::api::proxy::codex_transport::input_modalities(driver, upstream_model);
         if inputs.is_none()
             || self
                 .openai_inputs
@@ -333,10 +333,13 @@ fn codex_model_availability(
         if source.protocol != "openai" {
             continue;
         }
+        let availability = models.entry(source.public_model.clone()).or_default();
         if providers.get(&source.driver).is_none() {
+            // Unknown drivers cannot vouch for another source's capabilities.
+            availability.third_party_source_seen = true;
+            availability.third_party_capabilities_invalid = true;
             continue;
         }
-        let availability = models.entry(source.public_model.clone()).or_default();
         let native = source.driver == crate::oauth::codex_device::PROVIDER_DRIVER;
         if native {
             // Every source must name the same upstream. A conflicting row
@@ -667,6 +670,7 @@ mod tests {
             [source(name, "gpt-6.2-astra", "openai-codex"), native()],
             [source(name, "gpt-6.2-sol", "kimi-oauth"), native()],
             [native(), source(name, "unverified", "http-json")],
+            [native(), source(name, "gpt-6.2-sol", "unavailable-driver")],
         ] {
             assert_eq!(
                 codex_models_response(&providers, &mixed, "0.177.0")["models"],
