@@ -508,6 +508,9 @@ impl Database {
         )>,
         AppError,
     > {
+        if published_manifest.is_some() && exact.expected_history_target.is_none() {
+            return Ok(None);
+        }
         if published_manifest.is_none() {
             self.recover_semantic_coverage_scoped(Some(exact)).await?;
         }
@@ -613,6 +616,11 @@ impl Database {
             {
                 return Ok(None);
             }
+            if let Some(file) = published_manifest {
+                self.body_archive()?
+                    .read_reviewed_manifest(&pin.binding.publication, &pin.binding.leaf, file)
+                    .await?;
+            }
             let mut tx = self.begin_write_transaction().await?;
             if !self.reviewed_session_ack_current(&mut tx, ack).await? {
                 return Ok(None);
@@ -623,6 +631,11 @@ impl Database {
                 marker,
                 target.try_get::<String, _>("state")? == "cleaned",
             )));
+        }
+        // An older verified marker has no per-publication session proof. It
+        // cannot be promoted into a detached handoff by a supplied file.
+        if hold.request_copy_v1.is_some() || (verified.is_some() && published_manifest.is_some()) {
+            return Ok(None);
         }
         if published_manifest.is_none() {
             self.recover_semantic_coverage_scoped(Some(exact)).await?;

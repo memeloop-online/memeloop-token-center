@@ -889,18 +889,15 @@ impl Database {
         };
         let hold: HistoricalStagingHold = serde_json::from_str(encoded)
             .map_err(|_| AppError::storage("historical_retirement_hold_invalid"))?;
-        if let Some(ack) = &hold.session_v1 {
-            if !self.reviewed_session_roots_readable(ack).await? {
-                return Ok(false);
+        match (hold.session_v1, hold.request_copy_v1) {
+            (Some(_), Some(_)) => return Ok(false),
+            (None, None) => return Ok(true),
+            (Some(ack), None) => {
+                if !self.reviewed_session_roots_readable(&ack).await? {
+                    return Ok(false);
+                }
             }
-            return Ok(
-                matches!(self.prove_archive_staging_unreferenced(proof.lease.clone()).await?,
-                crate::archive_staging::ArchiveStagingReferenceProof::Unreferenced(current)
-                    if current.historical_marker == proof.historical_marker),
-            );
-        }
-        match hold.request_copy_v1 {
-            Some(ack) => {
+            (None, Some(ack)) => {
                 let Some(reader) = crate::request_history::ClickHouse::reader_from_env(
                     self.http_clients
                         .handle(crate::http_settings::HttpPurpose::General),
@@ -914,17 +911,15 @@ impl Database {
                 {
                     return Ok(false);
                 }
-                // The persisted hold is cleanup_pending, never writing or
-                // bindable. Re-fence the cleanup lease and all DB authorities
-                // after remote reads, immediately before the idempotent delete.
-                Ok(
-                    matches!(self.prove_archive_staging_unreferenced(proof.lease.clone()).await?,
-                    crate::archive_staging::ArchiveStagingReferenceProof::Unreferenced(current)
-                        if current.historical_marker == proof.historical_marker),
-                )
             }
-            None => Ok(true),
         }
+        // The persisted hold is cleanup_pending, never writing or bindable.
+        // Re-fence the lease and all DB authorities after remote reads.
+        Ok(
+            matches!(self.prove_archive_staging_unreferenced(proof.lease.clone()).await?,
+            crate::archive_staging::ArchiveStagingReferenceProof::Unreferenced(current)
+                if current.historical_marker == proof.historical_marker),
+        )
     }
 
     pub(super) async fn request_copy_ack_current(

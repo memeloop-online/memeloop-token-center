@@ -3960,6 +3960,8 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             ).await.unwrap();
             let handoff = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(handoff.path(), &manifest).unwrap();
+            assert!(!crate::worker::deliver_exact_secondary_session_history(db, &exact, Some(handoff.path())).await.unwrap());
+            exact.expected_history_target = Some(clickhouse.target_identity().await.unwrap());
             assert_eq!(
                 db.reviewed_session_body_history_sources(&exact, Some(handoff.path())).await.unwrap().unwrap(),
                 (binding, sources.clone()),
@@ -3976,6 +3978,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             assert!(db.reviewed_session_body_history_sources(&exact, Some(handoff.path())).await.unwrap().is_none());
             sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2")
                 .bind(pending.to_string()).bind(request.to_string()).execute(&db.pool).await.unwrap();
+            exact.expected_history_target = None;
             let identity = crate::request_history::HistoryIdentity {
                 source: "native".into(), tenant_id: tenant, request_id: request,
                 key_id: exact.key_id, created_at,
@@ -4075,6 +4078,16 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             assert!(db.historical_staging_retirement_held(lease.key).await.unwrap(),
                 "ordinary recovery cannot authorize a Shadow deletion");
             }
+            let reaper = if handoff_mode {
+                // The cleanup worker can read the original manifest and staging
+                // object, but its read store cannot fetch either remote CAS.
+                let local = crate::archive::ArchiveStore::memory_for_test();
+                assert_eq!(local.put_tenant_content(tenant, manifest.clone()).await.unwrap(), publication.manifest);
+                assert!(local.verify_tenant_content(tenant, &sources[0]).await.is_err());
+                assert!(local.verify_tenant_content(tenant, &sources[1]).await.is_err());
+                ArchiveReaper::new(db.clone().with_archive(local), archive.clone(),
+                    ArchiveStagingLeaseOwner::new("isolated-staging-reaper").unwrap())
+            } else { reaper };
             let history_head: (i64, Option<i64>, Option<String>) = sqlx::query_as(
                 "SELECT head_revision, acknowledged_revision, acknowledged_hash FROM request_history_identities WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3",
             ).bind(request.to_string()).bind(tenant.to_string()).bind(fixture.key.key_id.to_string())
@@ -4083,6 +4096,12 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             assert!(history_head.2.is_some(), "current native acknowledgement must carry its immutable digest");
             assert_eq!(reaper.reap_reviewed_staging(&exact, carrier.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::Protected);
             assert_eq!(reaper.reap_reviewed_staging(&exact, lease.key.attempt_id).await.unwrap(), ReviewedStagingCleanup::FirstEmpty);
+            if !handoff_mode {
+                exact.expected_history_target = Some(reader.target_identity().await.unwrap());
+                assert!(!reaper.prepare_reviewed_staging(&exact, lease.key.attempt_id, handoff.path()).await.unwrap(),
+                    "a legacy verified marker is not a detached session receipt");
+                exact.expected_history_target = None;
+            }
             assert!(!db.historical_staging_retirement_held(lease.key).await.unwrap());
             db.recover_semantic_raw_retirement().await.unwrap();
             assert_eq!(
