@@ -23,9 +23,27 @@ concurrency:
 jobs:
   build:
     name: Build documentation site
-    runs-on: ubuntu-latest
+    # Keep untrusted builds and the separate Pages deployment on hosted runners.
+    runs-on: >-
+      ${{ github.repository == 'memeloop-online/memeloop-token-center' &&
+          github.triggering_actor == github.actor &&
+          ((github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
+           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User')) &&
+          'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
+      - name: Verify isolated workspace before checkout
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
+          shopt -s nullglob dotglob
+          entries=("$GITHUB_WORKSPACE"/*)
+          test "${#entries[@]}" -eq 0
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
