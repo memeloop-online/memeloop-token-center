@@ -26,7 +26,7 @@ without access to provider credentials.
 - **WebAssembly plugins** — extend routing policies, provider integrations,
   and the management console.
 
-![Usage analysis in dark mode showing cache rate, throughput, and response latency](docs/screenshots/usage-en.png)
+![Client credentials in dark mode showing search filters, access status, and available credit](docs/screenshots/credentials-en.png)
 
 ## Quick start
 

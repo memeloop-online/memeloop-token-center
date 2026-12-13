@@ -17,7 +17,7 @@ Memeloop Token Center（MTC）是面向团队的开源 AI 网关。应用和编�
 - **租户边界：** 按租户组织凭据、账号、路由与用量。
 - **Wasm 扩展：** 通过版本化插件添加路由策略、OAuth 适配、协议支持与管理视图。
 
-![暗色主题下的用量分析，展示缓存率、请求吞吐和响应延迟](docs/screenshots/usage-zh-CN.png)
+![暗色主题下的客户端凭据列表，展示筛选条件、凭据状态和可用额度](docs/screenshots/credentials-zh-CN.png)
 
 ## 快速上手
 
