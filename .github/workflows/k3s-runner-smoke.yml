@@ -16,3 +16,10 @@ jobs:
           test -f .github/workflows/k3s-runner-smoke.yml
           test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
           test "${RUNNER_OS}" = Linux
+      - name: Check vendored release hashes over the configured proxy
+        env:
+          NODE_USE_ENV_PROXY: ${{ runner.environment == 'self-hosted' && '1' || '0' }}
+        run: |
+          test -n "${HTTPS_PROXY:-${https_proxy:-}}"
+          npm ci --ignore-scripts --no-audit
+          node --test tests/ops/rust-decimal-vendor-contract.test.ts tests/ops/wreq-util-vendor-contract.test.ts tests/ops/sqlx-sqlite-vendor-contract.test.ts
