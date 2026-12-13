@@ -37,7 +37,6 @@ jobs:
     steps:
       - name: Verify isolated workspace before checkout
         if: runner.environment == 'self-hosted'
-        shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
