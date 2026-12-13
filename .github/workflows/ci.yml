@@ -1490,7 +1490,7 @@ jobs:
             exit 1
           fi
           test "$(git rev-parse "refs/tags/$VERSION_TAG^{commit}")" = "$GITHUB_SHA"
-          bash scripts/ci/resolve-rollback-images.sh "$RUNNER_TEMP/github-release-assets" "$VERSION_TAG" "$GITHUB_SHA"
+          node scripts/ci/resolve-rollback-images.ts "$RUNNER_TEMP/github-release-assets" "$VERSION_TAG" "$GITHUB_SHA"
           node scripts/ci/github-release-notes.ts "$VERSION_TAG" "$GITHUB_SHA" "$RUNNER_TEMP/github-release-assets"
           mapfile -d '' assets < <(find "$RUNNER_TEMP/github-release-assets" -maxdepth 1 -type f ! -name RELEASE.md -print0 | sort -z)
           gh release create "$VERSION_TAG" "${assets[@]}" \

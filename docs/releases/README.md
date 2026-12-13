@@ -15,7 +15,7 @@ revision=$(git rev-parse "refs/tags/$tag^{commit}")
 assets=$(mktemp -d)
 gh release download "$tag" --dir "$assets" --pattern SHA256SUMS \
   --pattern release-identity.json --pattern ghcr-release-manifest.json
-bash scripts/ci/resolve-rollback-images.sh "$assets" "$tag" "$revision"
+node scripts/ci/resolve-rollback-images.ts "$assets" "$tag" "$revision"
 ```
 
 核对批准的仓库和发布签名。旧版缺少附件时，使用留存的已验签部署记录；无法确认摘要时暂停回退。不要用当前标签解析结果或重建镜像代替原始摘要。
