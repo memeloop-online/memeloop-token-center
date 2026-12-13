@@ -3611,7 +3611,7 @@ async fn unsupported_codex_protocol_and_chat_shapes_fail_before_side_effects() {
                     "content": [{"text": "missing part type"}]
                 }]
             }),
-            Some("requires a type"),
+            Some("invalid_request"),
         ),
         (
             "/v1/chat/completions",
