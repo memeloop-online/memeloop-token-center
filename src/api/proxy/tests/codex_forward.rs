@@ -22,7 +22,7 @@ async fn missing_forward_snapshot_does_not_send_or_fall_back_to_native() {
         .expect(1)
         .mount(&upstream)
         .await;
-    let body = json!({"model":fixture.model,"input":[{"role":"user","content":"hello"}]});
+    let body = json!({"model":fixture.model,"temperature":0.5,"top_p":1,"metadata":{"probe":true},"input":[{"role":"user","content":"hello"}]});
     let denied = send_codex_route(&fixture, &upstream, "/v1/responses", body.clone()).await;
     assert!(denied.status().is_server_error());
     drop(denied);
@@ -33,7 +33,34 @@ async fn missing_forward_snapshot_does_not_send_or_fall_back_to_native() {
     let bytes = to_bytes(accepted.into_body(), 64 * 1024).await.unwrap();
     assert!(String::from_utf8_lossy(&bytes).contains("bound"));
     assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let requests = upstream.received_requests().await.unwrap();
+    let wire: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    for field in ["temperature", "top_p", "metadata"] {
+        assert!(wire.get(field).is_none());
+    }
+    assert_eq!(wire["input"][0]["content"], "hello");
     upstream.verify().await;
+}
+
+/// The read-only publication job supplies the installer's untouched directory
+/// after Cosign verification. Never synthesize a receipt for that job.
+pub(super) fn installed(id: &str) -> (std::path::PathBuf, String) {
+    let root =
+        std::path::PathBuf::from(std::env::var_os("MTC_VERIFIED_PROVIDER_ROOT").unwrap()).join(id);
+    let read = |name: &str| {
+        serde_json::from_slice::<Value>(&std::fs::read(root.join(name)).unwrap()).unwrap()
+    };
+    let receipt = read(".mtc-oci-install.json");
+    let manifest = read("plugin.json");
+    assert_eq!(manifest["id"], id);
+    assert_eq!(manifest["version"], "1.2.0");
+    assert_eq!(receipt["signature_policy"], "cosign-keyless");
+    assert_eq!(
+        receipt["source"],
+        format!("ghcr.io/memeloop-online/mtc-{id}")
+    );
+    let digest = receipt["digest"].as_str().unwrap().to_owned();
+    (root, digest)
 }
 
 pub(super) async fn bind(
@@ -47,10 +74,13 @@ pub(super) async fn bind(
     let root = fixture._directory.path().join(id);
     std::fs::create_dir(&root).unwrap();
     let mut manifest = json!({
-        "id":id,"version":"1.1.0","wit_version":"0.2.0","wasm":null,
+        "id":id,"version":"1.2.0","wit_version":"0.2.0","wasm":null,
         "contributions":{"provider_forward":{
             "provider_id":"openai-codex","api_version":"provider-forward-v1",
-            "method":"post","decision":"forward","path":"host","headers":{}
+            "method":"post","decision":"forward","path":"host","headers":{},
+            "request_rules":{"operation":"omit_response_options","fields":["temperature","top_p"]},
+            "websocket":{"protocol":"responses-v2","beta":"responses_websockets=2026-02-07",
+                "continuation_missing_code":"previous_response_not_found"}
         }}
     });
     let path = root.join("plugin.json");
@@ -69,6 +99,11 @@ pub(super) async fn bind(
         .unwrap(),
     )
     .unwrap();
+    let (root, digest) = if std::env::var_os("MTC_VERIFIED_PROVIDER_ROOT").is_some() {
+        installed(id)
+    } else {
+        (root, digest)
+    };
     let state = &fixture.state;
     let runtime = PluginRuntime::load(root.to_str(), state.db.clone()).unwrap();
     let manifest = runtime.manifests().pop().unwrap();
