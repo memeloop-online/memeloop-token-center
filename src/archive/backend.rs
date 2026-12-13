@@ -3,10 +3,11 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use object_store::{
     ClientOptions, ObjectStore, RetryConfig,
     aws::{AmazonS3Builder, S3CopyIfNotExists},
-    memory::InMemory,
 };
 
-use super::{ArchiveStore, ReadinessCache, path::archive_path};
+use super::{
+    ArchiveStore, ReadinessCache, memory_transport::SinglePutMemoryTransport, path::archive_path,
+};
 use crate::{
     config::{ArchiveBackend, Config},
     error::AppError,
@@ -91,8 +92,7 @@ impl ArchiveStore {
     #[cfg(test)]
     pub(crate) fn single_put_memory_transport_for_test() -> Self {
         let mut archive = super::tests::memory_store();
-        archive.inner =
-            Arc::new(super::single_put_test_transport::SinglePutMemoryTransport::default());
+        archive.inner = Arc::new(SinglePutMemoryTransport::default());
         archive
     }
 
@@ -100,7 +100,7 @@ impl ArchiveStore {
     pub(crate) fn bound_object_memory_for_test() -> Self {
         let mut archive = super::tests::memory_store();
         archive.bound_objects = Some(super::routing::BoundObjectBackend {
-            store: Arc::new(InMemory::new()),
+            store: Arc::new(SinglePutMemoryTransport::default()),
             identity: "a".repeat(64),
         });
         archive.set_write_defaults_for_test(Some(true), None);
@@ -136,7 +136,7 @@ impl ArchiveStore {
             .validate()
             .map_err(|_| AppError::BadRequest("invalid S3 timeout configuration".into()))?;
         let inner: Arc<dyn ObjectStore> = match config.archive_backend {
-            ArchiveBackend::Memory => Arc::new(InMemory::new()),
+            ArchiveBackend::Memory => Arc::new(SinglePutMemoryTransport::default()),
             ArchiveBackend::Filesystem => {
                 let root = config
                     .archive_path
