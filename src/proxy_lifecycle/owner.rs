@@ -1,6 +1,120 @@
 use super::*;
-use crate::db::{ProxyRequestOwner, REQUEST_OWNER_HEARTBEAT_MILLIS, REQUEST_OWNER_LEASE_MILLIS};
+use crate::db::{
+    ProxyRequestOwner, REQUEST_OWNER_HEARTBEAT_MILLIS, REQUEST_OWNER_LEASE_MILLIS, RenewalStatus,
+};
+use std::{collections::HashMap, sync::Mutex};
 use tokio::sync::watch;
+use tokio::time::Instant;
+
+const INTERVAL: Duration = Duration::from_millis(REQUEST_OWNER_HEARTBEAT_MILLIS as u64);
+const LIFETIME: Duration = Duration::from_millis(REQUEST_OWNER_LEASE_MILLIS as u64);
+
+struct Registration {
+    identity: ProxyRequestOwner,
+    result: watch::Sender<(Instant, RenewalStatus)>,
+}
+
+#[derive(Default)]
+pub(super) struct OwnerRenewals {
+    active: Mutex<HashMap<Uuid, Registration>>,
+}
+
+struct Subscription {
+    token: Uuid,
+    batch: Arc<OwnerRenewals>,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.batch.active.lock().unwrap().remove(&self.token);
+    }
+}
+
+impl OwnerRenewals {
+    pub(super) fn start(database: Database) -> Arc<Self> {
+        let batch = Arc::new(Self::default());
+        let weak = Arc::downgrade(&batch);
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval_at(Instant::now() + INTERVAL, INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                let Some(batch) = weak.upgrade() else { break };
+                batch.heartbeat(&database).await;
+            }
+        });
+        batch
+    }
+
+    async fn heartbeat(&self, database: &Database) {
+        let owners: Vec<_> = self
+            .active
+            .lock()
+            .unwrap()
+            .values()
+            .map(|entry| entry.identity.clone())
+            .collect();
+        if owners.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        let Ok(Ok(statuses)) =
+            tokio::time::timeout(INTERVAL, database.renew_proxy_owner_batch(&owners)).await
+        else {
+            tracing::warn!(
+                owners = owners.len(),
+                "proxy owner heartbeat batch unconfirmed"
+            );
+            return;
+        };
+        let active = self.active.lock().unwrap();
+        for (token, status) in statuses {
+            if let Some(entry) = active.get(&token) {
+                entry.result.send_replace((started, status));
+            }
+        }
+    }
+
+    pub(super) fn track(
+        self: &Arc<Self>,
+        identity: ProxyRequestOwner,
+        started: Instant,
+        lost: watch::Sender<bool>,
+    ) -> RequestOwnerLease {
+        let subscription = Subscription {
+            token: identity.token,
+            batch: self.clone(),
+        };
+        let (result, mut updates) = watch::channel((started, RenewalStatus::Active));
+        self.active
+            .lock()
+            .unwrap()
+            .insert(identity.token, Registration { identity, result });
+        // The local expiry remains per request, even if the batch is blocked,
+        // fails, or skips a locked row. No unconfirmed attempt buys time.
+        let task = tokio::spawn(async move {
+            let _subscription = subscription;
+            let mut deadline = started + LIFETIME;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    changed = updates.changed() => {
+                        if changed.is_err() { break; }
+                        let (confirmed, status) = *updates.borrow_and_update();
+                        match status {
+                            RenewalStatus::Active => deadline = confirmed + LIFETIME,
+                            RenewalStatus::Finished => return,
+                            RenewalStatus::Lost => break,
+                        }
+                    }
+                }
+            }
+            lost.send_replace(true);
+        });
+        RequestOwnerLease { task }
+    }
+}
 
 pub(super) struct RequestOwnerLease {
     task: tokio::task::JoinHandle<()>,
@@ -35,12 +149,6 @@ impl Drop for RequestOwnerLease {
     }
 }
 
-enum RenewalStatus {
-    Active,
-    Finished,
-    Lost,
-}
-
 async fn renew_owner_until_lost<F, Renewal>(
     started: tokio::time::Instant,
     lost: watch::Sender<bool>,
@@ -49,18 +157,16 @@ async fn renew_owner_until_lost<F, Renewal>(
     F: FnMut() -> Renewal,
     Renewal: std::future::Future<Output = Result<RenewalStatus, AppError>>,
 {
-    let lifetime = Duration::from_millis(REQUEST_OWNER_LEASE_MILLIS as u64);
-    let interval = Duration::from_millis(REQUEST_OWNER_HEARTBEAT_MILLIS as u64);
     let mut confirmed = started;
     loop {
-        let deadline = confirmed + lifetime;
+        let deadline = confirmed + LIFETIME;
         tokio::select! {
             biased;
             _ = tokio::time::sleep_until(deadline) => break,
-            _ = tokio::time::sleep(interval) => {}
+            _ = tokio::time::sleep(INTERVAL) => {}
         }
         let renewal_started = tokio::time::Instant::now();
-        match tokio::time::timeout_at(deadline.min(renewal_started + interval), renew()).await {
+        match tokio::time::timeout_at(deadline.min(renewal_started + INTERVAL), renew()).await {
             Ok(Ok(RenewalStatus::Active)) => confirmed = renewal_started,
             Ok(Ok(RenewalStatus::Finished)) => return,
             Ok(Ok(RenewalStatus::Lost)) => break,
@@ -74,6 +180,51 @@ async fn renew_owner_until_lost<F, Renewal>(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_expiry_is_per_owner_and_skipped_rows_do_not_gain_time() {
+        let batch = Arc::new(OwnerRenewals::default());
+        let started = Instant::now();
+        let mut leases = Vec::new();
+        for _ in 0..1024 {
+            let identity = ProxyRequestOwner {
+                request_id: Uuid::now_v7(),
+                tenant_id: Uuid::now_v7(),
+                key_id: Uuid::now_v7(),
+                reservation_id: Uuid::now_v7(),
+                token: Uuid::now_v7(),
+            };
+            let (lost, receiver) = watch::channel(false);
+            leases.push((
+                identity.token,
+                batch.track(identity, started, lost),
+                receiver,
+            ));
+        }
+        tokio::task::yield_now().await;
+        tokio::time::advance(INTERVAL).await;
+        let skipped = leases[0].0;
+        for (&token, entry) in batch.active.lock().unwrap().iter() {
+            if token != skipped {
+                entry
+                    .result
+                    .send_replace((Instant::now(), RenewalStatus::Active));
+            }
+        }
+        // A single yield does not guarantee every watchdog was scheduled.
+        for _ in &leases {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(LIFETIME - INTERVAL).await;
+        leases[0].2.changed().await.unwrap();
+        assert!(*leases[0].2.borrow_and_update());
+        assert!(leases[1..].iter().all(|(_, _, lost)| !*lost.borrow()));
+        for (_, lease, mut lost) in leases {
+            drop(lease);
+            assert!(lost.changed().await.is_err());
+        }
+        assert!(batch.active.lock().unwrap().is_empty());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn live_owner_renews_beyond_thirty_minutes_without_a_total_deadline() {

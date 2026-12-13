@@ -211,6 +211,100 @@ fn terminal<'a>(
 }
 
 #[tokio::test]
+async fn postgres_owner_batch_skips_terminal_locks_and_preserves_fences() {
+    let Some(fixture) = Fixture::postgres().await else {
+        return;
+    };
+    let (available, reservation) = fixture.request().await;
+    let (locked, _) = fixture.request().await;
+    let (expired, _) = fixture.request().await;
+    fixture.expire(&expired).await;
+    let impostor = ProxyRequestOwner {
+        token: Uuid::now_v7(),
+        ..available.clone()
+    };
+    let owners = [
+        available.clone(),
+        locked.clone(),
+        expired.clone(),
+        impostor.clone(),
+    ];
+    let db = &fixture.database;
+    assert!(
+        db.begin_response_archive_spool(crate::db::ArchiveSpoolIdentity {
+            request_id: available.request_id,
+            tenant_id: available.tenant_id,
+            reservation_id: available.reservation_id,
+        })
+        .await
+        .unwrap()
+    );
+    sqlx::query("UPDATE response_archive_spools SET expires_at=$1 WHERE request_id=$2")
+        .bind(unix_millis() + REQUEST_OWNER_LEASE_MILLIS)
+        .bind(available.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut gate = db.begin_write_transaction().await.unwrap();
+    sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+        .bind(locked.request_id.to_string())
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let heartbeat = db.independent_persistence_pool_for("early-terminals");
+    // No serving connection can be acquired until this test releases them.
+    let mut held = Vec::new();
+    for _ in 1..db.pool.options().get_max_connections() {
+        held.push(db.pool.acquire().await.unwrap());
+    }
+    let outcomes = tokio::time::timeout(
+        Duration::from_secs(5),
+        heartbeat.renew_proxy_owner_batch(&owners),
+    )
+    .await
+    .expect("an unrelated owner must not wait for a terminal row or the serve pool")
+    .unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes.contains(&(available.token, RenewalStatus::Active)));
+    assert!(outcomes.contains(&(expired.token, RenewalStatus::Lost)));
+    assert!(outcomes.contains(&(impostor.token, RenewalStatus::Lost)));
+    drop(held);
+    gate.rollback().await.unwrap();
+    let expires: i64 =
+        sqlx::query_scalar("SELECT expires_at FROM response_archive_spools WHERE request_id=$1")
+            .bind(available.request_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(expires > unix_millis() + REQUEST_OWNER_LEASE_MILLIS);
+    assert!(
+        heartbeat
+            .renew_proxy_owner_batch(&owners)
+            .await
+            .unwrap()
+            .contains(&(locked.token, RenewalStatus::Active))
+    );
+    assert!(
+        db.claim_pending_proxy_settlement(&expired, 10, 20, None)
+            .await
+            .is_err()
+    );
+    db.finish_proxy_request(terminal(&available, &reservation, false))
+        .await
+        .unwrap();
+    assert!(
+        heartbeat
+            .renew_proxy_owner_batch(&owners)
+            .await
+            .unwrap()
+            .contains(&(available.token, RenewalStatus::Finished))
+    );
+    fixture.assert_once(&available, 200, 12).await;
+    heartbeat.pool.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn postgres_live_owner_survives_thirty_minutes_and_dead_owner_is_reaped_once() {
     let Some(fixture) = Fixture::postgres().await else {
         return;
