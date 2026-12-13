@@ -340,8 +340,10 @@ pub(crate) async fn prepare(
 ) -> Result<(), AppError> {
     state.group_routing = None;
     let now = tokio::time::Instant::now();
-    let timeout =
-        Duration::from_millis(state.config.group_routing_preparation_timeout_millis.into());
+    let timeout = Duration::from_millis(state.runtime_settings.resolve(
+        "group_routing_preparation_timeout_millis",
+        state.config.group_routing_preparation_timeout_millis.into(),
+    ));
     let stage_deadline = deadline.min(now + timeout);
     if stage_deadline <= now {
         return Ok(());

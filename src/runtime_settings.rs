@@ -20,6 +20,21 @@ pub(crate) struct Document {
 pub struct RuntimeSettings(RwLock<Document>);
 
 impl RuntimeSettings {
+    pub(crate) fn oidc_timing(
+        &self,
+        defaults: crate::config::OperatorOidcTiming,
+    ) -> crate::config::OperatorOidcTiming {
+        // Resolve a grant from one revision even if the refresh task publishes concurrently.
+        let document = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let seconds =
+            |key: &str, fallback: i64| document.settings.get(key).map_or(fallback, |v| *v as i64);
+        crate::config::OperatorOidcTiming {
+            session: seconds("operator_oidc_session_seconds", defaults.session),
+            membership: seconds("operator_oidc_membership_seconds", defaults.membership),
+            flow: seconds("operator_oidc_flow_seconds", defaults.flow),
+        }
+    }
+
     pub async fn load(db: &Database) -> Result<Arc<Self>, AppError> {
         Self::initialize(db, true).await
     }

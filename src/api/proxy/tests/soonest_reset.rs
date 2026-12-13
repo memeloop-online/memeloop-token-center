@@ -250,6 +250,22 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
         let mut state = fixture.state.clone();
         std::sync::Arc::make_mut(&mut state.config).group_routing_preparation_timeout_millis =
             timeout_ms;
+        if timeout_ms == 1500 || timeout_ms == 0 {
+            std::sync::Arc::make_mut(&mut state.config).group_routing_preparation_timeout_millis =
+                default_timeout;
+            state.runtime_settings =
+                std::sync::Arc::new(crate::runtime_settings::RuntimeSettings::default());
+            state
+                .runtime_settings
+                .publish(crate::runtime_settings::Document {
+                    revision: 1,
+                    settings: [(
+                        "group_routing_preparation_timeout_millis".into(),
+                        u64::from(timeout_ms),
+                    )]
+                    .into(),
+                });
+        }
         let delay = Duration::from_millis(delay_ms);
         let budget = Duration::from_millis(request_ms.min(u64::from(timeout_ms)));
         let request = Uuid::now_v7();

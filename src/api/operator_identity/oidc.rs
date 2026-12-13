@@ -247,6 +247,7 @@ pub(in crate::api) async fn login(
     Query(query): Query<LoginQuery>,
 ) -> Result<Response, AppError> {
     let config = OidcConfig::configured().ok_or(AppError::NotFound)?;
+    let timing = state.runtime_settings.oidc_timing(config.timing);
     start_cleanup(state.db.clone());
     let http = client()?;
     let d = discover(&config, &http).await?;
@@ -262,7 +263,7 @@ pub(in crate::api) async fn login(
         .save_operator_session(
             &format!("flow:{}", digest(&binding)),
             &serde_json::to_string(&flow).map_err(|_| AppError::internal("oidc_serialization"))?,
-            crate::db::unix_millis() / 1000 + config.timing.flow,
+            crate::db::unix_millis() / 1000 + timing.flow,
         )
         .await?;
     let mut url = url::Url::parse(&d.authorization_endpoint).map_err(|_| AppError::Unauthorized)?;
@@ -277,13 +278,7 @@ pub(in crate::api) async fn login(
         ("code_challenge_method", "S256"),
     ]);
     let mut response = Redirect::to(url.as_str()).into_response();
-    set_cookie(
-        &mut response,
-        FLOW_COOKIE,
-        &binding,
-        config.timing.flow,
-        "Lax",
-    )?;
+    set_cookie(&mut response, FLOW_COOKIE, &binding, timing.flow, "Lax")?;
     Ok(response)
 }
 #[derive(Deserialize)]
@@ -454,7 +449,7 @@ pub(in crate::api) async fn callback(
         &session,
         &mut response,
         claims.exp,
-        config.timing,
+        state.runtime_settings.oidc_timing(config.timing),
     )
     .await?;
     set_cookie(&mut response, FLOW_COOKIE, "", 0, "Lax")?;
@@ -698,6 +693,26 @@ mod tests {
         })
         .unwrap();
         assert_eq!(custom.flow, 45);
+        let overrides = crate::runtime_settings::RuntimeSettings::default();
+        overrides.publish(crate::runtime_settings::Document {
+            revision: 1,
+            settings: [
+                ("operator_oidc_session_seconds".into(), 4321),
+                ("operator_oidc_membership_seconds".into(), 151),
+                ("operator_oidc_flow_seconds".into(), 61),
+            ]
+            .into(),
+        });
+        let resolved = overrides.oidc_timing(custom);
+        assert_eq!(
+            (resolved.session, resolved.membership, resolved.flow),
+            (4321, 151, 61)
+        );
+        overrides.publish(crate::runtime_settings::Document {
+            revision: 2,
+            ..Default::default()
+        });
+        assert_eq!(overrides.oidc_timing(custom).flow, 45);
         assert!(OperatorOidcTiming::load(|_, _| Ok(0)).is_err());
         assert_eq!(session_seconds(custom, &session, 100, 160).unwrap(), 7200);
         for (settings, expected) in [(timing, 8_035_200), (custom, 7200)] {
