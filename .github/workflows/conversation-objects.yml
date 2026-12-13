@@ -103,6 +103,7 @@ jobs:
           cargo test --locked --lib real_s3_small_spill_lost_ack_retains_source_and_routes_both_backends -- --ignored
       - run: cargo test --locked --lib gateway_body
       - run: cargo test --locked --lib api::proxy::tests::disabled_body_backup_preserves_buffered_and_streaming_usage_without_archive_work -- --exact
+      - run: cargo test --locked --lib api::proxy::tests::memory_admission::source_backed_conversation_releases_all_raw_request_permits -- --exact
       - run: cargo test --locked --lib json_source
       - run: cargo test --locked --lib api::proxy::routing::compact_file
       - run: cargo test --locked --lib api::proxy::routing::http::tests::compact

@@ -138,6 +138,26 @@ async fn source_backed_conversation_releases_all_raw_request_permits() {
     );
     assert_eq!(transition_budget.snapshot().2, 0);
 
+    // Same stream and budget, but with no terminal body projection. Session
+    // affinity still uses the hints and the response pays for its own bytes.
+    let mut routing = transition_conversation;
+    routing.hints.session_id = Some("routing-only".into());
+    routing.request_body = ConversationBody::RoutingOnly {
+        source_backed: true,
+    };
+    let memory = transition_budget.reservation();
+    assert!(memory.try_reserve_json(br#"{"input":"routing-only"}"#));
+    routing.release_working_copies(&memory);
+    assert_eq!(transition_budget.snapshot().0, 0);
+    assert!(routing.is_source_backed());
+    assert_eq!(routing.hints.session_id.as_deref(), Some("routing-only"));
+    assert!(routing.projection().is_none());
+    assert!(memory.reserve_buffered_response(64 * 1024, tokio::time::Instant::now()));
+    assert!(transition_budget.snapshot().0 > 0);
+    assert_eq!(transition_budget.snapshot().2, 0);
+    drop(memory);
+    assert_eq!(transition_budget.snapshot().0, 0);
+
     let invalid = std::sync::Arc::new(
         admission
             .capture(Body::from(Bytes::from_static(b"{")), 1, Some(1))

@@ -1353,7 +1353,10 @@ async fn proxy_with_cancellation_guard(
             .ok_or_else(|| AppError::internal("proxy_request_source_locator"))?,
         None => crate::BODY_BACKUP_DISABLED,
     };
-    let conversation_body = if let Some(source) = source.as_ref().filter(|_| source_backed) {
+    let conversation_body = if !backup {
+        drop(original_request_json);
+        ConversationBody::RoutingOnly { source_backed }
+    } else if let Some(source) = source.as_ref().filter(|_| source_backed) {
         ConversationBody::source_backed(
             source.clone(),
             original_request_json,
@@ -1396,6 +1399,9 @@ async fn proxy_with_cancellation_guard(
             )
             .await
     };
+    // Providers own any replay handles they still need. Do not retain a
+    // second spool owner through response delivery for routing alone.
+    drop(source);
     let started_request = match started {
         Ok(started) => started,
         Err(error) => {
@@ -2228,7 +2234,7 @@ fn dispatch_admitted_proxy_request<'a>(
             !validated_compact && (buffer_codex_response || (!is_sse && !strict_openai_chat_usage));
         if requested_native_stream
             && will_buffer_response
-            && let Some(conversation) = buffered_request.conversation.as_ref()
+            && let Some(conversation) = buffered_request.projection()
             && !buffered_request
                 .memory
                 .reserve_unexpected_buffered_request(
@@ -2261,7 +2267,7 @@ fn dispatch_admitted_proxy_request<'a>(
                 upstream,
                 &buffered_request.memory,
                 buffered_request.memory_admission_wait,
-                buffered_request.conversation.as_ref(),
+                buffered_request.projection(),
                 sse_framing_limits,
                 &mut error_details,
             )
@@ -2642,6 +2648,9 @@ struct ProxyConversation {
 
 #[derive(Clone)]
 enum ConversationBody {
+    RoutingOnly {
+        source_backed: bool,
+    },
     InMemory(Bytes),
     #[cfg(test)]
     Spool(std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>),
@@ -2666,6 +2675,7 @@ impl ConversationBody {
 
     fn len(&self) -> usize {
         match self {
+            Self::RoutingOnly { .. } => 0,
             Self::InMemory(body) => body.len(),
             #[cfg(test)]
             Self::Spool(spool) => spool.len(),
@@ -2675,6 +2685,7 @@ impl ConversationBody {
 
     fn projection_weight(&self) -> usize {
         match self {
+            Self::RoutingOnly { .. } => 0,
             Self::InMemory(_) => {
                 crate::gateway_body::memory::REQUEST_MEMORY_WEIGHT.saturating_sub(1)
             }
@@ -2689,6 +2700,7 @@ impl ConversationBody {
         projection_memory: &crate::gateway_body::memory::ConversationProjectionPermit,
     ) -> Result<Bytes, AppError> {
         match self {
+            Self::RoutingOnly { .. } => Err(AppError::internal("conversation_body_disabled")),
             Self::InMemory(body) => Ok(body.clone()),
             #[cfg(test)]
             Self::Spool(spool) => spool
@@ -2704,6 +2716,7 @@ impl ConversationBody {
 
     fn release_working_copies(&self, memory: &crate::gateway_body::memory::ProxyMemoryReservation) {
         match self {
+            Self::RoutingOnly { .. } => memory.release_unretained_json(),
             Self::InMemory(body) => memory.release_conversation_working_copies(body.len()),
             #[cfg(test)]
             Self::Spool(spool) => {
@@ -2732,6 +2745,10 @@ struct ProxyConversationProjection<'a> {
 }
 
 impl ProxyConversation {
+    fn projection(&self) -> Option<&Self> {
+        (!matches!(self.request_body, ConversationBody::RoutingOnly { .. })).then_some(self)
+    }
+
     fn terminal_receipt_seed(
         &self,
         upstream_response_id: Option<&str>,
@@ -2763,6 +2780,7 @@ impl ProxyConversation {
 
     fn is_source_backed(&self) -> bool {
         match &self.request_body {
+            ConversationBody::RoutingOnly { source_backed } => *source_backed,
             ConversationBody::InMemory(_) => false,
             #[cfg(test)]
             ConversationBody::Spool(_) => true,
@@ -2776,7 +2794,7 @@ impl ProxyConversation {
 
     fn release_retained_upload(&self) {
         match &self.request_body {
-            ConversationBody::InMemory(_) => {}
+            ConversationBody::RoutingOnly { .. } | ConversationBody::InMemory(_) => {}
             #[cfg(test)]
             ConversationBody::Spool(spool) => spool.release_retained(),
             ConversationBody::ProjectedSpool { spool, .. } => spool.release_durable_retained(),
@@ -2962,6 +2980,12 @@ struct BufferedRequest<'a> {
 }
 
 impl BufferedRequest<'_> {
+    fn projection(&self) -> Option<&ProxyConversation> {
+        self.conversation
+            .as_ref()
+            .and_then(ProxyConversation::projection)
+    }
+
     async fn capture_original_response(&mut self, upstream: UpstreamResponse) -> UpstreamResponse {
         self.original_response_capture = true;
         let identity = crate::db::ArchiveSpoolIdentity {
