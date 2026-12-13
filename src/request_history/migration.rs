@@ -81,9 +81,11 @@ pub enum HistoryCommand {
     ExportPage {
         #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(i64).range(1..=500))]
         page_size: i64,
-        /// Read a JSON array of reviewed native {identity,revision} pairs from stdin.
-        #[arg(long)]
-        native_page: bool,
+        /// JSON manifest of reviewed native {identity,revision} pairs.
+        #[arg(long, requires = "manifest_sha256")]
+        native_page: Option<std::path::PathBuf>,
+        #[arg(long, requires = "native_page")]
+        manifest_sha256: Option<String>,
     },
     /// Deliver only one already-journaled event revision; no source cursor is advanced.
     ExportExactEvent {
@@ -359,9 +361,16 @@ pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, 
         }
         HistoryCommand::ExportPage {
             page_size,
-            native_page: true,
+            native_page: Some(path),
+            manifest_sha256,
         } => {
-            let scopes = super::exact_native::parse_page(std::io::stdin().lock(), page_size)?;
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|_| HistoryError::Invalid("native history manifest unavailable"))?;
+            if Some(format!("{:x}", Sha256::digest(&bytes))) != manifest_sha256 {
+                return Err(HistoryError::Mismatch);
+            }
+            let scopes = super::exact_native::parse_page(bytes.as_slice(), page_size)?;
             let reader = ClickHouse::reader_from_env(
                 database
                     .http_clients
