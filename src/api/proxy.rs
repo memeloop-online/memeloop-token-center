@@ -272,9 +272,17 @@ async fn prepare_authorized_proxy_routes(
     })
 }
 
+struct SelectedProxyRoute {
+    route: PreparedProxyRoute,
+    guard: UpstreamAttemptGuard,
+    candidate_rank: usize,
+    outbound_attempt: usize,
+    checkout: Option<crate::db::AdmissionConnection>,
+}
+
 async fn next_sendable_proxy_route(
     input: NextSendableProxyRouteInput<'_>,
-) -> Result<Option<(PreparedProxyRoute, UpstreamAttemptGuard, usize, usize)>, AppError> {
+) -> Result<Option<SelectedProxyRoute>, AppError> {
     let NextSendableProxyRouteInput {
         request,
         price,
@@ -326,10 +334,11 @@ async fn next_sendable_proxy_route(
             );
             continue;
         }
-        if !planned.is_codex()
-            && refresh_route_snapshot(state, &mut planned.route).await?
-                != PreparedRouteReadiness::Ready
-        {
+        let (readiness, checkout) = planned
+            .refresh_for_dispatch(state, rank == 1 && outbound_attempts == 0)
+            .await?;
+        if readiness != PreparedRouteReadiness::Ready {
+            drop(checkout);
             tracing::warn!(
                 %request_id,
                 upstream_account_id = %planned.route.account_id,
@@ -353,6 +362,7 @@ async fn next_sendable_proxy_route(
             .expires_at()
             .is_some_and(|expires_at| expires_at <= preparation_now)
         {
+            drop(checkout);
             tracing::warn!(
                 %request_id,
                 upstream_account_id = %planned.route.account_id,
@@ -375,6 +385,7 @@ async fn next_sendable_proxy_route(
         // candidate snapshot. Customer forwarding never starts a probe.
         let admission = UpstreamAttemptAdmission::Observed;
         return prepare_admitted_proxy_route(AdmittedProxyRouteInput {
+            checkout,
             request,
             price,
             reservation,
@@ -465,6 +476,7 @@ async fn next_sendable_proxy_route(
                     "proxy admitted bounded recovery traffic after exhausting other candidates"
                 );
                 return prepare_admitted_proxy_route(AdmittedProxyRouteInput {
+                    checkout: None,
                     request,
                     price,
                     reservation,
@@ -513,6 +525,7 @@ async fn next_sendable_proxy_route(
             let (next_input, next_output, next_output_limit) =
                 candidate_reservation_bounds(&planned, original_body_length, output_choice_count)?;
             prepare_admitted_proxy_route(AdmittedProxyRouteInput {
+                checkout: None,
                 request,
                 price,
                 reservation,
@@ -851,7 +864,7 @@ async fn execute_component_primary(
         return finish_proxy_failure(&request, "provider_candidate_invalid").await;
     };
     active_route.release_request_buffers();
-    cancellation.prepare_dispatch(&request).await?;
+    cancellation.prepare_dispatch(&request, None).await?;
     execute_component_provider(
         request,
         &active_route.route,
@@ -1305,9 +1318,12 @@ async fn proxy_with_cancellation_guard(
                 | Protocol::AnthropicMessages
         );
     let price_lookup = proxy_diagnostics::Phase::new(diagnostic_context, "model_price_lookup");
-    let price = state
+    // Capturing a missing source may wait for memory or storage. Only hand off
+    // the price checkout when the next database operation is admission.
+    let source_backed = conversation_spool.is_some();
+    let (price, checkout) = state
         .db
-        .model_price(&primary.upstream_model, &key.currency)
+        .model_price_for_admission(&primary.upstream_model, &key.currency, source_backed)
         .await?;
     price_lookup.finish("completed", None, None);
     let input_token_ceiling = route_plan.input_token_ceiling;
@@ -1321,7 +1337,6 @@ async fn proxy_with_cancellation_guard(
         upstream_account_id,
         Some(primary.credential_generation),
     );
-    let source_backed = conversation_spool.is_some();
     let source = match conversation_spool {
         Some(source) => source,
         None => std::sync::Arc::new(
@@ -1371,6 +1386,7 @@ async fn proxy_with_cancellation_guard(
             &source,
             Some(&primary.upstream_model),
             output_token_limit,
+            checkout,
         )
         .await
     {
@@ -1680,12 +1696,13 @@ fn dispatch_admitted_proxy_request<'a>(
                 None,
                 None,
             );
-            let Some((
-                mut active_route,
-                mut upstream_attempt,
-                selected_candidate_rank,
+            let Some(SelectedProxyRoute {
+                route: mut active_route,
+                guard: mut upstream_attempt,
+                candidate_rank: selected_candidate_rank,
                 outbound_attempt,
-            )) = selected
+                mut checkout,
+            }) = selected
             else {
                 return finish_unavailable(
                     &buffered_request,
@@ -1701,6 +1718,7 @@ fn dispatch_admitted_proxy_request<'a>(
                 active_route.route.transport_revision,
             );
             if rejected_models.contains(&candidate_model) {
+                drop(checkout);
                 upstream_attempt
                     .complete(UpstreamAttemptTerminal::Inconclusive)
                     .await;
@@ -1714,6 +1732,7 @@ fn dispatch_admitted_proxy_request<'a>(
                 // Never occupy two account/endpoint lanes during failover.
                 drop(dispatch_permit.take());
                 if active_route.is_codex() {
+                    drop(checkout.take());
                     match state
                         .codex_clients
                         .acquire_dispatch(&active_route.route, &state.metrics)
@@ -1735,6 +1754,7 @@ fn dispatch_admitted_proxy_request<'a>(
                 }
             }
             if let Some(reason) = attempt_budget.terminal_reason(outbound_attempts) {
+                drop(checkout);
                 tracing::warn!(%request_id, outbound_attempts, stage = reason,
                 failure_domain = "local_admission", delivery_evidence = "candidate_not_dispatched",
                 "proxy request budget expired during candidate selection");
@@ -1749,7 +1769,10 @@ fn dispatch_admitted_proxy_request<'a>(
                 Some(active_route.route.account_id),
                 Some(active_route.route.credential_generation),
             );
-            if let Err(error) = cancellation.prepare_dispatch(&buffered_request).await {
+            if let Err(error) = cancellation
+                .prepare_dispatch(&buffered_request, checkout)
+                .await
+            {
                 attempt.finish(error.diagnostic_category(), None, None);
                 let response = error.into_response();
                 cancellation.record_dispatch_failure(&response);

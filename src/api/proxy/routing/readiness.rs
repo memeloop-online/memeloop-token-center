@@ -50,11 +50,40 @@ pub(in crate::api::proxy) async fn refresh_route_snapshot(
     state: &AppState,
     route: &mut ResolvedUpstream,
 ) -> Result<PreparedRouteReadiness, AppError> {
+    Ok(refresh_snapshot(state, route).await?.0)
+}
+
+type RefreshedRoute = (
+    PreparedRouteReadiness,
+    Option<crate::db::AdmissionConnection>,
+);
+
+impl PlannedProxyRoute {
+    pub(in crate::api::proxy) async fn refresh_for_dispatch(
+        &mut self,
+        state: &AppState,
+        first_choice: bool,
+    ) -> Result<RefreshedRoute, AppError> {
+        if self.is_codex() {
+            return Ok((PreparedRouteReadiness::Ready, None));
+        }
+        let (readiness, checkout) = refresh_snapshot(state, &mut self.route).await?;
+        // Plain route materialization is synchronous. Plugin hooks may await
+        // configuration queries or external work and must not pin a checkout.
+        let reuse = first_choice && !self.is_component() && self.wire_shim_context.is_none();
+        Ok((readiness, checkout.filter(|_| reuse)))
+    }
+}
+
+async fn refresh_snapshot(
+    state: &AppState,
+    route: &mut ResolvedUpstream,
+) -> Result<RefreshedRoute, AppError> {
     let expected_revision = route.transport_revision;
     let expected_generation = route.credential_generation;
-    let Some(snapshot) = state
+    let Some((snapshot, checkout)) = state
         .db
-        .reload_prepared_upstream_snapshot(
+        .reload_dispatch_snapshot(
             route.account_id,
             expected_revision,
             expected_generation,
@@ -62,7 +91,7 @@ pub(in crate::api::proxy) async fn refresh_route_snapshot(
         )
         .await?
     else {
-        return Ok(PreparedRouteReadiness::Unavailable);
+        return Ok((PreparedRouteReadiness::Unavailable, None));
     };
     if snapshot.transport_revision != expected_revision
         || snapshot.credential_generation != expected_generation
@@ -70,7 +99,7 @@ pub(in crate::api::proxy) async fn refresh_route_snapshot(
         || snapshot.base_url != route.base_url
         || snapshot.config != route.config
     {
-        return Ok(PreparedRouteReadiness::Unavailable);
+        return Ok((PreparedRouteReadiness::Unavailable, None));
     }
     route.transport_revision = snapshot.transport_revision;
     route.credential_generation = snapshot.credential_generation;
@@ -78,7 +107,7 @@ pub(in crate::api::proxy) async fn refresh_route_snapshot(
     route.base_url = snapshot.base_url;
     route.config = snapshot.config;
     route.credential = snapshot.credential;
-    Ok(PreparedRouteReadiness::Ready)
+    Ok((PreparedRouteReadiness::Ready, Some(checkout)))
 }
 
 /// Credential expiry at the exact header-application timestamp is a readiness

@@ -534,14 +534,25 @@ async fn postgres_admission_model_insert_matches_previous_final_record() {
 
 #[tokio::test]
 async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reservation() {
+    use std::sync::atomic::Ordering;
+
     let Some(fixture) = Fixture::postgres().await else {
         return;
     };
+    let diagnostics = fixture.database.pool.diagnostics();
+    let returned = diagnostics.return_requested.load(Ordering::Relaxed);
+    let transfers = diagnostics.transaction_transfers.load(Ordering::Relaxed);
+    let (price, checkout) = fixture
+        .database
+        .model_price_for_admission("admission-model", "USD", true)
+        .await
+        .unwrap();
+    assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 1);
     let request_id = Uuid::now_v7();
     let input = || StartProxyRequest {
         request_id,
         key: &fixture.key,
-        price: &fixture.price,
+        price: &price,
         input_token_ceiling: 10,
         output_token_ceiling: 20,
         protocol: "openai",
@@ -558,14 +569,23 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         .unwrap();
     let started = fixture
         .database
-        .start_proxy_forwarding_admission(input(), None, None, true)
+        .start_proxy_forwarding_admission(input(), None, None, AdmissionOwner::Initialize(checkout))
         .await
         .unwrap();
+    assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        diagnostics.return_requested.load(Ordering::Relaxed),
+        returned
+    );
+    assert_eq!(
+        diagnostics.transaction_transfers.load(Ordering::Relaxed),
+        transfers + 1
+    );
     let (owner, _) = started.initial_owner.unwrap();
     assert_eq!(owner.request_id, request_id);
     assert_eq!(owner.reservation_id, started.reservation.id);
     let committed: (String, String, i64, i64) = sqlx::query_as(
-        "SELECT reservation_id,proxy_owner_token,proxy_owner_expires_at,(SELECT COUNT(*) FROM request_started_event_duties d WHERE d.request_id=r.id AND d.created_at=r.created_at) FROM request_records r WHERE id=$1",
+        "SELECT reservation_id,proxy_owner_token,proxy_owner_expires_at,(SELECT COUNT(*) FROM request_started_event_duties d WHERE d.request_id=r.id AND d.created_at=r.created_at AND d.tenant_id=r.tenant_id AND d.key_id=r.key_id AND d.reservation_id=r.reservation_id AND d.protocol=r.protocol AND d.model=r.model AND d.request_object=r.request_object) FROM request_records r WHERE id=$1",
     ).bind(request_id.to_string()).fetch_one(&fixture.contender.pool).await.unwrap();
     assert_eq!(committed.0, owner.reservation_id.to_string());
     assert_eq!(committed.1, owner.token.to_string());
@@ -584,7 +604,7 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     assert!(
         fixture
             .contender
-            .start_proxy_forwarding_admission(input(), None, None, true)
+            .start_proxy_forwarding_admission(input(), None, None, AdmissionOwner::Initialize(None))
             .await
             .is_err()
     );
@@ -676,7 +696,7 @@ async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes
             },
             None,
             None,
-            true,
+            AdmissionOwner::Initialize(None),
         ),
     )
     .await
@@ -808,7 +828,7 @@ async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes
             },
             None,
             None,
-            true,
+            AdmissionOwner::Initialize(None),
         )
         .await
         .unwrap();

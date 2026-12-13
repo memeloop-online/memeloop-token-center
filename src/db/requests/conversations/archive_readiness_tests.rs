@@ -911,7 +911,7 @@ impl Fixture {
                 std::time::Duration::from_secs(2),
                 state
                     .db
-                    .start_proxy_request_with_source(input, source, None, Some(10)),
+                    .start_proxy_request_with_source(input, source, None, Some(10), None),
             )
             .await
             .expect("source admission must not wait for the old archive queue")

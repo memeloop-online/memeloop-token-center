@@ -62,6 +62,7 @@ fn digest(value: &Value) -> Result<String, AppError> {
 fn contract(
     owner: &ProxyRequestOwner,
     reservation: &sqlx::any::AnyRow,
+    route: &sqlx::any::AnyRow,
     input_ceiling: i64,
     output_ceiling: i64,
     tier: &str,
@@ -86,9 +87,9 @@ fn contract(
         "mode": reservation.try_get::<String, _>("enforcement_mode")?,
         "reserved_micros": reservation.try_get::<i64, _>("reserved_micros")?,
         "price_snapshot": price_snapshot,
-        "upstream_account_id": reservation.try_get::<Option<String>, _>("upstream_account_id")?,
-        "model_route_id": reservation.try_get::<Option<String>, _>("model_route_id")?,
-        "upstream_model": reservation.try_get::<Option<String>, _>("upstream_model")?,
+        "upstream_account_id": route.try_get::<Option<String>, _>("upstream_account_id")?,
+        "model_route_id": route.try_get::<Option<String>, _>("model_route_id")?,
+        "upstream_model": route.try_get::<Option<String>, _>("upstream_model")?,
         "input_ceiling": input_ceiling, "output_ceiling": output_ceiling, "tier": tier,
     }))
 }
@@ -97,6 +98,7 @@ fn contract(
 // without requiring an output-path writer to edit the database implementation.
 #[allow(dead_code)]
 impl Database {
+    #[cfg(test)]
     pub(crate) async fn claim_pending_proxy_settlement(
         &self,
         owner: &ProxyRequestOwner,
@@ -104,24 +106,57 @@ impl Database {
         output_token_ceiling: i64,
         requested_service_tier: Option<&str>,
     ) -> Result<PendingProxySettlementClaim, AppError> {
+        self.claim_pending_proxy_settlement_with(
+            owner,
+            input_token_ceiling,
+            output_token_ceiling,
+            requested_service_tier,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn claim_pending_proxy_settlement_with(
+        &self,
+        owner: &ProxyRequestOwner,
+        input_token_ceiling: i64,
+        output_token_ceiling: i64,
+        requested_service_tier: Option<&str>,
+        checkout: Option<crate::db::AdmissionConnection>,
+    ) -> Result<PendingProxySettlementClaim, AppError> {
         if input_token_ceiling < 0 || output_token_ceiling < 0 {
             return Err(conflict());
         }
         let tier = requested_service_tier.unwrap_or("default");
         validate_service_tier(tier)?;
-        let mut tx = self.begin_write_transaction().await?;
+        let mut tx = Box::pin(self.begin_write_transaction_with(checkout)).await?;
         // Same first row as finalization and the orphan CAS: a stale orphan
         // selection must recheck our responsibility after acquiring this row.
         // Record the dispatch stage with the claim; rejected claims roll it back.
-        let owned = sqlx::query("UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL RETURNING proxy_owner_expires_at")
-            .bind(owner.request_id.to_string()).bind(owner.tenant_id.to_string())
-            .bind(owner.key_id.to_string()).bind(owner.reservation_id.to_string())
-            .bind(owner.token.to_string()).fetch_optional(&mut *tx).await?
+        // Prune PostgreSQL partitions using the globally unique locator. The
+        // locked row supplies the route even after a concurrent reassignment.
+        let partition = match self.backend {
+            DatabaseBackend::PostgreSql => {
+                "AND created_at = (SELECT created_at FROM request_record_locators WHERE id = $1 AND tenant_id = $2 AND key_id = $3)"
+            }
+            DatabaseBackend::Sqlite => "",
+        };
+        let lock_query = format!(
+            "UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL {partition} RETURNING proxy_owner_expires_at,upstream_account_id,model_route_id,upstream_model"
+        );
+        let owned = sqlx::query(sqlx::AssertSqlSafe(lock_query))
+            .bind(owner.request_id.to_string())
+            .bind(owner.tenant_id.to_string())
+            .bind(owner.key_id.to_string())
+            .bind(owner.reservation_id.to_string())
+            .bind(owner.token.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
             .ok_or_else(conflict)?;
         // The private request row is already locked. Read the database clock,
         // immutable reservation contract and any existing claim in one snapshot.
         let query = format!(
-            "SELECT r.account_id,r.enforcement_mode,r.reserved_micros,r.reserved_tokens,r.reserved_units,r.price_snapshot_json,q.upstream_account_id,q.model_route_id,q.upstream_model,{} AS owner_now,p.request_id AS existing_request_id,p.owner_token AS existing_owner_token,p.fence AS existing_fence,p.contract_digest AS existing_contract_digest,p.state AS existing_state,p.receipt_id AS existing_receipt_id FROM usage_reservations r JOIN request_records q ON q.reservation_id = r.id LEFT JOIN pending_proxy_settlements p ON p.request_id = q.id WHERE r.id = $1 AND r.key_id = $2 AND q.id = $3 AND r.status = 'reserved'",
+            "SELECT r.account_id,r.enforcement_mode,r.reserved_micros,r.reserved_tokens,r.reserved_units,r.price_snapshot_json,{} AS owner_now,p.request_id AS existing_request_id,p.owner_token AS existing_owner_token,p.fence AS existing_fence,p.contract_digest AS existing_contract_digest,p.state AS existing_state,p.receipt_id AS existing_receipt_id FROM usage_reservations r LEFT JOIN pending_proxy_settlements p ON p.request_id = $3 WHERE r.id = $1 AND r.key_id = $2 AND r.status = 'reserved'",
             self.request_owner_clock_sql()
         );
         let reservation = sqlx::query(sqlx::AssertSqlSafe(query))
@@ -142,6 +177,7 @@ impl Database {
         let contract = contract(
             owner,
             &reservation,
+            &owned,
             input_token_ceiling,
             output_token_ceiling,
             tier,
@@ -378,6 +414,7 @@ pub(super) async fn guard(
     };
     if digest(&contract(
         &owner,
+        &reservation,
         &reservation,
         claim.input_token_ceiling,
         claim.output_token_ceiling,
