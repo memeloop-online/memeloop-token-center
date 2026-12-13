@@ -1,0 +1,15 @@
+:root { --ifm-color-primary: #146c67; }
+[data-theme='dark'] { --ifm-color-primary: #6adbd1; }
+.request-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: center;
+  margin-bottom: 1rem;
+}
+.request-options select {
+  padding: .4rem;
+  border-radius: .35rem;
+  background: var(--ifm-background-color);
+  color: var(--ifm-font-color-base);
+}
