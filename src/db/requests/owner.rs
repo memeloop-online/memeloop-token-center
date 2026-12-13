@@ -44,15 +44,17 @@ impl Database {
             .map_err(|_| AppError::internal("proxy_owner_batch_encoding"))?;
         let rows = sqlx::query(
             r#"WITH owners AS MATERIALIZED (
-                 SELECT * FROM jsonb_to_recordset($1::jsonb)
+                 SELECT o.*,p.created_at FROM jsonb_to_recordset($1::jsonb)
                    AS o(request_id text,tenant_id text,key_id text,reservation_id text,token text)
+                 LEFT JOIN request_record_locators p ON p.id=o.request_id
+                   AND p.tenant_id=o.tenant_id AND p.key_id=o.key_id
                ), locked AS MATERIALIZED (
                  SELECT r.id,r.created_at,r.tenant_id,r.reservation_id,o.token
                  FROM owners o JOIN request_records r
-                   ON r.id=o.request_id AND r.tenant_id=o.tenant_id AND r.key_id=o.key_id
+                   ON r.id=o.request_id AND r.created_at=o.created_at AND r.tenant_id=o.tenant_id AND r.key_id=o.key_id
                   AND r.reservation_id=o.reservation_id AND r.proxy_owner_token=o.token
                  WHERE r.completed_at IS NULL AND r.submission_started_at IS NULL
-                 FOR UPDATE OF r SKIP LOCKED
+                 FOR NO KEY UPDATE OF r SKIP LOCKED
                ), renewed AS (
                  UPDATE request_records r
                  SET proxy_owner_expires_at=(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint+$2
@@ -64,7 +66,7 @@ impl Database {
                  FROM response_archive_spools s JOIN renewed r
                    ON s.request_id=r.id AND s.tenant_id=r.tenant_id AND s.reservation_id=r.reservation_id
                  WHERE s.state='capturing' AND s.expires_at>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint
-                 FOR UPDATE OF s SKIP LOCKED
+                 FOR NO KEY UPDATE OF s SKIP LOCKED
                ), extended AS (
                  UPDATE response_archive_spools s SET updated_at=(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint,
                    expires_at=(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint+$3
@@ -79,7 +81,7 @@ impl Database {
                    ELSE 'locked' END AS outcome
                FROM owners o LEFT JOIN renewed n ON n.proxy_owner_token=o.token
                LEFT JOIN locked l ON l.token=o.token
-               LEFT JOIN request_records r ON r.id=o.request_id AND r.tenant_id=o.tenant_id
+               LEFT JOIN request_records r ON r.id=o.request_id AND r.created_at=o.created_at AND r.tenant_id=o.tenant_id
                  AND r.key_id=o.key_id AND r.reservation_id=o.reservation_id AND r.proxy_owner_token=o.token"#,
         )
         .bind(input)

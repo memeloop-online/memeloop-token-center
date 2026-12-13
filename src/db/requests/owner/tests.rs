@@ -211,6 +211,88 @@ fn terminal<'a>(
 }
 
 #[tokio::test]
+async fn postgres_owner_batch_renews_1024_across_partitions_without_waiting_for_a_locked_owner() {
+    let Some(fixture) = Fixture::postgres().await else {
+        return;
+    };
+    let db = &fixture.database;
+    let owners: Vec<_> = (0..1024)
+        .map(|_| ProxyRequestOwner {
+            request_id: Uuid::now_v7(),
+            tenant_id: fixture.key.tenant_id,
+            key_id: fixture.key.key_id,
+            reservation_id: Uuid::now_v7(),
+            token: Uuid::now_v7(),
+        })
+        .collect();
+    let input = serde_json::to_string(&owners).unwrap();
+    sqlx::query("CREATE TABLE request_records_batch_fixture PARTITION OF request_records FOR VALUES FROM (0) TO (86400000)")
+        .execute(&db.pool).await.unwrap();
+    let now = unix_millis();
+    let original_expiry = now + REQUEST_OWNER_LEASE_MILLIS - REQUEST_OWNER_HEARTBEAT_MILLIS;
+    sqlx::query(
+        "WITH inserted AS (
+          INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,input_tokens,
+            output_tokens,cost_micros,request_object,reservation_id,currency,proxy_owner_token,proxy_owner_expires_at)
+          SELECT o.request_id,o.tenant_id,o.key_id,CASE WHEN row_number() OVER () % 2=0 THEN 1 ELSE $2::bigint END,
+            'openai','fixture',0,0,0,'gap://fixture/request',o.reservation_id,'USD',o.token,$3
+          FROM jsonb_to_recordset($1::jsonb) AS o(request_id text,tenant_id text,key_id text,reservation_id text,token text)
+          RETURNING id,tenant_id,key_id,created_at
+        ) INSERT INTO request_record_locators(id,tenant_id,key_id,created_at)
+        SELECT id,tenant_id,key_id,created_at FROM inserted",
+    ).bind(input).bind(now).bind(original_expiry).execute(&db.pool).await.unwrap();
+    let mut gate = db.begin_write_transaction().await.unwrap();
+    sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+        .bind(owners[0].request_id.to_string())
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let heartbeat = db.independent_persistence_pool_for("early-terminals");
+    let start = std::time::Instant::now();
+    let first = tokio::time::timeout(
+        Duration::from_millis(REQUEST_OWNER_HEARTBEAT_MILLIS as u64),
+        heartbeat.renew_proxy_owner_batch(&owners),
+    )
+    .await
+    .expect("real batch must complete within the heartbeat interval")
+    .unwrap();
+    println!(
+        "PG owner heartbeat live={} renewed={} elapsed_ms={}",
+        owners.len(),
+        first.len(),
+        start.elapsed().as_millis()
+    );
+    assert_eq!(first.len(), owners.len() - 1);
+    assert!(
+        first
+            .iter()
+            .all(|(token, status)| *token != owners[0].token && *status == RenewalStatus::Active)
+    );
+    let (parts, renewed, skipped): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(DISTINCT tableoid), COUNT(*) FILTER (WHERE proxy_owner_expires_at>$1),
+         COUNT(*) FILTER (WHERE proxy_owner_expires_at=$1 AND id=$2)
+         FROM request_records WHERE tenant_id=$3",
+    )
+    .bind(original_expiry)
+    .bind(owners[0].request_id.to_string())
+    .bind(fixture.key.tenant_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((parts, renewed, skipped), (2, 1023, 1));
+    gate.rollback().await.unwrap();
+    let second = heartbeat.renew_proxy_owner_batch(&owners).await.unwrap();
+    assert_eq!(second.len(), owners.len());
+    assert!(
+        second
+            .iter()
+            .all(|(_, status)| *status == RenewalStatus::Active)
+    );
+    heartbeat.pool.close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn postgres_owner_batch_skips_terminal_locks_and_preserves_fences() {
     let Some(fixture) = Fixture::postgres().await else {
         return;
