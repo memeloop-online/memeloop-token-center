@@ -172,11 +172,37 @@ async fn original_stream_capture_uses_selected_backend_without_legacy_body_copy(
                 .with_archive(state.archive.clone());
         }
         let body = Bytes::from(vec![b'x'; super::CHUNK_BYTES + 17]);
+        let held = state
+            .persistence
+            .upload_workspace
+            .temporary(super::RAW_UPLOAD_WORKSPACE_BYTES)
+            .unwrap();
         let mut producer = ResponseArchiveProducer::begin_original(&state, identity)
             .await
             .unwrap();
         assert!(producer.append_with_backpressure(body.clone()).await);
-        producer.seal().unwrap().wait().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            producer.seal().unwrap().wait_result_for_test(),
+        )
+        .await
+        .expect("resident response must not need multipart buffers")
+        .unwrap()
+        .unwrap();
+        drop(held);
+        let writes = state.archive.readiness_metrics();
+        let backend = if training {
+            "configured_archive"
+        } else {
+            "primary"
+        };
+        assert!(writes.contains(&format!(
+            "archive_logical_operations_total{{backend=\"{backend}\",purpose=\"cas\",operation=\"put\",outcome=\"success\"}} 1\n"
+        )));
+        assert!(!writes.contains("purpose=\"staging\""));
+        assert!(!writes.contains("operation=\"copy\""));
+        assert!(!writes.contains("operation=\"multipart_begin\""));
+        assert_eq!(state.persistence.stream_memory.snapshot().0, 0);
         let object = state
             .archive
             .raw_capture_reference(identity.tenant_id, identity.request_id, "response")
