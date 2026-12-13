@@ -4635,11 +4635,16 @@ async fn exact_request_archive_case(url: String, competing: bool, terminal: bool
             .execute(&db.pool)
             .await
             .unwrap();
-        sqlx::query("UPDATE archive_staging_attempts SET next_cleanup_at=0 WHERE attempt_id=$1")
-            .bind(&id)
-            .execute(&db.pool)
-            .await
-            .unwrap();
+        let wait_for_retry = || async {
+            let attempt = db.archive_staging_attempt(rid).await.unwrap().unwrap();
+            let delay = attempt
+                .next_cleanup_at
+                .unwrap()
+                .saturating_sub(unix_millis())
+                .saturating_add(100);
+            tokio::time::sleep(std::time::Duration::from_millis(delay.max(0) as u64)).await;
+        };
+        wait_for_retry().await;
         assert_eq!(
             reaper
                 .reap_reviewed_request_copy(&exact, rid)
@@ -4648,6 +4653,14 @@ async fn exact_request_archive_case(url: String, competing: bool, terminal: bool
             crate::archive_reaper::ReviewedStagingCleanup::FirstEmpty
         );
         assert!(!archive.source_object_exists(&old).await.unwrap());
+        wait_for_retry().await;
+        assert_eq!(
+            reaper
+                .reap_reviewed_request_copy(&exact, rid)
+                .await
+                .unwrap(),
+            crate::archive_reaper::ReviewedStagingCleanup::Cleaned
+        );
         let resolved = db
             .resolve_history_raw_archive_roots(tenant, exact.key_id, frozen.clone())
             .await
