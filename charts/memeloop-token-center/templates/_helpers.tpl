@@ -62,6 +62,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 - name: MTC_MAX_TCP_CONNECTIONS_PER_IP
   value: {{ printf "%d" (int64 .Values.config.maxTcpConnectionsPerIp) | quote }}
 {{- end }}
+{{- if hasKey .Values.config "groupRoutingPreparationTimeoutMillis" }}
+- name: MTC_GROUP_ROUTING_PREPARATION_TIMEOUT_MILLIS
+  value: {{ printf "%d" (int64 .Values.config.groupRoutingPreparationTimeoutMillis) | quote }}
+{{- end }}
 {{- if hasKey .Values.config "maxHttp2ConcurrentStreams" }}
 - name: MTC_MAX_HTTP2_CONCURRENT_STREAMS
   value: {{ printf "%d" (int64 .Values.config.maxHttp2ConcurrentStreams) | quote }}
