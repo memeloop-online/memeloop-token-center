@@ -628,6 +628,10 @@ fn translate_chat_request(
         };
         let role = role.as_str();
         chat_request::validate_message(&message, role)?;
+        let audio = crate::api::openai_audio::assistant_reference(
+            role,
+            message.remove("audio").unwrap_or_default(),
+        )?;
         if role == "tool" {
             input.push(chat_request::tool_result(message, &input)?);
             conversation_started = true;
@@ -635,7 +639,6 @@ fn translate_chat_request(
         }
         let calls = chat_request::assistant_calls(&message)?;
         let refusal = message.remove("refusal").filter(|value| !value.is_null());
-        let audio = message.remove("audio").filter(|value| !value.is_null());
         let instruction = matches!(role, "system" | "developer");
         let mut content = match message.remove("content") {
             None | Some(Value::Null)

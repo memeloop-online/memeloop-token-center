@@ -2,6 +2,21 @@ use serde_json::{Value, json};
 
 use super::generation::is_valid_bounded_base64;
 use crate::conversation::{INPUT_AUDIO_FORMATS, input_audio_mime};
+use crate::error::AppError;
+
+// Chat audio history denotes a previous assistant output. It cannot be
+// reinterpreted as user input, or stand in for content without an identity.
+pub(super) fn assistant_reference(role: &str, audio: Value) -> Result<Option<Value>, AppError> {
+    if audio.is_null() {
+        return Ok(None);
+    }
+    if role != "assistant" || audio["id"].as_str().is_none_or(|id| id.trim().is_empty()) {
+        return Err(AppError::BadRequest(
+            "Chat audio history requires an assistant message with an audio id".into(),
+        ));
+    }
+    Ok(Some(audio))
+}
 
 // Translate only an unambiguous inline recording. Never fetch a reference,
 // guess a new format, overwrite an extension, or emit two copies of the data.

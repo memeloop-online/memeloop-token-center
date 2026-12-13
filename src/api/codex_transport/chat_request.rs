@@ -185,9 +185,6 @@ pub(super) fn validate_message(message: &Map<String, Value>, role: &str) -> Resu
             "cannot preserve message.function_call semantics on this route",
         ));
     }
-    if role != "assistant" && non_null(message, "audio").is_some() {
-        return Err(invalid("audio references require the assistant role"));
-    }
     if non_null(message, "name").is_some() && role != "tool" {
         return Err(invalid(
             "cannot preserve named message participants on this route",

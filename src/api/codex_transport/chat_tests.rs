@@ -164,12 +164,28 @@ fn assistant_audio_references_round_trip_without_becoming_new_input() {
 }
 
 #[test]
+fn invalid_audio_references_never_disappear_or_create_empty_history() {
+    for message in [
+        json!({"role":"user","content":"x","audio":{"id":"audio-previous"}}),
+        json!({"role":"assistant","audio":{}}),
+        json!({"role":"assistant","audio":false}),
+        json!({"role":"assistant","audio":{"id":" "}}),
+    ] {
+        let mut body = json!({"model":"gpt-6-sol","messages":[message]});
+        assert!(prepare(&mut body, "strict").is_err());
+        assert!(
+            crate::api::kimi_transport::responses_request::convert(&json!({"input":[message]}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn structured_content_cannot_bypass_message_role_or_call_checks() {
     for message in [
         json!({"role":"unknown","content":[{"type":"future","data":1}]}),
         json!({"role":"system","content":[{"type":"future","data":1}]}),
         json!({"role":"user","content":"hello","refusal":"no"}),
-        json!({"role":"user","content":"hello","audio":{"id":"not-an-input"}}),
         json!({"role":"developer","content":"hello","tool_calls":[]}),
         json!({"role":"assistant","content":[{"type":"text","text":null}]}),
     ] {
