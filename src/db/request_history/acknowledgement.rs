@@ -94,6 +94,13 @@ pub(super) async fn remove_delivery(
 mod tests {
     use super::*;
 
+    async fn acknowledge_once(db: &Database, snapshot: &HistorySnapshot) -> bool {
+        let mut tx = db.pool.begin().await.unwrap();
+        let removed = remove_delivery(&mut tx, snapshot).await.unwrap();
+        tx.commit().await.unwrap();
+        removed
+    }
+
     async fn exercise(url: &str) {
         let db = Database::connect(url).await.unwrap();
         db.migrate().await.unwrap();
@@ -208,10 +215,32 @@ mod tests {
             let second = right.unwrap().unwrap().unwrap_or(other);
             assert_eq!(first, second);
             assert_eq!(freeze(first.clone(), "{}").await.unwrap(), Some(None));
-            let mut tx = db.pool.begin().await.unwrap();
             let winner: HistorySnapshot = serde_json::from_str(&first).unwrap();
-            assert!(remove_delivery(&mut tx, &winner).await.unwrap());
-            tx.commit().await.unwrap();
+            let (left, right) = tokio::join!(
+                acknowledge_once(&db, &winner),
+                acknowledge_once(&db, &winner)
+            );
+            assert_ne!(left, right);
+        }
+        if matches!(db.backend, DatabaseBackend::PostgreSql) {
+            insert(LEGACY)
+                .bind(&frozen)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            let mut correction = db.pool.begin().await.unwrap();
+            sqlx::query("UPDATE request_history_export SET snapshot=$1 WHERE revision=$2")
+                .bind(serde_json::to_string(&corrected).unwrap())
+                .bind(snapshot.revision)
+                .execute(&mut *correction)
+                .await
+                .unwrap();
+            // The ACK cannot consume the snapshot superseded under this lock.
+            let (removed, commit) =
+                tokio::join!(acknowledge_once(&db, &snapshot), correction.commit());
+            commit.unwrap();
+            assert!(!removed);
+            assert!(acknowledge_once(&db, &corrected).await);
         }
     }
 
