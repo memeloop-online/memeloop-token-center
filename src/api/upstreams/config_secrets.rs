@@ -171,6 +171,7 @@ pub(super) fn redact_account(
     account: &mut UpstreamAccountView,
 ) -> Result<(), AppError> {
     account.driver = crate::provider::canonicalize_provider_driver(&account.driver).to_owned();
+    account.can_refresh &= state.providers.allows_oauth_refresh(&account.driver);
     redact_provider_config(state, &account.driver, &mut account.config)
 }
 

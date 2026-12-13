@@ -1562,6 +1562,62 @@ async fn source_contract(database_url: String) {
                     .unwrap();
             assert_eq!(retained, qualified);
             set_pointer(locator.clone()).await.unwrap();
+            if matches!(fixture.state.db.backend, DatabaseBackend::PostgreSql) {
+                let mut writer = fixture.state.db.pool.begin().await.unwrap();
+                sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+                    .bind(fixture.request_id.to_string())
+                    .fetch_one(&mut *writer)
+                    .await
+                    .unwrap();
+                let bound = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    fixture.state.db.bind_raw_capture_for_projection(
+                        fixture.identity.tenant_id,
+                        fixture.request_id,
+                        "request",
+                        &object,
+                        owner,
+                    ),
+                )
+                .await
+                .expect("projection must yield while gateway owns request")
+                .unwrap();
+                assert!(!bound);
+                let attempts: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM archive_staging_attempts WHERE attempt_id=$1",
+                )
+                .bind(fixture.request_id.to_string())
+                .fetch_one(&mut *writer)
+                .await
+                .unwrap();
+                assert_eq!(attempts, 0);
+                writer.rollback().await.unwrap();
+            }
+            sqlx::query("INSERT INTO request_archive_spools (request_id,tenant_id,reservation_id,state,next_attempt_at,created_at,updated_at,expires_at) VALUES ($1,$2,$3,'capturing',1,1,1,9223372036854775807)")
+                .bind(fixture.request_id.to_string())
+                .bind(fixture.identity.tenant_id.to_string())
+                .bind(fixture.identity.reservation_id.to_string())
+                .execute(&fixture.state.db.pool).await.unwrap();
+            assert!(
+                !fixture
+                    .state
+                    .db
+                    .bind_raw_capture_for_projection(
+                        fixture.identity.tenant_id,
+                        fixture.request_id,
+                        "request",
+                        &object,
+                        owner
+                    )
+                    .await
+                    .unwrap(),
+                "an active spool is not a missing registration"
+            );
+            sqlx::query("DELETE FROM request_archive_spools WHERE request_id=$1")
+                .bind(fixture.request_id.to_string())
+                .execute(&fixture.state.db.pool)
+                .await
+                .unwrap();
         }
         fixture.assert_completed_by(owner, true).await;
         let retained: String =
@@ -1570,10 +1626,6 @@ async fn source_contract(database_url: String) {
                 .fetch_one(&fixture.state.db.pool)
                 .await
                 .unwrap();
-        assert_eq!(
-            retained, locator,
-            "no attempt receipt means no source retirement"
-        );
         let root = fixture
             .state
             .archive
@@ -1581,6 +1633,43 @@ async fn source_contract(database_url: String) {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(retained, root.object_locator);
+        let marker: String = sqlx::query_scalar(
+            "SELECT historical_retirement FROM archive_staging_attempts WHERE attempt_id=$1
+             AND owner_kind='proxy_request' AND owner_id=$1 AND purpose='request'
+             AND backend_identity IS NULL AND state='cleanup_pending' AND lease_owner IS NULL
+             AND intent_digest=$2 AND writer_owner='projection-recovery'",
+        )
+        .bind(fixture.request_id.to_string())
+        .bind(&root.blake3_digest)
+        .fetch_one(&fixture.state.db.pool)
+        .await
+        .unwrap();
+        let hold: serde_json::Value = serde_json::from_str(&marker).unwrap();
+        assert_eq!(hold["old_locator"], locator);
+        assert_eq!(hold["bare"], true);
+        assert!(hold["session_v1"].is_null());
+        fixture
+            .state
+            .db
+            .recover_semantic_raw_retirement()
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.state.archive.get(&locator).await.unwrap(),
+            original,
+            "restoring the hold cannot stand in for history readback"
+        );
+        assert_eq!(
+            fixture
+                .state
+                .archive
+                .raw_capture_reference(fixture.identity.tenant_id, fixture.request_id, "request")
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&root)
+        );
         assert_eq!(root.size_bytes, original.len() as u64);
         assert_eq!(
             root.blake3_digest,
@@ -2113,7 +2202,11 @@ async fn sqlite_source_identity_recovers_after_request_drop_and_missing_binding(
 
 #[tokio::test]
 async fn postgres_source_identity_recovers_after_request_drop_and_missing_binding() {
-    run_postgres(None, source_contract).await;
+    run_postgres(
+        Some("missing source registration requires PostgreSQL"),
+        source_contract,
+    )
+    .await;
 }
 
 fn archive_bodies() -> [(BufferedArchivePurpose, Bytes); 2] {

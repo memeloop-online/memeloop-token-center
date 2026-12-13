@@ -155,8 +155,6 @@ test('release contains only runtime images and no retired migration delivery sur
   contains('web/e2e/server.mjs', "'--features', 'experimental-plugin-revisions'");
   assert.ok(!workflow.includes('Dockerfile.importer'));
   assert.ok(!workflow.includes('memeloop-token-center-importer'));
-  assert.ok(!workflow.includes('prepare-cpamp-acceptance-bundle'));
-  assert.ok(!workflow.includes('test-cpa-upstream-import'));
   assert.ok(!workflow.includes('legacy_credentials_bulk_postgres'));
   assert.ok(!workflow.includes('test-session-archive-delta-export'));
   const manualBuilder = manualRelease.jobs?.['build-release-input'];

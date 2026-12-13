@@ -320,7 +320,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn official_codex_user_agent_boundary_matches_cpa_and_fails_closed() {
+    fn official_codex_user_agent_boundary_fails_closed() {
         for user_agent in [
             "Codex Desktop/1.2.3",
             "Codex Work/0.154.0 (Linux; x86_64)",

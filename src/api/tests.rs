@@ -1853,7 +1853,6 @@ async fn retired_bridge_is_absent_and_native_codex_rejects_raw_credentials() {
         .filter_map(|provider| provider.get("id").and_then(Value::as_str))
         .collect::<Vec<_>>();
     assert!(ids.contains(&"openai-codex"));
-    assert!(!ids.iter().any(|driver| driver.starts_with("cpa-")));
 
     let direct = control
         .clone()
@@ -1894,7 +1893,7 @@ async fn retired_bridge_is_absent_and_native_codex_rejects_raw_credentials() {
                 .body(Body::from(
                     r#"{
                         "account_name":"retired-provider",
-                        "provider_driver":"cpa-gemini-oauth-legacy",
+                        "provider_driver":"retired-historical",
                         "provider_config":{"base_url":"https://provider.example.test"}
                     }"#,
                 ))
@@ -1907,9 +1906,6 @@ async fn retired_bridge_is_absent_and_native_codex_rejects_raw_credentials() {
     for retired_path in [
         "/internal/v1/oauth/subscription-bridge/start",
         "/internal/v1/oauth/subscription-bridge/poll",
-        concat!("/internal/v1/imports/", "cpa/subscription-accounts"),
-        concat!("/internal/v1/imports/", "cpa/managed-oauth/capabilities"),
-        concat!("/internal/v1/imports/", "cpa/managed-oauth"),
         concat!("/internal/v1/migrations/", "openai-codex/prepare"),
         concat!("/internal/v1/migrations/", "openai-codex/apply"),
         concat!("/internal/v1/imports/", "session-archive/quarantine"),

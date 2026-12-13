@@ -1,0 +1,41 @@
+:root { --ifm-color-primary: #146c67; }
+[data-theme='dark'] { --ifm-color-primary: #6adbd1; }
+.docs-search { display: flex; align-items: center; gap: .7rem; position: relative; }
+.docs-search input {
+  color: inherit;
+  background: var(--ifm-background-surface-color);
+  border: 1px solid var(--ifm-color-emphasis-400);
+  padding: .4rem;
+  border-radius: .4rem;
+  width: min(14rem, 36vw);
+}
+.docs-results {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  width: min(27rem, 85vw);
+  max-height: 65vh;
+  background: var(--ifm-background-surface-color);
+  box-shadow: var(--ifm-global-shadow-md);
+  overflow: auto;
+  padding: .75rem;
+}
+.docs-results a, .docs-results small { display: block; overflow-wrap: anywhere; }
+.docs-results a { padding: .5rem; }
+.docs-results small { color: var(--ifm-font-color-base); }
+@media (max-width: 640px) {
+  .navbar__title { display: none; }
+}
+.request-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: center;
+  margin-bottom: 1rem;
+}
+.request-options select {
+  padding: .4rem;
+  border-radius: .35rem;
+  background: var(--ifm-background-color);
+  color: var(--ifm-font-color-base);
+}

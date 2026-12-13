@@ -2612,7 +2612,7 @@ async fn upstream_deletion_readiness_keeps_multi_candidate_routes_and_history_vi
             CreateUpstreamAccountInput {
                 tenant_external_id: "deletion-readiness".into(),
                 name: "retired-upstream".into(),
-                driver: "cpa-gemini-oauth-legacy".into(),
+                driver: "retired-historical".into(),
                 config: json!({"base_url": "https://cloudcode-pa.googleapis.com"}),
                 credential: UpstreamCredential::None,
                 oauth_session_id: None,
@@ -2727,7 +2727,7 @@ async fn upstream_deletion_readiness_keeps_multi_candidate_routes_and_history_vi
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO generation_jobs (id, tenant_id, key_id, upstream_account_id, reservation_id, public_model, upstream_model, driver, status, request_object, estimated_units, next_attempt_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, 'deletion-ready-model', 'provider-model', 'cpa-gemini-oauth-legacy', 'failed', '{}', 1, 1, 1, 1)",
+        "INSERT INTO generation_jobs (id, tenant_id, key_id, upstream_account_id, reservation_id, public_model, upstream_model, driver, status, request_object, estimated_units, next_attempt_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, 'deletion-ready-model', 'provider-model', 'retired-historical', 'failed', '{}', 1, 1, 1, 1)",
     )
     .bind(Uuid::now_v7().to_string())
     .bind(retired.tenant_id.to_string())

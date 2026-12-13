@@ -1,6 +1,4 @@
 //! Read-only quota summary; no token refresh, onboarding, reset or model request.
-//! Wire evidence: CPA's official management panel at c12997e1a544374336ea385d5e9a9bbabe1e4767,
-//! src/utils/quota/{constants,builders}.ts: retrieveUserQuotaSummary groups/buckets.
 use super::*;
 use crate::provider::antigravity::Config;
 
@@ -127,8 +125,7 @@ fn fraction(value: &Value) -> Result<Option<f64>, &'static str> {
     value
         .as_f64()
         .or_else(|| {
-            // CPA builders passes remainingFraction through normalizeQuotaFraction.
-            // Support its explicit percent notation, retaining our finite/range bounds.
+            // Explicit percentages still need finite and range checks.
             let text = value.as_str()?.trim();
             if text.len() > 160 {
                 return None;
