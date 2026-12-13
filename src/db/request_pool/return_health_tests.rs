@@ -13,6 +13,19 @@ pub(super) async fn postgres_return_health_timeout_releases_slot(url: &str) {
     run_return_health_case(url, false, true).await;
 }
 
+async fn await_disposal(pool: &RequestPool, phase: &str) {
+    // Dropping a PoolConnection schedules maintenance. Its close/health
+    // budget and a subsequent connection's setup budget are independent.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool.size() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{phase}: old slot was not released before replacement checkout"));
+    assert_eq!(pool.active_transactions(), 0, "{phase}");
+}
+
 async fn run_return_health_case(url: &str, cancel_begin: bool, block_close: bool) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut endpoint = url::Url::parse(url).unwrap();
@@ -155,14 +168,7 @@ async fn run_return_health_case(url: &str, cancel_begin: bool, block_close: bool
         assert_eq!(pool.num_idle(), 0);
     }
     eprintln!("return-health phase=await-old-slot-release cancel_begin={cancel_begin}");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while pool.size() != 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("return health budget releases the stalled slot before replacement checkout");
-    assert_eq!(pool.active_transactions(), 0);
+    await_disposal(&pool, "stalled return or cancelled BEGIN").await;
     gate.send(false).unwrap();
     eprintln!("return-health phase=replacement-checkout cancel_begin={cancel_begin}");
     let mut reused = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
@@ -232,7 +238,11 @@ async fn run_return_health_case(url: &str, cancel_begin: bool, block_close: bool
         let mut marked = Transaction::begin(normal.into_pool(), None).await.unwrap();
         sqlx::query("SELECT 1").execute(&mut *marked).await.unwrap();
         marked.commit().await.unwrap();
-        let mut replacement = pool.acquire().await.unwrap();
+        await_disposal(&pool, "committed BEGIN with explicit close-on-drop").await;
+        let mut replacement = pool
+            .acquire()
+            .await
+            .expect("fresh checkout after explicit close must meet the original 150ms budget");
         let marked_replacement: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *replacement)
             .await
