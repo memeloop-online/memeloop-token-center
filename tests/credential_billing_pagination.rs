@@ -839,6 +839,16 @@ async fn exercise_credential_deletion(state: &AppState) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(manual.as_array().unwrap().len(), 1);
     assert_eq!(manual[0]["creation_source"], "manual");
+    let (status, _) = json_request(
+        state,
+        "GET",
+        &format!("/internal/v1/keys?tenant_external_id={tenant}&creation_source=manual_or_unknown"),
+        BOOTSTRAP_TOKEN,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let (_, api_only) = json_request(
         state,
         "GET",

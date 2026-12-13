@@ -285,6 +285,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await lifecycle.getByText('Manual workspace', { exact: true }).waitFor();
     const source = lifecycle.getByRole('combobox', { name: 'Created via', exact: true });
     assert.equal(await source.inputValue(), 'all');
+    assert.deepEqual(await source.locator('option').evaluateAll(options => options.map(option => option.getAttribute('value')).sort()), ['all', 'api', 'manual', 'unknown']);
     await lifecycle.getByText('API workspace', { exact: true }).waitFor();
     const initialList = (await calls(lifecycle)).find(call => call.startsWith('/internal/v1/keys?'));
     assert.ok(initialList);
