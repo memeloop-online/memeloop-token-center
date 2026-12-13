@@ -2,7 +2,6 @@
   "name": "mtc-docs",
   "private": true,
   "license": "Apache-2.0",
-  "type": "module",
   "scripts": {
     "dev": "node scripts/prepare.mjs && docusaurus start",
     "build": "node scripts/prepare.mjs && docusaurus build && node scripts/verify.mjs",

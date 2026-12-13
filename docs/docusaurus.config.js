@@ -1,6 +1,6 @@
 const languages = ['en', 'zh'];
 
-export default {
+module.exports = {
   title: 'Memeloop Token Center',
   url: `https://${process.env.GITHUB_REPOSITORY_OWNER || 'memeloop-online'}.github.io`,
   baseUrl: process.env.DOCS_BASE || '/',
