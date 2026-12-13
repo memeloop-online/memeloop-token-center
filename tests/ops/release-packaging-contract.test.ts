@@ -17,7 +17,7 @@ const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t
 test('only trusted checks use the isolated runner and cancellation skips evidence aggregation', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const selector = jobs.changes?.['runs-on'] ?? '';
-  const downstreamChecks = ['api-contract', 'migration-smoke', 'rust-suite', 'web'];
+  const downstreamChecks = ['api-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'web', 'web-browser', 'web-e2e'];
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
   for (const key of downstreamChecks) assert.equal(jobs[key]?.['runs-on'], jobs['api-contract']?.['runs-on']);
   const isolated = (environment: string, status: string) => runInNewContext(
@@ -285,11 +285,13 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.match(verification, /container=\$\(docker create "\$IMAGE"\)/);
   assert.ok(verification.includes('docker cp "$container:/usr/share/licenses/memeloop-token-center/third-party/." "$RUNNER_TEMP/final-licenses"'));
   assert.match(verification, /for name in object_store-LICENSE object_store-NOTICE humantime-duration-LICENSE-APACHE humantime-duration-LICENSE-MIT; do\s+test -s "\$RUNNER_TEMP\/final-licenses\/\$name"\s+cmp "\$RUNNER_TEMP\/release-service-input\/third-party-licenses\/\$name" "\$RUNNER_TEMP\/final-licenses\/\$name"\s+done/);
-  for (const jobName of ['repository-security', 'dependency-security', 'packaging']) {
-    assert.equal(parsed.jobs?.[jobName]?.if, undefined, `${jobName} must remain unconditional`);
+  assert.equal(parsed.jobs?.packaging?.if, undefined, 'packaging must remain unconditional');
+  for (const jobName of ['repository-security', 'dependency-security', 'api-contract']) {
+    assert.equal(parsed.jobs?.[jobName]?.needs, 'changes');
+    assert.equal(parsed.jobs?.[jobName]?.if, '${{ !cancelled() }}', `${jobName} must run even if scope detection fails`);
   }
-  assert.equal(parsed.jobs?.['api-contract']?.needs, 'changes');
-  assert.equal(parsed.jobs?.['api-contract']?.if, '${{ !cancelled() }}', 'API checks run even if scope detection fails');
+  const deny = parsed.jobs?.['dependency-security']?.steps?.find(step => step.run?.includes('cargo-deny-0.20.2-'))?.run ?? '';
+  assert.match(deny, /sha256sum --check --strict[\s\S]*"\$dir\/cargo-deny" --all-features check advisories bans licenses sources/);
   const scope = parsed.jobs?.changes?.steps?.find((step) => step.id === 'scope');
   assert.equal(scope?.env?.PR_HEAD_SHA, '${{ github.event.pull_request.head.sha }}');
   assert.ok(scope?.run?.includes('detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"'));
@@ -355,12 +357,14 @@ test('normal CI dispatch runs all validation and publishes only protected offici
       github, needs, steps, always: () => true, cancelled: () => cancelled, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
     }) === true;
   };
-  for (const name of ['web', 'api-contract']) {
+  for (const name of ['web', 'api-contract', 'repository-security', 'dependency-security']) {
     assert.equal(admits(jobs[name]?.if, true), false, `${name}: a cancelled dispatch does not schedule new work`);
     assert.equal(admits(jobs[name]?.if), true);
   }
   needs.changes!.result = 'failure';
-  assert.equal(admits(jobs['api-contract']?.if), true);
+  for (const name of ['api-contract', 'repository-security', 'dependency-security']) {
+    assert.equal(admits(jobs[name]?.if), true);
+  }
   needs.changes!.result = 'success';
   for (const name of ['publish-ghcr', 'verify-ghcr-release']) {
     assert.equal(admits(jobs[name]?.if), true, `${name}: protected official master`);
