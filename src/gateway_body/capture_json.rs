@@ -487,15 +487,21 @@ mod tests {
 
     #[tokio::test]
     async fn actual_shape_credit_moves_once_and_rejects_a_released_request() {
-        for rejected in [false, true] {
+        for (bytes, rejected) in [
+            (PAGE_BYTES, false),
+            (PAGE_BYTES + 1, false),
+            (PAGE_BYTES, true),
+        ] {
             let budget = ProxyMemoryBudget::new(1024 * 1024);
-            let value = serde_json::json!({"input":"多字节".repeat(4096)});
+            let overhead = br#"{"input":""}"#.len();
+            let value = serde_json::json!({"input":"x".repeat(bytes - overhead)});
             let wire = leased(&budget, Bytes::from(serde_json::to_vec(&value).unwrap()));
+            assert_eq!(wire.len(), bytes);
             let (mut parser, result) = CaptureJson::start_for_test(&budget);
             parser
                 .observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
                 .await;
-            assert!(
+            assert_eq!(
                 parser
                     .active
                     .as_ref()
@@ -505,7 +511,8 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .scratch
-                    .is_none()
+                    .is_some(),
+                bytes > PAGE_BYTES
             );
             parser
                 .finish(wire.len() as u64, blake3::hash(&wire).to_hex().as_str())
