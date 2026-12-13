@@ -412,6 +412,7 @@ pub(super) async fn finalize_streaming_lifecycle(input: StreamingFinalizationInp
     if let Some(conversation) = conversation.as_ref() {
         conversation.release_retained_upload();
     }
+    let conversation = conversation.filter(|_| state.body_backup_enabled());
     state.pending_terminals.submit_with_preparation(
         snapshot,
         memory.clone(),

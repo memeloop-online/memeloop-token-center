@@ -603,7 +603,7 @@ impl Database {
             .map(|started| started.reservation)
     }
 
-    pub(in crate::db) async fn start_proxy_forwarding_admission(
+    pub(crate) async fn start_proxy_forwarding_admission(
         &self,
         input: StartProxyRequest<'_>,
         upstream_model: Option<&str>,

@@ -80,7 +80,7 @@ pub(super) async fn create_audio_transcription(
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, AppError> {
     let key = authenticate_downstream(&headers, &state).await?;
-    let mut state = state.pin_application_plugins().await?;
+    let mut state = state.pin_body_backup().pin_application_plugins().await?;
     let form = parse_audio_transcription_form(
         multipart.map_err(|_| {
             AppError::BadRequest("request body must be multipart/form-data".to_owned())
@@ -146,7 +146,11 @@ pub(super) async fn create_audio_transcription(
             "audio transcription price must use second billing".into(),
         ));
     }
-    let request_object = format!("gap://{request_id}/request");
+    let request_object = if state.body_backup_enabled() {
+        format!("gap://{request_id}/request")
+    } else {
+        crate::BODY_BACKUP_DISABLED.to_owned()
+    };
     let upstream_form = upstream_form(form.file, &metadata, &route.upstream_model)?;
     let outbound_http = network::client_for_config_url_no_retry(
         &state.http,
@@ -877,7 +881,7 @@ async fn finish_audio_request(
 ) -> Result<(), AppError> {
     // Financial completion is independent of object-store availability. The
     // owned writer/root resolver binds a completed raw response separately.
-    let response_object = format!("gap://{request_id}/response");
+    let response_object = state.response_body_locator(request_id);
     state
         .db
         .finish_metered_synchronous_request(FinishMeteredSynchronousRequest {

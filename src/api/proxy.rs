@@ -970,19 +970,24 @@ async fn proxy_with_identity_and_conversation_spool(
     conversation_spool: Option<std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>>,
 ) -> Result<Response, AppError> {
     let mut cancellation = lifecycle::CancellationGuard::default();
-    let result = Box::pin(proxy_with_cancellation_guard(
-        state,
-        headers,
-        body,
-        protocol,
-        key,
-        pinned_route,
-        pinned_account,
-        memory,
-        conversation_spool,
-        &mut cancellation,
-    ))
-    .await;
+    let state = state.pin_body_backup();
+    let result = crate::REQUEST_BODY_BACKUP
+        .scope(
+            state.body_backup_enabled(),
+            Box::pin(proxy_with_cancellation_guard(
+                state,
+                headers,
+                body,
+                protocol,
+                key,
+                pinned_route,
+                pinned_account,
+                memory,
+                conversation_spool,
+                &mut cancellation,
+            )),
+        )
+        .await;
     cancellation.disarm();
     result
 }
@@ -1321,10 +1326,12 @@ async fn proxy_with_cancellation_guard(
         upstream_account_id,
         Some(primary.credential_generation),
     );
+    let backup = state.body_backup_enabled();
     let source_backed = conversation_spool.is_some();
     let source = match conversation_spool {
-        Some(source) => source,
-        None => std::sync::Arc::new(
+        Some(source) => Some(source),
+        None if !backup => None,
+        None => Some(std::sync::Arc::new(
             state
                 .responses_request_spool
                 .capture_with_memory(
@@ -1337,13 +1344,16 @@ async fn proxy_with_cancellation_guard(
                 )
                 .await
                 .map_err(|_| AppError::capacity_error("request_spool_read_failed"))?,
-        ),
+        )),
     };
-    let admitted_request_object = source
-        .object_locator()
-        .ok_or_else(|| AppError::internal("proxy_request_source_locator"))?
-        .to_owned();
-    let conversation_body = if source_backed {
+    let archival_source = source.as_ref().filter(|_| backup);
+    let admitted_request_object = match archival_source {
+        Some(source) => source
+            .object_locator()
+            .ok_or_else(|| AppError::internal("proxy_request_source_locator"))?,
+        None => crate::BODY_BACKUP_DISABLED,
+    };
+    let conversation_body = if let Some(source) = source.as_ref().filter(|_| source_backed) {
         ConversationBody::source_backed(
             source.clone(),
             original_request_json,
@@ -1353,27 +1363,40 @@ async fn proxy_with_cancellation_guard(
         drop(original_request_json);
         ConversationBody::InMemory(body.clone())
     };
-    let started_request = match state
-        .db
-        .start_proxy_request_with_source(
-            StartProxyRequest {
-                request_id,
-                key: &key,
-                price: &price,
-                input_token_ceiling,
-                output_token_ceiling,
-                protocol: protocol.name(),
-                model: &model,
-                request_object: &admitted_request_object,
-                upstream_account_id,
-                model_route_id,
-            },
-            &source,
-            Some(&primary.upstream_model),
-            output_token_limit,
-        )
-        .await
-    {
+    let input = StartProxyRequest {
+        request_id,
+        key: &key,
+        price: &price,
+        input_token_ceiling,
+        output_token_ceiling,
+        protocol: protocol.name(),
+        model: &model,
+        request_object: admitted_request_object,
+        upstream_account_id,
+        model_route_id,
+    };
+    let started = if let Some(source) = archival_source {
+        state
+            .db
+            .start_proxy_request_with_source(
+                input,
+                source,
+                Some(&primary.upstream_model),
+                output_token_limit,
+            )
+            .await
+    } else {
+        state
+            .db
+            .start_proxy_forwarding_admission(
+                input,
+                Some(&primary.upstream_model),
+                output_token_limit,
+                true,
+            )
+            .await
+    };
+    let started_request = match started {
         Ok(started) => started,
         Err(error) => {
             admission.finish(error.diagnostic_category(), None, Some(request_body_length));
@@ -3768,7 +3791,7 @@ async fn finish_buffered_request_before_deadline(
         bytes: body,
         _memory: response_buffer,
     });
-    let stored_response = format!("gap://{request_id}/response");
+    let stored_response = request.state.response_body_locator(request_id);
     let routing_session_id = request
         .conversation
         .as_ref()
@@ -3776,6 +3799,7 @@ async fn finish_buffered_request_before_deadline(
     let conversation = request
         .conversation
         .as_ref()
+        .filter(|_| request.state.body_backup_enabled())
         .and_then(ProxyConversation::take_for_terminal);
     let terminal = FinishProxyRequest {
         terminal_cause,
@@ -3804,8 +3828,12 @@ async fn finish_buffered_request_before_deadline(
         response_id.clone(),
         false,
         "buffered_response_ready",
-    )
-    .with_supplier_summary(&body);
+    );
+    let snapshot = if request.state.body_backup_enabled() {
+        snapshot.with_supplier_summary(&body)
+    } else {
+        snapshot
+    };
     request.state.pending_terminals.submit_with_preparation(
         snapshot,
         (),

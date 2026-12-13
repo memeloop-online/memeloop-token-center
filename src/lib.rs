@@ -98,6 +98,7 @@ const PROXY_ARCHIVE_STREAM_CONCURRENCY: usize = 4;
 #[derive(Clone)]
 pub struct AppState {
     pub runtime_settings: Arc<runtime_settings::RuntimeSettings>,
+    request_body_backup: Option<bool>,
     pub config: Arc<Config>,
     pub(crate) service_auth_role: Option<config::RuntimeRole>,
     // Enabled only on explicitly assembled human-facing control routes.
@@ -168,7 +169,46 @@ fn plugin_initialization_error(error: crate::error::AppError) -> InitializationE
     }
 }
 
+tokio::task_local! {
+    pub(crate) static REQUEST_BODY_BACKUP: bool;
+}
+
+pub(crate) const BODY_BACKUP_DISABLED: &str =
+    r#"metadata-only-json:{"reason":"body_backup_disabled"}"#;
+
+pub(crate) fn request_body_backup_allowed() -> bool {
+    REQUEST_BODY_BACKUP
+        .try_with(|enabled| *enabled)
+        .unwrap_or(runtime_settings::RuntimeSettings::DEFAULT_RAW_BODY_BACKUP_ENABLED)
+}
+
 impl AppState {
+    pub(crate) fn body_backup_enabled(&self) -> bool {
+        self.request_body_backup
+            .or_else(|| REQUEST_BODY_BACKUP.try_with(|enabled| *enabled).ok())
+            .unwrap_or_else(|| {
+                self.runtime_settings.resolve(
+                    runtime_settings::RuntimeSettings::RAW_BODY_BACKUP_ENABLED,
+                    u64::from(self.config.raw_body_backup_enabled),
+                ) != 0
+            })
+    }
+
+    // Explicitly carry the admission decision into detached stream owners,
+    // which do not inherit task-local settings.
+    pub(crate) fn pin_body_backup(mut self) -> Self {
+        self.request_body_backup = Some(self.body_backup_enabled());
+        self
+    }
+
+    pub(crate) fn response_body_locator(&self, request_id: uuid::Uuid) -> String {
+        if self.body_backup_enabled() {
+            format!("gap://{request_id}/response")
+        } else {
+            BODY_BACKUP_DISABLED.to_owned()
+        }
+    }
+
     pub async fn drain_proxy_tasks(&self) {
         self.proxy_lifecycles.wait_for_idle().await;
         // Header-only captures may still be waiting for their first body and
@@ -458,6 +498,7 @@ impl AppState {
             config: Arc::new(config),
             service_auth_role: None,
             operator_browser_auth: false,
+            request_body_backup: None,
             db,
             persistence_db,
             persistence,
