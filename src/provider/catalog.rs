@@ -1100,7 +1100,7 @@ impl ProviderCatalog {
         &self.types
     }
 
-    pub(crate) fn stored_driver_ids(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn oauth_refresh_driver_ids(&self) -> impl Iterator<Item = &str> {
         self.list()
             .iter()
             .map(|provider| provider.id.as_str())
@@ -1109,6 +1109,13 @@ impl ProviderCatalog {
                     .iter()
                     .filter_map(|&(alias, target)| self.is_public(target).then_some(alias)),
             )
+            // Quota rejection recovery also serves existing Antigravity accounts
+            // independently of the plugin that exposes interactive onboarding.
+            .chain(std::iter::once(crate::provider::antigravity::DRIVER))
+    }
+
+    pub(crate) fn allows_oauth_refresh(&self, driver: &str) -> bool {
+        self.oauth_refresh_driver_ids().any(|id| id == driver)
     }
 
     /// Public provider types are the only drivers accepted for new accounts,

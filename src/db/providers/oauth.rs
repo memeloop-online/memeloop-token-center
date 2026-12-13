@@ -1674,7 +1674,7 @@ impl Database {
         catalog: &crate::provider::ProviderCatalog,
     ) -> Result<Vec<(Uuid, i64)>, AppError> {
         // Filter before LIMIT so retired accounts cannot starve active providers.
-        let drivers = catalog.stored_driver_ids().collect::<Vec<_>>();
+        let drivers = catalog.oauth_refresh_driver_ids().collect::<Vec<_>>();
         if drivers.is_empty() {
             return Ok(Vec::new());
         }
