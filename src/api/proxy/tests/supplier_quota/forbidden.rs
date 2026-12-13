@@ -848,21 +848,14 @@ async fn pinned_kimi_chat_applies_wire_alias_and_history_before_loopback() {
         .expect(1)
         .mount(&upstream)
         .await;
-    let mut fixture = resilient_route_fixture("kimi-wire-alias", &[(upstream.uri(), 0)]).await;
+    // The grant freezes the route's model. Establish the real alias and price
+    // before issuing the key instead of editing an already published route.
+    let mut fixture =
+        resilient_route_fixture_with_models("kimi-wire-alias", &[(upstream.uri(), 0)], |_| {
+            "kimi-k2.7-code".into()
+        })
+        .await;
     let pool = install_native_kimi_primary(&fixture).await;
-    let model = "kimi-k2.7-code";
-    fixture
-        .state
-        .db
-        .upsert_model_price(model, "USD", Decimal::ONE, Decimal::ONE)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE model_routes SET upstream_model=$1 WHERE upstream_account_id=$2")
-        .bind(model)
-        .bind(fixture.accounts[0].to_string())
-        .execute(&pool)
-        .await
-        .unwrap();
     bind_signed_kimi_refusal(&mut fixture, &pool, "fixture", "fixture", installed).await;
     let request = Request::post("/v1/chat/completions")
         .header(header::CONTENT_TYPE,"application/json")
