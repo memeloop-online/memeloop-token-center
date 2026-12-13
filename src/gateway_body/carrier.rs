@@ -44,6 +44,7 @@ impl LeasedCaptureSegment {
 }
 
 pub(crate) struct CarrierCapture {
+    first_page_bytes: usize,
     memory: Arc<ProxyMemoryBudget>,
     workspace: Option<Arc<crate::api::proxy::persistence::Persistence>>,
     archive: Option<ArchiveStore>,
@@ -61,6 +62,7 @@ impl CarrierCapture {
         staging: ArchiveStagingKey,
     ) -> Self {
         Self {
+            first_page_bytes: CAPTURE_PAGE_BYTES,
             memory,
             workspace: None,
             archive,
@@ -70,6 +72,13 @@ impl CarrierCapture {
             capture_json: None,
             response_spill_groups: false,
         }
+    }
+
+    pub(crate) fn with_request_length(mut self, length: Option<usize>) -> Self {
+        if let Some(bytes @ 1..CAPTURE_PAGE_BYTES) = length {
+            self.first_page_bytes = bytes;
+        }
+        self
     }
 
     pub(crate) fn with_background_spill(
@@ -483,6 +492,13 @@ impl BodyCarrier {
             source.staging.purpose,
             crate::archive_staging::ArchiveStagingPurpose::Request
         ) && parent.is_none();
+        // A short declared body fits in one allocation, even across many frames.
+        // An underestimated length affects only the first page.
+        let mut page_bytes = if request_pages {
+            capture.first_page_bytes
+        } else {
+            CAPTURE_PAGE_BYTES
+        };
         let mut page: Option<CapturePage> = None;
         let mut hash = blake3::Hasher::new();
         let mut pending_spill: Option<CaptureSpill> = None;
@@ -540,6 +556,7 @@ impl BodyCarrier {
             hash.update(&chunk);
             if let Some(credit) = credit {
                 if let Some(page) = page.take() {
+                    page_bytes = CAPTURE_PAGE_BYTES;
                     source.finish_capture_page(page, &mut capture_json).await;
                 }
                 // Only background response capture may trade a native frame for
@@ -629,14 +646,10 @@ impl BodyCarrier {
             let mut remaining = chunk;
             while !remaining.is_empty() {
                 if let Some(tail) = page.as_mut() {
-                    let count = remaining.len().min(CAPTURE_PAGE_BYTES - tail.bytes.len());
-                    let needed = tail.bytes.len() + count;
-                    if needed > tail.bytes.capacity() {
-                        tail.bytes
-                            .reserve(needed.next_power_of_two() - tail.bytes.len());
-                    }
+                    let count = remaining.len().min(page_bytes - tail.bytes.len());
                     tail.bytes.extend_from_slice(&remaining.split_to(count));
-                    if tail.bytes.len() == CAPTURE_PAGE_BYTES {
+                    if tail.bytes.len() == page_bytes {
+                        page_bytes = CAPTURE_PAGE_BYTES;
                         source
                             .finish_capture_page(page.take().unwrap(), &mut capture_json)
                             .await;
@@ -645,7 +658,7 @@ impl BodyCarrier {
                 }
                 // Bounded owned allocations prevent a small slice from pinning
                 // an arbitrarily large input frame for the lifetime of a request.
-                let part = remaining.split_to(remaining.len().min(CAPTURE_PAGE_BYTES));
+                let part = remaining.split_to(remaining.len().min(page_bytes));
                 if parent.as_ref().is_some_and(|parent| parent.owns_ram(&part)) {
                     if let Some(observer) = capture_json.as_mut() {
                         spill_observation.position = spill_observation::CapturePosition::Observer;
@@ -658,10 +671,8 @@ impl BodyCarrier {
                         .push(Arc::new(Mutex::new(Segment::Ram(part))));
                     continue;
                 }
-                // Pay for the whole page before reading more frames, but grow
-                // the actual buffer only as data arrives, even without Content-Length.
                 let credit_bytes = if request_pages {
-                    CAPTURE_PAGE_BYTES
+                    page_bytes
                 } else {
                     part.len()
                 };
@@ -733,14 +744,15 @@ impl BodyCarrier {
                     }
                 };
                 if request_pages {
-                    let mut bytes = BytesMut::with_capacity(part.len().next_power_of_two());
+                    let mut bytes = BytesMut::with_capacity(page_bytes);
                     bytes.extend_from_slice(&part);
                     page = Some(CapturePage {
                         bytes,
                         lease,
                         retained,
                     });
-                    if part.len() == CAPTURE_PAGE_BYTES {
+                    if part.len() == page_bytes {
+                        page_bytes = CAPTURE_PAGE_BYTES;
                         source
                             .finish_capture_page(page.take().unwrap(), &mut capture_json)
                             .await;
@@ -1721,7 +1733,8 @@ mod tests {
                 std::time::Duration::from_secs(5),
                 BodyCarrier::capture(
                     stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>)),
-                    CarrierCapture::new(memory.clone(), None, key()),
+                    CarrierCapture::new(memory.clone(), None, key())
+                        .with_request_length(Some(expected.len())),
                 ),
             )
             .await
@@ -1772,7 +1785,7 @@ mod tests {
         let expected = Bytes::from(vec![b'y'; 64 * 1024 + 300]);
         let source = BodyCarrier::capture(
             stream::iter([Ok::<_, std::io::Error>(expected.clone())]),
-            CarrierCapture::new(memory.clone(), None, key()),
+            CarrierCapture::new(memory.clone(), None, key()).with_request_length(Some(300)),
         )
         .await
         .unwrap();
