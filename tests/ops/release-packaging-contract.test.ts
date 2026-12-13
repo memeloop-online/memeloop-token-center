@@ -6,13 +6,36 @@ import { parse } from 'yaml';
 import { contains, occurrences, read, repository, run } from './contract-helpers.ts';
 
 type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, unknown> };
-type WorkflowJob = { outputs?: Record<string, string>; if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
+type WorkflowJob = { 'runs-on'?: string; outputs?: Record<string, string>; if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
 type Workflow = {
   on?: Record<string, unknown>;
   concurrency?: { group?: string; 'cancel-in-progress'?: boolean | string };
   jobs?: Record<string, WorkflowJob>;
 };
 const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
+
+test('only trusted lightweight checks use the isolated runner and cancellation skips evidence aggregation', () => {
+  const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const selector = jobs.changes?.['runs-on'] ?? '';
+  assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on'] === selector).sort(), ['api-contract', 'changes', 'web']);
+  const repo = 'memeloop-online/memeloop-token-center';
+  const runner = (event: string, ref: string, head = repo, user = 'User', repository = repo) =>
+    runInNewContext(selector.slice(3, -2), { github: {
+      event_name: event, ref, repository, event: { pull_request: { head: { repo: { full_name: head } }, user: { type: user } } },
+    } });
+  const master = 'refs/heads/master';
+  const pr = 'refs/pull/1/merge';
+  assert.equal(runner('push', master), 'k3s-staging-runner');
+  assert.equal(runner('workflow_dispatch', master), 'k3s-staging-runner');
+  assert.equal(runner('pull_request', pr), 'k3s-staging-runner');
+  assert.equal(runner('pull_request', pr, 'external/fork'), 'ubuntu-latest');
+  assert.equal(runner('pull_request', pr, repo, 'Bot'), 'ubuntu-latest');
+  assert.equal(runner('pull_request_target', master), 'ubuntu-latest');
+  assert.equal(runner('push', 'refs/tags/v1.0.0'), 'ubuntu-latest');
+  assert.equal(runner('workflow_dispatch', 'refs/heads/other'), 'ubuntu-latest');
+  assert.equal(runner('push', master, repo, 'User', 'external/fork'), 'ubuntu-latest');
+  assert.match(jobs.web?.if ?? '', /!cancelled\(\)/);
+});
 
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {
   const action = 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02';
