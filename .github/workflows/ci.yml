@@ -23,7 +23,8 @@ jobs:
       ${{ github.repository == 'memeloop-online/memeloop-token-center' &&
           ((github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
            (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-            github.event.pull_request.user.type == 'User')) &&
+            github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User' &&
+            github.triggering_actor == github.actor)) &&
           'k3s-staging-runner' || 'ubuntu-latest' }}
     outputs:
       rust: ${{ steps.scope.outputs.rust }}

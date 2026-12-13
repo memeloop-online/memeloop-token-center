@@ -19,9 +19,10 @@ test('only trusted lightweight checks use the isolated runner and cancellation s
   const selector = jobs.changes?.['runs-on'] ?? '';
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on'] === selector).sort(), ['api-contract', 'changes', 'web']);
   const repo = 'memeloop-online/memeloop-token-center';
-  const runner = (event: string, ref: string, head = repo, user = 'User', repository = repo) =>
+  const runner = (event: string, ref: string, head = repo, user = 'User', repository = repo, sender = 'User', trigger = 'author') =>
     runInNewContext(selector.slice(3, -2), { github: {
-      event_name: event, ref, repository, event: { pull_request: { head: { repo: { full_name: head } }, user: { type: user } } },
+      event_name: event, ref, repository, actor: 'author', triggering_actor: trigger,
+      event: { sender: { type: sender }, pull_request: { head: { repo: { full_name: head } }, user: { type: user } } },
     } });
   const master = 'refs/heads/master';
   const pr = 'refs/pull/1/merge';
@@ -30,11 +31,18 @@ test('only trusted lightweight checks use the isolated runner and cancellation s
   assert.equal(runner('pull_request', pr), 'k3s-staging-runner');
   assert.equal(runner('pull_request', pr, 'external/fork'), 'ubuntu-latest');
   assert.equal(runner('pull_request', pr, repo, 'Bot'), 'ubuntu-latest');
+  assert.equal(runner('pull_request', pr, repo, 'User', repo, 'Bot'), 'ubuntu-latest');
+  assert.equal(runner('pull_request', pr, repo, 'User', repo, 'User', 'other'), 'ubuntu-latest');
   assert.equal(runner('pull_request_target', master), 'ubuntu-latest');
   assert.equal(runner('push', 'refs/tags/v1.0.0'), 'ubuntu-latest');
   assert.equal(runner('workflow_dispatch', 'refs/heads/other'), 'ubuntu-latest');
   assert.equal(runner('push', master, repo, 'User', 'external/fork'), 'ubuntu-latest');
-  assert.match(jobs.web?.if ?? '', /!cancelled\(\)/);
+  const aggregate = (cancelled: boolean, enabled: boolean) => runInNewContext(jobs.web?.if ?? '', {
+    always: () => true, cancelled: () => cancelled, needs: { changes: { outputs: { web: String(enabled) } } },
+  });
+  assert.equal(aggregate(false, true), true);
+  assert.equal(aggregate(true, true), false);
+  assert.equal(aggregate(false, false), false);
 });
 
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {
