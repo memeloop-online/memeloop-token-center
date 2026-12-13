@@ -1,4 +1,5 @@
 import { createRoot } from 'react-dom/client';
+import { operatorFixtureSession } from '../support/operator-session-fixture';
 
 import { AppBootstrap } from '../../src/app/AppBootstrap';
 import { AppShell } from '../../src/app/AppShell';
@@ -74,7 +75,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       window.degradedOidc.deferSession = false;
       status = await new Promise<number>(resolve => { releaseSession = resolve; });
     }
-    return status === 200 ? Response.json({ session_epoch: epoch }) : new Response(null, { status });
+    return status === 200 ? Response.json({ ...operatorFixtureSession, session_epoch: epoch }) : new Response(null, { status });
   }
   if (url.pathname === '/operator/auth/logout') {
     window.degradedOidc.logoutRequests.push({ method, credentials: init?.credentials, cache: init?.cache, redirect: init?.redirect, authorization: new Headers(init?.headers).has('Authorization') });

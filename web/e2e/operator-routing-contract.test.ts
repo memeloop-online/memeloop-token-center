@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { tenantForCredential } from '../src/credentialStorage.js';
 import { operatorRouteKeys } from '../src/operator/scope/operatorRoutes.js';
+import { needsOperatorTenant, operatorRoutesFor } from '../src/operator/scope/operatorAccess.js';
 
 const operator = readFileSync(new URL('../src/operator/Operator.tsx', import.meta.url), 'utf8');
 const scope = readFileSync(new URL('../src/operator/hooks/useOperatorScope.ts', import.meta.url), 'utf8');
@@ -30,8 +31,8 @@ test('sessions are a first-class operator route and all page keys are explicit',
     'pricing', 'tenants', 'credentials', 'service-credentials', 'plugins', 'system-settings',
   ]);
   assert.match(operator, /case 'sessions': page = <SessionsPage/);
-  assert.match(operator, /case 'tenants': page = <IdentityPage session=\{sessionDisplay\} tab="tenants"/);
-  assert.match(operator, /case 'service-credentials': page = <IdentityPage session=\{sessionDisplay\} tab="service-credentials"/);
+  assert.match(operator, /case 'tenants': page = <IdentityPage allowedRoutes=\{allowedRoutes\} session=\{sessionDisplay\} tab="tenants"/);
+  assert.match(operator, /case 'service-credentials': page = <IdentityPage allowedRoutes=\{allowedRoutes\} session=\{sessionDisplay\} tab="service-credentials"/);
   assert.match(operator, /case 'proxy-groups': page = <ProxyGroupsPage/);
   // Requests and generations share one RequestWorkspace; its mode switch only
   // navigates between those two routes, so sessions keep an independent page.
@@ -40,10 +41,24 @@ test('sessions are a first-class operator route and all page keys are explicit',
   assert.match(operator, /onModeChange=\{\(mode\) => navigate\(mode\)\}/);
 });
 
+test('workspace access follows required reads, tenant binding and global authority', () => {
+  const tenant = { authorizationScope: 'tenant', scopes: ['requests:read', 'service_tokens:read', 'tenants:read'] } as const;
+  assert.deepEqual(operatorRoutesFor(tenant, true), ['overview', 'requests', 'sessions', 'usage', 'generations', 'pricing']);
+  assert.deepEqual(operatorRoutesFor({ ...tenant, scopes: ['prices:read'] }, true), ['pricing']);
+  assert.deepEqual(operatorRoutesFor(tenant, false), []);
+  const service = { authorizationScope: 'global', scopes: ['service_tokens:read'] } as const;
+  assert.equal(needsOperatorTenant(service), false);
+  assert.deepEqual(operatorRoutesFor(service, false), ['service-credentials']);
+  assert.deepEqual(operatorRoutesFor({ ...tenant, scopes: ['providers:read', 'providers:write'] }, true), ['providers']);
+  assert.deepEqual(operatorRoutesFor({ ...service, scopes: ['providers:read', 'providers:write'] }, true), ['providers', 'proxy-groups']);
+  assert.deepEqual(operatorRoutesFor({ ...service, scopes: ['keys:read', 'schemas:read'] }, true), ['credentials']);
+  for (const scopes of [null, [], ['*'], ['keys:write']]) assert.deepEqual(operatorRoutesFor({ ...service, scopes }, true), []);
+});
+
 test('session discovery permits only tenant and plugin directories before a page mounts', () => {
   assert.match(scope, /loadAllControlPages<TenantView>\('\/internal\/v1\/tenants', controller\.signal/);
   assert.deepEqual([...scope.matchAll(/\/internal\/v1\/[\w/-]+/g)].map(match => match[0]).sort(),
-    ['/internal/v1/plugins', '/internal/v1/tenants']);
+    ['/internal/v1/plugins', '/internal/v1/tenant-management', '/internal/v1/tenants']);
   assert.match(scope, /directoryAttempt\.authorize\(sessionKey\)/);
 });
 

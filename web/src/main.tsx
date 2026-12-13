@@ -26,12 +26,12 @@ function Loading() {
 
 function Application() {
   const { surface, route, context, navigate } = useAppLocation();
-  function renderWorkspace(content: ReactNode, pluginNavigation?: PluginNavigationSection[]) {
-    return <AppShell surface={surface} route={route} onNavigate={navigate} pluginNavigation={pluginNavigation}>{content}</AppShell>;
+  function renderWorkspace(content: ReactNode, pluginNavigation?: PluginNavigationSection[], allowedRoutes?: ReadonlySet<string>) {
+    return <AppShell surface={surface} route={route} onNavigate={navigate} pluginNavigation={pluginNavigation} allowedRoutes={allowedRoutes}>{content}</AppShell>;
   }
   return <NavigationGuardProvider controller={navigate.navigationGuard}>
     {surface === 'operator'
-      ? <Suspense fallback={<Loading />}><Operator route={route as OperatorRouteKey} navigationContext={context} onRouteChange={navigate} renderWorkspace={renderWorkspace} showNavigation={false} /></Suspense>
+      ? <Suspense fallback={<Loading />}><Operator route={route as OperatorRouteKey} navigationContext={context} onRouteChange={navigate} onReplaceRoute={next => navigate(next, true)} renderWorkspace={renderWorkspace} showNavigation={false} /></Suspense>
       : <SelfPortal route={route as SelfPortalRoute} onRouteChange={navigate} renderWorkspace={renderWorkspace} showNavigation={false} />}
   </NavigationGuardProvider>;
 }

@@ -8,6 +8,7 @@ declare global {
   interface Window {
     loginCycleFixture: {
       calls: number;
+      directories: string[];
       writeCalls: number;
       write: () => Promise<unknown>;
       previousWrite: () => Promise<unknown>;
@@ -35,6 +36,56 @@ test('cookie session discovery commits all 101 tenants only after the last page 
   const fixturePort = address.port;
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
+    for (const access of ['bound', 'global', 'unknown', 'managed', 'manual']) {
+      const page = await browser.newPage();
+      await page.addInitScript(() => localStorage.setItem('mtc.operator.tenant.v1', 'stale'));
+      await page.goto(`http://127.0.0.1:${fixturePort}/e2e/fixtures/operator-login-cycle.html?access=${access}`);
+      await page.waitForFunction(() => window.loginCycleFixture.state.status === 'ready');
+      const result = await page.evaluate(() => {
+        const { state, directories } = window.loginCycleFixture;
+        return { tenant: state.tenant, count: state.count, directories };
+      });
+      assert.deepEqual(result, {
+        tenant: access === 'bound' || access === 'managed' ? access : '',
+        count: access === 'bound' || access === 'managed' ? 1 : 0,
+        directories: access === 'managed' ? ['/internal/v1/tenant-management'] : [],
+      }, access);
+      const select = page.getByRole('button', { name: 'Choose tenant' });
+      if (access === 'manual') {
+        await select.click();
+        await page.waitForFunction(() => window.loginCycleFixture.state.tenant === 'manual-id');
+        await page.evaluate(() => window.loginCycleFixture.invoke('refresh'));
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        const manual = await page.evaluate(() => ({
+          tenant: window.loginCycleFixture.state.tenant,
+          count: window.loginCycleFixture.state.count,
+          saved: localStorage.getItem('mtc.operator.tenant.v1'),
+        }));
+        assert.deepEqual(manual, { tenant: 'manual-id', count: 0, saved: 'stale' });
+        await page.reload();
+        await page.waitForFunction(() => window.loginCycleFixture.state.status === 'ready');
+        assert.equal(await page.evaluate(() => window.loginCycleFixture.state.tenant), '');
+      } else assert.equal(await select.count(), 0);
+      await page.close();
+    }
+    const downgraded = await browser.newPage();
+    await downgraded.goto(`http://127.0.0.1:${fixturePort}/e2e/fixtures/operator-login-cycle.html?access=downgrade`);
+    await downgraded.waitForFunction(() => window.loginCycleFixture.calls === 2);
+    await downgraded.evaluate(() => window.loginCycleFixture.release(200));
+    await downgraded.locator('output[data-plugin=true][data-access=true]').waitFor();
+    const originalKey = await downgraded.evaluate(() => window.loginCycleFixture.state.sessionKey);
+    await downgraded.evaluate(() => window.loginCycleFixture.invoke('refresh'));
+    await downgraded.waitForFunction(() => window.loginCycleFixture.calls === 4);
+    await downgraded.locator('output[data-plugin=false][data-access=false]').waitFor();
+    await downgraded.evaluate(() => window.loginCycleFixture.release(503));
+    await downgraded.waitForFunction(() => window.loginCycleFixture.state.status === 'unavailable');
+    const revoked = await downgraded.evaluate(() => window.loginCycleFixture.state);
+    assert.notEqual(revoked.sessionKey, originalKey);
+    assert.equal(revoked.validated, false);
+    assert.equal(revoked.tenant, '');
+    assert.equal(revoked.count, 0);
+    assert.equal(await downgraded.locator('output[data-plugin=false][data-access=false]').count(), 1);
+    await downgraded.close();
     for (const outcome of ['success', 'failure', 'cancel', 'changed', 'replacement'] as const) {
       const page = await browser.newPage();
       await page.addInitScript(() => {

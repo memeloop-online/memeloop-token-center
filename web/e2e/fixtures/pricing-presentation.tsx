@@ -14,6 +14,7 @@ import '../../src/theme.css';
 
 const policy = { requests_per_minute: 4294967295, tokens_per_minute: 9007199254740991, max_concurrency: 4294967295, daily_budget: null, weekly_budget: '1234567', lifetime_budget: null };
 const workspace = new URLSearchParams(location.search).has('workspace');
+const only = new URLSearchParams(location.search).get('only');
 const catalogFailure = new URLSearchParams(location.search).has('catalog-failure');
 const tableStates = new URLSearchParams(location.search).has('table-states');
 function TableStates() {
@@ -35,6 +36,7 @@ if (workspace) {
   window.fetch = async (input, options) => {
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, location.origin);
     const path = url.pathname;
+    if (only) document.body.dataset.reads = `${document.body.dataset.reads ?? ''}${path} `;
     if (path.endsWith('/usage-summary')) return new Promise<Response>(resolve => { releaseUsage = resolve; });
     if (path === '/internal/v1/model-prices' && catalogFailure && url.searchParams.has('after_model')) return respond({ error: { code: 'unavailable', message: 'Fixture second catalog page unavailable' } }, 503);
     if (path === '/internal/v1/model-prices') return respond((catalogFailure ? Array.from({ length: 200 }, (_, index) => index === 0 ? 'active-model' : `saved-${String(index).padStart(4, '0')}`) : ['active-model', 'unused-model']).map(model => ({
@@ -57,7 +59,7 @@ activateOperatorFixtureSession('fixture-operator');
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider>{tableStates ? <TableStates /> : workspace ? <main style={{ padding: 16 }}>
   <button onClick={() => releaseUsage?.(respond({ models: [{ model: 'active-model', calls: 7, input_tokens: 100, output_tokens: 20 }, { model: 'missing-model', calls: 2, input_tokens: 20, output_tokens: 5 }] }))}>Complete usage</button>
   <button onClick={() => releaseUsage?.(respond({ error: { code: 'unavailable', message: 'Fixture usage unavailable' } }, 503))}>Fail usage</button>
-  <PricingPage token="fixture-operator" tenant="fixture" writeTenant="fixture" />
+  <PricingPage token="fixture-operator" tenant="fixture" writeTenant="fixture" pricingAccess={only ? { models: only === 'models', generations: only === 'generations' } : undefined} />
 </main> : <main style={{ padding: 16 }}>
   <section aria-label="Unlimited credential"><CredentialPolicySummary currency="USD" policy={{ ...policy, enforcement_mode: 'metered_unlimited' }} /></section>
   <section aria-label="Prepaid credential"><CredentialPolicySummary currency="USD" policy={{ ...policy, enforcement_mode: 'prepaid' }} /></section>

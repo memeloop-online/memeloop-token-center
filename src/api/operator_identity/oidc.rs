@@ -502,17 +502,20 @@ pub(in crate::api) async fn session_context(
         } else {
             "global"
         };
-        Ok::<_, AppError>(
-            Json(json!({
-                "session_epoch": session.session_epoch,
-                "display_name": display_name,
-                "authorization_scope": authorization_scope,
-                "scopes": identity.scopes,
-                "groups": session.groups,
-                "roles": session.roles,
-            }))
-            .into_response(),
-        )
+        let mut context = json!({
+            "session_epoch": session.session_epoch,
+            "display_name": display_name,
+            "authorization_scope": authorization_scope,
+            "scopes": identity.scopes,
+            "groups": session.groups,
+            "roles": session.roles,
+        });
+        // A tenant-bound operator already has one exact resource scope, even
+        // without the request-log permission required by the tenant directory.
+        if let Some(tenant) = identity.tenant_external_id {
+            context["tenant_external_id"] = json!(tenant);
+        }
+        Ok::<_, AppError>(Json(context).into_response())
     }
     .await;
     let mut response = match result {

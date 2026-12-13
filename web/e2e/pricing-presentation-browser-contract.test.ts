@@ -35,6 +35,16 @@ test('pricing comparison, deferred usage, provenance and editor drafts remain tr
       await page.setViewportSize({ width, height: 900 });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     }
+    for (const only of ['models', 'generations']) {
+      await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/pricing-presentation.html?workspace&only=${only}`);
+      const models = only === 'models';
+      const expected = models ? ['/internal/v1/model-prices', '/internal/v1/model-prices/usage-summary'] : ['/internal/v1/generation-prices'];
+      await page.waitForFunction(paths => paths.every(path => document.body.dataset.reads?.includes(`${path} `)), expected);
+      if (models) await page.locator('.token-pricing-table').getByText('active-model', { exact: true }).waitFor();
+      assert.equal(await page.locator('.token-pricing-table').count(), models ? 1 : 0);
+      assert.equal(await page.locator('.pricing-page > article:not(.pricing-overview) table').count(), models ? 0 : 1);
+      assert.deepEqual((await page.locator('body').getAttribute('data-reads'))?.trim().split(' ').sort(), expected);
+    }
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/pricing-presentation.html?workspace`);
     const table = page.locator('.token-pricing-table');
     await table.getByText('active-model', { exact: true }).waitFor();
