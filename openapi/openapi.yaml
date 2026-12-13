@@ -5611,6 +5611,51 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
+  /internal/v1/system-settings/runtime:
+    get:
+      tags: [System]
+      operationId: getRuntimeSettings
+      summary: Read global overrides, resolved values and their sources
+      security: [{ serviceBearer: [] }]
+      x-required-scope: providers:read
+      x-global-operator-only: true
+      responses:
+        '200':
+          description: Current policy revision. Connection limits apply when pools are rebuilt.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RuntimeSettingsView' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      tags: [System]
+      operationId: putRuntimeSettings
+      summary: Replace global runtime overrides and record an audit receipt
+      description: Omit a key to inherit its Helm value or, when absent, the role-specific application default. Effective values include the allowed range. Only the routing preparation timeout accepts zero.
+      security: [{ serviceBearer: [] }]
+      x-required-scope: providers:write
+      x-global-operator-only: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_revision, settings]
+              additionalProperties: false
+              properties:
+                expected_revision: { type: integer, minimum: 0 }
+                settings: { $ref: '#/components/schemas/RuntimeOverrides' }
+      responses:
+        '200':
+          description: Installed revision after durable commit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RuntimeSettingsView' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /internal/v1/system-settings/http:
     get:
       tags: [System]
@@ -12709,6 +12754,35 @@ components:
         request_timeout_ms: { $ref: '#/components/schemas/EffectiveHttpDuration' }
         pool_idle_timeout_ms: { $ref: '#/components/schemas/EffectiveHttpDuration' }
         pool_max_idle_per_host: { $ref: '#/components/schemas/EffectiveHttpPoolSize' }
+    RuntimeOverrides:
+      type: object
+      additionalProperties: false
+      properties:
+        operator_oidc_session_seconds: { type: integer, minimum: 1, maximum: 4294967295 }
+        operator_oidc_membership_seconds: { type: integer, minimum: 1, maximum: 4294967295 }
+        operator_oidc_flow_seconds: { type: integer, minimum: 1, maximum: 4294967295 }
+        group_routing_preparation_timeout_millis: { type: integer, minimum: 0, maximum: 4294967295 }
+        database_max_connections: { type: integer, minimum: 1, maximum: 4294967295 }
+        database_aux_pool_max_connections: { type: integer, minimum: 1, maximum: 4294967295 }
+        projection_batch_limit: { type: integer, minimum: 1, maximum: 4294967295 }
+        conversation_projection_concurrency: { type: integer, minimum: 1, maximum: 4294967295 }
+    RuntimeSettingsView:
+      type: object
+      required: [revision, settings, effective]
+      properties:
+        revision: { type: integer, minimum: 0 }
+        settings: { $ref: '#/components/schemas/RuntimeOverrides' }
+        effective:
+          type: object
+          additionalProperties:
+            type: object
+            required: [value, source, min, max]
+            properties:
+              value: { type: integer }
+              projector_value: { type: integer }
+              source: { type: string, enum: [operator, helm, application_default] }
+              min: { type: integer }
+              max: { type: integer }
     HttpSettingsView:
       type: object
       additionalProperties: false

@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::OperatorOidcTiming;
 use axum::response::Redirect;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
@@ -6,13 +7,35 @@ use sha2::{Digest, Sha256};
 
 const COOKIE: &str = "__Host-mtc-operator";
 const FLOW_COOKIE: &str = "__Host-mtc-operator-flow";
-const SESSION_SECONDS: i64 = 900;
+
+fn session_seconds(
+    timing: OperatorOidcTiming,
+    session: &Session,
+    now: i64,
+    id_token_exp: i64,
+) -> Result<i64, AppError> {
+    if id_token_exp <= now {
+        return Err(AppError::Unauthorized);
+    }
+    // Subject grants are checked against the database on every request.
+    // External memberships are snapshots and require fresh signed claims.
+    if session.groups.as_ref().is_some_and(|ids| !ids.is_empty())
+        || session.roles.as_ref().is_some_and(|ids| !ids.is_empty())
+    {
+        return Ok(timing
+            .session
+            .min(timing.membership)
+            .min(id_token_exp - now));
+    }
+    Ok(timing.session)
+}
 
 pub(super) struct OidcConfig {
     pub origin: url::Url,
     pub issuer: url::Url,
     client_id: String,
     client_secret: String,
+    timing: OperatorOidcTiming,
 }
 
 impl OidcConfig {
@@ -40,6 +63,7 @@ impl OidcConfig {
             issuer,
             client_id,
             client_secret,
+            timing: OperatorOidcTiming::from_env().ok()?,
         })
     }
     fn callback(&self) -> String {
@@ -223,6 +247,7 @@ pub(in crate::api) async fn login(
     Query(query): Query<LoginQuery>,
 ) -> Result<Response, AppError> {
     let config = OidcConfig::configured().ok_or(AppError::NotFound)?;
+    let timing = state.runtime_settings.oidc_timing(config.timing);
     start_cleanup(state.db.clone());
     let http = client()?;
     let d = discover(&config, &http).await?;
@@ -238,7 +263,7 @@ pub(in crate::api) async fn login(
         .save_operator_session(
             &format!("flow:{}", digest(&binding)),
             &serde_json::to_string(&flow).map_err(|_| AppError::internal("oidc_serialization"))?,
-            crate::db::unix_millis() / 1000 + 300,
+            crate::db::unix_millis() / 1000 + timing.flow,
         )
         .await?;
     let mut url = url::Url::parse(&d.authorization_endpoint).map_err(|_| AppError::Unauthorized)?;
@@ -253,7 +278,7 @@ pub(in crate::api) async fn login(
         ("code_challenge_method", "S256"),
     ]);
     let mut response = Redirect::to(url.as_str()).into_response();
-    set_cookie(&mut response, FLOW_COOKIE, &binding, 300, "Lax")?;
+    set_cookie(&mut response, FLOW_COOKIE, &binding, timing.flow, "Lax")?;
     Ok(response)
 }
 #[derive(Deserialize)]
@@ -417,21 +442,37 @@ pub(in crate::api) async fn callback(
         groups,
         roles,
     };
-    let token = random()?;
-    state
-        .db
-        .save_operator_session(
-            &format!("session:{}", digest(&token)),
-            &serde_json::to_string(&session)
-                .map_err(|_| AppError::internal("oidc_serialization"))?,
-            (now + SESSION_SECONDS).min(claims.exp),
-        )
-        .await?;
     let return_to = flow.return_to.as_deref().and_then(operator_return_to);
     let mut response = Redirect::to(return_to.as_deref().unwrap_or("/")).into_response();
-    set_cookie(&mut response, COOKIE, &token, SESSION_SECONDS, "Strict")?;
+    issue_session(
+        &state.db,
+        &session,
+        &mut response,
+        claims.exp,
+        state.runtime_settings.oidc_timing(config.timing),
+    )
+    .await?;
     set_cookie(&mut response, FLOW_COOKIE, "", 0, "Lax")?;
     Ok(response)
+}
+
+async fn issue_session(
+    db: &crate::db::Database,
+    session: &Session,
+    response: &mut Response,
+    id_token_exp: i64,
+    timing: OperatorOidcTiming,
+) -> Result<(), AppError> {
+    let now = crate::db::unix_millis() / 1000;
+    let age = session_seconds(timing, session, now, id_token_exp)?;
+    let token = random()?;
+    db.save_operator_session(
+        &format!("session:{}", digest(&token)),
+        &serde_json::to_string(session).map_err(|_| AppError::internal("oidc_serialization"))?,
+        now + age,
+    )
+    .await?;
+    set_cookie(response, COOKIE, &token, age, "Strict")
 }
 pub(super) async fn authenticate_context(
     headers: &HeaderMap,
@@ -620,6 +661,86 @@ fn basic_component(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn subject_session_outlives_login_proof_but_not_its_cookie() {
+        let (state, _directory) = crate::api::tests::test_state().await;
+        let mut session = Session {
+            session_epoch: Uuid::new_v4(),
+            issuer: "https://issuer.example.test/".into(),
+            subject: "direct".into(),
+            principal: Uuid::new_v4(),
+            human_grant_id: Uuid::new_v4(),
+            groups: None,
+            roles: None,
+        };
+        let timing = OperatorOidcTiming::load(|_, default| Ok(default)).unwrap();
+        assert!(session_seconds(timing, &session, 100, 100).is_err());
+        assert_eq!(
+            session_seconds(timing, &session, 100, 160).unwrap(),
+            8_035_200
+        );
+        session.groups = Some(vec![]);
+        session.roles = Some(vec![]);
+        assert_eq!(
+            session_seconds(timing, &session, 100, 160).unwrap(),
+            8_035_200
+        );
+        let custom = OperatorOidcTiming::load(|name, _| {
+            Ok(match name {
+                "MTC_OPERATOR_OIDC_SESSION_SECONDS" => 7200,
+                "MTC_OPERATOR_OIDC_MEMBERSHIP_SECONDS" => 120,
+                "MTC_OPERATOR_OIDC_FLOW_SECONDS" => 45,
+                _ => unreachable!(),
+            })
+        })
+        .unwrap();
+        assert_eq!(custom.flow, 45);
+        let overrides = crate::runtime_settings::RuntimeSettings::default();
+        overrides.publish(crate::runtime_settings::Document {
+            revision: 1,
+            settings: [
+                ("operator_oidc_session_seconds".into(), 4321),
+                ("operator_oidc_membership_seconds".into(), 151),
+                ("operator_oidc_flow_seconds".into(), 61),
+            ]
+            .into(),
+        });
+        let resolved = overrides.oidc_timing(custom);
+        assert_eq!(
+            (resolved.session, resolved.membership, resolved.flow),
+            (4321, 151, 61)
+        );
+        overrides.publish(crate::runtime_settings::Document {
+            revision: 2,
+            ..Default::default()
+        });
+        assert_eq!(overrides.oidc_timing(custom).flow, 45);
+        assert!(OperatorOidcTiming::load(|_, _| Ok(0)).is_err());
+        assert_eq!(session_seconds(custom, &session, 100, 160).unwrap(), 7200);
+        for (settings, expected) in [(timing, 8_035_200), (custom, 7200)] {
+            let mut response = Redirect::to("/").into_response();
+            let before = crate::db::unix_millis() / 1000;
+            issue_session(&state.db, &session, &mut response, before + 60, settings)
+                .await
+                .unwrap();
+            let after = crate::db::unix_millis() / 1000;
+            let header = response.headers()["set-cookie"].to_str().unwrap();
+            assert!(header.ends_with(&format!("Max-Age={expected}")));
+            let token = header.split_once(';').unwrap().0.split_once('=').unwrap().1;
+            let key = format!("session:{}", digest(token));
+            let read = |now| state.db.read_operator_session(&key, now, false);
+            assert!(read(before + expected - 1).await.is_ok());
+            assert!(read(after + expected).await.is_err());
+        }
+        session.groups = Some(vec!["group".into()]);
+        assert_eq!(session_seconds(custom, &session, 100, 160).unwrap(), 60);
+        assert_eq!(session_seconds(custom, &session, 100, 500).unwrap(), 120);
+        session.groups = None;
+        session.roles = Some(vec!["role".into()]);
+        assert_eq!(session_seconds(timing, &session, 100, 2000).unwrap(), 900);
+    }
+
     #[tokio::test]
     async fn browser_sessions_do_not_authorize_machine_integrations() {
         // Re-exec with settings fixed before any runtime threads start. Never

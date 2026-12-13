@@ -993,6 +993,10 @@ impl Database {
         }
     }
 
+    pub(crate) fn auxiliary_pool_max_connections(&self) -> u32 {
+        self.auxiliary_pool_max_connections
+    }
+
     pub(crate) fn with_auxiliary_pool_max_connections(mut self, maximum: u32) -> Self {
         // 调用方显式传入的规模就是最终规模，不再二次夹取上限。
         self.auxiliary_pool_max_connections = maximum;

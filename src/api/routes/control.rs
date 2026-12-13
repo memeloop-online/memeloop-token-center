@@ -12,6 +12,10 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
             get(super::super::http_settings::get).put(super::super::http_settings::put),
         )
         .route(
+            "/internal/v1/system-settings/runtime",
+            get(super::super::runtime_settings::get).put(super::super::runtime_settings::put),
+        )
+        .route(
             "/internal/v1/transport-proxies",
             get(network_proxies::list_network_proxies).post(network_proxies::create_network_proxy),
         )

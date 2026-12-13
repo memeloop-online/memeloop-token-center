@@ -60,6 +60,7 @@ mod request_event_stream;
 pub mod request_history;
 pub mod request_history_api;
 mod response_archive_spool;
+pub mod runtime_settings;
 pub mod schema;
 pub mod server;
 mod session_response;
@@ -96,6 +97,7 @@ const PROXY_ARCHIVE_STREAM_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
 pub struct AppState {
+    pub runtime_settings: Arc<runtime_settings::RuntimeSettings>,
     pub config: Arc<Config>,
     pub(crate) service_auth_role: Option<config::RuntimeRole>,
     // Enabled only on explicitly assembled human-facing control routes.
@@ -233,9 +235,6 @@ impl AppState {
             // Runtime roles validate the existing schema; migrations belong to
             // the separately authorized maintenance process.
             config.run_migrations_on_start = false;
-            config.database_max_connections = config.database_max_connections.min(4);
-            config.database_aux_pool_max_connections =
-                config.database_aux_pool_max_connections.min(1);
         }
         let transport_proxy_groups = db::TransportProxyGroups::parse(
             &config.transport_proxy_groups,
@@ -267,56 +266,71 @@ impl AppState {
                 .map_err(|error| InitializationError::Database(error.into()))?;
             migration_db.close().await;
         }
-        let db = if projector {
-            Database::connect_for_conversation_projector(
-                &config.database_url,
-                config.database_max_connections,
-                config.database_aux_pool_max_connections,
-            )
-            .await
-        } else {
-            Database::connect_with_max_and_auxiliary(
-                &config.database_url,
-                config.database_max_connections,
-                config.database_aux_pool_max_connections,
-            )
-            .await
-        }
-        .map_err(|error| InitializationError::Database(error.into()))?
-        .with_terminal_projection_enabled(config.terminal_projection_enabled);
-        let roles = match runtime_role {
-            Some(config::RuntimeRole::Gateway) => vec![db::capability::CapabilityRole::Gateway],
-            Some(config::RuntimeRole::Control) => vec![db::capability::CapabilityRole::Control],
-            Some(config::RuntimeRole::Worker | config::RuntimeRole::ConversationProjector) => {
-                vec![db::capability::CapabilityRole::Worker]
+        let connect = async |main: u32, auxiliary: u32| {
+            let db = if projector {
+                Database::connect_for_conversation_projector(&config.database_url, main, auxiliary)
+                    .await
+            } else {
+                Database::connect_with_max_and_auxiliary(&config.database_url, main, auxiliary)
+                    .await
             }
-            Some(config::RuntimeRole::All) => vec![
-                db::capability::CapabilityRole::Gateway,
-                db::capability::CapabilityRole::Control,
-                db::capability::CapabilityRole::Worker,
-            ],
-            None => vec![db::capability::CapabilityRole::Maintenance],
+            .map_err(|error| InitializationError::Database(error.into()))?
+            .with_terminal_projection_enabled(config.terminal_projection_enabled);
+            let roles = match runtime_role {
+                Some(config::RuntimeRole::Gateway) => vec![db::capability::CapabilityRole::Gateway],
+                Some(config::RuntimeRole::Control) => vec![db::capability::CapabilityRole::Control],
+                Some(config::RuntimeRole::Worker | config::RuntimeRole::ConversationProjector) => {
+                    vec![db::capability::CapabilityRole::Worker]
+                }
+                Some(config::RuntimeRole::All) => vec![
+                    db::capability::CapabilityRole::Gateway,
+                    db::capability::CapabilityRole::Control,
+                    db::capability::CapabilityRole::Worker,
+                ],
+                None => vec![db::capability::CapabilityRole::Maintenance],
+            };
+            for role in roles {
+                let report = db
+                    .verify_startup_capabilities(role)
+                    .await
+                    .map_err(|error| InitializationError::Database(error.into()))?;
+                let legacy = report
+                    .as_ref()
+                    .is_some_and(|r| r.track == db::capability::SchemaTrack::Legacy163);
+                if legacy != legacy163_startup {
+                    return Err(InitializationError::Database(
+                        sqlx::Error::Protocol(
+                            "schema startup mode differs from validated catalog".into(),
+                        )
+                        .into(),
+                    ));
+                }
+            }
+            db.with_deferred_request_events(config.deferred_request_events)
+                .map_err(InitializationError::Database)
         };
-        for role in roles {
-            let report = db
-                .verify_startup_capabilities(role)
-                .await
-                .map_err(|error| InitializationError::Database(error.into()))?;
-            let legacy = report
-                .as_ref()
-                .is_some_and(|r| r.track == db::capability::SchemaTrack::Legacy163);
-            if legacy != legacy163_startup {
-                return Err(InitializationError::Database(
-                    sqlx::Error::Protocol(
-                        "schema startup mode differs from validated catalog".into(),
-                    )
-                    .into(),
-                ));
-            }
-        }
-        let db = db
-            .with_deferred_request_events(config.deferred_request_events)
+        let defaults = (
+            config.database_max_connections,
+            config.database_aux_pool_max_connections,
+        );
+        let mut db = connect(defaults.0, defaults.1).await?;
+        let runtime_settings = runtime_settings::RuntimeSettings::initialize(&db, false)
+            .await
             .map_err(InitializationError::Database)?;
+        // Read overrides only after schema verification. Replace the bootstrap
+        // pools before starting background work or cloning any independent pool.
+        let effective = (
+            runtime_settings.resolve("database_max_connections", u64::from(defaults.0)) as u32,
+            runtime_settings.resolve("database_aux_pool_max_connections", u64::from(defaults.1))
+                as u32,
+        );
+        if effective != defaults {
+            db.close().await;
+            db = connect(effective.0, effective.1).await?;
+        }
+        if background || projector {
+            runtime_settings.start_refresh(&db);
+        }
         db.refresh_http_settings()
             .await
             .map_err(InitializationError::Database)?;
@@ -483,6 +497,7 @@ impl AppState {
             proxy_archive_stream_permits: Arc::new(tokio::sync::Semaphore::new(
                 PROXY_ARCHIVE_STREAM_CONCURRENCY,
             )),
+            runtime_settings,
             http: http_clients.handle(http_settings::HttpPurpose::General),
             codex_clients: Arc::new(codex_clients::CodexClients::with_http_clients(http_clients)),
             transport_proxy_groups,

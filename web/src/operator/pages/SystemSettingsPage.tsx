@@ -7,6 +7,7 @@ import { ModelPicker } from '../../ModelPicker';
 import type { FilterAssistantSettings } from '../../types';
 import { assistantRouteCatalog, type ModelPickerProjectionItem, type ModelPickerProjectionPage } from '../modelCatalog';
 import { RequestConfigSettings } from '../RequestConfigSettings';
+import { RuntimeSettings } from '../RuntimeSettings';
 import { messageOf } from '../scope/operatorShared';
 import './systemSettings.css';
 
@@ -41,7 +42,10 @@ async function loadAssistantRouteCatalog(token: string, tenant: string): Promise
 export function SystemSettingsPage({ token, tenant }: { token: string; tenant: string; writeTenant?: string }) {
   const scopeKey = JSON.stringify([token, tenant]);
   return <><AssistantSettings key={scopeKey} token={token} tenant={tenant} />
-    <div className="system-settings"><RequestConfigSettings key={token} token={token} /></div></>;
+    <div className="system-settings" key={token}>
+      <RuntimeSettings token={token} />
+      <RequestConfigSettings token={token} />
+    </div></>;
 }
 
 function AssistantSettings({ token, tenant }: { token: string; tenant: string }) {
