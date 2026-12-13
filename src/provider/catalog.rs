@@ -430,6 +430,13 @@ pub struct ProviderCatalog {
     pub(super) builtin_managed_oauth: Arc<Vec<BuiltinManagedOAuthRegistration>>,
     signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
     signed_forward: Arc<std::collections::BTreeMap<String, SignedForwardPlan>>,
+    signed_catalogs: Arc<std::collections::BTreeMap<String, SignedCatalog>>,
+}
+
+#[derive(Clone)]
+struct SignedCatalog {
+    package_digest: String,
+    drivers: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -968,6 +975,14 @@ impl ProviderCatalog {
                 refresh_url: crate::oauth::DEFAULT_CURSOR_REFRESH_URL,
             },
         ));
+        let cursor = types.last_mut().expect("Cursor provider was just inserted");
+        // Native source imports persist this empty compatibility field.
+        cursor.config_schema["properties"]["reservation_token_bounds"] =
+            json!({"type":"object","const":{},"readOnly":true});
+        let mut catalog_binding = forwarding_binding.clone();
+        catalog_binding["title"] = json!("Signed model catalog package");
+        cursor.config_schema["properties"][crate::plugin::upstream_read::CONFIG_KEY] =
+            catalog_binding;
         let mut kimi = builtin_managed_oauth_provider(
             crate::oauth::managed::kimi::PROVIDER_DRIVER,
             "Kimi Code OAuth",
@@ -1060,6 +1075,7 @@ impl ProviderCatalog {
             types: Arc::new(types),
             signed_refresh: Arc::default(),
             signed_forward: Arc::default(),
+            signed_catalogs: Arc::default(),
             builtin_managed_oauth: Arc::new(vec![
                 BuiltinManagedOAuthRegistration {
                     provider_driver: crate::oauth::managed::kimi::PROVIDER_DRIVER,
@@ -1234,6 +1250,7 @@ impl ProviderCatalog {
         for manifest in runtime.manifests() {
             if manifest.contributions.managed_oauth_refresh.is_empty()
                 && manifest.contributions.provider_forward.is_none()
+                && manifest.contributions.upstream_read.is_none()
             {
                 continue;
             }
@@ -1241,6 +1258,15 @@ impl ProviderCatalog {
                 .get(&manifest.id)
                 .and_then(|i| i.provenance.as_ref())
                 .ok_or(AppError::Forbidden)?;
+            if let Some(read) = manifest.contributions.upstream_read {
+                Arc::make_mut(&mut self.signed_catalogs).insert(
+                    manifest.id.clone(),
+                    SignedCatalog {
+                        package_digest: provenance.digest.clone(),
+                        drivers: read.drivers,
+                    },
+                );
+            }
             let forward = manifest
                 .contributions
                 .provider_forward
@@ -1296,6 +1322,30 @@ impl ProviderCatalog {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn bound_model_catalog<'a>(
+        &self,
+        driver: &str,
+        config: &'a Value,
+    ) -> Result<Option<&'a str>, AppError> {
+        let Some(pin) = ForwardBinding::from_key(config, crate::plugin::upstream_read::CONFIG_KEY)?
+        else {
+            return Ok(None);
+        };
+        if !self
+            .signed_catalogs
+            .get(pin.package_id)
+            .is_some_and(|catalog| {
+                catalog.package_digest == pin.package_digest
+                    && catalog.drivers.iter().any(|d| d == driver)
+            })
+        {
+            return Err(AppError::Conflict(
+                "model catalog package binding is unavailable".into(),
+            ));
+        }
+        Ok(Some(pin.package_id))
     }
 
     pub(crate) fn prepare_bound_post(

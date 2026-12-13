@@ -222,13 +222,16 @@ pub(crate) struct ForwardBinding<'a> {
 
 impl<'a> ForwardBinding<'a> {
     pub(crate) fn from_config(config: &'a Value) -> Result<Option<Self>, AppError> {
+        Self::from_key(config, CONFIG_KEY)
+    }
+
+    pub(crate) fn from_key(config: &'a Value, key: &str) -> Result<Option<Self>, AppError> {
         config
-            .get(CONFIG_KEY)
+            .get(key)
             .filter(|value| !value.is_null())
             .map(|value| {
-                Self::deserialize(value).map_err(|_| {
-                    AppError::BadRequest("invalid provider forwarding package binding".into())
-                })
+                Self::deserialize(value)
+                    .map_err(|_| AppError::BadRequest("invalid provider package binding".into()))
             })
             .transpose()
     }
