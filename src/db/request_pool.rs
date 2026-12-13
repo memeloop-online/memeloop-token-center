@@ -214,47 +214,74 @@ impl RequestPool {
     // need the same cancellable PostgreSQL wait as auth/write acquisition;
     // retrying an executing query here would risk duplicate financial writes.
     async fn acquire_for_executor(&self) -> Result<RequestConnection, sqlx::Error> {
+        if !matches!(self.backend, DatabaseBackend::PostgreSql) {
+            return self.acquire().await;
+        }
+        self.acquire_queued("executor_acquire").await
+    }
+
+    pub(super) async fn acquire_queued(
+        &self,
+        operation: &'static str,
+    ) -> Result<RequestConnection, sqlx::Error> {
+        self.diagnostics.waiters.fetch_add(1, Ordering::Relaxed);
+        let _waiting = AcquisitionGuard(&self.diagnostics.waiters);
         let started = tokio::time::Instant::now();
-        let mut timeouts = 0_u64;
+        let budget = self.options().get_acquire_timeout();
+        let mut observations = 0_u64;
         loop {
-            match self.acquire().await {
-                Err(sqlx::Error::PoolTimedOut)
-                    if matches!(self.backend, DatabaseBackend::PostgreSql) =>
-                {
-                    timeouts += 1;
-                    if timeouts == 1 || timeouts.is_multiple_of(6) {
-                        tracing::warn!(
-                            active_pooled_transactions = self.inner.active_transactions(),
-                            pool_label = self.diagnostics.label,
-                            "database pooled transaction ownership"
-                        );
-                        self.diagnostics.observe_phases();
-                        let (waiters, initializing, cancelled, failed, returned, discarded) =
-                            self.diagnostics.snapshot();
-                        tracing::warn!(
-                            pool_label = self.diagnostics.label,
-                            pool_acquire_waiters = waiters,
-                            pool_session_initializing = initializing,
-                            pool_session_initialization_cancelled = cancelled,
-                            pool_session_initialization_failed = failed,
-                            pool_return_callbacks = returned,
-                            pool_protocol_discards = discarded,
-                            operation = "executor_acquire",
-                            request_id = crate::api::current_proxy_request_id()
-                                .map(|id| id.to_string())
-                                .as_deref()
-                                .unwrap_or("absent"),
-                            phase = "acquire",
-                            error_kind = "pool_timeout",
-                            elapsed_ms = started.elapsed().as_millis() as u64,
-                            pool_max = self.options().get_max_connections(),
-                            pool_size = self.size(),
-                            pool_idle = self.num_idle(),
-                            "waiting for PostgreSQL executor connection before sending SQL"
-                        );
+            let mut acquire = std::pin::pin!(self.inner.acquire_waiting_for_slot());
+            loop {
+                // The observation timer borrows the same future. Only an actual
+                // setup timeout may restart acquisition, never a queue tick.
+                let retry = match tokio::time::timeout(budget, &mut acquire).await {
+                    Err(_) => false,
+                    Ok(Err(sqlx::Error::PoolTimedOut)) => true,
+                    Ok(result) => {
+                        return result.map(|connection| {
+                            RequestConnection::new(
+                                connection,
+                                self.backend,
+                                self.diagnostics.clone(),
+                            )
+                        });
                     }
+                };
+                observations += 1;
+                if observations == 1 || observations.is_multiple_of(6) {
+                    tracing::warn!(
+                        active_pooled_transactions = self.inner.active_transactions(),
+                        pool_label = self.diagnostics.label,
+                        "database pooled transaction ownership"
+                    );
+                    self.diagnostics.observe_phases();
+                    let (waiters, initializing, cancelled, failed, returned, discarded) =
+                        self.diagnostics.snapshot();
+                    tracing::warn!(
+                        pool_label = self.diagnostics.label,
+                        pool_acquire_waiters = waiters,
+                        pool_session_initializing = initializing,
+                        pool_session_initialization_cancelled = cancelled,
+                        pool_session_initialization_failed = failed,
+                        pool_return_callbacks = returned,
+                        pool_protocol_discards = discarded,
+                        operation,
+                        request_id = crate::api::current_proxy_request_id()
+                            .map(|id| id.to_string())
+                            .as_deref()
+                            .unwrap_or("absent"),
+                        phase = "acquire",
+                        error_kind = if retry { "pool_timeout" } else { "pool_wait" },
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        pool_max = self.options().get_max_connections(),
+                        pool_size = self.size(),
+                        pool_idle = self.num_idle(),
+                        "waiting for PostgreSQL connection before sending SQL"
+                    );
                 }
-                result => return result,
+                if retry {
+                    break;
+                }
             }
         }
     }
@@ -514,6 +541,15 @@ mod tests {
             pool.acquire().await,
             Err(sqlx::Error::PoolTimedOut)
         ));
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                pool.inner.acquire_waiting_for_slot()
+            )
+            .await
+            .expect("an unresponsive after_connect must retain the setup deadline"),
+            Err(sqlx::Error::PoolTimedOut)
+        ));
         let (waiting, initializing, cancelled, failed, _, _) = diagnostics.snapshot();
         assert_eq!((waiting, initializing, failed), (0, 0, 0));
         assert!(
@@ -549,6 +585,47 @@ mod tests {
         pool.backend = DatabaseBackend::PostgreSql;
         let held = pool.acquire().await.unwrap();
         (pool, held)
+    }
+
+    #[tokio::test]
+    async fn queued_executor_observes_close_while_only_slot_remains_held() {
+        let (pool, mut held) = held_test_pool().await;
+        let mut waiter = std::pin::pin!(pool.acquire_for_executor());
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        let mut closing = std::pin::pin!(pool.close());
+        assert!(futures_util::poll!(&mut closing).is_pending());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), waiter).await,
+            Ok(Err(sqlx::Error::PoolClosed))
+        ));
+        assert_eq!(pool.diagnostics.snapshot().0, 0);
+        held.return_to_pool().await;
+        closing.await;
+    }
+
+    #[tokio::test]
+    async fn queued_executor_keeps_fifo_position_across_observation_deadlines() {
+        let (pool, mut held) = held_test_pool().await;
+        let mut first = std::pin::pin!(pool.acquire_for_executor());
+        let mut second = std::pin::pin!(pool.acquire_queued("write_transaction"));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        // Poll only the older waiter after its timeout. A cancelled and
+        // re-created SQLx acquisition would now be behind the younger waiter.
+        for _ in 0..2 {
+            tokio::time::sleep(pool.options().get_acquire_timeout() * 2).await;
+            assert!(futures_util::poll!(&mut first).is_pending());
+        }
+        assert_eq!(pool.diagnostics.snapshot().0, 2);
+        held.return_to_pool().await;
+        let mut acquired = tokio::time::timeout(Duration::from_secs(2), &mut first)
+            .await
+            .expect("the unpolled younger waiter must not own the slot")
+            .unwrap();
+        assert_eq!(pool.diagnostics.snapshot().0, 1);
+        acquired.return_to_pool().await;
+        second.await.unwrap().return_to_pool().await;
+        pool.close().await;
     }
 
     #[tokio::test]

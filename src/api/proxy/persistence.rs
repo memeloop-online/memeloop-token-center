@@ -14,6 +14,9 @@ const BYTES: usize = 4 * 1024 * 1024 * 1024;
 pub(crate) struct Persistence {
     pub(crate) stream_memory: crate::gateway_body::memory::ProxyMemoryBudget,
     pub(crate) upload_workspace: crate::gateway_body::memory::ProxyMemoryBudget,
+    // Only after both resource queues have handed a permit to a different
+    // waiter. Never held by an admitted upload or across storage I/O.
+    pub(crate) response_pair_retry: tokio::sync::Mutex<()>,
     workspace_roles: Arc<workspace_observation::WorkspaceRoles>,
     jobs: Arc<tokio::sync::Semaphore>,
     bytes: Arc<tokio::sync::Semaphore>,
@@ -53,6 +56,7 @@ impl Default for Persistence {
                 crate::response_archive_spool::RAW_UPLOAD_WORKSPACE_BYTES as u64,
             ),
             workspace_roles: Arc::default(),
+            response_pair_retry: tokio::sync::Mutex::new(()),
             jobs: Arc::new(tokio::sync::Semaphore::new(JOBS)),
             bytes: Arc::new(tokio::sync::Semaphore::new(BYTES)),
             accepted: AtomicU64::new(0),

@@ -9,39 +9,9 @@ pub(in crate::api) fn input_modalities(
     (is_driver(driver) && model == "gpt-6.3-astra").then_some(&["text", "image", "audio"])
 }
 
-// Both public SDKs use nested input_audio; Codex uses an inline audio_url.
-fn inline_part(part: &mut Value) -> Result<(), AppError> {
-    let invalid =
-        || AppError::BadRequest("input_audio requires base64 data and wav or mp3 format".into());
-    if part.get("audio_url").is_some() || part.get("file_id").is_some() {
-        return Err(invalid());
-    }
-    let audio = &part["input_audio"];
-    let mime = crate::conversation::input_audio_mime(audio).ok_or_else(invalid)?;
-    let data = audio["data"].as_str().ok_or_else(invalid)?;
-    // The gateway has admitted the body. Validate encoding without a second
-    // decoded recording or an image-specific size limit.
-    if !crate::api::generation::is_valid_bounded_base64(data, data.len()) {
-        return Err(invalid());
-    }
-    let url = format!("data:{mime};base64,{data}");
-    let object = part.as_object_mut().ok_or_else(invalid)?;
-    let audio = object
-        .get_mut("input_audio")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(invalid)?;
-    audio.remove("format");
-    audio.remove("data");
-    if audio.is_empty() {
-        object.remove("input_audio");
-    }
-    object.insert("audio_url".into(), Value::String(url));
-    Ok(())
-}
-
-pub(super) fn normalize_responses_input(request: &mut Map<String, Value>) -> Result<(), AppError> {
+pub(super) fn normalize_responses_input(request: &mut Map<String, Value>) {
     let Some(Value::Array(items)) = request.get_mut("input") else {
-        return Ok(());
+        return;
     };
     for item in items {
         let field = match item.get("type").and_then(Value::as_str) {
@@ -55,17 +25,11 @@ pub(super) fn normalize_responses_input(request: &mut Map<String, Value>) -> Res
             continue;
         };
         for part in parts {
-            // Leave native audio_url and file_id references untouched.
-            if part["type"] == "input_audio"
-                && part.get("input_audio").is_some_and(|audio| {
-                    audio.get("data").is_some() || audio.get("format").is_some()
-                })
-            {
-                inline_part(part)?;
+            if part["type"] == "input_audio" {
+                crate::api::openai_audio::to_inline(part);
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -112,25 +76,8 @@ mod tests {
         expected["input"][0]["output"][2] =
             json!({"type":"input_audio","audio_url":"data:audio/mpeg;base64,QQ=="});
         for _ in 0..2 {
-            normalize_responses_input(request.as_object_mut().unwrap()).unwrap();
+            normalize_responses_input(request.as_object_mut().unwrap());
             assert_eq!(request, expected);
         }
-    }
-
-    #[test]
-    fn audio_rejects_ambiguous_or_invalid_sdk_data() {
-        for audio in [
-            json!({"format":"flac","data":"QQ=="}),
-            json!({"format":"wav","data":""}),
-            json!({"format":"wav","data":"!!!!"}),
-            json!({"format":"mp3","data":null}),
-        ] {
-            assert!(inline_part(&mut json!({"type":"input_audio","input_audio":audio})).is_err());
-        }
-        assert!(
-            inline_part(&mut json!({"type":"input_audio","file_id":"file-clip",
-            "input_audio":{"format":"wav","data":"QQ=="}}))
-            .is_err()
-        );
     }
 }

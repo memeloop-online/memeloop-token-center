@@ -83,7 +83,7 @@ test('production generations table code keeps AA contrast, stays monospace and i
       if (request.method() !== 'GET') { unexpected.push(`${request.method()} ${url.pathname}`); return route.abort(); }
       if (url.pathname === '/internal/v1/tenants') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [{ id: 'synthetic', external_id: 'default', name: 'Design acceptance', created_at: 1, updated_at: 1 }] });
       if (url.pathname === '/internal/v1/generations') return json([job]);
-      if (url.pathname === '/internal/v1/plugins') return json([]);
+      if (url.pathname === '/internal/v1/plugins') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [] });
       unexpected.push(url.pathname); return route.abort();
     });
     await page.addInitScript(() => {

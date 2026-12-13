@@ -345,6 +345,9 @@ impl AppState {
             .with_upload_memory(persistence.clone());
         let persistence_db = db.independent_persistence_pool_for("raw-persistence");
         let routing_persistence_db = db.independent_persistence_pool_for("routing-persistence");
+        let early_db = db.independent_persistence_pool_for("early-terminals");
+        let proxy_lifecycles =
+            proxy_lifecycle::ProxyLifecycleCounter::with_renewals(early_db.clone());
         let early_requests = early_request::Journal::with_background(
             std::path::Path::new(&config.responses_request_spool_path)
                 .join("early-terminals")
@@ -353,7 +356,7 @@ impl AppState {
                         .to_hex()
                         .as_str(),
                 ),
-            db.independent_persistence_pool_for("early-terminals"),
+            early_db,
             background,
         );
         let pending_terminals = proxy_lifecycle::pending_terminal::Journal::with_background(
@@ -475,7 +478,7 @@ impl AppState {
             // independently initialized applications do not contend with it.
             image_response_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             gateway_body_rejections: Arc::new(gateway_body::GatewayBodyRejectionMetrics::default()),
-            proxy_lifecycles: Arc::new(proxy_lifecycle::ProxyLifecycleCounter::default()),
+            proxy_lifecycles: Arc::new(proxy_lifecycles),
             proxy_memory_budget,
             proxy_archive_stream_permits: Arc::new(tokio::sync::Semaphore::new(
                 PROXY_ARCHIVE_STREAM_CONCURRENCY,

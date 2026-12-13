@@ -1723,12 +1723,14 @@ fn media_kind(media_type: &str) -> String {
     }
 }
 
+pub(crate) const INPUT_AUDIO_FORMATS: [(&str, &str); 2] =
+    [("wav", "audio/wav"), ("mp3", "audio/mpeg")];
+
 pub(crate) fn input_audio_mime(audio: &Value) -> Option<&'static str> {
-    match audio.get("format")?.as_str()? {
-        "wav" => Some("audio/wav"),
-        "mp3" => Some("audio/mpeg"),
-        _ => None,
-    }
+    let format = audio.get("format")?.as_str()?;
+    INPUT_AUDIO_FORMATS
+        .into_iter()
+        .find_map(|(key, mime)| (key == format).then_some(mime))
 }
 
 fn media_bytes_from_part(value: &Value) -> Option<(String, Vec<u8>)> {

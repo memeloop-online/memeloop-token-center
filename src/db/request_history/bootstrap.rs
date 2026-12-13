@@ -193,7 +193,7 @@ impl Database {
         Ok(serde_json::json!({"mode":mode,"upstream_update_capture_upgraded":true}))
     }
 
-    /// Replace only the known terminal UPDATE function. This changes no
+    /// Replace only known terminal lifecycle UPDATE functions. This changes no
     /// projected business value, capture epoch, source trigger or pending work.
     pub async fn history_upgrade_terminal_capture(&self) -> Result<Value, HistoryError> {
         if !matches!(self.backend, DatabaseBackend::PostgreSql) {
@@ -208,15 +208,22 @@ impl Database {
         )
         .fetch_one(&mut *tx)
         .await?;
-        let next = self
-            .history_capture_definitions()?
-            .into_iter()
-            .find(|d| d.table == "terminal_projection_outbox" && d.event == "UPDATE")
-            .ok_or(HistoryError::Mismatch)?;
-        if !next.matches(&mut tx).await? {
-            let old = self
-                .history_capture_definitions_with_projection_guards(true, false)?
-                .into_iter()
+        let previous = self.history_capture_definitions_with_projection_guards(true, false)?;
+        let current = self.history_capture_definitions()?;
+        for table in [
+            "terminal_projection_outbox",
+            "request_records",
+            "response_archive_spools",
+        ] {
+            let next = current
+                .iter()
+                .find(|d| d.table == table && d.event == "UPDATE")
+                .ok_or(HistoryError::Mismatch)?;
+            if next.matches(&mut tx).await? {
+                continue;
+            }
+            let old = previous
+                .iter()
                 .find(|d| d.name == next.name)
                 .ok_or(HistoryError::Mismatch)?;
             if !old.matches(&mut tx).await? {
