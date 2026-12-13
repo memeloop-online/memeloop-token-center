@@ -70,6 +70,37 @@ export function clientCredentialInput(scope: Page | Locator): Locator {
   return scope.getByLabel(/^(客户端凭据|Client credential)$/, { exact: true });
 }
 
+// A hidden picker and even a visible sign-out button do not prove that the
+// restored scoped session has finished both reads before its cookie is revoked.
+export async function openScopedSettings(world: DogfoodWorld, theme: 'dark' | 'light'): Promise<void> {
+  const page = world.requirePage();
+  const settingsReads = ['/internal/v1/model-picker-options', '/internal/v1/filter-assistant/settings']
+    .map(path => page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return response.request().method() === 'GET' && url.origin === runtime.oidc?.origin
+        && url.pathname === path && url.searchParams.get('tenant_external_id') === tenant
+        && (path !== '/internal/v1/model-picker-options' || url.searchParams.get('selection_kind') === 'route');
+    }));
+  const [responses] = await Promise.all([
+    Promise.all(settingsReads),
+    world.open('/system-settings', { theme, locale: 'zh-CN' }),
+  ]);
+  for (const response of responses) {
+    assert.equal(response.status(), 200);
+    assert.ifError(await response.finished());
+  }
+}
+
+export async function signOutOperator(world: DogfoodWorld): Promise<void> {
+  const page = world.requirePage();
+  const logout = page.waitForResponse(response => response.request().method() === 'POST'
+    && new URL(response.url()).pathname === '/operator/auth/logout');
+  world.expectSessionReadCancellation();
+  await page.getByRole('button', { name: /^(退出登录|Sign out)$/, exact: true }).click();
+  assert.equal((await logout).status(), 204);
+  await page.getByRole('link', { name: /^(登录|Sign in)$/, exact: true }).waitFor();
+}
+
 export async function connectOperator(
   world: DogfoodWorld,
   theme: 'dark' | 'light',
@@ -97,11 +128,7 @@ export async function connectOperator(
   ).waitFor();
   const signOut = page.getByRole('button', { name: /^(退出登录|Sign out)$/, exact: true });
   if (await signOut.isVisible()) {
-    const logout = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === '/operator/auth/logout');
-    world.expectSessionReadCancellation();
-    await signOut.click();
-    assert.equal((await logout).status(), 204);
-    await signIn.waitFor();
+    await signOutOperator(world);
   }
   if (await signIn.isVisible()) {
     const callback = page.waitForResponse(response => new URL(response.url()).pathname === '/operator/auth/callback');
