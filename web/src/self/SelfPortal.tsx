@@ -115,8 +115,6 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
     setAuthenticating(false);
     credentialScopeRef.current += 1;
     setCredentialScopeGeneration((current) => current + 1);
-    setInternalRoute('overview');
-    onRouteChange?.('overview');
   }
 
   async function openRequest(request: RequestView) {
