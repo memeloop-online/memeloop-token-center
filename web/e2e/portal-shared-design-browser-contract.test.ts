@@ -11,7 +11,10 @@ test('Public entry isolates deployment HTML and keeps the requested workspace be
     server: { host: '127.0.0.1', port: 0 },
     plugins: [{
       name: 'public-landing-fixture',
-      transformIndexHtml: html => html.replace('</head>', '<meta name="mtc-landing-html" content="&lt;p&gt;Custom introduction&lt;/p&gt;&lt;script&gt;parent.document.title=123&lt;/script&gt;"></head>'),
+      transformIndexHtml: html => html.replace('<head>', `<head>
+        <meta name="application-name" content="Fixture &amp; Co">
+        <link rel="icon" href="/fixture-icon.svg">
+        <meta name="mtc-landing-html" content="&lt;p&gt;Custom introduction&lt;/p&gt;&lt;script&gt;parent.document.title=123&lt;/script&gt;">`),
     }],
   });
   await server.listen();
@@ -26,6 +29,8 @@ test('Public entry isolates deployment HTML and keeps the requested workspace be
     await page.goto(`${origin}/requests`);
     const link = page.locator('a[href^="/operator/auth/login"]');
     await link.waitFor();
+    assert.equal(await page.locator('.public-landing-header strong').textContent(), 'Fixture & Co');
+    assert.equal(await page.locator('.public-landing-header img').getAttribute('src'), '/fixture-icon.svg');
     assert.equal(new URL((await link.getAttribute('href'))!, origin).searchParams.get('return_to'), '/requests');
     assert.equal(await workspace.count(), 0);
     await page.goto(`${origin}/portal?view=generate`);
