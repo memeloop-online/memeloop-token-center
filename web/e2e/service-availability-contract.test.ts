@@ -57,8 +57,15 @@ test('service footer preserves shell, distinguishes dependency failures and hist
       status = 200;
       body = { status: 'ready', checks: { database: 'ok' }, last_database_error: { code: 'database_storage_full', observed_at: 1_792_068_000 } };
       await footer.getByRole('button').click();
-      await page.waitForFunction(() => /does not confirm|不确认写入/.test(document.querySelector('footer')?.textContent ?? ''));
+      await page.waitForFunction(() => /Writes have not been verified|写入尚未验证/.test(document.querySelector('footer p')?.textContent ?? ''));
+      const paragraphs = footer.locator('p');
+      assert.match(await paragraphs.first().innerText(), locale === 'en' ? /current database read check passed/ : /当前数据库读取检查通过/);
+      assert.match(await paragraphs.nth(1).innerText(), locale === 'en' ? /^History:.*full storage/ : /^历史记录：.*存储空间已满/);
       assert.equal(await footer.locator('time').count(), 1);
+      body = { status: 'ready', last_database_error: { code: 'database_unavailable', observed_at: 1_792_068_000 } };
+      await footer.getByRole('button').click();
+      await page.waitForFunction(() => /read status is unknown|读取状态尚未确认/.test(document.querySelector('footer p')?.textContent ?? ''));
+      assert.match(await paragraphs.nth(1).innerText(), locale === 'en' ? /^History:.*connection was unavailable/ : /^历史记录：.*连接不可用/);
       body = { status: 'ready', checks: { database: 'ok' }, last_database_error: null };
       await footer.getByRole('button').click();
       await footer.waitFor({ state: 'detached' });
