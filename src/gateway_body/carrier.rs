@@ -139,7 +139,24 @@ impl AsRef<[u8]> for AllocationView {
 #[derive(Clone)]
 enum Segment {
     Ram(Bytes),
+    Packed(Arc<PackedFrame>),
     Object(ObjectSegment),
+}
+
+/// A retained RAM allocation, never a staged reference or a PUT receipt.
+struct PackedFrame {
+    bytes: Bytes,
+    length: usize,
+    _lease: OwnedSemaphorePermit,
+    _retained: OwnedSemaphorePermit,
+}
+
+impl PackedFrame {
+    fn decode(&self) -> Result<Vec<u8>, AppError> {
+        let (header, payload) = self.bytes.split_at(40);
+        crate::archive::compressed::decode_frame(header, payload, self.length)
+            .map_err(|_| AppError::storage("carrier_frame_integrity_failed"))
+    }
 }
 
 #[derive(Clone)]
@@ -239,7 +256,7 @@ impl BodyCarrier {
         };
         for segment in &self.segments {
             let mut segment = segment.lock().unwrap();
-            if matches!(&*segment, Segment::Ram(_)) {
+            if matches!(&*segment, Segment::Ram(_) | Segment::Packed(_)) {
                 *segment = Segment::Ram(Bytes::new());
             }
         }
@@ -521,6 +538,23 @@ impl BodyCarrier {
                 if let Some(page) = page.take() {
                     source.finish_capture_page(page, &mut capture_json).await;
                 }
+                // Only background response capture may trade a native frame for
+                // verified, paid v1 blocks. Keep the first group on the usual
+                // path; never touch a submitted writer's original generation.
+                if response_spill_groups
+                    && source.length - chunk.len() as u64 >= response_group_bytes as u64
+                    && groups.queued_bytes == 0
+                    && let Some(blocks) = source.pack_response_frame(&chunk)
+                {
+                    groups.retain_blocks(blocks.len());
+                    source.segments.extend(
+                        blocks
+                            .into_iter()
+                            .map(|frame| Arc::new(Mutex::new(Segment::Packed(Arc::new(frame))))),
+                    );
+                    spill_observation.accepted(chunk.len());
+                    continue;
+                }
                 let mut retained = source.memory.try_reserve_carrier_retained(chunk.len());
                 if retained.is_none() && background_spill.is_none() {
                     // Replace only pre-existing RAM, with a fixed finite budget.
@@ -789,6 +823,42 @@ impl BodyCarrier {
         }
         self.segments
             .push(Arc::new(Mutex::new(Segment::Ram(bytes))));
+    }
+
+    fn pack_response_frame(&self, chunk: &Bytes) -> Option<Vec<PackedFrame>> {
+        use crate::archive::compressed::{BLOCK, frame};
+        if !(BLOCK..=crate::archive::ARCHIVE_MULTIPART_PART_BYTES).contains(&chunk.len()) {
+            return None;
+        }
+        // The original credit stays live until every block round-trips.
+        // Budget both scratch buffers, the resulting allocations and their
+        // metadata independently. Failure falls back to the original frame.
+        let _scratch = self.memory.try_reserve_ingress_bytes(4 * BLOCK)?;
+        let mut packed = Vec::new();
+        for part in chunk.chunks(BLOCK) {
+            let encoded = frame(part).ok()?;
+            let charge = encoded.len() + 256;
+            if charge >= part.len() && part.len() == BLOCK {
+                return None;
+            }
+            let lease = self.memory.try_reserve_ingress_bytes(charge)?;
+            let retained = self.memory.try_reserve_carrier_retained(charge)?;
+            let block = PackedFrame {
+                bytes: encoded,
+                length: part.len(),
+                _lease: lease,
+                _retained: retained,
+            };
+            if block.decode().ok()?.as_slice() != part {
+                return None;
+            }
+            packed.push(block);
+        }
+        let charged: usize = packed
+            .iter()
+            .map(|p| (p.bytes.len() + 256).next_multiple_of(256))
+            .sum();
+        (charged < chunk.len()).then_some(packed)
     }
 
     fn leased_bytes(
@@ -1211,7 +1281,7 @@ impl BodyCarrier {
             .iter()
             .map(|segment| match &*segment.lock().unwrap() {
                 Segment::Ram(bytes) => Some(bytes.clone()),
-                Segment::Object(_) => None,
+                Segment::Object(_) | Segment::Packed(_) => None,
             })
             .collect()
     }
@@ -1307,6 +1377,25 @@ impl BodyCarrier {
                         match &segment {
                             Segment::Ram(bytes) => {
                                 return Some((Ok(bytes.clone()), (source, index, remote, reader)));
+                            }
+                            Segment::Packed(frame) => {
+                                let chunk = async {
+                                    if let Some(workspace) = workspace {
+                                        Ok(Bytes::from_owner(WorkspaceRead {
+                                            bytes: frame.decode()?,
+                                            _workspace: workspace,
+                                        }))
+                                    } else {
+                                        let lease = source.reserve_workspace(frame.length).await?;
+                                        Ok(source.leased_bytes(
+                                            Bytes::from(frame.decode()?),
+                                            lease,
+                                            None,
+                                        ))
+                                    }
+                                }
+                                .await;
+                                return Some((chunk, (source, index, remote, reader)));
                             }
                             Segment::Object(reference) => {
                                 let Some(archive) = &source.archive else {
@@ -1408,7 +1497,18 @@ impl BodyCarrier {
         loop {
             match self.offload_one().await {
                 Ok(true) => {}
-                Ok(false) => return Ok(()),
+                Ok(false) => {
+                    if self
+                        .segments
+                        .iter()
+                        .any(|slot| matches!(&*slot.lock().unwrap(), Segment::Packed(_)))
+                    {
+                        return Err(AppError::storage(
+                            "carrier_response_requires_stream_publication",
+                        ));
+                    }
+                    return Ok(());
+                }
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             }
         }
@@ -1458,6 +1558,7 @@ impl BodyCarrier {
             let segment = segment.lock().unwrap().clone();
             let size = match &segment {
                 Segment::Ram(bytes) => bytes.len() as u64,
+                Segment::Packed(frame) => frame.length as u64,
                 Segment::Object(reference) => reference.length,
             };
             if offset >= position
@@ -1502,6 +1603,7 @@ impl BodyCarrier {
             let segment = segment.lock().unwrap().clone();
             let size = match &segment {
                 Segment::Ram(bytes) => bytes.len() as u64,
+                Segment::Packed(frame) => frame.length as u64,
                 Segment::Object(reference) => reference.length,
             };
             let next = position + size;
@@ -1511,6 +1613,16 @@ impl BodyCarrier {
                 match &segment {
                     Segment::Ram(bytes) => {
                         let bytes = &bytes[start as usize..stop as usize];
+                        output[written..written + bytes.len()].copy_from_slice(bytes);
+                        written += bytes.len();
+                    }
+                    Segment::Packed(frame) => {
+                        let _scratch = self
+                            .memory
+                            .try_reserve_ingress_bytes(frame.length)
+                            .ok_or_else(|| AppError::storage("carrier_workspace_unavailable"))?;
+                        let plain = frame.decode()?;
+                        let bytes = &plain[start as usize..stop as usize];
                         output[written..written + bytes.len()].copy_from_slice(bytes);
                         written += bytes.len();
                     }
@@ -1760,11 +1872,7 @@ mod tests {
                         if offset == TOTAL {
                             return None;
                         }
-                        // Allow scheduled PUTs to make progress between network
-                        // bursts, without waiting for a credit or an ACK.
-                        if offset % (5 * FRAME) == 0 {
-                            tokio::task::yield_now().await;
-                        }
+                        tokio::task::yield_now().await;
                         let len = FRAME.min(TOTAL - offset);
                         let credit = memory.try_reserve_ingress_bytes(len + 256).unwrap();
                         let frame = Bytes::from(vec![base + (offset / FRAME) as u8; len]);
@@ -1774,10 +1882,38 @@ mod tests {
                 BodyCarrier::capture_owned(frames, config).await.unwrap()
             }
         };
-        let (a, b, c) = tokio::join!(capture(0), capture(64), capture(128));
+        // Interleave all three input streams, but deliberately do not yield
+        // the current-thread executor to any PUT until all inputs reach EOF.
+        let captures = async { tokio::join!(capture(0), capture(64), capture(128)) };
+        tokio::pin!(captures);
+        let mut completed = None;
+        for _ in 0..=TOTAL.div_ceil(FRAME) {
+            if let std::task::Poll::Ready(result) = futures_util::poll!(&mut captures) {
+                completed = Some(result);
+                break;
+            }
+        }
+        let (a, b, c) = completed.expect("capture must not wait for PUT or more source credit");
+        assert_eq!(persistence.pending_archives_for_test(), 3);
+        assert!(memory.snapshot().0 < memory.snapshot().3);
+        for source in [&a, &b, &c] {
+            assert!(source.object_segments_for_test().is_empty());
+            assert!(
+                source
+                    .segments
+                    .iter()
+                    .any(|slot| matches!(&*slot.lock().unwrap(), Segment::Packed(_)))
+            );
+        }
         persistence.drain_for_test().await;
         assert!(memory.snapshot().0 < 3 * 5 * (FRAME + 256));
         for (base, source) in [(0u8, a), (64, b), (128, c)] {
+            let mut cross = [0; 4];
+            source
+                .read_into((6 * FRAME - 2) as u64, &mut cross)
+                .await
+                .unwrap();
+            assert_eq!(cross, [base + 5, base + 5, base + 6, base + 6]);
             let mut reader = source.open_stream();
             let mut offset = 0;
             let mut digest = blake3::Hasher::new();
@@ -1794,6 +1930,62 @@ mod tests {
             }
             assert_eq!(offset, TOTAL);
             assert_eq!(source.digest(), digest.finalize().to_hex().as_str());
+        }
+        assert_eq!(memory.snapshot().0, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn incompressible_response_groups_keep_original_credit_until_put() {
+        use crate::api::proxy::persistence::Persistence;
+        const FRAME: usize = 417_792;
+        let persistence = Arc::new(Persistence::default());
+        let memory = persistence.stream_memory.reservation().shared_budget();
+        let archive = ArchiveStore::single_put_memory_transport_for_test();
+        let mut readers = Vec::new();
+        for tag in 0..3u8 {
+            let staging = archive
+                .new_response_staging_key(uuid::Uuid::now_v7(), None)
+                .unwrap();
+            let mut expected = blake3::Hasher::new();
+            let mut random = blake3::Hasher::new().update(&[tag]).finalize_xof();
+            let frames = (0..10).map(|_| {
+                let mut raw = vec![0; FRAME];
+                random.fill(&mut raw);
+                expected.update(&raw);
+                Ok::<_, std::io::Error>((
+                    Bytes::from(raw),
+                    Some(memory.try_reserve_ingress_bytes(FRAME + 256).unwrap()),
+                ))
+            });
+            let source = BodyCarrier::capture_owned(
+                stream::iter(frames),
+                CarrierCapture::new(memory.clone(), Some(archive.clone()), staging)
+                    .with_upload_workspace(persistence.clone())
+                    .with_background_spill(persistence.clone())
+                    .with_response_spill_groups(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                source
+                    .segments
+                    .iter()
+                    .all(|slot| matches!(&*slot.lock().unwrap(), Segment::Ram(_)))
+            );
+            readers.push((source, expected.finalize()));
+        }
+        assert_eq!(memory.snapshot().0, 30 * (FRAME + 256));
+        persistence.drain_for_test().await;
+        // Pressure may have dispatched a short first group on the third
+        // stream, leaving a paid tail smaller than the dispatch target.
+        assert!(memory.snapshot().0 < 5 * (FRAME + 256));
+        for (source, digest) in readers {
+            let mut stream = source.open_stream();
+            let mut actual = blake3::Hasher::new();
+            while let Some(frame) = stream.next().await {
+                actual.update(&frame.unwrap());
+            }
+            assert_eq!(actual.finalize(), digest);
         }
         assert_eq!(memory.snapshot().0, 0);
     }
@@ -1928,7 +2120,7 @@ mod tests {
             .unwrap();
             let old_reader = keep_reader.then(|| match &*source.segments[0].lock().unwrap() {
                 Segment::Ram(bytes) => bytes.clone(),
-                Segment::Object(_) => panic!("spill has not started"),
+                Segment::Object(_) | Segment::Packed(_) => panic!("spill has not started"),
             });
             assert!(memory.try_reserve_ingress_bytes(CHUNK + 256).is_none());
             let attempt = source.prepare_offload(None).await.unwrap().unwrap();

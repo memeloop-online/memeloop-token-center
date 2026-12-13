@@ -120,6 +120,11 @@ pub(super) struct ResponseGroups {
 }
 
 impl ResponseGroups {
+    pub(super) fn retain_blocks(&mut self, count: usize) {
+        debug_assert_eq!(self.queued_bytes, 0);
+        self.next += count;
+    }
+
     pub(super) fn prepare(
         &mut self,
         source: &BodyCarrier,

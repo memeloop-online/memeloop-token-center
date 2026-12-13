@@ -11,7 +11,7 @@ use super::{ArchiveDownload, ArchiveStore};
 use crate::error::AppError;
 
 pub(super) const SUFFIX: &str = ".mtcz1";
-pub(super) const BLOCK: usize = 64 * 1024;
+pub(crate) const BLOCK: usize = 64 * 1024;
 const MAX_ENCODED_BLOCK: usize = 128 * 1024;
 pub(super) const MAGIC: &[u8; 8] = b"MTCZSTD1";
 const END: &[u8; 8] = b"MTCZEND1";
@@ -25,7 +25,7 @@ fn storage(_: impl std::fmt::Debug) -> AppError {
     AppError::storage("archive_compressed_object_integrity_failure")
 }
 
-pub(super) fn frame(plain: &[u8]) -> Result<Bytes, AppError> {
+pub(crate) fn frame(plain: &[u8]) -> Result<Bytes, AppError> {
     if plain.is_empty() || plain.len() > BLOCK {
         return Err(storage(()));
     }
@@ -39,6 +39,26 @@ pub(super) fn frame(plain: &[u8]) -> Result<Bytes, AppError> {
     output.extend_from_slice(blake3::hash(plain).as_bytes());
     output.extend_from_slice(&compressed);
     Ok(Bytes::from(output))
+}
+
+pub(crate) fn decode_frame(
+    header: &[u8],
+    encoded: &[u8],
+    plain_len: usize,
+) -> std::io::Result<Vec<u8>> {
+    if header.len() != 40
+        || !(1..=BLOCK).contains(&plain_len)
+        || !(1..=MAX_ENCODED_BLOCK).contains(&encoded.len())
+        || header[..4] != (plain_len as u32).to_le_bytes()
+        || header[4..8] != (encoded.len() as u32).to_le_bytes()
+    {
+        return Err(invalid());
+    }
+    let plain = zstd::bulk::decompress(encoded, plain_len).map_err(|_| invalid())?;
+    if plain.len() != plain_len || blake3::hash(&plain).as_bytes() != &header[8..40] {
+        return Err(invalid());
+    }
+    Ok(plain)
 }
 
 pub(super) fn footer(size: u64, hash: &blake3::Hasher) -> Bytes {
@@ -210,10 +230,7 @@ impl ArchiveStore {
                     return Err(invalid());
                 }
                 let encoded = state.read(encoded_len).await?;
-                let plain = zstd::bulk::decompress(&encoded, plain_len).map_err(|_| invalid())?;
-                if plain.len() != plain_len || blake3::hash(&plain).as_bytes() != &header[8..40] {
-                    return Err(invalid());
-                }
+                let plain = decode_frame(&header, &encoded, plain_len)?;
                 state.hash.update(&plain);
                 let start = state.range.start.max(state.position);
                 let end = state.range.end.min(plain_end);
