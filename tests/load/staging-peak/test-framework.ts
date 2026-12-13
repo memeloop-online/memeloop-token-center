@@ -20,6 +20,16 @@ test("external staging mock reuses gateway JSON/SSE contracts and isolates failu
     assert.equal(json.status, 200); assert.equal((await json.json() as any).choices[0].message.content, "ok");
     const sse = await fetch(`${url}/scenario/normal/v1/chat/completions`, { method: "POST", body: JSON.stringify({ model: "isolated-mock", benchmark: { mode: "stream", bytes: 8192, chunk_bytes: 4096 } }) });
     assert.equal(sse.status, 200); assert.match(await sse.text(), /data: \[DONE\]/);
+    const chat = await fetch(`${url}/scenario/normal/v1/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "isolated-mock", stream: true, messages: [{ role: "user", content: "test" }] }),
+    });
+    assert.equal(chat.status, 200);
+    assert.equal(chat.headers.get("content-type"), "text/event-stream");
+    const stream = await chat.text();
+    assert.equal(Buffer.byteLength(stream), Number(chat.headers.get("content-length")));
+    assert.match(stream, /"completion_tokens":1/);
+    assert.match(stream, /data: \[DONE\]\n\n$/);
     const failure = await fetch(`${url}/scenario/upstream-error/v1/chat/completions`, { method: "POST", body: "{}" });
     assert.equal(failure.status, 503); await failure.arrayBuffer();
     const unknown = await fetch(`${url}/v1/chat/completions`, { method: "POST", body: "{}" });
