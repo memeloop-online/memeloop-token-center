@@ -16,7 +16,9 @@ fn session_seconds(session: &Session, now: i64, id_token_exp: i64) -> Result<i64
     }
     // Subject grants are checked against the database on every request.
     // External memberships are snapshots and require fresh signed claims.
-    if session.groups.is_some() || session.roles.is_some() {
+    if session.groups.as_ref().is_some_and(|ids| !ids.is_empty())
+        || session.roles.as_ref().is_some_and(|ids| !ids.is_empty())
+    {
         return Ok(MEMBERSHIP_SNAPSHOT_SECONDS.min(id_token_exp - now));
     }
     Ok(SESSION_SECONDS)
@@ -666,6 +668,9 @@ mod tests {
         assert!(read(before + 8_035_199).await.is_ok());
         assert!(read(after + 8_035_200).await.is_err());
         assert!(session_seconds(&session, 100, 100).is_err());
+        session.groups = Some(vec![]);
+        session.roles = Some(vec![]);
+        assert_eq!(session_seconds(&session, 100, 160).unwrap(), 8_035_200);
         session.groups = Some(vec!["group".into()]);
         assert_eq!(session_seconds(&session, 100, 160).unwrap(), 60);
         session.groups = None;
