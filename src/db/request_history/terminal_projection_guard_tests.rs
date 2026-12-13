@@ -16,21 +16,47 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
     let database = Database::connect_with_max(url.as_str(), 4).await.unwrap();
     database.migrate().await.unwrap();
     database.history_start().await.unwrap();
-    let old = database
+    for old in database
         .history_capture_definitions_with_projection_guards(true, false)
         .unwrap()
         .into_iter()
-        .find(|d| d.name == "history_terminal_projection_outbox_update")
-        .unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $history${}$history$; COMMENT ON FUNCTION {}() IS '{}';",old.name,old.body,old.name,old.manifest))).execute(&database.pool).await.unwrap();
+        .filter(|d| {
+            d.event == "UPDATE"
+                && matches!(
+                    d.table,
+                    "terminal_projection_outbox" | "request_records" | "response_archive_spools"
+                )
+        })
+    {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $history${}$history$; COMMENT ON FUNCTION {}() IS '{}';",old.name,old.body,old.name,old.manifest))).execute(&database.pool).await.unwrap();
+    }
+    let clones = || async {
+        sqlx::query_scalar::<_,i64>("SELECT oid::BIGINT FROM pg_trigger WHERE tgparentid=(SELECT oid FROM pg_trigger WHERE tgrelid='request_records'::regclass AND tgname='history_request_records_update') ORDER BY oid")
+            .fetch_all(&database.pool).await.unwrap()
+    };
+    let before_clones = clones().await;
+    assert!(!before_clones.is_empty());
     let oid: i64 = sqlx::query_scalar("SELECT oid::BIGINT FROM pg_trigger WHERE tgrelid='terminal_projection_outbox'::regclass AND tgname='history_terminal_projection_outbox_update'").fetch_one(&database.pool).await.unwrap();
     database.history_upgrade_terminal_capture().await.unwrap();
     database.history_upgrade_terminal_capture().await.unwrap();
     let after: i64 = sqlx::query_scalar("SELECT oid::BIGINT FROM pg_trigger WHERE tgrelid='terminal_projection_outbox'::regclass AND tgname='history_terminal_projection_outbox_update'").fetch_one(&database.pool).await.unwrap();
     assert_eq!(oid, after);
+    assert_eq!(before_clones, clones().await);
     let id = Uuid::now_v7().to_string();
     sqlx::query("INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,input_tokens,output_tokens,cost_micros,request_object,reservation_id,currency) VALUES ($1,'tenant','key',1,'openai','fixture',1,1,1,'gap://fixture/request',$2,'USD')").bind(&id).bind(Uuid::now_v7().to_string()).execute(&database.pool).await.unwrap();
     sqlx::query("INSERT INTO terminal_projection_outbox (request_id,reservation_id,tenant_id,key_id,account_id,created_at,completed_at,model,protocol,status_code,error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,cached_input_tokens,cache_write_tokens,generation_units,billing_unit,service_tier,currency,cost_micros,usage_basis,session_id,response_object) VALUES ($1,$2,'tenant','key','account',1,2,'fixture','openai',200,'','','',1,1,1,0,0,0,'','default','USD',1,'provider_reported','session','gap://fixture/response')").bind(&id).bind(Uuid::now_v7().to_string()).execute(&database.pool).await.unwrap();
+    let event = Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO request_events (event_id,tenant_id,key_id,request_id,event_at,event_kind,protocol,model,input_tokens,output_tokens,cost_micros) VALUES ($1,'tenant','key',$2,1,'started','openai','fixture',0,0,0)")
+        .bind(&event).bind(&id).execute(&database.pool).await.unwrap();
+    sqlx::query("INSERT INTO response_archive_spools (request_id,tenant_id,reservation_id,state,next_attempt_at,created_at,updated_at,expires_at,cipher_bytes) SELECT id,tenant_id,reservation_id,'capturing',1,1,1,2,1024 FROM request_records WHERE id=$1")
+        .bind(&id).execute(&database.pool).await.unwrap();
+    let revisions = || async {
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT revision FROM request_history_export WHERE (source='native' AND request_id=$1) OR (source='event' AND request_id=$2) ORDER BY source")
+            .bind(&id).bind(&event).fetch_all(&database.pool).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        rows
+    };
+    let before_rows = revisions().await;
     let before = database.history_revision().await.unwrap();
     let mut blocker = database.pool.begin().await.unwrap();
     sqlx::query("SELECT request_id FROM request_history_export WHERE source='native' AND request_id=$1 FOR UPDATE").bind(&id).fetch_one(&mut *blocker).await.unwrap();
@@ -43,8 +69,43 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
     .expect("claim must not wait on history export")
     .unwrap();
     assert_eq!(tasks, vec![Uuid::parse_str(&id).unwrap()]);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        sqlx::query(
+            "UPDATE request_records SET proxy_owner_token=$1,proxy_owner_expires_at=3 WHERE id=$2",
+        )
+        .bind(owner.to_string())
+        .bind(&id)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE response_archive_spools SET expires_at=4,updated_at=3 WHERE request_id=$1",
+        )
+        .bind(&id)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("owner and capture heartbeats must not wait for export");
     blocker.rollback().await.unwrap();
     assert_eq!(database.history_revision().await.unwrap(), before);
+    assert_eq!(revisions().await, before_rows);
+    let mut previous = before_rows;
+    for sql in [
+        "UPDATE request_records SET proxy_owner_expires_at=5,model='updated' WHERE id=$1",
+        "UPDATE response_archive_spools SET expires_at=6,updated_at=4,state='pending' WHERE request_id=$1",
+    ] {
+        sqlx::query(sql)
+            .bind(&id)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        let current = revisions().await;
+        assert!(current.iter().zip(previous).all(|(new, old)| *new > old));
+        previous = current;
+    }
+    let before = database.history_revision().await.unwrap();
     sqlx::query("UPDATE terminal_projection_outbox SET cost_micros=2 WHERE request_id=$1")
         .bind(&id)
         .execute(&database.pool)

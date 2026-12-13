@@ -361,11 +361,24 @@ impl Database {
                 } else if upstream_update {
                     "IF OLD.id IS NOT DISTINCT FROM NEW.id AND OLD.name IS NOT DISTINCT FROM NEW.name THEN RETURN NULL; END IF; "
                 } else if terminal_lease_guard
-                    && table == "terminal_projection_outbox"
                     && event == "UPDATE"
                     && matches!(self.backend, DatabaseBackend::PostgreSql)
                 {
-                    "IF (to_jsonb(OLD) - ARRAY['lease_owner','lease_expires_at','attempts']) IS NOT DISTINCT FROM (to_jsonb(NEW) - ARRAY['lease_owner','lease_expires_at','attempts']) THEN RETURN NULL; END IF; "
+                    // Compare every non-lease column (including future fields).
+                    // An identity, settlement, archive or delivery change must
+                    // still run the complete capture and identity guards.
+                    match table {
+                        "terminal_projection_outbox" => {
+                            "IF (to_jsonb(OLD) - ARRAY['lease_owner','lease_expires_at','attempts']) IS NOT DISTINCT FROM (to_jsonb(NEW) - ARRAY['lease_owner','lease_expires_at','attempts']) THEN RETURN NULL; END IF; "
+                        }
+                        "request_records" => {
+                            "IF (to_jsonb(OLD) - ARRAY['proxy_owner_token','proxy_owner_expires_at']) IS NOT DISTINCT FROM (to_jsonb(NEW) - ARRAY['proxy_owner_token','proxy_owner_expires_at']) THEN RETURN NULL; END IF; "
+                        }
+                        "response_archive_spools" => {
+                            "IF OLD.state='capturing' AND (to_jsonb(OLD) - ARRAY['updated_at','expires_at']) IS NOT DISTINCT FROM (to_jsonb(NEW) - ARRAY['updated_at','expires_at']) THEN RETURN NULL; END IF; "
+                        }
+                        _ => "",
+                    }
                 } else {
                     ""
                 };
