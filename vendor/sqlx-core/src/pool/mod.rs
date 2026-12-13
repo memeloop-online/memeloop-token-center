@@ -359,6 +359,21 @@ impl<DB: Database> Pool<DB> {
         async move { shared.acquire().await.map(|conn| conn.reattach()) }
     }
 
+    /// Wait for capacity without rejoining the semaphore queue on a timer.
+    /// Pool closure and cancellation interrupt the wait. Once a slot is
+    /// available, the usual acquire timeout bounds validation and connection.
+    pub fn acquire_waiting_for_slot(
+        &self,
+    ) -> impl Future<Output = Result<PoolConnection<DB>, Error>> + 'static {
+        let shared = self.0.clone();
+        async move {
+            shared
+                .acquire_with_queue_policy(true)
+                .await
+                .map(|conn| conn.reattach())
+        }
+    }
+
     /// Attempts to retrieve a connection from the pool if there is one available.
     ///
     /// Returns `None` immediately if there are no idle connections available in the pool

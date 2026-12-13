@@ -652,6 +652,16 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> (Result<bool, AppError>, TerminalProjectionTimings) {
+        self.project_terminal_with_recovery(lease_owner, request_id, None)
+            .await
+    }
+
+    pub(super) async fn project_terminal_with_recovery(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+        recovery: Option<super::TerminalRecoveryIdentity>,
+    ) -> (Result<bool, AppError>, TerminalProjectionTimings) {
         let mut timings = TerminalProjectionTimings::new();
         let result: Result<bool, AppError> = async {
         if !self
@@ -660,6 +670,12 @@ impl Database {
         {
             return Ok(false);
         }
+        // The account receipt committed independently. Only a confirmed
+        // cursor rollback may retry the statistics transaction, never finance.
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(TERMINAL_CLAIM_TTL_MILLIS as u64);
+        let mut retries = 0_u64;
+        loop {
         timings.enter(ProjectionStage::TxBegin);
         let mut transaction = self.begin_write_transaction().await?;
         timings.enter(ProjectionStage::StatsGate);
@@ -786,13 +802,28 @@ impl Database {
             ),
             None => None,
         };
-        if self.can_drain_deferred_terminal_events()
-            && (!super::lifecycle::try_request_event_cursor(&mut transaction).await?
-                || !terminal_events_are_delivered_in_transaction(&mut transaction, &request_id, self.can_drain_archive_events()).await?)
-        {
-            transaction.rollback().await?;
-            self.release_terminal_projection_lease(&request_id, &owner).await?;
-            return Ok(false);
+        if self.can_drain_deferred_terminal_events() {
+            let cursor_busy = !super::lifecycle::try_request_event_cursor(&mut transaction).await?;
+            if cursor_busy || !terminal_events_are_delivered_in_transaction(&mut transaction, &request_id, self.can_drain_archive_events()).await? {
+                transaction.rollback().await?;
+                if cursor_busy && let Some(identity) = recovery && tokio::time::Instant::now() < deadline {
+                    retries += 1;
+                    tracing::info!(%request_id, retries, reason = "event_cursor_busy", "retrying exact terminal projection");
+                    tokio::time::sleep(crate::worker::PROJECTION_INTERVAL).await;
+                    // The next transaction independently locks and compares
+                    // the original owner and expiry before writing any facts.
+                    if self.inspect_terminal_recovery(identity).await?.state == "busy" {
+                        continue;
+                    }
+                    return Ok(false);
+                }
+                if recovery.is_some() {
+                    let reason = if cursor_busy { "event_cursor_busy" } else { "terminal_events_pending" };
+                    tracing::warn!(%request_id, reason, retries, "exact terminal projection deferred");
+                }
+                self.release_terminal_projection_lease(&request_id, &owner).await?;
+                return Ok(false);
+            }
         }
         timings.enter(ProjectionStage::EventPublish);
         crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
@@ -800,7 +831,8 @@ impl Database {
         ).await?;
         timings.enter(ProjectionStage::Commit);
         transaction.commit().await?;
-        Ok(true)
+        return Ok(true);
+        }
         }.await;
         timings.finish(result.is_err());
         (result, timings)

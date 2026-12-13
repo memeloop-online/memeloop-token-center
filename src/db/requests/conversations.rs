@@ -38,6 +38,7 @@ use projection_retry::ConversationContentError;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExactSecondaryBodyClaim {
+    pub(crate) expected_history_target: Option<crate::request_history::HistoryTargetIdentity>,
     pub tenant_id: Uuid,
     pub key_id: Uuid,
     pub request_id: Uuid,
@@ -51,6 +52,18 @@ pub struct ExactSecondaryBodyClaim {
 
 // The legacy terminal owner is intentionally left in place by both claim lanes.
 const LEGACY_TERMINAL_BODY: &str = "lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)";
+
+pub(in crate::db) struct ReviewedTerminalBody<'a> {
+    pub tenant_id: Uuid,
+    pub key_id: Uuid,
+    pub request_id: Uuid,
+    pub created_at: i64,
+    pub expected_terminal_lease_owner: Option<&'a str>,
+    pub expected_terminal_lease_expires_at: Option<i64>,
+    pub semantic_snapshot_sha256: &'a str,
+    pub request_locator: &'a str,
+    pub response_locator: Option<&'a str>,
+}
 
 struct ExactRebuildClaim<'a> {
     tenant_id: Uuid,
@@ -181,6 +194,12 @@ fn empty_semantic_snapshot(item: &ConversationSemanticSnapshot) -> bool {
 // 没有回收路径时该表会无限增长并把存储 IO 打满。
 const CONVERSATION_PROJECTION_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 const CONVERSATION_PROJECTION_LEASE_MILLIS: i64 = 5 * 60 * 1_000;
+
+pub(super) enum ProjectionOutcome {
+    Projected,
+    Deferred(&'static str),
+    CursorBusy,
+}
 const SESSION_BODY_REBUILD_LEASE_OWNER: &str = "session-body-rebuild";
 const SESSION_BODY_REBUILD_OUTCOME: &str = "session_body";
 // Archive bind events clear this deadline. Persistent unavailable sources back off.
@@ -499,23 +518,22 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) async fn claim_exact_secondary_session_body(
+    pub(in crate::db) async fn lock_reviewed_terminal_body(
         &self,
-        exact: &ExactSecondaryBodyClaim,
-        owner: Uuid,
+        tx: &mut Transaction<'_, Any>,
+        exact: ReviewedTerminalBody<'_>,
+        now: i64,
     ) -> Result<bool, AppError> {
         use sha2::{Digest, Sha256};
-        let now = unix_millis();
         let request = exact.request_id.to_string();
         let tenant = exact.tenant_id.to_string();
         let key = exact.key_id.to_string();
-        let mut tx = self.begin_write_transaction().await?;
         let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             sqlx::query("SET LOCAL lock_timeout = '1s'")
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             sqlx::query("SET LOCAL statement_timeout = '3s'")
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             " FOR UPDATE OF o SKIP LOCKED"
         } else {
@@ -531,7 +549,7 @@ impl Database {
               AND EXISTS (SELECT 1 FROM request_record_locators l JOIN request_records r
                 ON r.id=l.id AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id AND r.created_at=l.created_at
                 WHERE l.id=$1 AND l.tenant_id=$2 AND l.key_id=$3 AND l.created_at=$7
-                  AND r.request_object=$8 AND r.response_object=$9
+                  AND r.request_object=$8 AND r.response_object IS NOT DISTINCT FROM $9
                   AND r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 299 AND r.error_code IS NULL)
             {lock}");
         let snapshot: Option<String> =
@@ -539,21 +557,45 @@ impl Database {
                 .bind(&request)
                 .bind(&tenant)
                 .bind(&key)
-                .bind(exact.expected_terminal_lease_owner.as_deref())
+                .bind(exact.expected_terminal_lease_owner)
                 .bind(exact.expected_terminal_lease_expires_at)
                 .bind(now)
                 .bind(exact.created_at)
-                .bind(&exact.request.object_locator)
-                .bind(&exact.response.object_locator)
-                .fetch_optional(&mut *tx)
+                .bind(exact.request_locator)
+                .bind(exact.response_locator)
+                .fetch_optional(&mut **tx)
                 .await?
                 .flatten();
         let Some(snapshot) = snapshot else {
             return Ok(false);
         };
-        if snapshot.is_empty()
-            || format!("{:x}", Sha256::digest(snapshot.as_bytes()))
-                != exact.semantic_snapshot_sha256
+        Ok(!snapshot.is_empty()
+            && format!("{:x}", Sha256::digest(snapshot.as_bytes()))
+                == exact.semantic_snapshot_sha256)
+    }
+
+    pub(crate) async fn claim_exact_secondary_session_body(
+        &self,
+        exact: &ExactSecondaryBodyClaim,
+        owner: Uuid,
+    ) -> Result<bool, AppError> {
+        let now = unix_millis();
+        let request = exact.request_id.to_string();
+        let mut tx = self.begin_write_transaction().await?;
+        let reviewed = ReviewedTerminalBody {
+            tenant_id: exact.tenant_id,
+            key_id: exact.key_id,
+            request_id: exact.request_id,
+            created_at: exact.created_at,
+            expected_terminal_lease_owner: exact.expected_terminal_lease_owner.as_deref(),
+            expected_terminal_lease_expires_at: exact.expected_terminal_lease_expires_at,
+            semantic_snapshot_sha256: &exact.semantic_snapshot_sha256,
+            request_locator: &exact.request.object_locator,
+            response_locator: Some(&exact.response.object_locator),
+        };
+        if !self
+            .lock_reviewed_terminal_body(&mut tx, reviewed, now)
+            .await?
         {
             return Ok(false);
         }
@@ -1656,20 +1698,11 @@ impl Database {
         // content across contention, releasing the connection between tries.
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(CONVERSATION_PROJECTION_LEASE_MILLIS as u64);
-        let (mut transaction, acquired) = loop {
-            let mut tx = self.begin_write_transaction().await?;
-            let acquired = super::super::projection_lock::try_lock_request_stats_projection_rebuild_in_transaction(&mut tx).await;
-            if !matches!(acquired, Ok(false))
-                || exact.is_none()
-                || tokio::time::Instant::now() >= deadline
-            {
-                break (tx, acquired);
-            }
-            tx.rollback().await?;
-            tokio::time::sleep(crate::worker::PROJECTION_INTERVAL).await;
-        };
-        let result: Result<bool, ConversationContentError> = async {
-        if !acquired? {
+        let mut retries = 0_u64;
+        let (transaction, result) = loop {
+            let mut transaction = self.begin_write_transaction().await?;
+            let result: Result<ProjectionOutcome, ConversationContentError> = async {
+        if !super::super::projection_lock::try_lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await? {
             return Err(ConversationContentError::ProjectionBusy);
         }
         let now = unix_millis();
@@ -1686,7 +1719,7 @@ impl Database {
         {
             // Release ownership after rollback so the next worker can retry
             // as soon as the terminal projection commits.
-            return Ok(false);
+            return Ok(ProjectionOutcome::Deferred("terminal_pending"));
         }
         if let Some(terminal) = terminal.as_ref()
             && super::terminal_projection::statistics_pruned_in_transaction(
@@ -1696,7 +1729,7 @@ impl Database {
             .await?
         {
             if exact.is_some() {
-                return Ok(false);
+                return Ok(ProjectionOutcome::Deferred("statistics_pruned"));
             }
             rewrite_reopened_session_body_if_present(&mut transaction, request_id, &prepared_paths).await?;
             let skipped = sqlx::query("UPDATE conversation_projection_outbox SET projected_at = $1, statistics_outcome = CASE WHEN statistics_outcome = 'session_body' THEN 'session_body' ELSE 'pruned' END, lease_owner = NULL, lease_expires_at = NULL, terminal_lease_owner = NULL, terminal_lease_expires_at = NULL WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3 AND COALESCE(terminal_lease_expires_at, lease_expires_at) > $1")
@@ -1707,14 +1740,18 @@ impl Database {
                     .execute(&mut *transaction)
                     .await?;
             }
-            return Ok(skipped.rows_affected() == 1);
+            return Ok(if skipped.rows_affected() == 1 {
+                ProjectionOutcome::Projected
+            } else {
+                ProjectionOutcome::Deferred("lease_changed")
+            });
         }
         if let Some(exact) = &exact
             && !self.bind_exact_secondary_body_in_transaction(
                 &mut transaction, lease_owner, exact,
             ).await?
         {
-            return Ok(false);
+            return Ok(ProjectionOutcome::Deferred("exact_binding_changed"));
         }
         let select = match self.backend {
             DatabaseBackend::PostgreSql => {
@@ -1731,7 +1768,7 @@ impl Database {
             .fetch_optional(&mut *transaction)
             .await?;
         let Some(task) = task else {
-            return Ok(false);
+            return Ok(ProjectionOutcome::Deferred("lease_changed"));
         };
 
         let tenant_id = parse_uuid(task.try_get("tenant_id")?)?;
@@ -1899,7 +1936,7 @@ impl Database {
                 (self.can_drain_deferred_terminal_events(), self.can_drain_archive_events()),
             )
         };
-        if !emit_conversation_projected_event_in_transaction(
+        Ok(emit_conversation_projected_event_in_transaction(
             &mut transaction,
             request_id,
             tenant_id,
@@ -1907,18 +1944,40 @@ impl Database {
             started_marker,
             deferred_events,
         )
-        .await? {
-            return Ok(false);
-        }
-        Ok(true)
+        .await?)
         }.await;
+            let contention = match &result {
+                Err(ConversationContentError::ProjectionBusy) => "projection_busy",
+                Ok(ProjectionOutcome::CursorBusy) => "event_cursor_busy",
+                _ => break (transaction, result),
+            };
+            if exact.is_none() || tokio::time::Instant::now() >= deadline {
+                break (transaction, result);
+            }
+            // Never wait for the cursor while holding the stats gate or rows.
+            // Rebind and revalidate the lease and source on every fresh attempt.
+            transaction.rollback().await?;
+            retries += 1;
+            tracing::info!(%request_id, stage = "semantic_projection_retry", contention, retries,
+                "retrying prepared exact conversation projection");
+            tokio::time::sleep(crate::worker::PROJECTION_INTERVAL).await;
+        };
         match result {
-            Ok(true) => {
+            Ok(ProjectionOutcome::Projected) => {
                 transaction.commit().await?;
                 Ok(true)
             }
-            Ok(false) => {
+            Ok(outcome) => {
                 transaction.rollback().await?;
+                if exact.is_some() {
+                    let reason = match outcome {
+                        ProjectionOutcome::Deferred(reason) => reason,
+                        ProjectionOutcome::CursorBusy => "event_cursor_busy",
+                        ProjectionOutcome::Projected => unreachable!(),
+                    };
+                    tracing::warn!(%request_id, stage = "semantic_projection_deferred", reason, retries,
+                        "exact conversation projection rolled back");
+                }
                 if exact.is_none()
                     && let Err(error) = self
                         .release_conversation_projection_lease(request_id, lease_owner)
@@ -2935,7 +2994,7 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     key_id: Uuid,
     started_marker: bool,
     deferred_events: (bool, bool),
-) -> Result<bool, AppError> {
+) -> Result<ProjectionOutcome, AppError> {
     // Take the cursor timestamp only after semantic materialization and the
     // outbox acknowledgement have succeeded. Reusing the projector's lease
     // timestamp would let a live cursor advance past this still-uncommitted
@@ -2987,16 +3046,19 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         ),
         None => None,
     };
-    if deferred_events.0
-        && (!super::lifecycle::try_request_event_cursor(transaction).await?
-            || !super::terminal_projection::terminal_events_are_delivered_in_transaction(
-                transaction,
-                &request_id,
-                deferred_events.1,
-            )
-            .await?)
-    {
-        return Ok(false);
+    if deferred_events.0 {
+        if !super::lifecycle::try_request_event_cursor(transaction).await? {
+            return Ok(ProjectionOutcome::CursorBusy);
+        }
+        if !super::terminal_projection::terminal_events_are_delivered_in_transaction(
+            transaction,
+            &request_id,
+            deferred_events.1,
+        )
+        .await?
+        {
+            return Ok(ProjectionOutcome::Deferred("terminal_events_pending"));
+        }
     }
     let (_, inserted) = crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
         transaction,
@@ -3012,7 +3074,7 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         ));
     }
 
-    Ok(true)
+    Ok(ProjectionOutcome::Projected)
 }
 
 async fn lock_conversation_references_in_transaction(

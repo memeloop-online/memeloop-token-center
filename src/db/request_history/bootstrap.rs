@@ -193,7 +193,7 @@ impl Database {
         Ok(serde_json::json!({"mode":mode,"upstream_update_capture_upgraded":true}))
     }
 
-    /// Replace only the known terminal UPDATE function. This changes no
+    /// Replace only known terminal lifecycle UPDATE functions. This changes no
     /// projected business value, capture epoch, source trigger or pending work.
     pub async fn history_upgrade_terminal_capture(&self) -> Result<Value, HistoryError> {
         if !matches!(self.backend, DatabaseBackend::PostgreSql) {
@@ -208,15 +208,22 @@ impl Database {
         )
         .fetch_one(&mut *tx)
         .await?;
-        let next = self
-            .history_capture_definitions()?
-            .into_iter()
-            .find(|d| d.table == "terminal_projection_outbox" && d.event == "UPDATE")
-            .ok_or(HistoryError::Mismatch)?;
-        if !next.matches(&mut tx).await? {
-            let old = self
-                .history_capture_definitions_with_projection_guards(true, false)?
-                .into_iter()
+        let previous = self.history_capture_definitions_with_projection_guards(true, false)?;
+        let current = self.history_capture_definitions()?;
+        for table in [
+            "terminal_projection_outbox",
+            "request_records",
+            "response_archive_spools",
+        ] {
+            let next = current
+                .iter()
+                .find(|d| d.table == table && d.event == "UPDATE")
+                .ok_or(HistoryError::Mismatch)?;
+            if next.matches(&mut tx).await? {
+                continue;
+            }
+            let old = previous
+                .iter()
                 .find(|d| d.name == next.name)
                 .ok_or(HistoryError::Mismatch)?;
             if !old.matches(&mut tx).await? {
@@ -473,6 +480,24 @@ mod tests {
             .fetch_one(&mut *short_writer)
             .await
             .unwrap();
+        // Prepare and exercise the exact PID probe before taking the short
+        // writer lock. Connection checkout and a full pg_stat_activity scan
+        // must not compete with the production 100 ms lock budget.
+        let mut observer = admin.acquire().await.unwrap();
+        let queued_behind_writer = || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT $3 = ANY(pg_blocking_pids($1)) OR $3 = ANY(pg_blocking_pids($2))",
+            )
+            .bind(first_pid)
+            .bind(second_pid)
+            .bind(writer_pid)
+        };
+        assert!(
+            !queued_behind_writer()
+                .fetch_one(&mut *observer)
+                .await
+                .unwrap()
+        );
         sqlx::query("SELECT id FROM request_history_state WHERE id=1 FOR SHARE")
             .execute(&mut *short_writer)
             .await
@@ -480,13 +505,18 @@ mod tests {
         let release_writer = async {
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    let queued: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid IN ($1,$2) AND $3=ANY(pg_blocking_pids(pid)))")
-                        .bind(first_pid).bind(second_pid).bind(writer_pid)
-                        .fetch_one(&admin).await.unwrap();
-                    if queued { break; }
+                    if queued_behind_writer()
+                        .fetch_one(&mut *observer)
+                        .await
+                        .unwrap()
+                    {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-            }).await.expect("one activation must queue behind the short writer");
+            })
+            .await
+            .expect("one activation must queue behind the short writer");
             // A failed maintenance attempt never aborts a source transaction.
             sqlx::query("SELECT 1")
                 .execute(&mut *short_writer)
@@ -499,6 +529,7 @@ mod tests {
             database.history_activate_capture(),
             release_writer,
         );
+        drop(observer);
         assert_ne!(
             first_activation.is_ok(),
             second_activation.is_ok(),
@@ -520,13 +551,7 @@ mod tests {
         assert_eq!(resumed.history_pending_count().await.unwrap(), 1);
         // Activation requires the committed old-transaction horizon before
         // backfill may cover pre-activation writes.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !resumed.history_capture_horizon_ready().await.unwrap() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        resumed.wait_for_history_capture_horizon().await;
         while !resumed.history_backfill_done().await.unwrap() {
             resumed.history_backfill_page(64).await.unwrap();
         }

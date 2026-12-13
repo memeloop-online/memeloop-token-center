@@ -158,10 +158,52 @@ async fn exact_contract(db: &Database) {
         assert!(!skipped.applied);
         blocker.rollback().await.unwrap();
     }
-    let first = db
-        .recover_one_terminal_projection(identity, true)
+    let recovery = db.recover_one_terminal_projection(identity, true);
+    let first = if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        // A sequence survives rollback. Keep the real cursor until two
+        // different statistics attempts reached the acknowledgement.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE terminal_ack_attempts;
+             CREATE FUNCTION count_terminal_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM nextval('terminal_ack_attempts'); RETURN NEW; END $$;
+             CREATE TRIGGER terminal_ack AFTER UPDATE OF projected_at ON terminal_projection_outbox
+             FOR EACH ROW WHEN (OLD.projected_at IS NULL AND NEW.projected_at IS NOT NULL)
+             EXECUTE FUNCTION count_terminal_ack()",
+        )
+        .execute(&db.pool)
         .await
         .unwrap();
+        let mut gate = db.pool.begin().await.unwrap();
+        crate::db::requests::lock_request_event_cursor(&mut gate)
+            .await
+            .unwrap();
+        let release = async {
+            loop {
+                let attempts: i64 =
+                    sqlx::query_scalar("SELECT last_value FROM terminal_ack_attempts")
+                        .fetch_one(&mut *gate)
+                        .await
+                        .unwrap();
+                if attempts >= 2 {
+                    break;
+                }
+                tokio::time::sleep(crate::worker::PROJECTION_INTERVAL).await;
+            }
+            let pending = db.inspect_terminal_recovery(identity).await.unwrap();
+            assert_eq!(pending.state, "busy");
+            assert!(pending.account_acknowledged);
+            assert!(!pending.statistics_acknowledged && !pending.fact_exists);
+            gate.rollback().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(recovery, release).0
+        })
+        .await
+        .expect("cursor retries must not wait with the outbox or statistics locked")
+    } else {
+        recovery.await
+    }
+    .unwrap();
     assert!(first.applied);
     assert!(!first.replay_applied);
     assert_eq!(first.state, "already_done");
@@ -183,6 +225,16 @@ async fn exact_contract(db: &Database) {
         .recover_one_terminal_projection(identity, true)
         .await
         .unwrap();
+    let receipts: (i64, i64) = sqlx::query_as(
+        "SELECT attempts, (SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='projected')
+         FROM terminal_projection_outbox WHERE request_id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(receipts, (1, 1), "one claim and one financial event");
+    assert_eq!(account_total, 10, "account usage is applied exactly once");
     assert!(!second.applied && !second.replay_applied);
     assert_eq!(second.state, "already_done");
     let replay_total: i64 = sqlx::query_scalar(
@@ -231,6 +283,13 @@ async fn postgres_exact_terminal_recovery_preserves_identity_lease_and_once() {
     let isolated = PostgresTestDatabase::create(&url).await;
     let db = Database::connect(isolated.url()).await.unwrap();
     db.migrate().await.unwrap();
+    // Test databases default both capabilities to false. Use the verified
+    // drain gate while keeping the producer synchronous, as in recover-one.
+    let db = db
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Off)
+        .unwrap();
+    assert!(db.can_drain_deferred_terminal_events());
+    assert!(!db.should_defer_terminal_events());
     exact_contract(&db).await;
     db.pool.close().await;
     isolated.cleanup().await;

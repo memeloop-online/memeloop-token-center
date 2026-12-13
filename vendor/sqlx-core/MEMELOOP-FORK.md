@@ -13,3 +13,5 @@ All five pooled socket close entry points (explicit PoolConnection close and Liv
 The upstream standalone Cargo.lock is omitted. This library is built through the root workspace lock; no release entry point builds its standalone manifest. The original crate checksum above records the source snapshot.
 
 The idle FIFO allocates segments as real connections return. Pool construction no longer allocates one idle slot per potential connection. Pool size checks, semaphore capacity, fairness, and the parent/child permit model are unchanged.
+
+`Pool::acquire_waiting_for_slot` lets callers that already wait across pool timeouts retain their original semaphore position. The initial permit wait remains cancellable and observes pool closure. The normal timeout still covers validation and connection setup after the permit arrives; ordinary `acquire` keeps its total timeout.

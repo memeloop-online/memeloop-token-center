@@ -80,6 +80,17 @@ impl Database {
         Ok(ready)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn wait_for_history_capture_horizon(&self) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !self.history_capture_horizon_ready().await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pre-activation transactions did not drain before history backfill");
+    }
+
     pub(crate) async fn history_activation_baseline_proved(&self) -> Result<bool, HistoryError> {
         if matches!(self.backend, DatabaseBackend::Sqlite) {
             return Ok(true);
@@ -171,13 +182,7 @@ mod tests {
         rr.commit().await.unwrap();
         assert!(!database.history_capture_horizon_ready().await.unwrap());
         rc.commit().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !database.history_capture_horizon_ready().await.unwrap() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        database.wait_for_history_capture_horizon().await;
         while !database.history_backfill_done().await.unwrap() {
             database.history_backfill_page(64).await.unwrap();
         }

@@ -20,7 +20,12 @@ use std::{
 };
 use uuid::Uuid;
 
-const CHUNK: usize = 64 * 1024;
+const CHUNK: usize = super::compressed::BLOCK;
+const PAGE_SIZE: usize = 64;
+
+fn character_count(bytes: &[u8]) -> u64 {
+    bytes.iter().filter(|byte| **byte & 0xc0 != 0x80).count() as u64
+}
 
 fn invalid() -> AppError {
     AppError::storage("session_body_json_invalid")
@@ -58,7 +63,6 @@ struct Sink<'a> {
     staging_key: Option<ArchiveStagingKey>,
     pending: Vec<u8>,
     chars: u64,
-    digest: blake3::Hasher,
 }
 impl<'a> Sink<'a> {
     fn new(context: &'a Context) -> Self {
@@ -68,7 +72,6 @@ impl<'a> Sink<'a> {
             staging_key: None,
             pending: Vec::with_capacity(CHUNK),
             chars: 0,
-            digest: blake3::Hasher::new(),
         }
     }
     fn flush_chunk(&mut self) -> io::Result<()> {
@@ -101,12 +104,7 @@ impl<'a> Sink<'a> {
         }
         self.chars = self
             .chars
-            .checked_add(
-                self.pending
-                    .iter()
-                    .filter(|byte| **byte & 0xc0 != 0x80)
-                    .count() as u64,
-            )
+            .checked_add(character_count(&self.pending))
             .ok_or_else(|| io::Error::other("character count overflow"))?;
         let data = Bytes::from(std::mem::replace(
             &mut self.pending,
@@ -129,7 +127,43 @@ impl<'a> Sink<'a> {
         Ok(staged)
     }
 
-    fn finish(mut self) -> Result<(CasArchiveObject, u64, String), AppError> {
+    fn prepare_atom(
+        self,
+    ) -> Result<impl Future<Output = Result<ConversationBodyReference, AppError>> + 'a, AppError>
+    {
+        let context = self.context;
+        // Finish spill writers on the blocking parser thread. Only single-block
+        // values enter the page queue; never retain a page of multipart writers.
+        enum Body {
+            Published(CasArchiveObject, u64),
+            Inline(Bytes),
+        }
+        let body = if self.writer.is_some() || self.pending.is_empty() {
+            let (object, chars) = self.finish()?;
+            Body::Published(object, chars)
+        } else {
+            Body::Inline(Bytes::from(self.pending.into_boxed_slice()))
+        };
+        Ok(async move {
+            let (conversation_body_v1, chars) = match body {
+                Body::Published(object, chars) => (object, chars),
+                Body::Inline(plain) => {
+                    let chars = character_count(&plain);
+                    let object = context
+                        .archive
+                        .publish_small_atom(context.tenant, plain)
+                        .await?;
+                    (object, chars)
+                }
+            };
+            Ok(ConversationBodyReference {
+                conversation_body_v1,
+                chars,
+            })
+        })
+    }
+
+    fn finish(mut self) -> Result<(CasArchiveObject, u64), AppError> {
         self.flush_chunk().map_err(io_error)?;
         // JSON may legitimately contain an empty string.
         if self.writer.is_none() {
@@ -138,7 +172,7 @@ impl<'a> Sink<'a> {
                     .archive
                     .put_tenant_content(self.context.tenant, Bytes::new()),
             )?;
-            return Ok((object, 0, self.digest.finalize().to_hex().to_string()));
+            return Ok((object, 0));
         }
         let staged = self
             .context
@@ -148,16 +182,11 @@ impl<'a> Sink<'a> {
             .context
             .runtime
             .block_on(self.context.promote_temporary(self.staging_key, &staged))?;
-        Ok((
-            object,
-            self.chars,
-            self.digest.finalize().to_hex().to_string(),
-        ))
+        Ok((object, self.chars))
     }
 }
 impl Write for Sink<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.digest.update(bytes);
         let mut remaining = bytes;
         while !remaining.is_empty() {
             let count = remaining.len().min(CHUNK - self.pending.len());
@@ -879,7 +908,7 @@ impl Context {
             let mut sink = Sink::new(context);
             io::copy(&mut decoder, &mut sink)
                 .map_err(|_| AppError::storage("media_base64_invalid"))?;
-            let (object, _, _) = sink.finish()?;
+            let (object, _) = sink.finish()?;
             Ok(Some((media_type, object)))
         }
         fn walk(
@@ -1400,39 +1429,45 @@ impl Context {
         }
         let (mut atoms, _, mut media) = body.into_archive_parts();
         let mut origins = Vec::with_capacity(atoms.len());
-        for atom in &mut atoms {
-            let old_hash = atom.content_hash.clone();
-            let origin = atom.content.as_object_mut().unwrap().remove("origin");
-            origins.push(
-                origin
-                    .and_then(|origin| origin.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "request".into()),
-            );
-            if atom
-                .content
-                .get("parts")
-                .and_then(Value::as_array)
-                .is_some_and(|parts| {
-                    parts.iter().any(|part| {
-                        part.get("completeness").and_then(Value::as_str) == Some("partial")
+        for page in atoms.chunks_mut(PAGE_SIZE) {
+            let mut pending = Vec::with_capacity(page.len());
+            for atom in &mut *page {
+                let origin = atom.content.as_object_mut().unwrap().remove("origin");
+                origins.push(
+                    origin
+                        .and_then(|origin| origin.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "request".into()),
+                );
+                if atom
+                    .content
+                    .get("parts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part.get("completeness").and_then(Value::as_str) == Some("partial")
+                        })
                     })
-                })
-            {
-                gaps.push("partial_semantic_part".into());
+                {
+                    gaps.push("partial_semantic_part".into());
+                }
+                let mut sink = Sink::new(self);
+                encode(self, &references, &atom.content, &mut sink)?;
+                pending.push(sink.prepare_atom()?);
             }
-            let mut sink = Sink::new(self);
-            encode(self, &references, &atom.content, &mut sink)?;
-            let (object, chars, digest) = sink.finish()?;
-            atom.content_hash = digest;
-            atom.instance_hash = atom.content_hash.clone();
-            atom.content = serde_json::to_value(ConversationBodyReference {
-                conversation_body_v1: object,
-                chars,
-            })
-            .map_err(|_| invalid())?;
-            for item in &mut media {
-                if item.turn_id == old_hash {
-                    item.turn_id = atom.content_hash.clone();
+            let published = self
+                .runtime
+                .block_on(futures_util::future::try_join_all(pending))?;
+            for (atom, reference) in page.iter_mut().zip(published) {
+                let old_hash = std::mem::replace(
+                    &mut atom.content_hash,
+                    reference.conversation_body_v1.blake3_digest.clone(),
+                );
+                atom.instance_hash = atom.content_hash.clone();
+                atom.content = serde_json::to_value(reference).map_err(|_| invalid())?;
+                for item in &mut media {
+                    if item.turn_id == old_hash {
+                        item.turn_id = atom.content_hash.clone();
+                    }
                 }
             }
         }
@@ -1487,7 +1522,6 @@ impl Context {
                 gaps,
             },
         };
-        const PAGE_SIZE: usize = 64;
         for page in nodes.chunks(PAGE_SIZE) {
             self.runtime
                 .block_on(futures_util::future::try_join_all(page.iter().map(
@@ -1602,6 +1636,58 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn small_atom_pages_preserve_order_hashes_and_unicode_lengths() {
+        let store = ArchiveStore::memory_for_test();
+        let tenant = Uuid::now_v7();
+        let messages: Vec<_> = (0..PAGE_SIZE + 3)
+            .map(|i| {
+                serde_json::json!({
+                    "role": if i % 2 == 0 { "user" } else { "assistant" },
+                    "content": format!("消息😀{i}"),
+                })
+            })
+            .collect();
+        let document = serde_json::json!({"messages": messages});
+        let locator = store
+            .put_tenant_content(tenant, Bytes::from(serde_json::to_vec(&document).unwrap()))
+            .await
+            .unwrap()
+            .object_locator;
+        let (expected, nodes, _) =
+            SessionBody::from_request_document(document).into_archive_parts();
+        assert!(expected.len() > PAGE_SIZE);
+        for _ in 0..2 {
+            let prepared = store
+                .prepare_session_body_streamed(
+                    tenant,
+                    Uuid::now_v7(),
+                    ConversationHints::default(),
+                    locator.clone(),
+                    None,
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(prepared.nodes, nodes);
+            assert_eq!(prepared.atoms.len(), expected.len());
+            for (actual, expected) in prepared.atoms.iter().zip(&expected) {
+                assert_eq!(actual.content_hash, expected.content_hash);
+                let reference: ConversationBodyReference =
+                    serde_json::from_value(actual.content.clone()).unwrap();
+                assert!(
+                    reference
+                        .conversation_body_v1
+                        .object_locator
+                        .ends_with(super::super::compressed::SUFFIX)
+                );
+                let decoded = atom_document(&store, tenant, actual).await;
+                assert_eq!(reference.chars, decoded.to_string().chars().count() as u64);
+            }
+        }
     }
 
     #[tokio::test]

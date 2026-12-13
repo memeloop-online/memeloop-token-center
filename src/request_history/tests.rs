@@ -3,6 +3,116 @@ use serde_json::json;
 use uuid::Uuid;
 
 #[test]
+fn history_integer_decoding_preserves_precision_and_nulls() {
+    let mut row = json!({
+        "day_bucket": "-9223372036854775808", "outcome": "001",
+        "requests": "18446744073709551615", "input_tokens": 9007199254740993_i64,
+        "input_known_requests": 1, "output_tokens": null, "output_known_requests": "0",
+        "cost_known_requests": 0, "cost_micros": "9223372036854775807"
+    });
+    let bucket: DailyBucket = serde_json::from_value(row.clone()).unwrap();
+    assert_eq!(bucket.day_bucket, i64::MIN);
+    assert_eq!(bucket.outcome, "001");
+    assert_eq!(bucket.requests, u64::MAX);
+    assert_eq!(bucket.input_tokens, Some(9007199254740993));
+    assert_eq!(bucket.output_tokens, None);
+    assert_eq!(bucket.cost_micros, Some(i64::MAX));
+    for invalid in ["9223372036854775808", "1.5", ""] {
+        row["cost_micros"] = json!(invalid);
+        assert!(serde_json::from_value::<DailyBucket>(row.clone()).is_err());
+    }
+}
+
+#[tokio::test]
+#[ignore = "CI supplies an isolated ClickHouse service"]
+async fn request_history_real_services_acceptance_readonly_reader() {
+    let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
+    let http = reqwest::Client::new();
+    let client = |user: String| {
+        ClickHouse::new(
+            http.clone(),
+            &endpoint,
+            "default".into(),
+            user,
+            String::new(),
+        )
+        .unwrap()
+    };
+    let writer = client("default".into());
+    writer.initialize().await.unwrap();
+    let user = format!("history_reader_{}", Uuid::new_v4().simple());
+    let admin = |sql: String| async {
+        http.post(&endpoint)
+            .body(sql)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    };
+    admin(format!(
+        "CREATE USER {user} SETTINGS readonly = 1, optimize_move_to_prewhere_if_final = 1"
+    ))
+    .await;
+    admin(format!(
+        "GRANT SELECT ON default.request_history_v1 TO {user}"
+    ))
+    .await;
+    let reader = client(user.clone());
+    assert_eq!(
+        reader.target_identity().await.unwrap(),
+        writer.target_identity().await.unwrap()
+    );
+    let mut snapshot = HistorySnapshot {
+        identity: HistoryIdentity {
+            source: "native".into(),
+            tenant_id: Uuid::new_v4(),
+            key_id: Uuid::new_v4(),
+            request_id: Uuid::new_v4(),
+            created_at: 1,
+        },
+        revision: 1,
+        payload: Some(json!({"input_tokens": 9007199254740993_i64})),
+        read_model: serde_json::Value::Null,
+        statistics: None,
+        filter_cost_micros: None,
+    };
+    let query = HistoryQuery {
+        scope: HistoryScope::Tenant(snapshot.identity.tenant_id),
+        from_created_at: None,
+        to_created_at: None,
+        cursor: None,
+        limit: 1,
+        predicates: vec![],
+    };
+    writer
+        .append(std::slice::from_ref(&snapshot))
+        .await
+        .unwrap();
+    let daily = reader.daily(&query).await.unwrap();
+    assert_eq!(daily.len(), 1);
+    assert_eq!(daily[0].input_tokens, Some(9007199254740993));
+    assert_eq!(daily[0].output_tokens, None);
+    snapshot.revision += 1;
+    snapshot.payload = None;
+    writer
+        .append(std::slice::from_ref(&snapshot))
+        .await
+        .unwrap();
+    assert!(reader.daily(&query).await.unwrap().is_empty());
+    assert_eq!(
+        reader
+            .baseline_snapshot(&snapshot.identity)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        2
+    );
+    admin(format!("DROP USER {user}")).await;
+}
+
+#[test]
 fn client_session_filter_reads_request_metadata_and_keeps_tenant_scope() {
     let tenant_id = Uuid::new_v4();
     let query = HistoryQuery {
@@ -18,7 +128,7 @@ fn client_session_filter_reads_request_metadata_and_keeps_tenant_scope() {
         }],
     };
     let sql = query.list_sql().unwrap();
-    assert!(sql.sql.contains("FINAL WHERE tenant_id"));
+    assert!(sql.sql.contains("FINAL PREWHERE tenant_id"));
     assert!(
         sql.sql
             .contains("JSONExtractString(snapshot, 'read_model', 'structure', 'session_id')")
@@ -49,7 +159,7 @@ fn latest_state_filters_follow_version_replacement_and_bind_values() {
         }],
     };
     let sql = query.list_sql().unwrap();
-    assert!(sql.sql.contains("FINAL WHERE tenant_id"));
+    assert!(sql.sql.contains("FINAL PREWHERE tenant_id"));
     assert!(sql.sql.contains(") WHERE deleted = 0 AND (model ="));
     assert!(!sql.sql.contains("OR 1=1"));
     assert!(sql.parameters.iter().any(|(_, value)| value == "x' OR 1=1"));

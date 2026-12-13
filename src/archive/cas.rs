@@ -3,7 +3,7 @@ use futures_util::StreamExt;
 use object_store::{ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use uuid::Uuid;
 
-use super::{ArchiveStore, StagedArchiveObject, path};
+use super::{ArchiveStore, StagedArchiveObject, compressed, path};
 use crate::error::AppError;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -38,14 +38,66 @@ impl ArchiveStore {
         let size_bytes = data.len() as u64;
         let object_locator =
             self.new_cas_locator(path::tenant_cas_location(tenant_id, &blake3_digest, false)?)?;
+        self.create_cas_payload(&object_locator, PutPayload::from_bytes(data))
+            .await?;
+        self.verify_exact_object(&object_locator, size_bytes, &blake3_digest)
+            .await?;
+        Ok(CasArchiveObject {
+            object_locator,
+            blake3_digest,
+            size_bytes,
+        })
+    }
+
+    /// Single-frame semantic bodies use the same immutable key and wire format
+    /// as staged publication. Only a definitive miss permits a conditional PUT.
+    pub(super) async fn publish_small_atom(
+        &self,
+        tenant: Uuid,
+        plain: Bytes,
+    ) -> Result<CasArchiveObject, AppError> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(&plain);
+        let digest = hash.finalize();
+        let blake3_digest = digest.to_hex().to_string();
+        let size_bytes = plain.len() as u64;
+        let object_locator =
+            self.new_cas_locator(path::tenant_cas_location(tenant, &blake3_digest, true)?)?;
         let (store, key) = self.resolve(&object_locator)?;
-        let mut observation = self
-            .write_context(&object_locator)
-            .start(super::write_observation::Operation::Put, Some(size_bytes));
+        let result = match store.get(&key).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => {
+                let payload = [
+                    Bytes::from_static(compressed::MAGIC),
+                    compressed::frame(&plain)?,
+                    compressed::footer(size_bytes, &hash),
+                ]
+                .into_iter()
+                .collect();
+                self.create_cas_payload(&object_locator, payload).await?;
+                // Also covers a concurrent winner. Never trust AlreadyExists.
+                store.get(&key).await?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Self::verify_compressed_candidate(result, size_bytes, digest).await?;
+        Ok(CasArchiveObject {
+            object_locator,
+            blake3_digest,
+            size_bytes,
+        })
+    }
+
+    async fn create_cas_payload(&self, locator: &str, payload: PutPayload) -> Result<(), AppError> {
+        let (store, key) = self.resolve(locator)?;
+        let mut observation = self.write_context(locator).start(
+            super::write_observation::Operation::Put,
+            Some(payload.content_length() as u64),
+        );
         let result = store
             .put_opts(
                 &key,
-                PutPayload::from_bytes(data),
+                payload,
                 PutOptions {
                     mode: PutMode::Create,
                     ..Default::default()
@@ -54,16 +106,9 @@ impl ArchiveStore {
             .await;
         observation.result(&result);
         match result {
-            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
-            Err(error) => return Err(error.into()),
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
+            Err(error) => Err(error.into()),
         }
-        self.verify_exact_object(&object_locator, size_bytes, &blake3_digest)
-            .await?;
-        Ok(CasArchiveObject {
-            object_locator,
-            blake3_digest,
-            size_bytes,
-        })
     }
 
     pub async fn get_tenant_content(
