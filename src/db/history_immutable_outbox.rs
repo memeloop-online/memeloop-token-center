@@ -71,12 +71,15 @@ pub(super) async fn source_native_envelope_in_transaction(
         .bind(request_id)
         .fetch_optional(&mut **transaction)
         .await?;
+    // The revision owns this typed timestamp. Prune before generic plans take
+    // locks on unrelated leaves, without caching a statement per timestamp.
+    let created_at: i64 = identity.try_get("created_at")?;
     let request =
-        sqlx::query("SELECT * FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4")
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at={created_at}")))
+            .persistent(false)
             .bind(request_id)
             .bind(identity.try_get::<String, _>("tenant_id")?)
             .bind(identity.try_get::<String, _>("key_id")?)
-            .bind(identity.try_get::<i64, _>("created_at")?)
             .fetch_one(&mut **transaction)
             .await?;
     let mut originals = serde_json::Map::new();
@@ -134,7 +137,7 @@ pub(super) async fn source_native_envelope_in_transaction(
         request_id: parse_uuid(request_id.to_owned())?,
         tenant_id: parse_uuid(tenant.clone())?,
         key_id: parse_uuid(key.clone())?,
-        created_at: identity.try_get("created_at")?,
+        created_at,
     };
     let payload =
         Database::history_original_view_in_transaction(transaction, &history_identity).await?;
