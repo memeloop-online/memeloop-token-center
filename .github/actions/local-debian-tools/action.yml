@@ -3,7 +3,7 @@ description: Extract a fixed tool set from the signed distribution index without
 inputs:
   profile:
     required: true
-    description: browser or migration
+    description: browser, browser-oidc or migration
 runs:
   using: composite
   steps:
@@ -14,10 +14,11 @@ runs:
         set -euo pipefail
         test "$RUNNER_ENVIRONMENT" = self-hosted
         case "$PROFILE" in
-          browser)
+          browser|browser-oidc)
             # Match the hosted runner's Latin system-ui font and Playwright's Debian dependencies.
             packages=(fonts-dejavu-core fonts-liberation fonts-wqy-zenhei fonts-ipafont-gothic
               fonts-unifont fonts-freefont-ttf fonts-noto-color-emoji fonts-tlwg-loma-otf)
+            if [[ "$PROFILE" == browser-oidc ]]; then packages+=(libnss3-tools openssl); fi
             ;;
           migration) packages=(sqlite3 libsqlite3-0) ;;
           *) exit 1 ;;
@@ -40,10 +41,12 @@ runs:
         apt-get "${opts[@]}" update
         apt-get "${opts[@]}" download "${missing[@]}"
         for package in *.deb; do dpkg-deb -x "$package" "$tools/root"; done
-        if [[ "$PROFILE" == browser ]]; then
-          test -d "$tools/root/usr/share/fonts"
+        if [[ -d "$tools/root/usr/share/fonts" ]]; then
           echo "XDG_DATA_HOME=$tools/root/usr/share" >> "$GITHUB_ENV"
-        else
+        fi
+        if [[ -d "$tools/root/usr/bin" ]]; then
           echo "$tools/root/usr/bin" >> "$GITHUB_PATH"
+        fi
+        if [[ "$PROFILE" == migration ]]; then
           echo "LD_LIBRARY_PATH=$tools/root/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
         fi
