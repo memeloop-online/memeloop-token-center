@@ -101,7 +101,9 @@ jobs:
         run: node scripts/ci/resolve-release-metadata.ts "$GITHUB_REF" "$GITHUB_OUTPUT"
 
   repository-security:
-    runs-on: ubuntu-latest
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -121,7 +123,9 @@ jobs:
           skip-dirs: target,web/node_modules
 
   dependency-security:
-    runs-on: ubuntu-latest
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -143,11 +147,16 @@ jobs:
           path: ~/.cargo/bin/cargo-audit
           key: cargo-audit-${{ runner.os }}-${{ runner.arch }}-0.22.2-rust-1.95.0
       - name: Enforce license, source, duplicate, ban, and advisory policy
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          rust-version: 1.95.0
-          command: check advisories bans licenses sources
-          arguments: --all-features
+        run: |
+          set -euo pipefail
+          # Same release as cargo-deny-action v2.1.1, without a Docker daemon.
+          dir=$(mktemp -d "$RUNNER_TEMP/deny.XXXXXXXX")
+          curl --fail --location --retry 3 --max-time 120 \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz \
+            -o "$dir/deny.tar.gz"
+          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $dir/deny.tar.gz" | sha256sum --check --strict
+          tar -xzf "$dir/deny.tar.gz" -C "$dir" --strip-components=1
+          "$dir/cargo-deny" --all-features check advisories bans licenses sources
       - name: Install the pinned RustSec scanner with its audited lockfile
         if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-audit --version 0.22.2 --locked
@@ -180,7 +189,7 @@ jobs:
   web-e2e:
     needs: changes
     if: needs.changes.outputs.web == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 60
     defaults:
       run:
@@ -209,16 +218,8 @@ jobs:
           retention-days: 3
       - name: Install the Chromium driver used by Cucumber.js steps
         timeout-minutes: 15
-        env:
-          WEB_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          if [[ "$WEB_RUNNER_ENVIRONMENT" == self-hosted ]]; then
-            export PLAYWRIGHT_BROWSERS_PATH=/home/user/.cache/ms-playwright
-            echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
-            npx playwright install chromium
-          else
-            npx playwright install --with-deps chromium
-          fi
+          npx --no-install playwright install ${{ runner.environment == 'self-hosted' && 'chromium' || '--with-deps chromium' }}
       - name: Build the browser-test service before Cucumber.js starts it
         run: cargo build --locked --manifest-path ../Cargo.toml --features experimental-plugin-revisions --bin memeloop-token-center
       - run: npm run test:e2e
@@ -229,7 +230,7 @@ jobs:
   web-browser:
     needs: changes
     if: needs.changes.outputs.web == 'true' && needs.changes.outputs.browser_contracts == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -250,7 +251,7 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci --no-audit
-      - run: npx playwright install --with-deps chromium
+      - run: npx --no-install playwright install ${{ runner.environment == 'self-hosted' && 'chromium' || '--with-deps chromium' }}
       - name: Run browser-backed web contracts
         run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-shard=${{ matrix.shard }}/3 e2e/*-contract.test.ts e2e/live/*-contract.test.ts
       - name: Retain shard browser evidence
