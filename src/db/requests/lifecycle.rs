@@ -571,9 +571,16 @@ impl Database {
         input: StartProxyRequest<'_>,
     ) -> Result<UsageReservation, AppError> {
         let output_token_limit = Some(input.output_token_ceiling);
-        self.start_proxy_request_inner(input, None, true, None, output_token_limit, false)
-            .await
-            .map(|started| started.reservation)
+        self.start_proxy_request_inner(
+            input,
+            None,
+            true,
+            None,
+            output_token_limit,
+            AdmissionOwner::Unowned,
+        )
+        .await
+        .map(|started| started.reservation)
     }
 
     #[cfg(test)]
@@ -598,9 +605,14 @@ impl Database {
         upstream_model: Option<&str>,
         output_token_limit: Option<i64>,
     ) -> Result<UsageReservation, AppError> {
-        self.start_proxy_forwarding_admission(input, upstream_model, output_token_limit, false)
-            .await
-            .map(|started| started.reservation)
+        self.start_proxy_forwarding_admission(
+            input,
+            upstream_model,
+            output_token_limit,
+            AdmissionOwner::Unowned,
+        )
+        .await
+        .map(|started| started.reservation)
     }
 
     pub(in crate::db) async fn start_proxy_forwarding_admission(
@@ -608,7 +620,7 @@ impl Database {
         input: StartProxyRequest<'_>,
         upstream_model: Option<&str>,
         output_token_limit: Option<i64>,
-        initialize_owner: bool,
+        owner: AdmissionOwner,
     ) -> Result<StartedProxyRequest, AppError> {
         self.start_proxy_request_inner(
             input,
@@ -616,7 +628,7 @@ impl Database {
             self.legacy163_mode()?,
             upstream_model,
             output_token_limit,
-            initialize_owner,
+            owner,
         )
         .await
         .map_err(|error| match error {
@@ -750,7 +762,7 @@ impl Database {
                 true,
                 None,
                 output_token_limit,
-                false,
+                AdmissionOwner::Unowned,
             )
             .await
             .map_err(|error| match error {
@@ -779,8 +791,15 @@ impl Database {
         publish_started: bool,
         upstream_model: Option<&str>,
         output_token_limit: Option<i64>,
-        initialize_owner: bool,
+        owner: AdmissionOwner,
     ) -> Result<StartedProxyRequest, AppError> {
+        let (initialize_owner, checkout) = match owner {
+            AdmissionOwner::Unowned => (false, None),
+            // Preparing an inline archive can wait for other resources.
+            AdmissionOwner::Initialize(connection) => {
+                (true, connection.filter(|_| archive.is_none()))
+            }
+        };
         let price_snapshot_json = output_validity_price_snapshot(input.price, output_token_limit)?;
         // A stable reservation UUID supplies the authenticated encryption owner
         // before any transaction or global budget lock is acquired.
@@ -852,9 +871,11 @@ impl Database {
                 (tx, now, Some(hold))
             } else {
                 (
-                    self.begin_write_transaction().await.map_err(|error| {
-                        admission_failure(input.request_id, "pool_begin", error.into())
-                    })?,
+                    Box::pin(self.begin_write_transaction_with(checkout))
+                        .await
+                        .map_err(|error| {
+                            admission_failure(input.request_id, "pool_begin", error.into())
+                        })?,
                     unix_millis(),
                     None,
                 )

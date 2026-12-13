@@ -587,6 +587,7 @@ async fn failed_source_retries_the_original_bytes_without_releasing_their_budget
             &source,
             None,
             Some(1),
+            None,
         )
         .await
         .unwrap();
@@ -794,6 +795,7 @@ async fn qualified_source_receipt_contract(database_url: &str) {
             &source,
             None,
             Some(1),
+            None,
         )
         .await
         .unwrap();

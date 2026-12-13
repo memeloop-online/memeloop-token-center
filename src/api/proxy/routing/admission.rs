@@ -31,6 +31,7 @@ pub(in crate::api::proxy) struct DeferredSharedProbe {
 }
 
 pub(in crate::api::proxy) struct AdmittedProxyRouteInput<'a> {
+    pub(in crate::api::proxy) checkout: Option<crate::db::AdmissionConnection>,
     pub(in crate::api::proxy) request: ProxyRequestContext<'a>,
     pub(in crate::api::proxy) price: &'a ModelPrice,
     pub(in crate::api::proxy) reservation: &'a mut UsageReservation,
@@ -52,8 +53,9 @@ pub(in crate::api::proxy) struct AdmittedProxyRouteInput<'a> {
 
 pub(in crate::api::proxy) async fn prepare_admitted_proxy_route(
     input: AdmittedProxyRouteInput<'_>,
-) -> Result<(PreparedProxyRoute, UpstreamAttemptGuard, usize, usize), AppError> {
+) -> Result<SelectedProxyRoute, AppError> {
     let AdmittedProxyRouteInput {
+        mut checkout,
         request,
         price,
         reservation,
@@ -87,7 +89,15 @@ pub(in crate::api::proxy) async fn prepare_admitted_proxy_route(
         )
     });
     let next_assignment = (planned.route.account_id, planned.route.route_id);
-    let candidate_price = if *assigned_route != next_assignment {
+    let reassigned = *assigned_route != next_assignment;
+    let resize = reassigned
+        || *input_token_ceiling != next_input_token_ceiling
+        || *output_token_ceiling != next_output_token_ceiling
+        || *output_token_limit != next_output_token_limit;
+    if resize {
+        drop(checkout.take());
+    }
+    let candidate_price = if reassigned {
         match state
             .db
             .model_price(&planned.route.upstream_model, &request.key.currency)
@@ -104,11 +114,7 @@ pub(in crate::api::proxy) async fn prepare_admitted_proxy_route(
     } else {
         None
     };
-    if *assigned_route != next_assignment
-        || *input_token_ceiling != next_input_token_ceiling
-        || *output_token_ceiling != next_output_token_ceiling
-        || *output_token_limit != next_output_token_limit
-    {
+    if resize {
         let resized = match state
             .db
             .switch_pending_proxy_candidate(SwitchProxyCandidateInput {
@@ -157,11 +163,18 @@ pub(in crate::api::proxy) async fn prepare_admitted_proxy_route(
     let prepared = match materialize_proxy_route(state, planned).await {
         Ok(prepared) => prepared,
         Err(error) => {
+            drop(checkout);
             upstream_attempt
                 .complete(UpstreamAttemptTerminal::Inconclusive)
                 .await;
             return Err(error);
         }
     };
-    Ok((prepared, upstream_attempt, candidate_rank, outbound_attempt))
+    Ok(SelectedProxyRoute {
+        route: prepared,
+        guard: upstream_attempt,
+        candidate_rank,
+        outbound_attempt,
+        checkout,
+    })
 }

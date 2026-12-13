@@ -621,6 +621,89 @@ async fn receipt_claim_requires_persisted_price_and_never_uses_caller_price_fall
 }
 
 #[tokio::test]
+async fn dispatch_reuses_the_only_snapshot_checkout_and_returns_it_on_rejection() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let Some(f) = Fixture::postgres(EnforcementMode::MeteredUnlimited).await else {
+        return;
+    };
+    let pepper = b"pending settlement regression pepper";
+    let account = f
+        .database
+        .create_upstream_account(
+            crate::db::CreateUpstreamAccountInput {
+                tenant_external_id: "receipt-test".into(),
+                name: "dispatch-account".into(),
+                driver: "http-json".into(),
+                config: serde_json::json!({"base_url":"http://127.0.0.1:1"}),
+                credential: crate::provider::UpstreamCredential::None,
+                oauth_session_id: None,
+                oauth_driver: None,
+                oauth_refresh_url: None,
+            },
+            pepper,
+        )
+        .await
+        .unwrap();
+    let (revision, generation): (i64, i64) = sqlx::query_as(
+        "SELECT updated_at, credential_generation FROM upstream_accounts WHERE id = $1",
+    )
+    .bind(account.id.to_string())
+    .fetch_one(&f.database.pool)
+    .await
+    .unwrap();
+    let db = Database::connect_with_max(f.isolated.url(), 1)
+        .await
+        .unwrap();
+    let diagnostics = db.pool.diagnostics();
+    let returned = diagnostics.return_requested.load(Ordering::Relaxed);
+    let transferred = diagnostics.transaction_transfers.load(Ordering::Relaxed);
+    let detached = diagnostics.cancel_detached.load(Ordering::Relaxed);
+    let snapshot = || db.reload_dispatch_snapshot(account.id, revision, generation, pepper);
+    let (_, checkout) = snapshot().await.unwrap().unwrap();
+    assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 1);
+    assert!(
+        db.claim_pending_proxy_settlement_with(&f.owner, -1, 20, None, Some(checkout))
+            .await
+            .is_err()
+    );
+    assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        diagnostics.return_requested.load(Ordering::Relaxed),
+        returned + 1
+    );
+    let (_, checkout) = tokio::time::timeout(Duration::from_secs(5), snapshot())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let claim = tokio::time::timeout(
+        Duration::from_secs(5),
+        db.claim_pending_proxy_settlement_with(&f.owner, 10, 20, None, Some(checkout)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        diagnostics.transaction_transfers.load(Ordering::Relaxed),
+        transferred + 1
+    );
+    assert_eq!(
+        diagnostics.return_requested.load(Ordering::Relaxed),
+        returned + 1
+    );
+    assert_eq!(
+        diagnostics.cancel_detached.load(Ordering::Relaxed),
+        detached
+    );
+    assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 0);
+    assert_eq!(f.claim().await, claim);
+    db.close().await;
+    f.close().await;
+}
+
+#[tokio::test]
 async fn dispatch_rejects_a_stale_request_locator_without_replacing_the_claim() {
     let Some(f) = Fixture::postgres(EnforcementMode::MeteredUnlimited).await else {
         return;

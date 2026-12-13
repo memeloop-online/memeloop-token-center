@@ -98,6 +98,7 @@ fn contract(
 // without requiring an output-path writer to edit the database implementation.
 #[allow(dead_code)]
 impl Database {
+    #[cfg(test)]
     pub(crate) async fn claim_pending_proxy_settlement(
         &self,
         owner: &ProxyRequestOwner,
@@ -105,12 +106,30 @@ impl Database {
         output_token_ceiling: i64,
         requested_service_tier: Option<&str>,
     ) -> Result<PendingProxySettlementClaim, AppError> {
+        self.claim_pending_proxy_settlement_with(
+            owner,
+            input_token_ceiling,
+            output_token_ceiling,
+            requested_service_tier,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn claim_pending_proxy_settlement_with(
+        &self,
+        owner: &ProxyRequestOwner,
+        input_token_ceiling: i64,
+        output_token_ceiling: i64,
+        requested_service_tier: Option<&str>,
+        checkout: Option<crate::db::AdmissionConnection>,
+    ) -> Result<PendingProxySettlementClaim, AppError> {
         if input_token_ceiling < 0 || output_token_ceiling < 0 {
             return Err(conflict());
         }
         let tier = requested_service_tier.unwrap_or("default");
         validate_service_tier(tier)?;
-        let mut tx = self.begin_write_transaction().await?;
+        let mut tx = Box::pin(self.begin_write_transaction_with(checkout)).await?;
         // Same first row as finalization and the orphan CAS: a stale orphan
         // selection must recheck our responsibility after acquiring this row.
         // Record the dispatch stage with the claim; rejected claims roll it back.
