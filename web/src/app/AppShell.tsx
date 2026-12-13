@@ -6,6 +6,7 @@ import type { PluginNavigationSection } from '../operator/pluginContributions';
 import { NavigationGuardProvider, useGuardedNavigation, type NavigationGuard } from './NavigationGuard';
 import { PageLoadingRegion } from '../design-system';
 import { ServiceAvailabilityFooter } from './ServiceAvailabilityFooter';
+import { siteName, siteIconUrl } from '../siteBrand';
 import { identityCopy } from '../operator/identityCopy';
 import { transportProxyGroupCopy } from '../operator/transportProxyGroupCopy';
 
@@ -199,7 +200,7 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
     };
   }, [mobileOpen]);
   useEffect(() => {
-    document.title = `${activeItem.label} · Token Center`;
+    document.title = `${activeItem.label} · ${siteName}`;
     if (previousRoute.current === route) return;
     previousRoute.current = route;
     setMobileOpen(false);
@@ -240,8 +241,8 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
     {mobileOpen && <div className="app-nav-backdrop" aria-hidden="true" onMouseDown={() => setMobileOpen(false)} />}
     <aside className="app-sidebar" id="app-sidebar" aria-label={label(locale, surface)} aria-modal={mobileOpen ? true : undefined} role={mobileOpen ? 'dialog' : undefined} ref={sidebarRef} tabIndex={mobileOpen ? -1 : undefined}>
       <div className="app-brand">
-        <img src="/ui-assets/token-center-icon-32.png" alt="" />
-        <span><b>Token Center</b><small>{label(locale, surface)}</small></span>
+        <img src={siteIconUrl} alt="" />
+        <span><b title={siteName}>{siteName}</b><small>{label(locale, surface)}</small></span>
         <button className="app-mobile-close" ref={mobileCloseRef} type="button" aria-label={label(locale, 'close')} onClick={() => setMobileOpen(false)}>×</button>
       </div>
       <nav className="app-navigation" aria-label={label(locale, surface)}>
