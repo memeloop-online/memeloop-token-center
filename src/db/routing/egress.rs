@@ -202,7 +202,7 @@ impl Database {
                 return Ok(Vec::new());
             };
             return serde_json::from_value(snapshot.read_model["egress_attempts"].clone())
-                .map_err(|_| AppError::internal("history_egress_projection_missing"));
+                .map_err(|_| AppError::internal("history_egress_fields_missing"));
         }
         self.source_request_egress_attempts(request_id).await
     }

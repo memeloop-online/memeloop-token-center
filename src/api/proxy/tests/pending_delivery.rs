@@ -1364,7 +1364,7 @@ async fn unknown_failure_retries_operational_write() {
     .unwrap();
     sqlx::query(
         "CREATE TRIGGER fail_unknown_write BEFORE INSERT ON conversation_projection_outbox \
-         BEGIN SELECT RAISE(ABORT, 'UNKNOWN_PROJECTION_PRIVATE_CANARY'); END",
+         BEGIN SELECT RAISE(ABORT, 'UNKNOWN_WRITE_PRIVATE_CANARY'); END",
     )
     .execute(&pool)
     .await
@@ -1408,7 +1408,7 @@ async fn unknown_failure_retries_operational_write() {
     // stay private when operational persistence fails independently of delivery.
     assert!(delivered.contains("PROVIDER_PRIVATE_CANARY"));
     assert!(!delivered.contains("UNKNOWN_OPERATIONAL_PRIVATE_CANARY"));
-    assert!(!delivered.contains("UNKNOWN_PROJECTION_PRIVATE_CANARY"));
+    assert!(!delivered.contains("UNKNOWN_WRITE_PRIVATE_CANARY"));
     eprintln!("pending_unknown_operational_retry stage=receipt");
     let original = tokio::time::timeout(Duration::from_secs(3), async {
         loop {

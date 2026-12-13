@@ -49,7 +49,7 @@ head event and checks the prefix count at every step.
 The legacy event’s `document` field contains its original JSON,
 including provider IDs, tool call IDs, arguments, opaque reasoning and unknown
 fields. Serialization preserves even whitespace, number spelling and fields
-that the old normalized UI archive strips. Origin, role, kind, event ID,
+that the old normalized UI view strips. Origin, role, kind, event ID,
 request ID, branch ID and agent relationships are carried separately.
 Do not create these records from an already lossy `SemanticAtom` or
 `TrainingUtterance` and label them lossless. Historical atoms are preserved as

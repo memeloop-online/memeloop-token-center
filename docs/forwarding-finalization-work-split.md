@@ -35,7 +35,7 @@ Prepaid conversation observation still performs session/conversation archive
 inside that transaction. The metered path already has durable conversation and
 usage outboxes, but its terminal fact and event publication remain coupled.
 Existing metered projectors require the fact to exist; changing its timing
-without changing that dependency creates a retry or missing-stats write bug.
+without changing that dependency creates a retry or missing statistics row.
 
 The shared stats write lock excludes maintenance rebuilds. Its removal must be
 paired with an exactly-once replay/rebuild protocol, not a deleted safety fence.
@@ -190,7 +190,7 @@ without acquiring a statistics or event lock. Account updates therefore survive
 a failed statistics attempt, and waiting for a nonfinancial lock holds no account
 lock against a financial writer. This also avoids reversing legacy account/cursor
 lock ordering during rolling upgrades.
-`account_projected_at` and `statistics_outcome` distinguish financial stats write
+`account_projected_at` and `statistics_outcome` distinguish account updates
 from an explicitly pruned statistical scope.
 
 New conversation envelopes contain a bounded fingerprint (at most 1024 hashes)

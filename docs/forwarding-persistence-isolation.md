@@ -5,7 +5,7 @@ Integration baseline: `5e2cef492189ffd76558bf1f541a8f5e430ea24b` on
 `mtc-forward-storage-completion-20261003`, preserving its staged and dirty work
 and merging the existing PR #423 head `608c21ff` without replaying it. Master
 cancellation settlement (#451), typed transport errors (#434), and asynchronous
-stats write work remain included. The related terminal-cause worktree is untouched.
+statistics writes remain included. The related terminal-cause worktree is untouched.
 Historical PR #423 CI evidence predates this integration and is not a pass for
 the integrated head. Validation is GitHub Actions only; no production changes.
 
@@ -15,7 +15,7 @@ the integrated head. Validation is GitHub Actions only; no production changes.
 | --- | --- | --- |
 | Before body | `authenticate_gateway_before_body` / downstream credential queries | Required authentication; fail closed |
 | Responses ingress | `admit_gateway_request_body_with_memory` → `RequestSpoolAdmission::capture`; `proxy_openai_responses` → `RequestSpool::read_all` | Local filesystem waits still present; source storage is used to enforce the large-body memory envelope, not just archival |
-| Preparation | `proxy_with_identity_and_conversation_spool` → `pin_application_plugins`, traffic policy, authorized candidate query, route refresh/storage | Authorization and policy evaluation remain synchronous |
+| Preparation | `proxy_with_identity_and_conversation_spool` → `pin_application_plugins`, traffic policy, authorized candidate query, route refresh and credential loading | Authorization and policy evaluation remain synchronous |
 | Session preference | `session_route_account_to_avoid` → bounded cache, nonwaiting refresh admission | No SQL awaited; a miss temporarily supplies no optional avoidance preference |
 | Capacity | Codex dispatch admission, request memory reservation, retained memory admission | Forwarding resource limits remain bounded; these are not archive queue admission |
 | Billing admission (before) | `start_proxy_request_with_archive_compression` → preseal → reserve shared archive budget → usage reservation / request owner / encrypted spool / global event cursor → commit | Archive and event waits previously rejected or delayed dispatch |

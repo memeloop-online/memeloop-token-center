@@ -1729,7 +1729,7 @@ async fn postgres_online_stats_writers_share_stats_lock_before_session_and_budge
 }
 
 #[tokio::test]
-async fn postgres_outbox_projection_reconciles_child_projected_before_parent() {
+async fn postgres_archive_queue_reconciles_child_stored_before_parent() {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
