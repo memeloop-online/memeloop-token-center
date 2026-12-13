@@ -1,5 +1,7 @@
 # API overview
 
+[Generated API reference](../api/index.md) · [Provision accounts and weekly allowances](weekly-provisioning.md)
+
 MTC provides model request interfaces and self-service queries scoped to the current client credential. See the repository's [OpenAPI specification](https://github.com/memeloop-online/memeloop-token-center/blob/master/openapi/openapi.yaml) for the complete public field and protocol definitions.
 
 ## Client interfaces

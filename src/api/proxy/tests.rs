@@ -1517,7 +1517,7 @@ async fn active_retired_provider_route_is_rejected_before_credential_or_network_
     let upstream = MockServer::start().await;
     let fixture = resilient_route_fixture("retired-provider", &[(upstream.uri(), 0)]).await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
-    sqlx::query("UPDATE upstream_accounts SET driver = 'cpa-gemini-oauth-legacy' WHERE id = $1")
+    sqlx::query("UPDATE upstream_accounts SET driver = 'retired-historical' WHERE id = $1")
         .bind(fixture.accounts[0].to_string())
         .execute(&pool)
         .await

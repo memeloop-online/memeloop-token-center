@@ -1,35 +1,23 @@
 ---
-layout: home
-title: One Model Gateway
-titleTemplate: false
-hero:
-  name: Memeloop Token Center
-  text: One gateway for your team's AI models
-  tagline: Connect upstream accounts, shape model routes, issue client credentials, and track usage from one operational workspace.
-  actions:
-    - theme: brand
-      text: Get started
-      link: /en/guide/getting-started
-    - theme: alt
-      text: Develop a plugin
-      link: /en/plugins/
-features:
-  - title: Connect every upstream
-    details: Bring OAuth and API key accounts into one catalog, then organize models with reusable route groups.
-    link: /en/guide/routing
-  - title: Follow every request
-    details: Compare models, credentials, token usage, local settlement, and response behavior in one timeline.
-    link: /en/guide/requests
-  - title: Extend the gateway
-    details: Add routing policies, OAuth adapters, protocol support, and operator views through versioned Wasm plugins.
-    link: /en/plugins/
+slug: /
+sidebar_label: Documentation
 ---
+
+# One gateway for your team's AI models
+
+Connect upstream accounts, shape model routes, issue client credentials, and track requests, usage and cost from one operational workspace.
+
+[Get started](./guide/getting-started.mdx) · [API reference](./api/index.md) · [Provision accounts and weekly allowances](./guide/weekly-provisioning.md) · [Develop a plugin](./plugins/development.md)
 
 ## Explore the product
 
 Three real product views show how MTC connects model access with daily requests and usage.
 
-<ProductGallery locale="en" />
+[![Operations overview: request trends, usage, cost and upstream quotas](/images/overview.png)](./guide/upstreams.md)
+
+[![Live requests: models, credentials, tokens, cost and response behavior](/images/requests.png)](./guide/requests.md)
+
+[![Upstream services: account connections, model catalogs and routes](/images/providers.png)](./guide/routing.md)
 
 ## Start with the workflow that fits your team
 

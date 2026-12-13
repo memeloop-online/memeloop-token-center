@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - 'docs/**'
+      - 'openapi/**'
       - '.github/workflows/docs.yml'
   push:
     branches:
       - master
     paths:
       - 'docs/**'
+      - 'openapi/**'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
@@ -23,9 +25,26 @@ concurrency:
 jobs:
   build:
     name: Build documentation site
-    runs-on: ubuntu-latest
+    # Keep untrusted builds and the separate Pages deployment on hosted runners.
+    runs-on: >-
+      ${{ github.repository == 'memeloop-online/memeloop-token-center' &&
+          github.triggering_actor == github.actor &&
+          ((github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
+           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User')) &&
+          'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
+      - name: Verify isolated workspace before checkout
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
+          shopt -s nullglob dotglob
+          entries=("$GITHUB_WORKSPACE"/*)
+          test "${#entries[@]}" -eq 0
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
@@ -60,14 +79,14 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: docs-site-html
-          path: docs/.vitepress/dist
+          path: docs/build
           retention-days: 14
 
       - name: Upload Pages artifact
         if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          path: docs/.vitepress/dist
+          path: docs/build
 
   deploy:
     name: Deploy to GitHub Pages

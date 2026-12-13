@@ -6,7 +6,12 @@ use super::archive_staging::HistoricalStagingHold;
 
 pub(in crate::db) struct VerifiedLegacyStaging {
     hold: HistoricalStagingHold,
-    updated_at: i64,
+    origin: StagingOrigin,
+}
+
+enum StagingOrigin {
+    Recorded { updated_at: i64 },
+    PublishedBareRequest { digest: String },
 }
 
 /// Supply either a live projection claim or the reviewed legacy snapshot digest.
@@ -438,20 +443,20 @@ impl Database {
         owner: Option<Uuid>,
     ) -> Result<bool, AppError> {
         let archive = self.body_archive()?;
-        let effective = match archive
+        let (effective, published) = match archive
             .verified_published_raw_capture(tenant_id, request_id, side, object)
             .await?
         {
-            Some(published) => published,
+            Some(published) => (published, true),
             None => {
                 archive.verify_tenant_content(tenant_id, object).await?;
-                object.clone()
+                (object.clone(), false)
             }
         };
         // A projection may discover a CAS root produced from a historical
         // original. Verify that original outside SQL locks; only the exact
         // observed pointer and complete request identity may then be replaced.
-        let legacy = if let Some(owner) = owner {
+        let legacy = if owner.is_some() {
             let query = match side {
                 "request" => {
                     "SELECT r.request_object AS old_locator, r.key_id, r.created_at FROM request_record_locators l JOIN request_records r ON r.id=l.id AND r.created_at=l.created_at AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id WHERE l.id=$1 AND l.tenant_id=$2"
@@ -473,39 +478,27 @@ impl Database {
                         && old != &effective.object_locator
                         && old != &format!("gap://{request_id}/{side}")
                 }) {
-                    let bare = is_bare_legacy_request(request_id, side, &old);
-                    let Some(staging) = self.inspect_legacy_staging(request_id, side, &old).await?
-                    else {
-                        // A historical request spool can be reconstructed after
-                        // both SQL bindings disappeared. With no staging receipt
-                        // there is nothing to retire: use the verified raw capture
-                        // for this projection, but keep the old request pointer.
-                        if !bare || !archive.verified_legacy_source(&old, &effective).await? {
-                            return Ok(false);
+                    let staging = match self.inspect_legacy_staging(request_id, side, &old).await? {
+                        Some(staging) => staging,
+                        // Publication may beat the gateway's SQL registration.
+                        // Recover an exact hold, not a writer lease or a spool.
+                        None if published && is_bare_legacy_request(request_id, side, &old) => {
+                            VerifiedLegacyStaging {
+                                hold: HistoricalStagingHold {
+                                    old_locator: old.clone(),
+                                    attempt_id: request_id.to_string(),
+                                    backend_identity: None,
+                                    purpose: side.to_owned(),
+                                    bare: true,
+                                    request_copy_v1: None,
+                                    session_v1: None,
+                                },
+                                origin: StagingOrigin::PublishedBareRequest {
+                                    digest: effective.blake3_digest.clone(),
+                                },
+                            }
                         }
-                        let mut tx = self.begin_write_transaction().await?;
-                        let still_owned = sqlx::query(
-                            "UPDATE conversation_projection_outbox SET attempts=attempts
-                             WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3
-                              AND projected_at IS NULL
-                              AND COALESCE(terminal_lease_owner,lease_owner)=$4
-                              AND COALESCE(terminal_lease_expires_at,lease_expires_at)>$5
-                              AND EXISTS (SELECT 1 FROM request_records
-                                WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$6 AND request_object=$7)
-                              AND NOT EXISTS (SELECT 1 FROM archive_staging_attempts WHERE attempt_id=$1)",
-                        )
-                        .bind(request_id.to_string())
-                        .bind(tenant_id.to_string())
-                        .bind(row.try_get::<String, _>("key_id")?)
-                        .bind(owner.to_string())
-                        .bind(unix_millis())
-                        .bind(row.try_get::<i64, _>("created_at")?)
-                        .bind(&old)
-                        .execute(&mut *tx)
-                        .await?
-                        .rows_affected() == 1;
-                        tx.commit().await?;
-                        return Ok(still_owned);
+                        None => return Ok(false),
                     };
                     if !staging.validates_owner(request_id)? {
                         return Ok(false);
@@ -544,19 +537,44 @@ impl Database {
         let mut transaction = self.begin_write_transaction().await?;
         if let Some(owner) = owner {
             let now = unix_millis();
-            let fenced = sqlx::query("UPDATE conversation_projection_outbox SET attempts=attempts WHERE request_id=$1 AND tenant_id=$2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner,lease_owner)=$3 AND COALESCE(terminal_lease_expires_at,lease_expires_at)>$4")
+            let fenced = sqlx::query("UPDATE conversation_projection_outbox SET attempts=attempts WHERE request_id=$1 AND tenant_id=$2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner,lease_owner)=$3 AND COALESCE(terminal_lease_expires_at,lease_expires_at)>$4 AND (CAST($5 AS TEXT) IS NULL OR key_id=$5)")
                 .bind(request_id.to_string()).bind(tenant_id.to_string()).bind(owner.to_string()).bind(now)
+                .bind(legacy.as_ref().map(|proof| proof.key_id.as_str()))
                 .execute(&mut *transaction).await?;
             if fenced.rows_affected() != 1 {
                 return Ok(false);
             }
         }
-        if let Some(proof) = legacy.as_ref()
-            && !Self::hold_verified_legacy_staging(&mut transaction, request_id, &proof.staging)
+        if let Some(proof) = legacy.as_ref() {
+            // Gateway registration locks the request before inserting the
+            // attempt. Yield to it rather than racing the same unique key.
+            // SQLite already owns the write lock through BEGIN IMMEDIATE.
+            if matches!(self.backend, DatabaseBackend::PostgreSql)
+                && matches!(
+                    proof.staging.origin,
+                    StagingOrigin::PublishedBareRequest { .. }
+                )
+                && sqlx::query(
+                    "SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3
+                     AND created_at=$4 AND request_object=$5 FOR UPDATE SKIP LOCKED",
+                )
+                .bind(request_id.to_string())
+                .bind(tenant_id.to_string())
+                .bind(&proof.key_id)
+                .bind(proof.created_at)
+                .bind(&proof.staging.hold.old_locator)
+                .fetch_optional(&mut *transaction)
                 .await?
-        {
-            transaction.rollback().await?;
-            return Ok(false);
+                .is_none()
+            {
+                return Ok(false);
+            }
+            if !Self::hold_verified_legacy_staging(&mut transaction, request_id, &proof.staging)
+                .await?
+            {
+                transaction.rollback().await?;
+                return Ok(false);
+            }
         }
         let changed = sqlx::query(statement)
             .bind(&effective.object_locator)
@@ -986,7 +1004,9 @@ impl Database {
                         request_copy_v1: None,
                         session_v1: None,
                     },
-                    updated_at: row.try_get("updated_at")?,
+                    origin: StagingOrigin::Recorded {
+                        updated_at: row.try_get("updated_at")?,
+                    },
                 })
             })
             .transpose()
@@ -1032,13 +1052,33 @@ impl Database {
         let hold = &proof.hold;
         let marker = serde_json::to_string(hold)
             .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
+        let updated_at = match &proof.origin {
+            StagingOrigin::Recorded { updated_at } => *updated_at,
+            StagingOrigin::PublishedBareRequest { digest } => {
+                // Never take over a concurrent writer, retired attempt or
+                // active spool. The surrounding transaction also compares
+                // the original SQL pointer and rolls back on any mismatch.
+                return Ok(sqlx::query(
+                    "INSERT INTO archive_staging_attempts
+                    (attempt_id,owner_kind,owner_id,purpose,intent_digest,state,writer_owner,writer_token,next_cleanup_at,created_at,updated_at,historical_retirement)
+                    SELECT $1,'proxy_request',$1,'request',$2,'cleanup_pending','projection-recovery',$1,$3,$3,$3,$4
+                    WHERE NOT EXISTS (SELECT 1 FROM request_archive_spools WHERE request_id=$1)
+                    ON CONFLICT(attempt_id) DO NOTHING",
+                )
+                .bind(request_id.to_string())
+                .bind(digest)
+                .bind(unix_millis())
+                .bind(marker)
+                .execute(&mut **transaction).await?.rows_affected() == 1);
+            }
+        };
         let updated = sqlx::query("UPDATE archive_staging_attempts SET historical_retirement=$1 WHERE attempt_id=$2 AND owner_kind='proxy_request' AND owner_id=$3 AND purpose=$4 AND ((state='bound' AND bound_locator=$5 AND $7=0) OR (state='cleanup_pending' AND $7=1 AND attempt_id=owner_id AND backend_identity IS NULL)) AND backend_identity IS NOT DISTINCT FROM $8 AND updated_at=$6 AND historical_retirement IS NULL AND empty_observed_at IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL")
             .bind(marker)
             .bind(&hold.attempt_id)
             .bind(request_id.to_string())
             .bind(&hold.purpose)
             .bind(&hold.old_locator)
-            .bind(proof.updated_at)
+            .bind(updated_at)
             .bind(i64::from(hold.bare))
             .bind(&hold.backend_identity)
             .execute(&mut **transaction)
