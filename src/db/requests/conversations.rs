@@ -1148,12 +1148,37 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<(), AppError> {
+        self.defer_session_body_retry(lease_owner, request_id, None)
+            .await
+    }
+
+    async fn defer_busy_projection(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+    ) -> Result<(), AppError> {
+        // A rolled-back writer conflict says nothing about archive health.
+        // Spread retries across the first two rollback tiers, even after a
+        // long wait for captures. Never sleep with a connection or lock held.
+        let delay_ms = 1000 + (request_id.as_u128() % 1001) as i64;
+        self.defer_session_body_retry(lease_owner, request_id, Some(delay_ms))
+            .await
+    }
+
+    async fn defer_session_body_retry(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+        delay_ms: Option<i64>,
+    ) -> Result<(), AppError> {
+        let delay = format!("COALESCE(CAST($4 AS BIGINT), {SESSION_BODY_RETRY_DELAY_SQL})");
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE conversation_projection_outbox SET lease_owner = CASE WHEN lease_owner = 'terminal-v118' THEN lease_owner ELSE NULL END, lease_expires_at = CASE WHEN lease_owner = 'terminal-v118' THEN lease_expires_at ELSE $1 + {SESSION_BODY_RETRY_DELAY_SQL} END, terminal_lease_owner = NULL, terminal_lease_expires_at = $1 + {SESSION_BODY_RETRY_DELAY_SQL} WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3",
+            "UPDATE conversation_projection_outbox SET lease_owner = CASE WHEN lease_owner = 'terminal-v118' THEN lease_owner ELSE NULL END, lease_expires_at = CASE WHEN lease_owner = 'terminal-v118' THEN lease_expires_at ELSE $1 + {delay} END, terminal_lease_owner = NULL, terminal_lease_expires_at = $1 + {delay} WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3",
         )))
         .bind(unix_millis())
         .bind(request_id.to_string())
         .bind(lease_owner.to_string())
+        .bind(delay_ms)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2027,7 +2052,7 @@ impl Database {
                     "conversation projection transaction failed"
                 );
                 if exact.is_none() && rollback_confirmed && error.is_projection_busy() {
-                    self.defer_session_body_archive(lease_owner, request_id)
+                    self.defer_busy_projection(lease_owner, request_id)
                         .await?;
                 } else if exact.is_none()
                     && rollback_confirmed

@@ -3735,7 +3735,7 @@ async fn postgres_identity_projection_busy_yields_and_preserves_page_cursor() {
     let request = Uuid::now_v7();
     seed_identity_page_task(&fixture, request, Some("nonblocking-identity"), true).await;
     let owner = Uuid::now_v7();
-    sqlx::query("UPDATE conversation_projection_outbox SET attempts=1,terminal_lease_owner=$2,terminal_lease_expires_at=$3 WHERE request_id=$1")
+    sqlx::query("UPDATE conversation_projection_outbox SET attempts=9,terminal_lease_owner=$2,terminal_lease_expires_at=$3 WHERE request_id=$1")
         .bind(request.to_string()).bind(owner.to_string()).bind(unix_millis()+300000)
         .execute(&db.pool).await.unwrap();
     let mut blocker = db.pool.begin().await.unwrap();
@@ -3754,6 +3754,7 @@ async fn postgres_identity_projection_busy_yields_and_preserves_page_cursor() {
         (None, None),
         "busy page cannot advance over this identity"
     );
+    let before_busy = unix_millis();
     let claimed = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         db.project_claimed_conversation_identity(owner, request),
@@ -3763,6 +3764,8 @@ async fn postgres_identity_projection_busy_yields_and_preserves_page_cursor() {
     assert!(matches!(claimed, Err(AppError::Conflict(_))));
     let row = sqlx::query("SELECT projected_at,terminal_lease_owner,terminal_lease_expires_at,lease_owner,lease_expires_at FROM conversation_projection_outbox WHERE request_id=$1")
         .bind(request.to_string()).fetch_one(&db.pool).await.unwrap();
+    let retry_at = row.get::<i64, _>("terminal_lease_expires_at");
+    assert!((before_busy + 1000..=unix_millis() + 2000).contains(&retry_at));
     assert!(row.get::<Option<i64>, _>("projected_at").is_none());
     assert!(
         row.get::<Option<String>, _>("terminal_lease_owner")
