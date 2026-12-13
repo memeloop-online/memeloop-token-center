@@ -195,6 +195,10 @@ pub struct Config {
     pub database_max_connections: u32,
     #[serde(default = "default_database_aux_pool_max_connections")]
     pub database_aux_pool_max_connections: u32,
+    #[serde(default)]
+    pub projection_batch_limit: Option<std::num::NonZeroU32>,
+    #[serde(default)]
+    pub conversation_projection_concurrency: Option<std::num::NonZeroU32>,
     #[serde(default = "default_terminal_projection_enabled")]
     pub terminal_projection_enabled: bool,
     #[serde(default)]
@@ -518,8 +522,16 @@ impl Config {
             ),
             // 不再对连接数做上限夹取：容量应由部署规模决定，而不是代码常量。
             // 只保留下限 1，因为 0 会让 sqlx 连接池无法工作。
-            database_max_connections: env_u32("MTC_DATABASE_MAX_CONNECTIONS", 4)?,
-            database_aux_pool_max_connections: env_u32("MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS", 2)?,
+            database_max_connections: optional_positive_u32("MTC_DATABASE_MAX_CONNECTIONS")?
+                .map_or(4, |n| n.get()),
+            database_aux_pool_max_connections: optional_positive_u32(
+                "MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS",
+            )?
+            .map_or_else(default_database_aux_pool_max_connections, |n| n.get()),
+            projection_batch_limit: optional_positive_u32("MTC_PROJECTION_BATCH_LIMIT")?,
+            conversation_projection_concurrency: optional_positive_u32(
+                "MTC_CONVERSATION_PROJECTION_CONCURRENCY",
+            )?,
             terminal_projection_enabled: env_bool(
                 "MTC_TERMINAL_PROJECTION_ENABLED",
                 DEFAULT_TERMINAL_PROJECTION_ENABLED,
@@ -668,6 +680,8 @@ impl Config {
             database_url,
             database_max_connections: 8,
             database_aux_pool_max_connections: 2,
+            projection_batch_limit: None,
+            conversation_projection_concurrency: None,
             terminal_projection_enabled: false,
             deferred_request_events: DeferredRequestEvents::Off,
             proxy_memory_budget_bytes: DEFAULT_PROXY_MEMORY_BUDGET_BYTES,
@@ -811,6 +825,17 @@ fn env_bool(name: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+fn optional_positive_u32(name: &'static str) -> Result<Option<std::num::NonZeroU32>, ConfigError> {
+    match env::var(name) {
+        Ok(value) => value
+            .parse()
+            .map(Some)
+            .map_err(|_| ConfigError::InvalidPositiveInteger(name)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidPositiveInteger(name)),
+    }
+}
+
 fn env_u32(name: &'static str, default: u32) -> Result<u32, ConfigError> {
     match env::var(name) {
         Ok(value) => value
@@ -894,6 +919,8 @@ pub enum ConfigError {
     InvalidArchiveBackend(String),
     #[error("{0} must be an unsigned integer, received {1}")]
     InvalidInteger(&'static str, String),
+    #[error("{0} must be a positive 32-bit integer")]
+    InvalidPositiveInteger(&'static str),
     #[error("invalid upstream health configuration: {0}")]
     InvalidUpstreamHealthConfig(&'static str),
     #[error("{0} must be a credential-free public HTTPS URL")]
