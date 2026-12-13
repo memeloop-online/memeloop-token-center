@@ -443,7 +443,7 @@ pub(super) fn prepare_request_with_id(
         });
     }
     object.insert("store".to_owned(), Value::Bool(false));
-    audio::normalize_responses_input(object)?;
+    audio::normalize_responses_input(object);
     if matches!(protocol, Protocol::OpenAiResponses) {
         ensure_image_generation_tool(object, upstream_model);
     }

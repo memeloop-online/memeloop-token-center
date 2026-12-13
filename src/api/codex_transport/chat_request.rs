@@ -263,9 +263,17 @@ pub(super) fn tool_result(
     let content = message
         .get("content")
         .ok_or_else(|| invalid("tool result requires content"))?;
-    Ok(
-        json!({"type": "function_call_output", "call_id": call_id, "output": chat_text_content(content)?}),
-    )
+    let mut result = json!({"type": "function_call_output", "call_id": call_id});
+    result["output"] = if content.as_array().is_some_and(|parts| {
+        parts.iter().any(|part| {
+            part["type"] != "text" || part.as_object().is_some_and(|fields| fields.len() > 2)
+        })
+    }) {
+        user_content(Some(content))?
+    } else {
+        Value::String(chat_text_content(content)?)
+    };
+    Ok(result)
 }
 
 pub(super) fn user_content(content: Option<&Value>) -> Result<Value, AppError> {
@@ -294,6 +302,13 @@ pub(super) fn user_content(content: Option<&Value>) -> Result<Value, AppError> {
                     .and_then(Value::as_object)
                     .ok_or_else(|| invalid("image_url content part requires an object"))?;
                 let url = required_string(image, "url")?;
+                if image
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "url" | "detail"))
+                    || part.get("detail").is_some()
+                {
+                    return Ok(part.clone());
+                }
                 let detail = non_null(image, "detail").cloned().unwrap_or(json!("auto"));
                 let mut result = part.clone();
                 result["type"] = json!("input_image");
