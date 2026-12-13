@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::OperatorOidcTiming;
 use axum::response::Redirect;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
@@ -6,11 +7,13 @@ use sha2::{Digest, Sha256};
 
 const COOKIE: &str = "__Host-mtc-operator";
 const FLOW_COOKIE: &str = "__Host-mtc-operator-flow";
-// Cover three calendar months even across a daylight-saving change.
-const SESSION_SECONDS: i64 = 93 * 24 * 60 * 60;
-const MEMBERSHIP_SNAPSHOT_SECONDS: i64 = 900;
 
-fn session_seconds(session: &Session, now: i64, id_token_exp: i64) -> Result<i64, AppError> {
+fn session_seconds(
+    timing: OperatorOidcTiming,
+    session: &Session,
+    now: i64,
+    id_token_exp: i64,
+) -> Result<i64, AppError> {
     if id_token_exp <= now {
         return Err(AppError::Unauthorized);
     }
@@ -19,9 +22,12 @@ fn session_seconds(session: &Session, now: i64, id_token_exp: i64) -> Result<i64
     if session.groups.as_ref().is_some_and(|ids| !ids.is_empty())
         || session.roles.as_ref().is_some_and(|ids| !ids.is_empty())
     {
-        return Ok(MEMBERSHIP_SNAPSHOT_SECONDS.min(id_token_exp - now));
+        return Ok(timing
+            .session
+            .min(timing.membership)
+            .min(id_token_exp - now));
     }
-    Ok(SESSION_SECONDS)
+    Ok(timing.session)
 }
 
 pub(super) struct OidcConfig {
@@ -29,6 +35,7 @@ pub(super) struct OidcConfig {
     pub issuer: url::Url,
     client_id: String,
     client_secret: String,
+    timing: OperatorOidcTiming,
 }
 
 impl OidcConfig {
@@ -56,6 +63,7 @@ impl OidcConfig {
             issuer,
             client_id,
             client_secret,
+            timing: OperatorOidcTiming::from_env().ok()?,
         })
     }
     fn callback(&self) -> String {
@@ -254,7 +262,7 @@ pub(in crate::api) async fn login(
         .save_operator_session(
             &format!("flow:{}", digest(&binding)),
             &serde_json::to_string(&flow).map_err(|_| AppError::internal("oidc_serialization"))?,
-            crate::db::unix_millis() / 1000 + 300,
+            crate::db::unix_millis() / 1000 + config.timing.flow,
         )
         .await?;
     let mut url = url::Url::parse(&d.authorization_endpoint).map_err(|_| AppError::Unauthorized)?;
@@ -269,7 +277,13 @@ pub(in crate::api) async fn login(
         ("code_challenge_method", "S256"),
     ]);
     let mut response = Redirect::to(url.as_str()).into_response();
-    set_cookie(&mut response, FLOW_COOKIE, &binding, 300, "Lax")?;
+    set_cookie(
+        &mut response,
+        FLOW_COOKIE,
+        &binding,
+        config.timing.flow,
+        "Lax",
+    )?;
     Ok(response)
 }
 #[derive(Deserialize)]
@@ -435,7 +449,14 @@ pub(in crate::api) async fn callback(
     };
     let return_to = flow.return_to.as_deref().and_then(operator_return_to);
     let mut response = Redirect::to(return_to.as_deref().unwrap_or("/")).into_response();
-    issue_session(&state.db, &session, &mut response, claims.exp).await?;
+    issue_session(
+        &state.db,
+        &session,
+        &mut response,
+        claims.exp,
+        config.timing,
+    )
+    .await?;
     set_cookie(&mut response, FLOW_COOKIE, "", 0, "Lax")?;
     Ok(response)
 }
@@ -445,9 +466,10 @@ async fn issue_session(
     session: &Session,
     response: &mut Response,
     id_token_exp: i64,
+    timing: OperatorOidcTiming,
 ) -> Result<(), AppError> {
     let now = crate::db::unix_millis() / 1000;
-    let age = session_seconds(session, now, id_token_exp)?;
+    let age = session_seconds(timing, session, now, id_token_exp)?;
     let token = random()?;
     db.save_operator_session(
         &format!("session:{}", digest(&token)),
@@ -654,28 +676,51 @@ mod tests {
             groups: None,
             roles: None,
         };
-        let mut response = Redirect::to("/").into_response();
-        let before = crate::db::unix_millis() / 1000;
-        issue_session(&state.db, &session, &mut response, before + 60)
-            .await
-            .unwrap();
-        let after = crate::db::unix_millis() / 1000;
-        let header = response.headers()["set-cookie"].to_str().unwrap();
-        assert!(header.ends_with("Max-Age=8035200"));
-        let token = header.split_once(';').unwrap().0.split_once('=').unwrap().1;
-        let key = format!("session:{}", digest(token));
-        let read = |now| state.db.read_operator_session(&key, now, false);
-        assert!(read(before + 8_035_199).await.is_ok());
-        assert!(read(after + 8_035_200).await.is_err());
-        assert!(session_seconds(&session, 100, 100).is_err());
+        let timing = OperatorOidcTiming::load(|_, default| Ok(default)).unwrap();
+        assert!(session_seconds(timing, &session, 100, 100).is_err());
+        assert_eq!(
+            session_seconds(timing, &session, 100, 160).unwrap(),
+            8_035_200
+        );
         session.groups = Some(vec![]);
         session.roles = Some(vec![]);
-        assert_eq!(session_seconds(&session, 100, 160).unwrap(), 8_035_200);
+        assert_eq!(
+            session_seconds(timing, &session, 100, 160).unwrap(),
+            8_035_200
+        );
+        let custom = OperatorOidcTiming::load(|name, _| {
+            Ok(match name {
+                "MTC_OPERATOR_OIDC_SESSION_SECONDS" => 7200,
+                "MTC_OPERATOR_OIDC_MEMBERSHIP_SECONDS" => 120,
+                "MTC_OPERATOR_OIDC_FLOW_SECONDS" => 45,
+                _ => unreachable!(),
+            })
+        })
+        .unwrap();
+        assert_eq!(custom.flow, 45);
+        assert!(OperatorOidcTiming::load(|_, _| Ok(0)).is_err());
+        assert_eq!(session_seconds(custom, &session, 100, 160).unwrap(), 7200);
+        for (settings, expected) in [(timing, 8_035_200), (custom, 7200)] {
+            let mut response = Redirect::to("/").into_response();
+            let before = crate::db::unix_millis() / 1000;
+            issue_session(&state.db, &session, &mut response, before + 60, settings)
+                .await
+                .unwrap();
+            let after = crate::db::unix_millis() / 1000;
+            let header = response.headers()["set-cookie"].to_str().unwrap();
+            assert!(header.ends_with(&format!("Max-Age={expected}")));
+            let token = header.split_once(';').unwrap().0.split_once('=').unwrap().1;
+            let key = format!("session:{}", digest(token));
+            let read = |now| state.db.read_operator_session(&key, now, false);
+            assert!(read(before + expected - 1).await.is_ok());
+            assert!(read(after + expected).await.is_err());
+        }
         session.groups = Some(vec!["group".into()]);
-        assert_eq!(session_seconds(&session, 100, 160).unwrap(), 60);
+        assert_eq!(session_seconds(custom, &session, 100, 160).unwrap(), 60);
+        assert_eq!(session_seconds(custom, &session, 100, 500).unwrap(), 120);
         session.groups = None;
         session.roles = Some(vec!["role".into()]);
-        assert_eq!(session_seconds(&session, 100, 2000).unwrap(), 900);
+        assert_eq!(session_seconds(timing, &session, 100, 2000).unwrap(), 900);
     }
 
     #[tokio::test]

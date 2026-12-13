@@ -241,6 +241,17 @@
           },
           "description": "Shared upstream account circuit-breaker cooldowns and exclusive half-open probe timing in milliseconds. The application rejects a heartbeat that is not shorter than the lease."
         },
+        "operatorOidcSeconds": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^(session|membership|flow)$": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            }
+          }
+        },
         "runtimeProfiling": {
           "type": "object",
           "additionalProperties": false,
