@@ -1,5 +1,5 @@
-//! Synthetic single-PUT transport that separates remote backing from caller RAM.
-//! Multipart is deliberately delegated unchanged; these fixtures use 64KiB PUTs.
+//! A memory archive must own the stored bytes. InMemory otherwise keeps a
+//! single PUT's Bytes owner (and its ingress credit) alive as long as the CAS.
 use std::fmt;
 
 use bytes::Bytes;
@@ -14,7 +14,7 @@ pub(super) struct SinglePutMemoryTransport(InMemory);
 
 impl fmt::Display for SinglePutMemoryTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("single-put synthetic transport")
+        f.write_str("independent memory archive")
     }
 }
 

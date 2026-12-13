@@ -1672,6 +1672,14 @@ async fn publish_captured_response(
     target: CaptureTarget,
 ) -> Result<WriterOutcome, AppError> {
     let source = captured.source;
+    let resident = source.resident_segments(CAPTURE_COALESCE_BYTES);
+    let scratch = (resident.is_none() && source.sealed_staged_reference().is_none())
+        .then_some(captured.staging);
+    let expected = || crate::archive::StagedArchiveObject {
+        object_locator: format!("{}/body.json", captured.staging.canonical_prefix()),
+        size_bytes: source.len(),
+        blake3_digest: source.digest().to_owned(),
+    };
     let publication_started = std::time::Instant::now();
     let mut publication_attempt = 0_u64;
     let reconcile_or_back_off =
@@ -1699,10 +1707,6 @@ async fn publish_captured_response(
                     && object.size_bytes == source.len()
                     && object.blake3_digest == source.digest()
                 {
-                    let scratch = source
-                        .sealed_staged_reference()
-                        .is_none()
-                        .then_some(captured.staging);
                     let receipt = crate::archive::request_source_recovery::SourceReceipt {
                         version: 1,
                         tenant_id: identity.tenant_id,
@@ -1742,56 +1746,49 @@ async fn publish_captured_response(
             }
         };
     let mut staging_owner = None;
-    let staged = loop {
-        let staged_attempt = stage_captured_response(
-            &state,
-            &source,
-            captured.staging,
-            &memory,
-            &mut staging_owner,
-        )
-        .await;
-        match staged_attempt {
-            Ok(staged) => break staged,
-            Err(error @ AppError::Storage { .. }) => {
-                publication_attempt = publication_attempt.saturating_add(1);
-                let kind = match &error {
-                    AppError::Storage { facts, .. } => facts.kind.unwrap_or("operation_error"),
-                    _ => "operation_error",
-                };
-                tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(),
-                    stage = "carrier_stage", error_kind = kind,
-                    phase = match &error { AppError::Storage { facts, .. } => facts.phase, _ => None },
-                    storage_status = match &error { AppError::Storage { facts, .. } => facts.status, _ => None },
-                    backend = if captured.staging.backend_identity.is_some() { "training" } else { "legacy" },
-                    attempt = publication_attempt,
-                    elapsed_ms = publication_started.elapsed().as_millis() as u64,
-                    "complete carrier source awaits object storage publication");
-                let expected = crate::archive::StagedArchiveObject {
-                    object_locator: format!("{}/body.json", captured.staging.canonical_prefix()),
-                    size_bytes: source.len(),
-                    blake3_digest: source.digest().to_owned(),
-                };
-                let candidate = state
-                    .archive
-                    .staged_cas_reference(identity.tenant_id, &expected)
-                    .ok();
-                if reconcile_or_back_off(publication_attempt, candidate)
-                    .await
-                    .is_some()
-                {
-                    return Ok(WriterOutcome::Transferred);
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    };
+    let mut staged = None;
     let object = loop {
-        match state
-            .archive
-            .promote_staged_text_to_cas(identity.tenant_id, &staged)
+        let (stage, result) = if let Some(segments) = &resident {
+            // The complete source already owns its bytes. Limit the PUT and
+            // readback by upload slots, without borrowing multipart buffers.
+            let _slot = if memory._archive_permit.is_none() {
+                Some(response_upload_slot(&state).await?)
+            } else {
+                None
+            };
+            (
+                "cas_put",
+                state
+                    .archive
+                    .put_resident_response(identity.tenant_id, &expected(), segments)
+                    .await,
+            )
+        } else if let Some(staged) = &staged {
+            (
+                "cas_promote",
+                state
+                    .archive
+                    .promote_staged_text_to_cas(identity.tenant_id, staged)
+                    .await,
+            )
+        } else {
+            match stage_captured_response(
+                &state,
+                &source,
+                captured.staging,
+                &memory,
+                &mut staging_owner,
+            )
             .await
-        {
+            {
+                Ok(reference) => {
+                    staged = Some(reference);
+                    continue;
+                }
+                Err(error) => ("carrier_stage", Err(error)),
+            }
+        };
+        match result {
             Ok(object) => break object,
             Err(error @ AppError::Storage { .. }) => {
                 publication_attempt = publication_attempt.saturating_add(1);
@@ -1800,12 +1797,19 @@ async fn publish_captured_response(
                     _ => "operation_error",
                 };
                 tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(),
-                    stage = "cas_promote", error_kind = kind, attempt = publication_attempt,
+                    stage, error_kind = kind,
+                    phase = match &error { AppError::Storage { facts, .. } => facts.phase, _ => None },
+                    storage_status = match &error { AppError::Storage { facts, .. } => facts.status, _ => None },
+                    backend = if captured.staging.backend_identity.is_some() { "training" } else { "legacy" },
+                    attempt = publication_attempt,
                     elapsed_ms = publication_started.elapsed().as_millis() as u64,
-                    "sealed original awaits immutable CAS promotion");
+                    "complete carrier source awaits object storage publication");
                 let candidate = state
                     .archive
-                    .staged_cas_reference(identity.tenant_id, &staged)
+                    .staged_cas_reference(
+                        identity.tenant_id,
+                        staged.as_ref().unwrap_or(&expected()),
+                    )
                     .ok();
                 if reconcile_or_back_off(publication_attempt, candidate)
                     .await
@@ -1817,6 +1821,7 @@ async fn publish_captured_response(
             Err(error) => return Err(error),
         }
     };
+    drop(resident);
     let publication = loop {
         match target.publish(&state.archive, identity, &object).await {
             Ok(publication) => break publication,

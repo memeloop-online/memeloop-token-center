@@ -1169,6 +1169,25 @@ impl BodyCarrier {
         self.sealed_reference.as_ref()
     }
 
+    /// Snapshot only complete, already paid RAM. Bytes clones keep each
+    /// allocation's original credit through transport cancellation or retry.
+    pub(crate) fn resident_segments(self: &Arc<Self>, maximum: usize) -> Option<Vec<Bytes>> {
+        if self.length > maximum as u64 {
+            return None;
+        }
+        let _reader = self.read_owner();
+        if self.published.lock().unwrap().is_some() {
+            return None;
+        }
+        self.segments
+            .iter()
+            .map(|segment| match &*segment.lock().unwrap() {
+                Segment::Ram(bytes) => Some(bytes.clone()),
+                Segment::Object(_) => None,
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn object_segments_for_test(&self) -> Vec<StagedArchiveObject> {
         self.segments
