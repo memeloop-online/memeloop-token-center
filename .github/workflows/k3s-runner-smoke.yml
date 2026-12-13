@@ -5,11 +5,7 @@ permissions:
   contents: read
 jobs:
   fonts:
-    strategy:
-      fail-fast: false
-      matrix:
-        pool: [k3s-staging-runner, ubuntu-latest]
-    runs-on: ${{ matrix.pool }}
+    runs-on: k3s-staging-runner
     timeout-minutes: 10
     defaults:
       run:
@@ -18,11 +14,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - uses: ./.github/actions/local-debian-tools
+        with:
+          profile: browser
       - name: Report actual font metrics and browser fallback
         run: |
           test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
-          npm ci --ignore-scripts --no-audit
-          npx --no-install playwright install ${{ runner.environment == 'self-hosted' && 'chromium' || '--with-deps chromium' }} --only-shell
+          npm ci --no-audit
+          npx --no-install playwright install chromium
           echo "LANG=$LANG"
           for family in 'system-ui' sans-serif 'sans-serif:lang=zh-cn' 'Arial' 'Inter'; do fc-match "$family" || true; done
           dpkg-query -W -f='${Package} ${Version}\n' 'fonts-*' | sort
@@ -41,3 +40,4 @@ jobs:
           }
           await browser.close();
           NODE
+          MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/usage-numeric-metric-contract.test.ts e2e/request-diagnostics-browser-contract.test.ts e2e/shared-controls-browser-contract.test.ts e2e/operator-directory-browser-contract.test.ts
