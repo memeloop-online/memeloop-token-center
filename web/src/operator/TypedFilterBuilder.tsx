@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { ApiError, api } from '../api';
-import { Button, Input, LoadingState, Select, Textarea } from '../design-system';
+import { Notice, Button, Input, LoadingState, Select, Textarea } from '../design-system';
 import { useI18n } from '../i18n';
 import { ModelPicker } from '../ModelPicker';
 import { useAnchoredPopover } from '../useAnchoredPopover';
@@ -318,7 +318,7 @@ export function TypedFilterBuilder({ ast, onApply, onClear, scope, token, tenant
     <div className="typed-filter-actions"><Button ref={anchor} type="button" appearance="secondary" disabled={disabled} aria-haspopup="dialog" aria-expanded={open} aria-controls={popoverId} onClick={() => open ? setOpen(false) : openEditor()}>{t('filter.open')}</Button>{hasActiveFilters && <Button type="button" appearance="secondary" disabled={disabled} onClick={onClear}>{t('filter.clear')}</Button>}</div>
     {open && <section ref={panel} id={popoverId} popover="auto" style={position} className="typed-filter-dialog" role="dialog" aria-label={t('filter.title')} onKeyDown={(event) => { const target = event.target; const comboboxOpen = target instanceof HTMLElement && target.getAttribute('role') === 'combobox' && target.getAttribute('aria-expanded') === 'true'; if (event.key === 'Escape' && !comboboxOpen) { event.preventDefault(); event.stopPropagation(); setOpen(false); anchor.current?.focus(); } }} onToggle={(event) => { if (event.target === event.currentTarget && event.newState === 'closed') setOpen(false); }}>
       <div className="panel-title"><div><h2>{t('filter.title')}</h2><p className="muted">{t('filter.description')}</p></div><Button autoFocus type="button" appearance="secondary" onClick={() => { setOpen(false); anchor.current?.focus(); }}>{t('common.close')}</Button></div>
-      {error && <div className="notice error" role="alert">{error}</div>}
+      {error && <Notice>{error}</Notice>}
       <FilterTimeRangeControls allowAllTime={scope === 'requests'} disabled={disabled} granularity={scope === 'usage' ? draftUsage.granularity : undefined} onGranularityChange={scope === 'usage' ? (granularity) => setDraftUsage((current) => ({ ...current, granularity })) : undefined} onSelectPreset={selectPreset} preset={activePreset} />
       <div className="typed-filter-rows">{draft.conditions.map((condition, index) => {
         const field = fieldDefinition(condition.field); const operators = operatorsFor(field, scope);

@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { Button, Input, Switch } from '@fluentui/react-components';
 import { api, ApiError } from '../api';
-import { LoadingState } from '../design-system';
+import { Notice, LoadingState } from '../design-system';
 import { useI18n } from '../i18n';
 
 const endpoint = '/internal/v1/system-settings/runtime';
@@ -75,7 +75,7 @@ export function RuntimeSettings({ token }: { token: string }) {
       </div>
       {snapshot && <span className="status">{t('settings.runtimeRevision', { revision: snapshot.revision })}</span>}
     </div>
-    {error && <div className="notice error" role="alert">{t(error)}</div>}
+    {error && <Notice>{t(error)}</Notice>}
     {saved && <div className="notice success" role="status">{t('settings.runtimeSaved')}</div>}
     {busy === 'load' ? <LoadingState label={t('common.loading')} level="page" /> :
       !snapshot ? <div className="button-row"><Button disabled={!token} onClick={() => void request('load')}>

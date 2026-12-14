@@ -262,7 +262,8 @@ export function useOperatorScope() {
     pluginSessionKey: state.validated && state.sessionAccess?.scopes?.includes('plugins:read') ? state.sessionKey : '',
     writeTenant: state.tenant,
     authenticating: state.status.kind === 'authenticating',
-    error: signOutError || (state.status.kind === 'failed' ? state.status.message : ''),
+    signOutError,
+    error: state.status.kind === 'failed' ? state.status.message : '',
     serviceFault: state.status.kind === 'unavailable' ? state.status.message : '',
     canSelectKnownTenant: canSelectKnownTenant(state),
     selectKnownTenant: (id: string) => {

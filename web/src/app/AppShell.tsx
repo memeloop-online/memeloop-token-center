@@ -5,7 +5,7 @@ import { RouteErrorBoundary, type RouteErrorCopy } from './RouteErrorBoundary';
 import type { PluginNavigationSection } from '../operator/pluginContributions';
 import { NavigationGuardProvider, useGuardedNavigation, type NavigationGuard } from './NavigationGuard';
 import { PageLoadingRegion } from '../design-system';
-import { ServiceAvailabilityFooter } from './ServiceAvailabilityFooter';
+import { ServiceStatusNotice } from './ServiceStatusNotice';
 import { siteName, siteIconUrl } from '../siteBrand';
 import { identityCopy } from '../operator/identityCopy';
 import { transportProxyGroupCopy } from '../operator/transportProxyGroupCopy';
@@ -119,13 +119,14 @@ interface AppShellProps {
   children: ReactNode;
   pluginNavigation?: PluginNavigationSection[];
   allowedRoutes?: ReadonlySet<string>;
+  account?: ReactNode;
 }
 
 export function AppShell(props: AppShellProps) {
   return <NavigationGuardProvider controller={props.onNavigate.navigationGuard}><AppShellContent {...props} /></NavigationGuardProvider>;
 }
 
-function AppShellContent({ surface, route, onNavigate, children, pluginNavigation = [], allowedRoutes }: AppShellProps) {
+function AppShellContent({ surface, route, onNavigate, children, pluginNavigation = [], allowedRoutes, account }: AppShellProps) {
   const { locale, setLocale, t } = useI18n();
   const guardedNavigation = useGuardedNavigation();
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('mtc-sidebar-collapsed') === 'true');
@@ -290,6 +291,7 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
         <button type="button" onClick={changeLocale} aria-label={locale === 'zh-CN' ? t('language.en') : t('language.zh')} title={locale === 'zh-CN' ? t('language.en') : t('language.zh')}><span aria-hidden="true">{locale === 'zh-CN' ? 'EN' : '中'}</span><b>{locale === 'zh-CN' ? t('language.en') : t('language.zh')}</b></button>
         <button className="app-sidebar-collapse" type="button" aria-expanded={!collapsed} onClick={changeCollapsed} aria-label={collapsed ? label(locale, 'expand') : label(locale, 'collapse')} title={collapsed ? label(locale, 'expand') : label(locale, 'collapse')}><span aria-hidden="true">{collapsed ? '›' : '‹'}</span><b>{collapsed ? label(locale, 'expand') : label(locale, 'collapse')}</b></button>
       </div>
+      {account}
     </aside>
     <div className="app-stage">
       <header className="app-context-bar">
@@ -302,9 +304,9 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
       </header>
       <p className="app-route-announcement" aria-live="polite" aria-atomic="true">{activeLabel}</p>
       <main className="app-main-content" id="app-main-content" tabIndex={-1} data-surface={surface} data-route={route}>
+        <ServiceStatusNotice />
         <RouteErrorBoundary copy={routeErrorCopy} resetKey={`${surface}:${route}`}><PageLoadingRegion scopeKey={surface} label={t('common.loading')}>{children}</PageLoadingRegion></RouteErrorBoundary>
       </main>
-      <ServiceAvailabilityFooter />
     </div>
   </div>;
 }

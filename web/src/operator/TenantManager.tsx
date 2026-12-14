@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { DrawerFrame } from '../components';
-import { LoadingProgress, LoadingState } from '../design-system';
+import { Notice, LoadingProgress, LoadingState } from '../design-system';
 import { useI18n } from '../i18n';
 import { tenantDisplayName } from '../tenantDisplayName';
 import type { TenantManagementView } from '../types';
@@ -190,7 +190,7 @@ export function TenantManager({ token, onChanged }: Props) {
     <div className="panel-title tenant-manager-title"><div><h2>{t('tenants.title')}</h2><p className="muted">{t('tenants.description')}</p></div>{values && <ResourceListStatusFilterControl filter={statusFilter} inactiveLabel={t('tenants.archived')} />}</div>
     <div className="tenant-manager-body">
       <LoadingProgress active={loading && Boolean(values)} label={t('common.loading')} level="page" />
-      {!dialog && error && <div className="notice error" role="alert">{error}</div>}
+      {!dialog && error && <Notice>{error}</Notice>}
       {message && <div className="notice success" role="status">{message}</div>}
       <form className="tenant-create-row" onSubmit={(event) => { event.preventDefault(); void create(); }}>
         <label htmlFor="tenant-external-id">{t('tenants.name')}<input id="tenant-external-id" name="tenant_external_id" autoComplete="off" value={name} maxLength={200} onChange={(event) => setName(event.target.value)} /></label>
@@ -216,7 +216,7 @@ export function TenantManager({ token, onChanged }: Props) {
       <p className="tenant-dialog-object"><code>{tenantDisplayName(dialog.tenant.external_id, locale)}</code></p>
       <p className="tenant-dialog-impact">{dialogImpact}</p>
       {dialog.kind === 'rename' && <label className="tenant-dialog-input">{t('tenants.name')}<input autoFocus value={renameDraft} maxLength={200} onChange={(event) => setRenameDraft(event.target.value)} /></label>}
-      {error && <div className="notice error" role="alert">{error}</div>}
+      {error && <Notice>{error}</Notice>}
       <div className="button-row tenant-dialog-actions"><button type="button" className="secondary" disabled={Boolean(busy)} onClick={closeDialog}>{t('common.cancel')}</button><button type="button" className={dialog.kind === 'delete' ? 'danger' : ''} disabled={Boolean(busy) || (dialog.kind === 'rename' && !renameDraft.trim())} onClick={submitDialog}>{busy ? t('common.loading') : dialogAction}</button></div>
     </DrawerFrame>}
   </section>;

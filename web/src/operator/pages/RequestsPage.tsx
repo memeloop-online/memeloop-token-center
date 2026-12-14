@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Button, ToggleButton } from '@fluentui/react-components';
-import { DetailTooltip, LoadingProgress, LoadingState, PageLoadingRegion } from '../../design-system';
+import { Notice, DetailTooltip, LoadingProgress, LoadingState, PageLoadingRegion } from '../../design-system';
 import { ApiError, api, apiDiagnosticMessage } from '../../api';
 import { DrawerFrame, RequestDiagnostics, RequestTable } from '../../components';
 import { formatCurrencyDisplay, formatDurationDisplay, formatMetricDisplay, formatPercent } from '../../format';
@@ -471,10 +471,10 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
   };
 
   return <PageLoadingRegion scopeKey={`${token}\0${tenant}\0${writeTenant}\0requests`} label={t('common.loading')}>
-    {error && <div className="notice error" role="alert">{t(errorSource.current === 'detail' ? 'request.detail' : 'request.listSource')}: {error}</div>}
-    {upstreamError && <div className="notice error" role="alert">{t('request.upstreamSource')}: {upstreamError}</div>}
+    {error && <Notice>{t(errorSource.current === 'detail' ? 'request.detail' : 'request.listSource')}: {error}</Notice>}
+    {upstreamError && <Notice>{t('request.upstreamSource')}: {upstreamError}</Notice>}
     {upstreamDenied && <div className="notice warning" role="status">{t('request.upstreamCatalogDenied')}</div>}
-    {streamError && <div className="notice error" role="alert">{t('request.streamSource')}: {streamError}</div>}
+    {streamError && <Notice>{t('request.streamSource')}: {streamError}</Notice>}
     <RequestsPanel requests={requests} upstreams={upstreams} filters={filters} loading={loading} hasOlder={hasOlder} streamState={streamState} token={token} tenant={tenant} filteredResultsStale={filteredResultsStale} requestRefresh={requestRefresh} refreshPaused={userPaused} onToggleRefreshPaused={() => setUserPaused((value) => !value)} historyLoaded={loadedHistoryIds.current.size > 0}
       lastSuccessfulRead={successfulRead?.token === token && successfulRead.tenant === tenant && successfulRead.filters === filters ? successfulRead.at : undefined}
       onApply={(next) => { if (onApplyFilters) { onApplyFilters(next); return; } setFilters(next); scope.current = { token, tenant, filters: next }; void load(next); }}
@@ -553,7 +553,7 @@ function RequestDrawer({ token, tenant, detail, upstreamName, accountNames, onOp
   const parent = useSessionParentLabel(tenant, token, detail.credential_identity?.key_id, detail.session_context?.association === 'confirmed' ? detail.session_context.session_id : null, session => session.session_name?.trim() || unnamedSessionName(t, locale, session.last_activity_at, credentialDisplayName(session.key_alias, t), true));
   return <DrawerFrame title={detail.model} eyebrow={t('request.operatorDiagnosis')} onClose={onClose}>
     <Button appearance="secondary" disabled={refreshing} onClick={onRefresh}>{t('usage.refresh')}</Button>
-    {refreshError && <div className="notice error" role="alert">{t('request.listSource')}: {refreshError}</div>}
+    {refreshError && <Notice>{t('request.listSource')}: {refreshError}</Notice>}
     <RequestDiagnostics request={detail} onOpenSession={onOpenSession} upstreamName={upstreamName} sessionParent={parent ? { label: parent.label, sessionId: parent.identity.session_id, keyId: parent.identity.key_id } : undefined} />
     <RequestEgressDetails attempts={detail.egress_attempts} accountNames={accountNames} />
     <div className="request-diagnostics request-detail-surface request-archive-diagnostics">

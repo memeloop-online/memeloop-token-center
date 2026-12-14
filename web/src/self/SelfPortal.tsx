@@ -3,7 +3,7 @@ import { api } from '../api';
 import { CopyButton } from '../CopyButton.js';
 import { Shell } from '../components';
 import { PublicLanding } from '../app/PublicLanding';
-import { Button, Field, Input, LoadingState, PageLoadingRegion } from '../design-system';
+import { Notice, Button, Field, Input, LoadingState, PageLoadingRegion } from '../design-system';
 import { clearRememberedCredential, readRememberedCredential, rememberCredential } from '../credentialStorage';
 import { useI18n } from '../i18n';
 import type { KeyView, RequestDetail, RequestView } from '../types';
@@ -156,7 +156,7 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
         {credentialInput.trim() && <CopyButton value={credentialInput} label={t('common.copySecret')} />}
         {credential && <><CopyButton value={credential} label={t('common.copySecret')} /><Button type="button" appearance="secondary" className="clear-credential" onClick={clearCredential}>{t('common.clearCredential')}</Button></>}
       </form>
-      {error && <div className="notice error" role="alert">{error}</div>}
+      {error && <Notice>{error}</Notice>}
     </PublicLanding>;
   }
 
@@ -187,7 +187,7 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
   const content = <PageLoadingRegion scopeKey={`${credential}\0${credentialScopeKey}\0${activeRoute}`} label={t('common.loading')}><div className="self-portal" data-self-route={activeRoute}>
     <div className="console-context self-account-status"><div><b>{credentialView.alias}</b><span>{t('common.savedCredentialInUse')}</span></div><div className="button-row"><CopyButton value={credential} label={t('common.copySecret')} /><Button type="button" appearance="secondary" className="clear-credential" onClick={clearCredential}>{t('common.clearCredential')}</Button></div></div>
     {showNavigation && <SelfPortalNavigation activeRoute={activeRoute} onNavigate={navigate} />}
-    {error && <div className="notice error" role="alert">{error}</div>}
+    {error && <Notice>{error}</Notice>}
     {page && <Suspense key={credentialScopeKey} fallback={<LoadingState label={t('common.loading')} level="page" />}>{page}</Suspense>}
     {requestDetail && <RequestDetailDrawer detail={requestDetail} currency={credentialView?.currency} onOpenSession={(sessionId) => { setRequestDetail(undefined); openSession(sessionId); }} onClose={() => setRequestDetail(undefined)} />}
   </div></PageLoadingRegion>;

@@ -5,7 +5,7 @@ import { api } from '../api';
 import { ChartDataView } from '../charts/ChartDataView';
 import { HeatmapDataTable } from '../charts/HeatmapDataTable';
 import { costOption, heatmapOption, latencyOption, throughputOption, totalTokens, type UsageChartCopy, type UsageChartFormatters } from '../charts/usageCharts';
-import { Button, LoadingState } from '../design-system';
+import { Notice, Button, LoadingState } from '../design-system';
 import { formatCurrency, formatMetricDisplay, formatMilliseconds, formatNumber, formatPercent } from '../format';
 import { useI18n } from '../i18n';
 import { UsageSummaryMetrics } from '../operator/UsageSummaryMetrics';
@@ -103,7 +103,7 @@ export function UsagePage({ credential, credentialView, onError }: {
   const heatmap = useMemo(() => heatmapOption(stats?.heatmap ?? [], 'requests', credentialView.currency, weekdays, t('usage.heatmapLabel'), formatters), [stats?.heatmap, credentialView.currency, weekdays, t, formatters]);
 
   if (scopedRemote.status === 'loading') return <div className="self-page usage-page"><div className="usage-heading"><div><h2>{t('usage.title')}</h2><p className="muted">{t('self.usageDescription')}</p></div></div><LoadingState label={t('common.loading')} level="page" /></div>;
-  if (scopedRemote.status === 'error') return <div className="self-page usage-page"><div className="usage-heading"><div><h2>{t('usage.title')}</h2><p className="muted">{t('self.usageDescription')}</p></div><Button type="button" appearance="secondary" onClick={() => setRefresh((value) => value + 1)}>{t('usage.refresh')}</Button></div><div className="notice error" role="alert">{scopedRemote.message}</div></div>;
+  if (scopedRemote.status === 'error') return <div className="self-page usage-page"><div className="usage-heading"><div><h2>{t('usage.title')}</h2><p className="muted">{t('self.usageDescription')}</p></div><Button type="button" appearance="secondary" onClick={() => setRefresh((value) => value + 1)}>{t('usage.refresh')}</Button></div><Notice>{scopedRemote.message}</Notice></div>;
   if (!stats) return <div className="empty">{t('common.noData')}</div>;
   return <div className="self-page self-usage-page usage-page" data-self-page="usage">
     <div className="usage-heading"><div><h2>{t('usage.title')}</h2><p className="muted">{t('self.usageDescription')}</p><span className="usage-time-zone">{bucketTimeZoneNote(locale, stats.time_zone)}</span></div><div className="usage-presets" role="group" aria-label={t('usage.timeRange')}>{(['24h', '7d', '30d'] as UsageRange[]).map((value) => <Button type="button" key={value} appearance={range === value ? 'primary' : 'secondary'} aria-pressed={range === value} onClick={() => setRange(value)}>{t(`usage.preset.${value}`)}</Button>)}</div></div>

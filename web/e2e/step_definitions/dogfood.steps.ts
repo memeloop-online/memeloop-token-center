@@ -6,7 +6,7 @@ import { baseURL, eventually, model, requestJson, runtime, tenant } from '../sup
 import type { DogfoodWorld } from '../support/world.js';
 
 import { appPreferenceControls, openAppRoute, openUsageDimension } from './app-route.support.js';
-import { openScopedSettings } from './dogfood.support.js';
+import { openScopedSettings, signOutOperator } from './dogfood.support.js';
 import { addTypedFilterCondition, applyUsageTypedFilter, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertOperatorTenantScope, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, clearStrictUsageFilters, clearUsageFilters, connectOperator, credentialGroupObservations, emptyUsageFixture, groupedModel, localizationUsageFixture, metric, nextStrictUsageUrl, openCatalogModelPicker, openTypedFilterDialog, requireStrictUsageObservation, strictDimensionUsageFixture, strictUsageObservations, usageDimension, usageFilterBuilder, uuidPattern, type StrictUsageObservation } from './dogfood.support.js';
 
 Given('dogfood 服务已有隔离租户、统一上游、请求记录和多模态价格', function () {
@@ -50,12 +50,7 @@ When('管理员和下游用户验证凭据记忆与手动清空', async function
   await openScopedSettings(page, () => this.open('/system-settings', { theme: 'dark', locale: 'zh-CN' }));
   await assertNoCount(page.locator('form.operator-credential'));
   await assertOperatorTenantScope(page, tenant, 'hidden');
-  const logout = page.waitForResponse(response => response.request().method() === 'POST'
-    && new URL(response.url()).pathname === '/operator/auth/logout');
-  this.expectSessionReadCancellation();
-  await page.getByRole('button', { name: '退出登录', exact: true }).click();
-  assert.equal((await logout).status(), 204);
-  await page.getByRole('link', { name: '登录', exact: true }).waitFor();
+  await signOutOperator(this);
   this.expectSessionReadCancellation();
   await page.reload();
   await page.getByRole('link', { name: '登录', exact: true }).waitFor();

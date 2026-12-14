@@ -169,7 +169,7 @@ Then('the existing scoped accounts remain authorized after reloading', async fun
     assert.ok(runtime.oidcOtherAccount);
     assert.ok(!accounts.some(account => account.id === runtime.oidcOtherAccount!.id));
     await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
-    const identity = page.locator('.operator-session-display');
+    const identity = page.locator('.app-sidebar .operator-session-display');
     await identity.getByText(sessionDisplayName, { exact: true }).waitFor();
     await identity.getByText(tenantScopeLabel, { exact: true }).waitFor();
     const context = await page.evaluate(async () => {

@@ -25,7 +25,7 @@ import { identityCopy } from './identityCopy';
 import { transportProxyGroupCopy } from './transportProxyGroupCopy';
 import { operatorLoginHref } from '../app/routes';
 import type { ProxyGroupNavigationContext } from '../app/proxyGroupNavigation';
-import { Button, Input, LoadingState, PageLoadingRegion } from '../design-system';
+import { Notice, Button, Input, LoadingState, PageLoadingRegion } from '../design-system';
 import {
   PluginContributionPage,
   PluginModelRouteActions,
@@ -58,7 +58,7 @@ export interface OperatorProps {
   route?: OperatorApplicationRoute;
   onRouteChange?: (route: OperatorApplicationRoute, context?: ProxyGroupNavigationContext) => void;
   onPluginNavigation?: (navigation: PluginNavigationSection[]) => void;
-  renderWorkspace?: (content: ReactNode, navigation: PluginNavigationSection[], allowedRoutes: ReadonlySet<string>) => ReactNode;
+  renderWorkspace?: (content: ReactNode, navigation: PluginNavigationSection[], allowedRoutes: ReadonlySet<string>, account: ReactNode) => ReactNode;
   onReplaceRoute?: (route: OperatorApplicationRoute) => void;
   navigationContext?: ProxyGroupNavigationContext;
   embedded?: boolean;
@@ -307,10 +307,13 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
     ? requestDrilldown
     : undefined;
 
-  const signOut = scope.sessionKey && <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>;
+  const signOut = scope.sessionKey && <>
+    {scope.signOutError && <Notice>{scope.signOutError}</Notice>}
+    <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>
+  </>;
   const notices = <>
-    {scope.error && <div className="notice error" role="alert">{scope.error}</div>}
-    {scope.serviceFault && <div className="notice error" role="alert">{scope.serviceFault}<Button appearance="secondary" onClick={scope.retry} disabled={scope.authenticating || scope.signingOut}>{t('common.retry')}</Button></div>}
+    {scope.error && <Notice>{scope.error}</Notice>}
+    {scope.serviceFault && <Notice action={<Button appearance="secondary" onClick={scope.retry} disabled={scope.authenticating || scope.signingOut}>{t('common.retry')}</Button>}>{scope.serviceFault}</Notice>}
   </>;
   if (!scope.activeSessionKey) {
     if (scope.authenticating) return <LoadingState label={t('common.loading')} level="page" />;
@@ -367,13 +370,20 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
       page = registered
         ? <PluginContributionPage registered={registered} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} context={pluginContext} />
         : pluginCatalog.state.kind === 'failed'
-          ? <div className="notice error" role="alert">{t('operator.directoryFailed')} <Button appearance="secondary" onClick={() => { void pluginCatalog.reload(); }}>{t('common.retry')}</Button></div>
+          ? <Notice action={<Button appearance="secondary" onClick={() => { void pluginCatalog.reload(); }}>{t('common.retry')}</Button>}>{t('operator.directoryFailed')}</Notice>
           : pluginCatalog.state.kind === 'ready'
             ? <div className="notice" role="status">{t('operator.directoryAbsent')}</div>
             : <div className="notice" role="status">{t('operator.directoryLoading')}</div>;
     }
   }
 
+  const account = scope.sessionKey && <div className="app-account">
+    {sessionDisplay && <div className="operator-session-display">
+      <b title={sessionDisplay.displayName}>{sessionDisplay.displayName}</b>
+      <span>{t(sessionDisplay.authorizationScope === 'global' ? 'operator.sessionScopeGlobal' : 'operator.sessionScopeTenant')}</span>
+    </div>}
+    {signOut}
+  </div>;
   const content = <>
     {emptyTenantScope && <div className="console-context"><div><b>{t('operator.noTenants')}</b></div>{activeRoute !== 'tenants' && allowedRoutes.has('tenants') && scope.sessionAccess?.scopes?.includes('tenants:write') && <Button appearance="secondary" onClick={() => void navigate('tenants')}>{t('tenants.create')}</Button>}</div>}
     {!emptyTenantScope && routes.length === 0 && <div className="notice" role="status">{scope.sessionAccess?.scopes
@@ -396,13 +406,7 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
       const selected = activeRoute === item.route || activeRoute === 'service-credentials' && item.route === 'tenants' || activeRoute === 'generations' && item.route === 'requests';
       return <button id={`operator-tab-${item.domId}`} role="tab" aria-selected={selected} aria-controls={`operator-panel-${item.domId}`} tabIndex={selected ? 0 : -1} key={item.route} className={selected ? 'active' : ''} onClick={() => navigate(item.route)} onKeyDown={(event) => changeRouteByKeyboard(event, item.route)}>{item.domId === 'tenants' ? identityCopy(locale).title : item.route === 'proxy-groups' ? transportProxyGroupCopy(locale).pageTitle : t(item.label)}</button>;
     })}</nav>}
-    {scope.sessionKey && <div className="console-context">
-      {sessionDisplay && <div className="operator-session-display">
-        <b>{sessionDisplay.displayName}</b>
-        <span>{t(sessionDisplay.authorizationScope === 'global' ? 'operator.sessionScopeGlobal' : 'operator.sessionScopeTenant')}</span>
-      </div>}
-      {signOut}
-    </div>}
+    {!renderWorkspace && account}
     {scope.revalidating && scope.validated && <div className="visually-hidden" role="status">{t('operator.sessionRevalidating')}</div>}
     {notices}
     <section id={`operator-panel-${pageId(activeRoute)}`} role="tabpanel" aria-labelledby={showNavigation ? `operator-tab-${pageId(activeRoute)}` : undefined} tabIndex={0}>
@@ -411,6 +415,6 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
   </>;
 
   const workspace = <PageLoadingRegion scopeKey={pageScopeKey} label={t('common.loading')} busy={scope.authenticating}>{content}</PageLoadingRegion>;
-  if (renderWorkspace) return renderWorkspace(workspace, pluginRegistry.navigation, allowedRoutes);
+  if (renderWorkspace) return renderWorkspace(workspace, pluginRegistry.navigation, allowedRoutes, account);
   return embedded ? workspace : <Shell operator>{workspace}</Shell>;
 }

@@ -70,6 +70,7 @@ function formQuotaSnapshot(value: { id: string; tenant_external_id: string; driv
 window.fetch = async (input, init) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, location.origin);
   const path = url.pathname;
+  if (path === '/ui-assets/service-status') return Response.json({ status: 'ready', checks: { database: 'ok', archive: 'ok' } });
   const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
   if (path === '/internal/v1/transport-proxy-groups/access' && method === 'GET' && !url.search) return Response.json({ can_manage: false });
   if (path.startsWith('/internal/v1/transport-prox') || path === '/internal/v1/upstreams/account-native/transport-proxy-selection' || (method === 'GET' && path === '/internal/v1/upstreams/account-native/transport-proxy')) {

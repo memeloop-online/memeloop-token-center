@@ -7,7 +7,7 @@ import type { GenerationAsset, GenerationJob, KeyView } from '../types';
 import { selfErrorMessage } from './errors';
 import { GenerationDrawer } from './SelfDrawers';
 import { GenerationActionRegistry, startCompletionPolling } from './generationConcurrency';
-import { Button, LoadingState } from '../design-system';
+import { Notice, Button, LoadingState } from '../design-system';
 import './generationPages.css';
 
 export function GenerationsPage({ credential, credentialView, onError }: {
@@ -138,7 +138,7 @@ export function GenerationsPage({ credential, credentialView, onError }: {
     {message && <div className="notice success" role="status">{message}</div>}
     <article className="panel self-generations">
       <div className="panel-title"><h2>{t('self.generations')}</h2><Button type="button" appearance="secondary" disabled={loading} onClick={() => void refresh()}>{loading ? t('common.loading') : t('self.refreshGenerations')}</Button></div>
-      {loadError && <div className="notice error" role="alert">{loadError}</div>}
+      {loadError && <Notice>{loadError}</Notice>}
       {loading && jobs.length === 0 ? <LoadingState label={t('common.loading')} level="page" /> : <div className="table-scroll"><table><thead><tr><th>{t('request.time')}</th><th>{t('request.model')}</th><th>{t('request.status')}</th><th>{t('self.units')}</th><th>{t('request.cost')}</th><th>{t('request.error')}</th><th>{t('routes.actions')}</th></tr></thead><tbody>{jobs.map((job) => <tr key={job.job_id}><td>{new Date(job.created_at).toLocaleString(locale)}</td><td><button type="button" className="table-link" onClick={() => setSelected(job)} aria-label={t('self.openGeneration', { model: job.model })}><code>{job.model}</code></button></td><td><span className={`status ${job.status === 'succeeded' ? 'ok' : job.status === 'failed' || job.status === 'cancelled' ? 'bad' : 'pending'}`}>{t(`generationStatus.${job.status}`)}</span></td><td>{job.billed_units === null ? `≤ ${formatNumber(job.estimated_units, locale)}` : formatNumber(job.billed_units, locale)}</td><td>{formatCurrency(job.cost, credentialView.currency, locale)}</td><td>{job.error_code ?? '—'}</td><td>{(job.status === 'queued' || job.status === 'running') && <button type="button" className="secondary" disabled={cancellingIds.has(job.job_id)} onClick={() => void cancel(job)}>{cancellingIds.has(job.job_id) ? t('common.loading') : t('self.cancelGeneration')}</button>}</td></tr>)}</tbody></table>{jobs.length === 0 && !loadError && <div className="empty">{t('self.noGenerations')}</div>}</div>}
     </article>
     {selected && <GenerationDrawer job={selected} currency={credentialView.currency} cancelling={cancellingIds.has(selected.job_id)} onDownload={(asset) => void download(selected, asset)} onCancel={() => void cancel(selected)} onClose={() => setSelected(undefined)} />}

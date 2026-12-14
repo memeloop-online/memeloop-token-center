@@ -26,23 +26,6 @@
   color: var(--colorNeutralForeground2);
   font-size: var(--fontSizeBase200);
 }
-.archive-content-reader-notice {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid;
-  border-radius: var(--borderRadiusMedium);
-  font-size: var(--fontSizeBase300);
-}
-.archive-content-reader-notice > span { min-width: 0; overflow-wrap: anywhere; }
-.archive-content-reader-notice.error {
-  color: var(--colorStatusDangerForeground1);
-  background: var(--colorStatusDangerBackground1);
-  border-color: var(--colorStatusDangerBorderActive);
-}
 .archive-content-reader-end {
   margin: 0;
   text-align: center;

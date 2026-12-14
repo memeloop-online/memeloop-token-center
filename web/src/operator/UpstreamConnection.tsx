@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
-import { Button, DetailTooltip } from '../design-system';
+import { Notice, Button, DetailTooltip } from '../design-system';
 import { useI18n } from '../i18n';
 import type { UpstreamAccount } from '../types';
 import { isPrivateProxyUrl, isGenericProxyUrlInput } from './upstreamConnectionPolicy';
@@ -171,7 +171,7 @@ function LegacyUpstreamConnection({ account, token, tenant, disabled, onChanged,
         <Button className="provider-primary-action" appearance="primary" type="button" onClick={() => void save()} disabled={disabled || busy || !valid}>{t(busy ? 'common.loading' : 'connection.saveProxy')}</Button>
       </div>}
     </>}
-    {error && <p className="notice error" role="alert">{t('connection.saveFailed')}</p>}
+    {error && <Notice>{t('connection.saveFailed')}</Notice>}
     {saved && <p role="status">{t('connection.saved')}</p>}
   </section>;
 }

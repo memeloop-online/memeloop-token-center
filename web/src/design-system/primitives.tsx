@@ -1,5 +1,15 @@
 import { cloneElement, useId, useRef, useState, type HTMLAttributes, type ReactElement, type ReactNode, type RefAttributes } from 'react';
-import { Accordion, AccordionHeader, AccordionItem, AccordionPanel, Button, Tooltip, useMergedRefs, type ButtonProps } from '@fluentui/react-components';
+import { Accordion, AccordionHeader, AccordionItem, AccordionPanel, Button, MessageBar, MessageBarActions, MessageBarBody, MessageBarTitle, Tooltip, useMergedRefs, type ButtonProps } from '@fluentui/react-components';
+
+export function Notice({ children, title, action, intent = 'error', role = intent === 'error' ? 'alert' : 'status', ...attributes }: {
+  children: ReactNode; title?: string; action?: ReactNode;
+  intent?: 'error' | 'warning' | 'info'; role?: 'alert' | 'status';
+}) {
+  return <MessageBar {...attributes} className={`notice ${intent}`} intent={intent} role={role} layout="multiline">
+    <MessageBarBody>{title && <MessageBarTitle>{title}</MessageBarTitle>}{children}</MessageBarBody>
+    {action && <MessageBarActions>{action}</MessageBarActions>}
+  </MessageBar>;
+}
 
 /** Layout only: interactive controls remain upstream Fluent components. */
 export function DataSurface({ children, className = '', ...props }: HTMLAttributes<HTMLElement>) {

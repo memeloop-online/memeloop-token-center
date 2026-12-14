@@ -178,7 +178,7 @@ test('self usage range changes cannot render the previous response', () => {
   assert.match(selfSource, /const scope = useMemo\(\(\) => \(\{\}\), \[credential, range, refresh\]\)/);
   assert.match(selfSource, /remote\?\.scope === scope/);
   assert.match(selfSource, /t\('self\.usageDescription'\)/);
-  assert.match(selfSource, /role="alert"/);
+  assert.match(selfSource, /<Notice>\{scopedRemote\.message\}<\/Notice>/);
 });
 
 test('timezone and keyboard drilldown are shared by charts and equivalent tables', () => {
