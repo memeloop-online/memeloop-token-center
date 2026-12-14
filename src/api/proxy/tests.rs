@@ -5981,7 +5981,7 @@ async fn disabled_body_backup_preserves_buffered_and_streaming_usage_without_arc
             fixture
                 .state
                 .db
-                .claim_conversation_projection_tasks(Uuid::now_v7(), 32)
+                .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
                 .await
                 .unwrap()
                 .is_empty()

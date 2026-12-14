@@ -639,7 +639,7 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
         response_object: "gap://owner/response".into(),
     };
     assert!(
-        super::super::lifecycle::record_request_finished_with_projection_in_transaction(
+        super::super::lifecycle::record_request_finished_with_stats_in_transaction(
             &mut write,
             &terminal,
             unix_millis(),
