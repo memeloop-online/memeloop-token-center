@@ -862,17 +862,13 @@ impl RequestSpool {
         #[cfg(test)]
         self.read_count.fetch_add(1, Ordering::AcqRel);
         let carrier = self.carrier().ok_or(RequestSpoolReadError)?;
-        if output.len() != self.len() || carrier.len() != self.len() as u64 {
+        if output.len() != self.len() {
             return Err(RequestSpoolReadError);
         }
         carrier
-            .read_into(0, output)
+            .read_verified_page(output, &self.shared.digest)
             .await
-            .map_err(|_| RequestSpoolReadError)?;
-        if blake3::hash(output).as_bytes() != &self.shared.digest {
-            return Err(RequestSpoolReadError);
-        }
-        Ok(())
+            .map_err(|_| RequestSpoolReadError)
     }
 
     pub(crate) fn reclaim_for(&self, mut reserve: impl FnMut() -> bool) -> bool {

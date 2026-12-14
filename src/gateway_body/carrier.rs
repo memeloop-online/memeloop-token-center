@@ -1621,6 +1621,23 @@ impl BodyCarrier {
         Ok(self.leased_bytes(Bytes::from(output), lease, None))
     }
 
+    /// Read the entire body into prepaid scratch and reject even same-size
+    /// object substitutions before a slice parser can inspect the bytes.
+    pub(crate) async fn read_verified_page(
+        self: &Arc<Self>,
+        output: &mut [u8],
+        digest: &[u8; 32],
+    ) -> Result<(), AppError> {
+        if output.len() as u64 != self.len() {
+            return Err(AppError::storage("carrier_replay_identity_mismatch"));
+        }
+        self.read_into(0, output).await?;
+        if blake3::hash(output).as_bytes() != digest {
+            return Err(AppError::storage("carrier_replay_identity_mismatch"));
+        }
+        Ok(())
+    }
+
     /// The caller supplies and owns this workspace. RAM slices copy directly;
     /// no second allocation or semaphore acquisition can depend on this source.
     pub(crate) async fn read_into(

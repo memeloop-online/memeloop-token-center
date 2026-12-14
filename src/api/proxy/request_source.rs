@@ -160,6 +160,9 @@ pub(super) async fn parse_normalized(
         state.persistence.clone(),
     )
     .await?;
+    let length =
+        usize::try_from(source.len()).map_err(|_| AppError::capacity_error("proxy_memory_json"))?;
+    let bytes = bytes.max(length);
     let working = match memory.try_reserve_source_json(bytes, nodes) {
         Some(permit) => permit,
         None => {
@@ -170,6 +173,24 @@ pub(super) async fn parse_normalized(
                 .ok_or_else(|| AppError::capacity_error("proxy_memory_json"))?
         }
     };
+    parse_normalized_replay(source, memory, working).await
+}
+
+async fn parse_normalized_replay(
+    source: Arc<crate::gateway_body::carrier::BodyCarrier>,
+    memory: Arc<ProxyMemoryReservation>,
+    working: crate::gateway_body::memory::ArchiveOutputMemory,
+) -> Result<Value, AppError> {
+    if source.len() <= working.capacity() as u64 {
+        let digest = blake3::Hash::from_hex(source.digest())
+            .map_err(|_| AppError::internal("normalized_parser_invalid"))?;
+        let mut page = vec![0; source.len() as usize];
+        Box::pin(source.read_verified_page(&mut page, digest.as_bytes()))
+            .await
+            .map_err(|_| AppError::internal("normalized_parser_invalid"))?;
+        return super::super::sse::parse_unique_json(&page)
+            .map_err(|_| AppError::internal("normalized_parser_invalid"));
+    }
     let stream = source
         .open_stream()
         .map(|chunk| chunk.map_err(|error| io::Error::other(error.to_string())));
@@ -195,6 +216,64 @@ pub(super) async fn parse_normalized(
 mod tests {
     use super::*;
     use crate::gateway_body::{memory::ProxyMemoryBudget, request_spool::RequestSpoolAdmission};
+
+    #[tokio::test]
+    async fn two_normalized_objects_finish_with_only_their_paid_trees_and_scratch() {
+        use crate::archive_staging::{
+            ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose,
+        };
+        use crate::gateway_body::carrier::{BodyCarrier, CarrierCapture};
+        let budget = Arc::new(ProxyMemoryBudget::gateway(1024 * 1024));
+        let archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
+        let value = serde_json::json!({"input": "z".repeat(16664)});
+        let wire = serde_json::to_vec(&value).unwrap();
+        let nodes = crate::gateway_body::memory::JsonMemoryScanner::default().observe(&wire);
+        let make_source = || async {
+            let previous = budget.reservation();
+            assert!(previous.try_reserve_json(&wire));
+            let key = ArchiveStagingKey::new(
+                ArchiveStagingOwner::ProxyRequest(uuid::Uuid::now_v7()),
+                ArchiveStagingPurpose::Request,
+                uuid::Uuid::now_v7(),
+            )
+            .unwrap();
+            let Ok(source) = BodyCarrier::encode_normalized_prepaid(
+                value.clone(),
+                &previous,
+                CarrierCapture::new(budget.clone(), Some(archive.clone()), key),
+            )
+            .unwrap() else {
+                panic!("normalized encoding should fit")
+            };
+            previous.release_unretained_json();
+            source.seal_to_objects().await.unwrap();
+            assert_eq!(source.object_segments_for_test().len(), 1);
+            source
+        };
+        let first = make_source().await;
+        let second = make_source().await;
+        let a = budget.reservation();
+        let b = budget.reservation();
+        let scratch_a = a.try_reserve_source_json(wire.len(), nodes).unwrap();
+        let scratch_b = b.try_reserve_source_json(wire.len(), nodes).unwrap();
+        // Neither reader can make progress by acquiring another range lease.
+        let (used, capacity, _, _) = budget.snapshot();
+        let held = budget.try_reserve_ingress_bytes(capacity - used).unwrap();
+        assert_eq!(budget.snapshot().0, capacity);
+        let (left, right) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                parse_normalized_replay(first, a.clone(), scratch_a),
+                parse_normalized_replay(second, b.clone(), scratch_b),
+            )
+        })
+        .await
+        .expect("both prepaid object reads complete without waiting for another lease");
+        let results = (left.unwrap(), right.unwrap());
+        assert_eq!(results.0, value);
+        assert_eq!(results.1, value);
+        drop((results, a, b, held));
+        assert_eq!(budget.snapshot().0, 0);
+    }
 
     #[tokio::test]
     async fn spilled_page_parses_with_only_one_exact_scratch_and_verifies_digest() {
