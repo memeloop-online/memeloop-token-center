@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -20,7 +20,7 @@ use crate::{
 const CAPTURE_PAGE_BYTES: usize = 64 * 1024;
 
 struct CapturePage {
-    bytes: BytesMut,
+    bytes: Vec<u8>,
     lease: OwnedSemaphorePermit,
     retained: Option<OwnedSemaphorePermit>,
 }
@@ -638,6 +638,12 @@ impl BodyCarrier {
             while !remaining.is_empty() {
                 if let Some(tail) = page.as_mut() {
                     let count = remaining.len().min(page_bytes - tail.bytes.len());
+                    // Grow fragmented requests geometrically within the leased page.
+                    let required = tail.bytes.len() + count;
+                    if required > tail.bytes.capacity() {
+                        let target = required.max(tail.bytes.capacity() * 2).min(page_bytes);
+                        tail.bytes.reserve_exact(target - tail.bytes.len());
+                    }
                     tail.bytes.extend_from_slice(&remaining.split_to(count));
                     if tail.bytes.len() == page_bytes {
                         source
@@ -734,10 +740,8 @@ impl BodyCarrier {
                     }
                 };
                 if request_pages {
-                    let mut bytes = BytesMut::with_capacity(page_bytes);
-                    bytes.extend_from_slice(&part);
                     page = Some(CapturePage {
-                        bytes,
+                        bytes: part.to_vec(),
                         lease,
                         retained,
                     });
@@ -807,7 +811,7 @@ impl BodyCarrier {
         page: CapturePage,
         observer: &mut Option<Box<super::capture_json::CaptureJson>>,
     ) {
-        let bytes = self.leased_bytes(page.bytes.freeze(), page.lease, page.retained);
+        let bytes = self.leased_bytes(Bytes::from(page.bytes), page.lease, page.retained);
         if let Some(observer) = observer.as_mut() {
             observer.observe(LeasedCaptureSegment(bytes.clone())).await;
         }
@@ -1744,7 +1748,7 @@ mod tests {
                 BodyCarrier::capture(
                     stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>)),
                     CarrierCapture::new(memory.clone(), None, key())
-                        .with_request_limit(expected.len()),
+                        .with_request_limit(CAPTURE_PAGE_BYTES),
                 ),
             )
             .await
