@@ -771,7 +771,14 @@ impl BodyCarrier {
             }
         }
         let digest = hash.finalize();
-        if let Some(page) = page.take() {
+        if let Some(mut page) = page.take() {
+            // EOF freezes the tail. Return unused units before admitting the
+            // tree, keeping the entire Vec capacity paid through all clones.
+            let capacity = page.bytes.capacity();
+            source.memory.trim_carrier_page(&mut page.lease, capacity);
+            if let Some(retained) = &mut page.retained {
+                source.memory.trim_carrier_page(retained, capacity);
+            }
             if page.bytes.len() as u64 == source.length
                 && let Some(mut observer) = capture_json.take()
             {
@@ -1757,6 +1764,26 @@ mod tests {
         page.append(b"efghi", 9);
         assert_eq!(page.bytes.capacity(), 9);
         assert_eq!(page.bytes, b"abcdefghi");
+    }
+
+    #[tokio::test]
+    async fn frozen_request_tail_keeps_only_its_allocated_capacity_until_last_clone() {
+        let memory = Arc::new(ProxyMemoryBudget::gateway(512 * 1024));
+        let chunks = [Bytes::from(vec![b'x'; 16384]), Bytes::from_static(b"yz")];
+        let source = BodyCarrier::capture(
+            stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>)),
+            CarrierCapture::new(memory.clone(), None, key()),
+        )
+        .await
+        .unwrap();
+        let tail = source.resident_page().unwrap();
+        drop(source);
+        assert_eq!(&tail[16384..], b"yz");
+        assert_eq!(memory.snapshot().0, 32768);
+        assert_eq!(memory.snapshot().2, 32768);
+        drop(tail);
+        assert_eq!(memory.snapshot().0, 0);
+        assert_eq!(memory.snapshot().2, 0);
     }
 
     #[tokio::test]

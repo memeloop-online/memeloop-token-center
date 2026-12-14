@@ -95,6 +95,17 @@ async fn parse_replay_with_shape(
                 .ok_or_else(|| AppError::capacity_error("proxy_memory_json"))?
         }
     };
+    if source.carrier().is_some() && source.len() <= working.capacity() {
+        // A bounded replay needs neither a second carrier lease nor a blocking
+        // thread waiting for object storage. Keep the scratch charge until the
+        // verified slice has been parsed and released.
+        let mut page = vec![0; source.len()];
+        Box::pin(source.read_verified_page(&mut page))
+            .await
+            .map_err(|_| AppError::capacity_error("request_spool_read_failed"))?;
+        return super::super::sse::parse_unique_json(&page)
+            .map_err(|_| AppError::BadRequest("request body must be valid JSON".into()));
+    }
     let download = Box::pin(source.open_stream())
         .await
         .map_err(|_| AppError::capacity_error("request_spool_read_failed"))?;
@@ -108,8 +119,9 @@ async fn parse_replay_with_shape(
     let parsed = tokio::task::spawn_blocking(move || {
         let _source = source;
         let _memory = memory;
+        let reader = io::BufReader::with_capacity(working.capacity(), reader);
         let _working = working;
-        super::super::sse::parse_unique_json_reader(io::BufReader::with_capacity(64 * 1024, reader))
+        super::super::sse::parse_unique_json_reader(reader)
     })
     .await
     .map_err(|_| AppError::internal("request_source_parser_join"))?;
@@ -169,8 +181,9 @@ pub(super) async fn parse_normalized(
         cancelled,
     };
     let result = tokio::task::spawn_blocking(move || {
+        let reader = io::BufReader::with_capacity(working.capacity(), reader);
         let (_source, _memory, _working) = (source, memory, working);
-        super::super::sse::parse_unique_json_reader(io::BufReader::with_capacity(64 * 1024, reader))
+        super::super::sse::parse_unique_json_reader(reader)
     })
     .await
     .map_err(|_| AppError::internal("normalized_parser_join"))?;
@@ -182,6 +195,73 @@ pub(super) async fn parse_normalized(
 mod tests {
     use super::*;
     use crate::gateway_body::{memory::ProxyMemoryBudget, request_spool::RequestSpoolAdmission};
+
+    #[tokio::test]
+    async fn spilled_page_parses_with_only_one_exact_scratch_and_verifies_digest() {
+        let archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
+        let admission =
+            RequestSpoolAdmission::new(std::env::temp_dir()).with_archive(archive.clone());
+        let budget = ProxyMemoryBudget::gateway(1024 * 1024);
+        let capture = budget.reservation();
+        let value = serde_json::json!({"input": "x".repeat(16664)});
+        let wire = Bytes::from(serde_json::to_vec(&value).unwrap());
+        let source = Arc::new(
+            crate::REQUEST_BODY_BACKUP
+                .scope(
+                    false,
+                    admission.capture_with_memory(
+                        axum::body::Body::from(wire.clone()),
+                        usize::MAX,
+                        None,
+                        Some(&capture),
+                        0,
+                        None,
+                    ),
+                )
+                .await
+                .unwrap(),
+        );
+        let carrier = source.carrier().unwrap();
+        carrier.seal_to_objects().await.unwrap();
+        let object = carrier.object_segments_for_test().pop().unwrap();
+        drop(source.take_captured_json(&capture, 0, 0));
+        drop(capture);
+        source.release_local_retained();
+        let (used, capacity, _, _) = budget.snapshot();
+        let tree = wire.len() * 3 + source.json_nodes() * 256;
+        let room = (tree + wire.len()).next_multiple_of(256);
+        let held = budget
+            .try_reserve_ingress_bytes(capacity - used - room)
+            .unwrap();
+        let memory = budget.reservation();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            parse(source.clone(), memory.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, value);
+        assert_eq!(memory.request_json_reserved_bytes(), tree);
+        assert_eq!(
+            budget.snapshot().0,
+            capacity - room + tree.next_multiple_of(256)
+        );
+        drop((result, memory, held));
+        let mut corrupt = wire.to_vec();
+        corrupt[0] = b'!';
+        archive
+            .put(&object.object_locator, Bytes::from(corrupt))
+            .await
+            .unwrap();
+        assert!(matches!(
+            parse(source, budget.reservation()).await,
+            Err(AppError::Capacity {
+                code: "request_spool_read_failed",
+                ..
+            })
+        ));
+    }
 
     #[tokio::test]
     async fn resident_replay_parses_in_place_and_rejects_duplicate_keys() {
