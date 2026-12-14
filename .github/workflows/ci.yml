@@ -11,6 +11,8 @@ permissions:
   contents: read
 
 env:
+  # PR merge refs can restore master caches, but their own uploads only benefit reruns.
+  SAVE_RUST_CACHE: ${{ github.ref == 'refs/heads/master' }}
   PREPARE_LIGHTWEIGHT_WORKSPACE: |
     set -euo pipefail
     test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
@@ -224,6 +226,8 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - run: npm ci --no-audit
       - run: npm run typecheck
       - run: npm run build
@@ -355,6 +359,8 @@ jobs:
           toolchain: 1.95.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - name: Install PostgreSQL and SQLite migration clients
         timeout-minutes: 15
         env:
@@ -490,6 +496,8 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - uses: ./.github/actions/prepare-signed-host
       - name: Install the same fixed signed Soonest Reset fixture
         uses: ./.github/actions/install-signed-host-fixture
@@ -558,6 +566,8 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
       - uses: ./.github/actions/prepare-signed-host
@@ -688,6 +698,8 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
@@ -834,6 +846,8 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
