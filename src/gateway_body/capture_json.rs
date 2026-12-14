@@ -190,7 +190,6 @@ pub(crate) struct CaptureJson {
     result: Option<oneshot::Sender<CapturedJson>>,
     scanner: JsonMemoryScanner,
     length: usize,
-    hash: blake3::Hasher,
 }
 
 impl CaptureJson {
@@ -207,7 +206,6 @@ impl CaptureJson {
                 result: Some(result),
                 scanner: JsonMemoryScanner::default(),
                 length: 0,
-                hash: blake3::Hasher::new(),
             }),
             output,
         )
@@ -236,7 +234,6 @@ impl CaptureJson {
                 result: Some(result),
                 scanner: JsonMemoryScanner::default(),
                 length: 0,
-                hash: blake3::Hasher::new(),
             }),
             output,
         )
@@ -296,7 +293,6 @@ impl CaptureJson {
             return;
         }
         self.length = length;
-        self.hash.update(&bytes);
     }
 
     pub(crate) async fn fallback(&mut self) -> bool {
@@ -321,10 +317,11 @@ impl CaptureJson {
         let Some(active_slot) = self.active.take() else {
             return;
         };
-        let actual_digest = self.hash.finalize();
-        if u64::try_from(self.length).ok() != Some(length)
-            || actual_digest.to_hex().as_str() != digest
-        {
+        // Validate the copied pages against the carrier itself in snapshot.matches.
+        let Ok(actual_digest) = blake3::Hash::from_hex(digest) else {
+            return;
+        };
+        if u64::try_from(self.length).ok() != Some(length) {
             return;
         }
         let Some(result) = self.result.take() else {
@@ -662,6 +659,21 @@ mod tests {
         );
         drop(target);
         drop(wire);
+        assert_eq!(budget.snapshot().0, 0);
+    }
+
+    #[tokio::test]
+    async fn snapshot_must_match_the_carrier_even_at_equal_length() {
+        let budget = ProxyMemoryBudget::new(1024 * 1024);
+        let wire = leased(&budget, Bytes::from_static(b"[]"));
+        let (mut parser, result) = CaptureJson::start_for_test(&budget);
+        parser
+            .observe(LeasedCaptureSegment::from_leased_test_bytes(wire))
+            .await;
+        parser
+            .finish(2, blake3::hash(b"{}").to_hex().as_str())
+            .await;
+        assert!(result.await.is_err());
         assert_eq!(budget.snapshot().0, 0);
     }
 
