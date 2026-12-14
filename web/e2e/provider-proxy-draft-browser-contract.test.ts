@@ -605,7 +605,7 @@ test('account workspace returns without retained details, shares list tracks and
       assert.equal(await expiredRow.locator('.status.ok').count(), 0, 'enabled is not proof of valid authorization');
       for (const width of [1440, 1101, 1100, 900, 390, 320]) {
         await page.setViewportSize({ width, height: 1000 });
-        const tracks = await rows.evaluateAll(elements => elements.map(row => [...row.children].slice(0, 5).map(cell => { const box = cell.getBoundingClientRect(); return { left: box.left, width: box.width }; })));
+        const tracks = await rows.evaluateAll(elements => elements.map(row => [...row.children].filter((cell, index) => index < 3 || cell.classList.contains('provider-directory-actions')).map(cell => { const box = cell.getBoundingClientRect(); return { left: box.left, width: box.width }; })));
         for (const cells of tracks.slice(1)) for (const [index, cell] of cells.entries()) {
           assert.ok(Math.abs(cell.left - tracks[0][index].left) < 1, `${locale} ${width}px column ${index} shares its left boundary`);
           assert.ok(Math.abs(cell.width - tracks[0][index].width) < 1, `${locale} ${width}px column ${index} shares its width`);

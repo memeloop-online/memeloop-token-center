@@ -36,7 +36,7 @@ import { inferManagedRouteProtocol, managedRouteProtocols, type CatalogRouteActi
 import { consumeRouteDraftPrefill, consumeRouteFocus, storeCatalogRouteAction } from '../routePrefill';
 import { providerDisplayName } from '../providerDisplayName';
 import { ProviderAccountStatus, providerAccountStatus } from '../providerAccountStatus';
-import { isPendingApiKey } from '../providerAccountState';
+import { isPendingApiKey, readableQuotaProviders } from '../providerAccountState';
 import { useQuotaClock } from '../useQuotaClock';
 import '../routeFormScope.css';
 import {
@@ -209,7 +209,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
   const workspaceAccountId = workspace && workspace.kind !== 'create' ? workspace.account.id : undefined;
   useEffect(() => { onReadFeedbackOwnerChange(false); }, [providerScopeKey, workspace?.kind, workspaceAccountId, method, onReadFeedbackOwnerChange]);
   const [driver, setDriver] = useState('');
-  const quotaProviders = useMemo(() => new Map(providers.filter(p => p.quota_capabilities?.read).map(p => [p.id, p.quota_capabilities])), [providers]);
+  const quotaProviders = useMemo(() => readableQuotaProviders(providers), [providers]);
   const quotaAccounts = useMemo(() => values.filter(account => quotaProviders.has(account.driver) && !isPendingApiKey(account)), [values, quotaProviders]);
   const quotaReads = useUpstreamQuotaReads(token, tenant, quotaAccounts);
   const quotaReadSignature = JSON.stringify(quotaAccounts.map(account => [account.id, account.credential_generation, account.tenant_external_id, account.status]));
