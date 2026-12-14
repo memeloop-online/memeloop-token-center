@@ -44,11 +44,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(successful_chat_response())
-            .expect(if std::ptr::eq(upstream, &native) {
-                2
-            } else {
-                1
-            })
+            .expect(2)
             .mount(upstream)
             .await;
     }
@@ -320,6 +316,34 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
             "preparation must not dispatch a business request"
         );
     }
+    // A request without a session needs no new binding. Hold the writer
+    // through preparation so a blocking reservation would lose the guest order.
+    let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let request = Uuid::now_v7();
+    let mut current = candidates.clone();
+    current.sort_by_key(|candidate| candidate.account_id != fixture.accounts[0]);
+    crate::group_routing::prepare(
+        &mut fixture.state,
+        group.tenant_id,
+        request,
+        request,
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        &mut current,
+        None,
+    )
+    .await
+    .unwrap();
+    writer.rollback().await.unwrap();
+    assert_eq!(current[0].account_id, fixture.accounts[1]);
+    let reserved: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_allocation_reservations WHERE tenant_id=$1 AND request_id=$2",
+    )
+    .bind(group.tenant_id.to_string())
+    .bind(request.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reserved, 0);
     let financial_after = sqlx::query("SELECT (SELECT COUNT(*) FROM ledger_entries) AS ledgers,(SELECT COUNT(*) FROM usage_reservations) AS reservations")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(financial_after.get::<i64, _>("ledgers"), ledgers_before);
@@ -434,9 +458,53 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
                 .any(|phase| { phase["stage"] == "guest_plan" && phase["outcome"] == "returned" }),
         "the selected route must have same-request plan and guest return evidence; {first_http}"
     );
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_count BEFORE INSERT ON group_allocation_reservations BEGIN SELECT RAISE(ABORT,'fail_count'); END").execute(&pool).await.unwrap();
+    let response = send_resilient_chat(&fixture, None, false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(preferred.received_requests().await.unwrap().len(), 2);
+    sqlx::query("DROP TRIGGER fail_count")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        responses_transport::wait_for_financial_events(&fixture.state, fixture.key_id, 2),
+    )
+    .await
+    .unwrap();
+    fixture
+        .state
+        .db
+        .refresh_allocation_usage(group.tenant_id, fixture.accounts[1], unix_millis())
+        .await
+        .unwrap();
+    let requests: i64 = sqlx::query_scalar(
+        "SELECT SUM(requests) FROM group_allocation_usage WHERE tenant_id=$1 AND account_id=$2",
+    )
+    .bind(group.tenant_id.to_string())
+    .bind(fixture.accounts[1].to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        requests, 2,
+        "terminal history includes both actual dispatches"
+    );
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_allocation_reservations a JOIN request_records r ON r.id=a.request_id WHERE a.tenant_id=$1",
+    )
+    .bind(group.tenant_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        pending, 0,
+        "no completed dispatch remains counted as pending"
+    );
     // Expired evidence must not keep a previous preference alive or trigger
     // on-request quota refresh: the otherwise healthy native-priority route wins.
-    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     sqlx::query(
         "UPDATE upstream_quota_observations SET valid_until=0 WHERE upstream_account_id=$1",
     )
@@ -448,7 +516,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
     assert_eq!(response.status(), StatusCode::OK);
     let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(native.received_requests().await.unwrap().len(), 1);
-    assert_eq!(preferred.received_requests().await.unwrap().len(), 1);
+    assert_eq!(preferred.received_requests().await.unwrap().len(), 2);
     sqlx::query(
         "UPDATE upstream_quota_observations SET valid_until=$2 WHERE upstream_account_id=$1",
     )
@@ -476,7 +544,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
     let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(
         preferred.received_requests().await.unwrap().len(),
-        1,
+        2,
         "known exhausted preferred account must not be contacted"
     );
     assert_eq!(native.received_requests().await.unwrap().len(), 2);

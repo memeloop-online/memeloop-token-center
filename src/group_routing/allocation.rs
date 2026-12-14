@@ -134,6 +134,10 @@ impl Reservation {
         })
     }
 
+    pub fn requires_binding(&self) -> bool {
+        self.session.is_some() && self.preferred.is_none()
+    }
+
     pub async fn commit(
         self,
         state: &AppState,
