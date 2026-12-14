@@ -12,7 +12,9 @@ const copy = {
     database_schema_outdated: '数据库结构尚未就绪，暂时无法确认数据可用性。请联系服务运维；无需重新填写服务凭据。',
     initialization: '服务初始化失败，数据和权限验证暂不可用。请联系服务运维；无需重新填写服务凭据。',
     archive: '归档服务暂时不可用，归档内容可能无法读取或保存。',
-    history: '最近一次数据库故障', historyFull: '当时数据库报告存储空间已满。', historyUnavailable: '当时数据库连接不可用。', readHealthy: '最近的健康检查通过了读取验证；这不确认写入已经恢复。',
+    readHealthy: '当前数据库读取检查通过，写入尚未验证。',
+    readUnknown: '当前数据库读取状态尚未确认。',
+    history: '历史记录：最近一次数据库故障发生于', historyFull: '当时数据库报告存储空间已满。', historyUnavailable: '当时数据库连接不可用。',
   },
   en: {
     title: 'Service status', retry: 'Read status again',
@@ -23,7 +25,9 @@ const copy = {
     database_schema_outdated: 'The database schema is not ready. Data availability cannot be verified. Contact the service operator; you do not need to re-enter service credentials.',
     initialization: 'Service initialization failed. Data and permission checks are unavailable. Contact the service operator; you do not need to re-enter service credentials.',
     archive: 'Archive storage is unavailable. Archived content may not be readable or saved.',
-    history: 'Last observed database failure', historyFull: 'The database reported full storage at that time.', historyUnavailable: 'The database connection was unavailable at that time.', readHealthy: 'The latest health check verified reads; it does not confirm that writes have recovered.',
+    readHealthy: 'The current database read check passed. Writes have not been verified.',
+    readUnknown: 'Current database read status is unknown.',
+    history: 'History: Last observed database failure at', historyFull: 'The database reported full storage at that time.', historyUnavailable: 'The database connection was unavailable at that time.',
   },
 } as const;
 
@@ -76,7 +80,9 @@ export function ServiceAvailabilityFooter() {
   return <footer className="app-service-availability" aria-label={text.title}>
     <div role="status" aria-live="polite">
       {message && <p>{message}</p>}
-      {last && <p>{text.history}: <time dateTime={new Date(last.observed_at * 1000).toISOString()}>{new Date(last.observed_at * 1000).toLocaleString(locale)}</time>. {lastMessage} {health?.checks?.database === 'ok' && text.readHealthy}</p>}
+      {last && health?.checks?.database === 'ok' && <p>{text.readHealthy}</p>}
+      {last && !message && health?.checks?.database !== 'ok' && <p>{text.readUnknown}</p>}
+      {last && <p>{text.history} <time dateTime={new Date(last.observed_at * 1000).toISOString()}>{new Date(last.observed_at * 1000).toLocaleString(locale)}</time>{locale === 'zh-CN' ? '。' : '. '}{lastMessage}</p>}
     </div>
     <Button appearance="subtle" onClick={() => setRefresh((value) => value + 1)}>{text.retry}</Button>
   </footer>;
