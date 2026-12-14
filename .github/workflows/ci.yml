@@ -11,6 +11,8 @@ permissions:
   contents: read
 
 env:
+  # PR merge refs can restore master caches, but their own uploads only benefit reruns.
+  SAVE_RUST_CACHE: ${{ github.ref == 'refs/heads/master' }}
   PREPARE_LIGHTWEIGHT_WORKSPACE: |
     set -euo pipefail
     test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
@@ -168,7 +170,7 @@ jobs:
           set -euo pipefail
           # Same release as cargo-deny-action v2.1.1, without a Docker daemon.
           dir=$(mktemp -d "$RUNNER_TEMP/deny.XXXXXXXX")
-          curl --fail --location --retry 3 --max-time 120 \
+          curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
             https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz \
             -o "$dir/deny.tar.gz"
           echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $dir/deny.tar.gz" | sha256sum --check --strict
@@ -224,6 +226,8 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - run: npm ci --no-audit
       - run: npm run typecheck
       - run: npm run build
@@ -355,6 +359,8 @@ jobs:
           toolchain: 1.95.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - name: Install PostgreSQL and SQLite migration clients
         timeout-minutes: 15
         env:
@@ -490,6 +496,8 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - uses: ./.github/actions/prepare-signed-host
       - name: Install the same fixed signed Soonest Reset fixture
         uses: ./.github/actions/install-signed-host-fixture
@@ -558,6 +566,8 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
       - uses: ./.github/actions/prepare-signed-host
@@ -587,7 +597,7 @@ jobs:
           workflow: publish-examples.yml
       - name: Verify that the installed Codex planner has no imports and exports its planner interface
         run: |
-          curl --fail --location --retry 3 --max-time 120 \
+          curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
             https://github.com/bytecodealliance/wasm-tools/releases/download/v1.252.0/wasm-tools-1.252.0-x86_64-linux.tar.gz \
             --output "$RUNNER_TEMP/wasm-tools.tar.gz"
           echo '097b1181d5b2bc3f2ebc44b4e72edf18308902023f1f1483a1a7dc1268ea988d  '"$RUNNER_TEMP/wasm-tools.tar.gz" | sha256sum --check
@@ -688,6 +698,8 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
@@ -711,7 +723,7 @@ jobs:
               --env MINIO_ROOT_USER=token-center-test \
               --env MINIO_ROOT_PASSWORD=token-center-test-secret \
               "$minio_id" server /data
-            curl --fail --location --retry 3 --max-time 120 \
+            curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
               https://github.com/minio/mc/releases/download/RELEASE.2025-08-13T08-35-41Z/mc.linux-amd64.RELEASE.2025-08-13T08-35-41Z \
               --output "$mc_binary"
           fi
@@ -782,7 +794,7 @@ jobs:
       - name: Install pinned cargo-nextest
         if: matrix.name != 'cucumber'
         run: |
-          curl --fail --location --retry 3 --max-time 120 \
+          curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
             --output "$RUNNER_TEMP/cargo-nextest.tar.gz" \
             https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.87/cargo-nextest-0.9.87-x86_64-unknown-linux-gnu.tar.gz
           echo "bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e  $RUNNER_TEMP/cargo-nextest.tar.gz" | sha256sum --check --strict
@@ -834,6 +846,8 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
@@ -1298,7 +1312,7 @@ jobs:
         run: |
           archive="$RUNNER_TEMP/go-containerregistry_Linux_x86_64.tar.gz"
           destination="$RUNNER_TEMP/crane-bin"
-          curl --fail --location --retry 3 \
+          curl --fail --location --retry 3 --retry-all-errors \
             https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz \
             --output "$archive"
           echo '5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e  '"$archive" | sha256sum --check
@@ -1537,7 +1551,7 @@ jobs:
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
       - name: Install pinned Kubernetes schema validator
         run: |
-          curl --fail --location --retry 3 \
+          curl --fail --location --retry 3 --retry-all-errors \
             https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
             --output /tmp/kubeconform.tar.gz
           echo '95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  /tmp/kubeconform.tar.gz' \
