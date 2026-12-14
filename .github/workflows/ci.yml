@@ -834,6 +834,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: ./.github/actions/checkout-plugin-examples
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
       - uses: ./.github/actions/local-debian-tools

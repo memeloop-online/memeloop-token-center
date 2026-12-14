@@ -131,6 +131,11 @@ const upstream = createServer((request, response) => {
       }
       return;
     }
+    if (request.method === 'GET' && requestUrl.pathname === '/__e2e/prices') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{}');
+      return;
+    }
     if (request.method === 'GET' && requestUrl.pathname === '/v1/models') {
       response.writeHead(200, { 'content-type': 'application/json' });
       const filler = Array.from({ length: 205 }, (_, index) => ({ id: `mock-filler-model-${String(index).padStart(3, '0')}` }));
@@ -413,6 +418,9 @@ upstream.listen(mockPort, '127.0.0.1', async () => {
         MTC_PLUGIN_DIR: pluginRoot,
         MTC_WEB_ROOT: join(webRoot, 'dist'),
         MTC_ALLOW_OAUTH_LOOPBACK: 'true',
+        MTC_PRICING_MODELS_DEV_URL: `http://127.0.0.1:${mockPort}/__e2e/prices`,
+        MTC_PRICING_LITELLM_URL: `http://127.0.0.1:${mockPort}/__e2e/prices`,
+        MTC_PRICING_OPENROUTER_URL: `http://127.0.0.1:${mockPort}/v1/models`,
         RUST_LOG: process.env.RUST_LOG ?? 'warn',
       },
       stdio: 'inherit',
