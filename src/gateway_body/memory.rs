@@ -433,6 +433,7 @@ impl SseAllocationBudget {
             return false;
         };
         let previous = memory.bytes;
+        let old_backing = buffer.capacity() * std::mem::size_of::<T>();
         let Some(total) = previous.checked_add(bytes) else {
             return false;
         };
@@ -443,7 +444,9 @@ impl SseAllocationBudget {
             memory.try_resize(previous);
             return false;
         }
-        true
+        // The old backing was live during reallocation, but subsequent
+        // growth in this same network chunk only overlaps the new backing.
+        memory.try_resize(total - old_backing)
     }
 
     pub(crate) fn reconcile_retained(&self, bytes: usize) -> bool {
@@ -1741,6 +1744,24 @@ mod tests {
                 .try_reserve_archive_json_transform(&large_frame)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn sse_growth_charges_the_overlap_but_releases_replaced_buffers() {
+        let budget = ProxyMemoryBudget::new((3 * UNIT_BYTES) as u64);
+        let request = budget.reservation();
+        let allocation = SseAllocationBudget::new(request.try_reserve_sse_streaming(0).unwrap());
+        let mut buffer = Vec::<u8>::new();
+        for size in [UNIT_BYTES / 2, UNIT_BYTES, 2 * UNIT_BYTES] {
+            let additional = size - buffer.len();
+            assert!(allocation.reserve_vec(&mut buffer, additional));
+            buffer.resize(size, 1);
+        }
+        assert_eq!(budget.snapshot().0, 2 * UNIT_BYTES);
+        assert!(!allocation.reserve_vec(&mut buffer, 1));
+        let output = allocation.transfer_output(buffer).unwrap();
+        drop(output);
+        assert_eq!(budget.snapshot().0, 0);
     }
 
     #[test]
