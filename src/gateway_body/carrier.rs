@@ -914,7 +914,9 @@ impl BodyCarrier {
         let Some(attempt) = self.prepare_offload(prepaid).await? else {
             return Ok(None);
         };
-        let completed = attempt.execute().await?;
+        // Keep the object-store upload future out of every in-memory capture.
+        // Allocate it only when memory pressure actually triggers a spill.
+        let completed = Box::pin(attempt.execute()).await?;
         self.release_published_ram();
         Ok(Some(completed.bytes))
     }
