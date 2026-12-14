@@ -67,13 +67,7 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
     .unwrap();
     let oid: i64 = sqlx::query_scalar("SELECT oid::BIGINT FROM pg_trigger WHERE tgrelid='terminal_projection_outbox'::regclass AND tgname='history_terminal_projection_outbox_update'").fetch_one(&database.pool).await.unwrap();
     database.history_upgrade_terminal_capture().await.unwrap();
-    let prior = database
-        .history_capture_definitions_with_guards(true, true, true, false)
-        .unwrap()
-        .into_iter()
-        .find(|d| d.name == "history_terminal_projection_outbox_update")
-        .unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $history${}$history$; COMMENT ON FUNCTION {}() IS '{}';",prior.name,prior.body,prior.name,prior.manifest))).execute(&database.pool).await.unwrap();
+    database.install_prior_terminal_capture().await;
     database.history_upgrade_terminal_capture().await.unwrap();
     database.history_upgrade_terminal_capture().await.unwrap();
     let after: i64 = sqlx::query_scalar("SELECT oid::BIGINT FROM pg_trigger WHERE tgrelid='terminal_projection_outbox'::regclass AND tgname='history_terminal_projection_outbox_update'").fetch_one(&database.pool).await.unwrap();

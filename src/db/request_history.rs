@@ -24,6 +24,17 @@ struct CaptureDefinition {
 }
 
 impl Database {
+    #[cfg(test)]
+    async fn install_prior_terminal_capture(&self) {
+        let prior = self
+            .history_capture_definitions_with_guards(true, true, true, false)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.name == "history_terminal_projection_outbox_update")
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $history${}$history$; COMMENT ON FUNCTION {}() IS '{}';",prior.name,prior.body,prior.name,prior.manifest))).execute(&self.pool).await.unwrap();
+    }
+
     /// A selected ClickHouse reader fails closed if its endpoint is missing.
     pub(crate) async fn history_reader(
         &self,

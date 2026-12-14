@@ -128,7 +128,12 @@ impl Database {
                 body: old_body,
                 sql: String::new(),
             };
-            if !previous.matches(&mut transaction).await? && !old.matches(&mut transaction).await? {
+            let known = previous.matches(&mut transaction).await?
+                || old.matches(&mut transaction).await?
+                || self
+                    .prior_terminal_matches(&definition, &mut transaction)
+                    .await?;
+            if !known {
                 return Err(HistoryError::Verification(
                     "unknown activation function catalog",
                 ));
@@ -193,6 +198,22 @@ impl Database {
         Ok(serde_json::json!({"mode":mode,"upstream_update_capture_upgraded":true}))
     }
 
+    async fn prior_terminal_matches(
+        &self,
+        next: &CaptureDefinition,
+        tx: &mut Transaction<'_, Any>,
+    ) -> Result<bool, HistoryError> {
+        if next.table != "terminal_projection_outbox" || next.event != "UPDATE" {
+            return Ok(false);
+        }
+        self.history_capture_definitions_with_guards(true, true, true, false)?
+            .into_iter()
+            .find(|d| d.name == next.name)
+            .ok_or(HistoryError::Mismatch)?
+            .matches(tx)
+            .await
+    }
+
     /// Replace only known terminal lifecycle UPDATE functions. This changes no
     /// projected business value, capture epoch, source trigger or pending work.
     pub async fn history_upgrade_terminal_capture(&self) -> Result<Value, HistoryError> {
@@ -226,16 +247,9 @@ impl Database {
                 .iter()
                 .find(|d| d.name == next.name)
                 .ok_or(HistoryError::Mismatch)?;
-            if !old.matches(&mut tx).await?
-                && !(table == "terminal_projection_outbox"
-                    && self
-                        .history_capture_definitions_with_guards(true, true, true, false)?
-                        .into_iter()
-                        .find(|d| d.name == next.name)
-                        .ok_or(HistoryError::Mismatch)?
-                        .matches(&mut tx)
-                        .await?)
-            {
+            let known =
+                old.matches(&mut tx).await? || self.prior_terminal_matches(next, &mut tx).await?;
+            if !known {
                 return Err(HistoryError::Verification(
                     "unknown terminal update capture function",
                 ));
