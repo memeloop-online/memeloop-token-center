@@ -746,7 +746,7 @@ impl Database {
                 statistics.as_ref(),
                 &read_model,
                 &envelope["originals"],
-                self.archive.as_ref(),
+                self.archive.as_deref(),
             )
             .await?;
             read_model["native_original"] = fidelity;

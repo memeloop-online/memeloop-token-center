@@ -1118,13 +1118,13 @@ impl Database {
     }
 
     pub fn with_archive(mut self, archive: ArchiveStore) -> Self {
-        self.archive = Some(archive);
+        self.archive = Some(archive.into());
         self
     }
 
     pub(crate) fn body_archive(&self) -> Result<&ArchiveStore, AppError> {
         self.archive
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| AppError::storage("conversation_archive_not_configured"))
     }
 
