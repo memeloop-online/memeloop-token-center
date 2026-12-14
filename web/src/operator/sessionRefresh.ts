@@ -246,7 +246,7 @@ export function sessionEventTargetsSelection(eventIdentities: ReadonlySet<string
     const event = JSON.parse(value) as SessionEventIdentity;
     if (event.key_id !== selected.key_id) return false;
     if (event.session_id === selected.session_id) return true;
-    // A confirmed projection removes the request from its former credential-
+    // A confirmed update removes the request from its former credential-
     // owned unlinked aggregate. The event exposes only the new identity, so
     // explicitly invalidate the old aggregate without touching another named
     // session on the same credential.

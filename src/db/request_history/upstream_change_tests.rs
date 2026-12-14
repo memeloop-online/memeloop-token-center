@@ -1,11 +1,11 @@
 use super::*;
 
-async fn projection_contract(database: &Database) {
+async fn egress_contract(database: &Database) {
     database.migrate().await.unwrap();
     database.history_start().await.unwrap();
     if matches!(database.backend, DatabaseBackend::PostgreSql) {
         let old = database
-            .history_capture_definitions_with_upstream_projection(false)
+            .history_capture_definitions_with_upstream_changes(false)
             .unwrap()
             .into_iter()
             .find(|d| d.name == "history_upstream_accounts_update")
@@ -67,7 +67,7 @@ async fn projection_contract(database: &Database) {
     assert_eq!(
         database.history_revision().await.unwrap(),
         before,
-        "credential and operational state do not change the historical account projection"
+        "credential and operational state do not change the historical account update"
     );
     let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_history_export")
         .fetch_one(&database.pool)
@@ -113,20 +113,20 @@ async fn projection_contract(database: &Database) {
 }
 
 #[tokio::test]
-async fn request_history_upstream_projection_ignores_operational_updates() {
+async fn request_history_upstream_changes_ignores_operational_updates() {
     let root = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
         root.path().join("upstream.db").display()
     );
     let database = Database::connect(&url).await.unwrap();
-    projection_contract(&database).await;
+    egress_contract(&database).await;
     database.close().await;
 }
 
 #[tokio::test]
 #[ignore = "existing CI supplies the real PostgreSQL service"]
-async fn request_history_real_services_acceptance_upstream_projection_upgrade_and_fanout() {
+async fn request_history_real_services_acceptance_upstream_changes_upgrade_and_fanout() {
     let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
     let admin = sqlx::PgPool::connect(&postgres).await.unwrap();
     let schema = format!("history_upstream_{}", Uuid::now_v7().simple());
@@ -138,7 +138,7 @@ async fn request_history_real_services_acceptance_upstream_projection_upgrade_an
     url.query_pairs_mut()
         .append_pair("options", &format!("-csearch_path={schema}"));
     let database = Database::connect_with_max(url.as_str(), 1).await.unwrap();
-    projection_contract(&database).await;
+    egress_contract(&database).await;
     database.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)

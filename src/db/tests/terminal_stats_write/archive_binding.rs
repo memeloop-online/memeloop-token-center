@@ -155,14 +155,14 @@ async fn completion_orders(database: &Database) {
                     let owner = Uuid::now_v7();
                     assert!(
                         database
-                            .claim_terminal_projection_tasks(owner, 32)
+                            .claim_terminal_stats_write_tasks(owner, 32)
                             .await
                             .unwrap()
                             .contains(&request_id)
                     );
                     assert!(
                         database
-                            .project_claimed_terminal_projection_task(owner, request_id)
+                            .write_claimed_terminal_stats_task(owner, request_id)
                             .await
                             .unwrap()
                     );

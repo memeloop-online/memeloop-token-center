@@ -393,7 +393,7 @@ async fn upgrade_contract(database: &Database) {
 }
 
 #[test]
-fn terminal_projection_migration_precedes_routing_snapshot_in_both_registries() {
+fn terminal_stats_write_migration_precedes_routing_snapshot_in_both_registries() {
     for migrations in [SQLITE_MIGRATIONS, POSTGRES_MIGRATIONS] {
         let tail: Vec<i64> = migrations
             .iter()

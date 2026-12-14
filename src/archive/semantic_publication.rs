@@ -13,7 +13,8 @@ pub struct SemanticPublication {
     pub format_version: u32,
     pub tenant_id: Uuid,
     pub request_id: Uuid,
-    pub projection_version: u32,
+    #[serde(rename = "projection_version")]
+    pub archive_format_version: u32,
     pub revision: u64,
     pub manifest: CasArchiveObject,
 }
@@ -59,7 +60,7 @@ impl ArchiveStore {
     ) -> Result<(SemanticArchiveAuthority, SemanticManifestV2), AppError> {
         if expected.format_version != 2
             || expected.revision == 0
-            || expected.projection_version == 0
+            || expected.archive_format_version == 0
             || leaf.len() != 64
             || !leaf
                 .bytes()
@@ -267,7 +268,7 @@ impl ArchiveStore {
             format_version: 2,
             tenant_id: manifest.tenant_id,
             request_id: manifest.request_id,
-            projection_version: manifest.projection_version,
+            archive_format_version: manifest.archive_format_version,
             revision: manifest.revision,
             manifest: object,
         };
@@ -297,9 +298,9 @@ impl ArchiveStore {
         if manifest.request_id != proof.request_id
             || manifest.tenant_id != proof.tenant_id
             || publication.request_id != proof.request_id
-            || publication.projection_version != manifest.projection_version
+            || publication.archive_format_version != manifest.archive_format_version
             || publication.revision != manifest.revision
-            || manifest.coverage.projection_state != super::SemanticProjectionState::Complete
+            || manifest.coverage.coverage_state != super::SemanticCoverageState::Complete
             || !manifest.coverage.observed_terminal
             || !manifest.coverage.gaps.is_empty()
             || manifest
@@ -354,7 +355,7 @@ pub(super) fn authority_for_leaf(
     if head.node_hash != leaf
         || manifest.request_id != publication.request_id
         || manifest.revision != publication.revision
-        || manifest.projection_version != publication.projection_version
+        || manifest.archive_format_version != publication.archive_format_version
     {
         return Err(AppError::storage("semantic_publication_identity_mismatch"));
     }
@@ -518,7 +519,7 @@ mod exact_read_tests {
             .unwrap();
         let mut manifest = SemanticManifestV2 {
             format_version: 2,
-            projection_version: 2,
+            archive_format_version: 2,
             tenant_id: tenant,
             session_id: "synthetic-import".into(),
             branch_id: "main".into(),
@@ -535,7 +536,7 @@ mod exact_read_tests {
             raw_sources: None,
             coverage: super::super::SemanticCoverage {
                 observed_terminal: true,
-                projection_state: super::super::SemanticProjectionState::Complete,
+                coverage_state: super::super::SemanticCoverageState::Complete,
                 omissions: vec![],
                 gaps: vec![],
             },
@@ -669,7 +670,7 @@ mod exact_read_tests {
             .unwrap();
         let manifest = SemanticManifestV2 {
             format_version: 2,
-            projection_version: 2,
+            archive_format_version: 2,
             tenant_id: tenant,
             session_id: "synthetic".into(),
             branch_id: "synthetic".into(),
@@ -685,7 +686,7 @@ mod exact_read_tests {
             instances_head: None,
             coverage: super::super::SemanticCoverage {
                 observed_terminal: true,
-                projection_state: super::super::SemanticProjectionState::Complete,
+                coverage_state: super::super::SemanticCoverageState::Complete,
                 omissions: vec![],
                 gaps: vec![],
             },
@@ -702,7 +703,7 @@ mod exact_read_tests {
             format_version: 2,
             tenant_id: tenant,
             request_id: request,
-            projection_version: 2,
+            archive_format_version: 2,
             revision: 1,
             manifest: reference.clone(),
         };
@@ -792,7 +793,7 @@ mod exact_read_tests {
                 ..publication.clone()
             },
             SemanticPublication {
-                projection_version: 3,
+                archive_format_version: 3,
                 ..publication.clone()
             },
         ] {

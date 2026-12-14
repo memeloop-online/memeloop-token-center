@@ -14,14 +14,14 @@ pub(super) struct SessionUsageAccumulator {
 }
 
 pub(super) fn accumulate_session_usage_row(
-    projections: &mut BTreeMap<(String, String), SessionUsageAccumulator>,
+    buckets: &mut BTreeMap<(String, String), SessionUsageAccumulator>,
     row: &AnyRow,
 ) -> Result<(), AppError> {
     let id: String = row.try_get("bucket_id")?;
     let label: String = row.try_get("bucket_label")?;
     let key_id: String = row.try_get("key_id")?;
     let key_alias: String = row.try_get("key_alias")?;
-    let session = projections.entry((id.clone(), key_id.clone())).or_default();
+    let session = buckets.entry((id.clone(), key_id.clone())).or_default();
     if session.id.is_empty() {
         session.id = id;
         session.label = label;

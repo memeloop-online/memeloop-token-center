@@ -720,11 +720,11 @@ pub struct RequestView {
     /// Current durable archive workflow state. Terminal spool transitions are
     /// also emitted on the request event stream so an open view can converge.
     pub archive_state: RequestArchiveState,
-    /// Present only on operator-scoped projections. Self-service responses do
+    /// Present only on operator-scoped writes. Self-service responses do
     /// not need to repeat or broaden credential identity metadata.
     pub credential_identity: Option<RequestCredentialIdentityView>,
     /// Bounded, persisted conversation semantics for this request. A missing
-    /// value means this request kind has no request/session projection (for
+    /// value means this request kind has no request/session write (for
     /// example a generation job); it is never synthesized from model or prompt
     /// text while serving history.
     pub session_context: Option<RequestSessionContext>,
@@ -1141,7 +1141,8 @@ pub struct RequestProvenanceView {
 pub struct SemanticArchiveView {
     /// Hash-derived revisions are decimal strings on the JSON/JavaScript wire.
     pub manifest_revision: String,
-    pub projection_version: u32,
+    #[serde(rename = "projection_version")]
+    pub archive_format_version: u32,
     pub semantic_head: crate::archive::SemanticHead,
     pub coverage: crate::archive::SemanticCoverage,
 }
@@ -1322,7 +1323,7 @@ pub struct StatsSummary {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_usage: CacheStats,
-    /// Single-currency compatibility value. `None` means the projection spans currencies.
+    /// Single-currency compatibility value. `None` means the write spans currencies.
     pub total_cost: Option<String>,
     pub costs: Vec<UsageAnalysisCost>,
 }
@@ -1366,7 +1367,7 @@ pub struct OperatorStats {
     pub errors: Vec<StatsBucket>,
 }
 
-/// A compact terminal-traffic projection for an operator-selected scope and
+/// A compact terminal-traffic write for an operator-selected scope and
 /// exact inclusive time window. It is deliberately separate from the general
 /// usage-analysis response: callers get a bounded operational view rather
 /// than every analytics dimension.
@@ -1480,7 +1481,7 @@ pub struct UsageAnalysisGenerationUnitsByBillingUnit {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct UsageAnalysisMetrics {
     /// Comparable successful text requests with retained provider-reported usage.
-    /// Absence means this projection has no trustworthy rate source.
+    /// Absence means this write has no trustworthy rate source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_rate: Option<UsageOutputRate>,
     pub requests: i64,
@@ -1566,7 +1567,7 @@ pub struct UsageAnalysisResponse {
     pub heatmap: Vec<UsageAnalysisHeatmapBucket>,
 }
 
-/// The bounded usage projection used by the operator overview.
+/// The bounded usage write used by the operator overview.
 ///
 /// Keeping this response distinct from [`UsageAnalysisResponse`] prevents overview
 /// refreshes from implicitly requesting dimensions, sessions, generation breakdowns,
@@ -1585,7 +1586,7 @@ pub struct UsageAnalysisTrendsResponse {
 
 /// Usage analytics safe to expose to one authenticated client credential.
 ///
-/// The database layer always scopes this projection to the stable `key_id`
+/// The database layer always scopes this write to the stable `key_id`
 /// established by authentication.  Deliberately omit tenant, key, session,
 /// route, and upstream dimensions so this type cannot accidentally serialize
 /// operator-only identities into the public self-service API.

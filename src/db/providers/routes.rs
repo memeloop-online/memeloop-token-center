@@ -26,7 +26,7 @@ pub struct UpdateModelRouteInput {
 
 impl Database {
     /// Name-only suggestions for historical filters. Availability, account and
-    /// route identity deliberately do not participate in this projection.
+    /// route identity deliberately do not participate in these fields.
     /// Reads the indexed configuration table, never the request history.
     pub async fn list_filter_model_names(
         &self,
@@ -77,7 +77,7 @@ impl Database {
         // susceptible to unrelated control-plane cardinality.  The scalar
         // tenant lookup preserves the tenant-created cursor index for scoped
         // reads while the final join retains the historical authorization and
-        // projection semantics.
+        // fields semantics.
         let rows = sqlx::query(
             "WITH page AS MATERIALIZED (SELECT r.id, r.tenant_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.enabled, r.created_at, r.updated_at FROM model_routes r WHERE r.archived_at IS NULL AND EXISTS (SELECT 1 FROM tenants visible_tenant WHERE visible_tenant.id = r.tenant_id) AND ($1 = '' OR r.tenant_id = (SELECT scoped_tenant.id FROM tenants scoped_tenant WHERE scoped_tenant.external_id = $1)) AND (r.created_at < $2 OR (r.created_at = $2 AND r.id < $3)) ORDER BY r.created_at DESC, r.id DESC LIMIT $4) SELECT r.id, r.tenant_id, t.external_id AS tenant_external_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.enabled, r.created_at, r.updated_at FROM page r JOIN tenants t ON t.id = r.tenant_id ORDER BY r.created_at DESC, r.id DESC",
         )

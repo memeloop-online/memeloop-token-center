@@ -3,7 +3,7 @@ use crate::db::test_support::PostgresTestDatabase;
 use crate::model::{RequestFinancialState, RequestLifecycleState, RequestUsageBasis};
 use rust_decimal::Decimal;
 
-mod conversation_projection;
+mod conversation_archive;
 mod lifecycle_events;
 mod prepared_cursor;
 mod unknown_bridge;
@@ -723,21 +723,21 @@ async fn operational_statistics_contract(fixture: Fixture, status: i64) {
         .await
         .unwrap();
     assert_eq!(ack.cost_micros, 12);
-    let awaiting_projection = fixture
+    let awaiting_stats = fixture
         .database
         .stats_filtered(fixture.key.key_id, matching.clone())
         .await
         .unwrap();
-    assert_eq!(awaiting_projection.summary.total_requests, 1);
+    assert_eq!(awaiting_stats.summary.total_requests, 1);
     assert_eq!(
-        awaiting_projection.summary.total_cost.as_deref(),
+        awaiting_stats.summary.total_cost.as_deref(),
         Some("0.000012")
     );
     let owner = Uuid::now_v7();
     assert_eq!(
         fixture
             .database
-            .claim_terminal_projection_tasks(owner, 10)
+            .claim_terminal_stats_write_tasks(owner, 10)
             .await
             .unwrap(),
         vec![fixture.claim.request_id]
@@ -745,14 +745,14 @@ async fn operational_statistics_contract(fixture: Fixture, status: i64) {
     assert!(
         fixture
             .database
-            .project_claimed_terminal_projection_task(owner, fixture.claim.request_id)
+            .write_claimed_terminal_stats_task(owner, fixture.claim.request_id)
             .await
             .unwrap()
     );
     assert!(
         !fixture
             .database
-            .project_claimed_terminal_projection_task(owner, fixture.claim.request_id)
+            .write_claimed_terminal_stats_task(owner, fixture.claim.request_id)
             .await
             .unwrap()
     );
@@ -786,23 +786,23 @@ async fn operational_statistics_contract(fixture: Fixture, status: i64) {
 }
 
 #[tokio::test]
-async fn sqlite_operational_cached_usage_is_unchanged_by_financial_fact_projection() {
+async fn sqlite_operational_cached_usage_is_unchanged_by_financial_fact_write() {
     for denominator in [Some(8), None] {
-        operational_cached_usage_projection_contract(Fixture::sqlite().await, denominator).await;
+        operational_cached_usage_section_contract(Fixture::sqlite().await, denominator).await;
     }
 }
 
 #[tokio::test]
-async fn postgres_operational_cached_usage_is_unchanged_by_financial_fact_projection() {
+async fn postgres_operational_cached_usage_is_unchanged_by_financial_fact_write() {
     for denominator in [Some(8), None] {
         let Some(fixture) = Fixture::postgres().await else {
             return;
         };
-        operational_cached_usage_projection_contract(fixture, denominator).await;
+        operational_cached_usage_section_contract(fixture, denominator).await;
     }
 }
 
-async fn operational_cached_usage_projection_contract(fixture: Fixture, denominator: Option<i64>) {
+async fn operational_cached_usage_section_contract(fixture: Fixture, denominator: Option<i64>) {
     let mut terminal = fixture.operational(200);
     terminal.error_code = None;
     terminal.terminal_cause = None;
@@ -873,7 +873,7 @@ async fn operational_cached_usage_projection_contract(fixture: Fixture, denomina
     assert_eq!(
         fixture
             .database
-            .claim_terminal_projection_tasks(owner, 10)
+            .claim_terminal_stats_write_tasks(owner, 10)
             .await
             .unwrap(),
         vec![fixture.claim.request_id]
@@ -881,7 +881,7 @@ async fn operational_cached_usage_projection_contract(fixture: Fixture, denomina
     assert!(
         fixture
             .database
-            .project_claimed_terminal_projection_task(owner, fixture.claim.request_id)
+            .write_claimed_terminal_stats_task(owner, fixture.claim.request_id)
             .await
             .unwrap()
     );

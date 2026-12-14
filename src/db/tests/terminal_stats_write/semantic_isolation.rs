@@ -2,7 +2,7 @@ use super::*;
 
 /// Drops this worker's terminal lease and claims the task again.
 ///
-/// Every projection attempt that declines or fails leaves the task unclaimable,
+/// Every stats write attempt that declines or fails leaves the task unclaimable,
 /// so a test that wants to observe a *second* attempt has to re-claim it.
 /// `lease_owner` carries the `terminal-v118` sentinel and must survive; clearing
 /// it would send the next pass down the "empty snapshot, not pinned" branch,
@@ -18,12 +18,12 @@ async fn reclaim(database: &Database, request_id: Uuid) -> Uuid {
     let owner = Uuid::now_v7();
     assert!(
         database
-            .claim_conversation_projection_tasks(owner, 32)
+            .claim_conversation_archive_tasks(owner, 32)
             .await
             .unwrap()
             .iter()
             .any(|task| task.request_id == request_id),
-        "the projection task must be claimable again"
+        "the stats_write task must be claimable again"
     );
     owner
 }
@@ -187,14 +187,14 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
     let terminal_owner = Uuid::now_v7();
     assert!(
         database
-            .claim_terminal_projection_tasks(terminal_owner, 32)
+            .claim_terminal_stats_write_tasks(terminal_owner, 32)
             .await
             .unwrap()
             .contains(&request_id)
     );
     assert!(
         database
-            .project_claimed_terminal_projection_task(terminal_owner, request_id)
+            .write_claimed_terminal_stats_task(terminal_owner, request_id)
             .await
             .unwrap()
     );
@@ -239,7 +239,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
     let stale = Uuid::now_v7();
     assert!(
         database
-            .claim_conversation_projection_tasks(stale, 32)
+            .claim_conversation_archive_tasks(stale, 32)
             .await
             .unwrap()
             .iter()
@@ -252,7 +252,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
         .unwrap();
     assert!(
         !database
-            .project_claimed_conversation_projection_task(stale, request_id)
+            .archive_claimed_conversation_task(stale, request_id)
             .await
             .unwrap()
     );
@@ -263,7 +263,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
     legacy.commit().await.unwrap();
     assert!(
         database
-            .claim_conversation_projection_tasks(stale, 32)
+            .claim_conversation_archive_tasks(stale, 32)
             .await
             .unwrap()
             .iter()
@@ -286,7 +286,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
         let owner = reclaim(&database, request_id).await;
         assert!(
             database
-                .project_claimed_conversation_projection_task(owner, request_id)
+                .archive_claimed_conversation_task(owner, request_id)
                 .await
                 .is_err(),
             "a payload whose {field} disagrees with the outbox row must not project"
@@ -303,7 +303,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
     let owner = reclaim(&database, request_id).await;
     assert!(
         database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .is_err(),
         "a payload whose recorded length disagrees with its body must not project"
@@ -335,7 +335,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
         let owner = reclaim(&database, request_id).await;
         assert!(
             unavailable
-                .project_claimed_conversation_projection_task(owner, request_id)
+                .archive_claimed_conversation_task(owner, request_id)
                 .await
                 .is_err()
         );
@@ -346,7 +346,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
     }
     if reference_v2 {
         // Mutate the persisted locator after the external read, while streamed
-        // materialization is running. The final source fence must fail without
+        // storage is running. The final source fence must fail without
         // replacing the durable sentinel; a restarted worker must reload it.
         let before: Option<String> = sqlx::query_scalar("SELECT semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id = $1")
             .bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
@@ -365,7 +365,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
         let owner = reclaim(&database, request_id).await;
         assert!(
             database
-                .project_claimed_conversation_projection_task(owner, request_id)
+                .archive_claimed_conversation_task(owner, request_id)
                 .await
                 .is_err()
         );
@@ -411,7 +411,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
     let owner = reclaim(&database, request_id).await;
     assert!(
         database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .is_err(),
         "a failed semantic ACK must surface as an error, not a silent skip"
@@ -451,7 +451,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
     let owner = Uuid::now_v7();
     assert!(
         database
-            .claim_conversation_projection_tasks(owner, 32)
+            .claim_conversation_archive_tasks(owner, 32)
             .await
             .unwrap()
             .iter()
@@ -459,7 +459,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
     );
     assert!(
         !database
-            .project_claimed_conversation_projection_task(stale, request_id)
+            .archive_claimed_conversation_task(stale, request_id)
             .await
             .unwrap()
     );
@@ -471,7 +471,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
     let before_semantic_ack = projected_event_ids(&database, request_id).await;
     assert!(
         database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -491,7 +491,7 @@ async fn recovery_contract(database_url: &str, reference_v2: bool) {
     );
     assert!(
         !database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );

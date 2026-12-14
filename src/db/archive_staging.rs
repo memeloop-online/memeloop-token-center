@@ -1148,7 +1148,7 @@ pub(super) async fn conversation_archive_committed(
     Ok(publication.is_some_and(|publication| {
         publication.format_version == 2
             && publication.revision > 0
-            && publication.projection_version > 0
+            && publication.archive_format_version > 0
             && Some(publication.tenant_id) == Uuid::parse_str(&tenant).ok()
             && Some(publication.request_id) == Uuid::parse_str(request_id).ok()
             && snapshot["semantic_coverage_ack"]["publication"]

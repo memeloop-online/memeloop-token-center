@@ -560,40 +560,40 @@ async fn snapshot_contract(database: &Database, metered: bool) {
     .await
     .unwrap();
     assert_eq!(ledger, 1);
-    if database.terminal_projection_enabled {
+    if database.terminal_stats_write_enabled {
         let receipt_cost: i64 = sqlx::query_scalar("SELECT cost_micros FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL")
             .bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
         assert_eq!(receipt_cost, 12);
         let owner = Uuid::now_v7();
         assert_eq!(
             database
-                .claim_terminal_projection_tasks(owner, 32)
+                .claim_terminal_stats_write_tasks(owner, 32)
                 .await
                 .unwrap(),
             vec![request_id]
         );
         assert!(
             database
-                .project_claimed_terminal_projection_task(owner, request_id)
+                .write_claimed_terminal_stats_task(owner, request_id)
                 .await
                 .unwrap()
         );
         assert!(
             !database
-                .project_claimed_terminal_projection_task(owner, request_id)
+                .write_claimed_terminal_stats_task(owner, request_id)
                 .await
                 .unwrap()
         );
     } else if metered {
         let owner = Uuid::now_v7();
         let tasks = database
-            .claim_metered_usage_projection_tasks(owner, 32)
+            .claim_metered_usage_write_tasks(owner, 32)
             .await
             .unwrap();
         assert_eq!(tasks.len(), 1);
         assert!(
             database
-                .project_claimed_metered_usage_projection_task(owner, original.id)
+                .apply_claimed_metered_usage_task(owner, original.id)
                 .await
                 .unwrap()
         );
@@ -666,18 +666,18 @@ async fn snapshot_contract(database: &Database, metered: bool) {
             .await
             .unwrap();
     assert_eq!(older_cost, 28);
-    if database.terminal_projection_enabled {
+    if database.terminal_stats_write_enabled {
         let owner = Uuid::now_v7();
         assert_eq!(
             database
-                .claim_terminal_projection_tasks(owner, 32)
+                .claim_terminal_stats_write_tasks(owner, 32)
                 .await
                 .unwrap(),
             vec![older_request_id]
         );
         assert!(
             database
-                .project_claimed_terminal_projection_task(owner, older_request_id)
+                .write_claimed_terminal_stats_task(owner, older_request_id)
                 .await
                 .unwrap()
         );
@@ -685,7 +685,7 @@ async fn snapshot_contract(database: &Database, metered: bool) {
         let owner = Uuid::now_v7();
         assert_eq!(
             database
-                .claim_metered_usage_projection_tasks(owner, 32)
+                .claim_metered_usage_write_tasks(owner, 32)
                 .await
                 .unwrap()
                 .len(),
@@ -693,7 +693,7 @@ async fn snapshot_contract(database: &Database, metered: bool) {
         );
         assert!(
             database
-                .project_claimed_metered_usage_projection_task(owner, older_reservation.id)
+                .apply_claimed_metered_usage_task(owner, older_reservation.id)
                 .await
                 .unwrap()
         );
@@ -728,7 +728,7 @@ async fn sqlite_same_amount_failover_replaces_price_snapshot_not_admission() {
     for deferred in [false, true] {
         for metered in [false, true] {
             snapshot_contract(
-                &database.clone().with_terminal_projection_enabled(deferred),
+                &database.clone().with_terminal_stats_write_enabled(deferred),
                 metered,
             )
             .await;
@@ -759,7 +759,7 @@ async fn postgres_same_amount_failover_replaces_price_snapshot_not_admission() {
     for deferred in [false, true] {
         for metered in [false, true] {
             snapshot_contract(
-                &database.clone().with_terminal_projection_enabled(deferred),
+                &database.clone().with_terminal_stats_write_enabled(deferred),
                 metered,
             )
             .await;

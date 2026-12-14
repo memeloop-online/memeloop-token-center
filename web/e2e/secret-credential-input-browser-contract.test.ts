@@ -36,7 +36,7 @@ test('create and rotate keep authorized values visible and editable across keybo
           const inputs = form.locator('.schema-secret-field input');
           assert.ok(await inputs.count() >= 2, `${variant}: secret strings and opaque/ref fields rendered`);
           if (variant === 'oauth' || variant === 'plugin') {
-            // Materialize the containing object so validation targets the
+            // Initialize the containing object so validation targets the
             // missing secret leaf, not the missing parent object itself.
             await inputs.nth(1).fill('synthetic-temporary');
             await form.locator('button[type=submit]').click();

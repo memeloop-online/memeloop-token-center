@@ -1,6 +1,6 @@
 use super::*;
 
-// Only the native Kimi adapter uses this projection. OpenAI's explicit strict
+// Only the native Kimi adapter uses these fields. OpenAI's explicit strict
 // contract remains unchanged. Metadata extensions cannot change identity,
 // choice sequence or token accounting; delta remains intact and billable.
 pub(super) fn parse(data: &[u8]) -> Result<CanonicalChatChunk, &'static str> {

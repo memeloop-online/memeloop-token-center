@@ -137,7 +137,7 @@ export async function runImageContract(options: { messages?: (nonce: string) => 
     if (matched.length === 1) break;
     await delay(2000);
   }
-  if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, request_id: requestId, worker_role: 'all' }); throw new Error('same request did not appear in session projection'); }
+  if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, request_id: requestId, worker_role: 'all' }); throw new Error('same request did not appear in session list'); }
   if (retired.length) {
     const identity = fixtureIdentity(requestId, issued.key_id);
     const current = object((await http.request(`/self/v1/requests/${requestId}`, 'GET', undefined, key)).raw);

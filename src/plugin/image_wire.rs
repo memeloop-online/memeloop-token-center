@@ -35,12 +35,12 @@ pub(crate) struct ImageWire {
     request_id_suffix: String,
     size_pointer: String,
     sizes: BTreeMap<String, Value>,
-    pub response: ImageProjection,
+    pub response: ImageFields,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ImageProjection {
+pub(crate) struct ImageFields {
     /// Object field names and `*` for array traversal, ending at a JSON object.
     pub path: Vec<String>,
     pub image_fields: Vec<String>,
@@ -391,7 +391,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signed_manifest_projection_stays_stable_and_detects_asset_changes() {
+    fn signed_manifest_fields_stays_stable_and_detects_asset_changes() {
         let directory = tempfile::tempdir().unwrap();
         let manifest_bytes = include_bytes!("../../tests/fixtures/projected-image-plugin.json");
         let asset_bytes = include_bytes!("../../tests/fixtures/projected-image-wire.json");

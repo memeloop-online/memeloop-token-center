@@ -22,7 +22,7 @@ The server loads attempts for the authorized native request page in one batch,
 choosing `final_response` first, then descending `observed_at`, then descending
 `attempt_id` for deterministic ties. It does not consult current proxy groups or
 perform connectivity probes. No attempt, malformed selected snapshot, generation
-history, and imported archive history yield null. Other projections of the
+history, and imported archive history yield null. Other fields of the
 shared request DTO can also return null when egress was not loaded.
 
 Self-service retains key ownership; operator lists retain their existing

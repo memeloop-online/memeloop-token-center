@@ -1,4 +1,4 @@
-//! The existing authenticated plugin feed also owns projection validation.
+//! The existing authenticated plugin feed also owns fields validation.
 use std::sync::LazyLock;
 
 use serde_json::Value;
@@ -6,15 +6,15 @@ use serde_json::Value;
 use super::{PluginCapability, PluginManifest, PluginOperatorUiPresentation, PluginRuntime};
 use crate::error::AppError;
 
-static PROJECTION_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
+static UI_DATA_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!(
         "../../schemas/plugin-ui-projection.schema.json"
     ))
-    .expect("bundled projection schema is valid JSON")
+    .expect("bundled fields schema is valid JSON")
 });
 
 impl PluginRuntime {
-    pub(crate) fn validate_ui_projection(
+    pub(crate) fn validate_ui_data(
         &self,
         plugin_id: &str,
         endpoint_id: &str,
@@ -25,11 +25,11 @@ impl PluginRuntime {
             .iter()
             .find(|plugin| plugin.manifest.id == plugin_id)
             .ok_or(AppError::NotFound)?;
-        validate_projection(&plugin.manifest, endpoint_id, data)
+        validate_feed_data(&plugin.manifest, endpoint_id, data)
     }
 }
 
-fn validate_projection(
+fn validate_feed_data(
     manifest: &PluginManifest,
     endpoint_id: &str,
     data: &Value,
@@ -40,14 +40,14 @@ fn validate_projection(
         .iter()
         .filter(|slot| {
             slot.data_endpoint.as_deref() == Some(endpoint_id)
-                && slot.presentation == Some(PluginOperatorUiPresentation::ProjectionV1)
+                && slot.presentation == Some(PluginOperatorUiPresentation::DataPanelV1)
         })
         .collect();
     if slots.is_empty() {
         return Ok(());
     }
     let invalid = || AppError::upstream("plugin_ui_projection_is_invalid");
-    crate::schema::validate_instance(&PROJECTION_SCHEMA, data).map_err(|_| invalid())?;
+    crate::schema::validate_instance(&UI_DATA_SCHEMA, data).map_err(|_| invalid())?;
     if data["plugin_id"].as_str() != Some(manifest.id.as_str())
         || !slots
             .iter()
@@ -94,28 +94,28 @@ mod tests {
     }
 
     #[test]
-    fn projection_feed_enforces_shape_identity_and_manifest_link_grants() {
+    fn data_feed_enforces_shape_identity_and_manifest_link_grants() {
         let manifest = manifest();
         let mut data = json!({"schema_version": 1, "plugin_id": "dashboard", "slot_id": "summary",
             "components": [{"kind": "link", "label": "Details", "href": "https://example.com/details"}]});
-        assert!(validate_projection(&manifest, "summary-data", &data).is_ok());
+        assert!(validate_feed_data(&manifest, "summary-data", &data).is_ok());
         for href in [
             "https://other.example/details",
             "https://user@example.com",
             "javascript:alert(1)",
         ] {
             data["components"][0]["href"] = json!(href);
-            assert!(validate_projection(&manifest, "summary-data", &data).is_err());
+            assert!(validate_feed_data(&manifest, "summary-data", &data).is_err());
         }
         data["components"] = json!([]);
         data["plugin_id"] = json!("other-plugin");
-        assert!(validate_projection(&manifest, "summary-data", &data).is_err());
+        assert!(validate_feed_data(&manifest, "summary-data", &data).is_err());
         data["plugin_id"] = json!("dashboard");
         data["slot_id"] = json!("other-slot");
-        assert!(validate_projection(&manifest, "summary-data", &data).is_err());
+        assert!(validate_feed_data(&manifest, "summary-data", &data).is_err());
         data["slot_id"] = json!("summary");
         data["components"] = json!([{"kind": "html", "text": "<script>"}]);
-        assert!(validate_projection(&manifest, "summary-data", &data).is_err());
-        assert!(validate_projection(&manifest, "legacy-data", &json!({"legacy": true})).is_ok());
+        assert!(validate_feed_data(&manifest, "summary-data", &data).is_err());
+        assert!(validate_feed_data(&manifest, "legacy-data", &json!({"legacy": true})).is_ok());
     }
 }

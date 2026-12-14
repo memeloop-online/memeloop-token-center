@@ -1,4 +1,4 @@
-//! Scheduling projection of supplier evidence, shared by every candidate query.
+//! Scheduling fields of supplier evidence, shared by every candidate query.
 //!
 //! The joined `quota`, `legacy` and `service_probe` rows must already match the
 //! account's current credential generation and transport revision. A rejection

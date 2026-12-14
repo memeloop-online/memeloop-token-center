@@ -15,7 +15,7 @@ import { FirstSoakFailureEvidence, readSoakFailureClassification } from "./bench
 const benchmarkEntry = resolve(import.meta.dirname, "./benchmark-memory.ts");
 const factoryEntry = resolve(import.meta.dirname, "../../src/http_settings/factory.rs");
 
-test("asset measurement waits for both prior CAS writers and SQL projection, and refuses absent metrics", async () => {
+test("asset measurement waits for both prior CAS writers and SQL write, and refuses absent metrics", async () => {
   const directory = mkdtempSync(resolve(tmpdir(), "mtc-archive-phase-"));
   const path = resolve(directory, "phase.db");
   const database = new DatabaseSync(path);
@@ -40,8 +40,8 @@ test("asset measurement waits for both prior CAS writers and SQL projection, and
     assert.ok(address && typeof address !== "string");
     const url = `http://127.0.0.1:${address.port}`;
     const drained = await waitForPriorArchivePhase(path, url, "synthetic-phase-token");
-    assert.ok(reads >= 3, "finished SQL projection alone cannot release a live writer");
-    assert.equal(drained.pending_projections, 0);
+    assert.ok(reads >= 3, "finished SQL write alone cannot release a live writer");
+    assert.equal(drained.pending_writes, 0);
     assert.deepEqual(Object.values(drained.gauges), [0, 0, 0, 0]);
     omitGauge = true;
     await assert.rejects(waitForPriorArchivePhase(path, url, "synthetic-phase-token"), /gauge absent: lifecycles/u);

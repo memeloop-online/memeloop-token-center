@@ -4,7 +4,7 @@ import { useI18n } from './i18n.js';
 import { SessionContextDisclosure, SessionUserText } from './SessionContextContent.js';
 import { prependContextPage, type SessionContextItem, type SessionContextLoader, type SessionContextPage, type SessionResponseSummary } from './sessionContextReader.js';
 import { SessionDialogueEntries } from './sessionReplayViews.js';
-import type { SessionDialogueTurn } from './sessionReplayProjection.js';
+import type { SessionDialogueTurn } from './sessionReplayPage.js';
 import type { LogicalSessionDetail } from './types.js';
 
 const loaderIdentities = new WeakMap<SessionContextLoader, number>();

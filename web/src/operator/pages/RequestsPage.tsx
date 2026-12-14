@@ -354,7 +354,7 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
           setRequests(current => current.map(row => {
             if (row.request_id !== request.request_id) return row;
             // Financial finality does not imply that late transport/session
-            // observations have already reached the list projection.
+            // observations have already reached the list snapshot.
             if (row.operational_terminal?.financial_state === 'applied') {
               const observed = mergeRequestObservations(next, row);
               return { ...row, egress: observed.egress, session_context: observed.session_context };

@@ -147,7 +147,7 @@ pub(in crate::api::proxy) async fn next_planned_proxy_candidate(
         let route = match request
             .state
             .db
-            .materialize_authorized_upstream_candidate_diagnostic(
+            .load_authorized_upstream_candidate_diagnostic(
                 &candidate,
                 request.state.config.key_pepper.as_bytes(),
             )
@@ -178,7 +178,7 @@ pub(in crate::api::proxy) async fn next_planned_proxy_candidate(
                     route_id = %candidate.route_id,
                     upstream_account_id = %candidate.account_id,
                     error_category = error.diagnostic_category(),
-                    stage = "candidate_materialize",
+                    stage = "candidate_load",
                     "selected authorized proxy candidate is invalid"
                 );
                 return Err(AppError::upstream_with(

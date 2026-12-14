@@ -860,7 +860,7 @@ impl ProviderCatalog {
                 "max_sse_framed_bytes": {
                     "type": "integer", "minimum": 262144, "maximum": 16842752, "default": 8454144,
                     "title": "Maximum framed bytes per network chunk",
-                    "description": "Maximum completed SSE bytes materialized from one upstream network chunk. Must be at least max_sse_event_bytes."
+                    "description": "Maximum completed SSE bytes buffered from one upstream network chunk. Must be at least max_sse_event_bytes."
                 },
                 "max_sse_terminal_hold_bytes": {
                     "type": "integer", "minimum": 262144, "maximum": 16842752, "default": 8454144,

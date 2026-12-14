@@ -45,12 +45,14 @@ pub struct FailedRequestCostBackfillReport {
     pub affected_usage_daily_dimensions: u64,
     pub affected_usage_analysis_hourly_dimensions: u64,
     pub affected_usage_analysis_daily_dimensions: u64,
-    pub affected_session_projections: u64,
+    #[serde(rename = "affected_session_projections")]
+    pub affected_session_rollups: u64,
     pub request_daily_dimensions_rebuilt: u64,
     pub usage_daily_dimensions_rebuilt: u64,
     pub usage_analysis_hourly_dimensions_rebuilt: u64,
     pub usage_analysis_daily_dimensions_rebuilt: u64,
-    pub session_projections_rebuilt: u64,
+    #[serde(rename = "session_projections_rebuilt")]
+    pub session_rollups_rebuilt: u64,
     pub has_more: bool,
     pub next_cursor: Option<FailedRequestCostBackfillCursor>,
     pub candidates: Vec<FailedRequestCostCorrectionPreview>,
@@ -204,7 +206,7 @@ impl Database {
         }
 
         let mut transaction = self.begin_write_transaction().await?;
-        lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await?;
+        lock_request_stats_rebuild_in_transaction(&mut transaction).await?;
         let candidates = select_candidates(
             &mut transaction,
             self.backend,
@@ -273,7 +275,7 @@ async fn apply_candidates<BeforeCommit: std::future::Future<Output = ()>>(
         if inserted.rows_affected() == 0 {
             if exact {
                 return Err(AppError::Conflict(
-                    "exact projection marker changed while correction was being applied".into(),
+                    "exact stats_write marker changed while correction was being applied".into(),
                 ));
             }
             continue;
@@ -367,7 +369,7 @@ async fn apply_candidates<BeforeCommit: std::future::Future<Output = ()>>(
 
     let session_keys = changed.iter().map(SessionKey::from).collect::<HashSet<_>>();
     for key in &session_keys {
-        rebuild_request_session_projection_in_transaction(
+        rebuild_request_session_rollup_in_transaction(
             &mut transaction,
             &key.tenant_id,
             &key.key_id,
@@ -375,7 +377,7 @@ async fn apply_candidates<BeforeCommit: std::future::Future<Output = ()>>(
         )
         .await?;
     }
-    report.session_projections_rebuilt = session_keys.len() as u64;
+    report.session_rollups_rebuilt = session_keys.len() as u64;
 
     transaction.commit().await?;
     Ok(report)
@@ -453,12 +455,12 @@ fn prepare_batch(
         affected_usage_daily_dimensions: usage_daily_keys.len() as u64,
         affected_usage_analysis_hourly_dimensions: hourly_keys.len() as u64,
         affected_usage_analysis_daily_dimensions: daily_keys.len() as u64,
-        affected_session_projections: session_keys.len() as u64,
+        affected_session_rollups: session_keys.len() as u64,
         request_daily_dimensions_rebuilt: 0,
         usage_daily_dimensions_rebuilt: 0,
         usage_analysis_hourly_dimensions_rebuilt: 0,
         usage_analysis_daily_dimensions_rebuilt: 0,
-        session_projections_rebuilt: 0,
+        session_rollups_rebuilt: 0,
         has_more,
         next_cursor,
         candidates: previews,
@@ -1999,7 +2001,7 @@ mod tests {
             .backfill_failed_request_costs_exact_cost_only(manifest.clone(), false)
             .await
             .unwrap();
-        assert_eq!(preview.projection_mode, "cost-only");
+        assert_eq!(preview.correction_mode, "cost-only");
         assert_eq!(preview.backfill.candidate_rows, 6);
         assert_eq!(financial_rows(fixture).await, financial_before);
         let mut drift = manifest.clone();
@@ -2100,7 +2102,7 @@ mod tests {
         assert_eq!(aggregate_costs(fixture).await, costs_before);
         let writer = if matches!(fixture.database.backend, DatabaseBackend::PostgreSql) {
             let mut transaction = fixture.database.begin_write_transaction().await.unwrap();
-            lock_request_stats_projection_writer_in_transaction(&mut transaction)
+            lock_request_stats_writer_in_transaction(&mut transaction)
                 .await
                 .unwrap();
             Some(transaction)
@@ -2278,7 +2280,7 @@ mod tests {
         .expect("backfill did not wait for the request statistics writer lock");
     }
 
-    async fn exercise_postgres_projection_serialization(
+    async fn exercise_postgres_stats_write_serialization(
         fixture: &Fixture,
         database_url: &str,
         observer: &AnyPool,
@@ -2318,7 +2320,7 @@ mod tests {
         };
         let writer_request_id = Uuid::now_v7();
         let writer =
-            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
+            crate::db::test_support::connect_verified_archive_worker(database_url, 1).await;
         let reservation = writer
             .start_proxy_request(StartProxyRequest {
                 request_id: writer_request_id,
@@ -2358,8 +2360,7 @@ mod tests {
         .await
         .unwrap();
 
-        let gate =
-            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
+        let gate = crate::db::test_support::connect_verified_archive_worker(database_url, 1).await;
         let mut gate_tx = gate.begin_write_transaction().await.unwrap();
         let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *gate_tx)
@@ -2408,7 +2409,7 @@ mod tests {
         wait_for_postgres_blocker(observer, writer_pid, gate_pid).await;
 
         let backfill =
-            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
+            crate::db::test_support::connect_verified_archive_worker(database_url, 1).await;
         let waiter_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&backfill.pool)
             .await
@@ -2461,20 +2462,18 @@ mod tests {
 
         seed_historical_case(fixture, 503, None, Some(RequestUsageBasis::ContractCeiling)).await;
         seed_historical_case(fixture, 503, None, Some(RequestUsageBasis::ContractCeiling)).await;
-        let gate =
-            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
+        let gate = crate::db::test_support::connect_verified_archive_worker(database_url, 1).await;
         let mut gate_tx = gate.begin_write_transaction().await.unwrap();
         let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *gate_tx)
             .await
             .unwrap();
-        lock_request_stats_projection_rebuild_in_transaction(&mut gate_tx)
+        lock_request_stats_rebuild_in_transaction(&mut gate_tx)
             .await
             .unwrap();
-        let first =
-            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
+        let first = crate::db::test_support::connect_verified_archive_worker(database_url, 1).await;
         let second =
-            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
+            crate::db::test_support::connect_verified_archive_worker(database_url, 1).await;
         let first_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&first.pool)
             .await
@@ -2527,41 +2526,40 @@ mod tests {
         );
 
         let stats_gate =
-            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
+            crate::db::test_support::connect_verified_archive_worker(database_url, 1).await;
         let mut stats_gate_tx = stats_gate.begin_write_transaction().await.unwrap();
         let stats_gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *stats_gate_tx)
             .await
             .unwrap();
-        lock_request_stats_projection_rebuild_in_transaction(&mut stats_gate_tx)
+        lock_request_stats_rebuild_in_transaction(&mut stats_gate_tx)
             .await
             .unwrap();
 
         let source_writer =
-            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
+            crate::db::test_support::connect_verified_archive_worker(database_url, 1).await;
         let source_writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&source_writer.pool)
             .await
             .unwrap();
         let source_writer_task = tokio::spawn(async move {
             let mut transaction = source_writer.begin_write_transaction().await?;
-            lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
-            lock_request_records_projection_source_in_transaction(&mut transaction).await?;
-            lock_generation_jobs_projection_source_in_transaction(&mut transaction).await?;
+            lock_request_stats_writer_in_transaction(&mut transaction).await?;
+            lock_request_records_stats_source_in_transaction(&mut transaction).await?;
+            lock_generation_jobs_stats_source_in_transaction(&mut transaction).await?;
             transaction.commit().await?;
             Ok::<(), AppError>(())
         });
         wait_for_postgres_blocker(observer, source_writer_pid, stats_gate_pid).await;
 
-        let prune =
-            crate::db::test_support::connect_verified_projection_worker(database_url, 1).await;
+        let prune = crate::db::test_support::connect_verified_archive_worker(database_url, 1).await;
         let prune_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&prune.pool)
             .await
             .unwrap();
         let prune_task = tokio::spawn(async move {
             let mut transaction = prune.begin_write_transaction().await?;
-            lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await?;
+            lock_request_stats_rebuild_in_transaction(&mut transaction).await?;
             sqlx::query("LOCK TABLE request_records, generation_jobs IN SHARE MODE")
                 .execute(&mut *transaction)
                 .await?;
@@ -2674,7 +2672,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_backfill_rolls_back_the_fact_and_retries_after_projection_failure() {
+    async fn sqlite_backfill_rolls_back_the_fact_and_retries_after_stats_write_failure() {
         let directory = tempfile::tempdir().unwrap();
         let database_url = format!(
             "sqlite://{}?mode=rwc",
@@ -2694,7 +2692,7 @@ mod tests {
         let immutable_before = immutable_snapshot(&fixture).await;
         let aggregates_before = aggregate_costs(&fixture).await;
         sqlx::query(
-            "CREATE TRIGGER fail_cost_backfill_projection BEFORE UPDATE ON request_daily_aggregates BEGIN SELECT RAISE(ABORT, 'injected projection failure'); END",
+            "CREATE TRIGGER fail_cost_backfill_write BEFORE UPDATE ON request_daily_aggregates BEGIN SELECT RAISE(ABORT, 'injected stats_write failure'); END",
         )
         .execute(&fixture.database.pool)
         .await
@@ -2732,7 +2730,7 @@ mod tests {
         assert_eq!(immutable_snapshot(&fixture).await, immutable_before);
         assert_eq!(aggregate_costs(&fixture).await, aggregates_before);
 
-        sqlx::query("DROP TRIGGER fail_cost_backfill_projection")
+        sqlx::query("DROP TRIGGER fail_cost_backfill_write")
             .execute(&fixture.database.pool)
             .await
             .unwrap();
@@ -2804,7 +2802,7 @@ mod tests {
         let provider_fixture = fixture(isolated.as_str(), None).await;
         exercise_provider_reported_fact_repair(&provider_fixture).await;
         let concurrency_fixture = fixture(isolated.as_str(), None).await;
-        exercise_postgres_projection_serialization(
+        exercise_postgres_stats_write_serialization(
             &concurrency_fixture,
             isolated.as_str(),
             &admin,
@@ -2812,7 +2810,7 @@ mod tests {
         )
         .await;
         let cost_only_concurrency_fixture = fixture(isolated.as_str(), None).await;
-        exercise_postgres_projection_serialization(
+        exercise_postgres_stats_write_serialization(
             &cost_only_concurrency_fixture,
             isolated.as_str(),
             &admin,

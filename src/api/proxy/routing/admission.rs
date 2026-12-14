@@ -160,7 +160,7 @@ pub(in crate::api::proxy) async fn prepare_admitted_proxy_route(
         *output_token_ceiling = next_output_token_ceiling;
         *output_token_limit = next_output_token_limit;
     }
-    let prepared = match materialize_proxy_route(state, planned).await {
+    let prepared = match load_proxy_route(state, planned).await {
         Ok(prepared) => prepared,
         Err(error) => {
             drop(checkout);

@@ -1,5 +1,5 @@
 use super::super::*;
-use super::terminal_timings::{ProjectionStage, TerminalProjectionTimings};
+use super::terminal_timings::{StatsWriteStage, TerminalStatsWriteTimings};
 
 pub(super) const TERMINAL_CLAIM_TTL_MILLIS: i64 = 300_000;
 
@@ -22,7 +22,7 @@ pub(super) fn terminal_claim_eligibility(
 // The event cursor serializes the publication attempt. A durable obligation
 // visible at this boundary takes priority over projected. A producer
 // concurrent with the publication can register later without waiting on
-// projection; the original drain still serializes its actual receipt and ACK.
+// stats write; the original drain still serializes its actual receipt and ACK.
 pub(super) async fn terminal_events_are_delivered_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
@@ -46,7 +46,7 @@ pub(super) async fn terminal_events_are_delivered_in_transaction(
     Ok(clear == 1)
 }
 
-pub(super) async fn enqueue_unknown_terminal_projection_in_transaction(
+pub(super) async fn enqueue_unknown_terminal_stats_write_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
     locked_created_at: Option<i64>,
@@ -77,7 +77,7 @@ pub(super) async fn enqueue_unknown_terminal_projection_in_transaction(
     Ok(())
 }
 
-pub(super) async fn enqueue_terminal_projection_in_transaction(
+pub(super) async fn enqueue_terminal_stats_write_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
     created_at: i64,
@@ -98,7 +98,7 @@ pub(super) async fn enqueue_terminal_projection_in_transaction(
         .await?;
     if inserted.rows_affected() != 1 {
         return Err(AppError::Conflict(
-            "terminal projection evidence is missing".into(),
+            "terminal statistics write evidence is missing".into(),
         ));
     }
     sqlx::query("UPDATE metered_usage_projection_outbox SET lease_owner = 'terminal-v118', lease_expires_at = 9223372036854775807 WHERE reservation_id IN (SELECT reservation_id FROM terminal_projection_outbox WHERE request_id = $1) AND projected_at IS NULL")
@@ -576,7 +576,7 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) async fn recover_unknown_terminal_projections(
+    pub(crate) async fn recover_unknown_terminal_stats_writes(
         &self,
         after: Option<&str>,
     ) -> Result<Option<String>, AppError> {
@@ -615,7 +615,7 @@ impl Database {
                 )
                 .await?;
             if matched == 1 {
-                enqueue_unknown_terminal_projection_in_transaction(
+                enqueue_unknown_terminal_stats_write_in_transaction(
                     &mut transaction,
                     &request_id,
                     created_at,
@@ -627,7 +627,7 @@ impl Database {
         Ok(next)
     }
 
-    pub async fn claim_terminal_projection_tasks(
+    pub async fn claim_terminal_stats_write_tasks(
         &self,
         lease_owner: Uuid,
         limit: i64,
@@ -658,7 +658,7 @@ impl Database {
                             .bytes()
                             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
                 });
-                tracing::error!(sqlstate, "terminal projection claim database failure");
+                tracing::error!(sqlstate, "terminal statistics write claim database failure");
             })?;
         transaction.commit().await?;
         rows.into_iter()
@@ -666,35 +666,35 @@ impl Database {
             .collect()
     }
 
-    pub async fn project_claimed_terminal_projection_task(
+    pub async fn write_claimed_terminal_stats_task(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<bool, AppError> {
-        self.project_claimed_terminal_projection_with_timings(lease_owner, request_id)
+        self.write_claimed_terminal_stats_with_timings(lease_owner, request_id)
             .await
             .0
     }
 
-    pub(crate) async fn project_claimed_terminal_projection_with_timings(
+    pub(crate) async fn write_claimed_terminal_stats_with_timings(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
-    ) -> (Result<bool, AppError>, TerminalProjectionTimings) {
-        self.project_terminal_with_recovery(lease_owner, request_id, None)
+    ) -> (Result<bool, AppError>, TerminalStatsWriteTimings) {
+        self.write_terminal_stats_with_recovery(lease_owner, request_id, None)
             .await
     }
 
-    pub(super) async fn project_terminal_with_recovery(
+    pub(super) async fn write_terminal_stats_with_recovery(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
         recovery: Option<super::TerminalRecoveryIdentity>,
-    ) -> (Result<bool, AppError>, TerminalProjectionTimings) {
-        let mut timings = TerminalProjectionTimings::new();
+    ) -> (Result<bool, AppError>, TerminalStatsWriteTimings) {
+        let mut timings = TerminalStatsWriteTimings::new();
         let result: Result<bool, AppError> = async {
         if !self
-            .project_terminal_account_receipt(lease_owner, request_id)
+            .apply_terminal_account_receipt(lease_owner, request_id)
             .await?
         {
             return Ok(false);
@@ -705,13 +705,13 @@ impl Database {
             + std::time::Duration::from_millis(TERMINAL_CLAIM_TTL_MILLIS as u64);
         let mut retries = 0_u64;
         loop {
-        timings.enter(ProjectionStage::TxBegin);
+        timings.enter(StatsWriteStage::TxBegin);
         let mut transaction = self.begin_write_transaction().await?;
-        timings.enter(ProjectionStage::StatsGate);
-        lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
+        timings.enter(StatsWriteStage::StatsGate);
+        lock_request_stats_writer_in_transaction(&mut transaction).await?;
         let request_id = request_id.to_string();
         let owner = lease_owner.to_string();
-        timings.enter(ProjectionStage::OutboxClaim);
+        timings.enter(StatsWriteStage::OutboxClaim);
         let now = unix_millis();
         let claimed = sqlx::query(
             "UPDATE terminal_projection_outbox SET lease_owner = lease_owner WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 RETURNING tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at",
@@ -722,11 +722,11 @@ impl Database {
         .fetch_optional(&mut *transaction)
         .await?;
         let Some(task) = claimed else {
-            timings.enter(ProjectionStage::Commit);
+            timings.enter(StatsWriteStage::Commit);
             transaction.commit().await?;
             return Ok(false);
         };
-        timings.enter(ProjectionStage::FactProjection);
+        timings.enter(StatsWriteStage::FactWrite);
         let created_at: i64 = task.try_get("created_at")?;
         let pruned = statistics_pruned_in_transaction(&mut transaction, created_at).await?;
         // Lock the existing contribution once without issuing a no-op UPDATE
@@ -749,12 +749,12 @@ impl Database {
             == Some(1);
         if existing_fact.is_some() && !replacing_unknown {
             return Err(AppError::Conflict(
-                "unacknowledged terminal projection already has a fact".into(),
+                "unacknowledged terminal statistics write already has a fact".into(),
             ));
         }
         if !pruned {
             if replacing_unknown {
-                super::metered_projection::project_metered_request_fact_in_transaction(
+                super::metered_usage_write::write_metered_request_fact_in_transaction(
                     &mut transaction,
                     &request_id,
                     true,
@@ -773,10 +773,10 @@ impl Database {
             .await?;
             if inserted.rows_affected() != 1 {
                 return Err(AppError::Conflict(
-                    "unacknowledged terminal projection already has a fact".into(),
+                    "unacknowledged terminal statistics write already has a fact".into(),
                 ));
             }
-            super::metered_projection::project_metered_request_fact_in_transaction(
+            super::metered_usage_write::write_metered_request_fact_in_transaction(
                 &mut transaction,
                 &request_id,
                 true,
@@ -784,11 +784,11 @@ impl Database {
             )
             .await?;
         }
-        timings.enter(ProjectionStage::AckUpdate);
+        timings.enter(StatsWriteStage::AckUpdate);
         let _tenant_id: String = task.try_get("tenant_id")?;
         let _key_id: String = task.try_get("key_id")?;
         // The claimed outbox row and its acknowledgement are the financial
-        // publication fence; semantic projections also use this event kind.
+        // publication fence; semantic archive also use this event kind.
         let acknowledged = sqlx::query(
             "UPDATE terminal_projection_outbox SET projected_at = $1, statistics_outcome = $2, lease_owner = NULL, lease_expires_at = NULL WHERE request_id = $3 AND projected_at IS NULL AND lease_owner = $4 AND account_projected_at IS NOT NULL",
         )
@@ -800,17 +800,17 @@ impl Database {
         .await?;
         if acknowledged.rows_affected() != 1 {
             return Err(AppError::Conflict(
-                "terminal projection owner changed".into(),
+                "terminal statistics write owner changed".into(),
             ));
         }
-        timings.enter(ProjectionStage::NativeCapture);
+        timings.enter(StatsWriteStage::NativeCapture);
         super::super::history_immutable_outbox::capture_native_in_transaction(
             &mut transaction,
             &request_id,
         )
         .await?;
         let pending_started = super::lifecycle::prepare_pending_started_in_transaction(&mut transaction, &request_id, !self.legacy163_mode()?).await?;
-        timings.enter(ProjectionStage::EventPrepare);
+        timings.enter(StatsWriteStage::EventPrepare);
         let draft_cursor = crate::db::RequestEventCursor {
             event_id: Uuid::nil().to_string(),
             event_at: task.try_get("completed_at")?,
@@ -837,8 +837,8 @@ impl Database {
                 transaction.rollback().await?;
                 if cursor_busy && let Some(identity) = recovery && tokio::time::Instant::now() < deadline {
                     retries += 1;
-                    tracing::info!(%request_id, retries, reason = "event_cursor_busy", "retrying exact terminal projection");
-                    tokio::time::sleep(crate::worker::PROJECTION_INTERVAL).await;
+                    tracing::info!(%request_id, retries, reason = "event_cursor_busy", "retrying exact terminal statistics write");
+                    tokio::time::sleep(crate::worker::WRITE_INTERVAL).await;
                     // The next transaction independently locks and compares
                     // the original owner and expiry before writing any facts.
                     if self.inspect_terminal_recovery(identity).await?.state == "busy" {
@@ -848,17 +848,17 @@ impl Database {
                 }
                 if recovery.is_some() {
                     let reason = if cursor_busy { "event_cursor_busy" } else { "terminal_events_pending" };
-                    tracing::warn!(%request_id, reason, retries, "exact terminal projection deferred");
+                    tracing::warn!(%request_id, reason, retries, "exact terminal statistics write deferred");
                 }
-                self.release_terminal_projection_lease(&request_id, &owner).await?;
+                self.release_terminal_stats_write_lease(&request_id, &owner).await?;
                 return Ok(false);
             }
         }
-        timings.enter(ProjectionStage::EventPublish);
+        timings.enter(StatsWriteStage::EventPublish);
         crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
             &mut transaction, pending_started, prepared, now, task.try_get("completed_at")?,
         ).await?;
-        timings.enter(ProjectionStage::Commit);
+        timings.enter(StatsWriteStage::Commit);
         transaction.commit().await?;
         return Ok(true);
         }
@@ -867,7 +867,7 @@ impl Database {
         (result, timings)
     }
 
-    async fn release_terminal_projection_lease(
+    async fn release_terminal_stats_write_lease(
         &self,
         request_id: &str,
         owner: &str,
@@ -880,7 +880,7 @@ impl Database {
         Ok(())
     }
 
-    async fn project_terminal_account_receipt(
+    async fn apply_terminal_account_receipt(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
@@ -907,7 +907,7 @@ impl Database {
                     "terminal account receipt does not match its settlement".into(),
                 ));
             }
-            super::super::billing::project_account_usage_in_transaction(
+            super::super::billing::apply_account_usage_in_transaction(
                 &mut transaction,
                 &account_id,
                 cost_micros,

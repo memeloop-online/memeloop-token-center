@@ -1196,7 +1196,7 @@ async fn aggregate_uses_only_provider_groups_and_exclusion_wins() {
     }
     state
         .db
-        .archive_model_route(selected.id, "aggregate-tenant", selected.updated_at)
+        .correction_model_route(selected.id, "aggregate-tenant", selected.updated_at)
         .await
         .unwrap();
     assert!(

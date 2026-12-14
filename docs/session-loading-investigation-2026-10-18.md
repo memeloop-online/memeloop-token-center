@@ -4,7 +4,7 @@ Session: `01a068f3-ed93-7522-a63c-95534355ee8f`.
 
 ## Production evidence
 
-- The session exists; its credential-scoped projection reports 30,013 requests.
+- The session exists; its credential-scoped session summary reports 30,013 requests.
 - The original first-page detail SQL was executed in a read-only transaction
   with a 12-second statement timeout. It timed out.
 - Its execution plan joins the full matching request history to
@@ -47,7 +47,7 @@ certificate credentials and context. No Windows configuration was modified.
   results have separate disclosure levels. Collapsed expensive children are
   not mounted.
 - Fluent theme tokens now override the legacy light-theme replay palette.
-- SQL-shape, final-response projection, disclosure and browser assertions were
+- SQL-shape, final-response summary, disclosure and browser assertions were
   added/updated. Automated validation has **not** run locally, in accordance
   with `web/AGENTS.md`; CI results are still required.
 
@@ -110,7 +110,7 @@ The 1,024-atom inference fingerprint is separate from the full leaf path.
 A sampled production observation from this session has a leaf and an
 object-shaped fingerprint, consistent with the compact prefix representation.
 The semantic-payload table contained five transient entries at the time of
-sampling; the code deletes successful projection payloads transactionally.
+sampling; the code deletes successful archive payloads transactionally.
 Neither this sample nor the code inspection proves that every historical
 archive is available or that no orphaned row exists.
 
@@ -119,7 +119,7 @@ The following requested work is **not complete**:
 - The new default prefix view does not yet satisfy the entire reading contract:
   the selected request's own final AI response is only in the explicit
   archive view unless it appears in a later request's retained context.
-  This needs a final-response projection;
+  This needs a final-response summary;
   selecting one observation is not proof of complete session-history coverage.
   Unlinked sessions retain the prior archive reader.
 - AI title generation: backend queue, generation and operator action now exist
@@ -161,7 +161,7 @@ added; contract assertions now cover bounded ranges, text representation and
 the title endpoint's additional execution authority. CI runs on the updated
 branch; no test-suite success or deployment is implied by compilation alone.
 
-The final-response projection has not been implemented. Do not infer that the
+The final-response summary has not been implemented. Do not infer that the
 PR or partial green checks establish completion of the reading requirements.
 
 ## Latest integration evidence
@@ -185,7 +185,7 @@ PR or partial green checks establish completion of the reading requirements.
   Anthropic, plus corresponding SSE forms. It preserves explicit final text,
   otherwise takes the last paragraph, ignores tool fields, and rejects missing
   terminal/incomplete responses. It is test-only until the background
-  projection/cache is connected; the selected-response feature remains pending.
+  response summary cache is connected; the selected-response feature remains pending.
 
 ## Final-response reading integration (2026-10-19)
 
@@ -196,7 +196,7 @@ PR or partial green checks establish completion of the reading requirements.
   then extracts final text; oversized events/archives and incomplete streams
   return an explicit unavailable state rather than a fabricated answer.
   These limits are remaining compatibility constraints, not proof that every
-  retained archive is readable through the default projection.
+  retained archive is readable through the default summary view.
 - Final text is stored once per tenant as a content-addressed semantic atom.
   Queue rows retain only its hash and bounded status metadata, no tool body
   or full response envelope. Expired completions are transactionally fenced.

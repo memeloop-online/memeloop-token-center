@@ -1,4 +1,4 @@
-//! Worker-only semantic projection. Raw captures are temporary extraction sources;
+//! Worker-only semantic archive. Raw captures are temporary extraction sources;
 //! decoded long strings spill in fixed chunks instead of being accumulated in
 //! Bytes, RawValue and Value at the same time. Markers never leave this module.
 use super::{
@@ -224,7 +224,7 @@ impl Drop for Context {
         }
         let archive = self.archive.clone();
         self.runtime.spawn(async move {
-            // Only this projection's exact UUID staging objects are temporary.
+            // Only this archive's exact UUID staging objects are temporary.
             // Tenant CAS and raw/conversation roots are never eviction targets.
             for (key, locator) in objects {
                 let result = match key {
@@ -232,7 +232,7 @@ impl Drop for Context {
                     None => archive.delete(&locator).await,
                 };
                 if result.is_err() {
-                    tracing::warn!("temporary session projection cleanup deferred");
+                    tracing::warn!("temporary session archive cleanup deferred");
                 }
             }
         });
@@ -324,7 +324,7 @@ impl Context {
                             Ok(Some((chunk, (source, digest))))
                         }
                         None if digest.finalize().to_hex().as_str() != expected => {
-                            Err(io::Error::other("temporary projection digest mismatch"))
+                            Err(io::Error::other("temporary archive digest mismatch"))
                         }
                         None => Ok(None),
                     }
@@ -682,7 +682,7 @@ impl Context {
         let key = *self
             .scratch_key
             .get_or_try_init(|| async {
-                // A failed DB acquisition returns to the existing projection
+                // A failed DB acquisition returns to the existing archive
                 // retry rather than holding the Worker indefinitely.
                 tokio::time::timeout(
                     std::time::Duration::from_millis(
@@ -691,7 +691,7 @@ impl Context {
                     scratch.begin_body_write(),
                 )
                 .await
-                .map_err(|_| AppError::storage("projection_scratch_lease_unavailable"))?
+                .map_err(|_| AppError::storage("archive_scratch_lease_unavailable"))?
                 .map(|(_, key)| key)
             })
             .await?;
@@ -736,13 +736,10 @@ impl Context {
         self.runtime.block_on(async {
             if self
                 .archive
-                .projection_source_needs_restaging(&source.object_locator)?
+                .archive_source_needs_restaging(&source.object_locator)?
                 && let Some((key, target)) = self.canonical_staging().await?
             {
-                let staged = self
-                    .archive
-                    .restage_projection_source(source, &target)
-                    .await?;
+                let staged = self.archive.restage_archive_source(source, &target).await?;
                 return self.promote_temporary(Some(key), &staged).await;
             }
             self.archive
@@ -1175,7 +1172,7 @@ impl ArchiveStore {
                     #[cfg(test)]
                     None => Ok(ScratchScope::for_test(self.clone(), key)),
                     #[cfg(not(test))]
-                    None => Err(AppError::internal("projection_scratch_database_required")),
+                    None => Err(AppError::internal("archive_scratch_database_required")),
                 }
             })
             .transpose()?;
@@ -1202,7 +1199,7 @@ impl ArchiveStore {
             Ok(prepared)
         })
         .await
-        .map_err(|_| AppError::storage("session_body_projection_task_failed"))?
+        .map_err(|_| AppError::storage("session_body_archive_task_failed"))?
     }
 }
 
@@ -1490,7 +1487,7 @@ impl Context {
         let backend_identity = self.archive.cas_backend_identity()?.map(str::to_owned);
         let mut manifest = super::SemanticManifestV2 {
             format_version: 2,
-            projection_version: 2,
+            archive_format_version: 2,
             tenant_id: self.tenant,
             session_id: hints
                 .session_id
@@ -1513,10 +1510,10 @@ impl Context {
             }),
             coverage: super::SemanticCoverage {
                 observed_terminal: response_complete && protocol_terminal && !protocol_incomplete,
-                projection_state: if coverage_complete {
-                    super::SemanticProjectionState::Complete
+                coverage_state: if coverage_complete {
+                    super::SemanticCoverageState::Complete
                 } else {
-                    super::SemanticProjectionState::Partial
+                    super::SemanticCoverageState::Partial
                 },
                 omissions: Vec::new(),
                 gaps,
@@ -1543,7 +1540,7 @@ impl Context {
         }
         tracing::debug!(request_id = %request, stage = "prefix_nodes_published",
             nodes = nodes.len(), pages = nodes.len().div_ceil(PAGE_SIZE),
-            elapsed_ms = prefix_start.elapsed().as_millis(), "conversation projection stage");
+            elapsed_ms = prefix_start.elapsed().as_millis(), "conversation archive stage");
         for start in (0..atoms.len()).step_by(PAGE_SIZE) {
             let mut instances = Vec::new();
             for ordinal in start..(start + PAGE_SIZE).min(atoms.len()) {
@@ -1932,8 +1929,8 @@ mod tests {
                 .unwrap();
             assert!(!manifest.coverage.observed_terminal);
             assert_eq!(
-                manifest.coverage.projection_state,
-                super::super::SemanticProjectionState::Partial
+                manifest.coverage.coverage_state,
+                super::super::SemanticCoverageState::Partial
             );
             assert!(
                 manifest
@@ -1947,7 +1944,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streamed_projection_has_no_former_128_mib_body_ceiling() {
+    async fn streamed_archive_has_no_former_128_mib_body_ceiling() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = Config::for_test("sqlite::memory:".into());
         config.archive_backend = ArchiveBackend::Filesystem;
@@ -1956,7 +1953,7 @@ mod tests {
         let tenant = Uuid::now_v7();
         let request = Uuid::now_v7();
         let mut writer = store
-            .start_writer("staging/projection-large/body.json")
+            .start_writer("staging/archive-large/body.json")
             .await
             .unwrap();
         writer

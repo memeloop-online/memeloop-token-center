@@ -2,7 +2,7 @@ use super::*;
 
 impl Database {
     /// Retire configuration without destroying stable historical references.
-    pub async fn archive_model_route(
+    pub async fn correction_model_route(
         &self,
         route_id: Uuid,
         tenant_external_id: &str,

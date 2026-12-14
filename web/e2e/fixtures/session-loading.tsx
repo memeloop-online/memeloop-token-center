@@ -228,7 +228,7 @@ function Fixture() {
     <button onClick={() => emit('other-key', 'fixture-session')}>Simulate other credential event</button>
     <button onClick={() => emit('fixture-key', 'other-session')}>Simulate other session event</button>
     <button onClick={() => emit('fixture-key', 'fixture-session', 'archived-fixture-request', 'archive_bound', 'pending')}>Simulate archive bound event</button>
-    <button onClick={() => emit('fixture-key', 'confirmed-session', 'projected-fixture-request', 'projected')}>Simulate confirmed projection</button>
+    <button onClick={() => emit('fixture-key', 'confirmed-session', 'projected-fixture-request', 'projected')}>Simulate confirmed update</button>
     <button onClick={() => { overflowed.current = true; emit('other-key', 'other-session', 'overflow-retained-event'); }}>Simulate session event overflow</button>
     <button onClick={() => setBackgroundPaused(true)}>Pause shared refresh</button>
     <button onClick={() => setBackgroundPaused(false)}>Resume shared refresh</button>

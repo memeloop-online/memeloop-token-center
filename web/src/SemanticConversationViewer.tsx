@@ -10,7 +10,7 @@ const NoTurnActions = () => null;
 type WriteCapability = 'sendMessage' | 'cancel' | 'deleteTurn' | 'retryTurn' | 'editMessage' | 'editing'
   | 'resolveAskQuestion' | 'updateMessage' | 'executionTargets' | 'activeExecutionTarget' | 'setExecutionTarget';
 
-/** Host projection of the single semantic reader. No raw archive loader enters
+/** Host view of the single semantic reader. No raw archive loader enters
  * this boundary. Pagination, reasoning, attachments and exports stay host-owned.
  */
 export type SemanticConversationAdapter = Omit<WebMemeLoopChatAdapter, WriteCapability>;

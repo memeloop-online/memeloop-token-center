@@ -220,7 +220,7 @@ async fn fresh_request_progresses(world: &mut TokenCenterWorld) {
         }
     })
     .await
-    .expect("fresh body projection must finish before historical GET is released");
+    .expect("fresh body write must finish before historical GET is released");
     assert_originals(world, fresh).await;
     assert_dialogue(world, fresh).await;
     stats_contain_request(world, 2, 20).await;

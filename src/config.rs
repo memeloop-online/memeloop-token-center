@@ -18,7 +18,7 @@ pub const DEFAULT_AUDIO_BODY_MAX_BYTES: u32 = 25 * 1024 * 1024;
 pub const DEFAULT_UPSTREAM_SHARED_PROBE_ATTEMPTS: u32 = 1;
 pub const MAX_UPSTREAM_SHARED_PROBE_ATTEMPTS: u32 = 4;
 pub const DEFAULT_ARCHIVE_SPOOL_COMPRESSION_ENABLED: bool = false;
-pub const DEFAULT_TERMINAL_PROJECTION_ENABLED: bool = true;
+pub const DEFAULT_TERMINAL_STATS_WRITE_ENABLED: bool = true;
 
 /// Deployment-controlled activation after compatible publishers and consumers
 /// have been verified on the same catalog. Off still drains accepted work.
@@ -42,8 +42,8 @@ impl DeferredRequestEvents {
     }
 }
 
-const fn default_terminal_projection_enabled() -> bool {
-    DEFAULT_TERMINAL_PROJECTION_ENABLED
+const fn default_terminal_stats_write_enabled() -> bool {
+    DEFAULT_TERMINAL_STATS_WRITE_ENABLED
 }
 /// Runtime rollout starts in observation mode until every gateway understands
 /// transport-scoped connection cohorts. Tests keep the historical breaker
@@ -156,7 +156,7 @@ pub enum RuntimeRole {
     Gateway,
     Control,
     Worker,
-    /// Bounded durable conversation projection without other worker lanes.
+    /// Bounded durable conversation archive without other worker lanes.
     ConversationProjector,
     #[default]
     All,
@@ -199,8 +199,11 @@ pub struct Config {
     pub projection_batch_limit: Option<std::num::NonZeroU32>,
     #[serde(default)]
     pub conversation_projection_concurrency: Option<std::num::NonZeroU32>,
-    #[serde(default = "default_terminal_projection_enabled")]
-    pub terminal_projection_enabled: bool,
+    #[serde(
+        rename = "terminal_projection_enabled",
+        default = "default_terminal_stats_write_enabled"
+    )]
+    pub terminal_stats_write_enabled: bool,
     #[serde(default)]
     pub deferred_request_events: DeferredRequestEvents,
     /// Weighted raw body/JSON/ciphertext memory admission, shared by all text routes.
@@ -304,7 +307,7 @@ impl std::fmt::Debug for Config {
             )
             .field(
                 "terminal_projection_enabled",
-                &self.terminal_projection_enabled,
+                &self.terminal_stats_write_enabled,
             )
             .field("proxy_memory_budget_bytes", &self.proxy_memory_budget_bytes)
             .field(
@@ -542,9 +545,9 @@ impl Config {
             conversation_projection_concurrency: optional_positive_u32(
                 "MTC_CONVERSATION_PROJECTION_CONCURRENCY",
             )?,
-            terminal_projection_enabled: env_bool(
+            terminal_stats_write_enabled: env_bool(
                 "MTC_TERMINAL_PROJECTION_ENABLED",
-                DEFAULT_TERMINAL_PROJECTION_ENABLED,
+                DEFAULT_TERMINAL_STATS_WRITE_ENABLED,
             ),
             deferred_request_events: DeferredRequestEvents::from_setting(&env_string(
                 "MTC_DEFERRED_REQUEST_EVENTS",
@@ -705,7 +708,7 @@ impl Config {
             database_aux_pool_max_connections: 2,
             projection_batch_limit: None,
             conversation_projection_concurrency: None,
-            terminal_projection_enabled: false,
+            terminal_stats_write_enabled: false,
             deferred_request_events: DeferredRequestEvents::Off,
             proxy_memory_budget_bytes: DEFAULT_PROXY_MEMORY_BUDGET_BYTES,
             gateway_body_read_concurrency: DEFAULT_GATEWAY_BODY_READ_CONCURRENCY,
@@ -976,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_projection_default_and_explicit_rollback_survive_configuration_loading() {
+    fn terminal_stats_write_default_and_explicit_rollback_survive_configuration_loading() {
         let mut document =
             serde_json::to_value(Config::for_test("sqlite::memory:".to_owned())).unwrap();
         document
@@ -984,7 +987,7 @@ mod tests {
             .unwrap()
             .remove("terminal_projection_enabled");
         let defaulted: Config = serde_json::from_value(document.clone()).unwrap();
-        assert!(defaulted.terminal_projection_enabled);
+        assert!(defaulted.terminal_stats_write_enabled);
         assert_eq!(
             defaulted.deferred_request_events,
             DeferredRequestEvents::Off
@@ -1006,7 +1009,7 @@ mod tests {
         document["terminal_projection_enabled"] = serde_json::json!(false);
         document["deferred_request_events"] = serde_json::json!("terminal_and_archive");
         let rollback: Config = serde_json::from_value(document).unwrap();
-        assert!(!rollback.terminal_projection_enabled);
+        assert!(!rollback.terminal_stats_write_enabled);
         assert_eq!(
             rollback.deferred_request_events,
             DeferredRequestEvents::TerminalAndArchive

@@ -17,7 +17,7 @@ use super::monitoring_snapshot::window_metrics::{DAY_MILLIS, HOUR_MILLIS, HOUR_R
 
 /// An exact inclusive traffic window for the tenant's current upstream
 /// accounts. This is deliberately account-scoped rather than a top-model
-/// projection: every current account receives one result, including accounts
+/// fields: every current account receives one result, including accounts
 /// with no terminal facts in the window.
 #[derive(Clone, Debug)]
 pub struct UpstreamAccountAvailabilityFilter {
@@ -290,7 +290,7 @@ SELECT account.upstream_account_id, metrics.currency,
 
 fn fact_metrics_sql(fact: MonitoringFact, from_parameter: &str, to_parameter: &str) -> String {
     let table = fact.table();
-    let metrics = fact.metrics_projection();
+    let metrics = fact.metrics_sql();
     format!(
         r#"SELECT f.upstream_account_id, f.status_class, f.currency,
                   {metrics}
@@ -306,7 +306,7 @@ fn fact_metrics_sql(fact: MonitoringFact, from_parameter: &str, to_parameter: &s
 }
 
 /// The second and final query is deliberately account-partitioned rather than
-/// model-partitioned. It reads only terminal fact projections and emits at
+/// model-partitioned. It reads only terminal fact fields and emits at
 /// most five rows for every current account in the tenant.
 fn terminal_outcomes_sql() -> &'static str {
     r#"WITH tenant_scope AS MATERIALIZED (

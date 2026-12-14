@@ -1,4 +1,4 @@
-//! Shared deterministic projection, executed by the prebuilt real Rust guest.
+//! Shared deterministic write, executed by the prebuilt real Rust guest.
 use memeloop_token_center::{
     db::Database,
     plugin::{PluginRuntime, routing::GroupRoutingInput},

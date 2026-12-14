@@ -5,7 +5,7 @@ import { api } from '../../api';
 import { useI18n } from '../../i18n';
 import { ModelPicker } from '../../ModelPicker';
 import type { FilterAssistantSettings } from '../../types';
-import { assistantRouteCatalog, type ModelPickerProjectionItem, type ModelPickerProjectionPage } from '../modelCatalog';
+import { assistantRouteCatalog, type ModelPickerItem, type ModelPickerPage } from '../modelCatalog';
 import { RequestConfigSettings } from '../RequestConfigSettings';
 import { RuntimeSettings } from '../RuntimeSettings';
 import { messageOf } from '../scope/operatorShared';
@@ -15,14 +15,14 @@ type BillingChoice = { key_id: string; alias: string; principal: string };
 type BillingCursor = { before_created_at: number; before_id: string };
 type BillingPage = { data: BillingChoice[]; next_cursor: BillingCursor | null };
 
-async function loadAssistantRouteCatalog(token: string, tenant: string): Promise<ModelPickerProjectionItem[]> {
-  const data: ModelPickerProjectionItem[] = [];
+async function loadAssistantRouteCatalog(token: string, tenant: string): Promise<ModelPickerItem[]> {
+  const data: ModelPickerItem[] = [];
   const seenCursors = new Set<string>();
   let cursor: string | null = null;
   do {
     const query = new URLSearchParams({ tenant_external_id: tenant, selection_kind: 'route', limit: '100' });
     if (cursor) query.set('cursor', cursor);
-    const page = await api<ModelPickerProjectionPage>(`/internal/v1/model-picker-options?${query}`, token);
+    const page = await api<ModelPickerPage>(`/internal/v1/model-picker-options?${query}`, token);
     if (page.contract_version !== 'model_picker_projection_v1' || !Array.isArray(page.data)) {
       throw new Error('Unexpected model-picker catalog contract');
     }
@@ -54,7 +54,7 @@ function AssistantSettings({ token, tenant }: { token: string; tenant: string })
   // Async completions still use the current locale without reloading drafts.
   const translate = useRef(t);
   translate.current = t;
-  const [catalogItems, setCatalogItems] = useState<ModelPickerProjectionItem[]>([]);
+  const [catalogItems, setCatalogItems] = useState<ModelPickerItem[]>([]);
   const [settings, setSettings] = useState<FilterAssistantSettings | null>();
   const [selectedRouteId, setSelectedRouteId] = useState('');
   const [billingChoices, setBillingChoices] = useState<BillingChoice[]>([]);

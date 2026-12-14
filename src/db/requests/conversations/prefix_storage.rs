@@ -263,7 +263,7 @@ async fn load_missing_paths(
         .map(|(hash, depth)| (hash.clone(), *depth))
         .collect();
     let paged = !paths.nodes.is_empty() && transaction.as_mut().backend_name() == "PostgreSQL";
-    // Only exact replay starts with a materialized chain. Unresolved roots
+    // Only exact replay starts with a stored chain. Unresolved roots
     // must then be bounded candidate fingerprints, never the full leaf.
     if paged && missing.values().any(|depth| *depth == 0) {
         return Err(invalid_path().into());
@@ -327,7 +327,7 @@ async fn load_missing_paths(
                 roots = batch.len(),
                 rows = rows.len(),
                 elapsed_ms = started.elapsed().as_millis(),
-                "conversation projection stage"
+                "conversation archive stage"
             );
         }
         #[cfg(test)]

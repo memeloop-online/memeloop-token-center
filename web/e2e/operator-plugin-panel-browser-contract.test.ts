@@ -6,7 +6,7 @@ import { hasDefaultChromium } from './support/browser-executable.js';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
 import { operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
 
-test('real Operator route authenticates projection reads and discards prior tenant data', { timeout: 60_000 }, async (context) => {
+test('real Operator route authenticates panel reads and discards prior tenant data', { timeout: 60_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
   const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
   await server.listen();
@@ -25,7 +25,7 @@ test('real Operator route authenticates projection reads and discards prior tena
         id: 'dashboard', version: '1.0.0', wit_version: '0.2.0',
         capabilities: [{ kind: 'http', allowed_origins: ['https://example.com'] }],
         contributions: {
-          operator_ui: [{ id: 'summary', slot: 'operator.sidebar.tab', category: { id: 'monitoring' }, route: 'summary-page', label: 'Projection summary', icon: 'chart', renderer: 'typed_data_v1', presentation: 'projection_v1', data_endpoint: 'summary-data' }],
+          operator_ui: [{ id: 'summary', slot: 'operator.sidebar.tab', category: { id: 'monitoring' }, route: 'summary-page', label: 'Panel summary', icon: 'chart', renderer: 'typed_data_v1', presentation: 'projection_v1', data_endpoint: 'summary-data' }],
           service_data: [{ id: 'summary-data' }],
         },
       }] });
@@ -40,7 +40,7 @@ test('real Operator route authenticates projection reads and discards prior tena
       }
       return route.fulfill({ json: [] });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-plugin-projection.html`);
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-plugin-panel.html`);
     await page.getByText('alpha-private-42', { exact: true }).waitFor();
     await page.getByText('Showing degraded plugin data.', { exact: true }).waitFor();
     assert.equal(await page.locator('.plugin-contribution-page .plugin-ui-slot').count(), 1);

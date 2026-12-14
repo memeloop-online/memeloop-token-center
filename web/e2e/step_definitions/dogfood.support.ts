@@ -155,7 +155,7 @@ export async function connectOperator(
       const url = new URL(response.url());
       return response.request().method() === 'GET'
         // The helper opens the settings route, whose tenant-scoped resource
-        // load is the bounded route projection rather than the traffic page's
+        // load is the bounded route query rather than the traffic page's
         // request list.
         && url.pathname === '/internal/v1/model-picker-options'
         && url.searchParams.get('tenant_external_id') === tenant
@@ -418,8 +418,8 @@ export function requireStrictUsageObservation(world: DogfoodWorld) {
 }
 
 export interface StrictUsageExpectation {
-  /** Primary projection of the visible tab; never the output_rate sample. */
-  projection: string;
+  /** Primary section of the visible tab; never the output_rate sample. */
+  section: string;
   parameter?: string;
   value?: string;
 }
@@ -430,26 +430,26 @@ export async function nextStrictUsageUrl(observation: StrictUsageObservation, pr
     () => {
       const candidate = observation.requestUrls.slice(previousCount).find((raw) => {
         const url = new URL(raw);
-        if (url.searchParams.get('projection') !== expectation.projection) return false;
+        if (url.searchParams.get('projection') !== expectation.section) return false;
         return expectation.parameter === undefined || url.searchParams.get(expectation.parameter) === expectation.value;
       });
       assert.ok(candidate, `recorded after #${previousCount}: ${JSON.stringify(observation.requestUrls.slice(previousCount))}`);
       matched = candidate;
     },
     10_000,
-    `strict usage fixture did not receive the projection=${expectation.projection} request`,
+    `strict usage fixture did not receive the projection=${expectation.section} request`,
   );
   return new URL(matched);
 }
 
-/** Primary projection refetched by the currently visible usage tab. */
-async function currentUsagePrimaryProjection(page: Page): Promise<string> {
+/** Primary section refetched by the currently visible usage tab. */
+async function currentUsagePrimarySection(page: Page): Promise<string> {
   const tabId = await page.locator('.usage-tabs [role="tab"][aria-selected="true"]').getAttribute('id');
   const tab = (tabId ?? 'usage-tab-overview').replace('usage-tab-', '');
   if (tab === 'trend') return 'trends';
   if (tab === 'dimensions') {
     // The picker mirrors the `dimensions` order in UsageAnalysis; only the
-    // sessions dimension reads its own projection.
+    // sessions dimension reads its own section.
     const pressed = page.locator('.usage-dimension-picker [aria-pressed="true"]');
     const index = await pressed.evaluate((element) => Array.prototype.indexOf.call(element.parentElement?.children ?? [], element));
     return index === 2 ? 'sessions' : 'dimensions';
@@ -465,10 +465,10 @@ export async function clearStrictUsageFilters(world: DogfoodWorld, expectedTotal
   // while a filter is active; the dialog itself no longer offers it.
   const clear = builder.getByRole('button', { name: '清除', exact: true });
   await assertVisible(clear);
-  const projection = await currentUsagePrimaryProjection(page);
+  const section = await currentUsagePrimarySection(page);
   const previousCount = observation.requestUrls.length;
   await clear.click();
-  const requestUrl = await nextStrictUsageUrl(observation, previousCount, { projection });
+  const requestUrl = await nextStrictUsageUrl(observation, previousCount, { section });
   assert.equal(requestUrl.searchParams.has('status'), false);
   assert.equal(requestUrl.searchParams.has('upstream_account_id'), false);
   assert.equal(requestUrl.searchParams.has('model'), false);

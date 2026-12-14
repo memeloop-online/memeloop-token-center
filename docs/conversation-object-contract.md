@@ -1,6 +1,6 @@
 # Conversation object contract v1
 
-New conversation data uses the canonical session projection. The historical
+New conversation data uses the canonical session archive. The historical
 v1 prefix format below remains readable for sessions without a canonical leaf.
 The application no longer appends legacy prefix events or publishes legacy
 request roots.
@@ -49,13 +49,13 @@ head event and checks the prefix count at every step.
 The legacy event’s `document` field contains its original JSON,
 including provider IDs, tool call IDs, arguments, opaque reasoning and unknown
 fields. Serialization preserves even whitespace, number spelling and fields
-that the old normalized UI projection strips. Origin, role, kind, event ID,
+that the old normalized UI view strips. Origin, role, kind, event ID,
 request ID, branch ID and agent relationships are carried separately.
 Do not create these records from an already lossy `SemanticAtom` or
 `TrainingUtterance` and label them lossless. Historical atoms are preserved as
 historical source material; missing original information must remain a gap.
 
-Projection must preserve request/response envelope fields as events as well as
+The archive must preserve request/response envelope fields as events as well as
 messages, tool calls/results and ordered stream events. SSE raw captures retain
 the exact byte stream and use `format: sse`, not `json`. Completion events do
 not replace earlier deltas; an empty final `output` is not proof of no tools.
@@ -112,7 +112,7 @@ overwrite verified CAS content. The product APIs deliberately never delete
 source evidence.
 
 Inventory request/response objects, semantic payloads, atom bodies, prefix
-nodes, projection snapshots, encrypted spool chunks (decode once using the
+nodes, archive snapshots, encrypted spool chunks (decode once using the
 existing approved source adapter), media and import/quarantine sources.
 Do not omit unresolved requests or silently turn historical gaps into empty
 dialogue. Store explicit source-key-to-target mapping in the migration receipt
@@ -122,7 +122,7 @@ After the baseline, close the incremental watermark with a source-writer
 fence and drain. Verify every retained root, exact source/target logical
 counts, object hashes/sizes and real multi-branch agent/tool/media replay.
 Only then publish new roots and switch all readers/writers together.
-New writes use the canonical projection. The legacy read fallback covers
+New writes use the canonical archive. The legacy read fallback covers
 existing v1 roots for sessions without a canonical leaf.
 
 Retirement includes old blobs, duplicate ciphertext spools, snapshot readers,
@@ -146,7 +146,7 @@ manifest. Deduplication can make the same object both raw cache and sole
 training evidence. FIFO orders only already eligible, expired, unreferenced
 objects. Concurrent root publication needs an epoch/lease fence and a final
 reference check before delete; stale reference counts are not proof.
-Incomplete projection, failed verification or unknown ownership blocks GC.
+Incomplete archive, failed verification or unknown ownership blocks GC.
 Never enable a bucket-wide TTL that bypasses these rules.
 
 ## Validation

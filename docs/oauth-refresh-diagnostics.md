@@ -2,13 +2,13 @@
 
 Control-plane builds with migration 120 add optional `oauth_refresh` metadata
 to `GET /internal/v1/upstreams`. The existing `providers:read` permission,
-tenant selection and pagination apply unchanged. The additional projection
+tenant selection and pagination apply unchanged. The additional diagnostic summary
 uses one bounded query for the selected page; it reads credential expiry,
 revocation, refresh timestamps and the presence of a saved result, not token
 contents. If the diagnostic query fails or times out, accounts remain readable
 and the optional field is omitted.
 
-The projection provides:
+The diagnostic summary provides:
 
 - `credential_generation` and `access_state`: `valid`, `expired`, `revoked`
   or `unknown`. A future access expiry does not establish overall health.

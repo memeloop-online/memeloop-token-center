@@ -35,11 +35,11 @@ pub(super) async fn wait(location: &str) {
 }
 
 // Inject an unknown ACK after a real provider CompleteMultipart succeeds.
-// Restrict it to an exact projection request and the active typed object.
+// Restrict it to an exact archive request and the active typed object.
 static LOST_COMPLETES: LazyLock<Mutex<HashMap<uuid::Uuid, oneshot::Sender<String>>>> =
     LazyLock::new(Default::default);
 
-pub(super) fn lose_next_projection_complete(request: uuid::Uuid) -> oneshot::Receiver<String> {
+pub(super) fn lose_next_archive_complete(request: uuid::Uuid) -> oneshot::Receiver<String> {
     let (send, receive) = oneshot::channel();
     assert!(
         LOST_COMPLETES
@@ -51,7 +51,7 @@ pub(super) fn lose_next_projection_complete(request: uuid::Uuid) -> oneshot::Rec
     receive
 }
 
-pub(super) fn projection_complete_ack_lost(locator: &str) -> bool {
+pub(super) fn archive_complete_ack_lost(locator: &str) -> bool {
     let Ok(Some((_, physical))) = super::routing::split_staging(locator) else {
         return false;
     };

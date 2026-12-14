@@ -7773,7 +7773,7 @@ async fn wait_for_settled_request_stats(world: &TokenCenterWorld, expected: usiz
             .bind(world.stable_key_id.expect("settled key id").to_string())
             .fetch_one(&inspection)
             .await
-            .expect("pending account and statistics projections");
+            .expect("pending account and statistics buckets");
             if completed && pending == 0 {
                 break;
             }
@@ -8220,7 +8220,7 @@ async fn report_full_context_timeout(world: &TokenCenterWorld) {
         Some(key_id) if request_ids.len() == expected && !duplicate_slot => key_id,
         _ => {
             eprintln!(
-                "projection_timeout_diagnostics {}",
+                "archive_timeout_diagnostics {}",
                 json!({
                     "scope_missing":true,
                     "expected_slots":expected,"available_slots":request_ids.len(),
@@ -8231,9 +8231,9 @@ async fn report_full_context_timeout(world: &TokenCenterWorld) {
         }
     };
     let sampled_at = memeloop_token_center::db::unix_millis();
-    let state = world.state.as_ref().expect("projection diagnostic state");
+    let state = world.state.as_ref().expect("write diagnostic state");
     // One bounded read after failure, scoped to this scenario's response IDs.
-    // Only slot numbers and projection progress leave this temporary diagnostic.
+    // Only slot numbers and write progress leave this temporary diagnostic.
     let diagnostic = tokio::time::timeout(Duration::from_secs(3), async {
         let inspection = AnyPool::connect(&state.config.database_url).await?;
         let rows = sqlx::query(
@@ -8251,8 +8251,8 @@ async fn report_full_context_timeout(world: &TokenCenterWorld) {
              CAST(CASE WHEN o.projected_at IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS conversation_committed,
              CAST(CASE WHEN t.projected_at IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS terminal_committed,
              CAST(CASE WHEN t.account_projected_at IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS account_committed,
-             CAST(CASE WHEN t.lease_owner IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS terminal_projection_held,
-             t.lease_expires_at-$4 AS terminal_projection_expiry_delta_ms
+             CAST(CASE WHEN t.lease_owner IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS terminal_stats_write_held,
+             t.lease_expires_at-$4 AS terminal_stats_write_expiry_delta_ms
              FROM request_records r
              LEFT JOIN conversation_projection_outbox o ON o.request_id=r.id AND o.tenant_id=r.tenant_id AND o.key_id=r.key_id
              LEFT JOIN terminal_projection_outbox t ON t.request_id=r.id AND t.tenant_id=r.tenant_id AND t.key_id=r.key_id AND t.reservation_id=r.reservation_id
@@ -8268,13 +8268,13 @@ async fn report_full_context_timeout(world: &TokenCenterWorld) {
         rows?.iter().map(|row| -> Result<Value, sqlx::Error> {
             let mut value = json!({"slot": row.try_get::<i64,_>("slot")?});
             for field in ["attempts","primary_expiry_delta_ms","terminal_expiry_delta_ms",
-                "terminal_projection_expiry_delta_ms"] {
+                "terminal_stats_write_expiry_delta_ms"] {
                 value[field] = json!(row.try_get::<Option<i64>,_>(field)?);
             }
             for field in ["statistics_outcome", "request_archive_state", "response_archive_state"] {
                 value[field] = json!(row.try_get::<Option<String>,_>(field)?);
             }
-            for field in ["request_source_present", "response_source_present", "snapshot_present", "payload_present", "primary_held","terminal_held","terminal_projection_held",
+            for field in ["request_source_present", "response_source_present", "snapshot_present", "payload_present", "primary_held","terminal_held","terminal_stats_write_held",
                 "conversation_committed","terminal_committed","account_committed"] {
                 value[field] = json!(row.try_get::<i64,_>(field)? != 0);
             }
@@ -8287,7 +8287,7 @@ async fn report_full_context_timeout(world: &TokenCenterWorld) {
         Err(_) => json!({"diagnostic_deadline_exceeded": true}),
     };
     eprintln!(
-        "projection_timeout_diagnostics {}",
+        "archive_timeout_diagnostics {}",
         json!({
             "sampled_at": sampled_at,"sample_after_timeout": true,"scope": "full_context",
             "worker_finished": world.worker_task.as_ref().map(JoinHandle::is_finished),
@@ -8300,7 +8300,7 @@ async fn wait_for_projected_conversation_requests(world: &TokenCenterWorld, expe
     let state = world.state.as_ref().expect("conversation state");
     let inspection = AnyPool::connect(&state.config.database_url)
         .await
-        .expect("connect conversation projection inspection pool");
+        .expect("connect conversation archive inspection pool");
     let key_id = world
         .stable_key_id
         .expect("conversation key id")
@@ -8329,7 +8329,7 @@ async fn wait_for_projected_conversation_requests(world: &TokenCenterWorld, expe
             .bind(&key_id)
             .fetch_all(&inspection)
             .await
-            .expect("conversation projection readiness");
+            .expect("conversation archive readiness");
             snapshot = rows.iter().map(|row| json!({
                 "request_id": row.get::<String, _>("request_id"),
                 "projected_at": row.get::<Option<i64>, _>("projected_at"),
@@ -8407,14 +8407,14 @@ async fn wait_for_projected_conversation_requests(world: &TokenCenterWorld, expe
                     })
                 }).collect();
                 eprintln!(
-                    "projection_timeout_diagnostics {}",
+                    "archive_timeout_diagnostics {}",
                     json!({
                         "sampled_at": sampled_at, "sample_after_timeout": true,
                         "last_readiness_snapshot": snapshot, "rows": rows
                     })
                 );
             }
-            Err(error) => eprintln!("projection_timeout_diagnostics query_failed: {error}"),
+            Err(error) => eprintln!("archive_timeout_diagnostics query_failed: {error}"),
         }
     }
     if result.is_err() {
@@ -8423,7 +8423,7 @@ async fn wait_for_projected_conversation_requests(world: &TokenCenterWorld, expe
     inspection.close().await;
     assert!(
         result.is_ok(),
-        "expected {expected} committed conversation projections for key {key_id} before timeout, observed {snapshot:?}"
+        "expected {expected} committed conversation archive for key {key_id} before timeout, observed {snapshot:?}"
     );
 }
 
@@ -8446,7 +8446,7 @@ async fn responses_requests_have_direct_parent_edge(world: &mut TokenCenterWorld
 
 #[then("the failed Responses id does not form a continuation edge")]
 async fn failed_responses_id_is_not_a_parent(world: &mut TokenCenterWorld) {
-    // EOF precedes asynchronous terminal/projection work. Wait for both
+    // EOF precedes asynchronous terminal/write work. Wait for both
     // requests to be represented, not for the desired number of clusters:
     // an incorrect merged cluster must still fail the lineage assertion.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -8472,7 +8472,7 @@ async fn failed_responses_id_is_not_a_parent(world: &mut TokenCenterWorld) {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "both terminal requests must reach the conversation projection: {snapshot}"
+            "both terminal requests must reach the conversation archive: {snapshot}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
@@ -8562,7 +8562,7 @@ async fn invalid_stream_is_unobserved_failure(world: &mut TokenCenterWorld) {
         requests
     })
     .await
-    .expect("invalid stream terminal and conversation projection before original deadline");
+    .expect("invalid stream terminal and conversation archive before original deadline");
     assert_eq!(requests.as_array().map(Vec::len), Some(1), "{requests}");
     assert_eq!(requests[0]["status_code"], 502, "{requests}");
     assert_eq!(
@@ -9377,7 +9377,7 @@ async fn main() {
             .with_writer(std::io::stderr)
             .json()
             .try_init()
-            .expect("install projection diagnostics subscriber");
+            .expect("install write diagnostics subscriber");
     }
     assert_lifecycle_contract().await;
     let postgres_enabled = std::env::var_os("MTC_TEST_POSTGRES_URL").is_some();

@@ -1,4 +1,4 @@
-//! Final-answer extraction for background archive projection. Deserialize only
+//! Final-answer extraction for background archive extraction. Deserialize only
 //! textual protocol fields: tool arguments, results and media are ignored.
 use serde::Deserialize;
 use std::io::{BufRead, Read};

@@ -1,4 +1,4 @@
-//! SQL-only capture at the terminal projection commit boundary.
+//! SQL-only capture at the terminal statistics write commit boundary.
 //! No ClickHouse or object-store operation belongs in this transaction.
 use super::*;
 use sqlx::{Column, ValueRef};
@@ -465,7 +465,7 @@ pub(super) async fn capture_native_in_transaction(
     request_id: &str,
 ) -> Result<(), AppError> {
     // An off/shadow deployment keeps the existing capture contract. The durable
-    // revision already allocated by its triggers also fences this projection.
+    // revision already allocated by its triggers also fences these fields.
     let identity = sqlx::query("SELECT revision, tenant_id, key_id, created_at FROM request_history_export WHERE source='native' AND request_id=$1 AND EXISTS (SELECT 1 FROM request_history_state WHERE id=1 AND mode <> 'off')")
         .bind(request_id).fetch_optional(&mut **transaction).await?;
     let Some(identity) = identity else {
@@ -486,7 +486,7 @@ pub(super) async fn capture_generation_in_transaction(
     request_id: &str,
 ) -> Result<(), AppError> {
     // An off/shadow deployment keeps the existing capture contract. The durable
-    // revision already allocated by its triggers also fences this projection.
+    // revision already allocated by its triggers also fences these fields.
     let identity = sqlx::query("SELECT revision, tenant_id, key_id, created_at FROM request_history_export WHERE source='generation' AND request_id=$1 AND EXISTS (SELECT 1 FROM request_history_state WHERE id=1 AND mode <> 'off')")
         .bind(request_id).fetch_optional(&mut **transaction).await?;
     let Some(identity) = identity else {
@@ -507,7 +507,7 @@ pub(super) async fn capture_archive_in_transaction(
     request_id: &str,
 ) -> Result<(), AppError> {
     // An off/shadow deployment keeps the existing capture contract. The durable
-    // revision already allocated by its triggers also fences this projection.
+    // revision already allocated by its triggers also fences these fields.
     let identity = sqlx::query("SELECT revision, tenant_id, key_id, created_at FROM request_history_export WHERE source='archive' AND request_id=$1 AND EXISTS (SELECT 1 FROM request_history_state WHERE id=1 AND mode <> 'off')")
         .bind(request_id).fetch_optional(&mut **transaction).await?;
     let Some(identity) = identity else {
@@ -658,9 +658,9 @@ impl Database {
         Ok(originals)
     }
 
-    /// Materialize stable archive metadata after SQL snapshot capture. This
+    /// Build stable archive metadata after SQL snapshot capture. This
     /// shared path keeps baseline and ordinary delivery byte/hash compatible.
-    pub(crate) async fn history_materialize_envelope_with_batch(
+    pub(crate) async fn history_build_envelope_with_batch(
         &self,
         envelope: &Value,
         identity: crate::request_history::HistoryIdentity,
@@ -923,7 +923,7 @@ impl Database {
         use crate::request_history::{HistoryError, HistoryIdentity, HistorySnapshot};
         use futures_util::{StreamExt, stream};
 
-        // Materialize only the indexed page before probing the legacy journal.
+        // Select only the indexed page before probing the legacy journal.
         // The join preserves the original legacy lookup identity and avoids one
         // connection checkout / SQL round trip per unfrozen delivery.
         let rows = sqlx::query("WITH page AS MATERIALIZED (SELECT revision,source,request_id,tenant_id,key_id,created_at,CASE WHEN delivery_snapshot IS NULL THEN snapshot END AS snapshot,delivery_snapshot FROM request_history_immutable_outbox WHERE revision <= COALESCE($2,9223372036854775807) AND ($3 IS NULL OR (revision=$3 AND source=$8 AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7)) ORDER BY revision LIMIT $1) SELECT p.*,e.snapshot AS legacy_snapshot FROM page p LEFT JOIN request_history_export e ON p.delivery_snapshot IS NULL AND e.revision=p.revision AND e.source=p.source AND e.request_id=p.request_id ORDER BY p.revision")
@@ -950,7 +950,7 @@ impl Database {
                     if let Some(legacy) = row.try_get::<Option<String>, _>("legacy_snapshot")? {
                         serde_json::from_str::<HistorySnapshot>(&legacy)?
                     } else {
-                        self.history_materialize_envelope_with_batch(
+                        self.history_build_envelope_with_batch(
                             &envelope,
                             identity.clone(),
                             revision,
@@ -1205,7 +1205,7 @@ mod tests {
                     .unwrap();
             assert_eq!(
                 frozen, 0,
-                "held exact claim cannot materialize target or neighbours"
+                "held exact claim cannot store target or neighbours"
             );
             let changed: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM request_history_export WHERE snapshot IS NOT NULL",

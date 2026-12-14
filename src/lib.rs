@@ -315,7 +315,7 @@ impl AppState {
                     .await
             }
             .map_err(|error| InitializationError::Database(error.into()))?
-            .with_terminal_projection_enabled(config.terminal_projection_enabled);
+            .with_terminal_stats_write_enabled(config.terminal_stats_write_enabled);
             let roles = match runtime_role {
                 Some(config::RuntimeRole::Gateway) => vec![db::capability::CapabilityRole::Gateway],
                 Some(config::RuntimeRole::Control) => vec![db::capability::CapabilityRole::Control],

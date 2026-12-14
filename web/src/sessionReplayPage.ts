@@ -2,11 +2,11 @@ import type { RequestDetail } from './types.js';
 
 /** P1: A bounded, display-neutral reconstruction of archived conversation turns. */
 
-export const SESSION_REPLAY_PROJECTION_PRIORITY = 'P1';
+export const SESSION_REPLAY_PAGE_PRIORITY = 'P1';
 export const SESSION_REPLAY_MAX_REQUESTS = 100;
 export const SESSION_REPLAY_MAX_ITEMS = 300;
 type CallEvidence = { requestId: string; count: number };
-type ProjectionLimit = { truncated: boolean; itemOffset: number; seen: number; unknownKeys: Set<string>; calls: Map<string, CallEvidence>; results: Map<string, CallEvidence> };
+type ReplayPageLimit = { truncated: boolean; itemOffset: number; seen: number; unknownKeys: Set<string>; calls: Map<string, CallEvidence>; results: Map<string, CallEvidence> };
 
 export type ReplayBody = 'request' | 'response';
 export type ReplayUnknownReason =
@@ -65,10 +65,10 @@ export interface ReplayUnknown {
 
 export type SessionReplayItem = ReplayMessage | ReplayToolCall | ReplayToolResult | ReplayUnknown;
 
-export interface SessionReplayProjection {
+export interface SessionReplayPage {
   sessionId: string;
   items: SessionReplayItem[];
-  /** True when this projection intentionally omitted retained data at a safe UI bound. */
+  /** True when this page intentionally omitted retained data at a safe UI bound. */
   truncated: boolean;
   totalItems: number;
   nextItemOffset: number | null;
@@ -127,7 +127,7 @@ function textFromContent(value: unknown): { text: string | null; unknown: Replay
   return { text, unknown: null, truncated };
 }
 
-function push(items: SessionReplayItem[], item: SessionReplayItem, limit: ProjectionLimit): boolean {
+function push(items: SessionReplayItem[], item: SessionReplayItem, limit: ReplayPageLimit): boolean {
   if ((item.kind === 'tool_call' || item.kind === 'tool_result') && item.callId) {
     const evidence = item.kind === 'tool_call' ? limit.calls : limit.results;
     const previous = evidence.get(item.callId);
@@ -139,7 +139,7 @@ function push(items: SessionReplayItem[], item: SessionReplayItem, limit: Projec
   return true;
 }
 
-function unknown(items: SessionReplayItem[], requestId: string, body: ReplayBody, reason: ReplayUnknownReason, limit: ProjectionLimit) {
+function unknown(items: SessionReplayItem[], requestId: string, body: ReplayBody, reason: ReplayUnknownReason, limit: ReplayPageLimit) {
   // A body may contain hundreds of opaque reasoning/compaction records. One
   // honest gap per reason is enough; repeated warnings must not crowd out text.
   const key = JSON.stringify([requestId, body, reason]);
@@ -148,7 +148,7 @@ function unknown(items: SessionReplayItem[], requestId: string, body: ReplayBody
   push(items, { kind: 'unknown', requestId, body, reason }, limit);
 }
 
-function message(items: SessionReplayItem[], requestId: string, body: ReplayBody, role: ReplayMessage['role'], content: unknown, limit: ProjectionLimit, phase?: string) {
+function message(items: SessionReplayItem[], requestId: string, body: ReplayBody, role: ReplayMessage['role'], content: unknown, limit: ReplayPageLimit, phase?: string) {
   const extracted = textFromContent(content);
   if (extracted.truncated) limit.truncated = true;
   push(items, {
@@ -157,7 +157,7 @@ function message(items: SessionReplayItem[], requestId: string, body: ReplayBody
   }, limit);
 }
 
-function toolCall(items: SessionReplayItem[], requestId: string, body: ReplayBody, value: unknown, limit: ProjectionLimit) {
+function toolCall(items: SessionReplayItem[], requestId: string, body: ReplayBody, value: unknown, limit: ReplayPageLimit) {
   const record = object(value);
   if (!record || redacted(record)) {
     unknown(items, requestId, body, redacted(record) ? 'redacted' : 'unsupported_body', limit);
@@ -181,7 +181,7 @@ function toolCall(items: SessionReplayItem[], requestId: string, body: ReplayBod
   }, limit);
 }
 
-function toolResult(items: SessionReplayItem[], requestId: string, body: ReplayBody, value: unknown, limit: ProjectionLimit) {
+function toolResult(items: SessionReplayItem[], requestId: string, body: ReplayBody, value: unknown, limit: ReplayPageLimit) {
   const record = object(value);
   if (!record || redacted(record)) {
     unknown(items, requestId, body, redacted(record) ? 'redacted' : 'unsupported_body', limit);
@@ -203,7 +203,7 @@ function toolResult(items: SessionReplayItem[], requestId: string, body: ReplayB
   }, limit);
 }
 
-function chatMessage(items: SessionReplayItem[], requestId: string, body: ReplayBody, value: unknown, limit: ProjectionLimit) {
+function chatMessage(items: SessionReplayItem[], requestId: string, body: ReplayBody, value: unknown, limit: ReplayPageLimit) {
   const record = object(value);
   if (!record || redacted(record)) {
     unknown(items, requestId, body, redacted(record) ? 'redacted' : 'unsupported_body', limit);
@@ -224,7 +224,7 @@ function chatMessage(items: SessionReplayItem[], requestId: string, body: Replay
   }
 }
 
-function responsesItem(items: SessionReplayItem[], requestId: string, body: ReplayBody, value: unknown, limit: ProjectionLimit) {
+function responsesItem(items: SessionReplayItem[], requestId: string, body: ReplayBody, value: unknown, limit: ReplayPageLimit) {
   const record = object(value);
   if (!record || redacted(record)) {
     unknown(items, requestId, body, redacted(record) ? 'redacted' : 'unsupported_body', limit);
@@ -261,7 +261,7 @@ export function finalReplayResponse(items: readonly SessionReplayItem[]): Replay
   return { ...last, text: last.text.trimEnd().split(/\n[ \t]*\n/).at(-1) ?? last.text };
 }
 
-function responsesRequest(items: SessionReplayItem[], requestId: string, body: ReplayBody, input: unknown, limit: ProjectionLimit) {
+function responsesRequest(items: SessionReplayItem[], requestId: string, body: ReplayBody, input: unknown, limit: ReplayPageLimit) {
   if (typeof input === 'string') { message(items, requestId, body, 'user', input, limit); return; }
   const entries = array(input);
   if (!entries) { unknown(items, requestId, body, 'unsupported_body', limit); return; }
@@ -271,13 +271,13 @@ function responsesRequest(items: SessionReplayItem[], requestId: string, body: R
   }
 }
 
-function responsesResponse(items: SessionReplayItem[], requestId: string, body: ReplayBody, output: unknown, limit: ProjectionLimit) {
+function responsesResponse(items: SessionReplayItem[], requestId: string, body: ReplayBody, output: unknown, limit: ReplayPageLimit) {
   const entries = array(output);
   if (!entries) { unknown(items, requestId, body, 'unsupported_body', limit); return; }
   for (const entry of entries) responsesItem(items, requestId, body, entry, limit);
 }
 
-function projectRequestBody(items: SessionReplayItem[], detail: RequestDetail, limit: ProjectionLimit) {
+function appendRequestItems(items: SessionReplayItem[], detail: RequestDetail, limit: ReplayPageLimit) {
   const body = detail.request_body;
   if (body === null || body === undefined) {
     unknown(items, detail.request_id, 'request', 'archive_unavailable', limit);
@@ -322,7 +322,7 @@ function archivedSseResponse(value: unknown): JsonObject | undefined {
   return terminal;
 }
 
-function projectResponseBody(items: SessionReplayItem[], detail: RequestDetail, limit: ProjectionLimit) {
+function appendResponseItems(items: SessionReplayItem[], detail: RequestDetail, limit: ReplayPageLimit) {
   const body = archivedSseResponse(detail.response_body) ?? detail.response_body;
   if (body === null || body === undefined) {
     unknown(items, detail.request_id, 'response', 'archive_unavailable', limit);
@@ -347,7 +347,7 @@ function projectResponseBody(items: SessionReplayItem[], detail: RequestDetail, 
   unknown(items, detail.request_id, 'response', 'unsupported_body', limit);
 }
 
-function pairToolCalls(items: SessionReplayItem[], evidence: ProjectionLimit) {
+function pairToolCalls(items: SessionReplayItem[], evidence: ReplayPageLimit) {
   for (const item of items) {
     if ((item.kind !== 'tool_call' && item.kind !== 'tool_result') || !item.callId) continue;
     const call = evidence.calls.get(item.callId);
@@ -365,9 +365,9 @@ function pairToolCalls(items: SessionReplayItem[], evidence: ProjectionLimit) {
  * Projects only details explicitly belonging to `sessionId`. It never guesses
  * a session, pairs a tool result by name/order, parses HTML, or evaluates data.
  */
-export function projectSessionReplay(sessionId: string, details: readonly RequestDetail[], itemOffset = 0): SessionReplayProjection {
+export function buildSessionReplayPage(sessionId: string, details: readonly RequestDetail[], itemOffset = 0): SessionReplayPage {
   const items: SessionReplayItem[] = [];
-  const limit: ProjectionLimit = { truncated: details.length > SESSION_REPLAY_MAX_REQUESTS, itemOffset: Math.max(0, itemOffset), seen: 0, unknownKeys: new Set(), calls: new Map(), results: new Map() };
+  const limit: ReplayPageLimit = { truncated: details.length > SESSION_REPLAY_MAX_REQUESTS, itemOffset: Math.max(0, itemOffset), seen: 0, unknownKeys: new Set(), calls: new Map(), results: new Map() };
   const requests = details.slice(0, SESSION_REPLAY_MAX_REQUESTS)
     .sort((left, right) => left.created_at - right.created_at || left.request_id.localeCompare(right.request_id));
   let previousHistory: string[] = [];
@@ -390,9 +390,9 @@ export function projectSessionReplay(sessionId: string, details: readonly Reques
     if (format && format === previousFormat) {
       while (repeated < identities.length && repeated < previousHistory.length && identities[repeated] === previousHistory[repeated]) repeated += 1;
     }
-    projectRequestBody(items, repeated && body ? { ...detail, request_body: { ...body, [format]: history.slice(repeated) } } : detail, limit);
+    appendRequestItems(items, repeated && body ? { ...detail, request_body: { ...body, [format]: history.slice(repeated) } } : detail, limit);
     const response = archivedSseResponse(detail.response_body) ?? object(detail.response_body);
-    projectResponseBody(items, response ? { ...detail, response_body: response } : detail, limit);
+    appendResponseItems(items, response ? { ...detail, response_body: response } : detail, limit);
     const output = format === 'input' ? array(response?.output) : array(response?.choices)?.flatMap(choice => object(choice)?.message ? [object(choice)?.message] : []);
     previousHistory = [...identities, ...(output ?? []).map(item => JSON.stringify(item))];
     previousFormat = format;

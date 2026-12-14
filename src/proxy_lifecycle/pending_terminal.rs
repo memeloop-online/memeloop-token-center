@@ -431,7 +431,7 @@ struct Pending {
     conversation_enqueued: bool,
     operational_reconcile: bool,
     preparation: Option<Preparation>,
-    projection_retained: Option<Box<dyn Send>>,
+    decode_permit_retained: Option<Box<dyn Send>>,
     /// 对话还在异步整理时，收据还不能对外比较。整理完才会带上 request_json。
     conversation_pending: bool,
     preparation_running: bool,
@@ -711,7 +711,7 @@ impl Journal {
                         entry.preparation_running = false;
                         entry.conversation_pending = false;
                         // Persisted ConversationState::Pending stays unchanged:
-                        // an interrupted future is not a completed projection.
+                        // an interrupted future is not a completed pending write.
                         entry.snapshot.request_id
                     }
                     Work::Publication(receipt_id) => {
@@ -741,7 +741,7 @@ impl Journal {
                 continue;
             }
             // An unknown receipt keeps its parsed conversation only while
-            // that is the sole copy: once the projection outbox row holds
+            // that is the sole copy: once the pending write outbox row holds
             // the payload, the evidence is durable and the compact disk
             // receipt identifies the financial hold. Retaining the
             // conversation after that is what made gateway memory grow
@@ -759,10 +759,10 @@ impl Journal {
             {
                 entry.snapshot_revision += 1;
             }
-            // The budgeted body can leave once its projection is durable.
+            // The budgeted body can leave once its pending write is durable.
             // Until then the permit stays with the unenqueued evidence.
             if !keep_unknown_conversation || entry.conversation_enqueued {
-                entry.projection_retained = None;
+                entry.decode_permit_retained = None;
             }
         }
     }
@@ -828,7 +828,7 @@ impl Journal {
                 conversation_enqueued: false,
                 operational_reconcile: false,
                 preparation: Some(Box::pin(preparation)),
-                projection_retained: None,
+                decode_permit_retained: None,
                 conversation_pending,
                 preparation_running: false,
                 recovered: false,
@@ -1223,7 +1223,7 @@ impl Journal {
             .filter(|entry| !entry.running)
             .map(|entry| {
                 if entry.snapshot.separate_conversation {
-                    entry.preparation.is_some() || entry.projection_retained.is_some()
+                    entry.preparation.is_some() || entry.decode_permit_retained.is_some()
                 } else {
                     entry.snapshot.conversation.is_some()
                 }
@@ -1477,7 +1477,7 @@ impl Journal {
                     if let Some(prepared) = prepared {
                         Arc::make_mut(&mut entry.snapshot).conversation =
                             Some(prepared.conversation);
-                        entry.projection_retained = Some(prepared.retained);
+                        entry.decode_permit_retained = Some(prepared.retained);
                         entry.snapshot_revision += 1;
                     }
                     entry.conversation_pending = false;
@@ -1767,7 +1767,7 @@ impl Journal {
                 conversation_enqueued: snapshot.conversation_state == ConversationState::Enqueued,
                 operational_reconcile: false,
                 preparation: None,
-                projection_retained: None,
+                decode_permit_retained: None,
                 conversation_pending: snapshot.separate_conversation
                     && snapshot.conversation_state == ConversationState::Pending
                     && snapshot.conversation.is_none(),
@@ -1940,7 +1940,7 @@ impl Journal {
             }
         }
         let mut source_durable = false;
-        let projection = {
+        let pending_write = {
             let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending
                 .get(&receipt_id)
@@ -1952,15 +1952,15 @@ impl Journal {
                 })
                 .map(|entry| entry.snapshot.clone())
         };
-        if let Some(projection) = projection {
-            let result = if !projection.separate_conversation || projection.claim.is_none() {
+        if let Some(pending_write) = pending_write {
+            let result = if !pending_write.separate_conversation || pending_write.claim.is_none() {
                 if applied {
                     Ok(())
                 } else {
                     Err(crate::error::AppError::NotFound)
                 }
             } else {
-                match (&projection.claim, &projection.conversation) {
+                match (&pending_write.claim, &pending_write.conversation) {
                     (Some(claim), Some(conversation)) => {
                         let input = crate::db::ProxyConversationInput {
                             key: &conversation.key,
@@ -1974,7 +1974,7 @@ impl Journal {
                         // pending, without acknowledging conversation completion
                         // or releasing receipt/body ownership below.
                         let identity_enqueued = database
-                            .enqueue_operational_conversation_projection(claim, receipt_id, &input)
+                            .enqueue_operational_conversation_archive(claim, receipt_id, &input)
                             .await;
                         let source = crate::gateway_body::request_spool::request_body_object_key(
                             &request_id.to_string(),
@@ -1998,7 +1998,7 @@ impl Journal {
                             ))
                         }
                     }
-                    (_, None) if projection.conversation_state != ConversationState::Pending => {
+                    (_, None) if pending_write.conversation_state != ConversationState::Pending => {
                         Ok(())
                     }
                     (_, None) => Err(crate::error::AppError::NotFound),
@@ -2020,10 +2020,10 @@ impl Journal {
                     Arc::make_mut(&mut entry.snapshot).conversation_state =
                         ConversationState::Enqueued;
                     entry.snapshot_revision += 1;
-                    entry.projection_retained = None;
+                    entry.decode_permit_retained = None;
                 }
             } else {
-                tracing::error!(%request_id, %receipt_id, "conversation projection remains pending independently of financial settlement");
+                tracing::error!(%request_id, %receipt_id, "conversation archive remains pending independently of financial settlement");
             }
         }
         // The durable snapshot retains the complete supplier explanation until

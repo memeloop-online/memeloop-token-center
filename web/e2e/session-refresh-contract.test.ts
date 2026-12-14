@@ -61,19 +61,19 @@ test('unlinked events target only their credential-owned aggregate and unknown c
   const batch = drainSessionEventIdentities(queued);
   assert.equal(sessionEventTargetsSelection(batch, { key_id: 'key-a', session_id: 'unlinked:key-a' }), true);
   assert.equal(sessionEventTargetsSelection(batch, { key_id: 'key-b', session_id: 'unlinked:key-b' }), false,
-    'an event without a tenant-owned session projection may refresh the list but not guess a selected detail');
+    'an event without a tenant-owned session link may refresh the list but not guess a selected detail');
 
-  const unknownProjection = new Set<string>();
-  enqueueSessionEventIdentity(unknownProjection, {
+  const unknownSessionEvents = new Set<string>();
+  enqueueSessionEventIdentity(unknownSessionEvents, {
     key_id: 'key-b', request_id: 'request-b', event_kind: 'projected', status_code: 200,
     archive_state: 'pending', session_context: null,
   });
   assert.equal(sessionEventTargetsSelection(
-    drainSessionEventIdentities(unknownProjection), { key_id: 'key-b', session_id: 'unlinked:key-b' },
+    drainSessionEventIdentities(unknownSessionEvents), { key_id: 'key-b', session_id: 'unlinked:key-b' },
   ), false, 'a projected event without confirmed ownership must not guess an unlinked transition');
 });
 
-test('a confirmed projection invalidates only the former same-credential unlinked aggregate', () => {
+test('a confirmed update invalidates only the former same-credential unlinked aggregate', () => {
   const queued = new Set<string>();
   enqueueSessionEventIdentity(queued, {
     key_id: 'key-a', request_id: 'request-a', event_kind: 'projected', status_code: 200, archive_state: 'pending',
@@ -88,11 +88,11 @@ test('a confirmed projection invalidates only the former same-credential unlinke
       request_id: 'request-a', status_code: 200, archive_state: 'pending',
       session_context: { session_id: null, association: 'unlinked', session_name: null, task_kind: null, agent_id: null, semantics_source: null },
     }],
-  }), true, 'projection must remove the request from an already-open unlinked aggregate');
+  }), true, 'update must remove the request from an already-open unlinked aggregate');
   assert.equal(sessionEventTargetsSelection(batch, { key_id: 'key-a', session_id: 'unrelated-session' }), false,
-    'projection must not invalidate an unrelated named session on the same credential');
+    'update must not invalidate an unrelated named session on the same credential');
   assert.equal(sessionEventTargetsSelection(batch, { key_id: 'key-b', session_id: 'unlinked:key-b' }), false,
-    'projection must not invalidate another credential unlinked aggregate');
+    'update must not invalidate another credential unlinked aggregate');
 });
 
 test('archive transitions refresh an exact selected request even when HTTP status is unchanged', () => {
@@ -159,7 +159,7 @@ test('event batches resolve exact summary identities and fail closed for unknown
       { key_id: 'key-a', session_id: 'unlinked:key-a' },
     ],
     requiresFullReload: false,
-  }, 'a projection refreshes both its confirmed destination and former unlinked aggregate');
+  }, 'an update refreshes both its confirmed destination and former unlinked aggregate');
 
   enqueueSessionEventIdentity(queued, {
     key_id: 'key-b', request_id: 'request-b', event_kind: 'finished', status_code: 200, archive_state: 'bound',

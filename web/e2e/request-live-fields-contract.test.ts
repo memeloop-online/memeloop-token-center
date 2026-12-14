@@ -129,13 +129,13 @@ test('confirmed session ownership never regresses to an old unlinked event', () 
       task_kind: null, agent_id: null, semantics_source: null,
     },
   };
-  const confirmedProjection = requestViewFromEvent({
+  const confirmedUpdate = requestViewFromEvent({
     ...event,
     event_kind: 'projected',
     session_context: recorded.session_context,
   }, unlinkedSnapshot);
-  assert.deepEqual(confirmedProjection?.session_context, recorded.session_context,
-    'a confirmed projection advances an unlinked snapshot');
+  assert.deepEqual(confirmedUpdate?.session_context, recorded.session_context,
+    'a confirmed update advances an unlinked snapshot');
 });
 
 test('missing cache telemetry remains absent instead of becoming zero', () => {

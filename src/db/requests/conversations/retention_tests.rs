@@ -3,9 +3,9 @@ use super::*;
 async fn replay_retention_enqueue(fixture: &Fixture, observed_at: i64) {
     let hints = ConversationHints::default();
     let mut tx = fixture.state.db.begin_write_transaction().await.unwrap();
-    enqueue_conversation_projection_in_transaction(
+    enqueue_conversation_archive_in_transaction(
         &mut tx,
-        ConversationProjectionEnqueueInput {
+        ConversationArchiveEnqueueInput {
             request_id: fixture.request_id,
             key: &fixture.key,
             hints: &hints,

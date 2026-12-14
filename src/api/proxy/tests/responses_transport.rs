@@ -57,15 +57,15 @@ pub(super) async fn wait_for_financial_events(state: &AppState, key_id: Uuid, ex
                 .expect("publish accepted request events");
             for request_id in state
                 .db
-                .claim_terminal_projection_tasks(owner, 10)
+                .claim_terminal_stats_write_tasks(owner, 10)
                 .await
-                .expect("claim terminal projections")
+                .expect("claim terminal statistics write")
             {
                 // Deferred events or a busy cursor release the lease for the
                 // next real claim; completion is checked below.
                 state
                     .db
-                    .project_claimed_terminal_projection_task(owner, request_id)
+                    .write_claimed_terminal_stats_task(owner, request_id)
                     .await
                     .unwrap();
             }

@@ -155,13 +155,13 @@ async fn cancelled_conversion_wait_releases_capture_without_repolling_upstream()
 }
 
 #[tokio::test]
-async fn conversion_projection_and_component_envelope_outlive_request_owner() {
+async fn conversion_decode_and_component_envelope_outlive_request_owner() {
     let budget = Arc::new(crate::gateway_body::memory::ProxyMemoryBudget::new(
         4 * 1024 * 1024,
     ));
     let memory = budget.reservation();
-    let projection = memory
-        .reserve_buffered_shape_with_projection(
+    let decode_budget = memory
+        .reserve_buffered_shape_with_decode_budget(
             128 * 1024,
             10,
             0,
@@ -184,7 +184,7 @@ async fn conversion_projection_and_component_envelope_outlive_request_owner() {
     ready.await.unwrap();
     drop(memory);
     assert_eq!(budget.snapshot().0, charged);
-    drop(projection);
+    drop(decode_budget);
     assert!(budget.snapshot().0 > 0);
     release.send(()).unwrap();
     task.await.unwrap();
@@ -192,7 +192,7 @@ async fn conversion_projection_and_component_envelope_outlive_request_owner() {
 }
 
 #[tokio::test]
-async fn response_and_conversation_projection_share_one_conversion_acquisition() {
+async fn response_and_conversation_archive_share_one_conversion_acquisition() {
     let budget = Arc::new(crate::gateway_body::memory::ProxyMemoryBudget::new(
         2 * 1024 * 1024,
     ));
@@ -213,7 +213,7 @@ async fn response_and_conversation_projection_share_one_conversion_acquisition()
         )),
         hints: crate::conversation::ConversationHints::default(),
         client_name: None,
-        projection_admission: std::sync::Mutex::new(ConversationProjectionAdmission::Deferred),
+        decode_admission: std::sync::Mutex::new(ConversationDecodeAdmission::Deferred),
     };
     let expected = Bytes::from_static(b"{\"output\":\"complete\"}");
     let actual = read_captured(
@@ -234,8 +234,8 @@ async fn response_and_conversation_projection_share_one_conversion_acquisition()
     .unwrap();
     assert_eq!(actual.as_slice(), expected.as_ref());
     assert!(matches!(
-        &*conversation.projection_admission.lock().unwrap(),
-        ConversationProjectionAdmission::Reserved(_)
+        &*conversation.decode_admission.lock().unwrap(),
+        ConversationDecodeAdmission::Reserved(_)
     ));
     drop(actual);
     drop(memory);

@@ -56,7 +56,7 @@ for (const messages of turns) {
   const id = response.headers.get('x-mtc-request-id')!;
   assert.match(id, /^[0-9a-f-]{36}$/); ids.push(id);
 }
-// Both complete responses returned while the projection consumer was absent.
+// Both complete responses returned while the archive worker was absent.
 assert.equal(sql(`SELECT count(*) FROM conversation_observations WHERE request_id IN ('${ids.join("','")}')`), '0');
 const laneSnapshot = () => sql("SELECT 'metered',count(*),coalesce(sum(attempts),0) FROM metered_usage_projection_outbox UNION ALL SELECT 'plugin',count(*),coalesce(sum(consecutive_failures),0) FROM plugin_service_data_snapshots");
 sql("INSERT INTO plugin_service_data_snapshots (runtime_revision,plugin_id,endpoint_id,endpoint_revision,next_attempt_at) VALUES (0,'unrelated-fixture','pending','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0)");
@@ -210,8 +210,8 @@ try {
   const denied = await fetch(`http://127.0.0.1:18080/self/v1/sessions/${segment(cluster)}`, { headers: { authorization: `Bearer ${other.key}` } });
   assert([403,404].includes(denied.status));
   assert(!JSON.stringify(selected).includes('data:image/'), 'session listing must not embed image payload');
-  const projectionSnapshot = () => sql(`SELECT request_id,projected_at,attempts FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}') ORDER BY request_id`);
-  const before = projectionSnapshot();
+  const archiveSnapshot = () => sql(`SELECT request_id,projected_at,attempts FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}') ORDER BY request_id`);
+  const before = archiveSnapshot();
   const financialSnapshot = () => sql(`SELECT coalesce(string_agg(to_jsonb(l)::text,E'\n' ORDER BY l.id),'') FROM ledger_entries l WHERE l.source IN (SELECT reservation_id FROM request_records WHERE id IN ('${ids.join("','")}'))`);
   const financialBefore = financialSnapshot();
   if (combined) assert.equal(sql(`SELECT count(*) FROM ledger_entries WHERE kind='usage' AND source IN (SELECT reservation_id FROM request_records WHERE id IN ('${ids.join("','")}'))`),'2');
@@ -231,7 +231,7 @@ try {
     assert.equal(await clickHouseNativeCount(),'2','delivery restart duplicated native identities');
     assert.equal(financialSnapshot(),financialBefore,'delivery/restart changed financial receipts');
   }
-  assert.equal(projectionSnapshot(), before, 'restart must not reclaim completed receipts');
+  assert.equal(archiveSnapshot(), before, 'restart must not reclaim completed receipts');
   assert.equal(laneSnapshot(), untouched, 'unrelated lanes changed');
   assert.equal(sql("SELECT count(*) FROM session_generated_titles WHERE attempts <> 0 OR state NOT IN ('pending','waiting_config')"), '0', 'title lane ran');
   assert(Number(sql('SELECT count(*) FROM session_generated_titles')) > 0, 'title sentinel was not enqueued');

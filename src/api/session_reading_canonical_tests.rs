@@ -55,7 +55,7 @@ async fn canonical_training_reads_complete_prefix_without_legacy_root_and_fails_
                 upstream_response_id: None,
                 observed_at: crate::db::unix_millis(),
                 attach_request_record: false,
-                content_materialized: false,
+                content_stored: false,
             },
         )
         .await

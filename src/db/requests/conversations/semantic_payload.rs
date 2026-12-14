@@ -1,7 +1,7 @@
 use super::*;
 
 /// Completed work needs an idempotency receipt, not another 1,024-hash copy
-/// of the already materialized prefix. Pending snapshots remain unchanged.
+/// of the already stored prefix. Pending snapshots remain unchanged.
 pub(super) fn completed_receipt(snapshot: &str) -> String {
     let mut receipt = serde_json::json!({
         "completed_snapshot_digest_v1": blake3::hash(snapshot.as_bytes()).to_hex().to_string()
@@ -35,7 +35,7 @@ pub(super) fn snapshot_matches(
     }
     // New enqueues carry an empty placeholder; the deferred worker owns the
     // derived snapshot. Request identity/body/hints are checked by the caller,
-    // so a replay must accept content the worker has already materialized.
+    // so a replay must accept content the worker has already stored.
     if expected
         .and_then(|encoded| serde_json::from_str::<ConversationSemanticSnapshot>(encoded).ok())
         .as_ref()
@@ -126,7 +126,7 @@ impl Database {
             }
             let tenant: String = row.try_get("tenant_id")?;
             let key: String = row.try_get("key_id")?;
-            // Compare-and-swap protects concurrent projection/replay and HA
+            // Compare-and-swap protects concurrent archive/replay and HA
             // maintenance. Require the exact owned observation/leaf before
             // replacing its recovery evidence; do not infer success from a
             // timestamp alone.
@@ -229,7 +229,7 @@ pub(super) async fn persist(
 }
 
 /// Carries exactly the source version verified before entering the final
-/// projection transaction. It contains no body and is never persisted as proof.
+/// archive transaction. It contains no body and is never persisted as proof.
 pub(super) struct VerifiedPayload {
     request_id: Uuid,
     tenant_id: String,
@@ -501,10 +501,10 @@ pub(super) async fn verify_in_transaction(
         || blake3::hash(stored.as_bytes()) != verified.stored_digest
     {
         return Err(AppError::Conflict(
-            "conversation semantic payload changed during projection".into(),
+            "conversation semantic payload changed during archive".into(),
         ));
     }
-    // No object-store I/O occurs while this row and the projection fence are locked.
+    // No object-store I/O occurs while this row and the archive fence are locked.
     Ok(())
 }
 
@@ -599,9 +599,9 @@ mod receipt_tests {
         let hints = ConversationHints::default();
         for index in 1..=35 {
             let mut tx = db.begin_write_transaction().await.unwrap();
-            enqueue_conversation_projection_in_transaction(
+            enqueue_conversation_archive_in_transaction(
                 &mut tx,
-                ConversationProjectionEnqueueInput {
+                ConversationArchiveEnqueueInput {
                     request_id: Uuid::from_u128(index),
                     key: &key,
                     hints: &hints,
@@ -747,7 +747,7 @@ mod receipt_tests {
         let key = key(&db, "receipt").await;
         let request = Uuid::now_v7();
         let hints = ConversationHints::default();
-        let enqueue = |client_name| ConversationProjectionEnqueueInput {
+        let enqueue = |client_name| ConversationArchiveEnqueueInput {
             request_id: request,
             key: &key,
             hints: &hints,
@@ -756,7 +756,7 @@ mod receipt_tests {
             observed_at: 1,
         };
         let mut tx = db.begin_write_transaction().await.unwrap();
-        enqueue_conversation_projection_in_transaction(&mut tx, enqueue(Some("Codex")))
+        enqueue_conversation_archive_in_transaction(&mut tx, enqueue(Some("Codex")))
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -770,7 +770,7 @@ mod receipt_tests {
             .await
             .unwrap();
         let mut tx = db.begin_write_transaction().await.unwrap();
-        enqueue_conversation_projection_in_transaction(&mut tx, enqueue(Some("Codex")))
+        enqueue_conversation_archive_in_transaction(&mut tx, enqueue(Some("Codex")))
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -786,7 +786,7 @@ mod receipt_tests {
         sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2")
             .bind(&skipped).bind(request.to_string()).execute(&db.pool).await.unwrap();
         let mut tx = db.begin_write_transaction().await.unwrap();
-        enqueue_conversation_projection_in_transaction(&mut tx, enqueue(Some("Codex")))
+        enqueue_conversation_archive_in_transaction(&mut tx, enqueue(Some("Codex")))
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -800,7 +800,7 @@ mod receipt_tests {
         );
         let mut tx = db.begin_write_transaction().await.unwrap();
         assert!(
-            enqueue_conversation_projection_in_transaction(&mut tx, enqueue(Some("other")))
+            enqueue_conversation_archive_in_transaction(&mut tx, enqueue(Some("other")))
                 .await
                 .is_err()
         );

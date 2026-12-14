@@ -18,7 +18,7 @@ function Fixture() {
     {['healthy', 'broken'].map((pluginId) => <PluginUiSlot key={pluginId}
       pluginId={pluginId} slotId="summary" title={pluginId} scopeKey={scope}
       allowedLinkOrigins={['https://example.com']} messages={messages}
-      load={(signal) => fetch(`/fixture/projection/${pluginId}?tenant=${scope}`, { signal }).then((response) => response.json())} />)}
+      load={(signal) => fetch(`/fixture/panel/${pluginId}?tenant=${scope}`, { signal }).then((response) => response.json())} />)}
   </main>;
 }
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><Fixture /></MtcFluentProvider></I18nProvider>);

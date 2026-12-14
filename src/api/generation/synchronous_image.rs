@@ -144,7 +144,7 @@ async fn image_idempotency_replay_response_inner(
 pub(super) enum ImageResponseFormat {
     OpenAi,
     ResponsesTool,
-    Projected(crate::plugin::image_wire::ImageProjection),
+    Projected(crate::plugin::image_wire::ImageFields),
 }
 
 pub(super) enum SynchronousImageUpstreamRequest {
@@ -981,8 +981,8 @@ async fn finish_responses_tool_image(
         return fail_image_request(context, &error_code).await;
     }
     let parsed = match match response_format {
-        ImageResponseFormat::Projected(projection) => {
-            super::projected_image::parse(&bytes, &projection)
+        ImageResponseFormat::Projected(field_map) => {
+            super::projected_image::parse(&bytes, &field_map)
         }
         _ => super::responses_tool_image::parse_responses_tool_image(&bytes),
     } {

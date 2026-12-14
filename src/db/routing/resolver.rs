@@ -207,7 +207,7 @@ impl Database {
         let mut resolved = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             if let Some(candidate) = self
-                .materialize_authorized_upstream_candidate(&candidate, key_material)
+                .load_authorized_upstream_candidate(&candidate, key_material)
                 .await?
             {
                 resolved.push(candidate);
@@ -238,7 +238,7 @@ impl Database {
     }
 
     /// Recovery pins may inspect unavailable candidates, but still pass the
-    /// same active account, grants, materialization and credential checks.
+    /// same active account, grants, loading and credential checks.
     pub(crate) async fn list_upstream_candidates_for_dispatch(
         &self,
         key_id: Uuid,
@@ -559,18 +559,18 @@ impl Database {
     /// Reads and validates one candidate immediately before request planning.
     /// A disappeared or rotated tuple is ordinary unavailability; malformed
     /// selected material remains an explicit fail-closed error.
-    pub(crate) async fn materialize_authorized_upstream_candidate(
+    pub(crate) async fn load_authorized_upstream_candidate(
         &self,
         candidate: &AuthorizedUpstreamCandidate,
         key_material: &[u8],
     ) -> Result<Option<ResolvedUpstream>, AppError> {
         Ok(self
-            .materialize_authorized_upstream_candidate_diagnostic(candidate, key_material)
+            .load_authorized_upstream_candidate_diagnostic(candidate, key_material)
             .await?
             .0)
     }
 
-    pub(crate) async fn materialize_authorized_upstream_candidate_diagnostic(
+    pub(crate) async fn load_authorized_upstream_candidate_diagnostic(
         &self,
         candidate: &AuthorizedUpstreamCandidate,
         key_material: &[u8],
@@ -635,10 +635,8 @@ impl Database {
             return Ok((None, reason));
         }
         let config_json: String = row.try_get("config_json")?;
-        let persisted_config: serde_json::Value =
-            serde_json::from_str(&config_json).map_err(|_| {
-                AppError::internal("resolver_materialize_authorized_upstream_candidate_1")
-            })?;
+        let persisted_config: serde_json::Value = serde_json::from_str(&config_json)
+            .map_err(|_| AppError::internal("resolver_load_authorized_upstream_candidate_1"))?;
         let ciphertext: String = row.try_get("credential_ciphertext")?;
         let credential = open_credential(&ciphertext, key_material)?;
         let config = credential.hydrate_provider_adapter_config(persisted_config)?;
@@ -860,7 +858,7 @@ impl HintDisposition {
 }
 
 /// This boundary accepts only a mutable slice of host-authorized candidates:
-/// a policy hint can reorder, but cannot append, remove, or materialize an
+/// a policy hint can reorder, but cannot append, remove, or load an
 /// account. A service probe reorders the same set and never removes an
 /// account. Cooldown admission, transport validation and budget reservation
 /// remain later host-owned checks, including for the preferred candidate.

@@ -1,4 +1,4 @@
--- Rebuild every compact observability projection for one completed UTC day.
+-- Rebuild every compact observability rollup for one completed UTC day.
 -- The caller supplies :day and runs this file with ON_ERROR_STOP enabled.
 BEGIN;
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
@@ -8,7 +8,7 @@ SELECT pg_advisory_xact_lock(
 );
 
 -- Prevent a request or generation settlement from committing between the source
--- snapshot and projection replacement. The short lock timeout makes live traffic
+-- snapshot and rollup replacement. The short lock timeout makes live traffic
 -- win over maintenance contention: operators can retry the completed day later.
 LOCK TABLE request_stats_facts, request_daily_aggregates,
            generation_stats_facts, generation_daily_aggregates,
@@ -253,7 +253,7 @@ DELETE FROM usage_analysis_daily a
  USING mtc_reconcile_day_bounds b
  WHERE a.day_bucket = b.day_bucket;
 
--- Daily usage is derived only from the bounded hourly projection.
+-- Daily usage is derived only from the bounded hourly rollup.
 INSERT INTO usage_analysis_daily (
   tenant_id, key_id, day_bucket, source_kind, model, protocol, status_class,
   error_code, upstream_account_id, model_route_id, service_tier, currency, requests,

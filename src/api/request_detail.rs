@@ -88,7 +88,7 @@ pub(super) async fn request_detail(
         semantic_archive: refs.semantic_archive.map(|authority| {
             crate::model::SemanticArchiveView {
                 manifest_revision: authority.publication.revision.to_string(),
-                projection_version: authority.publication.projection_version,
+                archive_format_version: authority.publication.archive_format_version,
                 semantic_head: authority.semantic_head,
                 coverage: authority.coverage,
             }
@@ -118,7 +118,7 @@ pub(super) async fn request_detail(
 }
 
 /// Stream the exact archived bytes independently from the bounded request-detail
-/// JSON projection. Object-backed bodies stay incremental even when the client
+/// JSON fields. Object-backed bodies stay incremental even when the client
 /// requests the entire representation; callers can use a single byte range for
 /// paged viewing without imposing a total archive-size limit.
 pub(in crate::api) async fn request_archive_content_response(
@@ -481,7 +481,7 @@ async fn archive_value(state: &AppState, location: &str) -> ArchiveValue {
     }
     // Preview omission is independent of durable archive availability. Probe only
     // a small range so SSE and large objects use the existing authenticated
-    // content reader without materializing their entire body in every detail.
+    // content reader without buffering their entire body in every detail.
     let preview: Result<ArchiveValue, AppError> = async {
         let size = state.archive.head_size(location).await?;
         let mut prefix = Vec::new();
@@ -515,7 +515,7 @@ async fn archive_value(state: &AppState, location: &str) -> ArchiveValue {
             .get_bounded(location, MAX_ARCHIVE_DETAIL_BODY)
             .await?;
         let value = decode_archive_value(&bytes);
-        // Structural projection budgets do not make an archived JSON invalid.
+        // Structural fields budgets do not make an archived JSON invalid.
         Ok(
             if value.reason.as_deref() == Some("archive_payload_invalid") {
                 ArchiveValue::streamed(size)

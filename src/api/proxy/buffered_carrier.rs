@@ -111,7 +111,7 @@ async fn read_captured(
             .await
     } else {
         memory
-            .try_reserve_buffered_shape_with_projection(
+            .try_reserve_buffered_shape_with_decode_budget(
                 length,
                 nodes,
                 context.adapter_envelope,
@@ -145,7 +145,7 @@ async fn read_captured(
                 .await
         } else {
             memory
-                .reserve_buffered_shape_with_projection(
+                .reserve_buffered_shape_with_decode_budget(
                     length,
                     nodes,
                     context.adapter_envelope,

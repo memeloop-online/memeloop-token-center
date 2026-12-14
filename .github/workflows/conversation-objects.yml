@@ -109,12 +109,12 @@ jobs:
       - run: cargo test --locked --lib api::proxy::routing::http::tests::compact
       - run: cargo test --locked --lib api::proxy::tests::early_terminal
       - run: cargo test --locked --lib archive::conversation
-      - run: cargo test --locked --lib archive::session_projection -- --test-threads=1
+      - run: cargo test --locked --lib archive::session_body_archive -- --test-threads=1
       - run: cargo test --locked --lib archive::semantic_publication::exact_read_tests
       - name: Verify committed semantic coverage recovery on SQLite and PostgreSQL
         run: |
           set -o pipefail
-          cargo test --locked --lib semantic_coverage_recovers_committed_projection_and_failed_put -- --test-threads=1 2>&1 | tee /tmp/semantic-coverage-recovery.log
+          cargo test --locked --lib semantic_coverage_recovers_committed_archive_and_failed_put -- --test-threads=1 2>&1 | tee /tmp/semantic-coverage-recovery.log
           grep -F '2 passed; 0 failed' /tmp/semantic-coverage-recovery.log
       - run: cargo test --locked --lib conversation::return_stream_tests
       - run: cargo test --locked --lib db::archive_staging::backend_tests
@@ -141,7 +141,7 @@ jobs:
           MTC_RUSTFS_TEST_SECRET_KEY: synthetic-test-only-secret-707
         run: |
           cargo test --locked --lib training_cas_real_s3_configuration_and_reader -- --ignored
-          MTC_RUSTFS_TEST_CANONICAL_BUCKET=conversation-canonical-test cargo test --locked --lib rustfs_projection_writes_canonical_cas_and_preserves_old_sources -- --ignored
+          MTC_RUSTFS_TEST_CANONICAL_BUCKET=conversation-canonical-test cargo test --locked --lib rustfs_archive_writes_canonical_cas_and_preserves_old_sources -- --ignored
           cargo test --locked --lib rustfs_multipart_cas_promotion_and_restart_reconstruction -- --ignored
           docker restart rustfs-contract
           ready=false

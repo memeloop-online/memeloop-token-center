@@ -9,12 +9,12 @@ async fn replacement_and_conflict(database: &Database) {
     database.finish_proxy_request_deferred(zero).await.unwrap();
     let owner = Uuid::now_v7();
     database
-        .claim_terminal_projection_tasks(owner, 32)
+        .claim_terminal_stats_write_tasks(owner, 32)
         .await
         .unwrap();
     assert!(
         database
-            .project_claimed_terminal_projection_task(owner, request_id)
+            .write_claimed_terminal_stats_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -30,7 +30,7 @@ async fn replacement_and_conflict(database: &Database) {
         .bind(request_id.to_string()).bind(owner.to_string()).bind(unix_millis() + 60_000).execute(&database.pool).await.unwrap();
     assert!(
         database
-            .project_claimed_terminal_projection_task(owner, request_id)
+            .write_claimed_terminal_stats_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -48,7 +48,7 @@ async fn replacement_and_conflict(database: &Database) {
         .bind(request_id.to_string()).bind(owner.to_string()).bind(unix_millis() + 60_000).execute(&database.pool).await.unwrap();
     assert!(matches!(
         database
-            .project_claimed_terminal_projection_task(owner, request_id)
+            .write_claimed_terminal_stats_task(owner, request_id)
             .await,
         Err(AppError::Conflict(_))
     ));

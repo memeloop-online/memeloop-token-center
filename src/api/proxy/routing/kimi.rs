@@ -35,7 +35,7 @@ pub(super) fn reuses_chat_workspace(protocol: Protocol, request: &Value) -> bool
 }
 
 /// Prepay the actual metadata shape for every authorized native Chat model
-/// before any credential is materialized or forwarded tree is cloned.
+/// before any credential is loaded or forwarded tree is cloned.
 pub(super) fn candidate_shape(
     protocol: Protocol,
     request: &mut Value,

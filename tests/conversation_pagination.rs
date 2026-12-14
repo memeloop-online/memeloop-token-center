@@ -812,7 +812,7 @@ async fn completed_request_is_transactionally_reclassified_from_unlinked_session
     .try_get("count")
     .unwrap();
     assert_eq!(old_count, 0);
-    let projection = sqlx::query(
+    let archive = sqlx::query(
         "SELECT requests, input_tokens, output_tokens, cost_micros FROM session_usage_totals WHERE key_id = $1 AND session_id = $2",
     )
     .bind(fixture.key.key_id.to_string())
@@ -820,14 +820,14 @@ async fn completed_request_is_transactionally_reclassified_from_unlinked_session
     .fetch_one(&fixture.pool)
     .await
     .unwrap();
-    assert_eq!(projection.try_get::<i64, _>("requests").unwrap(), 1);
-    assert_eq!(projection.try_get::<i64, _>("input_tokens").unwrap(), 11);
-    assert_eq!(projection.try_get::<i64, _>("output_tokens").unwrap(), 7);
-    assert_eq!(projection.try_get::<i64, _>("cost_micros").unwrap(), 123);
+    assert_eq!(archive.try_get::<i64, _>("requests").unwrap(), 1);
+    assert_eq!(archive.try_get::<i64, _>("input_tokens").unwrap(), 11);
+    assert_eq!(archive.try_get::<i64, _>("output_tokens").unwrap(), 7);
+    assert_eq!(archive.try_get::<i64, _>("cost_micros").unwrap(), 123);
 }
 
 #[tokio::test]
-async fn many_completed_facts_move_into_one_session_without_projection_drift() {
+async fn many_completed_facts_move_into_one_session_without_rollup_drift() {
     const REQUESTS: i64 = 64;
     let fixture = Fixture::new("bulk-session-reclassification").await;
     let hints = ConversationHints {
@@ -921,17 +921,17 @@ async fn many_completed_facts_move_into_one_session_without_projection_drift() {
         let sql = format!(
             "SELECT COALESCE(SUM(requests), 0) AS requests, MIN(input_tokens) AS min_input, MIN(output_tokens) AS min_output, MIN(duration_sum_ms) AS min_duration, MIN(cost_micros) AS min_cost FROM {table} WHERE key_id = $1 AND session_id = $2"
         );
-        let projection = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let archive = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(fixture.key.key_id.to_string())
             .bind(&cluster)
             .fetch_one(&fixture.pool)
             .await
             .unwrap();
-        assert_eq!(projection.try_get::<i64, _>("requests").unwrap(), REQUESTS);
-        assert!(projection.try_get::<i64, _>("min_input").unwrap() >= 0);
-        assert!(projection.try_get::<i64, _>("min_output").unwrap() >= 0);
-        assert!(projection.try_get::<i64, _>("min_duration").unwrap() >= 0);
-        assert!(projection.try_get::<i64, _>("min_cost").unwrap() >= 0);
+        assert_eq!(archive.try_get::<i64, _>("requests").unwrap(), REQUESTS);
+        assert!(archive.try_get::<i64, _>("min_input").unwrap() >= 0);
+        assert!(archive.try_get::<i64, _>("min_output").unwrap() >= 0);
+        assert!(archive.try_get::<i64, _>("min_duration").unwrap() >= 0);
+        assert!(archive.try_get::<i64, _>("min_cost").unwrap() >= 0);
     }
     let old_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM session_usage_totals WHERE key_id = $1 AND session_id = $2",
@@ -1354,7 +1354,7 @@ async fn candidates_are_visible_but_do_not_merge_and_empty_context_never_links()
         .db
         .list_requests(fixture.key.key_id, 20)
         .await
-        .expect("load recent session projections");
+        .expect("load recent session buckets");
     let projected = |request_id: Uuid| {
         recent
             .iter()
@@ -1721,7 +1721,7 @@ async fn self_conversations_never_infer_or_expose_metadata_across_stable_keys() 
         assert!(detail["edges"].as_array().is_some_and(Vec::is_empty));
     }
 
-    // Reproduce a legacy cross-key candidate edge and leaked projection values.
+    // Reproduce a legacy cross-key candidate edge and leaked archive values.
     // Both the fresh-install backfill and the upgrade repair must ignore/clear it.
     let pool = AnyPool::connect(&database_url)
         .await
@@ -1753,20 +1753,20 @@ async fn self_conversations_never_infer_or_expose_metadata_across_stable_keys() 
     sqlx::query("DELETE FROM conversation_key_clusters")
         .execute(&pool)
         .await
-        .expect("clear projections for fresh backfill");
+        .expect("clear buckets for fresh backfill");
     execute_sql_script(
         &pool,
         include_str!("../migrations/common/0025_conversation_key_clusters.sql"),
     )
     .await;
-    let fresh_projection: (i64, i64, i64) = sqlx::query_as(
+    let fresh_rollup: (i64, i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COUNT(explicit_session_id), COALESCE(SUM(candidate_edge_count), 0) FROM conversation_key_clusters WHERE key_id = $1",
     )
     .bind(key_b.key_id.to_string())
     .fetch_one(&pool)
     .await
-    .expect("fresh key-local projection");
-    assert_eq!(fresh_projection, (2, 0, 0));
+    .expect("fresh key-local archive");
+    assert_eq!(fresh_rollup, (2, 0, 0));
 
     sqlx::query(
         "UPDATE conversation_key_clusters SET explicit_session_id = 'legacy-secret', candidate_edge_count = 99 WHERE key_id = $1",
@@ -1774,20 +1774,20 @@ async fn self_conversations_never_infer_or_expose_metadata_across_stable_keys() 
     .bind(key_b.key_id.to_string())
     .execute(&pool)
     .await
-    .expect("corrupt legacy projection");
+    .expect("corrupt legacy archive");
     execute_sql_script(
         &pool,
         include_str!("../migrations/common/0031_conversation_key_isolation.sql"),
     )
     .await;
-    let repaired_projection: (i64, i64, i64) = sqlx::query_as(
+    let repaired_rollup: (i64, i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COUNT(explicit_session_id), COALESCE(SUM(candidate_edge_count), 0) FROM conversation_key_clusters WHERE key_id = $1",
     )
     .bind(key_b.key_id.to_string())
     .fetch_one(&pool)
     .await
-    .expect("repaired key-local projection");
-    assert_eq!(repaired_projection, (2, 0, 0));
+    .expect("repaired key-local archive");
+    assert_eq!(repaired_rollup, (2, 0, 0));
 }
 
 #[tokio::test]
@@ -1958,7 +1958,7 @@ async fn sqlite_110k_history_is_keyset_paginated_and_uses_covering_indexes() {
     .bind(base + 110_001)
     .execute(&fixture.pool)
     .await
-    .expect("large projection");
+    .expect("large archive");
     sqlx::query(
         "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value + 1 FROM sequence WHERE value < 121) INSERT INTO conversation_clusters (id, tenant_id, principal_id, created_at, updated_at) SELECT printf('30000000-0000-7000-8000-%012x', value), $1, $2, $3 + value, $3 + value FROM sequence",
     )
@@ -1975,7 +1975,7 @@ async fn sqlite_110k_history_is_keyset_paginated_and_uses_covering_indexes() {
     .bind(base + 200_000)
     .execute(&fixture.pool)
     .await
-    .expect("paged projections");
+    .expect("paged buckets");
 
     let (status, first_clusters) = fixture.get("/self/v1/conversations?limit=100").await;
     assert_eq!(status, StatusCode::OK);

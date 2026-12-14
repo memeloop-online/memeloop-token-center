@@ -221,9 +221,9 @@ function mergeArchiveState(previous: RequestView['archive_state'], event: Pick<R
 
 export function mergeSessionContext(previous: RequestView['session_context'], event: Pick<RequestEvent, 'session_context'>) {
   const incoming = event.session_context;
-  // Confirmation is a one-way ownership projection. An older started or
+  // Confirmation is a one-way ownership update. An older started or
   // unlinked event retained in the live map must not undo a newer REST
-  // snapshot; a confirmed live projection may still advance an unlinked row.
+  // snapshot; a confirmed live update may still advance an unlinked row.
   if (previous?.association === 'confirmed') {
     if (incoming?.association !== 'confirmed' || incoming.session_id !== previous.session_id) return previous;
     return {
@@ -256,7 +256,7 @@ function observedValue<T>(value: T | undefined, previous: T | undefined, authori
 }
 
 /** Transport and confirmed session observations may arrive after financial settlement.
- * A sparse projection must not erase observations already displayed. */
+ * A sparse update must not erase observations already displayed. */
 export function mergeRequestObservations<T extends RequestView>(incoming: T, previous?: RequestView, authority: Pick<RequestView, 'operational_terminal' | 'status_code'> = incoming): T {
   const incomingEgress = incoming.egress;
   const previousEgress = previous?.egress;

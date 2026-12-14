@@ -24,15 +24,15 @@ async fn deliver(fixture: &CodexRouteFixture, upstream: &MockServer) {
     assert!(String::from_utf8_lossy(&body).contains("receipt independent"));
 }
 
-async fn block_projection(fixture: &CodexRouteFixture) {
+async fn block_stats_writer(fixture: &CodexRouteFixture) {
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
-    sqlx::query("CREATE TRIGGER fail_receipt_projection BEFORE INSERT ON conversation_projection_outbox BEGIN SELECT RAISE(ABORT, 'RECEIPT_PROJECTION_FAULT'); END")
+    sqlx::query("CREATE TRIGGER fail_receipt_write BEFORE INSERT ON conversation_projection_outbox BEGIN SELECT RAISE(ABORT, 'RECEIPT_WRITE_FAULT'); END")
         .execute(&pool).await.unwrap();
     pool.close().await;
 }
 
 #[tokio::test]
-async fn finance_completes_while_receipt_publication_and_conversation_projection_are_blocked() {
+async fn finance_completes_while_receipt_publication_and_conversation_archive_are_blocked() {
     let fixture = codex_route_fixture("receipt-before-preparation").await;
     let publication = fixture
         .state
@@ -44,7 +44,7 @@ async fn finance_completes_while_receipt_publication_and_conversation_projection
         .pending_terminals
         .hold_preparation_for_test()
         .await;
-    block_projection(&fixture).await;
+    block_stats_writer(&fixture).await;
     let upstream = MockServer::start().await;
     deliver(&fixture, &upstream).await;
     wait_for_request_settlement(&fixture, 1).await;
@@ -85,7 +85,7 @@ async fn finance_completes_while_receipt_publication_and_conversation_projection
     .await
     .unwrap();
     assert_eq!(count, 0, "held preparation has not enqueued its metadata");
-    sqlx::query("DROP TRIGGER fail_receipt_projection")
+    sqlx::query("DROP TRIGGER fail_receipt_write")
         .execute(&pool)
         .await
         .unwrap();
@@ -105,7 +105,7 @@ async fn another_pod_recovers_finance_and_conversation_seed_without_the_original
         .hold_preparation_for_test()
         .await;
     install_terminal_fault(&fixture).await;
-    block_projection(&fixture).await;
+    block_stats_writer(&fixture).await;
     let upstream = MockServer::start().await;
     deliver(&fixture, &upstream).await;
     let (receipt_id, receipt) = wait_for_receipt(&fixture).await;
@@ -162,7 +162,7 @@ async fn another_pod_recovers_finance_and_conversation_seed_without_the_original
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DROP TRIGGER fail_receipt_projection")
+    sqlx::query("DROP TRIGGER fail_receipt_write")
         .execute(&pool)
         .await
         .unwrap();

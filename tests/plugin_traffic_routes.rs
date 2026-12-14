@@ -1356,7 +1356,7 @@ async fn rewritten_model_is_checked_again_against_the_stable_key_policy() {
 }
 
 #[tokio::test]
-async fn model_projection_through_a_second_policy_preserves_both_route_authorization_checks() {
+async fn model_summary_through_a_second_policy_preserves_both_route_authorization_checks() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(successful_hint_response("must-not-dispatch"))

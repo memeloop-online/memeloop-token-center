@@ -506,7 +506,7 @@ async fn retired_raw_detail_uses_lossless_semantic_identity_without_reading_old_
             format_version: 2,
             tenant_id: Uuid::now_v7(),
             request_id: request,
-            projection_version: 2,
+            archive_format_version: 2,
             revision: u64::MAX,
             manifest: crate::archive::CasArchiveObject {
                 object_locator: "internal-manifest-must-not-leak".into(),
@@ -520,7 +520,7 @@ async fn retired_raw_detail_uses_lossless_semantic_identity_without_reading_old_
         },
         coverage: crate::archive::SemanticCoverage {
             observed_terminal: true,
-            projection_state: crate::archive::SemanticProjectionState::Complete,
+            coverage_state: crate::archive::SemanticCoverageState::Complete,
             omissions: Vec::new(),
             gaps: Vec::new(),
         },

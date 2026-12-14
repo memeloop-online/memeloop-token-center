@@ -25,17 +25,17 @@ struct RequestSessionDelta {
     cost_micros: i64,
 }
 
-pub(crate) async fn add_request_fact_to_session_projection_in_transaction(
+pub(crate) async fn add_request_fact_to_session_rollup_in_transaction(
     tx: &mut Transaction<'_, Any>,
     request_id: &str,
     direction: i64,
 ) -> Result<(), AppError> {
-    lock_request_stats_projection_writer_in_transaction(tx).await?;
-    add_request_fact_to_session_projection_with_stats_gate_held(tx, request_id, direction).await
+    lock_request_stats_writer_in_transaction(tx).await?;
+    add_request_fact_to_session_rollup_with_stats_gate_held(tx, request_id, direction).await
 }
 
 // The caller joined the writer cohort before taking request/financial locks.
-pub(super) async fn add_request_fact_to_session_projection_with_stats_gate_held(
+pub(super) async fn add_request_fact_to_session_rollup_with_stats_gate_held(
     tx: &mut Transaction<'_, Any>,
     request_id: &str,
     direction: i64,
@@ -123,7 +123,7 @@ pub(crate) async fn reclassify_request_session_in_transaction(
     tx: &mut Transaction<'_, Any>,
     request_id: Uuid,
 ) -> Result<bool, AppError> {
-    lock_request_stats_projection_writer_in_transaction(tx).await?;
+    lock_request_stats_writer_in_transaction(tx).await?;
     let request_id = request_id.to_string();
     let row = sqlx::query(
         r#"SELECT fact.tenant_id, fact.key_id, fact.session_id, fact.created_at,
@@ -182,7 +182,7 @@ pub(crate) async fn reclassify_request_session_in_transaction(
 
     // The conditional update is the membership CAS. PostgreSQL waits on the
     // fact row; SQLite serializes writers. A concurrent/replayed mover therefore
-    // cannot rebuild or add the projection twice.
+    // cannot rebuild or add the stats write twice.
     let moved = sqlx::query(
         "UPDATE request_stats_facts SET session_id = $1 WHERE request_id = $2 AND session_id = $3",
     )
@@ -195,20 +195,20 @@ pub(crate) async fn reclassify_request_session_in_transaction(
         return Ok(false);
     }
     if !delta.previous_session_id.is_empty() {
-        remove_request_fact_from_session_projection_in_transaction(tx, &delta).await?;
+        remove_request_fact_from_session_rollup_in_transaction(tx, &delta).await?;
     }
-    add_request_fact_to_session_projection_in_transaction(tx, &request_id, 1).await?;
+    add_request_fact_to_session_rollup_in_transaction(tx, &request_id, 1).await?;
     Ok(true)
 }
 
-pub(crate) async fn merge_request_session_projection_in_transaction(
+pub(crate) async fn merge_request_session_rollup_in_transaction(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
     key_id: &str,
     source_session_id: &str,
     target_session_id: &str,
 ) -> Result<(), AppError> {
-    lock_request_stats_projection_writer_in_transaction(tx).await?;
+    lock_request_stats_writer_in_transaction(tx).await?;
     if source_session_id == target_session_id {
         return Ok(());
     }
@@ -226,14 +226,12 @@ pub(crate) async fn merge_request_session_projection_in_transaction(
     if moved.rows_affected() == 0 {
         return Ok(());
     }
-    rebuild_request_session_projection_in_transaction(tx, tenant_id, key_id, source_session_id)
-        .await?;
-    rebuild_request_session_projection_in_transaction(tx, tenant_id, key_id, target_session_id)
-        .await?;
+    rebuild_request_session_rollup_in_transaction(tx, tenant_id, key_id, source_session_id).await?;
+    rebuild_request_session_rollup_in_transaction(tx, tenant_id, key_id, target_session_id).await?;
     Ok(())
 }
 
-async fn remove_request_fact_from_session_projection_in_transaction(
+async fn remove_request_fact_from_session_rollup_in_transaction(
     tx: &mut Transaction<'_, Any>,
     delta: &RequestSessionDelta,
 ) -> Result<(), AppError> {
@@ -407,7 +405,7 @@ async fn rollback_session_delta_and_rebuild(
     sqlx::query("ROLLBACK TO SAVEPOINT session_usage_delta")
         .execute(&mut **tx)
         .await?;
-    rebuild_request_session_projection_in_transaction(
+    rebuild_request_session_rollup_in_transaction(
         tx,
         &delta.tenant_id,
         &delta.key_id,
@@ -432,13 +430,13 @@ fn canonical_session_protocol(protocol: &str) -> &str {
     }
 }
 
-pub(crate) async fn rebuild_request_session_projection_in_transaction(
+pub(crate) async fn rebuild_request_session_rollup_in_transaction(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
     key_id: &str,
     session_id: &str,
 ) -> Result<(), AppError> {
-    lock_request_stats_projection_writer_in_transaction(tx).await?;
+    lock_request_stats_writer_in_transaction(tx).await?;
     // Finish each aggregate table before acquiring locks in the next one.
     // Deleting all tables first inverts this order when totals are reinserted.
     sqlx::query(

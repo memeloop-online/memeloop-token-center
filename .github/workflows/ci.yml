@@ -450,7 +450,7 @@ jobs:
         run: cargo test --locked --no-default-features --lib api::proxy::routing::codex::send_diagnostics::tests::typed_h2_before_headers_and_body_share_immutable_attempt_without_replay_or_secrets -- --exact --nocapture
       - name: Run documentation tests
         run: cargo test --locked --all-features --doc
-      - name: Buffered delivery must precede PostgreSQL semantic materialization
+      - name: Buffered delivery must precede PostgreSQL semantic content storage
         env:
           MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
         run: cargo test --locked --all-features --lib -- --ignored --exact api::proxy::tests::persistence_isolation::buffered_semantic_isolation::postgres_buffered_delivery_does_not_wait_for_semantic_content_locks
@@ -458,8 +458,8 @@ jobs:
         env:
           MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
         run: |
-          cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_projection::semantic_isolation::postgres_semantic_payload_recovers_without_source_or_duplicate_finance
-          cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_projection::semantic_retry::postgres_semantic_projection_retries_only_confirmed_statement_rollback
+          cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_stats_write::semantic_isolation::postgres_semantic_payload_recovers_without_source_or_duplicate_finance
+          cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_stats_write::semantic_retry::postgres_semantic_archive_retries_only_confirmed_statement_rollback
 
   signed-release-http:
     needs: changes

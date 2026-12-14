@@ -44,7 +44,7 @@ const source = ({ routeId, accountId, accountLabel, providerId, providerLabel, p
   capabilities: { route_protocol: protocol, upstream_model: upstreamModel, catalog_model_listed: listed },
   passive_health: { status: 'unknown' },
 });
-const projection = {
+const pickerPage = {
   contract_version: 'model_picker_projection_v1', generated_at: Date.now(), next_cursor: null,
   data: [
     { selection: { kind: 'route', route_id: 'route-d' }, value: 'route-d', label: 'archived-model', sources: [source({ routeId: 'route-d', accountId: 'd', accountLabel: 'Archived account', providerId: 'provider-0', providerLabel: 'provider-0', available: false, upstreamModel: 'native-d' })] },
@@ -81,7 +81,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     '/internal/v1/upstreams': accounts,
     '/internal/v1/model-routes': routes,
     '/internal/v1/filter-model-names': [...new Set(routes.map((route) => route.public_model))],
-    '/internal/v1/model-picker-options': projection,
+    '/internal/v1/model-picker-options': pickerPage,
     '/internal/v1/provider-groups': groups,
     '/internal/v1/filter-presets': { named: [], recent: [] },
     '/internal/v1/filter-assistant/settings': { model_route_id: url.searchParams.get('tenant_external_id') === 'other' ? 'route-b' : 'route-custom', updated_at: 1 },

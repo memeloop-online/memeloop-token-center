@@ -35,7 +35,7 @@ pub(super) async fn fixed_oauth_start_config(
 }
 
 /// Operator account responses omit schema-owned secrets. Reauthorization is
-/// not a configuration edit, so accept only that exact public projection and
+/// not a configuration edit, so accept only those exact public fields and
 /// restore the current complete configuration before schema, destination and
 /// compare-and-swap validation. A submitted secret or non-secret change never
 /// reaches the OAuth session.
@@ -75,7 +75,7 @@ async fn reauthorization_target_from_public_config(
         .credential
         .ok_or(AppError::NotFound)?
         .hydrate_provider_adapter_config(snapshot.config)?;
-    // Compare against the same public projection that the operator received.
+    // Compare against the same public fields that the operator received.
     validate_provider_config_schema(state, &snapshot.driver, &complete_config)?;
     let mut public_config = complete_config.clone();
     super::config_secrets::redact_provider_config(state, &snapshot.driver, &mut public_config)?;

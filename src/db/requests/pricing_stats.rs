@@ -124,7 +124,7 @@ fn pricing_stats_sql(tenant_external_id: Option<&str>, filter: &StatsFilter) -> 
     };
     // No MATERIALIZED fence: PostgreSQL can prune unused cost/status columns
     // and plan the individual rollup/edge arms. Unlike the operator snapshot,
-    // this endpoint needs neither four projections nor currency/window ranks.
+    // this endpoint needs neither four stats writes nor currency/window ranks.
     format!(
         "WITH filtered_activity AS ({source})
          SELECT model,
@@ -140,7 +140,7 @@ fn pricing_stats_sql(tenant_external_id: Option<&str>, filter: &StatsFilter) -> 
 
 impl Database {
     /// Exact same window and filters as operator statistics, with only the
-    /// top-100 model projection used by the model-pricing page.
+    /// top-100 model stats write used by the model-pricing page.
     /// Tuple fields: model, calls, input tokens, output tokens.
     pub async fn pricing_model_usage(
         &self,

@@ -1,5 +1,5 @@
 import { apiRead } from './api.js';
-import type { SessionDialogueTurn } from './sessionReplayProjection.js';
+import type { SessionDialogueTurn } from './sessionReplayPage.js';
 
 export interface SessionContextItem {
   node_id: string;

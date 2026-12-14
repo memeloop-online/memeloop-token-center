@@ -13,7 +13,7 @@ pub(super) async fn drain_terminal(fixture: &Fixture) {
     let owner = Uuid::now_v7();
     let tasks = fixture
         .database
-        .claim_terminal_projection_tasks(owner, 32)
+        .claim_terminal_stats_write_tasks(owner, 32)
         .await
         .unwrap();
     assert!(tasks.contains(&fixture.claim.request_id));
@@ -21,14 +21,14 @@ pub(super) async fn drain_terminal(fixture: &Fixture) {
         assert!(
             fixture
                 .database
-                .project_claimed_terminal_projection_task(owner, request_id)
+                .write_claimed_terminal_stats_task(owner, request_id)
                 .await
                 .unwrap()
         );
         assert!(
             !fixture
                 .database
-                .project_claimed_terminal_projection_task(owner, request_id)
+                .write_claimed_terminal_stats_task(owner, request_id)
                 .await
                 .unwrap()
         );
@@ -168,7 +168,7 @@ async fn correction_contract(
         assert!(
             fixture
                 .database
-                .claim_terminal_projection_tasks(stale_owner, 32)
+                .claim_terminal_stats_write_tasks(stale_owner, 32)
                 .await
                 .unwrap()
                 .contains(&request_id)
@@ -176,15 +176,15 @@ async fn correction_contract(
     }
     fixture.finish(receipt_id).await.unwrap();
     fixture.finish(receipt_id).await.unwrap();
-    let awaiting_projection = fixture
+    let awaiting_stats = fixture
         .database
         .stats_filtered(fixture.key.key_id, stats_window())
         .await
         .unwrap();
-    assert_eq!(awaiting_projection.summary.total_requests, 1);
-    assert_eq!(awaiting_projection.summary.failed_requests, 1);
+    assert_eq!(awaiting_stats.summary.total_requests, 1);
+    assert_eq!(awaiting_stats.summary.failed_requests, 1);
     assert_eq!(
-        awaiting_projection.summary.total_cost.as_deref(),
+        awaiting_stats.summary.total_cost.as_deref(),
         Some("0.000012")
     );
     for (max_cost, expected_requests) in [(0, 0), (12, 1)] {
@@ -204,7 +204,7 @@ async fn correction_contract(
     assert!(
         !fixture
             .database
-            .project_claimed_terminal_projection_task(stale_owner, request_id)
+            .write_claimed_terminal_stats_task(stale_owner, request_id)
             .await
             .unwrap()
     );
@@ -213,7 +213,7 @@ async fn correction_contract(
     assert!(
         fixture
             .database
-            .claim_terminal_projection_tasks(Uuid::now_v7(), 32)
+            .claim_terminal_stats_write_tasks(Uuid::now_v7(), 32)
             .await
             .unwrap()
             .is_empty()
@@ -410,7 +410,7 @@ async fn recovery_contract(fixture: Fixture) {
         .bind(fixture.claim.request_id.to_string()).execute(&fixture.database.pool).await.unwrap();
     fixture
         .database
-        .recover_unknown_terminal_projections(None)
+        .recover_unknown_terminal_stats_writes(None)
         .await
         .unwrap();
     drain_terminal(&fixture).await;

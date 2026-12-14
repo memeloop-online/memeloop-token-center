@@ -111,7 +111,7 @@ fn costs_remain_separate_and_deterministically_sorted_by_currency() {
 }
 
 #[test]
-fn aggregate_sql_groups_every_projection_by_currency() {
+fn aggregate_sql_groups_every_section_by_currency() {
     for backend in [DatabaseBackend::PostgreSql, DatabaseBackend::Sqlite] {
         let sql = usage_analysis_main_sql(backend, UsageAnalysisGranularity::Day, false);
         assert!(sql.contains("currency"));
@@ -167,7 +167,7 @@ fn session_dimension_uses_time_indexes_and_never_sums_cost_across_currencies() {
             "{sql}"
         );
         // Both request facts and asynchronous generation facts contribute
-        // bounded leading/trailing edge rows around the materialized bucket.
+        // bounded leading/trailing edge rows around the precomputed bucket.
         assert_eq!(sql.matches("fact.created_at >=").count(), 4, "{sql}");
         assert_eq!(sql.matches("fact.tenant_id = $1").count(), 4, "{sql}");
         assert!(

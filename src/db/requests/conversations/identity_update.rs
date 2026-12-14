@@ -9,7 +9,7 @@ impl Database {
     /// Publish only the bounded identity already captured in the durable
     /// receipt. Missing/slow body archives must not erase a declared chat.
     /// The body worker enriches this observation later under the same lease.
-    pub(crate) async fn project_claimed_conversation_identity(
+    pub(crate) async fn update_claimed_conversation_identity(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
@@ -32,18 +32,36 @@ impl Database {
         };
         let mut transaction = self.begin_write_transaction().await?;
         let result: Result<(), ConversationContentError> = async {
-            if !super::super::super::projection_lock::try_lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await? {
-                return Err(ConversationContentError::ProjectionBusy);
+            if !super::super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(
+                &mut transaction,
+            )
+            .await?
+            {
+                return Err(ConversationContentError::StatsWriterBusy);
             }
-            let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) { " FOR UPDATE" } else { "" };
+            let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+                " FOR UPDATE"
+            } else {
+                ""
+            };
             let row = sqlx::query(sqlx::AssertSqlSafe(format!("{sql}{lock}")))
-                .bind(request_id.to_string()).bind(lease_owner.to_string()).bind(unix_millis())
-                .fetch_optional(&mut *transaction).await?;
+                .bind(request_id.to_string())
+                .bind(lease_owner.to_string())
+                .bind(unix_millis())
+                .fetch_optional(&mut *transaction)
+                .await?;
             if let Some(row) = row {
-                self.project_conversation_identity_row_in_transaction(&mut transaction, request_id, row, &paths).await?;
+                self.update_conversation_identity_row_in_transaction(
+                    &mut transaction,
+                    request_id,
+                    row,
+                    &paths,
+                )
+                .await?;
             }
             Ok(())
-        }.await;
+        }
+        .await;
         match result {
             Ok(()) => {
                 transaction.commit().await?;
@@ -51,8 +69,9 @@ impl Database {
             }
             Err(error) => {
                 let rolled_back = transaction.rollback().await.is_ok();
-                if rolled_back && error.is_projection_busy() {
-                    self.defer_busy_projection(lease_owner, request_id).await?;
+                if rolled_back && error.is_stats_writer_busy() {
+                    self.defer_busy_session_body_archive(lease_owner, request_id)
+                        .await?;
                 } else if rolled_back && error.retry_after_confirmed_rollback() {
                     self.try_schedule_rolled_back_conversation_retry(
                         request_id,
@@ -107,7 +126,7 @@ impl Database {
 
     /// The page boundary precedes all eligibility work. LIMIT on the old
     /// join/anti-join bounded results but still scanned the entire backlog.
-    pub(crate) async fn project_declared_conversation_identity_pages(
+    pub(crate) async fn update_declared_conversation_identity_pages(
         &self,
         live_after: Option<&str>,
         history_before: Option<&str>,
@@ -116,7 +135,7 @@ impl Database {
         let started = std::time::Instant::now();
         let budget = limit;
         let live_budget = (budget + 1) / 2;
-        tracing::debug!(target: "mtc_identity_projection", stage = "live_page_start",
+        tracing::debug!(target: "mtc_identity_update", stage = "live_page_start",
             ?live_after, ?history_before, budget, "conversation identity progress");
         let live: Vec<String> = if let Some(after) = live_after {
             sqlx::query_scalar(IDENTITY_FORWARD_PAGE)
@@ -137,14 +156,14 @@ impl Database {
         }
         .cloned()
         .or_else(|| live_after.map(str::to_owned));
-        tracing::debug!(target: "mtc_identity_projection", stage = "live_page_done",
+        tracing::debug!(target: "mtc_identity_update", stage = "live_page_done",
             count = live.len(), ?next_live, elapsed_ms = started.elapsed().as_millis() as u64,
             "conversation identity progress");
         let before = history_before
             .map(str::to_owned)
             .or_else(|| live.last().cloned());
         let history: Vec<String> = if let Some(before) = before {
-            tracing::debug!(target: "mtc_identity_projection", stage = "history_page_start",
+            tracing::debug!(target: "mtc_identity_update", stage = "history_page_start",
                 history_before = %before, "conversation identity progress");
             sqlx::query_scalar(IDENTITY_HISTORY_PAGE)
                 .bind(before)
@@ -155,7 +174,7 @@ impl Database {
             Vec::new()
         };
         let next_history = history.last().cloned().or_else(|| next_live.clone());
-        tracing::debug!(target: "mtc_identity_projection", stage = "history_page_done",
+        tracing::debug!(target: "mtc_identity_update", stage = "history_page_done",
             count = history.len(), ?next_history, wrapped = history.is_empty(),
             elapsed_ms = started.elapsed().as_millis() as u64,
             "conversation identity progress");
@@ -163,20 +182,20 @@ impl Database {
         ids.extend(history);
         let mut seen = std::collections::HashSet::new();
         ids.retain(|id| seen.insert(id.clone()));
-        if !self.project_conversation_identity_ids(ids).await {
+        if !self.update_conversation_identity_ids(ids).await {
             return Ok((
                 live_after.map(str::to_owned),
                 history_before.map(str::to_owned),
             ));
         }
-        tracing::debug!(target: "mtc_identity_projection", stage = "batch_done",
+        tracing::debug!(target: "mtc_identity_update", stage = "batch_done",
             ?next_live, ?next_history, elapsed_ms = started.elapsed().as_millis() as u64,
             "conversation identity progress");
         Ok((next_live, next_history))
     }
 
     #[cfg(test)]
-    pub(crate) async fn project_declared_conversation_identities(
+    pub(crate) async fn update_declared_conversation_identities(
         &self,
         after: Option<&str>,
         limit: i64,
@@ -187,13 +206,13 @@ impl Database {
             .fetch_all(&self.pool)
             .await?;
         let next = ids.last().cloned();
-        if !self.project_conversation_identity_ids(ids).await {
+        if !self.update_conversation_identity_ids(ids).await {
             return Ok(after.map(str::to_owned));
         }
         Ok(next)
     }
 
-    async fn project_conversation_identity_ids(&self, ids: Vec<String>) -> bool {
+    async fn update_conversation_identity_ids(&self, ids: Vec<String>) -> bool {
         let eligible = "c.projected_at IS NULL AND c.key_snapshot_json IS NOT NULL
             AND t.projected_at IS NOT NULL AND t.tenant_id = c.tenant_id AND t.key_id = c.key_id
             AND NOT EXISTS (SELECT 1 FROM conversation_observations o WHERE o.request_id = c.request_id)
@@ -205,7 +224,7 @@ impl Database {
             let started = std::time::Instant::now();
             let result = async {
                 let request_id = parse_uuid(id.clone())?;
-                tracing::debug!(target: "mtc_identity_projection", stage = "preflight_start",
+                tracing::debug!(target: "mtc_identity_update", stage = "preflight_start",
                     %request_id, "conversation identity progress");
                 // Read/parse metadata before taking the shared stats writer.
                 // Invalid/unrelated historical rows must not queue on that lock.
@@ -226,19 +245,26 @@ impl Database {
                 {
                     return Ok("undeclared_identity");
                 }
-                let Some(paths) = self.prepare_identity_candidate_paths(request_id, &row).await? else {
+                let Some(paths) = self
+                    .prepare_identity_candidate_paths(request_id, &row)
+                    .await?
+                else {
                     return Ok("undeclared_identity");
                 };
-                tracing::debug!(target: "mtc_identity_projection", stage = "transaction_start",
+                tracing::debug!(target: "mtc_identity_update", stage = "transaction_start",
                     %request_id, "conversation identity progress");
                 let mut transaction = self.begin_write_transaction().await?;
-                tracing::debug!(target: "mtc_identity_projection", stage = "stats_lock_start",
+                tracing::debug!(target: "mtc_identity_update", stage = "stats_lock_start",
                     %request_id, "conversation identity progress");
-                if !super::super::super::projection_lock::try_lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await? {
+                if !super::super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(
+                    &mut transaction,
+                )
+                .await?
+                {
                     transaction.rollback().await?;
-                    return Ok("projection_busy");
+                    return Ok("stats_writer_busy");
                 }
-                tracing::debug!(target: "mtc_identity_projection", stage = "row_lock_start",
+                tracing::debug!(target: "mtc_identity_update", stage = "row_lock_start",
                     %request_id, "conversation identity progress");
                 let lock = match self.backend {
                     DatabaseBackend::PostgreSql => " FOR UPDATE OF c SKIP LOCKED",
@@ -252,39 +278,45 @@ impl Database {
                     .await?;
                 let Some(row) = row else {
                     transaction.rollback().await?;
-                    return Ok("projection_busy");
+                    return Ok("stats_writer_busy");
                 };
-                let outcome = "projection_checked";
+                let outcome = "identity_checked";
                 {
-                    tracing::debug!(target: "mtc_identity_projection", stage = "projection_start",
+                    tracing::debug!(target: "mtc_identity_update", stage = "archive_start",
                         %request_id, "conversation identity progress");
-                    if let Err(error) = self.project_conversation_identity_row_in_transaction(
-                        &mut transaction, request_id, row, &paths,
-                    ).await {
+                    if let Err(error) = self
+                        .update_conversation_identity_row_in_transaction(
+                            &mut transaction,
+                            request_id,
+                            row,
+                            &paths,
+                        )
+                        .await
+                    {
                         transaction.rollback().await?;
                         return Err(error);
                     }
                     // The helper can legitimately skip after its final fences.
-                    // Report a checked projection, not an unverified publication.
+                    // Report a checked archive, not an unverified publication.
                 }
-                tracing::debug!(target: "mtc_identity_projection", stage = "commit_start",
+                tracing::debug!(target: "mtc_identity_update", stage = "commit_start",
                     %request_id, "conversation identity progress");
                 transaction.commit().await?;
                 Ok::<&'static str, ConversationContentError>(outcome)
             }
             .await;
-            if matches!(result, Ok("projection_busy")) {
+            if matches!(result, Ok("stats_writer_busy")) {
                 return false;
             }
             match result {
-                Ok(outcome) => tracing::debug!(target: "mtc_identity_projection",
+                Ok(outcome) => tracing::debug!(target: "mtc_identity_update",
                     stage = "request_done", request_id = %id, outcome,
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "conversation identity progress"),
                 Err(error) => {
                     let retry_without_advancing = error.retry_after_confirmed_rollback();
                     let error = AppError::from(error);
-                    tracing::debug!(target: "mtc_identity_projection", stage = "request_done",
+                    tracing::debug!(target: "mtc_identity_update", stage = "request_done",
                         request_id = %id, outcome = "error",
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         "conversation identity progress");
@@ -298,7 +330,7 @@ impl Database {
         true
     }
 
-    async fn project_conversation_identity_row_in_transaction(
+    async fn update_conversation_identity_row_in_transaction(
         &self,
         transaction: &mut Transaction<'_, Any>,
         request_id: Uuid,
@@ -314,7 +346,7 @@ impl Database {
             && (terminal
                 .try_get::<Option<i64>, _>("projected_at")?
                 .is_none()
-                || super::super::terminal_projection::statistics_pruned_in_transaction(
+                || super::super::terminal_stats_write::statistics_pruned_in_transaction(
                     transaction,
                     terminal.try_get("created_at")?,
                 )
@@ -339,7 +371,7 @@ impl Database {
             return Ok(());
         }
         let Some(snapshot) = row.try_get::<Option<String>, _>("key_snapshot_json")? else {
-            // Older receipts retain their existing body projection path.
+            // Older receipts retain their existing body archive path.
             return Ok(());
         };
         let snapshot: serde_json::Value = serde_json::from_str(&snapshot)
@@ -374,7 +406,7 @@ impl Database {
                 upstream_response_id: response_id.as_deref(),
                 observed_at: row.try_get("observed_at")?,
                 attach_request_record: true,
-                content_materialized: true,
+                content_stored: true,
             },
             None,
             Some(prepared_paths),

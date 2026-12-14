@@ -1,5 +1,5 @@
 use super::*;
-use crate::archive::semantic_reader::{self, Projection, Selection};
+use crate::archive::semantic_reader::{self, SelectedContent, Selection};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -36,7 +36,7 @@ pub(super) async fn project(
     scope: &BoundSession,
     position: &Continuation,
     selection: Selection,
-) -> Result<Projection, AppError> {
+) -> Result<SelectedContent, AppError> {
     let instance = position.instance_id.as_deref().ok_or_else(invalid)?;
     let download = scope
         .open_atom(state, position.revision, position.page.as_ref(), instance)

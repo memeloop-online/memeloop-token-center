@@ -864,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn native_auth_projection_ignores_settings_but_requires_subject_and_real_expiry() {
+    fn native_auth_fields_ignores_settings_but_requires_subject_and_real_expiry() {
         let source = json!({
             "accessToken":jwt(json!({"sub":"cursor-native-subject", "exp":100})),
             "refreshToken":"native-refresh-fixture", "email":"display@example.test",

@@ -1,17 +1,17 @@
 use super::*;
 use crate::conversation::ConversationHints;
 use crate::db::requests::conversations::{
-    ConversationProjectionEnqueueInput, enqueue_conversation_projection_in_transaction,
+    ConversationArchiveEnqueueInput, enqueue_conversation_archive_in_transaction,
 };
 
 #[tokio::test]
-async fn sqlite_unknown_finance_allows_operational_conversation_projection() {
+async fn sqlite_unknown_finance_allows_operational_conversation_archive() {
     contract(Fixture::sqlite().await).await;
     enqueue_contract(Fixture::sqlite().await).await;
 }
 
 #[tokio::test]
-async fn postgres_unknown_finance_allows_operational_conversation_projection() {
+async fn postgres_unknown_finance_allows_operational_conversation_archive() {
     let Some(fixture) = Fixture::postgres().await else {
         return;
     };
@@ -33,7 +33,7 @@ async fn enqueue_contract(fixture: Fixture) {
     assert!(
         fixture
             .database
-            .enqueue_operational_conversation_projection(&fixture.claim, receipt, &conversation)
+            .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation)
             .await
             .is_err()
     );
@@ -46,14 +46,14 @@ async fn enqueue_contract(fixture: Fixture) {
     assert!(
         fixture
             .database
-            .enqueue_operational_conversation_projection(&forged, receipt, &conversation)
+            .enqueue_operational_conversation_archive(&forged, receipt, &conversation)
             .await
             .is_err()
     );
     assert!(
         fixture
             .database
-            .enqueue_operational_conversation_projection(
+            .enqueue_operational_conversation_archive(
                 &fixture.claim,
                 Uuid::now_v7(),
                 &conversation,
@@ -64,14 +64,14 @@ async fn enqueue_contract(fixture: Fixture) {
     for _ in 0..2 {
         fixture
             .database
-            .enqueue_operational_conversation_projection(&fixture.claim, receipt, &conversation)
+            .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation)
             .await
             .unwrap();
     }
     let owner = Uuid::now_v7();
     let tasks = fixture
         .database
-        .claim_conversation_projection_tasks(owner, 1)
+        .claim_conversation_archive_tasks(owner, 1)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
@@ -89,13 +89,13 @@ async fn enqueue_contract(fixture: Fixture) {
     assert!(
         fixture
             .database
-            .project_claimed_conversation_projection_task(owner, fixture.claim.request_id)
+            .archive_claimed_conversation_task(owner, fixture.claim.request_id)
             .await
             .unwrap()
     );
     fixture
         .database
-        .enqueue_operational_conversation_projection(&fixture.claim, receipt, &conversation)
+        .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation)
         .await
         .unwrap();
     let remaining: i64 = sqlx::query_scalar(
@@ -125,9 +125,9 @@ async fn contract(fixture: Fixture) {
     assert_eq!(active[0].active_requests, 1);
     let hints = ConversationHints::default();
     let mut transaction = fixture.database.begin_write_transaction().await.unwrap();
-    enqueue_conversation_projection_in_transaction(
+    enqueue_conversation_archive_in_transaction(
         &mut transaction,
-        ConversationProjectionEnqueueInput {
+        ConversationArchiveEnqueueInput {
             request_id,
             key: &fixture.key,
             hints: &hints,
@@ -142,7 +142,7 @@ async fn contract(fixture: Fixture) {
     let owner = Uuid::now_v7();
     let tasks = fixture
         .database
-        .claim_conversation_projection_tasks(owner, 1)
+        .claim_conversation_archive_tasks(owner, 1)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
@@ -151,7 +151,7 @@ async fn contract(fixture: Fixture) {
     assert!(
         !fixture
             .database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -188,7 +188,7 @@ async fn contract(fixture: Fixture) {
     assert_eq!(stats_outcome, "applied");
     let tasks = fixture
         .database
-        .claim_conversation_projection_tasks(owner, 1)
+        .claim_conversation_archive_tasks(owner, 1)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
@@ -205,7 +205,7 @@ async fn contract(fixture: Fixture) {
     assert!(
         fixture
             .database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -238,7 +238,7 @@ async fn contract(fixture: Fixture) {
     assert!(
         !fixture
             .database
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );

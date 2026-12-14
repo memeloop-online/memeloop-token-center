@@ -125,7 +125,7 @@ impl Database {
             .ok_or(AppError::NotFound)?;
         let mut refs: RequestArchiveRefs =
             serde_json::from_value(snapshot.read_model["archive"].clone())
-                .map_err(|_| AppError::internal("history_archive_projection_missing"))?;
+                .map_err(|_| AppError::internal("history_archive_summary_missing"))?;
         // All read surfaces use the same corrected public entity, even when the
         // locator was captured from a source's more specialized detail reader.
         refs.view = serde_json::from_value(snapshot.payload.ok_or(AppError::NotFound)?)
@@ -196,17 +196,17 @@ impl Database {
     }
 
     fn history_capture_definitions(&self) -> Result<Vec<CaptureDefinition>, HistoryError> {
-        self.history_capture_definitions_with_upstream_projection(true)
+        self.history_capture_definitions_with_upstream_changes(true)
     }
 
-    fn history_capture_definitions_with_upstream_projection(
+    fn history_capture_definitions_with_upstream_changes(
         &self,
         projected_updates_only: bool,
     ) -> Result<Vec<CaptureDefinition>, HistoryError> {
-        self.history_capture_definitions_with_projection_guards(projected_updates_only, true)
+        self.history_capture_definitions_with_change_guards(projected_updates_only, true)
     }
 
-    fn history_capture_definitions_with_projection_guards(
+    fn history_capture_definitions_with_change_guards(
         &self,
         projected_updates_only: bool,
         terminal_lease_guard: bool,
@@ -355,7 +355,7 @@ impl Database {
                     projected_updates_only && table == "upstream_accounts" && event == "UPDATE";
                 let generation_event_guard =
                     generation_receipt_guard && table == "generation_jobs" && event == "UPDATE";
-                let projection_guard = if generation_event_guard
+                let change_guard = if generation_event_guard
                     && matches!(self.backend, DatabaseBackend::PostgreSql)
                 {
                     "IF (to_jsonb(OLD) - 'request_event_envelope_json') IS NOT DISTINCT FROM (to_jsonb(NEW) - 'request_event_envelope_json') THEN RETURN NULL; END IF; "
@@ -384,7 +384,7 @@ impl Database {
                     ""
                 };
                 let body = format!(
-                    "BEGIN IF (SELECT mode FROM request_history_state WHERE id=1)='off' THEN RETURN NULL; END IF; {projection_guard}PERFORM id FROM request_history_state WHERE id = 1 FOR SHARE; IF (SELECT mode FROM request_history_state WHERE id=1)='off' THEN RETURN NULL; END IF; {identity_guard} {enqueue} RETURN NULL; END"
+                    "BEGIN IF (SELECT mode FROM request_history_state WHERE id=1)='off' THEN RETURN NULL; END IF; {change_guard}PERFORM id FROM request_history_state WHERE id = 1 FOR SHARE; IF (SELECT mode FROM request_history_state WHERE id=1)='off' THEN RETURN NULL; END IF; {identity_guard} {enqueue} RETURN NULL; END"
                 );
                 let manifest = format!(
                     "mtc-history-bootstrap-v1-{}",
@@ -1074,8 +1074,8 @@ impl Database {
             tracing::info!(
                 rows = immutable.len(),
                 capture_ms,
-                materialize_ms = phase.elapsed().as_millis() as u64,
-                "request history capture materialization timings"
+                build_envelope_ms = phase.elapsed().as_millis() as u64,
+                "request history capture storage timings"
             );
         }
         if !immutable.is_empty() {

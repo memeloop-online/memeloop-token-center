@@ -1,6 +1,6 @@
 //! One interpretation of retired raw ownership for readers and GC marks.
 //! This is reference classification, never permission to physically delete.
-use super::{ArchiveStore, CasArchiveObject, SemanticArchiveAuthority, SemanticProjectionState};
+use super::{ArchiveStore, CasArchiveObject, SemanticArchiveAuthority, SemanticCoverageState};
 use crate::error::AppError;
 use uuid::Uuid;
 
@@ -52,7 +52,7 @@ impl ArchiveStore {
             || authority.publication.request_id != request
             || authority.publication.revision != retirement.semantic_revision
             || authority.semantic_head.node_hash != retirement.semantic_leaf
-            || authority.coverage.projection_state != SemanticProjectionState::Complete
+            || authority.coverage.coverage_state != SemanticCoverageState::Complete
             || !authority.coverage.observed_terminal
             || !authority.coverage.gaps.is_empty()
         {

@@ -2,31 +2,31 @@ use uuid::Uuid;
 
 use super::super::*;
 
-/// A lease-owned metered settlement awaiting its read-model projections.
+/// A lease-owned metered settlement awaiting its read-model fields.
 ///
 /// The settlement itself has already committed. Projectors receive only the
 /// durable reservation identity, so they cannot alter the charged amount or
 /// the original request dimensions.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MeteredUsageProjectionTask {
+pub struct MeteredUsageWriteTask {
     pub reservation_id: Uuid,
 }
 
-const METERED_USAGE_PROJECTION_LEASE_MILLIS: i64 = 5 * 60 * 1_000;
+const METERED_USAGE_WRITE_LEASE_MILLIS: i64 = 5 * 60 * 1_000;
 
 impl Database {
     /// Claims a bounded set of unprojected metered settlements.
     ///
     /// PostgreSQL claimers use row locks with `SKIP LOCKED`. SQLite's immediate
     /// write transaction serializes the same selector. A worker crash leaves a
-    /// lease that expires into another exactly-once projection attempt.
-    pub async fn claim_metered_usage_projection_tasks(
+    /// lease that expires into another exactly-once fields attempt.
+    pub async fn claim_metered_usage_write_tasks(
         &self,
         lease_owner: Uuid,
         limit: i64,
-    ) -> Result<Vec<MeteredUsageProjectionTask>, AppError> {
+    ) -> Result<Vec<MeteredUsageWriteTask>, AppError> {
         let now = unix_millis();
-        let expires_at = now.saturating_add(METERED_USAGE_PROJECTION_LEASE_MILLIS);
+        let expires_at = now.saturating_add(METERED_USAGE_WRITE_LEASE_MILLIS);
         let mut transaction = self.begin_write_transaction().await?;
         let claimable = match self.backend {
             DatabaseBackend::PostgreSql => {
@@ -51,7 +51,7 @@ impl Database {
         transaction.commit().await?;
         rows.into_iter()
             .map(|row| {
-                Ok(MeteredUsageProjectionTask {
+                Ok(MeteredUsageWriteTask {
                     reservation_id: parse_uuid(row.try_get("reservation_id")?)?,
                 })
             })
@@ -62,14 +62,14 @@ impl Database {
     /// same transaction. It advances the account lifetime-usage state and the
     /// append-style usage read models; balances, prepaid key-budget state, and
     /// admission windows are never touched by this path.
-    pub async fn project_claimed_metered_usage_projection_task(
+    pub async fn apply_claimed_metered_usage_task(
         &self,
         lease_owner: Uuid,
         reservation_id: Uuid,
     ) -> Result<bool, AppError> {
         let reservation_id = reservation_id.to_string();
         let mut transaction = self.begin_write_transaction().await?;
-        lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
+        lock_request_stats_writer_in_transaction(&mut transaction).await?;
         let now = unix_millis();
         let select = match self.backend {
             DatabaseBackend::PostgreSql => {
@@ -108,10 +108,10 @@ impl Database {
         .try_get("matched_rows")?;
         if source_matches != 1 {
             return Err(AppError::Conflict(
-                "metered usage projection source no longer matches its settlement".into(),
+                "metered usage update source no longer matches its settlement".into(),
             ));
         }
-        super::super::billing::project_account_usage_in_transaction(
+        super::super::billing::apply_account_usage_in_transaction(
             &mut transaction,
             &account_id,
             actual_micros,
@@ -120,7 +120,7 @@ impl Database {
         .await?;
 
         // Token requests have exactly one request fact. Asynchronous generation
-        // jobs have no request row and already own their generation projections,
+        // jobs have no request row and already own their generation fields,
         // so they only need the durable acknowledgement below.
         let request_ids = sqlx::query(
             "SELECT id FROM request_records WHERE reservation_id = $1 AND key_id = $2 AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox terminal WHERE terminal.reservation_id = $1) ORDER BY id ASC LIMIT 2",
@@ -160,7 +160,7 @@ impl Database {
                     "metered request fact is missing or does not match its settlement".into(),
                 ));
             }
-            // Conversation projection reclassifies its fact and builds the
+            // conversation archive reclassifies its fact and builds the
             // session rollups atomically. Avoid adding the same fact here when
             // that durable task exists: separate worker processes may claim
             // the two outboxes in either order.
@@ -171,7 +171,7 @@ impl Database {
             .fetch_one(&mut *transaction)
             .await?
             .try_get("queued")?;
-            project_metered_request_fact_in_transaction(
+            write_metered_request_fact_in_transaction(
                 &mut transaction,
                 &request_id,
                 deferred_conversation == 0,
@@ -190,7 +190,7 @@ impl Database {
         .await?;
         if acknowledged.rows_affected() != 1 {
             return Err(AppError::Conflict(
-                "metered usage projection lease ownership changed".into(),
+                "metered usage update lease ownership changed".into(),
             ));
         }
         transaction.commit().await?;
@@ -198,13 +198,13 @@ impl Database {
     }
 }
 
-pub(super) async fn project_metered_request_fact_in_transaction(
+pub(super) async fn write_metered_request_fact_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
     project_session_rollups: bool,
     direction: i64,
 ) -> Result<(), AppError> {
-    lock_request_stats_projection_writer_in_transaction(transaction).await?;
+    lock_request_stats_writer_in_transaction(transaction).await?;
     sqlx::query(
         "INSERT INTO usage_daily_aggregates (key_id, day_bucket, model, status_class, error_code, requests, input_tokens, output_tokens, cost_micros) SELECT key_id, created_at / 86400000, model, status_class, error_code, CAST($2 AS BIGINT) * (1), CAST($2 AS BIGINT) * (CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE input_tokens END), CAST($2 AS BIGINT) * (CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE output_tokens END), CAST($2 AS BIGINT) * (cost_micros) FROM request_stats_facts WHERE request_id = $1 ON CONFLICT(key_id, day_bucket, model, status_class, error_code) DO UPDATE SET requests = usage_daily_aggregates.requests + excluded.requests, input_tokens = usage_daily_aggregates.input_tokens + excluded.input_tokens, output_tokens = usage_daily_aggregates.output_tokens + excluded.output_tokens, cost_micros = usage_daily_aggregates.cost_micros + excluded.cost_micros",
     )
@@ -255,10 +255,10 @@ pub(super) async fn project_metered_request_fact_in_transaction(
         .await?;
     }
     if project_session_rollups {
-        add_request_fact_to_session_projection_in_transaction(transaction, request_id, direction)
+        add_request_fact_to_session_rollup_in_transaction(transaction, request_id, direction)
             .await?;
     }
-    project_metered_request_analysis_in_transaction(
+    update_metered_request_analysis_in_transaction(
         transaction,
         request_id,
         "usage_analysis_hourly",
@@ -267,7 +267,7 @@ pub(super) async fn project_metered_request_fact_in_transaction(
         direction,
     )
     .await?;
-    project_metered_request_analysis_in_transaction(
+    update_metered_request_analysis_in_transaction(
         transaction,
         request_id,
         "usage_analysis_daily",
@@ -312,7 +312,7 @@ pub(super) async fn project_metered_request_fact_in_transaction(
     Ok(())
 }
 
-async fn project_metered_request_analysis_in_transaction(
+async fn update_metered_request_analysis_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
     table: &str,

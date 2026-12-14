@@ -113,8 +113,8 @@ export function assertUnknownArchiveEvidence(row: Record<string, unknown>, archi
 
 export function assertUnknownSemanticEvidence(row: Record<string, unknown>, previous?: Record<string, unknown>): Record<string, unknown> {
   assert(row.observation_count === 1, "unknown must project exactly one conversation observation");
-  assert(row.stats_outcome === "applied" && row.projection_outcome === "session_body",
-    "unknown must retain separate statistics and semantic projection receipts");
+  assert(row.stats_outcome === "applied" && row.archive_outcome === "session_body",
+    "unknown must retain separate statistics and semantic archive receipts");
   // Both outboxes publish the same public event kind; the scoped ID set
   // proves distinct publications without assuming commit order.
   const projectedEventIds = typeof row.projected_event_ids === "string" ? row.projected_event_ids.split(",") : [];
@@ -122,19 +122,19 @@ export function assertUnknownSemanticEvidence(row: Record<string, unknown>, prev
     && projectedEventIds.every(Boolean) && new Set(projectedEventIds).size === 2,
     "unknown must publish two distinct scoped projected events (statistics and semantics)");
   if (previous) assert(JSON.stringify(projectedEventIds) === JSON.stringify(previous.projected_event_ids),
-    "projection replay must preserve event IDs");
-  for (const field of ["stats_projected_at", "projection_completed", "operational_completed"]) {
-    assert(typeof row[field] === "number" && row[field] > 0, "semantic projection must commit with operational evidence");
+    "archive replay must preserve event IDs");
+  for (const field of ["stats_projected_at", "archive_completed", "operational_completed"]) {
+    assert(typeof row[field] === "number" && row[field] > 0, "semantic archive must commit with operational evidence");
     if (previous) assert(row[field] === previous[field], `semantic replay must preserve timestamp: ${field}`);
   }
-  assert(row.projection_observed_at === row.operational_completed, "semantic projection must use its operational receipt timestamp");
+  assert(row.archive_observed_at === row.operational_completed, "semantic archive must use its operational receipt timestamp");
   for (const [field, owner] of Object.entries({
     observation_request_id: "request_id", observation_key_id: "key_id",
     cluster_tenant_id: "tenant_id", cluster_principal_id: "principal_id",
     observation_cluster_id: "request_cluster_id",
-    projection_tenant_id: "tenant_id", projection_key_id: "key_id", projection_principal_id: "principal_id",
+    archive_tenant_id: "tenant_id", archive_key_id: "key_id", archive_principal_id: "principal_id",
   })) {
-    assert(typeof row[owner] === "string" && row[owner] !== "" && row[field] === row[owner], `semantic projection must retain exact ownership: ${field}`);
+    assert(typeof row[owner] === "string" && row[owner] !== "" && row[field] === row[owner], `semantic archive must retain exact ownership: ${field}`);
   }
   const evidence = Object.fromEntries([
     "request_id", "tenant_id", "key_id", "principal_id", "operational_receipt_id",
@@ -144,7 +144,7 @@ export function assertUnknownSemanticEvidence(row: Record<string, unknown>, prev
     if (previous) assert(row[field] === previous[field], `semantic replay must preserve identity: ${field}`);
     return [field, row[field]];
   }));
-  return { ...evidence, observation_count: 1, projected_event_count: projectedEventIds.length, projected_event_ids: projectedEventIds, stats_projected_at: row.stats_projected_at, projection_completed: row.projection_completed, operational_completed: row.operational_completed };
+  return { ...evidence, observation_count: 1, projected_event_count: projectedEventIds.length, projected_event_ids: projectedEventIds, stats_projected_at: row.stats_projected_at, archive_completed: row.archive_completed, operational_completed: row.operational_completed };
 }
 
 function pendingReceipt(directory: string, receiptId: string): PendingReceipt | undefined {
@@ -601,9 +601,9 @@ export async function run(binary: string, output: string): Promise<boolean> {
                   v.id AS observation_id, v.request_id AS observation_request_id,
                   v.key_id AS observation_key_id, v.cluster_id AS observation_cluster_id,
                   c.tenant_id AS cluster_tenant_id, c.principal_id AS cluster_principal_id,
-                  x.tenant_id AS projection_tenant_id, x.key_id AS projection_key_id,
-                  x.principal_id AS projection_principal_id, x.projected_at AS projection_completed,
-                  x.observed_at AS projection_observed_at, x.statistics_outcome AS projection_outcome
+                  x.tenant_id AS archive_tenant_id, x.key_id AS archive_key_id,
+                  x.principal_id AS archive_principal_id, x.projected_at AS archive_completed,
+                  x.observed_at AS archive_observed_at, x.statistics_outcome AS archive_outcome
                 FROM request_records q JOIN usage_reservations r ON r.id = q.reservation_id
                 JOIN key_records k ON k.id = q.key_id AND k.tenant_id = q.tenant_id
                 JOIN pending_proxy_settlements p ON p.request_id = q.id AND p.reservation_id = r.id
@@ -628,13 +628,13 @@ export async function run(binary: string, output: string): Promise<boolean> {
                 "spool_state", "spool_plain_bytes", "spool_cipher_bytes", "chunk_count",
                 "request_object", "bound_locator", "body_byte_count", "body_blake3", "source_intent_digest",
                 "event_count", "fact_count", "stats_projected_at",
-                "observation_count", "projected_event_count", "projection_completed",
+                "observation_count", "projected_event_count", "archive_completed",
               ].map((field) => [field, unknown[field]])) : null;
               drainEvidence.durable_receipt_found = receipt !== undefined;
               if (!unknown || unknown.unknown_reason === null || !receipt || unknown.spool_state === null || unknown.spool_state === "capturing") {
                 await delay(100); continue;
               }
-              if (unknown.projection_completed === null || unknown.stats_projected_at === null) { await delay(100); continue; }
+              if (unknown.archive_completed === null || unknown.stats_projected_at === null) { await delay(100); continue; }
               retainedRequestCipherBytes = assertUnknownFinancialEvidence(unknown, receipt);
               const requestArchive = assertUnknownArchiveEvidence(unknown, archive);
               const semantics = assertUnknownSemanticEvidence(unknown, previousSemantics);
@@ -813,7 +813,7 @@ export async function run(binary: string, output: string): Promise<boolean> {
         entry.finished_at_ms = performance.now();
         entry.drain_duration_ms = entry.finished_at_ms - drainStarted;
         sample();
-        // Background archive/projection work can peak after client delivery.
+        // Background archive and statistics work can peak after client delivery.
         // Attribute those continuously collected samples to this phase too.
         const samples = report.samples.slice(from);
         entry.peak_rss_mib = Math.max(...samples.map((s: any) => s.rss_mib));

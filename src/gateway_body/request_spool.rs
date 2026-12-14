@@ -1001,9 +1001,9 @@ impl RequestSpool {
         }
     }
 
-    pub(crate) async fn read_prepaid_projection(
+    pub(crate) async fn read_with_decode_permit(
         &self,
-        permit: &super::memory::ConversationProjectionPermit,
+        permit: &super::memory::ConversationDecodePermit,
     ) -> Result<Bytes, RequestSpoolReadError> {
         if !permit.covers(self.len()) {
             return Err(RequestSpoolReadError);
@@ -1019,7 +1019,7 @@ impl RequestSpool {
         self.read_legacy_body().await
     }
 
-    /// Test-only materialization: production callers use the prepaid projection
+    /// Test-only decoding: production callers use the prepaid decode budget
     /// reader or stream. The collection belongs to the test's expected-value
     /// workspace, not an unaccounted production body allocation.
     #[cfg(test)]
@@ -1825,7 +1825,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepaid_projection_reads_without_acquiring_a_second_body_lease() {
+    async fn prepaid_decode_reads_without_acquiring_a_second_body_lease() {
         let directory = tempfile::tempdir().unwrap();
         let admission = RequestSpoolAdmission::new(directory.path().to_owned());
         let budget = super::super::memory::ProxyMemoryBudget::new(192 * 1024);
@@ -1842,14 +1842,14 @@ mod tests {
             )
             .await
             .unwrap();
-        let projection = memory
-            .reserve_conversation_projection(bytes.len(), 1, tokio::time::Instant::now())
+        let decode_budget = memory
+            .reserve_conversation_decode(bytes.len(), 1, tokio::time::Instant::now())
             .unwrap();
         let before = budget.snapshot().0;
         assert_eq!(before, 192 * 1024);
         let actual = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            source.read_prepaid_projection(&projection),
+            source.read_with_decode_permit(&decode_budget),
         )
         .await
         .unwrap()
@@ -1857,7 +1857,7 @@ mod tests {
         assert_eq!(actual, bytes);
         assert_eq!(budget.snapshot().0, before);
         drop(actual);
-        drop(projection);
+        drop(decode_budget);
         drop(source);
         assert_eq!(budget.snapshot().0, 0);
         assert_eq!(file_count(directory.path()), 0);

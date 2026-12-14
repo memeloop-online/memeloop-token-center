@@ -107,7 +107,7 @@ impl Database {
         rows.into_iter().map(entitlement_view).collect()
     }
 
-    /// Self-service projection bound to the stable key identity. The join goes
+    /// Self-service fields bound to the stable key identity. The join goes
     /// through the durable credit account, so rotating credential material does
     /// not move subscription history and no caller-supplied tenant is trusted.
     pub async fn list_cloud_entitlements_for_key(

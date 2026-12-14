@@ -134,7 +134,7 @@ async fn native_kimi_chat_uses_its_prepaid_workspace_under_budget_contention() {
         .unwrap();
         assert!(planned.request_workspace.is_some());
         let readmitted = state.proxy_memory_budget.snapshot();
-        let mut prepared = materialize_proxy_route(&state, planned).await.unwrap();
+        let mut prepared = load_proxy_route(&state, planned).await.unwrap();
         assert_eq!(state.proxy_memory_budget.snapshot(), readmitted);
         let forwarded: Value = serde_json::from_slice(&prepared.forwarded_body).unwrap();
         let content = forwarded["messages"][0]["content"].as_str().unwrap();

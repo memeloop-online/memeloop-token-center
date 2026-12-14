@@ -15,8 +15,8 @@ use super::{management_tenant, require_service};
 use crate::{
     AppState,
     db::{
-        MODEL_PICKER_ITEM_LIMIT, ModelPickerItem, ModelPickerProjectionFilter,
-        ModelPickerSelectionKind, unix_millis,
+        MODEL_PICKER_ITEM_LIMIT, ModelPickerFilter, ModelPickerItem, ModelPickerSelectionKind,
+        unix_millis,
     },
     error::AppError,
     provider::canonicalize_provider_driver,
@@ -140,7 +140,7 @@ pub(super) async fn list_model_picker_options(
         decode_cursor(query.cursor.as_deref(), &scope_sha256, query.selection_kind)?;
     let mut data = state
         .db
-        .model_picker_projection(ModelPickerProjectionFilter {
+        .list_model_picker_items(ModelPickerFilter {
             tenant_external_id: &tenant,
             selection_kind: query.selection_kind,
             query: search,
@@ -277,7 +277,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cursor_is_bound_to_the_complete_projection_scope() {
+    fn cursor_is_bound_to_the_complete_picker_scope() {
         let account = Uuid::now_v7();
         let scope = ModelPickerCursorScope {
             tenant_external_id: "tenant-a",

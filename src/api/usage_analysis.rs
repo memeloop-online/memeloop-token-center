@@ -9,15 +9,15 @@ use uuid::Uuid;
 use super::{management_tenant, require_service};
 use crate::{
     AppState,
-    db::{UsageAnalysisFilter, UsageAnalysisProjection, UsageAnalysisUpstreamFilter},
+    db::{UsageAnalysisFilter, UsageAnalysisSection, UsageAnalysisUpstreamFilter},
     error::AppError,
     model::{UsageAnalysisResponse, UsageAnalysisTrendsResponse},
 };
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct UsageAnalysisQuery {
-    #[serde(default)]
-    projection: UsageAnalysisProjection,
+    #[serde(default, rename = "projection")]
+    section: UsageAnalysisSection,
     tenant_external_id: Option<String>,
     from_created_at: Option<i64>,
     to_created_at: Option<i64>,
@@ -72,11 +72,11 @@ pub(super) async fn internal_usage_analysis(
     headers: HeaderMap,
     Query(query): Query<UsageAnalysisQuery>,
 ) -> Result<Json<UsageAnalysisResponse>, AppError> {
-    let projection = query.projection;
+    let section = query.section;
     let (tenant, filter) = authorized_usage_analysis_query(&state, &headers, query).await?;
     let response = state
         .db
-        .projected_usage_analysis(tenant.as_deref(), filter, projection)
+        .usage_analysis_by_section(tenant.as_deref(), filter, section)
         .await?;
     Ok(Json(response))
 }
@@ -86,20 +86,20 @@ pub(super) async fn internal_usage_analysis_trends(
     headers: HeaderMap,
     Query(query): Query<UsageAnalysisQuery>,
 ) -> Result<Json<UsageAnalysisTrendsResponse>, AppError> {
-    let projection = query.projection;
+    let section = query.section;
     let (tenant, filter) = authorized_usage_analysis_query(&state, &headers, query).await?;
     if !matches!(
-        projection,
-        UsageAnalysisProjection::Full | UsageAnalysisProjection::Trends
+        section,
+        UsageAnalysisSection::Full | UsageAnalysisSection::Trends
     ) {
         return Err(AppError::BadRequest(
-            "the trends endpoint supports only full or trends projection".into(),
+            "the trends endpoint supports only full or trends section".into(),
         ));
     }
-    if projection == UsageAnalysisProjection::Trends {
+    if section == UsageAnalysisSection::Trends {
         let analysis = state
             .db
-            .projected_usage_analysis(tenant.as_deref(), filter, projection)
+            .usage_analysis_by_section(tenant.as_deref(), filter, section)
             .await?;
         return Ok(Json(UsageAnalysisTrendsResponse {
             from_created_at: analysis.from_created_at,

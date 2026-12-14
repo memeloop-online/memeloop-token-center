@@ -16,7 +16,7 @@ async fn postgres_rebuild_and_live_add_use_the_same_table_order() {
     db.migrate().await.unwrap();
     let mut seed = db.begin_write_transaction().await.unwrap();
     insert_fact(&mut seed, "first").await;
-    add_request_fact_to_session_projection_in_transaction(&mut seed, "first", 1)
+    add_request_fact_to_session_rollup_in_transaction(&mut seed, "first", 1)
         .await
         .unwrap();
     seed.commit().await.unwrap();
@@ -42,8 +42,7 @@ async fn postgres_rebuild_and_live_add_use_the_same_table_order() {
             .execute(&mut *tx)
             .await
             .unwrap();
-        rebuild_request_session_projection_in_transaction(&mut tx, "tenant", "key", "session")
-            .await?;
+        rebuild_request_session_rollup_in_transaction(&mut tx, "tenant", "key", "session").await?;
         tx.commit().await.map_err(AppError::from)
     });
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -62,7 +61,7 @@ async fn postgres_rebuild_and_live_add_use_the_same_table_order() {
             .await
             .unwrap();
         insert_fact(&mut tx, "second").await;
-        add_request_fact_to_session_projection_in_transaction(&mut tx, "second", 1).await?;
+        add_request_fact_to_session_rollup_in_transaction(&mut tx, "second", 1).await?;
         tx.commit().await.map_err(AppError::from)
     });
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -134,7 +133,7 @@ async fn seed_fallback(db: &Database) {
     let mut tx = db.begin_write_transaction().await.unwrap();
     for id in ["first", "second"] {
         insert_fact(&mut tx, id).await;
-        add_request_fact_to_session_projection_in_transaction(&mut tx, id, 1)
+        add_request_fact_to_session_rollup_in_transaction(&mut tx, id, 1)
             .await
             .unwrap();
     }
@@ -150,8 +149,8 @@ async fn execute_fallback(db: &Database) -> Result<(), AppError> {
     sqlx::query("UPDATE request_stats_facts SET session_id='new-session' WHERE request_id='first'")
         .execute(&mut *tx)
         .await?;
-    remove_request_fact_from_session_projection_in_transaction(&mut tx, &first_delta()).await?;
-    add_request_fact_to_session_projection_in_transaction(&mut tx, "first", 1).await?;
+    remove_request_fact_from_session_rollup_in_transaction(&mut tx, &first_delta()).await?;
+    add_request_fact_to_session_rollup_in_transaction(&mut tx, "first", 1).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -257,18 +256,18 @@ async fn postgres_replacement_gate_precedes_live_fact_and_rolls_back_cleanly() {
     let db = Arc::new(Database::connect_with_max(fixture.url(), 8).await.unwrap());
     db.migrate().await.unwrap();
     let mut seed = db.begin_write_transaction().await.unwrap();
-    lock_request_stats_projection_writer_in_transaction(&mut seed)
+    lock_request_stats_writer_in_transaction(&mut seed)
         .await
         .unwrap();
     insert_fact(&mut seed, "first").await;
-    add_request_fact_to_session_projection_in_transaction(&mut seed, "first", 1)
+    add_request_fact_to_session_rollup_in_transaction(&mut seed, "first", 1)
         .await
         .unwrap();
     seed.commit().await.unwrap();
 
     // Pause a replacement after DELETE, the exact absent-row race from production.
     let mut replacement = db.begin_write_transaction().await.unwrap();
-    lock_request_stats_projection_rebuild_in_transaction(&mut replacement)
+    lock_request_stats_rebuild_in_transaction(&mut replacement)
         .await
         .unwrap();
     sqlx::query("DELETE FROM session_usage_totals")
@@ -282,9 +281,9 @@ async fn postgres_replacement_gate_precedes_live_fact_and_rolls_back_cleanly() {
             .execute(&mut *tx)
             .await
             .unwrap();
-        lock_request_stats_projection_writer_in_transaction(&mut tx).await?;
+        lock_request_stats_writer_in_transaction(&mut tx).await?;
         insert_fact(&mut tx, "second").await;
-        add_request_fact_to_session_projection_in_transaction(&mut tx, "second", 1).await?;
+        add_request_fact_to_session_rollup_in_transaction(&mut tx, "second", 1).await?;
         tx.commit().await.map_err(AppError::from)
     });
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -304,7 +303,7 @@ async fn postgres_replacement_gate_precedes_live_fact_and_rolls_back_cleanly() {
         absent, 0,
         "live writer waits before publishing or locking its fact"
     );
-    rebuild_request_session_projection_in_transaction(&mut replacement, "tenant", "key", "session")
+    rebuild_request_session_rollup_in_transaction(&mut replacement, "tenant", "key", "session")
         .await
         .unwrap();
     replacement.commit().await.unwrap();
@@ -316,7 +315,7 @@ async fn postgres_replacement_gate_precedes_live_fact_and_rolls_back_cleanly() {
 
     // A failed replacement restores its DELETE and releases the gate, preserving facts.
     let mut failed = db.begin_write_transaction().await.unwrap();
-    lock_request_stats_projection_rebuild_in_transaction(&mut failed)
+    lock_request_stats_rebuild_in_transaction(&mut failed)
         .await
         .unwrap();
     sqlx::query("DELETE FROM session_usage_totals")
@@ -325,10 +324,10 @@ async fn postgres_replacement_gate_precedes_live_fact_and_rolls_back_cleanly() {
         .unwrap();
     failed.rollback().await.unwrap();
     let mut retry = db.begin_write_transaction().await.unwrap();
-    lock_request_stats_projection_rebuild_in_transaction(&mut retry)
+    lock_request_stats_rebuild_in_transaction(&mut retry)
         .await
         .unwrap();
-    rebuild_request_session_projection_in_transaction(&mut retry, "tenant", "key", "session")
+    rebuild_request_session_rollup_in_transaction(&mut retry, "tenant", "key", "session")
         .await
         .unwrap();
     retry.commit().await.unwrap();
@@ -356,7 +355,7 @@ async fn postgres_public_attach_waits_for_writer_before_source_access() {
     let db = Arc::new(Database::connect_with_max(fixture.url(), 8).await.unwrap());
     db.migrate().await.unwrap();
     let mut writer = db.begin_write_transaction().await.unwrap();
-    lock_request_stats_projection_writer_in_transaction(&mut writer)
+    lock_request_stats_writer_in_transaction(&mut writer)
         .await
         .unwrap();
     let attach_db = db.clone();
@@ -386,7 +385,7 @@ async fn postgres_public_attach_waits_for_writer_before_source_access() {
     let mut next = db.begin_write_transaction().await.unwrap();
     tokio::time::timeout(
         Duration::from_secs(3),
-        lock_request_stats_projection_writer_in_transaction(&mut next),
+        lock_request_stats_writer_in_transaction(&mut next),
     )
     .await
     .unwrap()
@@ -397,14 +396,14 @@ async fn postgres_public_attach_waits_for_writer_before_source_access() {
 async fn mixed_unlinked_delta_preserves_generation_without_replacement(db: &Database) {
     db.migrate().await.unwrap();
     let mut tx = db.begin_write_transaction().await.unwrap();
-    lock_request_stats_projection_rebuild_in_transaction(&mut tx)
+    lock_request_stats_rebuild_in_transaction(&mut tx)
         .await
         .unwrap();
     insert_fact(&mut tx, "first").await;
     sqlx::query("UPDATE request_stats_facts SET session_id='unlinked:key',created_at=3000 WHERE request_id='first'").execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO generation_stats_facts(job_id,tenant_id,key_id,created_at,model,status_class,error_code,upstream_account_id,duration_ms,cost_micros,billed_units,currency,modality,billing_unit,model_route_id) VALUES ('generation','tenant','key',2000,'image','success','','',5,11,2,'USD','image','image','')").execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO generation_stats_facts(job_id,tenant_id,key_id,created_at,model,status_class,error_code,upstream_account_id,duration_ms,cost_micros,billed_units,currency,modality,billing_unit,model_route_id) VALUES ('generation-eur','tenant','key',9000,'image','success','','',5,13,3,'EUR','image','image','')").execute(&mut *tx).await.unwrap();
-    rebuild_request_session_projection_in_transaction(&mut tx, "tenant", "key", "unlinked:key")
+    rebuild_request_session_rollup_in_transaction(&mut tx, "tenant", "key", "unlinked:key")
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -416,7 +415,7 @@ async fn mixed_unlinked_delta_preserves_generation_without_replacement(db: &Data
         sqlx::query("CREATE TRIGGER reject_session_replacement BEFORE INSERT ON session_usage_totals WHEN NEW.session_id='unlinked:key' BEGIN SELECT RAISE(ABORT,'unexpected full session replacement'); END").execute(&db.pool).await.unwrap();
     }
     let mut tx = db.begin_write_transaction().await.unwrap();
-    lock_request_stats_projection_rebuild_in_transaction(&mut tx)
+    lock_request_stats_rebuild_in_transaction(&mut tx)
         .await
         .unwrap();
     let moved = sqlx::query("UPDATE request_stats_facts SET session_id='new-session' WHERE request_id='first' AND session_id='unlinked:key'").execute(&mut *tx).await.unwrap();
@@ -424,13 +423,13 @@ async fn mixed_unlinked_delta_preserves_generation_without_replacement(db: &Data
     let mut delta = first_delta();
     delta.previous_session_id = "unlinked:key".into();
     delta.created_at = 3000;
-    remove_request_fact_from_session_projection_in_transaction(&mut tx, &delta)
+    remove_request_fact_from_session_rollup_in_transaction(&mut tx, &delta)
         .await
         .unwrap();
-    add_request_fact_to_session_projection_in_transaction(&mut tx, "first", 1)
+    add_request_fact_to_session_rollup_in_transaction(&mut tx, "first", 1)
         .await
         .unwrap();
-    merge_request_session_projection_in_transaction(
+    merge_request_session_rollup_in_transaction(
         &mut tx,
         "tenant",
         "key",

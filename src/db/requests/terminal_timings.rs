@@ -5,7 +5,7 @@ pub(crate) const STAGE_NAMES: [&str; 10] = [
     "tx_begin",
     "stats_gate",
     "outbox_claim",
-    "fact_projection",
+    "fact_write",
     "ack_update",
     "native_capture",
     "event_prepare",
@@ -13,12 +13,12 @@ pub(crate) const STAGE_NAMES: [&str; 10] = [
     "commit",
 ];
 #[derive(Clone, Copy)]
-pub(crate) enum ProjectionStage {
+pub(crate) enum StatsWriteStage {
     AccountReceipt,
     TxBegin,
     StatsGate,
     OutboxClaim,
-    FactProjection,
+    FactWrite,
     AckUpdate,
     NativeCapture,
     EventPrepare,
@@ -26,18 +26,18 @@ pub(crate) enum ProjectionStage {
     Commit,
 }
 
-pub(crate) struct TerminalProjectionTimings {
+pub(crate) struct TerminalStatsWriteTimings {
     pub micros: [u64; 10],
     pub failure_stage: Option<usize>,
-    current: ProjectionStage,
+    current: StatsWriteStage,
     started: Instant,
 }
-impl TerminalProjectionTimings {
+impl TerminalStatsWriteTimings {
     pub fn new() -> Self {
         Self {
             micros: [0; 10],
             failure_stage: None,
-            current: ProjectionStage::AccountReceipt,
+            current: StatsWriteStage::AccountReceipt,
             started: Instant::now(),
         }
     }
@@ -45,7 +45,7 @@ impl TerminalProjectionTimings {
         self.micros[self.current as usize] = self.micros[self.current as usize]
             .saturating_add(self.started.elapsed().as_micros().min(u64::MAX as u128) as u64);
     }
-    pub fn enter(&mut self, stage: ProjectionStage) {
+    pub fn enter(&mut self, stage: StatsWriteStage) {
         self.record();
         self.current = stage;
         self.started = Instant::now();
@@ -59,7 +59,7 @@ impl TerminalProjectionTimings {
 }
 
 #[derive(Default)]
-pub(crate) struct TerminalProjectionBatchTimings {
+pub(crate) struct TerminalStatsWriteBatchTimings {
     pub attempted: u64,
     pub projected: u64,
     pub deferred: u64,
@@ -68,8 +68,8 @@ pub(crate) struct TerminalProjectionBatchTimings {
     pub stage_max_us: [u64; 10],
     pub stage_failures: [u64; 10],
 }
-impl TerminalProjectionBatchTimings {
-    pub fn observe(&mut self, outcome: Option<bool>, timings: &TerminalProjectionTimings) {
+impl TerminalStatsWriteBatchTimings {
+    pub fn observe(&mut self, outcome: Option<bool>, timings: &TerminalStatsWriteTimings) {
         self.attempted += 1;
         match outcome {
             Some(true) => self.projected += 1,
@@ -91,12 +91,12 @@ mod tests {
     use super::*;
     #[test]
     fn sums_maxima_and_failures_preserve_outcomes() {
-        let mut batch = TerminalProjectionBatchTimings::default();
-        let mut t = TerminalProjectionTimings::new();
+        let mut batch = TerminalStatsWriteBatchTimings::default();
+        let mut t = TerminalStatsWriteTimings::new();
         t.micros = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         batch.observe(Some(true), &t);
         batch.observe(Some(false), &t);
-        t.failure_stage = Some(ProjectionStage::StatsGate as usize);
+        t.failure_stage = Some(StatsWriteStage::StatsGate as usize);
         batch.observe(None, &t);
         assert_eq!(
             (
@@ -129,10 +129,7 @@ mod tests {
             .await
             .unwrap();
         let (result, t) = db
-            .project_claimed_terminal_projection_with_timings(
-                uuid::Uuid::new_v4(),
-                uuid::Uuid::new_v4(),
-            )
+            .write_claimed_terminal_stats_with_timings(uuid::Uuid::new_v4(), uuid::Uuid::new_v4())
             .await;
         assert!(result.is_err());
         assert_eq!(t.failure_stage, Some(0));

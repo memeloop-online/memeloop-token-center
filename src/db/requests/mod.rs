@@ -1,7 +1,7 @@
 pub(crate) mod conversations;
 mod early_terminal;
 mod lifecycle;
-mod metered_projection;
+mod metered_usage_write;
 mod operational_terminal;
 pub(crate) mod owner;
 pub(crate) mod pending_settlement;
@@ -12,12 +12,12 @@ mod session_routing;
 mod settlement;
 mod started_duty;
 mod stats;
-mod terminal_projection;
 mod terminal_recovery;
+mod terminal_stats_write;
 pub use terminal_recovery::{TerminalRecoveryIdentity, TerminalRecoveryReport};
 pub(crate) mod terminal_timings;
 
-pub use conversations::ConversationProjectionTask;
+pub use conversations::ConversationArchiveTask;
 pub use conversations::{ConversationDetailFilter, ConversationListFilter};
 pub(crate) use conversations::{
     ConversationObservationInput, attach_conversation_upstream_response_in_transaction,
@@ -33,19 +33,19 @@ pub(crate) use lifecycle::{
     StartedProxyRequest, SwitchProxyCandidateInput, allocate_request_event_cursor_after_lock,
     insert_request_started_record_in_transaction, lock_request_event_cursor,
     publish_request_started_with_obligation_in_transaction, record_request_finished_in_transaction,
-    record_request_finished_with_projection_in_transaction,
+    record_request_finished_with_stats_in_transaction,
 };
 #[cfg(test)]
 pub(crate) use lifecycle::{
     allocate_request_event_cursor, claim_request_event_locator, claim_request_record_locator,
 };
-pub use metered_projection::MeteredUsageProjectionTask;
+pub use metered_usage_write::MeteredUsageWriteTask;
 pub(crate) use operational_terminal::{
     ExpiredProxyOwnerScan, PendingProxyOperationalTerminal, PendingProxyOperationalTerminalAck,
 };
 pub use queries::RequestListFilter;
 pub(crate) use queries::{
-    request_detail_accounting_projection, request_usage_basis_from_row, search_prefix,
+    request_detail_accounting_fields, request_usage_basis_from_row, search_prefix,
 };
 pub(crate) use session_routing::{
     KeyPairSignal, KeyPairTerminalInput, SessionRoutingTerminalInput, is_session_avoid_terminal,

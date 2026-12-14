@@ -16,9 +16,9 @@ const viewports = [320, 390, 768, 1024, 1440, 1920, 2560] as const;
 interface UsageAnalysisFixtureState {
   calls: string[];
   failSaves: boolean;
-  holdProjection?: string;
-  failProjection?: string;
-  releaseProjection?: () => void;
+  holdSection?: string;
+  failSection?: string;
+  releaseSection?: () => void;
   aborted: number;
   presets: { named: Array<{ name: string; ast: unknown; updated_at: number }>; recent: unknown[] };
 }
@@ -275,7 +275,7 @@ test('Usage analysis publishes completed data while the lazy chart module is pau
 test('usage overview renders before precise output speed and loads only the selected analysis', { timeout: 45_000 }, async (context) => {
   const executablePath = await localChromiumExecutable();
   if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for usage projection assertions');
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for usage section assertions');
     return context.skip('a local Chromium runtime is required');
   }
   const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
@@ -286,16 +286,16 @@ test('usage overview renders before precise output speed and loads only the sele
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/usage-analysis.html?holdProjection=output_rate`);
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/usage-analysis.html?holdSection=output_rate`);
     await page.locator('.usage-metrics').waitFor();
-    await page.waitForFunction(() => Boolean(window.usageAnalysisFixture.releaseProjection));
+    await page.waitForFunction(() => Boolean(window.usageAnalysisFixture.releaseSection));
     const calls = () => page.evaluate(() => window.usageAnalysisFixture.calls.filter(path => path.startsWith('/internal/v1/usage-analysis?')).map(path => new URL(path, location.origin).searchParams.get('projection')));
     assert.deepEqual(await calls(), ['overview', 'output_rate']);
     assert.equal(await page.locator('.usage-metrics [role="status"]').count(), 1, 'only output speed remains pending');
     await page.getByRole('button', { name: 'Filter', exact: true }).click();
     assert.equal(await page.getByRole('button', { name: 'Last 30 days', exact: true }).isEnabled(), true, 'a slow secondary query never disables filters');
     await page.locator('.typed-filter-dialog').getByRole('button', { name: 'Close', exact: true }).click();
-    await page.evaluate(() => window.usageAnalysisFixture.releaseProjection?.());
+    await page.evaluate(() => window.usageAnalysisFixture.releaseSection?.());
     await page.waitForFunction(() => !document.querySelector('.usage-metrics [role="status"]'));
     const summary = page.locator('.usage-metrics');
     assert.ok((await summary.innerText()).includes('44.44%'), 'TPS placeholders never replace overview totals');
@@ -304,19 +304,19 @@ test('usage overview renders before precise output speed and loads only the sele
     await page.locator('.usage-dimension-picker').getByRole('button', { name: 'Sessions', exact: true }).click();
     await page.waitForFunction(() => window.usageAnalysisFixture.calls.some(path => path.includes('projection=sessions')));
     // The tab label comes from central i18n ('Usage heatmap'); use the stable
-    // tab id and let the projection call below prove the semantic navigation.
+    // tab id and let the section call below prove the semantic navigation.
     await page.locator('#usage-tab-heatmap').click();
     await page.waitForFunction(() => window.usageAnalysisFixture.calls.some(path => path.includes('projection=heatmap')));
     await page.getByRole('tab', { name: 'Overview', exact: true }).click();
     await page.locator('.usage-metrics').waitFor();
-    assert.deepEqual(await calls(), ['overview', 'output_rate', 'dimensions', 'sessions', 'heatmap'], 'completed projections are reused within the exact applied scope');
+    assert.deepEqual(await calls(), ['overview', 'output_rate', 'dimensions', 'sessions', 'heatmap'], 'completed sections are reused within the exact applied scope');
   } finally { await browser.close(); await server.close(); }
 });
 
 test('usage overview skips the precise output speed whenever the applied range spans seven days or more', { timeout: 45_000 }, async (context) => {
   const executablePath = await localChromiumExecutable();
   if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for usage projection assertions');
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for usage section assertions');
     return context.skip('a local Chromium runtime is required');
   }
   const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
@@ -384,10 +384,10 @@ test('usage overview skips the precise output speed whenever the applied range s
   } finally { await browser.close(); await server.close(); }
 });
 
-test('usage dimension picker stays usable while a projection is pending or failed', { timeout: 45_000 }, async (context) => {
+test('usage dimension picker stays usable while a section is pending or failed', { timeout: 45_000 }, async (context) => {
   const executablePath = await localChromiumExecutable();
   if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for usage projection assertions');
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for usage section assertions');
     return context.skip('a local Chromium runtime is required');
   }
   const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
@@ -400,34 +400,34 @@ test('usage dimension picker stays usable while a projection is pending or faile
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     const pickerButton = (name: string) => page.locator('.usage-dimension-picker').getByRole('button', { name, exact: true });
 
-    // A held sessions projection must not strand the picker: switching back to
+    // A held sessions section must not strand the picker: switching back to
     // the cached models dimension aborts the stale request.
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/usage-analysis.html?holdProjection=sessions`);
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/usage-analysis.html?holdSection=sessions`);
     await page.locator('.usage-metrics').waitFor();
     await page.getByRole('tab', { name: 'Dimensions', exact: true }).click();
     await page.locator('.usage-dimension').waitFor();
     await pickerButton('Sessions').click();
     await page.waitForFunction(() => window.usageAnalysisFixture.calls.some((path) => path.includes('projection=sessions')));
-    assert.equal(await pickerButton('Models').isVisible(), true, 'the picker survives the pending sessions projection');
+    assert.equal(await pickerButton('Models').isVisible(), true, 'the picker survives the pending sessions section');
     await pickerButton('Models').click();
     await page.waitForFunction(() => window.usageAnalysisFixture.aborted >= 1);
     await page.locator('.usage-dimension').waitFor();
     assert.equal(await pickerButton('Models').getAttribute('aria-pressed'), 'true');
-    const projections = () => page.evaluate(() => window.usageAnalysisFixture.calls.filter((path) => path.startsWith('/internal/v1/usage-analysis?')).map((path) => new URL(path, location.origin).searchParams.get('projection')));
-    assert.equal((await projections()).filter((projection) => projection === 'dimensions').length, 1, 'returning to the cached dimension repeats no read');
-    await page.evaluate(() => window.usageAnalysisFixture.releaseProjection?.());
+    const sections = () => page.evaluate(() => window.usageAnalysisFixture.calls.filter((path) => path.startsWith('/internal/v1/usage-analysis?')).map((path) => new URL(path, location.origin).searchParams.get('projection')));
+    assert.equal((await sections()).filter((section) => section === 'dimensions').length, 1, 'returning to the cached dimension repeats no read');
+    await page.evaluate(() => window.usageAnalysisFixture.releaseSection?.());
 
-    // A failed projection keeps the picker visible so the cached dimension is
+    // A failed section keeps the picker visible so the cached dimension is
     // one click away and dismisses the error by showing its data.
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/usage-analysis.html?failProjection=sessions`);
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/usage-analysis.html?failSection=sessions`);
     await page.locator('.usage-metrics').waitFor();
     await page.getByRole('tab', { name: 'Dimensions', exact: true }).click();
     await page.locator('.usage-dimension').waitFor();
     await pickerButton('Sessions').click();
     await page.getByRole('alert').waitFor();
-    assert.equal(await pickerButton('Models').isVisible(), true, 'the picker survives the failed sessions projection');
+    assert.equal(await pickerButton('Models').isVisible(), true, 'the picker survives the failed sessions section');
     await pickerButton('Models').click();
     await page.locator('.usage-dimension').waitFor();
-    assert.equal(await page.getByRole('alert').count(), 0, 'showing the cached dimension clears the projection error');
+    assert.equal(await page.getByRole('alert').count(), 0, 'showing the cached dimension clears the section error');
   } finally { await browser.close(); await server.close(); }
 });

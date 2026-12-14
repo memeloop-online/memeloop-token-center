@@ -51,7 +51,7 @@ fn attempt() -> RequestEgressAttempt {
     }
 }
 
-async fn projection_contract(database: &Database) {
+async fn egress_contract(database: &Database) {
     let mut first = attempt();
     first.selected.member_name = None;
     database
@@ -315,7 +315,7 @@ async fn sqlite_egress_attempts_preserve_retries_snapshots_and_unknown_coverage(
     );
     let database = Database::connect(&database_url).await.unwrap();
     database.migrate().await.unwrap();
-    projection_contract(&database).await;
+    egress_contract(&database).await;
 }
 
 #[tokio::test]
@@ -325,7 +325,7 @@ async fn postgres_egress_attempts_preserve_retries_snapshots_and_unknown_coverag
     };
     let database = Database::connect(&database_url).await.unwrap();
     database.migrate().await.unwrap();
-    projection_contract(&database).await;
+    egress_contract(&database).await;
 }
 
 #[test]

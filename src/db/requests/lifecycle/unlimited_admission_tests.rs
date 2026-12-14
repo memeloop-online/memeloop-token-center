@@ -22,7 +22,7 @@ impl Fixture {
         let database = Database::connect_with_max(isolated.url(), 8)
             .await
             .unwrap()
-            .with_terminal_projection_enabled(crate::config::DEFAULT_TERMINAL_PROJECTION_ENABLED);
+            .with_terminal_stats_write_enabled(crate::config::DEFAULT_TERMINAL_STATS_WRITE_ENABLED);
         database.migrate().await.unwrap();
         let pepper = b"unlimited admission dedicated regression pepper";
         let issued = database
@@ -149,7 +149,7 @@ async fn postgres_unlimited_admission_and_terminal_ignore_shared_financial_and_s
             .await
             .unwrap();
     }
-    crate::db::projection_lock::lock_request_stats_projection_rebuild_in_transaction(&mut blocker)
+    crate::db::stats_lock::lock_request_stats_rebuild_in_transaction(&mut blocker)
         .await
         .unwrap();
 
@@ -221,7 +221,7 @@ async fn postgres_unlimited_admission_and_terminal_ignore_shared_financial_and_s
     assert_eq!(
         fixture
             .database
-            .claim_terminal_projection_tasks(stale, 32)
+            .claim_terminal_stats_write_tasks(stale, 32)
             .await
             .unwrap()
             .len(),
@@ -237,7 +237,7 @@ async fn postgres_unlimited_admission_and_terminal_ignore_shared_financial_and_s
     let owner = Uuid::now_v7();
     let tasks = fixture
         .database
-        .claim_terminal_projection_tasks(owner, 32)
+        .claim_terminal_stats_write_tasks(owner, 32)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 2);
@@ -245,21 +245,21 @@ async fn postgres_unlimited_admission_and_terminal_ignore_shared_financial_and_s
         assert!(
             !fixture
                 .database
-                .project_claimed_terminal_projection_task(stale, request_id)
+                .write_claimed_terminal_stats_task(stale, request_id)
                 .await
                 .unwrap()
         );
         assert!(
             fixture
                 .database
-                .project_claimed_terminal_projection_task(owner, request_id)
+                .write_claimed_terminal_stats_task(owner, request_id)
                 .await
                 .unwrap()
         );
         assert!(
             !fixture
                 .database
-                .project_claimed_terminal_projection_task(owner, request_id)
+                .write_claimed_terminal_stats_task(owner, request_id)
                 .await
                 .unwrap()
         );
@@ -318,7 +318,7 @@ async fn postgres_unlimited_contract_skips_hypothetical_hold_and_preserves_mode_
     assert_eq!(resized.reserved_micros, 0);
     assert_eq!(resized.enforcement_mode, EnforcementMode::MeteredUnlimited);
     let mut blocker = fixture.database.begin_write_transaction().await.unwrap();
-    crate::db::projection_lock::lock_request_stats_projection_rebuild_in_transaction(&mut blocker)
+    crate::db::stats_lock::lock_request_stats_rebuild_in_transaction(&mut blocker)
         .await
         .unwrap();
     let settled = tokio::time::timeout(
@@ -355,7 +355,7 @@ async fn postgres_unlimited_contract_skips_hypothetical_hold_and_preserves_mode_
 }
 
 #[tokio::test]
-async fn postgres_prepaid_terminal_releases_finance_before_statistical_projection() {
+async fn postgres_prepaid_terminal_releases_finance_before_stats_write() {
     let Some(fixture) = Fixture::postgres(EnforcementMode::Prepaid).await else {
         return;
     };
@@ -363,7 +363,7 @@ async fn postgres_prepaid_terminal_releases_finance_before_statistical_projectio
     let reservation = fixture.admit(request_id).await.unwrap();
     assert_eq!(reservation.reserved_micros, 30);
     let mut blocker = fixture.database.begin_write_transaction().await.unwrap();
-    crate::db::projection_lock::lock_request_stats_projection_rebuild_in_transaction(&mut blocker)
+    crate::db::stats_lock::lock_request_stats_rebuild_in_transaction(&mut blocker)
         .await
         .unwrap();
     tokio::time::timeout(

@@ -758,7 +758,7 @@ impl Database {
                 reservation_id: receipt.reservation_id,
             };
             target.publish(archive, id, &receipt.object).await?;
-            // The canonical root feeds the existing relational projection;
+            // The canonical root feeds the existing relational fields;
             // discarded attempts own their exact attempt root and no SQL row.
             return if held_carrier {
                 Ok(())
