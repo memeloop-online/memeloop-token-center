@@ -1,11 +1,12 @@
 import { useRef, useState } from 'react';
-import { Button, Input } from '@fluentui/react-components';
+import { Button, Input, Switch } from '@fluentui/react-components';
 import { api, ApiError } from '../api';
 import { LoadingState } from '../design-system';
 import { useI18n } from '../i18n';
 
 const endpoint = '/internal/v1/system-settings/runtime';
 const fields = [
+  'raw_body_backup_enabled',
   'operator_oidc_session_seconds', 'operator_oidc_membership_seconds', 'operator_oidc_flow_seconds',
   'group_routing_preparation_timeout_millis',
   'database_max_connections', 'database_aux_pool_max_connections',
@@ -13,7 +14,7 @@ const fields = [
 ] as const;
 
 type Policy = {
-  min: number; max: number; value: number; projector_value?: number;
+  min: number; max: number; value: number; inherited_value: number; projector_value?: number;
   source: 'operator' | 'helm' | 'application_default';
 };
 type Snapshot = { revision: number; settings: Record<string, number>; effective: Record<string, Policy> };
@@ -85,20 +86,29 @@ export function RuntimeSettings({ token }: { token: string }) {
         <p className="muted">{t('settings.runtimeTiming')}</p>
         {rows.map(({ key, policy, draft, invalid }) => {
           const id = `runtime-${key}`;
+          const backup = key === 'raw_body_backup_enabled';
+          const enabled = (draft === '' ? policy.inherited_value : Number(draft)) === 1;
           return <div className="request-config-row" key={key}>
             <label className="request-config-name" htmlFor={id}>{t(`settings.runtimeField.${key}`)}</label>
             <div className="request-config-input">
-              <Input id={id} inputMode="numeric" value={draft} placeholder={t('settings.runtimeInherit')}
+              {backup ? <Switch id={id} checked={enabled} disabled={!!busy} aria-describedby={`${id}-state`}
+                onChange={(_, data) => edit(key, data.checked ? '1' : '0')} />
+                : <Input id={id} inputMode="numeric" value={draft} placeholder={t('settings.runtimeInherit')}
                 aria-invalid={invalid} aria-describedby={`${id}-state${invalid ? ` ${id}-error` : ''}`}
-                disabled={!!busy} onChange={(_, data) => edit(key, data.value)} />
+                disabled={!!busy} onChange={(_, data) => edit(key, data.value)} />}
+              {backup && draft === '' && policy.source === 'operator' && <small role="status">
+                {t(enabled ? 'settings.runtimeBackupInheritOn' : 'settings.runtimeBackupInheritOff')}
+              </small>}
               {invalid && <small id={`${id}-error`} className="error-text" role="alert">{t('settings.runtimeRange', { min: policy.min, max: policy.max })}</small>}
               {draft !== '' && <Button appearance="subtle" size="small" disabled={!!busy}
                 onClick={() => edit(key, '')}>{t('settings.requestConfigClearOverride')}</Button>}
             </div>
             <div className="request-config-state" id={`${id}-state`}>
               <span className="status">{t(`settings.runtimeSource.${policy.source}`)}</span>
-              <small>{policy.projector_value === undefined ? t('settings.runtimeValue', { value: policy.value })
+              <small>{backup ? t(policy.value === 1 ? 'settings.runtimeBackupOn' : 'settings.runtimeBackupOff')
+                : policy.projector_value === undefined ? t('settings.runtimeValue', { value: policy.value })
                 : t('settings.runtimeWorkerValue', { value: policy.value, projector: policy.projector_value })}</small>
+              {backup && <small>{t('settings.runtimeBackupHint')}</small>}
               {key === 'group_routing_preparation_timeout_millis' && <small>{t('settings.runtimeRoutingZero')}</small>}
             </div>
           </div>;

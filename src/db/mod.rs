@@ -362,7 +362,7 @@ impl Drop for AdmissionConnection {
     }
 }
 
-enum AdmissionOwner {
+pub(crate) enum AdmissionOwner {
     Unowned,
     Initialize(Option<AdmissionConnection>),
 }

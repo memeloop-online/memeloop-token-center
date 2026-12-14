@@ -2517,6 +2517,12 @@ fn session_archive_unlinked_refs_from_row(row: AnyRow) -> Result<RequestArchiveR
 }
 
 fn locator_archive_projection(location: Option<&str>) -> (RequestArchiveState, Option<String>) {
+    if location == Some(crate::BODY_BACKUP_DISABLED) {
+        return (
+            RequestArchiveState::MetadataOnly,
+            Some("body_backup_disabled".to_owned()),
+        );
+    }
     if location.is_some_and(|location| {
         location.starts_with("metadata-only-json:")
             || location.starts_with("provider-reference-json:")

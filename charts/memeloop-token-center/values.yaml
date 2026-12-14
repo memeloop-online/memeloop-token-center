@@ -214,6 +214,10 @@ config:
     enabled: false
   # Keep compressed spool writes disabled until every gateway/control/worker
   # replica runs a reader that accepts both the legacy and compressed formats.
+  # New proxy request/response and conversation bodies only. Existing history,
+  # request metadata and financial settlement are independent of this setting.
+  rawBodyBackup:
+    enabled: true
   archiveSpoolCompression:
     enabled: false
   # Enable only after all readers understand versioned lossless text objects.

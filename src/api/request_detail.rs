@@ -158,6 +158,9 @@ fn archive_content_source(
     if reason == Some("raw_retired_semantic_archive") {
         return Err("raw_retired_semantic_archive");
     }
+    if location == Some(crate::BODY_BACKUP_DISABLED) {
+        return Err("body_backup_disabled");
+    }
     if archive_is_pending(state) {
         return Err("archive_pending");
     }
@@ -453,6 +456,9 @@ impl ArchiveValue {
 }
 
 async fn archive_value(state: &AppState, location: &str) -> ArchiveValue {
+    if location == crate::BODY_BACKUP_DISABLED {
+        return ArchiveValue::gap("body_backup_disabled");
+    }
     if location.starts_with("provider-reference-json:") {
         return ArchiveValue {
             value: serde_json::json!({"media_archived": false}),

@@ -97,6 +97,8 @@ mod tests {
         );
         for invalid in [
             json!({"projection_batch_limit":0}),
+            json!({"raw_body_backup_enabled":2}),
+            json!({"raw_body_backup_enabled":true}),
             json!({"unknown":7}),
             json!({"database_max_connections":4294967296_u64}),
         ] {
@@ -105,7 +107,16 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
         }
-        let response = put(0,json!({"projection_batch_limit":71,"group_routing_preparation_timeout_millis":0,"operator_oidc_session_seconds":5555}),true).await.unwrap();
+        let response = put(
+            0,
+            json!({
+                "projection_batch_limit":71, "group_routing_preparation_timeout_millis":0,
+                "operator_oidc_session_seconds":5555, "raw_body_backup_enabled":0
+            }),
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[header::CACHE_CONTROL],
@@ -125,6 +136,7 @@ mod tests {
         );
         second.refresh(&state.db).await.unwrap();
         assert_eq!(second.resolve("projection_batch_limit", 93), 71);
+        assert_eq!(second.resolve("raw_body_backup_enabled", 1), 0);
         assert_eq!(
             put(0, json!({}), true).await.unwrap().status(),
             StatusCode::CONFLICT
@@ -135,5 +147,6 @@ mod tests {
         );
         second.refresh(&state.db).await.unwrap();
         assert_eq!(second.resolve("projection_batch_limit", 93), 93);
+        assert_eq!(second.resolve("raw_body_backup_enabled", 1), 1);
     }
 }

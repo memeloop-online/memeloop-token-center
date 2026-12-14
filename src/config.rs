@@ -239,6 +239,8 @@ pub struct Config {
     /// formats; this role-independent switch deliberately defaults off.
     #[serde(default)]
     pub archive_spool_compression_enabled: bool,
+    #[serde(default = "default_raw_body_backup_enabled")]
+    pub raw_body_backup_enabled: bool,
     /// Reader-first rollout: affects only new text objects, never legacy reads.
     #[serde(default)]
     pub archive_object_compression_enabled: bool,
@@ -583,6 +585,19 @@ impl Config {
             service_token,
             memeloop_cloud_webhook_secret,
             archive_backend,
+            raw_body_backup_enabled: match env::var("MTC_RAW_BODY_BACKUP_ENABLED") {
+                Err(env::VarError::NotPresent) => {
+                    crate::runtime_settings::RuntimeSettings::DEFAULT_RAW_BODY_BACKUP_ENABLED
+                }
+                Ok(value) if value.trim() == "0" => false,
+                Ok(value) if value.trim() == "1" => true,
+                _ => {
+                    return Err(ConfigError::InvalidInteger(
+                        "MTC_RAW_BODY_BACKUP_ENABLED",
+                        "expected 0 or 1".into(),
+                    ));
+                }
+            },
             archive_spool_compression_enabled: env_bool(
                 "MTC_ARCHIVE_SPOOL_COMPRESSION_ENABLED",
                 DEFAULT_ARCHIVE_SPOOL_COMPRESSION_ENABLED,
@@ -706,6 +721,8 @@ impl Config {
                 "test-memeloop-cloud-webhook-secret-long-enough".to_owned(),
             ),
             archive_backend: ArchiveBackend::Memory,
+            raw_body_backup_enabled:
+                crate::runtime_settings::RuntimeSettings::DEFAULT_RAW_BODY_BACKUP_ENABLED,
             archive_spool_compression_enabled: DEFAULT_ARCHIVE_SPOOL_COMPRESSION_ENABLED,
             archive_object_compression_enabled: false,
             archive_path: None,
@@ -877,6 +894,10 @@ fn gateway_body_read_concurrency(value: u32) -> u32 {
 
 fn default_responses_request_spool_path() -> String {
     DEFAULT_RESPONSES_REQUEST_SPOOL_PATH.to_owned()
+}
+
+const fn default_raw_body_backup_enabled() -> bool {
+    crate::runtime_settings::RuntimeSettings::DEFAULT_RAW_BODY_BACKUP_ENABLED
 }
 
 const fn default_audio_body_max_bytes() -> u32 {
