@@ -157,6 +157,8 @@ mod tests {
                 .unwrap();
         assert!(xid.is_none());
         database.history_prepare_activation().await.unwrap();
+        database.install_prior_terminal_capture().await;
+        database.history_prepare_activation().await.unwrap();
         database.history_prepare_activation().await.unwrap();
         let roots_after:Vec<i64>=sqlx::query_scalar("SELECT t.oid::BIGINT FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE c.relnamespace=to_regnamespace(current_schema()) AND t.tgname LIKE 'history_%' ORDER BY t.oid").fetch_all(&database.pool).await.unwrap();
         assert_eq!(roots_before, roots_after);
