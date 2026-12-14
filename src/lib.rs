@@ -284,7 +284,7 @@ impl AppState {
         config
             .validate_proxy_memory_budget()
             .map_err(|_| InitializationError::ProxyMemoryBudget)?;
-        let proxy_memory_budget = Arc::new(gateway_body::memory::ProxyMemoryBudget::new(
+        let proxy_memory_budget = Arc::new(gateway_body::memory::ProxyMemoryBudget::gateway(
             config.proxy_memory_budget_bytes,
         ));
         let gateway_body_read_concurrency = config.gateway_body_read_concurrency as usize;
