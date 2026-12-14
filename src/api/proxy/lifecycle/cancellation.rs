@@ -2,7 +2,7 @@ use super::*;
 use crate::{db::Database, model::UsageReservation};
 
 pub(in crate::api::proxy) struct CancellationGuard {
-    owner: Option<CancelledRequest>,
+    owner: Option<Box<CancelledRequest>>,
     lost: tokio::sync::watch::Sender<bool>,
 }
 
@@ -44,7 +44,7 @@ impl CancellationGuard {
             self.lost.clone(),
         );
         let tenant_id = identity.tenant_id;
-        self.owner = Some(CancelledRequest {
+        self.owner = Some(Box::new(CancelledRequest {
             database,
             pending,
             context,
@@ -54,7 +54,7 @@ impl CancellationGuard {
             identity,
             stage: "upstream_response_headers",
             all_attempts_not_delivered: true,
-        });
+        }));
     }
 
     pub(in crate::api::proxy) async fn prepare_dispatch(
@@ -143,6 +143,7 @@ impl Drop for CancellationGuard {
         let Some(owner) = self.owner.take() else {
             return;
         };
+        let owner = *owner;
         let request_id = owner.context.request_id;
         let permit = match owner.pending.attach_activity(request_id, owner.permit) {
             Ok(()) => return,

@@ -1039,7 +1039,7 @@ async fn capture_missing_source(
 async fn proxy_with_cancellation_guard(
     state: AppState,
     headers: HeaderMap,
-    mut body: Bytes,
+    body: Bytes,
     protocol: Protocol,
     key: AuthenticatedKey,
     pinned_route: Option<Uuid>,
@@ -1048,11 +1048,9 @@ async fn proxy_with_cancellation_guard(
     conversation_spool: Option<std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>>,
     cancellation: &mut lifecycle::CancellationGuard,
 ) -> Result<Response, AppError> {
-    let official_codex_client =
-        crate::api::request_normalization::is_official_codex_user_agent(&headers);
     let diagnostic_context = proxy_diagnostics::Context::current();
     let request_id = diagnostic_context.request_id;
-    let mut conversation_spool =
+    let conversation_spool =
         conversation_spool.or_else(|| state.responses_request_spool.source(request_id));
     let request_body_length = conversation_spool
         .as_ref()
@@ -1064,7 +1062,7 @@ async fn proxy_with_cancellation_guard(
         .memory_usage(crate::metrics::MemoryComponent::RequestBuffer, body.len());
     let plugin_snapshot =
         proxy_diagnostics::Phase::new(diagnostic_context, "application_plugin_snapshot");
-    let mut state = state.pin_application_plugins().await?;
+    let state = state.pin_application_plugins().await?;
     plugin_snapshot.finish("completed", None, None);
     let proxy_lifecycle_permit = state.proxy_lifecycles.start();
     if !streamed_source
@@ -1109,6 +1107,51 @@ async fn proxy_with_cancellation_guard(
     };
     super::early_request::observe_model(original_request_json.get("model"));
     json_parse.finish("completed", None, Some(request_body_length));
+    // Requests waiting for JSON memory should not retain the much larger
+    // routing, admission and settlement state machine.
+    Box::pin(route_parsed_request(
+        state,
+        headers,
+        body,
+        protocol,
+        key,
+        pinned_route,
+        pinned_account,
+        memory,
+        conversation_spool,
+        cancellation,
+        proxy_lifecycle_permit,
+        original_request_json,
+        request_body_length,
+        preparation,
+        diagnostic_context,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_parsed_request(
+    mut state: AppState,
+    headers: HeaderMap,
+    mut body: Bytes,
+    protocol: Protocol,
+    key: AuthenticatedKey,
+    pinned_route: Option<Uuid>,
+    pinned_account: Option<Uuid>,
+    memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
+    mut conversation_spool: Option<
+        std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>,
+    >,
+    cancellation: &mut lifecycle::CancellationGuard,
+    proxy_lifecycle_permit: crate::proxy_lifecycle::ProxyLifecycleActivity,
+    original_request_json: Value,
+    request_body_length: usize,
+    preparation: proxy_diagnostics::Phase,
+    diagnostic_context: proxy_diagnostics::Context,
+) -> Result<Response, AppError> {
+    let request_id = diagnostic_context.request_id;
+    let official_codex_client =
+        crate::api::request_normalization::is_official_codex_user_agent(&headers);
     let conversation_hints = conversation_hints(&headers, &original_request_json);
     tracing::info!(%request_id, phase = "request_shape", bytes = request_body_length, compaction_hint = conversation_hints.compaction, "proxy request metadata");
     let traffic_policy =
