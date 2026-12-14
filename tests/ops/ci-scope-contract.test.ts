@@ -100,7 +100,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     }
     const leaf = 'src/api/proxy/lifecycle/cancellation.rs';
     const leaves = [leaf, 'src/db/requests/lifecycle/admission_lock_tests.rs', 'src/db/requests/pending_settlement.rs'];
-    for (const paths of [...leaves.map(path => [path]), leaves, [leaf, 'web/App.tsx'], [leaf, 'src/api/routes/control.rs'], [leaf, 'openapi/openapi.yaml'], [leaf, 'unknown.txt']]) {
+    const requestPaths = [leaf, 'src/api/proxy.rs', 'src/gateway_body/carrier.rs'];
+    for (const paths of [...leaves.map(path => [path]), leaves, requestPaths, [leaf, 'src/bin/install-plugin-oci.rs'], [leaf, 'web/App.tsx'], [leaf, 'src/api/routes/control.rs'], [leaf, 'openapi/openapi.yaml'], [leaf, 'unknown.txt']]) {
       git('read-tree', actualBase);
       for (const path of paths) {
         mkdirSync(join(temporary, path.slice(0, path.lastIndexOf('/') + 1)), { recursive: true });
@@ -112,7 +113,10 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       git('update-ref', 'HEAD', checkout);
       const result = resolve(checkout, candidate).scopes;
       assert.equal(result.web, 'true', 'real-service Web E2E remains enabled');
-      assert.equal(result.browser_contracts, String(!paths.every(path => leaves.includes(path))), paths.join(', '));
+      const requestOnly = paths.every(path => requestPaths.includes(path));
+      assert.equal(result.browser_contracts, String(!requestOnly && !paths.every(path => leaves.includes(path))), paths.join(', '));
+      assert.equal(result.plugin_installer, String(!requestOnly), paths.join(', '));
+      assert.equal(result.rust, 'true');
       assert.equal(scopes('pull_request', paths.map(path => ['M', path] as Change)).browser_contracts, 'true', 'unverified file lists cannot authorize skips');
       assert.equal(scopes('workflow_dispatch', paths.map(path => ['M', path] as Change)).browser_contracts, 'true');
       assert.equal(scopes('push', paths.map(path => ['M', path] as Change)).browser_contracts, 'true');
