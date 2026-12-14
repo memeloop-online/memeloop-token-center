@@ -1645,14 +1645,9 @@ async fn deliver_reviewed_archive_history(
         .ok_or_else(|| AppError::storage("exact_session_body_history_target_unavailable"))?;
     let reader = crate::request_history::ClickHouse::reader_from_env(http)?
         .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
-    if let Some(expected) = expected
-        && (&writer.target_identity().await? != expected
-            || &reader.target_identity().await? != expected)
-    {
-        return Err(AppError::storage("historical_retirement_target_invalid"));
-    }
     let history =
-        crate::request_history::exact_native::deliver(db, &writer, &reader, identity).await?;
+        crate::request_history::exact_native::deliver(db, &writer, &reader, identity, expected)
+            .await?;
     if !reviewed_archive_matches(&history.read_model["archive"], request, response) {
         return Err(AppError::storage("exact_session_body_history_changed"));
     }

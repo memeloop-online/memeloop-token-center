@@ -4162,7 +4162,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
             let database_name = std::env::var("MTC_REQUEST_HISTORY_DATABASE").unwrap();
             let (writer, reader) = crate::request_history::exact_native::fixture_roles(&endpoint, &database_name).await;
-            let delivered = crate::request_history::exact_native::deliver(db, &writer, &reader, &identity)
+            let delivered = crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
                 .await.unwrap();
             assert!(
                 writer.read_retirement_statistics(
@@ -4356,7 +4356,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
                 assert_eq!(reaper.reap_reviewed_staging(&exact, request).await.unwrap(),
                     ReviewedStagingCleanup::Protected, "a previous history ACK cannot release the new hold");
                 assert_eq!(archive.get(&bare).await.unwrap(), bytes);
-                let current = crate::request_history::exact_native::deliver(db, &writer, &reader, &identity)
+                let current = crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
                     .await.unwrap();
                 assert!(current.revision > delivered.revision);
                 assert!(db.prepare_reviewed_staging_cleanup(&exact, request, None).await.unwrap().is_some());
@@ -5006,7 +5006,7 @@ async fn exact_request_archive_case(url: String, competing: bool, terminal: bool
             created_at,
         };
         let delivered =
-            crate::request_history::exact_native::deliver(db, &writer, &reader, &identity)
+            crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
                 .await
                 .unwrap();
         assert_eq!(

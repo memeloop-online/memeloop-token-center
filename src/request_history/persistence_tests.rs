@@ -1743,11 +1743,26 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
             .fetch_all(&database.pool)
             .await
             .unwrap();
+            let target = writer.target_identity().await.unwrap();
+            let mut other = target.clone();
+            other.table.push_str("_other");
+            assert!(matches!(
+                crate::request_history::exact_native::deliver(
+                    &database,
+                    &writer,
+                    &reader,
+                    &native.identity,
+                    Some(&other),
+                )
+                .await,
+                Err(crate::request_history::HistoryError::Mismatch)
+            ));
             let delivered = crate::request_history::exact_native::deliver(
                 &database,
                 &writer,
                 &reader,
                 &native.identity,
+                Some(&target),
             )
             .await
             .unwrap();
@@ -1759,6 +1774,7 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
                     &writer,
                     &writer,
                     &native.identity,
+                    None,
                 )
                 .await
                 .is_err(),
@@ -1769,6 +1785,7 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
                 &writer,
                 &reader,
                 &native.identity,
+                Some(&target),
             )
             .await
             .unwrap();

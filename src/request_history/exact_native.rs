@@ -133,6 +133,7 @@ pub(crate) async fn deliver(
     writer: &ClickHouse,
     reader: &ClickHouse,
     identity: &HistoryIdentity,
+    expected: Option<&super::HistoryTargetIdentity>,
 ) -> Result<HistorySnapshot, HistoryError> {
     if identity.source != "native" {
         return Err(HistoryError::Invalid("exact native identity required"));
@@ -144,7 +145,7 @@ pub(crate) async fn deliver(
     // but the reviewed reader must see the writer's actual target.
     let (write_target, read_target) =
         tokio::try_join!(writer.target_identity(), reader.target_identity())?;
-    if write_target != read_target {
+    if write_target != read_target || expected.is_some_and(|target| target != &write_target) {
         return Err(HistoryError::Mismatch);
     }
     let before = head(database, identity).await?;
