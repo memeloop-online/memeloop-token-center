@@ -63,6 +63,7 @@ function managementTenant(pathname: string) {
 
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
+  if (url.pathname === '/ui-assets/service-status') return Response.json({ status: 'ready', checks: { database: 'ok', archive: 'ok' } });
   if (url.pathname === '/ui-assets/operator-login-mode') return modeUnavailable
     ? Response.json({ unified: false, operator_origin: location.origin }, { status: 503 }) : Response.json({ unified: true, operator_origin: location.origin });
   const method = init?.method ?? 'GET';
