@@ -6,7 +6,7 @@ ceiling; invalid declared sizes are rejected before the buffer is retained and
 received bytes are checked before copying. Uploads have no body deadline. The
 raw buffer is released when the upstream response finishes, including a streamed
 response. Terminal
-conversation projection keeps the already parsed semantic JSON, not a second
+conversation archive keeps the already parsed semantic JSON, not a second
 copy of the upload, and not a copy for retry.
 
 There is no aggregate logical disk-byte admission budget. The retired
@@ -31,7 +31,7 @@ old synthetic limit and capacity-rejection metric series are removed.
 The spool still charges metadata, a 64 KiB write-copy allowance, and each retained
 transport frame to the existing proxy RAM budget. Each request awaits its
 blocking write before copying another piece or polling the next frame. Replay,
-JSON parsing and terminal projection retain their existing memory admission.
+JSON parsing and terminal statistics write retain their existing memory admission.
 The existing RAM checks can still reject requests; fair RAM waiting, oversized
 transport-frame allocation, and whole-process memory accounting are separate
 work. This change introduces no new upload deadline or concurrency cutoff.

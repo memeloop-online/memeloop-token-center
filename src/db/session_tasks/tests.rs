@@ -904,13 +904,13 @@ async fn late_parent_reconciliation_rejects_cycles_and_parent_conflicts_atomical
                 .bind(&tenant).fetch_all(&db.pool).await.unwrap();
             let observations: Vec<(String, String, String)> = sqlx::query_as("SELECT id,request_id,cluster_id FROM conversation_observations WHERE key_id=$1 ORDER BY id")
                 .bind(owner.key_id.to_string()).fetch_all(&db.pool).await.unwrap();
-            let projections: Vec<(String, i64, i64)> = sqlx::query_as("SELECT cluster_id,request_count,updated_at FROM conversation_key_clusters WHERE key_id=$1 ORDER BY cluster_id")
+            let buckets: Vec<(String, i64, i64)> = sqlx::query_as("SELECT cluster_id,request_count,updated_at FROM conversation_key_clusters WHERE key_id=$1 ORDER BY cluster_id")
                 .bind(owner.key_id.to_string()).fetch_all(&db.pool).await.unwrap();
             let facts: Vec<(String, String, i64, i64)> = sqlx::query_as("SELECT request_id,session_id,input_tokens,cost_micros FROM request_stats_facts WHERE tenant_id=$1 ORDER BY request_id")
                 .bind(&tenant).fetch_all(&db.pool).await.unwrap();
             let archives: Vec<(String, String, i64, i64)> = sqlx::query_as("SELECT archive_request_id,conversation_cluster_id,input_tokens,output_tokens FROM session_archive_unlinked_requests WHERE tenant_id=$1 ORDER BY archive_request_id")
                 .bind(&tenant).fetch_all(&db.pool).await.unwrap();
-            (edges, observations, projections, facts, archives)
+            (edges, observations, buckets, facts, archives)
         };
         let before = snapshot().await;
         let mut tx = db.begin_write_transaction().await.unwrap();
@@ -930,7 +930,7 @@ async fn late_parent_reconciliation_rejects_cycles_and_parent_conflicts_atomical
                     upstream_response_id: None,
                     observed_at: 3,
                     attach_request_record: false,
-                    content_materialized: false,
+                    content_stored: false,
                 },
             )
             .await;

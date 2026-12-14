@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fmt::Write};
 
 use super::Metrics;
 
-/// Metric-only, fixed-cardinality projection of the native Codex 400 domain
+/// Metric-only, fixed-cardinality write of the native Codex 400 domain
 /// classification. Transport code must not use this enum to make decisions.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum CodexBadRequestClassification {

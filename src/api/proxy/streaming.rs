@@ -1033,7 +1033,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                 Some(status.as_u16()),
                 None,
             );
-            let gap_response = format!("gap://{request_id}/response");
+            let gap_response = background_state.response_body_locator(request_id);
             let stored_response = gap_response.clone();
             let terminal_phase =
                 proxy_diagnostics::Phase::new(diagnostic_context, "stream_terminal_settlement");

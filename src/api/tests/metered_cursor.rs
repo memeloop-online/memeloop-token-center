@@ -20,7 +20,7 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("MTC_TEST_POSTGRES_URL");
     let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
     let mut config = Config::for_test(isolated.url().to_owned());
-    config.terminal_projection_enabled = true;
+    config.terminal_stats_write_enabled = true;
     config.archive_backend = ArchiveBackend::Memory;
     let state = Box::pin(AppState::initialize(config)).await.unwrap();
     let upstream = MockServer::start().await;
@@ -164,7 +164,7 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
         None
     };
     let mut gate = state.db.begin_write_transaction().await.unwrap();
-    crate::db::lock_request_stats_projection_rebuild_in_transaction(&mut gate)
+    crate::db::lock_request_stats_rebuild_in_transaction(&mut gate)
         .await
         .unwrap();
     crate::db::allocate_request_event_cursor(
@@ -292,7 +292,7 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
         .bind(&request_id).fetch_one(&pool).await.unwrap();
     assert_eq!(
         terminal, 1,
-        "financial terminal and pending projection commit before delivery"
+        "financial terminal and pending fields commit before delivery"
     );
     let ledger:i64=sqlx::query_scalar("SELECT COUNT(*) FROM ledger_entries WHERE source=(SELECT reservation_id FROM request_records WHERE id=$1)").bind(&request_id).fetch_one(&pool).await.unwrap();
     assert_eq!(ledger, 1);
@@ -323,13 +323,13 @@ async fn delivers_before_observation_cursor_unlock(image: bool) {
         let owner = Uuid::now_v7();
         for id in state
             .db
-            .claim_terminal_projection_tasks(owner, 32)
+            .claim_terminal_stats_write_tasks(owner, 32)
             .await
             .unwrap()
         {
             state
                 .db
-                .project_claimed_terminal_projection_task(owner, id)
+                .write_claimed_terminal_stats_task(owner, id)
                 .await
                 .unwrap();
         }

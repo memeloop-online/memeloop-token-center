@@ -372,7 +372,7 @@ mod tests {
                 let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM request_started_event_duties").fetch_one(&db.pool).await.unwrap(); assert_eq!(count,1);
                 if legacy {
                     // Old publisher owns the same source mutex and clears its
-                    // marker with its event. Its claim projection must not replay.
+                    // marker with its event. Its claim update must not replay.
                     sqlx::query("UPDATE request_records SET started_event_pending=0 WHERE id=$1 AND created_at=1").bind(request.request_id.to_string()).execute(&db.pool).await.unwrap();
                     let mut tx=db.pool.begin().await.unwrap();
                     assert!(take(&mut tx,&request.request_id.to_string()).await.unwrap().is_none());

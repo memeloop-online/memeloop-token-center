@@ -98,7 +98,7 @@ impl Database {
         let before_id = before_id
             .map(|value| value.to_string())
             .unwrap_or_else(|| "ffffffff-ffff-ffff-ffff-ffffffffffff".to_owned());
-        // Materialize the keyset page before joining credential payloads.  In
+        // Select the keyset page before joining credential payloads.  In
         // particular, this keeps a high-cardinality credential table from
         // becoming the driving relation for the ordered list query: control
         // reads stay bounded by the public page limit even while a pool is

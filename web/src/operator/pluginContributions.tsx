@@ -98,7 +98,7 @@ export function registerOperatorPluginContributions(manifests: PluginManifest[])
   const sidebar: Array<RegisteredPluginContribution & { route: PluginRouteKey; category: NonNullable<PluginOperatorUiContribution['category']> }> = [];
   for (const manifest of manifests) {
     if (!token.test(manifest.id)) continue;
-    const projectionPolicy = {
+    const panelPolicy = {
       pluginVersion: manifest.version,
       manifestRevision: JSON.stringify(manifest),
       allowedLinkOrigins: (manifest.capabilities ?? []).flatMap((capability) => capability.kind === 'http' ? capability.allowed_origins : []),
@@ -109,7 +109,7 @@ export function registerOperatorPluginContributions(manifests: PluginManifest[])
       if (contribution.data_endpoint && !endpoints.has(contribution.data_endpoint)) continue;
       const registration = {
         pluginId: manifest.id,
-        ...projectionPolicy,
+        ...panelPolicy,
         contribution,
         serviceEndpointIds: [...endpoints],
       };
@@ -321,7 +321,7 @@ function PluginContributionData(props: PluginContributionRenderProps) {
     return <ComponentPluginData key={scopeKey} {...props} />;
   }
   if (registered.contribution.presentation === 'projection_v1') {
-    return <ProjectionPluginData key={scopeKey} {...props} scopeKey={scopeKey} />;
+    return <PluginDataPanel key={scopeKey} {...props} scopeKey={scopeKey} />;
   }
   return <LegacyTypedPluginData key={scopeKey} {...props} />;
 }
@@ -349,7 +349,7 @@ function ComponentPluginData({
   />;
 }
 
-function ProjectionPluginData({ registered, token: credential, tenant, scopeKey }: {
+function PluginDataPanel({ registered, token: credential, tenant, scopeKey }: {
   registered: RegisteredPluginContribution;
   token: string;
   tenant: string;

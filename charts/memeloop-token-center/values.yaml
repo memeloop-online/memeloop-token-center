@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/memeloop-online/memeloop-token-center
-  tag: "v0.1.6"
+  tag: "v1.0.0"
   # When non-empty, digest takes precedence over tag and all workloads render
   # repository@digest. Keep tag populated as the explicit fallback for local
   # development and registries that do not provide a reviewed digest.
@@ -214,6 +214,10 @@ config:
     enabled: false
   # Keep compressed spool writes disabled until every gateway/control/worker
   # replica runs a reader that accepts both the legacy and compressed formats.
+  # New proxy request/response and conversation bodies only. Existing history,
+  # request metadata and financial settlement are independent of this setting.
+  rawBodyBackup:
+    enabled: true
   archiveSpoolCompression:
     enabled: false
   # Enable only after all readers understand versioned lossless text objects.

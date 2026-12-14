@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { rejected, repository, run } from './contract-helpers.ts';
+import { checkSummary, previousTag, renderChanges } from '../../scripts/ci/github-release-notes.ts';
 
 const revision = 'a'.repeat(40);
 const cargoManifest = readFileSync(join(repository, 'Cargo.toml'), 'utf8');
@@ -68,10 +70,12 @@ test('GitHub release assets contain raw binaries, runnable archives, checksums, 
       writeFileSync(join(directory, 'in-toto-slsa.json'), JSON.stringify({ predicateType: 'https://slsa.dev/provenance/v1' }));
     }
     const manifest = join(temporary, 'release-manifest.json');
-    writeFileSync(manifest, JSON.stringify([
-      { revision, reference: 'ghcr.io/memeloop-online/memeloop-token-center@sha256:' + '1'.repeat(64) },
-      { revision, reference: 'ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:' + '2'.repeat(64) },
-    ]));
+    const images = ['', '-plugin-installer'].map((suffix, index) => {
+      const image = `ghcr.io/memeloop-online/memeloop-token-center${suffix}`;
+      const digest = `sha256:${String(index + 1).repeat(64)}`;
+      return { schema_version: 1, image, digest, reference: `${image}@${digest}`, revision, tag: `sha-${revision}` };
+    });
+    writeFileSync(manifest, JSON.stringify(images));
     run(process.execPath, ['scripts/ci/create-github-release-assets.ts', input, evidence, manifest, output, revision, releaseVersion], { cwd: repository });
     const names = readdirSync(output).sort();
     for (const required of [
@@ -91,6 +95,65 @@ test('GitHub release assets contain raw binaries, runnable archives, checksums, 
     }
     const sums = readFileSync(join(output, 'SHA256SUMS'), 'utf8');
     assert.match(sums, /memeloop-token-center-linux-amd64$/m);
+    assert.match(sums, /release-identity\.json$/m);
+    assert.deepEqual(JSON.parse(readFileSync(join(output, 'release-identity.json'), 'utf8')), {
+      schema_version: 1, version: releaseVersion, tag: `v${releaseVersion}`, revision,
+      images: JSON.parse(readFileSync(manifest, 'utf8')),
+    });
     assert.doesNotMatch(sums, /SHA256SUMS|RELEASE\.md/);
+    const resolveImages = () => run(process.execPath, ['scripts/ci/resolve-rollback-images.ts', output, `v${releaseVersion}`, revision]);
+    const rollback = resolveImages();
+    for (const image of images) assert.ok(rollback.includes(image.reference));
+
+    for (const name of ['release-identity.json', 'ghcr-release-manifest.json']) {
+      const path = join(output, name);
+      const original = readFileSync(path, 'utf8');
+      // Keep JSON semantically identical so only the checksum can detect the edit.
+      writeFileSync(path, `${original} `);
+      assert.throws(resolveImages, (error: Error) => error.message.includes(`checksum mismatch for ${name}`));
+      writeFileSync(path, original);
+    }
+
+    // Consistent checksums and manifests must not substitute a second service for the installer.
+    const duplicate = [images[0], images[0]];
+    const files = {
+      'release-identity.json': { schema_version: 1, version: releaseVersion, tag: `v${releaseVersion}`, revision, images: duplicate },
+      'ghcr-release-manifest.json': duplicate,
+    };
+    const duplicateSums = Object.entries(files).map(([name, value]) => {
+      const data = JSON.stringify(value);
+      writeFileSync(join(output, name), data);
+      return `${createHash('sha256').update(data).digest('hex')}  ${name}`;
+    });
+    writeFileSync(join(output, 'SHA256SUMS'), `${duplicateSums.join('\n')}\n`);
+    assert.throws(resolveImages, /unexpected image identity/);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
+});
+
+test('release summaries are checked offline before building', () => {
+  run(process.execPath, ['scripts/ci/github-release-notes.ts', `v${releaseVersion}`, '--check-summary']);
+  assert.throws(() => checkSummary('## 中文\n\n## English\n\nReady'), /editorial/);
+  assert.throws(() => checkSummary(readFileSync(join(repository, 'docs/releases/template.md'), 'utf8')), /editorial/);
+});
+
+test('release notes use the preceding published stable version and only merged commits in the range', () => {
+  const stable = { draft: false, prerelease: false };
+  const base = previousTag('v1.0.0', [
+    { ...stable, tag_name: 'v0.1.10' }, { ...stable, tag_name: 'v0.1.9' },
+    { ...stable, tag_name: 'v0.2.0', draft: true }, { ...stable, tag_name: 'v0.3.0', prerelease: true },
+    { ...stable, tag_name: 'v1.0.1' },
+  ]);
+  assert.equal(base, 'v0.1.10');
+  const pull = { number: 20, title: 'fix(archive): <img> [link](url) @team', merge_commit_sha: revision };
+  const notes = renderChanges('org/repo', base, revision, new Set([revision]), [
+    pull, pull, { ...pull, number: 21, merge_commit_sha: 'b'.repeat(40) },
+  ]);
+  assert.match(notes.index, /历史与归档 \/ History & archives \(1\): #20/);
+  assert.match(notes.details, /compare\/v0\.1\.10\.\.\./);
+  assert.equal(notes.details.match(/org\/repo\/pull\/20/g)?.length, 1);
+  assert.doesNotMatch(notes.details, /#21|<img>|\[link\]|@team/);
+  assert.throws(() => renderChanges('org/repo', base, revision, new Set([revision]), [pull], '#21'), /outside/);
+  const first = renderChanges('org/repo', previousTag('v1.0.0', []), revision, new Set(), []);
+  assert.match(first.index, /首次发布 \/ Initial release/);
+  assert.match(first.details, /Merged pull requests \(0\)/);
 });

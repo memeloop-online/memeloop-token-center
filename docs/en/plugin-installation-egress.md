@@ -38,7 +38,7 @@ The corresponding installer flags have the same names with hyphens. HTTP
 installation requests reject all three fields. There are no proxy credential
 value flags, inherited credential variables, or account-proxy fallback.
 
-Reuse the existing Control-only Secret projection:
+Reuse the existing Control-only Secret mount:
 `plugins.runtimeInventory.registrySecrets` selects existing Secret names/keys
 and mounts them read-only at `/var/run/mtc-plugin-registry/<index>/<key>` with
 mode `0440`. Despite the historical mount name, selecting dedicated proxy keys
@@ -48,7 +48,7 @@ credentials; those have a different owner and trust boundary. No chart schema,
 identity, shared proxy configuration, or anonymous/IP exemption is required.
 If the existing protected proxy configuration bundles authentication in a YAML
 key, that entire configuration is not a username/password file: its owner must
-provide protected projections of the same approved credentials, without
+provide protected mounts of the same approved credentials, without
 printing/extracting them into tickets or changing the proxy's authentication.
 
 The child installer reads each regular secret file with a strict bounded read.

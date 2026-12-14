@@ -3137,7 +3137,7 @@ async fn assert_exactly_once_side_effects_for(
     expected_route_id: Uuid,
 ) {
     drain_completed_response_archive(fixture).await;
-    let projection_owner = Uuid::now_v7();
+    let archive_owner = Uuid::now_v7();
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     // Wait for publication/claim visibility with the original discovery budget.
     // Once claimed, drive the real worker to completion outside that wait budget:
@@ -3150,7 +3150,7 @@ async fn assert_exactly_once_side_effects_for(
                 for pending_id in fixture
                     .state
                     .db
-                    .claim_terminal_projection_tasks(projection_owner, 32)
+                    .claim_terminal_stats_write_tasks(archive_owner, 32)
                     .await
                     .unwrap()
                 {
@@ -3158,7 +3158,7 @@ async fn assert_exactly_once_side_effects_for(
                         fixture
                             .state
                             .db
-                            .project_claimed_terminal_projection_task(projection_owner, pending_id)
+                            .write_claimed_terminal_stats_task(archive_owner, pending_id)
                             .await
                             .unwrap()
                     );
@@ -3166,7 +3166,7 @@ async fn assert_exactly_once_side_effects_for(
                         !fixture
                             .state
                             .db
-                            .project_claimed_terminal_projection_task(projection_owner, pending_id)
+                            .write_claimed_terminal_stats_task(archive_owner, pending_id)
                             .await
                             .unwrap()
                     );
@@ -3174,7 +3174,7 @@ async fn assert_exactly_once_side_effects_for(
                 let tasks = fixture
                     .state
                     .db
-                    .claim_conversation_projection_tasks(projection_owner, 32)
+                    .claim_conversation_archive_tasks(archive_owner, 32)
                     .await
                     .unwrap();
                 if !tasks.is_empty() {
@@ -3194,17 +3194,13 @@ async fn assert_exactly_once_side_effects_for(
             }
         })
         .await
-        .expect("conversation projection publication/claim");
+        .expect("conversation archive publication/claim");
         discovery_budget = discovery_budget.saturating_sub(started.elapsed());
         let Some(tasks) = tasks else { break };
         for task in tasks {
-            if !crate::worker::archive_session_body(
-                &fixture.state,
-                projection_owner,
-                task.request_id,
-            )
-            .await
-            .unwrap()
+            if !crate::worker::archive_session_body(&fixture.state, archive_owner, task.request_id)
+                .await
+                .unwrap()
             {
                 continue;
             }
@@ -3212,7 +3208,7 @@ async fn assert_exactly_once_side_effects_for(
                 !fixture
                     .state
                     .db
-                    .project_claimed_conversation_projection_task(projection_owner, task.request_id)
+                    .archive_claimed_conversation_task(archive_owner, task.request_id)
                     .await
                     .unwrap()
             );
@@ -5857,6 +5853,141 @@ async fn http_json_streaming_responses_request_negotiates_sse_without_rewriting_
     assert_eq!((rows[0].input_tokens, rows[0].output_tokens), (309, 7));
     assert_eq!(rows[0].error_code, None);
     upstream.verify().await;
+}
+
+#[tokio::test]
+async fn disabled_body_backup_preserves_buffered_and_streaming_usage_without_archive_work() {
+    for stream in [false, true] {
+        let upstream = MockServer::start().await;
+        let (uri, wire, content_type) = if stream {
+            let chunk = json!({"id":"chatcmpl-policy","object":"chat.completion.chunk","model":"compatible-chat-model","choices":[{"index":0,"delta":{"role":"assistant","content":"wire-only"},"finish_reason":null}]});
+            let stop = json!({"id":"chatcmpl-policy","object":"chat.completion.chunk","model":"compatible-chat-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+            let usage = json!({"id":"chatcmpl-policy","object":"chat.completion.chunk","model":"compatible-chat-model","choices":[],"usage":{"prompt_tokens":113,"completion_tokens":7,"total_tokens":120}});
+            (
+                "/v1/chat/completions",
+                format!("data: {chunk}\n\ndata: {stop}\n\ndata: {usage}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            )
+        } else {
+            (
+                "/v1/responses",
+                completed_response_with_usage(113, 7).to_string(),
+                "application/json",
+            )
+        };
+        Mock::given(method("POST"))
+            .and(path(uri))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(wire.clone(), content_type))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let mut fixture =
+            response_usage_fixture(&format!("backup-off-{stream}"), &upstream, 256).await;
+        if stream {
+            fixture
+                .state
+                .runtime_settings
+                .publish(crate::runtime_settings::Document {
+                    revision: 1,
+                    settings: [(
+                        crate::runtime_settings::RuntimeSettings::RAW_BODY_BACKUP_ENABLED.into(),
+                        0,
+                    )]
+                    .into(),
+                });
+        } else {
+            std::sync::Arc::make_mut(&mut fixture.state.config).raw_body_backup_enabled = false;
+        }
+        let response = if stream {
+            send_chat_usage_request(&fixture,&json!({"model":fixture.model,"messages":[{"role":"user","content":"private input"}],"stream":true,"max_tokens":32,"stream_options":{"include_usage":true}})).await
+        } else {
+            send_response_usage_request(&fixture,&json!({"model":fixture.model,"input":"private input","stream":false,"max_output_tokens":16})).await
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = Uuid::parse_str(response.headers()[REQUEST_ID_HEADER].to_str().unwrap()).unwrap();
+        // Re-enable after headers: detached stream owners retain the decision
+        // made at admission, including their conversation handoff.
+        if stream {
+            fixture
+                .state
+                .runtime_settings
+                .publish(crate::runtime_settings::Document {
+                    revision: 2,
+                    settings: Default::default(),
+                });
+        }
+        let delivered = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        assert_eq!(delivered.as_ref(), wire.as_bytes());
+        wait_for_request_settlement(&fixture, 1).await;
+        drain_archive_capture(&fixture).await;
+        fixture.state.responses_request_spool.drain_uploads().await;
+        let rows = fixture
+            .state
+            .db
+            .list_requests(fixture.key_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].input_tokens, rows[0].output_tokens), (113, 7));
+        let refs = fixture
+            .state
+            .db
+            .request_archive_refs(fixture.key_id, id)
+            .await
+            .unwrap();
+        assert_eq!(refs.request_object, crate::BODY_BACKUP_DISABLED);
+        assert_eq!(
+            refs.response_object.as_deref(),
+            Some(crate::BODY_BACKUP_DISABLED)
+        );
+        assert_eq!(
+            refs.view.archive_state,
+            crate::model::RequestArchiveState::MetadataOnly
+        );
+        let tenant = fixture
+            .state
+            .db
+            .authenticate_key(&fixture.key, fixture.state.config.key_pepper.as_bytes())
+            .await
+            .unwrap()
+            .tenant_id;
+        for side in ["request", "response"] {
+            assert!(
+                fixture
+                    .state
+                    .archive
+                    .raw_capture_reference(tenant, id, side)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                !fixture
+                    .state
+                    .archive
+                    .raw_capture_failed(tenant, id, side)
+                    .await
+                    .unwrap()
+            );
+        }
+        let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+        let row=sqlx::query("SELECT (SELECT COUNT(*) FROM request_archive_spools WHERE request_id=q.id) + (SELECT COUNT(*) FROM response_archive_spools WHERE request_id=q.id) + (SELECT COUNT(*) FROM conversation_observations WHERE request_id=q.id) AS bodies, (SELECT COUNT(*) FROM ledger_entries WHERE source=q.reservation_id) AS charges FROM request_records q WHERE q.id=$1")
+            .bind(id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(row.get::<i64, _>("bodies"), 0);
+        assert_eq!(row.get::<i64, _>("charges"), 1);
+        assert!(
+            fixture
+                .state
+                .db
+                .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        pool.close().await;
+    }
 }
 
 #[tokio::test]

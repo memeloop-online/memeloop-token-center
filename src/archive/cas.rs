@@ -207,7 +207,7 @@ impl ArchiveStore {
         Ok(object)
     }
 
-    pub(super) fn projection_source_needs_restaging(&self, source: &str) -> Result<bool, AppError> {
+    pub(super) fn archive_source_needs_restaging(&self, source: &str) -> Result<bool, AppError> {
         let Some(identity) = self.cas_backend_identity()? else {
             return Ok(false);
         };
@@ -218,9 +218,9 @@ impl ArchiveStore {
         ))
     }
 
-    /// Projection uses an exact source locator and a fresh typed target.
+    /// Archiving uses an exact source locator and a fresh typed target.
     /// Reading to EOF also validates the source's framing when compressed.
-    pub(super) async fn restage_projection_source(
+    pub(super) async fn restage_archive_source(
         &self,
         source: &StagedArchiveObject,
         target: &str,

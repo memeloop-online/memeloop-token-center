@@ -550,7 +550,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     pendingListReturn.current = undefined; setReturnTailHeight(0);
     scopeGeneration.current += 1;
     // A filter/scope transition starts an authoritative first-page read. Drop
-    // events queued for the previous projection before issuing that snapshot;
+    // events queued for the previous scope before issuing that snapshot;
     // otherwise the next unrelated revision drains both batches and can make
     // an old same-session event look as if it belonged to the new event.
     // Events arriving after this synchronous boundary receive a new revision

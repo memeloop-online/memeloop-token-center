@@ -253,21 +253,21 @@ async fn actual_usage_settles_once(
             Err(AppError::Conflict(_))
         ));
         assert_eq!(finish().await.unwrap(), ack);
-        let projection_owner = Uuid::now_v7();
+        let stats_owner = Uuid::now_v7();
         let tasks = database
-            .claim_terminal_projection_tasks(projection_owner, 32)
+            .claim_terminal_stats_write_tasks(stats_owner, 32)
             .await
             .unwrap();
         assert_eq!(tasks, vec![request_id]);
         assert!(
             database
-                .project_claimed_terminal_projection_task(projection_owner, request_id)
+                .write_claimed_terminal_stats_task(stats_owner, request_id)
                 .await
                 .unwrap()
         );
         assert!(
             !database
-                .project_claimed_terminal_projection_task(projection_owner, request_id)
+                .write_claimed_terminal_stats_task(stats_owner, request_id)
                 .await
                 .unwrap()
         );

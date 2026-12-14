@@ -24,20 +24,20 @@ the latest integration head and other workers' reservations.
 ## Confirmed coupling, not just queue placement
 
 In `src/db/requests/lifecycle.rs`, the terminal transaction acquires
-`lock_request_stats_projection_writer_in_transaction` before the request-owner
+`lock_request_stats_writer_in_transaction` before the request-owner
 CAS. `record_request_finished_with_basis_and_metering_in_transaction` acquires
 it again, updates the authoritative terminal row, writes facts and sometimes
 aggregates, then allocates the global request-event cursor before commit.
 `settle_token_usage_with_explicit_charge` in `requests/settlement.rs` also takes
-the projection lock. Removing only the first call does not isolate settlement.
+the stats write lock. Removing only the first call does not isolate settlement.
 
-Prepaid conversation observation still performs session/conversation projection
+Prepaid conversation observation still performs session/conversation archive
 inside that transaction. The metered path already has durable conversation and
 usage outboxes, but its terminal fact and event publication remain coupled.
 Existing metered projectors require the fact to exist; changing its timing
-without changing that dependency creates a retry or missing-projection bug.
+without changing that dependency creates a retry or missing statistics row.
 
-The shared projection lock excludes maintenance rebuilds. Its removal must be
+The shared stats write lock excludes maintenance rebuilds. Its removal must be
 paired with an exactly-once replay/rebuild protocol, not a deleted safety fence.
 `scripts/maintenance/reconcile-observability-day.sql` rebuilds from source rows;
 `failed_request_cost_backfill.rs` also participates in the fence. A source row
@@ -54,10 +54,10 @@ own recovery paths that must recognize any new durable finalization owner.
 
 | Owner | Exclusive files | Responsibility |
 | --- | --- | --- |
-| Database worker A | `src/db/requests/lifecycle.rs`, `src/db/requests/settlement.rs`, `src/db/requests/conversations.rs`, `src/db/requests/metered_projection.rs` | Financial CAS/outbox boundary; all nested projection-lock calls; conversation and metered projection dependency; orphan/deadline fencing |
-| Database worker A | New `src/db/requests/terminal_projection.rs`, new `src/db/requests/finalization.rs` | Durable derived-work receipts and durable finalization enqueue/claim/ack APIs |
-| Database worker A | `src/db/projection_lock.rs`, `src/db/failed_request_cost_backfill.rs`, `scripts/maintenance/reconcile-observability-day.sql` | Projection/rebuild protocol; no direct removal of the rebuild fence |
-| Database worker A | `src/db/tests/proxy_lifecycle.rs`, `src/db/tests/event_cursor.rs`, new `src/db/tests/terminal_projection.rs`, new `src/db/tests/finalization.rs`, `tests/proxy_atomic_postgres.rs` | Database, crash/replay and lock-isolation acceptance |
+| Database worker A | `src/db/requests/lifecycle.rs`, `src/db/requests/settlement.rs`, `src/db/requests/conversations.rs`, `src/db/requests/metered_usage_write.rs` | Financial CAS/outbox boundary; all nested stats write-lock calls; conversation and metered stats write dependency; orphan/deadline fencing |
+| Database worker A | New `src/db/requests/terminal_stats_write.rs`, new `src/db/requests/finalization.rs` | Durable derived-work receipts and durable finalization enqueue/claim/ack APIs |
+| Database worker A | `src/db/stats_lock.rs`, `src/db/failed_request_cost_backfill.rs`, `scripts/maintenance/reconcile-observability-day.sql` | Statistics write/rebuild protocol; no direct removal of the rebuild fence |
+| Database worker A | `src/db/tests/proxy_lifecycle.rs`, `src/db/tests/event_cursor.rs`, new `src/db/tests/terminal_stats_write.rs`, new `src/db/tests/finalization.rs`, `tests/proxy_atomic_postgres.rs` | Database, crash/replay and lock-isolation acceptance |
 | #423 integrator B | `src/api/proxy.rs`, `src/api/proxy/lifecycle.rs`, `src/api/proxy/lifecycle/cancellation.rs`, `src/api/proxy/streaming.rs`, `src/api/proxy/streaming/lifecycle.rs`, `src/proxy_lifecycle.rs` | Build terminal evidence, durable handoff, release forwarding ownership at the proven boundary, preserve cancellation |
 | #423 integrator B | `src/api/proxy/tests/persistence_isolation.rs`, `src/api/proxy/tests/codex_dispatch.rs`, `src/api/proxy/tests/cancellation.rs`, `src/api/proxy/tests/sse_delivery.rs`, new `src/api/proxy/tests/finalization_handoff.rs` | Real forwarding and capacity-release acceptance |
 | #423 integrator B | `src/worker.rs`, `src/lib.rs`, `src/config.rs`, `src/metrics.rs`, `src/db/mod.rs`, `src/db/requests/mod.rs`, `src/db/tests/mod.rs`, `src/api/proxy/tests.rs`, `src/db/migrations/mod.rs`, `.github/workflows/ci.yml`, new migrations and these docs | Shared wiring, migration numbering, bounded scheduling, metrics and Actions |
@@ -79,17 +79,17 @@ record in the same commit. It must not acquire a statistics-rebuild or event-cur
 lock, update aggregate/session hotspot rows, or wait for a projector.
 Prepaid budget and account checks remain synchronous and authoritative.
 
-Use the existing durable projection/outbox pattern, not the lossy optional
+Use the existing durable stats write/outbox pattern, not the lossy optional
 `routing_persistence` lane. Persist enough immutable terminal data to survive
 source retention and reconstruction; no raw credential or unbounded body is an
 outbox payload. Repeated enqueue for the same request must verify the same owner
 and evidence rather than replace the winner.
 
-Proposed database API boundary: bounded `claim_terminal_projection_tasks(owner,
-limit)` and `project_claimed_terminal_projection_task(owner, request_id)`.
-Claims use expiring leases and PostgreSQL `SKIP LOCKED`; projection and durable
+Proposed database API boundary: bounded `claim_terminal_stats_write_tasks(owner,
+limit)` and `write_claimed_terminal_stats_task(owner, request_id)`.
+Claims use expiring leases and PostgreSQL `SKIP LOCKED`; stats write and durable
 acknowledgement commit together. Facts, aggregates, conversation reclassification
-and metered-usage projection must have one agreed idempotency protocol. Preserve
+and metered-usage stats write must have one agreed idempotency protocol. Preserve
 account lifetime usage and prepaid budget semantics; do not label these all as
 disposable statistics.
 
@@ -97,9 +97,9 @@ Event allocation happens in the projector transaction, retaining the existing
 global committed cursor order. Do not substitute sequence allocation outside
 commit ordering. A delayed started event must never appear after finished; the
 started publisher and finished projector must share an ordering protocol.
-Event payload and projection acknowledgement must survive retry atomically.
+Event payload and stats write acknowledgement must survive retry atomically.
 
-Rebuild/backfill and projection receipts need an explicit common snapshot/replay
+Rebuild/backfill and stats write receipts need an explicit common snapshot/replay
 boundary. Keep the exclusive fence among derived writers; allow new financial
 commits to create pending work while it is held. Rebuild inclusion and projector
 acknowledgement must agree for tasks pending before, during and after the snapshot.
@@ -125,7 +125,7 @@ proof to dispatch again, charge zero, discard evidence or release a reservation.
 Cancellation, orphan cleanup and deadline cleanup must consult the same durable
 owner. A leased retry must not overwrite a winner or steal newer ownership.
 
-Use a fixed bounded worker batch (existing projection batches are capped at 32),
+Use a fixed bounded worker batch (existing stats write batches are capped at 32),
 bounded resident envelope sizes and an explicit durable backlog/admission policy.
 Reserve finalization capacity before irreversible upstream work; define release
 for never-dispatched requests and completed/reconciled tasks. When capacity cannot
@@ -168,7 +168,7 @@ this allocation document alone does not satisfy either implementation gate.
 ## A1 implementation in #469
 
 Baseline: `aa28e92c75818519e8d5b4a49e4002217de1f2c3`. Migration 0118 is reserved
-for terminal projection and prune receipts; master and every open PR were
+for terminal statistics write and prune receipts; master and every open PR were
 checked again before writing it. Both database registries and schema-version
 metadata register 118. Runtime forwarding activation is gated on Actions;
 registered replay and its acceptance entry point land first.
@@ -190,7 +190,7 @@ without acquiring a statistics or event lock. Account updates therefore survive
 a failed statistics attempt, and waiting for a nonfinancial lock holds no account
 lock against a financial writer. This also avoids reversing legacy account/cursor
 lock ordering during rolling upgrades.
-`account_projected_at` and `statistics_outcome` distinguish financial projection
+`account_projected_at` and `statistics_outcome` distinguish account updates
 from an explicitly pruned statistical scope.
 
 New conversation envelopes contain a bounded fingerprint (at most 1024 hashes)
@@ -245,7 +245,7 @@ spooling are still unimplemented; no forwarding concurrency is reduced.
 
 Controlled activation uses `MTC_TERMINAL_PROJECTION_ENABLED=true`. The original
 staged default was false; the runtime default is now true so online financial
-transactions do not wait for statistical projection. Explicit false remains
+transactions do not wait for statistics. Explicit false remains
 available for staged rollback and does not stop durable replay. The setting is
 propagated to the database and independent persistence
 pools, so real forwarding finalization, not only test helpers, uses the durable
@@ -259,5 +259,5 @@ Unlimited admission retains the per-request immutable pricing/delivery record,
 with zero reserved money. It does not calculate a hypothetical monetary hold or
 touch shared key budgets, account balance, rate windows or concurrency counters.
 Actual observed usage still produces one priced ledger entry and a durable
-account projection receipt. Historical contracts retain their captured mode
+account update receipt. Historical contracts retain their captured mode
 across policy edits and candidate switches.

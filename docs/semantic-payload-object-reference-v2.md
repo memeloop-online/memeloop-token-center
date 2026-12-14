@@ -16,9 +16,9 @@ and original relationship unchanged. Existing payload-length constraints remain.
 The background worker dispatches by version before parsing body content. It
 releases the source query connection, opens training CAS, streams length and
 BLAKE3 verification, restores UTF-8, checks character count and the original
-semantic digest, and only then materializes existing conversation content. It
+semantic digest, and only then stores existing conversation content. It
 retains a small source token containing the exact stored-reference hash, version,
-original digest/length and identities. Under the existing final projection lease
+original digest/length and identities. Under the existing final archive lease
 and row lock it rechecks that token before recording/acknowledging work or deleting
 the payload. This applies to reduced-sentinel recovery as well as declared payload
 snapshots. No object-store read occurs in that transaction. A changed source,

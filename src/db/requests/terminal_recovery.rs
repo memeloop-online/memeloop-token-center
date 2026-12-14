@@ -1,5 +1,5 @@
 use super::super::*;
-use super::terminal_projection::{TERMINAL_CLAIM_TTL_MILLIS, terminal_claim_eligibility};
+use super::terminal_stats_write::{TERMINAL_CLAIM_TTL_MILLIS, terminal_claim_eligibility};
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct TerminalRecoveryIdentity {
@@ -121,7 +121,7 @@ impl Database {
         })
     }
 
-    pub async fn recover_one_terminal_projection(
+    pub async fn recover_one_terminal_stats_write(
         &self,
         identity: TerminalRecoveryIdentity,
         apply: bool,
@@ -164,7 +164,7 @@ impl Database {
             return Ok(current);
         }
         // Recheck current authoritative source after claiming, before the
-        // original writer performs any account projection.
+        // original writer performs any account update.
         let current = self.inspect_terminal_recovery(identity).await?;
         // A changed/pruned source is read-only. The original writer still
         // independently validates ownership and expiry in its transaction.
@@ -177,14 +177,14 @@ impl Database {
             return Ok(current);
         }
         let applied = self
-            .project_terminal_with_recovery(owner, identity.request_id, Some(identity))
+            .write_terminal_stats_with_recovery(owner, identity.request_id, Some(identity))
             .await
             .0?;
         // A deferred or changed source is not authorization to try the writer
         // again. Verify idempotency only after a confirmed publication.
         let replay_applied = applied
             && self
-                .project_claimed_terminal_projection_task(owner, identity.request_id)
+                .write_claimed_terminal_stats_task(owner, identity.request_id)
                 .await?;
         let mut after = self.inspect_terminal_recovery(identity).await?;
         after.applied = applied;

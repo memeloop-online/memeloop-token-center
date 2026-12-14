@@ -306,7 +306,7 @@ async fn stalled_provider_roles_do_not_block_other_lanes_or_spawn_more_work() {
             name
         });
     }
-    for name in ["projection", "maintenance", "orphan_reaper"] {
+    for name in ["archive", "maintenance", "orphan_reaper"] {
         let progress = progress.clone();
         let shutdown = role_shutdown.clone();
         roles.spawn(async move {
@@ -333,7 +333,7 @@ async fn stalled_provider_roles_do_not_block_other_lanes_or_spawn_more_work() {
         second_tick.push(observed.recv().await.unwrap());
     }
     second_tick.sort_unstable();
-    assert_eq!(second_tick, ["maintenance", "orphan_reaper", "projection"]);
+    assert_eq!(second_tick, ["archive", "maintenance", "orphan_reaper"]);
     assert_eq!(
         entered.load(Ordering::SeqCst),
         2,

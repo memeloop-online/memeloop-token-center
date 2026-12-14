@@ -94,9 +94,15 @@ export function useUpstreamQuotaReads(token: string, tenant: string, accounts: Q
   }
 
   async function readAll({ fresh = true } = {}) {
-    if (batch.current) return;
+    // Overview account changes replace progress immediately. read() shares
+    // outstanding requests for unchanged identities across both batches.
+    if (batch.current && fresh) return;
     const selected = accounts.filter(account => account.status === 'active' && Boolean(account.tenant_external_id ?? tenant));
-    if (!token || !selected.length) return;
+    if (!token || !selected.length) {
+      batch.current = undefined;
+      setProgress(undefined);
+      return;
+    }
     const run = { controller: new AbortController() }; batch.current = run;
     setProgress({ done: 0, total: selected.length, busy: true });
     const owns = () => batch.current === run && current.current.scope === scope;

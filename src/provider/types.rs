@@ -47,14 +47,14 @@ impl RoutingAttemptPolicy {
 /// The database may inspect a larger defensive set, while component hooks and
 /// outbound sends remain bounded by the much smaller attempt budget. Only
 /// authorized candidate handles count against the resolver side of this
-/// policy; transport materialization and request-local compatibility filters
+/// policy; transport loading and request-local compatibility filters
 /// run lazily before attempt accounting.
 pub(crate) const PROXY_ROUTING_POLICY: RoutingAttemptPolicy = RoutingAttemptPolicy::new(3, 1_000);
 
 /// A non-sensitive authorization and ordering handle for one proxy candidate.
 ///
 /// Transport configuration and encrypted credentials are deliberately absent:
-/// the proxy materializes only the candidate it is about to admit.  This keeps
+/// the proxy loads only the candidate it is about to admit.  This keeps
 /// a malformed standby from affecting a healthy preferred route.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizedUpstreamCandidate {
@@ -62,7 +62,7 @@ pub struct AuthorizedUpstreamCandidate {
     pub account_id: Uuid,
     pub(crate) driver: String,
     // Freeze the selected mapping with its authorization snapshot. Native Chat
-    // admission sizes every candidate before credential materialization.
+    // admission sizes every candidate before credential loading.
     pub(crate) upstream_model: String,
     pub(crate) transport_revision: i64,
     pub(crate) credential_generation: i64,

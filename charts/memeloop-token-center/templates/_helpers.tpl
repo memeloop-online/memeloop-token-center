@@ -88,6 +88,8 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   value: {{ .Values.config.responsesBodyReadConcurrency | quote }}
 - name: MTC_AUDIO_BODY_MAX_BYTES
   value: {{ printf "%d" (int64 .Values.config.audioBodyMaxBytes) | quote }}
+- name: MTC_RAW_BODY_BACKUP_ENABLED
+  value: {{ ternary "1" "0" .Values.config.rawBodyBackup.enabled | quote }}
 - name: MTC_ARCHIVE_SPOOL_COMPRESSION_ENABLED
   value: {{ .Values.config.archiveSpoolCompression.enabled | quote }}
 - name: MTC_ARCHIVE_OBJECT_COMPRESSION_ENABLED

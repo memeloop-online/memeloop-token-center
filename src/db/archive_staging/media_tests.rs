@@ -149,7 +149,7 @@ impl Fixture {
         assert!(
             self.state
                 .db
-                .claim_terminal_projection_tasks(owner, 32)
+                .claim_terminal_stats_write_tasks(owner, 32)
                 .await
                 .unwrap()
                 .contains(&request_id)
@@ -157,7 +157,7 @@ impl Fixture {
         assert!(
             self.state
                 .db
-                .project_claimed_terminal_projection_task(owner, request_id)
+                .write_claimed_terminal_stats_task(owner, request_id)
                 .await
                 .unwrap()
         );
@@ -167,7 +167,7 @@ impl Fixture {
         assert!(
             self.state
                 .db
-                .claim_conversation_projection_tasks(owner, 32)
+                .claim_conversation_archive_tasks(owner, 32)
                 .await
                 .unwrap()
                 .iter()
@@ -241,7 +241,7 @@ async fn shared_media_contract(database_url: &str) {
             !fixture
                 .state
                 .db
-                .project_claimed_conversation_projection_task(owner, request_id)
+                .archive_claimed_conversation_task(owner, request_id)
                 .await
                 .unwrap()
         );
@@ -408,12 +408,12 @@ async fn concurrent_media_contract(database_url: &str) {
     let retry = match (first_result, second_result) {
         (Ok(true), Ok(true)) => None,
         (Ok(true), Err(crate::error::AppError::Conflict(reason)))
-            if reason == "conversation projection writer busy" =>
+            if reason == "conversation archive writer busy" =>
         {
             Some(second)
         }
         (Err(crate::error::AppError::Conflict(reason)), Ok(true))
-            if reason == "conversation projection writer busy" =>
+            if reason == "conversation archive writer busy" =>
         {
             Some(first)
         }
@@ -435,7 +435,7 @@ async fn concurrent_media_contract(database_url: &str) {
         let tasks = fixture
             .state
             .db
-            .claim_conversation_projection_tasks(owner, 32)
+            .claim_conversation_archive_tasks(owner, 32)
             .await
             .unwrap();
         assert!(tasks.iter().any(|task| task.request_id == request_id));
@@ -612,7 +612,7 @@ async fn media_reference_rollback_contract(database_url: &str) {
         fixture
             .state
             .db
-            .project_claimed_conversation_projection_task(owner, request_id)
+            .archive_claimed_conversation_task(owner, request_id)
             .await
             .unwrap()
     );
@@ -636,7 +636,7 @@ async fn postgres_media_lifecycle() {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
-    // Advisory projection locks are database scoped, not schema scoped.
+    // Advisory statistics locks are database scoped, not schema scoped.
     let database = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
     shared_media_contract(database.url()).await;
     fenced_media_contract(database.url()).await;

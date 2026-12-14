@@ -1992,7 +1992,7 @@ async fn terminal_generation_stats_are_idempotent_and_keep_exact_filters() {
         .fetch_one(&inspection)
         .await
         .unwrap();
-        assert_eq!(count, 1, "{table} must contain one idempotent projection");
+        assert_eq!(count, 1, "{table} must contain one idempotent write");
     }
     inspection.close().await;
     let finished = database

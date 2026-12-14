@@ -539,7 +539,7 @@ pub(super) async fn export_batch_scoped(
         }
         page
     };
-    let materialize_ms = phase.elapsed().as_millis() as u64;
+    let build_envelope_ms = phase.elapsed().as_millis() as u64;
     let failure = |stage, error| ExportFailure {
         stage,
         attempted: snapshots.len(),
@@ -585,7 +585,7 @@ pub(super) async fn export_batch_scoped(
             acked,
             selection_ms,
             lease_ms,
-            materialize_ms,
+            build_envelope_ms,
             append_ms,
             acknowledge_ms,
             total_ms = started.elapsed().as_millis() as u64,

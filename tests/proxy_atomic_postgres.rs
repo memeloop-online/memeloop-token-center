@@ -31,7 +31,7 @@ async fn attach_fixture_archive(database: Database, database_url: &str) -> Datab
     database.with_archive(archive)
 }
 
-async fn prepare_fixture_projection(
+async fn prepare_fixture_archive(
     database: &Database,
     owner: Uuid,
     request_id: Uuid,
@@ -385,7 +385,7 @@ async fn postgres_metered_unlimited_admits_and_settles_1024_same_key_requests_wi
     .unwrap();
     assert_eq!(leased.rows_affected(), 1);
     let overflow = database
-        .project_claimed_metered_usage_projection_task(overflow_projector, overflow_reservation_id)
+        .apply_claimed_metered_usage_task(overflow_projector, overflow_reservation_id)
         .await
         .unwrap_err();
     assert!(matches!(overflow, AppError::Conflict(_)));
@@ -407,10 +407,7 @@ async fn postgres_metered_unlimited_admits_and_settles_1024_same_key_requests_wi
         .unwrap();
     assert!(
         database
-            .project_claimed_metered_usage_projection_task(
-                overflow_projector,
-                overflow_reservation_id,
-            )
+            .apply_claimed_metered_usage_task(overflow_projector, overflow_reservation_id,)
             .await
             .unwrap()
     );
@@ -419,7 +416,7 @@ async fn postgres_metered_unlimited_admits_and_settles_1024_same_key_requests_wi
     let mut projected = 1_usize;
     loop {
         let tasks = database
-            .claim_metered_usage_projection_tasks(projector, 32)
+            .claim_metered_usage_write_tasks(projector, 32)
             .await
             .unwrap();
         if tasks.is_empty() {
@@ -428,7 +425,7 @@ async fn postgres_metered_unlimited_admits_and_settles_1024_same_key_requests_wi
         for task in tasks {
             assert!(
                 database
-                    .project_claimed_metered_usage_projection_task(projector, task.reservation_id)
+                    .apply_claimed_metered_usage_task(projector, task.reservation_id)
                     .await
                     .unwrap()
             );
@@ -441,7 +438,7 @@ async fn postgres_metered_unlimited_admits_and_settles_1024_same_key_requests_wi
     // The key-scoped assertions below prove that all of this test's rows were
     // projected exactly once.
     assert!(projected >= REQUESTS);
-    let projection_state: (i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+    let coverage_state: (i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT
             (SELECT COUNT(*) FROM metered_usage_projection_outbox WHERE key_id = $1 AND projected_at IS NOT NULL),
             (SELECT COALESCE(SUM(requests), 0)::BIGINT FROM usage_daily_aggregates WHERE key_id = $2),
@@ -464,7 +461,7 @@ async fn postgres_metered_unlimited_admits_and_settles_1024_same_key_requests_wi
     .await
     .unwrap();
     assert_eq!(
-        projection_state,
+        coverage_state,
         (
             REQUESTS as i64,
             REQUESTS as i64,
@@ -479,7 +476,7 @@ async fn postgres_metered_unlimited_admits_and_settles_1024_same_key_requests_wi
 }
 
 #[tokio::test]
-async fn postgres_metered_unlimited_terminal_projection_keeps_1024_same_session_requests_off_cluster_hotspots()
+async fn postgres_metered_unlimited_terminal_stats_write_keeps_1024_same_session_requests_off_cluster_hotspots()
  {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
@@ -495,7 +492,7 @@ async fn postgres_metered_unlimited_terminal_projection_keeps_1024_same_session_
     let unique = Uuid::now_v7();
     let tenant = format!("metered-conversation-1024-{unique}");
     let model = format!("metered-conversation-1024-{unique}");
-    let pepper = b"postgres metered conversation projection pepper";
+    let pepper = b"postgres metered conversation archive pepper";
     let issued = database
         .create_key(
             CreateKeyInput {
@@ -584,15 +581,15 @@ async fn postgres_metered_unlimited_terminal_projection_keeps_1024_same_session_
         .unwrap();
     let projector = Uuid::now_v7();
     let root_tasks = database
-        .claim_conversation_projection_tasks(projector, 1)
+        .claim_conversation_archive_tasks(projector, 1)
         .await
         .unwrap();
     assert_eq!(root_tasks.len(), 1);
     assert_eq!(root_tasks[0].request_id, root_request_id);
-    prepare_fixture_projection(&database, projector, root_request_id, &root_request_json).await;
+    prepare_fixture_archive(&database, projector, root_request_id, &root_request_json).await;
     assert!(
         database
-            .project_claimed_conversation_projection_task(projector, root_request_id)
+            .archive_claimed_conversation_task(projector, root_request_id)
             .await
             .unwrap()
     );
@@ -600,7 +597,7 @@ async fn postgres_metered_unlimited_terminal_projection_keeps_1024_same_session_
     const REQUESTS: usize = 1024;
     // Keep this pressure test above the pool capacity in total work while
     // bounding active transactions below the constructor's effective pool
-    // ceiling. The assertion concerns same-session projection contention;
+    // ceiling. The assertion concerns same-session archive contention;
     // SQLx pool acquisition timeouts are unrelated runner saturation.
     const MAX_IN_FLIGHT: usize = 24;
     let admission_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(REQUESTS));
@@ -731,14 +728,14 @@ async fn postgres_metered_unlimited_terminal_projection_keeps_1024_same_session_
     let mut projected = 0_usize;
     loop {
         let tasks = database
-            .claim_conversation_projection_tasks(projector, 32)
+            .claim_conversation_archive_tasks(projector, 32)
             .await
             .unwrap();
         if tasks.is_empty() {
             break;
         }
         for task in tasks {
-            prepare_fixture_projection(
+            prepare_fixture_archive(
                 &database,
                 projector,
                 task.request_id,
@@ -747,7 +744,7 @@ async fn postgres_metered_unlimited_terminal_projection_keeps_1024_same_session_
             .await;
             assert!(
                 database
-                    .project_claimed_conversation_projection_task(projector, task.request_id)
+                    .archive_claimed_conversation_task(projector, task.request_id)
                     .await
                     .unwrap()
             );
@@ -789,7 +786,7 @@ async fn postgres_metered_unlimited_terminal_projection_keeps_1024_same_session_
     assert_eq!(detail.requests.len(), 200);
     assert!(detail.has_more);
 
-    let materialized: (i64, i64, i64, i64) = sqlx::query_as(
+    let stored: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT
             (SELECT COUNT(*) FROM conversation_observations WHERE key_id = $1 AND cluster_id = $2),
             (SELECT COUNT(*) FROM conversation_edges WHERE cluster_id = $3 AND relation_kind = 'continues'),
@@ -806,7 +803,7 @@ async fn postgres_metered_unlimited_terminal_projection_keeps_1024_same_session_
     .await
     .unwrap();
     assert_eq!(
-        materialized,
+        stored,
         (REQUESTS as i64 + 1, REQUESTS as i64, REQUESTS as i64 + 1, 0)
     );
     inspection.close().await;
@@ -1073,7 +1070,7 @@ async fn postgres_prepaid_boundary_remains_fail_closed_under_parallel_admission(
 }
 
 #[tokio::test]
-async fn postgres_conversation_projection_prematerializes_before_the_session_lock() {
+async fn postgres_conversation_archive_stores_content_before_the_session_lock() {
     // Keep synchronized with the explicit-session lock namespace in
     // src/db/requests/conversations.rs.
     const CONVERSATION_SESSION_LOCK_SEED: i64 = 734_627_102_948_338;
@@ -1088,14 +1085,14 @@ async fn postgres_conversation_projection_prematerializes_before_the_session_loc
     database.migrate().await.unwrap();
     let inspection = PgPool::connect(&database_url).await.unwrap();
     let unique = Uuid::now_v7();
-    let model = format!("projection-prematerialize-{unique}");
-    let pepper = b"postgres projection prematerialize pepper";
+    let model = format!("archive-prewrite-{unique}");
+    let pepper = b"postgres archive prewrite pepper";
     let issued = database
         .create_key(
             CreateKeyInput {
-                tenant_external_id: format!("projection-prematerialize-{unique}"),
+                tenant_external_id: format!("archive-prewrite-{unique}"),
                 principal_external_id: "member".to_owned(),
-                alias: "projection-prematerialize".to_owned(),
+                alias: "archive-prewrite".to_owned(),
                 currency: "USD".to_owned(),
                 policy: KeyPolicy {
                     enforcement_mode: EnforcementMode::MeteredUnlimited,
@@ -1126,16 +1123,16 @@ async fn postgres_conversation_projection_prematerializes_before_the_session_loc
             output_token_ceiling: 1,
             protocol: "openai",
             model: &model,
-            request_object: "objects/blake3/projection-prematerialize-request",
+            request_object: "objects/blake3/archive-prewrite-request",
             upstream_account_id: None,
             model_route_id: None,
         })
         .await
         .unwrap();
-    let session_id = format!("projection-prematerialize-session-{unique}");
+    let session_id = format!("archive-prewrite-session-{unique}");
     let request_json = serde_json::json!({
         "model": model,
-        "messages": [{"role": "user", "content": format!("projection-prematerialize-{unique}")}]
+        "messages": [{"role": "user", "content": format!("archive-prewrite-{unique}")}]
     });
     let hints = ConversationHints {
         session_id: Some(session_id.clone()),
@@ -1161,7 +1158,7 @@ async fn postgres_conversation_projection_prematerializes_before_the_session_loc
                 ..TokenUsage::default()
             },
             error_code: None,
-            response_object: "objects/blake3/projection-prematerialize-response",
+            response_object: "objects/blake3/archive-prewrite-response",
             routing_session_id: None,
             routing_terminal_observed_at: None,
             conversation: Some(ProxyConversationInput {
@@ -1176,7 +1173,7 @@ async fn postgres_conversation_projection_prematerializes_before_the_session_loc
         .unwrap();
     let projector = Uuid::now_v7();
     let tasks = database
-        .claim_conversation_projection_tasks(projector, 1)
+        .claim_conversation_archive_tasks(projector, 1)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
@@ -1189,7 +1186,7 @@ async fn postgres_conversation_projection_prematerializes_before_the_session_loc
     let target_atom = extract_atoms(&request_json)
         .into_iter()
         .next()
-        .expect("the projected request must materialize one semantic atom");
+        .expect("the projected request must store one semantic atom");
     let mut old_writer = inspection.begin().await.unwrap();
     let old_writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *old_writer)
@@ -1215,18 +1212,12 @@ async fn postgres_conversation_projection_prematerializes_before_the_session_loc
     .await
     .unwrap();
 
-    let projection_database = database.clone();
-    let projection_document = request_json.clone();
-    let mut projection = tokio::spawn(async move {
-        prepare_fixture_projection(
-            &projection_database,
-            projector,
-            request_id,
-            &projection_document,
-        )
-        .await;
-        projection_database
-            .project_claimed_conversation_projection_task(projector, request_id)
+    let archive_database = database.clone();
+    let archive_document = request_json.clone();
+    let mut archive = tokio::spawn(async move {
+        prepare_fixture_archive(&archive_database, projector, request_id, &archive_document).await;
+        archive_database
+            .archive_claimed_conversation_task(projector, request_id)
             .await
     });
     let blocked_pid = tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -1249,20 +1240,20 @@ async fn postgres_conversation_projection_prematerializes_before_the_session_loc
         Ok(pid) => pid,
         Err(_) => {
             old_writer.rollback().await.unwrap();
-            let projection_result =
-                tokio::time::timeout(std::time::Duration::from_secs(30), &mut projection).await;
-            if projection_result.is_err() {
-                projection.abort();
-                let _ = projection.await;
+            let archive_result =
+                tokio::time::timeout(std::time::Duration::from_secs(30), &mut archive).await;
+            if archive_result.is_err() {
+                archive.abort();
+                let _ = archive.await;
             }
             panic!(
-                "the projector never reached the independent content transaction: {projection_result:?}"
+                "the projector never reached the independent content transaction: {archive_result:?}"
             );
         }
     };
     assert!(blocked_pid > 0);
 
-    // Expiring the lease while pre-materialization waits proves that the final
+    // Expiring the lease while content storage waits proves that the final
     // session transaction rechecks ownership. The committed content rows have
     // no visible cluster meaning, while the durable outbox remains retryable.
     // Semantic tasks use the terminal lease; the legacy lease remains fenced
@@ -1279,9 +1270,9 @@ async fn postgres_conversation_projection_prematerializes_before_the_session_loc
     assert_eq!(expired.rows_affected(), 1);
     old_writer.commit().await.unwrap();
     assert!(
-        !tokio::time::timeout(std::time::Duration::from_secs(30), &mut projection)
+        !tokio::time::timeout(std::time::Duration::from_secs(30), &mut archive)
             .await
-            .expect("projection must resume after the old content owner commits")
+            .expect("archive must resume after the old content owner commits")
             .unwrap()
             .unwrap()
     );
@@ -1300,14 +1291,14 @@ async fn postgres_conversation_projection_prematerializes_before_the_session_loc
 
     let retry_projector = Uuid::now_v7();
     let retry_tasks = database
-        .claim_conversation_projection_tasks(retry_projector, 1)
+        .claim_conversation_archive_tasks(retry_projector, 1)
         .await
         .unwrap();
     assert_eq!(retry_tasks.len(), 1);
     assert_eq!(retry_tasks[0].request_id, request_id);
     assert!(
         database
-            .project_claimed_conversation_projection_task(retry_projector, request_id)
+            .archive_claimed_conversation_task(retry_projector, request_id)
             .await
             .unwrap()
     );
@@ -1404,7 +1395,7 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
         session_body_from_documents(&request_json, &serde_json::json!({})).into_prefix();
     let target_atom = atoms_a
         .first()
-        .expect("the request must materialize one semantic atom");
+        .expect("the request must store one semantic atom");
     sqlx::query(
         "INSERT INTO semantic_atoms (tenant_id, content_hash, instance_hash, role, kind, content_json, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
@@ -1508,20 +1499,20 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
 
     let projector_a = Uuid::now_v7();
     let tasks_a = database
-        .claim_conversation_projection_tasks(projector_a, 1)
+        .claim_conversation_archive_tasks(projector_a, 1)
         .await
         .unwrap();
     assert_eq!(tasks_a.len(), 1);
     assert_eq!(tasks_a[0].request_id, request_a);
-    let projection_database = database.clone();
-    let mut projection_a = tokio::spawn(async move {
+    let archive_database = database.clone();
+    let mut archive_a = tokio::spawn(async move {
         assert!(
-            projection_database
+            archive_database
                 .prepare_session_body_archive(projector_a, request_a, atoms_a, &nodes_a, &[])
                 .await?
         );
-        projection_database
-            .project_claimed_conversation_projection_task(projector_a, request_a)
+        archive_database
+            .archive_claimed_conversation_task(projector_a, request_a)
             .await
     });
 
@@ -1545,19 +1536,19 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
         Ok(pid) => pid,
         Err(_) => {
             blocker.rollback().await.unwrap();
-            let projection_result =
-                tokio::time::timeout(std::time::Duration::from_secs(30), &mut projection_a).await;
-            if projection_result.is_err() {
-                projection_a.abort();
-                let _ = projection_a.await;
+            let archive_result =
+                tokio::time::timeout(std::time::Duration::from_secs(30), &mut archive_a).await;
+            if archive_result.is_err() {
+                archive_a.abort();
+                let _ = archive_a.await;
             }
-            panic!("archive A never reached the semantic INSERT lock wait: {projection_result:?}");
+            panic!("archive A never reached the semantic INSERT lock wait: {archive_result:?}");
         }
     };
     assert!(blocked_pid > 0);
 
     let request_b = Uuid::now_v7();
-    // Keep A's content wait open through B's admission, settlement and projection.
+    // Keep A's content wait open through B's admission, settlement and archive.
     // Each gate has two seconds, below the production ten-second lock timeout
     // in total. Recheck the actual lock wait before releasing the blocker.
     let started_b = tokio::time::timeout(
@@ -1635,7 +1626,7 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 let projector_b = Uuid::now_v7();
                 let tasks = database
-                    .claim_conversation_projection_tasks(projector_b, 1)
+                    .claim_conversation_archive_tasks(projector_b, 1)
                     .await?;
                 assert_eq!(tasks.len(), 1);
                 assert_eq!(tasks[0].request_id, request_b);
@@ -1648,7 +1639,7 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
                         .await?
                 );
                 database
-                    .project_claimed_conversation_projection_task(projector_b, request_b)
+                    .archive_claimed_conversation_task(projector_b, request_b)
                     .await
             })
             .await,
@@ -1666,16 +1657,16 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
     .unwrap();
     // Release the blocker before interpreting B's results, including timeouts.
     blocker.rollback().await.unwrap();
-    let projection_a_result =
-        match tokio::time::timeout(std::time::Duration::from_secs(30), &mut projection_a).await {
+    let archive_a_result =
+        match tokio::time::timeout(std::time::Duration::from_secs(30), &mut archive_a).await {
             Ok(result) => result.unwrap().unwrap(),
             Err(_) => {
-                projection_a.abort();
-                let _ = projection_a.await;
+                archive_a.abort();
+                let _ = archive_a.await;
                 panic!("archive A must resume after the semantic row blocker is released");
             }
         };
-    assert!(projection_a_result);
+    assert!(archive_a_result);
     assert!(
         a_still_blocked,
         "B must complete while A still waits for content"
@@ -1688,11 +1679,11 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
     );
     assert!(
         !database
-            .project_claimed_conversation_projection_task(projector_a, request_a)
+            .archive_claimed_conversation_task(projector_a, request_a)
             .await
             .unwrap()
     );
-    let materialized: (i64, i64) = sqlx::query_as(
+    let stored: (i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM semantic_atoms WHERE tenant_id = $1), (SELECT COUNT(*) FROM context_nodes WHERE tenant_id = $2)",
     )
     .bind(key.tenant_id.to_string())
@@ -1700,7 +1691,7 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
     .fetch_one(&inspection)
     .await
     .unwrap();
-    assert_eq!(materialized, (152, 152));
+    assert_eq!(stored, (152, 152));
     for (request_id, document) in [(request_a, &request_json), (request_b, &request_b_json)] {
         let (atoms, nodes) =
             session_body_from_documents(document, &serde_json::json!({})).into_prefix();
@@ -1736,7 +1727,7 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
                 serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
             } else {
                 // The row-lock fixture deliberately pre-seeds legacy atoms.
-                // Their exact existing content must also survive projection.
+                // Their exact existing content must also survive archive.
                 stored
             };
             assert_eq!(restored, atom.content);
@@ -1759,7 +1750,7 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
     // A finished-owner replay with brand-new content must not prepare any
     // tenant atoms/nodes, or repeated forged payloads could grow hidden rows.
     let replay_json = serde_json::json!({"messages": [{
-        "role": "user", "content": format!("must-not-materialize-{unique}")
+        "role": "user", "content": format!("must-not-store-{unique}")
     }]});
     let finish_b_result = database
         .finish_proxy_request(FinishProxyRequest {

@@ -75,7 +75,8 @@ fn terminal_predicate(status_parameter: &str, error_parameter: &str) -> String {
 
 #[derive(Debug, Serialize)]
 pub struct FailedRequestCostBackfillExactReport {
-    pub projection_mode: &'static str,
+    #[serde(rename = "projection_mode")]
+    pub correction_mode: &'static str,
     pub manifest_rows: usize,
     pub already_projected_rows: usize,
     pub backfill: FailedRequestCostBackfillReport,
@@ -91,7 +92,7 @@ impl FailedRequestCostBackfillExactManifest {
             || self.requests.len() > FAILED_REQUEST_COST_BACKFILL_MAX_BATCH_SIZE as usize
         {
             return Err(AppError::BadRequest(
-                "invalid exact projection manifest scope".into(),
+                "invalid exact stats_write manifest scope".into(),
             ));
         }
         for request in &self.requests {
@@ -103,13 +104,13 @@ impl FailedRequestCostBackfillExactManifest {
                 || !matches!(request.expected_status_code, 499 | 502 | 504)
             {
                 return Err(AppError::BadRequest(
-                    "invalid or duplicate exact projection request".into(),
+                    "invalid or duplicate exact stats_write request".into(),
                 ));
             }
             total = total
                 .checked_add(request.expected_cost_micros)
                 .ok_or_else(|| {
-                    AppError::BadRequest("exact projection manifest total overflows".into())
+                    AppError::BadRequest("exact stats_write manifest total overflows".into())
                 })?;
         }
         Ok(())
@@ -192,9 +193,9 @@ impl Database {
         }
         if apply {
             if cost_only {
-                lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
+                lock_request_stats_writer_in_transaction(&mut transaction).await?;
             } else {
-                lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await?;
+                lock_request_stats_rebuild_in_transaction(&mut transaction).await?;
             }
         }
         let lock = if apply && matches!(self.backend, DatabaseBackend::PostgreSql) {
@@ -275,7 +276,7 @@ impl Database {
             prepare_batch(candidates, manifest.requests.len() as i64, false).1
         };
         Ok(FailedRequestCostBackfillExactReport {
-            projection_mode: if cost_only {
+            correction_mode: if cost_only {
                 "cost-only"
             } else {
                 "full-rebuild"
@@ -288,7 +289,7 @@ impl Database {
 }
 
 fn scope_drift() -> AppError {
-    AppError::Conflict("exact projection manifest identity, amount or state drift".into())
+    AppError::Conflict("exact stats_write manifest identity, amount or state drift".into())
 }
 
 async fn already_projected(

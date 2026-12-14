@@ -140,7 +140,7 @@ impl Database {
         // its unknown result, including requests without an idempotency key.
         // Preserve reservation and archive evidence; never infer no-send from
         // the absence of a terminal response.
-        // Materialize a bounded index page before any correlated eligibility
+        // Select a bounded index page before any correlated eligibility
         // checks. LIMIT on the old anti-join only bounded its output, not work.
         let request_page = match &scan.request_after {
             Some((tenant, id)) => sqlx::query("SELECT id, created_at, tenant_id FROM request_records WHERE submission_started_at IS NOT NULL AND completed_at IS NULL AND (tenant_id, id) > ($1, $2) ORDER BY tenant_id, id LIMIT $3")
@@ -1321,7 +1321,7 @@ pub(crate) async fn settle_confirmed_image_charge_in_transaction(
             "confirmed cost must be a nonnegative JavaScript-safe integer".into(),
         ));
     }
-    lock_request_stats_projection_writer_in_transaction(tx).await?;
+    lock_request_stats_writer_in_transaction(tx).await?;
     // Only this evidence-confirmed entry point adds stricter arithmetic guards;
     // retain native charging policy and its existing reservation cap unchanged.
     let (lifetime, _) = lock_key_budget_state(tx, reservation.key_id, now).await?;
@@ -1336,7 +1336,7 @@ pub(crate) async fn settle_confirmed_image_charge_in_transaction(
         .await?;
     let account = sqlx::query("SELECT a.available_micros, COALESCE(s.settled_lifetime_micros, 0) AS lifetime FROM credit_accounts a LEFT JOIN account_usage_state s ON s.account_id = a.id WHERE a.id = $1")
         .bind(reservation.account_id.to_string()).fetch_one(&mut **tx).await?;
-    // Include durable metered charges still awaiting projection. SUM itself
+    // Include durable metered charges still awaiting stats write. SUM itself
     // fails on SQLite integer overflow; PostgreSQL's numeric SUM is explicitly
     // cast back to BIGINT, so neither backend can silently promote SQL addition.
     let pending_metered: i64 = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(actual_micros), 0) AS BIGINT) FROM metered_usage_projection_outbox WHERE account_id = $1 AND projected_at IS NULL")
@@ -1385,7 +1385,7 @@ async fn settle_token_usage_with_explicit_charge(
     usage: &TokenUsage,
     now: i64,
     forced_actual_micros: Option<i64>,
-    lock_projection: bool,
+    lock_stats_writer: bool,
 ) -> Result<i64, AppError> {
     validate_token_usage(usage)?;
     let calculated_micros = match forced_actual_micros {
@@ -1397,8 +1397,8 @@ async fn settle_token_usage_with_explicit_charge(
         }
         None => price_token_usage(reservation, usage)?,
     };
-    if lock_projection && reservation.enforcement_mode.enforces_prepaid_limits() {
-        lock_request_stats_projection_writer_in_transaction(tx).await?;
+    if lock_stats_writer && reservation.enforcement_mode.enforces_prepaid_limits() {
+        lock_request_stats_writer_in_transaction(tx).await?;
     }
     if !reservation.enforcement_mode.enforces_prepaid_limits() {
         let claimed = sqlx::query(

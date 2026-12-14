@@ -155,9 +155,9 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       ]), /runtimeInventory cannot be combined/);
     const output: Record<string, string> = {
       default: render('default'),
-      terminalProjectionDisabled: render('default', ['--set', 'config.terminalProjectionEnabled=false']),
+      terminalStatsDisabled: render('default', ['--set', 'config.terminalProjectionEnabled=false']),
       terminalProjectionEnabled: render('default', ['--set', 'config.terminalProjectionEnabled=true']),
-      terminalProjectionAll: render('terminal-projection-all', ['--set', 'config.terminalProjectionEnabled=true', '--set', 'config.proxyMemoryBudgetBytes=536870912', '--set', 'roles.all.enabled=true', '--set', 'roles.gateway.enabled=false', '--set', 'roles.control.enabled=false', '--set', 'roles.worker.enabled=false']),
+      terminalStatsAll: render('terminal-projection-all', ['--set', 'config.terminalProjectionEnabled=true', '--set', 'config.proxyMemoryBudgetBytes=536870912', '--set', 'roles.all.enabled=true', '--set', 'roles.gateway.enabled=false', '--set', 'roles.control.enabled=false', '--set', 'roles.worker.enabled=false']),
       runtime: render('runtime', runtimeFlags),
       runtimeGatewayCache: render('runtime-gateway-cache', [...runtimeFlags, '--set-string', 'plugins.runtimeInventory.gatewayCachePath=/var/lib/memeloop-token-center/gateway-plugin-cache']),
       runtimeReaders: render('runtime-readers', runtimeFlags.slice(0, 4)),
@@ -205,25 +205,25 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
     const lacks = (key: string, pattern: string | RegExp): void => assert.ok(typeof pattern === 'string' ? !output[key]!.includes(pattern) : !pattern.test(output[key]!), `${key} render contains forbidden ${String(pattern)}`);
     const count = (key: string, pattern: string | RegExp, expected: number): void => assert.equal(occurrences(output[key]!, pattern), expected, `${key} count for ${String(pattern)}`);
 
-    assert.equal(output.terminalProjectionDisabled, output.default);
+    assert.equal(output.terminalStatsDisabled, output.default);
     count('default', /name: MTC_TERMINAL_PROJECTION_ENABLED\n\s+value: "false"/, 1);
     count('terminalProjectionEnabled', /name: MTC_TERMINAL_PROJECTION_ENABLED\n\s+value: "true"/, 1);
-    count('terminalProjectionAll', /name: MTC_TERMINAL_PROJECTION_ENABLED\n\s+value: "true"/, 1);
-    const enabledProjectionDocuments = parseAllDocuments(output.terminalProjectionEnabled!).map(document => document.toJSON() as RuntimeDeployment);
-    for (const deployment of enabledProjectionDocuments.filter(document => document?.kind === 'Deployment')) {
+    count('terminalStatsAll', /name: MTC_TERMINAL_PROJECTION_ENABLED\n\s+value: "true"/, 1);
+    const enabledStatsDocuments = parseAllDocuments(output.terminalProjectionEnabled!).map(document => document.toJSON() as RuntimeDeployment);
+    for (const deployment of enabledStatsDocuments.filter(document => document?.kind === 'Deployment')) {
       const role = deployment.spec.template.metadata.labels['app.kubernetes.io/component'];
       const container = deployment.spec.template.spec.containers[0]!;
       const flag = container.env.filter(variable => variable.name === 'MTC_TERMINAL_PROJECTION_ENABLED');
       assert.deepEqual(flag, role === 'gateway' ? [{ name: 'MTC_TERMINAL_PROJECTION_ENABLED', value: 'true' }] : []);
       for (const variable of flag) variable.value = 'false';
     }
-    assert.deepEqual(enabledProjectionDocuments, parseAllDocuments(output.default!).map(document => document.toJSON()));
-    const allProjectionDeployment = parseAllDocuments(output.terminalProjectionAll!).map(document => document.toJSON() as RuntimeDeployment).find(document => document?.kind === 'Deployment')!;
-    assert.equal(allProjectionDeployment.spec.template.metadata.labels['app.kubernetes.io/component'], 'all');
-    assert.deepEqual(allProjectionDeployment.spec.template.spec.containers[0]!.env.filter(variable => variable.name === 'MTC_TERMINAL_PROJECTION_ENABLED'), [{ name: 'MTC_TERMINAL_PROJECTION_ENABLED', value: 'true' }]);
-    const projectionConfigSchema = JSON.parse(read('charts/memeloop-token-center/values.schema.json')).properties.config;
-    assert.deepEqual(projectionConfigSchema.properties.terminalProjectionEnabled, { type: 'boolean' });
-    assert.ok(!projectionConfigSchema.required.includes('terminalProjectionEnabled'));
+    assert.deepEqual(enabledStatsDocuments, parseAllDocuments(output.default!).map(document => document.toJSON()));
+    const allStatsDeployment = parseAllDocuments(output.terminalStatsAll!).map(document => document.toJSON() as RuntimeDeployment).find(document => document?.kind === 'Deployment')!;
+    assert.equal(allStatsDeployment.spec.template.metadata.labels['app.kubernetes.io/component'], 'all');
+    assert.deepEqual(allStatsDeployment.spec.template.spec.containers[0]!.env.filter(variable => variable.name === 'MTC_TERMINAL_PROJECTION_ENABLED'), [{ name: 'MTC_TERMINAL_PROJECTION_ENABLED', value: 'true' }]);
+    const statsConfigSchema = JSON.parse(read('charts/memeloop-token-center/values.schema.json')).properties.config;
+    assert.deepEqual(statsConfigSchema.properties.terminalProjectionEnabled, { type: 'boolean' });
+    assert.ok(!statsConfigSchema.required.includes('terminalProjectionEnabled'));
     assert.match(read('charts/memeloop-token-center/values.yaml'), /^  terminalProjectionEnabled: false$/m);
 
     count('runtime', 'name: MTC_PLUGIN_INVENTORY_FILE', 3);

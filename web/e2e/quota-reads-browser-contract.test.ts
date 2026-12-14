@@ -63,6 +63,20 @@ test('quota rows start together, settle independently and retain failed observat
     await page.evaluate(() => window.releaseQuota(1));
     await page.waitForFunction(() => window.quotaActive === 0);
     assert.equal(await page.locator('[data-reset-credit-expiry]').count(), 0);
+    await page.goto(`${url}?overview`);
+    await page.waitForFunction(() => window.quotaReadCalls.length === 5);
+    await page.getByRole('button', { name: 'Disable second', exact: true }).click();
+    await page.getByText('0/4', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Change generation', exact: true }).click();
+    await page.waitForFunction(() => window.quotaReadCalls.length === 9);
+    await page.evaluate(() => { for (let i = 5; i < 9; i++) window.releaseQuota(i); });
+    await page.getByText('4/4', { exact: true }).waitFor();
+    await page.evaluate(() => { for (let i = 0; i < 5; i++) window.releaseQuota(i, 504); });
+    await page.waitForFunction(() => window.quotaActive === 0);
+    await page.locator('[data-account="account-0"] [data-reset-credit-expiry="known"]').first().waitFor();
+    assert.equal(await page.locator('[data-quota-error-code="quota_timeout"]').count(), 0);
+    assert.equal(await page.locator('output').innerText(), '4/4');
+    assert.equal(await page.evaluate(() => window.quotaUnexpectedWrites), 0);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await server.close(); }
 });

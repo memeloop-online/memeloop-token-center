@@ -4,8 +4,7 @@ use super::{
 };
 use crate::{
     db::{
-        RequestListFilter, UsageAnalysisFilter, UsageAnalysisProjection,
-        UsageAnalysisUpstreamFilter,
+        RequestListFilter, UsageAnalysisFilter, UsageAnalysisSection, UsageAnalysisUpstreamFilter,
     },
     model::*,
 };
@@ -245,20 +244,20 @@ impl ClickHouse {
         &self,
         scope: HistoryScope,
         filter: &UsageAnalysisFilter,
-        projection: UsageAnalysisProjection,
+        section: UsageAnalysisSection,
         from: i64,
         to: i64,
         granularity: &str,
     ) -> Result<UsageAnalysisResponse, HistoryError> {
-        self.usage_projection(scope, filter, (projection, false), from, to, granularity)
+        self.usage_section(scope, filter, (section, false), from, to, granularity)
             .await
     }
 
-    pub(crate) async fn usage_projection(
+    pub(crate) async fn usage_section(
         &self,
         scope: HistoryScope,
         filter: &UsageAnalysisFilter,
-        (projection, trends_output_rate): (UsageAnalysisProjection, bool),
+        (section, trends_output_rate): (UsageAnalysisSection, bool),
         from: i64,
         to: i64,
         granularity: &str,
@@ -292,14 +291,14 @@ impl ClickHouse {
         } else {
             86_400_000
         };
-        let full = projection == UsageAnalysisProjection::Full;
+        let full = section == UsageAnalysisSection::Full;
         let main = full
             || matches!(
-                projection,
-                UsageAnalysisProjection::Overview
-                    | UsageAnalysisProjection::Trends
-                    | UsageAnalysisProjection::Dimensions
-                    | UsageAnalysisProjection::OutputRate
+                section,
+                UsageAnalysisSection::Overview
+                    | UsageAnalysisSection::Trends
+                    | UsageAnalysisSection::Dimensions
+                    | UsageAnalysisSection::OutputRate
             );
         self.scan_mode(query, true, |snapshot| {
             let fact = &snapshot.read_model["fact"];
@@ -345,7 +344,7 @@ impl ClickHouse {
             let key_alias = identity["key_alias"]
                 .as_str()
                 .unwrap_or("__retired_credential__");
-            if full || projection == UsageAnalysisProjection::Dimensions {
+            if full || section == UsageAnalysisSection::Dimensions {
                 let upstream = dimension("upstream_account_id")
                     .as_str()
                     .filter(|v| !v.is_empty())
@@ -383,7 +382,7 @@ impl ClickHouse {
                     entry.1.add(&snapshot);
                 }
             }
-            if full || projection == UsageAnalysisProjection::Sessions {
+            if full || section == UsageAnalysisSection::Sessions {
                 let context = &payload["session_context"];
                 let id = context["session_id"]
                     .as_str()
@@ -398,11 +397,11 @@ impl ClickHouse {
                 }
                 entry.2.add(&snapshot);
             }
-            if full || projection == UsageAnalysisProjection::Heatmap {
+            if full || section == UsageAnalysisSection::Heatmap {
                 let hour = ((created / 3_600_000) + 72) % 168;
                 heatmap.entry(hour).or_default().add(&snapshot);
             }
-            if (full || projection == UsageAnalysisProjection::Overview)
+            if (full || section == UsageAnalysisSection::Overview)
                 && (snapshot.identity.source == "generation" || protocol == "audio-transcription")
             {
                 let currency = text(fact, "currency");
@@ -426,7 +425,7 @@ impl ClickHouse {
             Ok(())
         })
         .await?;
-        let rate = full || trends_output_rate || projection == UsageAnalysisProjection::OutputRate;
+        let rate = full || trends_output_rate || section == UsageAnalysisSection::OutputRate;
         let mut response = UsageAnalysisResponse {
             from_created_at: from,
             to_created_at: to,
@@ -535,7 +534,7 @@ impl ClickHouse {
                 .then_with(|| a.id.cmp(&b.id))
         });
         response.by_session.truncate(100);
-        if projection == UsageAnalysisProjection::OutputRate {
+        if section == UsageAnalysisSection::OutputRate {
             let rate = response.summary.output_rate.take();
             response.summary = UsageAnalysisMetrics {
                 output_rate: rate,

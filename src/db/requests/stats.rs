@@ -439,7 +439,7 @@ pub struct StatsFilter {
 }
 
 #[derive(Default)]
-struct StatsProjectionAccumulator {
+struct StatsAccumulator {
     total_requests: i64,
     successful_requests: i64,
     failed_requests: i64,
@@ -450,7 +450,7 @@ struct StatsProjectionAccumulator {
     cache_usage: crate::model::CacheStats,
 }
 
-impl StatsProjectionAccumulator {
+impl StatsAccumulator {
     fn accumulate(&mut self, row: &AnyRow) -> Result<(), AppError> {
         self.total_requests = self.total_requests.saturating_add(row.try_get("requests")?);
         self.successful_requests = self
@@ -647,7 +647,7 @@ impl Database {
         // Ordinary terminal statistics use compact daily rollups for complete UTC days and
         // exact facts for the two possible boundary days. Per-request duration/cost filters
         // use compact facts for the whole bounded interval. Date-bounded operational terminals
-        // add point reads of their pending/projection state and request metadata. Requests
+        // add point reads of their pending/stats write state and request metadata. Requests
         // without terminal evidence stay pending until their observed outcome arrives.
         let use_facts = filter.min_duration_ms.is_some()
             || filter.max_duration_ms.is_some()
@@ -701,9 +701,9 @@ impl Database {
             };
         }
 
-        // PostgreSQL GROUPING SETS computes all four response projections while reading the
+        // PostgreSQL GROUPING SETS computes all four response stats writes while reading the
         // selected rollup/fact source once. SQLite lacks GROUPING SETS, so its single statement
-        // materializes that source once before the four bounded projections.
+        // reads that source once before the four bounded stats writes.
         let stats_sql = match self.backend {
             DatabaseBackend::PostgreSql => format!(
                 r#"
@@ -859,26 +859,25 @@ SELECT bucket_kind, name, day_bucket, requests, successful_requests,
         let rows = bind_activity_filter!(sqlx::query(sqlx::AssertSqlSafe(stats_sql)))
             .fetch_all(executor)
             .await?;
-        let mut projections: BTreeMap<(String, String, i64), StatsProjectionAccumulator> =
-            BTreeMap::new();
+        let mut buckets: BTreeMap<(String, String, i64), StatsAccumulator> = BTreeMap::new();
         for row in rows {
             let bucket_kind: String = row.try_get("bucket_kind")?;
             let name: String = row.try_get("name")?;
             let day_bucket: i64 = row.try_get("day_bucket")?;
-            projections
+            buckets
                 .entry((bucket_kind, name, day_bucket))
                 .or_default()
                 .accumulate(&row)?;
         }
 
-        let summary = projections
+        let summary = buckets
             .remove(&("summary".to_owned(), String::new(), -1))
             .unwrap_or_default()
             .finish_summary();
         let mut by_model = Vec::new();
         let mut by_day = Vec::new();
         let mut errors = Vec::new();
-        for ((bucket_kind, raw_name, day_bucket), accumulator) in projections {
+        for ((bucket_kind, raw_name, day_bucket), accumulator) in buckets {
             let name = if bucket_kind == "day" {
                 super::super::time::format_legacy_stats_day(day_bucket)
                     .unwrap_or_else(|| "unknown".to_owned())

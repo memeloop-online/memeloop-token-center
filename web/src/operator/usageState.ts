@@ -50,7 +50,7 @@ export function usageRange(selection: Pick<UsageSelection, 'preset' | 'customFro
 }
 
 /**
- * The precise output-rate (TPS) projection joins per-request samples over the
+ * The precise output-rate (TPS) section joins per-request samples over the
  * whole applied range; production analysis shows that join exceeds the latency
  * budget once the range spans a week, for presets and custom ranges alike.
  */

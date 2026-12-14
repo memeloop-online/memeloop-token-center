@@ -1,6 +1,6 @@
 import type { GroupView, ModelRouteView, UpstreamAccount } from '../types.js';
 
-export interface ModelPickerProjectionSource {
+export interface ModelPickerSource {
   route_id: string;
   provider: { id: string; label: string; protocols: string[]; modalities: string[] };
   provider_groups: Array<{ id: string; label: string }>;
@@ -10,16 +10,16 @@ export interface ModelPickerProjectionSource {
   capabilities: { route_protocol: string; upstream_model: string; catalog_model_listed: boolean };
 }
 
-export interface ModelPickerProjectionItem {
+export interface ModelPickerItem {
   selection: { kind: 'route'; route_id: string };
   value: string;
   label: string;
-  sources: ModelPickerProjectionSource[];
+  sources: ModelPickerSource[];
 }
 
-export interface ModelPickerProjectionPage {
+export interface ModelPickerPage {
   contract_version: 'model_picker_projection_v1';
-  data: ModelPickerProjectionItem[];
+  data: ModelPickerItem[];
   next_cursor: string | null;
 }
 
@@ -43,7 +43,7 @@ export interface AssistantRouteCatalog {
  * do not prevent a pure-text request. The current catalog confirms route-model
  * membership, not model-level modality. Never infer capabilities from names.
  */
-export function assistantRouteCatalog(items: ModelPickerProjectionItem[]): AssistantRouteCatalog {
+export function assistantRouteCatalog(items: ModelPickerItem[]): AssistantRouteCatalog {
   const options: RouteModelOption[] = [];
   const unverifiedRoutes: AssistantRouteCatalog['unverifiedRoutes'] = [];
   for (const item of items) {

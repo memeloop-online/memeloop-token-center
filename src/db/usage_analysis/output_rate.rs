@@ -2,7 +2,7 @@ use super::*;
 use crate::model::UsageOutputRate;
 
 /// Retained terminal records are the authority for provenance. Evaluate current
-/// compaction observations on every read so late conversation projection cannot
+/// compaction observations on every read so late conversation archiving cannot
 /// permanently contaminate a throughput rollup. No accounting rows are changed.
 pub(super) fn output_rate_sql(
     granularity: UsageAnalysisGranularity,
@@ -63,14 +63,14 @@ pub(super) fn output_rate_sql(
 
 pub(super) async fn attach_output_rates(
     snapshot: &mut UsageAnalysisSnapshot,
-    projections: &mut BTreeMap<(String, String), UsageMetricsAccumulator>,
+    buckets: &mut BTreeMap<(String, String), UsageMetricsAccumulator>,
     tenant_id: &str,
     tenant_scoped: bool,
     filter: &UsageAnalysisFilter,
     range: ValidatedUsageAnalysisRange,
     standalone: bool,
 ) -> Result<(), AppError> {
-    // The standalone projection has no main rollup buckets to attach to.
+    // The standalone section has no main rollup buckets to attach to.
     // Preserve legacy full/trends bucket membership while emitting the exact
     // eligible sample buckets when this is the only requested statement.
     let sql = output_rate_sql(range.granularity, tenant_scoped);
@@ -99,11 +99,11 @@ pub(super) async fn attach_output_rates(
         )
         .await?;
     let mut total = UsageOutputRate::default();
-    projections
+    buckets
         .entry(("summary".to_owned(), "summary".to_owned()))
         .or_default();
     // An explicit zero sample count differs from older APIs lacking this field.
-    for ((kind, _), accumulator) in projections.iter_mut() {
+    for ((kind, _), accumulator) in buckets.iter_mut() {
         if kind == "time" || kind == "summary" {
             accumulator.output_rate = Some(UsageOutputRate::default());
         }
@@ -120,13 +120,13 @@ pub(super) async fn attach_output_rates(
         let bucket: i64 = row.try_get("bucket_start")?;
         let key = ("time".to_owned(), bucket.to_string());
         if standalone {
-            projections.entry(key.clone()).or_default();
+            buckets.entry(key.clone()).or_default();
         }
-        if let Some(accumulator) = projections.get_mut(&key) {
+        if let Some(accumulator) = buckets.get_mut(&key) {
             accumulator.output_rate = Some(rate);
         }
     }
-    for ((kind, _), accumulator) in projections.iter_mut() {
+    for ((kind, _), accumulator) in buckets.iter_mut() {
         if kind == "summary" {
             accumulator.output_rate = Some(total.clone());
         }

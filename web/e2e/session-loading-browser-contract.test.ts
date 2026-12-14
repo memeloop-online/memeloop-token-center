@@ -104,10 +104,10 @@ test('session events refresh only the exact selected credential and session deta
     await page.waitForFunction(() => window.sessionDetailReads === 1);
 
     // Queue an exact-selection event without a revision, then replace the
-    // filter projection. Its authoritative snapshot must consume the old
+    // filter scope. Its authoritative snapshot must consume the old
     // scope boundary so the next unrelated revision cannot drain both events.
     await page.getByRole('button', { name: 'Queue stale session event', exact: true }).click();
-    await page.locator('.session-controls').getByLabel('Model', { exact: true }).fill('new-projection');
+    await page.locator('.session-controls').getByLabel('Model', { exact: true }).fill('new-update');
     await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
     await page.waitForFunction(() => window.sessionListReads === 2);
     await page.evaluate(() => window.resolveSessionList(true));
@@ -148,7 +148,7 @@ test('session events refresh only the exact selected credential and session deta
     });
     assert.equal(await page.evaluate(() => window.sessionDetailReads), 4,
       'an aggregate opens credential requests without requesting a conversation body');
-    await page.getByRole('button', { name: 'Simulate confirmed projection', exact: true }).click();
+    await page.getByRole('button', { name: 'Simulate confirmed update', exact: true }).click();
     await page.waitForFunction(() => window.sessionListReads === 7);
     await page.evaluate(() => window.resolveSessionList(true));
     await settleRenderedRefresh(page, 7);
@@ -300,13 +300,13 @@ test('cancellation retains current-scope SSE work, while a scope transition drop
       'the next real SSE clears cancellation once and schedules exactly one refresh');
 
     await page.getByRole('button', { name: 'Queue stale session event', exact: true }).click();
-    await page.locator('.session-controls').getByLabel('Model', { exact: true }).fill('new-projection');
+    await page.locator('.session-controls').getByLabel('Model', { exact: true }).fill('new-update');
     await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
     await page.waitForFunction(() => window.sessionListReads === 5);
     await page.evaluate(() => window.resolveSessionList(true));
     await page.clock.fastForward(1_000);
     assert.equal(await page.evaluate(() => window.sessionListReads), 5,
-      'the queued old-projection event cannot run after the new scope snapshot');
+      'the queued old-update event cannot run after the new scope snapshot');
   } finally { await browser.close(); await server.close(); }
 });
 

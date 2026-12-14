@@ -56,7 +56,7 @@ async fn invalid_installation_proxy_rejects_before_registry_or_storage() {
 }
 
 #[test]
-fn cosign_stderr_projection_returns_only_fixed_classes() {
+fn cosign_stderr_filter_returns_only_fixed_classes() {
     assert_eq!(
         cosign_stderr_class(b"secret-token no space left on device /private/path"),
         "storage_full"

@@ -86,7 +86,7 @@ impl SafeReason {
 
 /// The stream terminal records this existing safe reason without changing its
 /// archive locator. New HTTP rejections use a separate fixed-vocabulary object;
-/// this parser also validates the legacy projections during migration.
+/// this parser also validates the legacy fields during migration.
 pub(crate) fn supplier_error_from_record(
     inline: Option<&str>,
     status_code: Option<i64>,
@@ -435,7 +435,7 @@ fn redact_credential_fields(value: &mut serde_json::Value, secrets: &[String]) {
 }
 
 /// Preserve the provider's explanation while attaching optional classification.
-/// Protocol adapters use this projection instead of maintaining allowlists.
+/// Protocol adapters use these fields instead of maintaining allowlists.
 pub(crate) fn upstream_error_value(value: &serde_json::Value) -> serde_json::Value {
     use serde_json::{Value, json};
     let mut redacted = value.clone();
@@ -585,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn credential_projection_handles_url_and_known_secret_echoes() {
+    fn credential_filter_handles_url_and_known_secret_echoes() {
         let raw = json!({"error": {
             "message": "provider explanation token=actual-credential; ordinary words stay",
             "token": "actual-credential",
@@ -614,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_projection_preserves_explanation_and_removes_credentials() {
+    fn shared_redaction_preserves_explanation_and_removes_credentials() {
         let value = json!({"error": {"message": "provider explanation", "token": "credential-fixture", "extension": "x".repeat(140_000), "nested": [{"authorization": "Bearer private", "signed_url": "https://provider.invalid/result?token=signed-secret&format=png"}]}});
         let projected = upstream_error_value(&value);
         assert_eq!(projected["message"], "provider explanation");
@@ -643,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn known_and_unknown_details_survive_http_stream_and_record_projection() {
+    fn known_and_unknown_details_survive_http_stream_and_record_formatting() {
         for (code, message, category) in [
             (
                 "misalignment_policy_violation",
@@ -768,7 +768,7 @@ mod inline_auth_tests {
     }
 
     #[test]
-    fn message_only_credentials_are_removed_from_all_projections_without_changing_source() {
+    fn message_only_credentials_are_removed_from_all_outputs_without_changing_source() {
         for code in ["server_overloaded", "unknown_provider_code"] {
             for header in [
                 "Authorization: Bearer synthetic-bearer",

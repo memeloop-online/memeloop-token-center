@@ -312,7 +312,7 @@ impl Database {
     }
 
     /// Consumer readiness is established independently of producer activation.
-    /// It covers drain, ordering against projections and history transitions.
+    /// It covers drain, ordering against statistics writes and history transitions.
     pub(crate) fn can_drain_deferred_terminal_events(&self) -> bool {
         #[cfg(test)]
         {
@@ -398,9 +398,7 @@ impl Database {
 
     /// Verify only the receipts and catalog used by the exact archive writer.
     /// This does not certify the full serving schema or install its track.
-    pub(crate) async fn verify_reviewed_session_projection_schema(
-        &self,
-    ) -> Result<(), sqlx::Error> {
+    pub(crate) async fn verify_reviewed_session_archive_schema(&self) -> Result<(), sqlx::Error> {
         use crate::db::migrations;
         let mut tx = self.pool.begin().await?;
         let (registry, postgres) = match self.backend {
@@ -427,7 +425,7 @@ impl Database {
             .eq(expected)
         {
             return Err(drift(
-                "reviewed session projection requires migrations 174 through 176",
+                "reviewed session fields requires migrations 174 through 176",
             ));
         }
         if postgres {
@@ -454,9 +452,7 @@ impl Database {
             .fetch_one(&mut *tx)
             .await?;
             if columns != 1 || started != 1 {
-                return Err(drift(
-                    "reviewed session projection column signature differs",
-                ));
+                return Err(drift("reviewed session fields column signature differs"));
             }
         }
         tx.commit().await?;

@@ -16,9 +16,9 @@ pub(super) async fn read(
     else {
         return Err(invalid());
     };
-    let projection =
+    let selection_result =
         reader::project(state, scope, position, Selection::Media { part: *ordinal }).await?;
-    let part = projection.parts.first().ok_or_else(invalid)?;
+    let part = selection_result.parts.first().ok_or_else(invalid)?;
     if part.part_index != *part_index {
         return Err(invalid());
     }

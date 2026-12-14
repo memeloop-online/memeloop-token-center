@@ -91,10 +91,10 @@ pub(crate) mod plugin_release_resolutions;
 #[cfg(feature = "experimental-plugin-revisions")]
 mod plugin_revisions;
 mod plugin_service_data;
-mod projection_lock;
 mod providers;
 mod request_history;
 mod requests;
+mod stats_lock;
 mod usage_rollup_sql;
 pub(crate) use requests::EarlyRequestTerminal;
 #[allow(unused_imports)] // Consumed by the separately owned API receipt integration.
@@ -119,7 +119,7 @@ pub(crate) use session_reading_lifecycle::merge_session_reading_in_transaction;
 mod session_responses;
 pub(crate) use session_reading::{SessionContextNode, SessionContextScope};
 pub(crate) use session_responses::SessionResponseTask;
-mod session_projection;
+mod session_rollup;
 pub(crate) mod session_tasks;
 mod session_titles;
 pub(crate) use session_titles::{
@@ -141,22 +141,20 @@ mod usage_analysis;
 mod validation;
 
 use constants::*;
-pub(crate) use projection_lock::{
-    lock_generation_jobs_projection_source_in_transaction,
-    lock_request_records_projection_source_in_transaction,
-    lock_request_stats_projection_rebuild_in_transaction,
-    lock_request_stats_projection_writer_in_transaction,
-};
 pub(crate) use requests::owner::{
     ProxyRequestOwner, REQUEST_OWNER_HEARTBEAT_MILLIS, REQUEST_OWNER_LEASE_MILLIS, RenewalStatus,
 };
 use rotation::*;
 use rows::generation_asset_download;
 pub use session_analytics::{LogicalSessionListFilter, MAX_SESSION_SUMMARY_IDENTITIES};
-pub(crate) use session_projection::{
-    add_request_fact_to_session_projection_in_transaction,
-    merge_request_session_projection_in_transaction,
-    rebuild_request_session_projection_in_transaction, reclassify_request_session_in_transaction,
+pub(crate) use session_rollup::{
+    add_request_fact_to_session_rollup_in_transaction, merge_request_session_rollup_in_transaction,
+    rebuild_request_session_rollup_in_transaction, reclassify_request_session_in_transaction,
+};
+pub(crate) use stats_lock::{
+    lock_generation_jobs_stats_source_in_transaction,
+    lock_request_records_stats_source_in_transaction, lock_request_stats_rebuild_in_transaction,
+    lock_request_stats_writer_in_transaction,
 };
 pub use time::unix_millis;
 pub(crate) use time::{
@@ -253,8 +251,8 @@ pub use providers::{
     BatchUpstreamAccountCredential, ClaimUpstreamOAuthRefreshResult, ClaimedUpstreamOAuthRefresh,
     CreateModelRouteInput, CreateUpstreamAccountInput, DiscoveredUpstreamModel,
     MODEL_PICKER_GROUP_LIMIT, MODEL_PICKER_ITEM_LIMIT, MODEL_PICKER_SOURCE_LIMIT,
-    ModelPickerCatalogEvidence, ModelPickerConfigurationAvailability, ModelPickerHealthEvidence,
-    ModelPickerItem, ModelPickerNamedIdentity, ModelPickerProjectionFilter,
+    ModelPickerCatalogEvidence, ModelPickerConfigurationAvailability, ModelPickerFilter,
+    ModelPickerHealthEvidence, ModelPickerItem, ModelPickerNamedIdentity,
     ModelPickerProviderIdentity, ModelPickerSelectionIdentity, ModelPickerSelectionKind,
     ModelPickerSource, ModelPickerSourceCapabilities, NativeCursorImportInput,
     NativeCursorImportResult, NativeOAuthImportAccountInput, NativeOAuthImportApproval,
@@ -262,9 +260,9 @@ pub use providers::{
     UpdateModelRouteInput, UpdateUpstreamAccountInput, UpstreamModelCatalogView, UpstreamModelView,
 };
 pub use requests::{
-    AttachProxyArchiveResult, ConversationDetailFilter, ConversationListFilter,
-    ConversationProjectionTask, FinishMeteredSynchronousRequest, FinishProxyRequest,
-    FinishProxyRequestResult, FinishRequest, MeteredUsageProjectionTask, NewRequest,
+    AttachProxyArchiveResult, ConversationArchiveTask, ConversationDetailFilter,
+    ConversationListFilter, FinishMeteredSynchronousRequest, FinishProxyRequest,
+    FinishProxyRequestResult, FinishRequest, MeteredUsageWriteTask, NewRequest,
     ProxyConversationInput, RequestListFilter, StartMeteredSynchronousRequest, StartProxyRequest,
     StatsFilter, TerminalRecoveryIdentity, TerminalRecoveryReport, normalize_proxy_usage,
 };
@@ -303,9 +301,7 @@ pub use upstream_account_availability::{
     UpstreamAccountAvailability, UpstreamAccountAvailabilityFilter,
     UpstreamAccountAvailabilityWindow,
 };
-pub use usage_analysis::{
-    UsageAnalysisFilter, UsageAnalysisProjection, UsageAnalysisUpstreamFilter,
-};
+pub use usage_analysis::{UsageAnalysisFilter, UsageAnalysisSection, UsageAnalysisUpstreamFilter};
 
 fn postgres_application_name(role: &str) -> String {
     let hostname = std::env::var("HOSTNAME").unwrap_or_default();
@@ -324,12 +320,12 @@ fn postgres_application_name(role: &str) -> String {
 pub struct Database {
     pub(crate) http_clients: std::sync::Arc<crate::http_settings::HttpClientFactory>,
     pool: AnyPool,
-    archive: Option<crate::archive::ArchiveStore>,
+    archive: Option<std::sync::Arc<crate::archive::ArchiveStore>>,
     pool_role: &'static str,
     auxiliary_pool_max_connections: u32,
     connection_profile: ConnectionProfile,
     backend: DatabaseBackend,
-    terminal_projection_enabled: bool,
+    terminal_stats_write_enabled: bool,
     deferred_request_events: crate::config::DeferredRequestEvents,
     schema_track: std::sync::Arc<std::sync::OnceLock<capability::SchemaTrack>>,
     gateway_persistence: std::sync::Arc<gateway_persistence::GatewayPersistence>,
@@ -362,7 +358,7 @@ impl Drop for AdmissionConnection {
     }
 }
 
-enum AdmissionOwner {
+pub(crate) enum AdmissionOwner {
     Unowned,
     Initialize(Option<AdmissionConnection>),
 }
@@ -518,8 +514,8 @@ pub(crate) fn control_page_limit(limit: i64) -> i64 {
 }
 
 impl Database {
-    pub fn with_terminal_projection_enabled(mut self, enabled: bool) -> Self {
-        self.terminal_projection_enabled = enabled;
+    pub fn with_terminal_stats_write_enabled(mut self, enabled: bool) -> Self {
+        self.terminal_stats_write_enabled = enabled;
         self
     }
 
@@ -842,7 +838,7 @@ impl Database {
         }
         let database = Self {
             #[cfg(test)]
-            archive: Some(crate::archive::ArchiveStore::memory_for_test()),
+            archive: Some(crate::archive::ArchiveStore::memory_for_test().into()),
             #[cfg(not(test))]
             archive: None,
             http_clients: std::sync::Arc::default(),
@@ -858,7 +854,7 @@ impl Database {
                 ConnectionProfile::ConversationProjector => "conversation_projector",
             },
             backend,
-            terminal_projection_enabled: false,
+            terminal_stats_write_enabled: false,
             deferred_request_events: crate::config::DeferredRequestEvents::Off,
             schema_track: std::sync::Arc::new(std::sync::OnceLock::new()),
             auxiliary_pool_max_connections: auxiliary_maximum_connections,
@@ -1062,7 +1058,7 @@ impl Database {
                 request_pool::RequestPool::from(pool).with_diagnostics(diagnostics)
             },
             backend: self.backend,
-            terminal_projection_enabled: self.terminal_projection_enabled,
+            terminal_stats_write_enabled: self.terminal_stats_write_enabled,
             deferred_request_events: self.deferred_request_events,
             schema_track: self.schema_track.clone(),
             auxiliary_pool_max_connections: self.auxiliary_pool_max_connections,
@@ -1105,5 +1101,5 @@ mod tests;
 mod semantic_archive_binding;
 
 pub(crate) use requests::terminal_timings::{
-    STAGE_NAMES as TERMINAL_PROJECTION_STAGE_NAMES, TerminalProjectionBatchTimings,
+    STAGE_NAMES as TERMINAL_STATS_STAGE_NAMES, TerminalStatsWriteBatchTimings,
 };

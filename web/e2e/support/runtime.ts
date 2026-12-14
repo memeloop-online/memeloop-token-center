@@ -153,13 +153,13 @@ export function observeSessionReadyRequests({
             const previousTerminal = readyTerminals.get(event.request_id);
             if (previousTerminal) {
               assert.deepEqual(terminal, previousTerminal,
-                'independent projection events must retain the same operational terminal');
+                'independent update events must retain the same operational terminal');
             }
             readyTerminals.set(event.request_id, terminal);
             readyEventIds.add(id);
             eventAt = event.event_at;
             eventId = id;
-            // Deferred statistics and conversation projection each publish a
+            // Deferred statistics and conversation archiving each publish a
             // distinct committed event. Both can carry the same confirmed
             // session when the bounded event batch is enriched after replay.
             // Count requests once; a public kind is not a producer revision.

@@ -48,12 +48,12 @@ async fn rearm_started(fixture: &Fixture, tx: &mut Transaction<'_, Any>) {
 }
 
 #[tokio::test]
-async fn sqlite_lifecycle_events_do_not_wait_for_archive_or_financial_projection() {
+async fn sqlite_lifecycle_events_do_not_wait_for_archive_or_financial_write() {
     lifecycle_events_contract(Fixture::sqlite().await).await;
 }
 
 #[tokio::test]
-async fn postgres_lifecycle_events_do_not_wait_for_archive_or_financial_projection() {
+async fn postgres_lifecycle_events_do_not_wait_for_archive_or_financial_write() {
     if let Some(fixture) = Fixture::postgres().await {
         lifecycle_events_contract(fixture).await;
     }
@@ -123,7 +123,7 @@ async fn lifecycle_events_contract(fixture: Fixture) {
     if let Some(tx) = cursor_gate.take() {
         tx.rollback().await.unwrap();
     }
-    // The obligation survives admission; the existing projection worker can
+    // The obligation survives admission; the existing stats tx worker can
     // advance a long request without waiting for archive or its terminal.
     fixture
         .database
@@ -228,7 +228,7 @@ async fn lifecycle_events_contract(fixture: Fixture) {
     assert_eq!(
         fixture
             .database
-            .claim_terminal_projection_tasks(owner, 10)
+            .claim_terminal_stats_write_tasks(owner, 10)
             .await
             .unwrap(),
         vec![fixture.claim.request_id]
@@ -236,14 +236,14 @@ async fn lifecycle_events_contract(fixture: Fixture) {
     assert!(
         fixture
             .database
-            .project_claimed_terminal_projection_task(owner, fixture.claim.request_id)
+            .write_claimed_terminal_stats_task(owner, fixture.claim.request_id)
             .await
             .unwrap()
     );
     assert!(
         !fixture
             .database
-            .project_claimed_terminal_projection_task(owner, fixture.claim.request_id)
+            .write_claimed_terminal_stats_task(owner, fixture.claim.request_id)
             .await
             .unwrap()
     );
@@ -494,44 +494,42 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
     fixture.database.deferred_operational_events_test = (true, true);
     let db = &fixture.database;
     let id = fixture.claim.request_id;
-    let mut gate =
-        if matches!(db.backend, DatabaseBackend::PostgreSql) {
-            // Hold the projection's empty-obligation check open on a separate
-            // connection. A late foreground owner must still write this same row.
-            let mut projection = db.begin_write_transaction().await.unwrap();
-            assert!(
-            crate::db::requests::terminal_projection::terminal_events_are_delivered_in_transaction(
-                &mut projection, &id.to_string(), false,
+    let mut gate = if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        // Hold the stats tx's empty-obligation check open on a separate
+        // connection. A late foreground owner must still write this same row.
+        let mut stats_tx = db.begin_write_transaction().await.unwrap();
+        assert!(
+            crate::db::requests::terminal_stats_write::terminal_events_are_delivered_in_transaction(
+                &mut stats_tx, &id.to_string(), false,
             ).await.unwrap()
         );
-            let mut foreground = db.begin_write_transaction().await.unwrap();
-            let row =
-                sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
-                    .bind(id.to_string())
-                    .fetch_one(&mut *foreground)
-                    .await
-                    .unwrap();
-            assert_eq!(row.try_get::<String, _>("id").unwrap(), id.to_string());
-            let updated =
-                sqlx::query("UPDATE request_records SET duration_ms=duration_ms WHERE id=$1")
-                    .bind(id.to_string())
-                    .execute(&mut *foreground)
-                    .await
-                    .unwrap();
-            assert_eq!(updated.rows_affected(), 1);
-            foreground.commit().await.unwrap();
-            projection.rollback().await.unwrap();
-            let mut tx = db.begin_write_transaction().await.unwrap();
-            sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
-                .bind(0x4d54_4345_i32)
-                .bind(1_i32)
-                .execute(&mut *tx)
+        let mut foreground = db.begin_write_transaction().await.unwrap();
+        let row =
+            sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
+                .bind(id.to_string())
+                .fetch_one(&mut *foreground)
                 .await
                 .unwrap();
-            Some(tx)
-        } else {
-            None
-        };
+        assert_eq!(row.try_get::<String, _>("id").unwrap(), id.to_string());
+        let updated = sqlx::query("UPDATE request_records SET duration_ms=duration_ms WHERE id=$1")
+            .bind(id.to_string())
+            .execute(&mut *foreground)
+            .await
+            .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+        foreground.commit().await.unwrap();
+        stats_tx.rollback().await.unwrap();
+        let mut tx = db.begin_write_transaction().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
+            .bind(0x4d54_4345_i32)
+            .bind(1_i32)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        Some(tx)
+    } else {
+        None
+    };
     let receipt = Uuid::now_v7();
     let terminal = fixture.operational(499);
     tokio::time::timeout(
@@ -558,7 +556,7 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
     ));
 
     // Recording execution alone leaves accounting pending. Declare the
-    // real unknown outcome to create the financial projection obligation.
+    // real unknown outcome to create the financial stats tx obligation.
     db.mark_pending_proxy_settlement_unknown(&fixture.claim)
         .await
         .unwrap();
@@ -583,12 +581,12 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
         .execute(&db.pool).await.unwrap();
     assert_eq!(leased.rows_affected(), 1);
     assert!(
-        !db.project_claimed_terminal_projection_task(owner, id)
+        !db.write_claimed_terminal_stats_task(owner, id)
             .await
             .unwrap()
     );
     assert!(
-        db.claim_terminal_projection_tasks(owner, 32)
+        db.claim_terminal_stats_write_tasks(owner, 32)
             .await
             .unwrap()
             .is_empty()
@@ -598,11 +596,13 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
     fixture.record(receipt, &terminal).await.unwrap();
     db.publish_pending_proxy_started_events().await.unwrap();
     assert_eq!(
-        db.claim_terminal_projection_tasks(owner, 32).await.unwrap(),
+        db.claim_terminal_stats_write_tasks(owner, 32)
+            .await
+            .unwrap(),
         vec![id]
     );
     assert!(
-        db.project_claimed_terminal_projection_task(owner, id)
+        db.write_claimed_terminal_stats_task(owner, id)
             .await
             .unwrap()
     );

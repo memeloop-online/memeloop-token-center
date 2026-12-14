@@ -8,10 +8,8 @@ pub(super) async fn try_lock(
     request_id: Uuid,
     owner: Uuid,
 ) -> Result<bool, ConversationContentError> {
-    if !crate::db::projection_lock::try_lock_request_stats_projection_writer_in_transaction(tx)
-        .await?
-    {
-        return Err(ConversationContentError::ProjectionBusy);
+    if !crate::db::stats_lock::try_lock_request_stats_writer_in_transaction(tx).await? {
+        return Err(ConversationContentError::StatsWriterBusy);
     }
     let request = request_id.to_string();
     let row = sqlx::query(
@@ -58,7 +56,7 @@ pub(super) async fn try_lock(
         .fetch_one(&mut **tx)
         .await?
     {
-        return Err(ConversationContentError::ProjectionBusy);
+        return Err(ConversationContentError::StatsWriterBusy);
     }
     if let Some(response) = row.try_get::<Option<String>, _>("upstream_response_id")? {
         let response = validated_response_id(&response)?;

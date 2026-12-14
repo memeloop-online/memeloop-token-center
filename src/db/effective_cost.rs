@@ -1,7 +1,7 @@
 //! Shared request-cost presentation semantics.
 //!
 //! Gross request cost remains immutable for settlement and audit. User-facing
-//! request and session projections use the effective cost: a terminal failed
+//! request and session fields use the effective cost: a terminal failed
 //! request is displayed as zero unless the provider explicitly reported usage.
 //! Terminal failure evidence includes a non-empty error code even when the HTTP
 //! status is 2xx. Successful requests, provider-reported usage, and pending

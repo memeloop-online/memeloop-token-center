@@ -11,7 +11,7 @@ import '../../src/styles/metrics.css';
 import '../../src/operator/operator.css';
 
 declare global {
-  interface Window { usageAnalysisFixture: { calls: string[]; failSaves: boolean; holdProjection?: string; failProjection?: string; releaseProjection?: () => void; aborted: number; presets: { named: Array<{ name: string; ast: unknown; updated_at: number }>; recent: unknown[] } } }
+  interface Window { usageAnalysisFixture: { calls: string[]; failSaves: boolean; holdSection?: string; failSection?: string; releaseSection?: () => void; aborted: number; presets: { named: Array<{ name: string; ast: unknown; updated_at: number }>; recent: unknown[] } } }
 }
 
 const largeMetric = 1_250_000_000_000;
@@ -57,7 +57,7 @@ const credentials = Array.from({ length: 101 }, (_, index) => ({
 }));
 
 const fixtureParams = new URLSearchParams(location.search);
-window.usageAnalysisFixture = { calls: [], failSaves: false, aborted: 0, holdProjection: fixtureParams.get('holdProjection') ?? undefined, failProjection: fixtureParams.get('failProjection') ?? undefined, presets: { named: [], recent: [] } };
+window.usageAnalysisFixture = { calls: [], failSaves: false, aborted: 0, holdSection: fixtureParams.get('holdSection') ?? undefined, failSection: fixtureParams.get('failSection') ?? undefined, presets: { named: [], recent: [] } };
 
 function json(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), {
@@ -70,14 +70,14 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
   window.usageAnalysisFixture.calls.push(`${url.pathname}${url.search}`);
   if (url.pathname === '/internal/v1/usage-analysis') {
-    const projection = url.searchParams.get('projection');
-    if (projection && window.usageAnalysisFixture.holdProjection === projection) await new Promise<void>((resolve, reject) => {
+    const section = url.searchParams.get('projection');
+    if (section && window.usageAnalysisFixture.holdSection === section) await new Promise<void>((resolve, reject) => {
       const abort = () => { window.usageAnalysisFixture.aborted += 1; reject(new DOMException('Aborted', 'AbortError')); };
       init?.signal?.addEventListener('abort', abort, { once: true });
-      window.usageAnalysisFixture.releaseProjection = () => { init?.signal?.removeEventListener('abort', abort); resolve(); };
+      window.usageAnalysisFixture.releaseSection = () => { init?.signal?.removeEventListener('abort', abort); resolve(); };
     });
-    if (projection && window.usageAnalysisFixture.failProjection === projection) return json({ error: { message: 'Projection failed' } }, 500);
-    if (projection === 'output_rate') {
+    if (section && window.usageAnalysisFixture.failSection === section) return json({ error: { message: 'Section failed' } }, 500);
+    if (section === 'output_rate') {
       const zero = { ...metrics, requests: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, cache_write_tokens: 0, success: 0, failed: 0, generation_units: 0, avg_duration_ms: null, p95_duration_ms: null };
       return json({ ...analysis, summary: zero, time_series: [{ ...zero, bucket_start: analysis.time_series[0].bucket_start }] });
     }

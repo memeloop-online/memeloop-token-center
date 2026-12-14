@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Plugin UI projection v1",
+  "title": "Plugin UI data panel v1",
   "description": "Server-authorized display data, not an executable UI extension. Exact link origin authorization is an additional server policy check.",
   "type": "object",
   "additionalProperties": false,

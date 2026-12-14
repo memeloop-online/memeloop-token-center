@@ -185,7 +185,7 @@ async fn request_history_cli_backfill_page_queues_without_archive_or_delivery() 
     database.history_start().await.unwrap();
     let pool = sqlx::AnyPool::connect(&database_url).await.unwrap();
     // Isolate one native source page. The CLI must commit its journal entry
-    // without trying to materialize or ACK this retained source.
+    // without trying to store or ACK this retained source.
     sqlx::query("UPDATE request_history_backfill SET done=1 WHERE source<>'native'")
         .execute(&pool)
         .await
@@ -250,7 +250,7 @@ async fn request_history_cli_backfill_page_queues_without_archive_or_delivery() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn request_history_cli_export_page_reports_safe_materialization_failure_without_ack() {
+async fn request_history_cli_export_page_reports_safe_envelope_build_failure_without_ack() {
     let root = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",

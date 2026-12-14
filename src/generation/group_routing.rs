@@ -59,10 +59,7 @@ pub(crate) async fn prepare_route_for_protocol(
     for candidate in &candidates {
         if let Some(route) = state
             .db
-            .materialize_authorized_upstream_candidate(
-                candidate,
-                state.config.key_pepper.as_bytes(),
-            )
+            .load_authorized_upstream_candidate(candidate, state.config.key_pepper.as_bytes())
             .await?
         {
             native = Some(route);
@@ -88,15 +85,12 @@ pub(crate) async fn prepare_route_for_protocol(
     if state.group_routing.is_none() {
         return Ok(native);
     }
-    // Only the original authorized tuples can be materialized. Membership or
+    // Only the original authorized tuples can be loaded. Membership or
     // credential changes after planning are revalidated by the core resolver.
     for candidate in &candidates {
         if let Some(route) = state
             .db
-            .materialize_authorized_upstream_candidate(
-                candidate,
-                state.config.key_pepper.as_bytes(),
-            )
+            .load_authorized_upstream_candidate(candidate, state.config.key_pepper.as_bytes())
             .await?
         {
             return Ok(route);

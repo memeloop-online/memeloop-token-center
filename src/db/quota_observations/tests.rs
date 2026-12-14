@@ -547,7 +547,7 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
             legacy_fence: Some((1, started_at - 1)),
         }),
     };
-    // Publication and both recovery projections share the caller transaction.
+    // Publication and both recovery fields share the caller transaction.
     // Aborting after every mutation must retain the original lease and blockers.
     let mut aborted = db.begin_write_transaction().await.unwrap();
     db.publish_accepted_quota_observation(&mut aborted, &value)

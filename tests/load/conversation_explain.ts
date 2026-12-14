@@ -138,10 +138,10 @@ export function main(argv = process.argv.slice(2)): number {
     const databaseUrl = (args.databaseUrlFile ? readFileSync(args.databaseUrlFile, "utf8") : process.env.MTC_BENCH_DATABASE_URL ?? "").trim();
     if (!databaseUrl) throw new GateFailure("MTC_BENCH_DATABASE_URL or --database-url-file is required");
     const requestRows = Number.parseInt(scalar(databaseUrl, "SELECT COUNT(*) FROM request_records;", args.statementTimeoutMs), 10);
-    const projectionRows = Number.parseInt(scalar(databaseUrl, "SELECT COUNT(*) FROM conversation_key_clusters;", args.statementTimeoutMs), 10);
+    const sessionClusterRows = Number.parseInt(scalar(databaseUrl, "SELECT COUNT(*) FROM conversation_key_clusters;", args.statementTimeoutMs), 10);
     const missingConversationLeafIndexes = Number.parseInt(scalar(databaseUrl, "SELECT COUNT(*) FROM pg_inherits partitions WHERE partitions.inhparent='request_records'::regclass AND NOT EXISTS (SELECT 1 FROM pg_index candidate WHERE candidate.indrelid=partitions.inhrelid AND candidate.indisvalid AND candidate.indisready AND pg_get_indexdef(candidate.indexrelid) LIKE '%(key_id, conversation_cluster_id, created_at, id)%' AND pg_get_expr(candidate.indpred,candidate.indrelid)='(conversation_cluster_id IS NOT NULL)');", args.statementTimeoutMs), 10);
     const sample = scalar(databaseUrl, "SELECT key_id || '|' || cluster_id FROM conversation_key_clusters ORDER BY request_count DESC, updated_at DESC LIMIT 1;", args.statementTimeoutMs).split("|");
-    if (sample.length !== 2 || !sample.every((value) => SAFE_UUID.test(value))) throw new GateFailure("no valid conversation projection is available");
+    if (sample.length !== 2 || !sample.every((value) => SAFE_UUID.test(value))) throw new GateFailure("no valid conversation archive is available");
     const [keyId, clusterId] = sample as [string, string];
     let cursor = scalar(databaseUrl, `SELECT created_at::text || '|' || id FROM request_records WHERE key_id = '${keyId}' AND conversation_cluster_id = '${clusterId}' ORDER BY created_at DESC, id DESC OFFSET 99 LIMIT 1;`, args.statementTimeoutMs).split("|");
     if (cursor.length !== 2 || !/^\d+$/u.test(cursor[0] ?? "") || !SAFE_UUID.test(cursor[1] ?? "")) cursor = ["9223372036854775807", "ffffffff-ffff-ffff-ffff-ffffffffffff"];
@@ -155,14 +155,14 @@ export function main(argv = process.argv.slice(2)): number {
     const results = queries.map(([name, query]) => explain(databaseUrl, name, query, args.statementTimeoutMs));
     const checks: JsonObject[] = [
       { name: "imported request scale", actual: requestRows, expected_minimum: args.minRequestRows, passed: requestRows >= args.minRequestRows },
-      { name: "conversation projections populated", actual: projectionRows, expected_minimum: 1, passed: projectionRows > 0 },
+      { name: "session clusters populated", actual: sessionClusterRows, expected_minimum: 1, passed: sessionClusterRows > 0 },
       { name: "conversation leaf indexes valid and ready", actual: missingConversationLeafIndexes, expected: 0, passed: missingConversationLeafIndexes === 0 },
     ];
     for (const result of results) checks.push(
       { name: `${result.name} latency`, actual: result.execution_time_ms, expected_maximum: args.maxExecutionMs, passed: result.execution_time_ms <= args.maxExecutionMs },
       { name: `${result.name} has no bulk sequential scan`, actual: result.forbidden_sequential_scans, expected: [], passed: result.forbidden_sequential_scans.length === 0 },
     );
-    const report = { schema_version: 2, dataset: { request_rows: requestRows, projection_rows: projectionRows, missing_conversation_leaf_indexes: missingConversationLeafIndexes }, sample: { key_id: keyId, cluster_id: clusterId }, thresholds: { min_request_rows: args.minRequestRows, max_execution_ms: args.maxExecutionMs, max_bounded_sequential_scan_rows: 256, max_bounded_sequential_scan_shared_blocks: 64 }, results, checks, passed: checks.every((check) => check.passed) };
+    const report = { schema_version: 2, dataset: { request_rows: requestRows, projection_rows: sessionClusterRows, missing_conversation_leaf_indexes: missingConversationLeafIndexes }, sample: { key_id: keyId, cluster_id: clusterId }, thresholds: { min_request_rows: args.minRequestRows, max_execution_ms: args.maxExecutionMs, max_bounded_sequential_scan_rows: 256, max_bounded_sequential_scan_shared_blocks: 64 }, results, checks, passed: checks.every((check) => check.passed) };
     if (args.output) { mkdirSync(dirname(args.output), { recursive: true }); writeFileSync(args.output, `${JSON.stringify(report, null, 2)}\n`); }
     console.log(JSON.stringify({ passed: report.passed, checks }, null, 2));
     return report.passed ? 0 : 2;

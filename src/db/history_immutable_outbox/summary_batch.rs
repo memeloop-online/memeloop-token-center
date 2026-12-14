@@ -1,4 +1,4 @@
-//! Results live only for one materialization page and one archive backend.
+//! Results live only for one archive batch and one archive backend.
 use super::*;
 use std::{
     collections::BTreeMap,

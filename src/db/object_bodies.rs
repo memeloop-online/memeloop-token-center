@@ -14,7 +14,7 @@ enum StagingOrigin {
     PublishedBareRequest { digest: String },
 }
 
-/// Supply either a live projection claim or the reviewed legacy snapshot digest.
+/// Supply either a live archive claim or the reviewed legacy snapshot digest.
 /// A gap is represented by its original nullable SQL value.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -434,11 +434,11 @@ impl Database {
         side: &str,
         object: &crate::archive::CasArchiveObject,
     ) -> Result<bool, AppError> {
-        self.bind_raw_capture_with_projection_owner(tenant_id, request_id, side, object, None)
+        self.bind_raw_capture_with_archive_owner(tenant_id, request_id, side, object, None)
             .await
     }
 
-    pub(crate) async fn bind_raw_capture_for_projection(
+    pub(crate) async fn bind_raw_capture_for_archive(
         &self,
         tenant_id: Uuid,
         request_id: Uuid,
@@ -446,17 +446,11 @@ impl Database {
         object: &crate::archive::CasArchiveObject,
         owner: Uuid,
     ) -> Result<bool, AppError> {
-        self.bind_raw_capture_with_projection_owner(
-            tenant_id,
-            request_id,
-            side,
-            object,
-            Some(owner),
-        )
-        .await
+        self.bind_raw_capture_with_archive_owner(tenant_id, request_id, side, object, Some(owner))
+            .await
     }
 
-    async fn bind_raw_capture_with_projection_owner(
+    async fn bind_raw_capture_with_archive_owner(
         &self,
         tenant_id: Uuid,
         request_id: Uuid,
@@ -475,7 +469,7 @@ impl Database {
                 (object.clone(), false)
             }
         };
-        // A projection may discover a CAS root produced from a historical
+        // An archive worker may discover a CAS root produced from a historical
         // original. Verify that original outside SQL locks; only the exact
         // observed pointer and complete request identity may then be replaced.
         let legacy = if owner.is_some() {
@@ -539,7 +533,7 @@ impl Database {
         };
         #[cfg(test)]
         if legacy.is_some() {
-            Self::wait_raw_projection_gate_for_test(request_id).await;
+            Self::wait_raw_archive_gate_for_test(request_id).await;
         }
         let statement = match side {
             "request" => {
@@ -1124,13 +1118,13 @@ impl Database {
     }
 
     pub fn with_archive(mut self, archive: ArchiveStore) -> Self {
-        self.archive = Some(archive);
+        self.archive = Some(archive.into());
         self
     }
 
     pub(crate) fn body_archive(&self) -> Result<&ArchiveStore, AppError> {
         self.archive
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| AppError::storage("conversation_archive_not_configured"))
     }
 
@@ -1273,7 +1267,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn raw_capture_wakes_projection_before_financial_completion() {
+    async fn raw_capture_wakes_archive_before_financial_completion() {
         let directory = tempfile::tempdir().unwrap();
         let database_url = format!(
             "sqlite://{}?mode=rwc",

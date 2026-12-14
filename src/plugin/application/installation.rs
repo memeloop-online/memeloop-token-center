@@ -1905,7 +1905,7 @@ mod tests {
     }
 
     #[test]
-    fn cosign_diagnostic_projection_rejects_untrusted_fields() {
+    fn cosign_diagnostic_filter_rejects_untrusted_fields() {
         let bytes = br#"secret raw stderr
 {"mtc_plugin_install":1,"stage":"install","category":"signature","cosign_operation":"verify","stderr_class":"tls_authority","exit_code":1,"message":"secret/path"}
 {"mtc_plugin_install":1,"stage":"install","category":"signature","cosign_operation":"secret","stderr_class":"tls_authority"}
@@ -1922,7 +1922,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_diagnostic_projection_never_forwards_untrusted_text() {
+    fn installer_diagnostic_filter_never_forwards_untrusted_text() {
         let bytes = br#"raw secret/path/provider body
 {"mtc_plugin_install":1,"stage":"package_publish","category":"storage","errno":22,"message":"secret/path"}
 {"mtc_plugin_install":1,"stage":"secret/path","category":"storage","errno":22}

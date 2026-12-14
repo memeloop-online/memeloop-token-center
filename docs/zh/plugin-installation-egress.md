@@ -27,7 +27,7 @@ proxy keys，以 `0440` 只读挂载到 Control 的
 registry 认证仍仅由独立 `source_credentials` 配置。账号 transport groups 和
 OAuth 凭据属于不同信任域，不自动复用。无需新 chart schema、新身份、共享代理
 修改或匿名/IP 豁免。若既有受保护代理配置把 authentication 打包在单个 YAML key，
-不能把整份 YAML 当用户名/密码：应由配置 owner 通过既有受保护流程投影同一已授权
+不能把整份 YAML 当用户名/密码：应由配置 owner 通过既有受保护流程挂载同一已授权
 凭据，不打印到工单，不更改代理认证。
 
 子安装器限量读取 regular file；去尾部 CR/LF 后每项须为 1–255 字节 UTF-8，
@@ -42,7 +42,7 @@ OAuth 凭据属于不同信任域，不自动复用。无需新 chart schema、�
 
 字段省略/null 保持旧配置与 trust fingerprint；设置后代理被纳入 review/checkpoint
 指纹，变更代理需重新 review。失败仅保留固定 workspace/version/verify 阶段、数值
-exit/errno 和白名单 stderr 模式类，宿主再次验证并投影；永不输出原始 stderr、
+exit/errno 和白名单 stderr 模式类，宿主再次验证并筛选；永不输出原始 stderr、
 stdout、URL、路径、凭据或用户 payload，API 原有安全错误 category 不变。
 模式类只是诊断线索，不证明网络流量或安装成功。
 

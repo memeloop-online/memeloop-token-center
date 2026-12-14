@@ -141,12 +141,7 @@ fn without_output_rates(mut value: Value) -> Value {
     value
 }
 
-async fn assert_explicit_usage_projections(
-    state: &AppState,
-    path: &str,
-    token: &str,
-    full: &Value,
-) {
+async fn assert_explicit_usage_sections(state: &AppState, path: &str, token: &str, full: &Value) {
     let cases: [(&str, &[&str], u64); 6] = [
         (
             "overview",
@@ -180,16 +175,16 @@ async fn assert_explicit_usage_projections(
     // Two live dispatchers avoid tracing's single-dispatch interest caching
     // across parallel tests which do not install a subscriber.
     let keepalive = LogCapture::default().dispatch();
-    for (projection, fields, statement_count) in cases {
+    for (section, fields, statement_count) in cases {
         let capture = LogCapture::default();
         let dispatch = capture.dispatch();
-        let (status, body) = get_json(state, &format!("{path}&projection={projection}"), token)
+        let (status, body) = get_json(state, &format!("{path}&projection={section}"), token)
             .with_subscriber(dispatch.clone())
             .await;
-        assert_eq!(status, StatusCode::OK, "{projection}: {body}");
+        assert_eq!(status, StatusCode::OK, "{section}: {body}");
         let events = capture.analysis_events();
-        assert_eq!(events.len(), 1, "{projection}: {}", capture.rendered());
-        assert_eq!(events[0]["projection"], projection);
+        assert_eq!(events.len(), 1, "{section}: {}", capture.rendered());
+        assert_eq!(events[0]["section"], section);
         assert_eq!(events[0]["business_statement_count"], statement_count);
         for field in [
             "from_created_at",
@@ -197,13 +192,13 @@ async fn assert_explicit_usage_projections(
             "granularity",
             "time_zone",
         ] {
-            assert_eq!(body[field], full[field], "{projection}/{field}");
+            assert_eq!(body[field], full[field], "{section}/{field}");
         }
         for field in fields {
             assert_eq!(
                 without_output_rates(body[*field].clone()),
                 without_output_rates(full[*field].clone()),
-                "{projection}/{field}",
+                "{section}/{field}",
             );
         }
         for field in [
@@ -219,11 +214,11 @@ async fn assert_explicit_usage_projections(
             "by_session",
             "heatmap",
         ] {
-            if !(fields.contains(&field) || projection == "output_rate" && field == "time_series") {
-                assert_eq!(body[field], serde_json::json!([]), "{projection}/{field}");
+            if !(fields.contains(&field) || section == "output_rate" && field == "time_series") {
+                assert_eq!(body[field], serde_json::json!([]), "{section}/{field}");
             }
         }
-        if projection == "output_rate" {
+        if section == "output_rate" {
             assert_eq!(
                 body["summary"]["output_rate"],
                 full["summary"]["output_rate"]
@@ -242,7 +237,7 @@ async fn assert_explicit_usage_projections(
                 assert_eq!(point["output_rate"], full_point["output_rate"]);
             }
         } else {
-            assert!(body["summary"]["output_rate"].is_null(), "{projection}");
+            assert!(body["summary"]["output_rate"].is_null(), "{section}");
             assert!(
                 body["time_series"]
                     .as_array()
@@ -266,7 +261,7 @@ async fn assert_explicit_usage_projections(
     assert_eq!(status, StatusCode::BAD_REQUEST);
     for suffix in [
         "projection=invalid",
-        "projection=overview&tenant_external_id=forbidden-projection-tenant",
+        "projection=overview&tenant_external_id=forbidden-section-tenant",
     ] {
         let (status, _) = get_json(state, &format!("{path}&{suffix}"), token).await;
         assert_eq!(
@@ -494,10 +489,10 @@ async fn assert_output_rate_provenance(database_url: String) {
     );
     let standalone = state
         .db
-        .projected_usage_analysis(
+        .usage_analysis_by_section(
             Some(&tenant),
             filter.clone(),
-            memeloop_token_center::db::UsageAnalysisProjection::OutputRate,
+            memeloop_token_center::db::UsageAnalysisSection::OutputRate,
         )
         .await
         .unwrap();
@@ -541,7 +536,7 @@ async fn assert_output_rate_provenance(database_url: String) {
         .unwrap();
     assert_eq!(wrong_model.summary.requests, 0);
 
-    // Compaction evidence may arrive after usage projection. The next read must
+    // Compaction evidence may arrive after usage is recorded. The next read must
     // reflect it without rewriting the ledger or retaining a contaminated rate.
     let id = reported.unwrap().to_string();
     sqlx::query(
@@ -563,10 +558,10 @@ async fn assert_output_rate_provenance(database_url: String) {
     assert_eq!(late.summary.requests, 7);
     let late_standalone = state
         .db
-        .projected_usage_analysis(
+        .usage_analysis_by_section(
             Some(&tenant),
             filter.clone(),
-            memeloop_token_center::db::UsageAnalysisProjection::OutputRate,
+            memeloop_token_center::db::UsageAnalysisSection::OutputRate,
         )
         .await
         .unwrap();
@@ -1142,7 +1137,7 @@ async fn assert_multibucket_usage_analysis(database_url: String, tenant: String)
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_multibucket_metrics(&body);
-        assert_explicit_usage_projections(
+        assert_explicit_usage_sections(
             &state,
             &format!(
                 "/internal/v1/usage-analysis?from_created_at={from}&to_created_at={to}&granularity={granularity}"
@@ -1590,7 +1585,7 @@ async fn sqlite_usage_analysis_keeps_currency_cache_scope_and_prefix_filters_exa
     let (trends_status, trends) = get_json(&state, &trends_path, &scoped.token).await;
     assert_eq!(trends_status, StatusCode::OK, "{trends}");
     assert_trends_match_full(&body, &trends);
-    assert_explicit_usage_projections(&state, &path, &scoped.token, &body).await;
+    assert_explicit_usage_sections(&state, &path, &scoped.token, &body).await;
     assert_eq!(body["granularity"], "hour");
     assert_eq!(body["time_zone"], "UTC");
     assert_eq!(body["p95_is_approximate"], true);
@@ -1951,7 +1946,7 @@ async fn postgres_usage_analysis_grouping_sets_match_currency_safe_contract() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let full_analysis_events = full_capture.analysis_events();
     assert_eq!(full_analysis_events.len(), 1);
-    assert_eq!(full_analysis_events[0]["projection"], "full");
+    assert_eq!(full_analysis_events[0]["section"], "full");
     assert_eq!(full_analysis_events[0]["business_statement_count"], 5);
     let trends_path = path.replacen(
         "/internal/v1/usage-analysis",
@@ -1969,10 +1964,10 @@ async fn postgres_usage_analysis_grouping_sets_match_currency_safe_contract() {
         1,
         "the PostgreSQL trends route records one snapshot completion"
     );
-    assert_eq!(analysis_events[0]["projection"], "trends");
+    assert_eq!(analysis_events[0]["section"], "trends");
     assert_eq!(analysis_events[0]["business_statement_count"], 2);
     drop((full_dispatch, trends_dispatch));
-    assert_explicit_usage_projections(&state, &path, &service.token, &body).await;
+    assert_explicit_usage_sections(&state, &path, &service.token, &body).await;
     assert_eq!(body["summary"]["requests"], 2);
     assert_eq!(body["summary"]["input_tokens"], 40);
     assert_eq!(body["summary"]["cached_input_tokens"], 14);

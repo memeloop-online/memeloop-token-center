@@ -288,10 +288,10 @@ test("filter assistant execution uses a dedicated billable capability", () => {
   assert.ok(document.components.schemas.ServiceScope.enum.includes("filter_assistant:execute"));
   assert.deepEqual(operation.responses["429"], { $ref: "#/components/responses/UsageRejected" });
 });
-test("model picker projection fails closed on network side effects", () => {
+test("model picker query fails closed on network side effects", () => {
   const document = cloneDocument(); const operation = document.paths["/internal/v1/model-picker-options"].get;
   operation["x-projection-contract"]["provider-network-io"] = "allowed";
-  assert.throws(() => validateProductContracts(document), /model picker projection gained side effects/u);
+  assert.throws(() => validateProductContracts(document), /model picker query gained side effects/u);
 });
 test("plugin operator host exposes typed data and versioned component slots", () => {
   const document = cloneDocument(); const operation = document.paths["/internal/v1/plugins/{plugin_id}/data/{endpoint_id}"].get;
@@ -334,7 +334,7 @@ test("usage analysis contract is currency safe and canonical", () => {
   const metrics = document.components.schemas.UsageAnalysisMetrics; for (const field of ["requests", "success", "failed", "cached_input_tokens", "cache_write_tokens", "generation_units", "costs"]) assert.ok(metrics.required.includes(field)); assert.equal(metrics.properties.costs.type, "array"); assert.equal(metrics.properties.costs.items.$ref, "#/components/schemas/UsageAnalysisCost"); const hour = document.components.schemas.UsageAnalysisHeatmapBucket.allOf[0].properties.hour_of_week; assert.deepEqual([hour.minimum, hour.maximum], [0, 167]);
 });
 
-test("overview usage trends is an exact minimal projection of the full query contract", () => {
+test("overview usage trends is an exact minimal subset of the full query contract", () => {
   const document = cloneDocument();
   const full = document.paths["/internal/v1/usage-analysis"].get;
   const trends = document.paths["/internal/v1/usage-analysis/trends"].get;
@@ -346,11 +346,11 @@ test("overview usage trends is an exact minimal projection of the full query con
     [full, ["full", "overview", "trends", "dimensions", "sessions", "heatmap", "output_rate"]],
     [trends, ["full", "trends"]],
   ] as const) {
-    const projections = operation.parameters.filter((parameter: Obj) => parameter.name === "projection");
-    assert.equal(projections.length, 1, "each endpoint declares exactly one projection selector");
-    assert.equal(projections[0].in, "query");
-    assert.equal(projections[0].required, false);
-    assert.deepEqual(projections[0].schema, { type: "string", enum: values, default: "full" });
+    const sectionParameters = operation.parameters.filter((parameter: Obj) => parameter.name === "projection");
+    assert.equal(sectionParameters.length, 1, "each endpoint declares exactly one section selector");
+    assert.equal(sectionParameters[0].in, "query");
+    assert.equal(sectionParameters[0].required, false);
+    assert.deepEqual(sectionParameters[0].schema, { type: "string", enum: values, default: "full" });
   }
   assert.equal(trends.responses["200"].content["application/json"].schema.$ref, "#/components/schemas/UsageAnalysisTrends");
   const schema = document.components.schemas.UsageAnalysisTrends;
@@ -643,7 +643,7 @@ test("request execution completion remains distinct from unknown financial settl
     { type: "null" },
   ]);
   // RequestEvent shares RequestSummary but does not publish this observation.
-  // Do not accidentally require an unimplemented operational SSE projection.
+  // Do not accidentally require an unimplemented operational SSE feed.
   assert.ok(!summary.required.includes("operational_terminal"));
   assert.deepEqual(schemas.RequestEvent.allOf[0], { $ref: "#/components/schemas/RequestSummary" });
   assert.deepEqual(schemas.RequestDetail.allOf[0], { $ref: "#/components/schemas/RequestSummary" });

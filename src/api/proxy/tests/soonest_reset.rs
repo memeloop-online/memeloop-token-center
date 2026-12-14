@@ -869,7 +869,7 @@ async fn remaining_quota_contract(release_http: bool) {
             .unwrap();
     assert_eq!(
         pending, 0,
-        "completed projections replace their exact reservations"
+        "completed buckets replace their exact reservations"
     );
     let requests: i64 = sqlx::query_scalar(
         "SELECT CAST(SUM(requests) AS BIGINT) FROM group_allocation_usage WHERE tenant_id=$1",
@@ -916,14 +916,14 @@ async fn remaining_quota_contract(release_http: bool) {
         for request in fixture
             .state
             .db
-            .claim_terminal_projection_tasks(owner, 32)
+            .claim_terminal_stats_write_tasks(owner, 32)
             .await
             .unwrap()
         {
             fixture
                 .state
                 .db
-                .project_claimed_terminal_projection_task(owner, request)
+                .write_claimed_terminal_stats_task(owner, request)
                 .await
                 .unwrap();
         }

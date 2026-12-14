@@ -18,7 +18,7 @@ pub const DEFAULT_AUDIO_BODY_MAX_BYTES: u32 = 25 * 1024 * 1024;
 pub const DEFAULT_UPSTREAM_SHARED_PROBE_ATTEMPTS: u32 = 1;
 pub const MAX_UPSTREAM_SHARED_PROBE_ATTEMPTS: u32 = 4;
 pub const DEFAULT_ARCHIVE_SPOOL_COMPRESSION_ENABLED: bool = false;
-pub const DEFAULT_TERMINAL_PROJECTION_ENABLED: bool = true;
+pub const DEFAULT_TERMINAL_STATS_WRITE_ENABLED: bool = true;
 
 /// Deployment-controlled activation after compatible publishers and consumers
 /// have been verified on the same catalog. Off still drains accepted work.
@@ -42,8 +42,8 @@ impl DeferredRequestEvents {
     }
 }
 
-const fn default_terminal_projection_enabled() -> bool {
-    DEFAULT_TERMINAL_PROJECTION_ENABLED
+const fn default_terminal_stats_write_enabled() -> bool {
+    DEFAULT_TERMINAL_STATS_WRITE_ENABLED
 }
 /// Runtime rollout starts in observation mode until every gateway understands
 /// transport-scoped connection cohorts. Tests keep the historical breaker
@@ -156,7 +156,7 @@ pub enum RuntimeRole {
     Gateway,
     Control,
     Worker,
-    /// Bounded durable conversation projection without other worker lanes.
+    /// Bounded durable conversation archive without other worker lanes.
     ConversationProjector,
     #[default]
     All,
@@ -199,8 +199,11 @@ pub struct Config {
     pub projection_batch_limit: Option<std::num::NonZeroU32>,
     #[serde(default)]
     pub conversation_projection_concurrency: Option<std::num::NonZeroU32>,
-    #[serde(default = "default_terminal_projection_enabled")]
-    pub terminal_projection_enabled: bool,
+    #[serde(
+        rename = "terminal_projection_enabled",
+        default = "default_terminal_stats_write_enabled"
+    )]
+    pub terminal_stats_write_enabled: bool,
     #[serde(default)]
     pub deferred_request_events: DeferredRequestEvents,
     /// Weighted raw body/JSON/ciphertext memory admission, shared by all text routes.
@@ -239,6 +242,8 @@ pub struct Config {
     /// formats; this role-independent switch deliberately defaults off.
     #[serde(default)]
     pub archive_spool_compression_enabled: bool,
+    #[serde(default = "default_raw_body_backup_enabled")]
+    pub raw_body_backup_enabled: bool,
     /// Reader-first rollout: affects only new text objects, never legacy reads.
     #[serde(default)]
     pub archive_object_compression_enabled: bool,
@@ -302,7 +307,7 @@ impl std::fmt::Debug for Config {
             )
             .field(
                 "terminal_projection_enabled",
-                &self.terminal_projection_enabled,
+                &self.terminal_stats_write_enabled,
             )
             .field("proxy_memory_budget_bytes", &self.proxy_memory_budget_bytes)
             .field(
@@ -456,6 +461,11 @@ pub(crate) struct OperatorOidcTiming {
 }
 
 impl OperatorOidcTiming {
+    // Cover three calendar months including a daylight-saving change.
+    pub(crate) const SESSION_SECONDS: u32 = 93 * 24 * 60 * 60;
+    pub(crate) const MEMBERSHIP_SECONDS: u32 = 900;
+    pub(crate) const FLOW_SECONDS: u32 = 300;
+
     pub(crate) fn from_env() -> Result<Self, ConfigError> {
         Self::load(env_u32)
     }
@@ -471,10 +481,13 @@ impl OperatorOidcTiming {
             Ok(seconds)
         };
         Ok(Self {
-            // Cover three calendar months including a daylight-saving change.
-            session: positive("MTC_OPERATOR_OIDC_SESSION_SECONDS", 93 * 24 * 60 * 60)?.into(),
-            membership: positive("MTC_OPERATOR_OIDC_MEMBERSHIP_SECONDS", 900)?.into(),
-            flow: positive("MTC_OPERATOR_OIDC_FLOW_SECONDS", 300)?.into(),
+            session: positive("MTC_OPERATOR_OIDC_SESSION_SECONDS", Self::SESSION_SECONDS)?.into(),
+            membership: positive(
+                "MTC_OPERATOR_OIDC_MEMBERSHIP_SECONDS",
+                Self::MEMBERSHIP_SECONDS,
+            )?
+            .into(),
+            flow: positive("MTC_OPERATOR_OIDC_FLOW_SECONDS", Self::FLOW_SECONDS)?.into(),
         })
     }
 }
@@ -532,9 +545,9 @@ impl Config {
             conversation_projection_concurrency: optional_positive_u32(
                 "MTC_CONVERSATION_PROJECTION_CONCURRENCY",
             )?,
-            terminal_projection_enabled: env_bool(
+            terminal_stats_write_enabled: env_bool(
                 "MTC_TERMINAL_PROJECTION_ENABLED",
-                DEFAULT_TERMINAL_PROJECTION_ENABLED,
+                DEFAULT_TERMINAL_STATS_WRITE_ENABLED,
             ),
             deferred_request_events: DeferredRequestEvents::from_setting(&env_string(
                 "MTC_DEFERRED_REQUEST_EVENTS",
@@ -583,6 +596,19 @@ impl Config {
             service_token,
             memeloop_cloud_webhook_secret,
             archive_backend,
+            raw_body_backup_enabled: match env::var("MTC_RAW_BODY_BACKUP_ENABLED") {
+                Err(env::VarError::NotPresent) => {
+                    crate::runtime_settings::RuntimeSettings::DEFAULT_RAW_BODY_BACKUP_ENABLED
+                }
+                Ok(value) if value.trim() == "0" => false,
+                Ok(value) if value.trim() == "1" => true,
+                _ => {
+                    return Err(ConfigError::InvalidInteger(
+                        "MTC_RAW_BODY_BACKUP_ENABLED",
+                        "expected 0 or 1".into(),
+                    ));
+                }
+            },
             archive_spool_compression_enabled: env_bool(
                 "MTC_ARCHIVE_SPOOL_COMPRESSION_ENABLED",
                 DEFAULT_ARCHIVE_SPOOL_COMPRESSION_ENABLED,
@@ -682,7 +708,7 @@ impl Config {
             database_aux_pool_max_connections: 2,
             projection_batch_limit: None,
             conversation_projection_concurrency: None,
-            terminal_projection_enabled: false,
+            terminal_stats_write_enabled: false,
             deferred_request_events: DeferredRequestEvents::Off,
             proxy_memory_budget_bytes: DEFAULT_PROXY_MEMORY_BUDGET_BYTES,
             gateway_body_read_concurrency: DEFAULT_GATEWAY_BODY_READ_CONCURRENCY,
@@ -706,6 +732,8 @@ impl Config {
                 "test-memeloop-cloud-webhook-secret-long-enough".to_owned(),
             ),
             archive_backend: ArchiveBackend::Memory,
+            raw_body_backup_enabled:
+                crate::runtime_settings::RuntimeSettings::DEFAULT_RAW_BODY_BACKUP_ENABLED,
             archive_spool_compression_enabled: DEFAULT_ARCHIVE_SPOOL_COMPRESSION_ENABLED,
             archive_object_compression_enabled: false,
             archive_path: None,
@@ -879,6 +907,10 @@ fn default_responses_request_spool_path() -> String {
     DEFAULT_RESPONSES_REQUEST_SPOOL_PATH.to_owned()
 }
 
+const fn default_raw_body_backup_enabled() -> bool {
+    crate::runtime_settings::RuntimeSettings::DEFAULT_RAW_BODY_BACKUP_ENABLED
+}
+
 const fn default_audio_body_max_bytes() -> u32 {
     DEFAULT_AUDIO_BODY_MAX_BYTES
 }
@@ -947,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_projection_default_and_explicit_rollback_survive_configuration_loading() {
+    fn terminal_stats_write_default_and_explicit_rollback_survive_configuration_loading() {
         let mut document =
             serde_json::to_value(Config::for_test("sqlite::memory:".to_owned())).unwrap();
         document
@@ -955,7 +987,7 @@ mod tests {
             .unwrap()
             .remove("terminal_projection_enabled");
         let defaulted: Config = serde_json::from_value(document.clone()).unwrap();
-        assert!(defaulted.terminal_projection_enabled);
+        assert!(defaulted.terminal_stats_write_enabled);
         assert_eq!(
             defaulted.deferred_request_events,
             DeferredRequestEvents::Off
@@ -977,7 +1009,7 @@ mod tests {
         document["terminal_projection_enabled"] = serde_json::json!(false);
         document["deferred_request_events"] = serde_json::json!("terminal_and_archive");
         let rollback: Config = serde_json::from_value(document).unwrap();
-        assert!(!rollback.terminal_projection_enabled);
+        assert!(!rollback.terminal_stats_write_enabled);
         assert_eq!(
             rollback.deferred_request_events,
             DeferredRequestEvents::TerminalAndArchive

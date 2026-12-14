@@ -72,8 +72,8 @@ mod semantic_view;
 pub(crate) use semantic_publication::SemanticBindingProof;
 pub use semantic_publication::{SemanticArchiveAuthority, SemanticPublication};
 pub(crate) use semantic_view::SemanticViewPage;
-mod session_projection;
-pub(crate) use session_projection::same_raw_bytes;
+mod session_body_archive;
+pub(crate) use session_body_archive::same_raw_bytes;
 mod staging;
 mod supplier_summary;
 mod terminal_receipts;
@@ -97,10 +97,10 @@ pub(crate) use path::is_tenant_cas_location;
 pub use raw_cache::CacheFifoPass;
 pub use raw_capture::{RawResponseAttempt, RawResponseAttemptCapture};
 pub use semantic_manifest::{
-    SemanticAtomBody, SemanticCoverage, SemanticHead, SemanticInstancePage, SemanticManifestV2,
-    SemanticNode, SemanticProjectionState, SemanticTurnInstance,
+    SemanticAtomBody, SemanticCoverage, SemanticCoverageState, SemanticHead, SemanticInstancePage,
+    SemanticManifestV2, SemanticNode, SemanticTurnInstance,
 };
-pub(crate) use session_projection::PreparedSessionBody;
+pub(crate) use session_body_archive::PreparedSessionBody;
 pub use staging::ArchiveStagingObjectStore;
 
 #[derive(Clone)]

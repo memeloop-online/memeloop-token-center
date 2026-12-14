@@ -44,7 +44,7 @@ async fn source_backed_conversation_releases_all_raw_request_permits() {
         request_body: ConversationBody::Spool(spool),
         hints: crate::conversation::ConversationHints::default(),
         client_name: None,
-        projection_admission: std::sync::Mutex::new(ConversationProjectionAdmission::Deferred),
+        decode_admission: std::sync::Mutex::new(ConversationDecodeAdmission::Deferred),
     });
     let released = budget.reservation();
     assert!(released.try_grow(
@@ -76,22 +76,22 @@ async fn source_backed_conversation_releases_all_raw_request_permits() {
         request_body: conversation.request_body.clone(),
         hints: crate::conversation::ConversationHints::default(),
         client_name: None,
-        projection_admission: std::sync::Mutex::new(ConversationProjectionAdmission::Deferred),
+        decode_admission: std::sync::Mutex::new(ConversationDecodeAdmission::Deferred),
     };
-    let projection = recovered
+    let decode_budget = recovered
         .project(
             &memory,
             tokio::time::Instant::now() + Duration::from_secs(30),
         )
         .await
         .unwrap();
-    assert_eq!(projection.request_json["model"], json!("gpt-5.6-sol"));
+    assert_eq!(decode_budget.request_json["model"], json!("gpt-5.6-sol"));
     assert_eq!(admission.read_count_for_test(), 1);
-    drop(projection);
+    drop(decode_budget);
     assert_eq!(budget.snapshot().0, 0);
 
     // With 64 KiB units, a 64 KiB source plus a 64 KiB response fits exactly
-    // at 2x projection weight (5 units), but not at source-backed 3x (6).
+    // at 2x decode budget weight (5 units), but not at source-backed 3x (6).
     let large_source = Bytes::from(vec![b'x'; 64 * 1024]);
     let combined_spool = std::sync::Arc::new(
         admission
@@ -108,7 +108,7 @@ async fn source_backed_conversation_releases_all_raw_request_permits() {
         request_body: ConversationBody::Spool(combined_spool),
         hints: crate::conversation::ConversationHints::default(),
         client_name: None,
-        projection_admission: std::sync::Mutex::new(ConversationProjectionAdmission::Deferred),
+        decode_admission: std::sync::Mutex::new(ConversationDecodeAdmission::Deferred),
     };
     let combined_budget = crate::gateway_body::memory::ProxyMemoryBudget::new(320 * 1024);
     let combined_memory = combined_budget.reservation();
@@ -121,7 +121,7 @@ async fn source_backed_conversation_releases_all_raw_request_permits() {
 
     // Source-backed native streams have released all raw working copies before
     // unexpected buffered response admission. The retained partition is four
-    // 64 KiB units: 96 KiB would fit with an incorrect 2x projection but not
+    // 64 KiB units: 96 KiB would fit with an incorrect 2x decode budget but not
     // with the real source replay+parse 3x reservation.
     let transition_source = Bytes::from(vec![b'y'; 96 * 1024]);
     let transition_spool = std::sync::Arc::new(
@@ -139,7 +139,7 @@ async fn source_backed_conversation_releases_all_raw_request_permits() {
         request_body: ConversationBody::Spool(transition_spool),
         hints: crate::conversation::ConversationHints::default(),
         client_name: None,
-        projection_admission: std::sync::Mutex::new(ConversationProjectionAdmission::Deferred),
+        decode_admission: std::sync::Mutex::new(ConversationDecodeAdmission::Deferred),
     };
     let transition_budget = crate::gateway_body::memory::ProxyMemoryBudget::new(1024 * 1024);
     assert!(
@@ -147,11 +147,31 @@ async fn source_backed_conversation_releases_all_raw_request_permits() {
             .reservation()
             .reserve_unexpected_buffered_request(
                 transition_conversation.request_body.len(),
-                transition_conversation.request_body.projection_weight(),
+                transition_conversation.request_body.decode_weight(),
             )
             .await
     );
     assert_eq!(transition_budget.snapshot().2, 0);
+
+    // Same stream and budget, but with no terminal body projection. Session
+    // affinity still uses the hints and the response pays for its own bytes.
+    let mut routing = transition_conversation;
+    routing.hints.session_id = Some("routing-only".into());
+    routing.request_body = ConversationBody::RoutingOnly {
+        source_backed: true,
+    };
+    let routing_memory = transition_budget.reservation();
+    assert!(routing_memory.try_reserve_json(br#"{"input":"routing-only"}"#));
+    routing.release_working_copies(&routing_memory);
+    assert_eq!(transition_budget.snapshot().0, 0);
+    assert!(routing.is_source_backed());
+    assert_eq!(routing.hints.session_id.as_deref(), Some("routing-only"));
+    assert!(routing.projection().is_none());
+    assert!(routing_memory.reserve_buffered_response(64 * 1024, tokio::time::Instant::now()));
+    assert!(transition_budget.snapshot().0 > 0);
+    assert_eq!(transition_budget.snapshot().2, 0);
+    drop(routing_memory);
+    assert_eq!(transition_budget.snapshot().0, 0);
 
     let invalid = std::sync::Arc::new(
         admission
@@ -164,7 +184,7 @@ async fn source_backed_conversation_releases_all_raw_request_permits() {
         request_body: ConversationBody::Spool(invalid),
         hints: crate::conversation::ConversationHints::default(),
         client_name: None,
-        projection_admission: std::sync::Mutex::new(ConversationProjectionAdmission::Deferred),
+        decode_admission: std::sync::Mutex::new(ConversationDecodeAdmission::Deferred),
     };
     assert!(
         invalid_conversation

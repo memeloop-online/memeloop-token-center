@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 use std::io::Cursor;
 
-fn scan(value: &[u8], selection: Selection) -> Projection {
+fn scan(value: &[u8], selection: Selection) -> SelectedContent {
     scanner::scan(Cursor::new(value), selection).unwrap()
 }
 
@@ -25,7 +25,7 @@ fn long_text_and_json_reassemble_on_utf8_byte_boundaries() {
         let mut output = String::new();
         loop {
             let offset = output.len() as u64;
-            let projection = scan(
+            let selection_result = scan(
                 &body,
                 Selection::Content {
                     part: 0,
@@ -33,10 +33,10 @@ fn long_text_and_json_reassemble_on_utf8_byte_boundaries() {
                     offset,
                 },
             );
-            assert!(projection.text.len() <= CHUNK);
-            assert!(projection.complete || !projection.text.is_empty());
-            output.push_str(&projection.text);
-            if projection.complete {
+            assert!(selection_result.text.len() <= CHUNK);
+            assert!(selection_result.complete || !selection_result.text.is_empty());
+            output.push_str(&selection_result.text);
+            if selection_result.complete {
                 break;
             }
         }
@@ -96,7 +96,7 @@ fn escaped_surrogate_pairs_and_malformed_tail_are_checked() {
 }
 
 #[tokio::test]
-async fn verified_stream_errors_never_return_a_projection() {
+async fn verified_stream_errors_never_return_content() {
     let bytes = Bytes::from_static(br#"{"role":"user","parts":[]}"#);
     let length = bytes.len() as u64;
     let stream =
@@ -339,8 +339,8 @@ fn parts_previews_share_one_page_budget_and_preserve_field_boundaries() {
         {"part_index":2,"kind":"reasoning","text":"remaining"}
     ]}))
     .unwrap();
-    let projection = scan(&body, Selection::Parts { start: 0 });
-    let previews = projection
+    let selection_result = scan(&body, Selection::Parts { start: 0 });
+    let previews = selection_result
         .parts
         .iter()
         .flat_map(|part| &part.fields)
@@ -356,7 +356,7 @@ fn parts_previews_share_one_page_budget_and_preserve_field_boundaries() {
     assert_eq!(previews[0].text, "short");
     assert!(previews[0].complete);
     assert!(!previews[1].complete);
-    let field = &projection.parts[1].fields[0];
+    let field = &selection_result.parts[1].fields[0];
     let preview = field.preview.as_ref().unwrap();
     let continuation = scan(
         &body,

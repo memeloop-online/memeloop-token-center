@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { assistantRouteCatalog, routeModelOptions, type ModelPickerProjectionItem } from '../src/operator/modelCatalog.js';
+import { assistantRouteCatalog, routeModelOptions, type ModelPickerItem } from '../src/operator/modelCatalog.js';
 import type { GroupView, ModelRouteView, UpstreamAccount } from '../src/types.js';
 
 test('assistant accepts text-capable multimodal providers without inferring capabilities from names', () => {
-  const item = (value: string, label: string, upstreamModel: string, modalities: string[], status: ModelPickerProjectionItem['sources'][number]['catalog']['status'] = 'ready', listed = true): ModelPickerProjectionItem => ({
+  const item = (value: string, label: string, upstreamModel: string, modalities: string[], status: ModelPickerItem['sources'][number]['catalog']['status'] = 'ready', listed = true): ModelPickerItem => ({
     selection: { kind: 'route', route_id: value }, value, label,
     sources: [{
       route_id: value,

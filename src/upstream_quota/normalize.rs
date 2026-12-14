@@ -317,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_projection_expires_and_never_claims_fresh_success() {
+    fn stale_quota_expires_and_never_claims_fresh_success() {
         let mut old = snapshot();
         old.observed_at = Some(1000);
         let mut error = snapshot();

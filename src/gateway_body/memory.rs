@@ -96,6 +96,10 @@ impl ProxyMemoryBudget {
         self.permits.register(owner)
     }
 
+    pub(super) fn idle_snapshot_epoch(&self) -> Option<u64> {
+        self.permits.idle_epoch()
+    }
+
     pub(super) fn register_snapshot_at_epoch(
         &self,
         owner: &Arc<dyn pressure::Revocable>,
@@ -303,11 +307,11 @@ impl Drop for RequestRouteWorkspace {
     }
 }
 
-pub(crate) struct ConversationProjectionPermit {
+pub(crate) struct ConversationDecodePermit {
     _permit: OwnedSemaphorePermit,
 }
 
-impl ConversationProjectionPermit {
+impl ConversationDecodePermit {
     pub(crate) fn covers(&self, bytes: usize) -> bool {
         bytes.div_ceil(UNIT_BYTES) <= self._permit.num_permits()
     }
@@ -591,21 +595,21 @@ impl ProxyMemoryReservation {
 
     /// A requested native stream stays outside the retained partition until
     /// response headers prove that it must buffer after all. Claim its raw
-    /// body plus terminal projection footprint without queuing. Losers fail
+    /// body plus terminal statistics write footprint without queuing. Losers fail
     /// immediately and release their raw bytes so a later try can reserve the
     /// buffered response.
     pub(crate) async fn reserve_unexpected_buffered_request(
         &self,
-        projection_bytes: usize,
-        projection_weight: usize,
+        decode_bytes: usize,
+        decode_weight: usize,
     ) -> bool {
         let units = {
             let Ok(held) = self.held.lock() else {
                 return false;
             };
-            let Some(bytes) = projection_bytes
-                .checked_mul(projection_weight)
-                .and_then(|projection| held.0.checked_add(projection))
+            let Some(bytes) = decode_bytes
+                .checked_mul(decode_weight)
+                .and_then(|decode_budget| held.0.checked_add(decode_budget))
             else {
                 return false;
             };
@@ -677,18 +681,18 @@ impl ProxyMemoryReservation {
         .is_some()
     }
 
-    pub(crate) fn reserve_buffered_response_with_projection(
+    pub(crate) fn reserve_buffered_response_with_decode_budget(
         &self,
         maximum: usize,
-        projection_bytes: usize,
-        projection_weight: usize,
+        decode_bytes: usize,
+        decode_weight: usize,
         deadline: tokio::time::Instant,
-    ) -> Option<ConversationProjectionPermit> {
+    ) -> Option<ConversationDecodePermit> {
         self.required_try(|miss| {
-            self.reserve_buffered_response_with_projection_once(
+            self.reserve_buffered_response_with_decode_budget_once(
                 maximum,
-                projection_bytes,
-                projection_weight,
+                decode_bytes,
+                decode_weight,
                 deadline,
                 miss,
             )
@@ -744,16 +748,16 @@ impl ProxyMemoryReservation {
     }
 
     /// Admit a buffered response envelope and its terminal conversation
-    /// projection as one try. A miss returns immediately so the caller can
+    /// decode budget as one try. A miss returns immediately so the caller can
     /// fail the already-executed response instead of queueing.
-    pub(crate) fn reserve_buffered_response_with_projection_once(
+    pub(crate) fn reserve_buffered_response_with_decode_budget_once(
         &self,
         maximum: usize,
-        projection_bytes: usize,
-        projection_weight: usize,
+        decode_bytes: usize,
+        decode_weight: usize,
         _deadline: tokio::time::Instant,
         miss: &mut bool,
-    ) -> Option<ConversationProjectionPermit> {
+    ) -> Option<ConversationDecodePermit> {
         let Ok(mut held) = self.held.lock() else {
             return None;
         };
@@ -767,11 +771,11 @@ impl ProxyMemoryReservation {
             .saturating_mul(CAPTURE_MEMORY_WEIGHT)
             .max(self.unit_bytes);
         let response_units = u32::try_from(response_bytes.div_ceil(self.unit_bytes)).ok()?;
-        let projection_bytes = projection_bytes.checked_mul(projection_weight)?;
-        let projection_units = u32::try_from(projection_bytes.div_ceil(self.unit_bytes)).ok()?;
-        let total_units = response_units.checked_add(projection_units)?;
+        let decode_bytes = decode_bytes.checked_mul(decode_weight)?;
+        let decode_units = u32::try_from(decode_bytes.div_ceil(self.unit_bytes)).ok()?;
+        let total_units = response_units.checked_add(decode_units)?;
         let mut permit = self.acquire_required_attempt(total_units, miss)?;
-        let projection = permit.split(projection_units as usize)?;
+        let decode_budget = permit.split(decode_units as usize)?;
         held.0 = held
             .0
             .checked_add(response_units as usize * self.unit_bytes)?;
@@ -782,8 +786,8 @@ impl ProxyMemoryReservation {
         self.response_reserved.store(true, Ordering::Release);
         self.response_bytes
             .store(response_units as usize * self.unit_bytes, Ordering::Release);
-        Some(ConversationProjectionPermit {
-            _permit: projection,
+        Some(ConversationDecodePermit {
+            _permit: decode_budget,
         })
     }
 
@@ -810,8 +814,8 @@ impl ProxyMemoryReservation {
         bytes: usize,
         nodes: usize,
         adapter_envelope: usize,
-        projection_bytes: usize,
-        projection_weight: usize,
+        decode_bytes: usize,
+        decode_weight: usize,
     ) -> Option<(u32, u32)> {
         if self.has_buffered_response() {
             return None;
@@ -823,29 +827,29 @@ impl ProxyMemoryReservation {
             .max(adapter_envelope.checked_mul(CAPTURE_MEMORY_WEIGHT)?)
             .max(self.unit_bytes);
         let response_units = u32::try_from(required.div_ceil(self.unit_bytes)).ok()?;
-        let projection_units = u32::try_from(
-            projection_bytes
-                .checked_mul(projection_weight)?
+        let decode_units = u32::try_from(
+            decode_bytes
+                .checked_mul(decode_weight)?
                 .div_ceil(self.unit_bytes),
         )
         .ok()?;
-        let units = response_units.checked_add(projection_units)?;
+        let units = response_units.checked_add(decode_units)?;
         let held_bytes = self.held.lock().ok()?.0;
         if units as usize
             > (self.capacity / self.unit_bytes).saturating_sub(held_bytes.div_ceil(self.unit_bytes))
         {
             return None;
         }
-        Some((response_units, projection_units))
+        Some((response_units, decode_units))
     }
 
     fn install_buffered_shape(
         &self,
         mut permit: OwnedSemaphorePermit,
         response_units: u32,
-        projection_units: u32,
-    ) -> Option<ConversationProjectionPermit> {
-        let projection = permit.split(projection_units as usize)?;
+        decode_units: u32,
+    ) -> Option<ConversationDecodePermit> {
+        let decode_budget = permit.split(decode_units as usize)?;
         let mut held = self.held.lock().ok()?;
         if !self.admission_live.load(Ordering::Acquire) {
             return None;
@@ -860,60 +864,50 @@ impl ProxyMemoryReservation {
         self.response_bytes
             .store(response_units as usize * self.unit_bytes, Ordering::Release);
         self.response_reserved.store(true, Ordering::Release);
-        Some(ConversationProjectionPermit {
-            _permit: projection,
+        Some(ConversationDecodePermit {
+            _permit: decode_budget,
         })
     }
 
-    pub(crate) fn try_reserve_buffered_shape_with_projection(
+    pub(crate) fn try_reserve_buffered_shape_with_decode_budget(
         &self,
         bytes: usize,
         nodes: usize,
         adapter_envelope: usize,
-        projection_bytes: usize,
-        projection_weight: usize,
-    ) -> Option<ConversationProjectionPermit> {
-        let (response_units, projection_units) = self.buffered_shape_units(
-            bytes,
-            nodes,
-            adapter_envelope,
-            projection_bytes,
-            projection_weight,
-        )?;
+        decode_bytes: usize,
+        decode_weight: usize,
+    ) -> Option<ConversationDecodePermit> {
+        let (response_units, decode_units) =
+            self.buffered_shape_units(bytes, nodes, adapter_envelope, decode_bytes, decode_weight)?;
         let permit = self
             .permits
             .clone()
-            .try_acquire_many_owned(response_units.checked_add(projection_units)?)
+            .try_acquire_many_owned(response_units.checked_add(decode_units)?)
             .ok()?;
-        self.install_buffered_shape(permit, response_units, projection_units)
+        self.install_buffered_shape(permit, response_units, decode_units)
     }
 
-    pub(crate) async fn reserve_buffered_shape_with_projection(
+    pub(crate) async fn reserve_buffered_shape_with_decode_budget(
         &self,
         bytes: usize,
         nodes: usize,
         adapter_envelope: usize,
-        projection_bytes: usize,
-        projection_weight: usize,
+        decode_bytes: usize,
+        decode_weight: usize,
         deadline: tokio::time::Instant,
-    ) -> Option<ConversationProjectionPermit> {
-        let (response_units, projection_units) = self.buffered_shape_units(
-            bytes,
-            nodes,
-            adapter_envelope,
-            projection_bytes,
-            projection_weight,
-        )?;
+    ) -> Option<ConversationDecodePermit> {
+        let (response_units, decode_units) =
+            self.buffered_shape_units(bytes, nodes, adapter_envelope, decode_bytes, decode_weight)?;
         let permit = tokio::time::timeout_at(
             deadline,
             self.permits
                 .clone()
-                .acquire_many_owned(response_units.checked_add(projection_units)?),
+                .acquire_many_owned(response_units.checked_add(decode_units)?),
         )
         .await
         .ok()?
         .ok()?;
-        self.install_buffered_shape(permit, response_units, projection_units)
+        self.install_buffered_shape(permit, response_units, decode_units)
     }
 
     pub(crate) fn reserve_response_json(&self, body: &[u8]) -> bool {
@@ -1104,11 +1098,11 @@ impl ProxyMemoryReservation {
     }
 
     /// Keep one raw request-body copy charged after the routed request JSON and
-    /// provider working buffers have both been dropped. Terminal projection
+    /// provider working buffers have both been dropped. terminal statistics write
     /// reacquires the two transient copies before reparsing the retained body.
     pub(crate) fn release_conversation_working_copies(&self, bytes: usize) {
         // Unlike a durable source, this path reparses with only a byte-copy
-        // permit at terminal projection. Keep its existing node allowance.
+        // permit at terminal statistics write. Keep its existing node allowance.
         self.release(bytes, REQUEST_MEMORY_WEIGHT.saturating_sub(1));
     }
 
@@ -1176,19 +1170,19 @@ impl ProxyMemoryReservation {
     /// raw conversation body. The returned permit is independent of the
     /// long-lived request reservation and never occupies the buffered
     /// retained-request partition. A miss returns immediately.
-    pub(crate) fn reserve_conversation_projection(
+    pub(crate) fn reserve_conversation_decode(
         &self,
         bytes: usize,
         weight: usize,
         _deadline: tokio::time::Instant,
-    ) -> Option<ConversationProjectionPermit> {
+    ) -> Option<ConversationDecodePermit> {
         let weighted = bytes.checked_mul(weight)?;
         let units = u32::try_from(weighted.div_ceil(self.unit_bytes)).ok()?;
         self.permits
             .clone()
             .try_acquire_many_owned(units)
             .ok()
-            .map(|permit| ConversationProjectionPermit { _permit: permit })
+            .map(|permit| ConversationDecodePermit { _permit: permit })
     }
 
     pub(crate) fn try_reserve_json(&self, body: &[u8]) -> bool {
@@ -1977,7 +1971,7 @@ mod tests {
     }
 
     #[test]
-    fn buffered_response_and_projection_are_one_immediate_reservation() {
+    fn buffered_response_and_decode_are_one_immediate_reservation() {
         let budget = ProxyMemoryBudget::new(1024 * 1024);
         let held = budget.reservation();
         assert!(held.try_grow(1024 * 1024, 1));
@@ -1986,7 +1980,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         assert!(
             request
-                .reserve_buffered_response_with_projection(
+                .reserve_buffered_response_with_decode_budget(
                     256 * 1024,
                     64 * 1024,
                     REQUEST_MEMORY_WEIGHT.saturating_sub(1),
@@ -1995,16 +1989,16 @@ mod tests {
                 .is_none()
         );
         drop(held);
-        let projection = request
-            .reserve_buffered_response_with_projection(
+        let decode_budget = request
+            .reserve_buffered_response_with_decode_budget(
                 256 * 1024,
                 64 * 1024,
                 REQUEST_MEMORY_WEIGHT.saturating_sub(1),
                 deadline,
             )
-            .expect("combined response and projection admission");
+            .expect("combined response and decode budget admission");
         assert_eq!(budget.snapshot().0, 14 * 64 * 1024);
-        drop(projection);
+        drop(decode_budget);
         assert_eq!(budget.snapshot().0, 12 * 64 * 1024);
         drop(request);
         assert_eq!(budget.snapshot().0, 0);
@@ -2066,7 +2060,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         assert!(
             admitted
-                .reserve_buffered_response_with_projection(
+                .reserve_buffered_response_with_decode_budget(
                     MAX_BUFFERED_RESPONSE_BYTES,
                     REQUEST_BYTES,
                     REQUEST_MEMORY_WEIGHT.saturating_sub(1),
@@ -2082,8 +2076,8 @@ mod tests {
             4,
             "loser owners remain alive through settlement"
         );
-        let projection = admitted
-            .reserve_buffered_response_with_projection(
+        let decode_budget = admitted
+            .reserve_buffered_response_with_decode_budget(
                 MAX_BUFFERED_RESPONSE_BYTES,
                 REQUEST_BYTES,
                 REQUEST_MEMORY_WEIGHT.saturating_sub(1),
@@ -2091,7 +2085,7 @@ mod tests {
             )
             .expect("one unexpected buffered response must make progress");
         assert_eq!(budget.snapshot().0, 240 * 1024 * 1024);
-        drop(projection);
+        drop(decode_budget);
         assert_eq!(budget.snapshot().0, 208 * 1024 * 1024);
         admitted.release_retained_request_for_stream();
         assert_eq!(budget.snapshot().2, 0);
@@ -2101,18 +2095,18 @@ mod tests {
     }
 
     #[test]
-    fn projection_fails_while_response_holds_memory_and_releases_transient_permits() {
+    fn decode_fails_while_response_holds_memory_and_releases_transient_permits() {
         let budget = ProxyMemoryBudget::new(1024 * 1024);
         let held = budget.reservation();
         assert!(held.try_grow(1024 * 1024, 1));
         let metrics = crate::metrics::Metrics::default();
         let response = budget.reservation();
-        let projection = budget.reservation();
+        let decode_budget = budget.reservation();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         assert!(!response.reserve_buffered_response(320 * 1024, deadline));
         assert!(
-            projection
-                .reserve_conversation_projection(
+            decode_budget
+                .reserve_conversation_decode(
                     64 * 1024,
                     REQUEST_MEMORY_WEIGHT.saturating_sub(1),
                     deadline,
@@ -2122,41 +2116,41 @@ mod tests {
         drop(held);
         assert!(response.reserve_buffered_response(320 * 1024, deadline));
         assert!(
-            projection
-                .reserve_conversation_projection(
+            decode_budget
+                .reserve_conversation_decode(
                     64 * 1024,
                     REQUEST_MEMORY_WEIGHT.saturating_sub(1),
                     deadline,
                 )
                 .is_none(),
-            "projection does not fit beside the buffered response"
+            "decode budget does not fit beside the buffered response"
         );
         drop(response);
-        let permit = projection
-            .reserve_conversation_projection(
+        let permit = decode_budget
+            .reserve_conversation_decode(
                 64 * 1024,
                 REQUEST_MEMORY_WEIGHT.saturating_sub(1),
                 deadline,
             )
-            .expect("projection fits after the response releases");
+            .expect("decode budget fits after the response releases");
         assert_eq!(budget.snapshot().0, 2 * 64 * 1024);
         drop(permit);
-        drop(projection);
+        drop(decode_budget);
         assert_eq!(budget.snapshot().0, 0);
         assert_no_memory_queue(&metrics);
     }
 
     #[test]
-    fn projection_admission_fails_immediately_while_capacity_is_held() {
+    fn decode_admission_fails_immediately_while_capacity_is_held() {
         let budget = ProxyMemoryBudget::new(1024 * 1024);
         let held = budget.reservation();
         assert!(held.try_grow(1024 * 1024, 1));
         let metrics = crate::metrics::Metrics::default();
-        let projection = budget.reservation();
+        let decode_budget = budget.reservation();
         let started = std::time::Instant::now();
         assert!(
-            projection
-                .reserve_conversation_projection(
+            decode_budget
+                .reserve_conversation_decode(
                     64 * 1024,
                     REQUEST_MEMORY_WEIGHT.saturating_sub(1),
                     tokio::time::Instant::now() + std::time::Duration::from_millis(50),
@@ -2167,15 +2161,15 @@ mod tests {
         assert_no_memory_queue(&metrics);
         drop(held);
         assert!(
-            projection
-                .reserve_conversation_projection(
+            decode_budget
+                .reserve_conversation_decode(
                     64 * 1024,
                     REQUEST_MEMORY_WEIGHT.saturating_sub(1),
                     tokio::time::Instant::now(),
                 )
                 .is_some()
         );
-        drop(projection);
+        drop(decode_budget);
         assert_eq!(budget.snapshot().0, 0);
     }
 

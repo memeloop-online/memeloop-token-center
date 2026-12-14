@@ -24,7 +24,7 @@ pub(super) async fn read(
             budget: state.proxy_memory_budget.clone(),
             archive: state.archive.clone(),
             request_id: request.request_id,
-            conversation: request.conversation.as_ref(),
+            conversation: request.projection(),
             wait: request.memory_admission_wait,
             adapter_envelope: if component_response { maximum } else { 0 },
             #[cfg(test)]
@@ -111,7 +111,7 @@ async fn read_captured(
             .await
     } else {
         memory
-            .try_reserve_buffered_shape_with_projection(
+            .try_reserve_buffered_shape_with_decode_budget(
                 length,
                 nodes,
                 context.adapter_envelope,
@@ -145,7 +145,7 @@ async fn read_captured(
                 .await
         } else {
             memory
-                .reserve_buffered_shape_with_projection(
+                .reserve_buffered_shape_with_decode_budget(
                     length,
                     nodes,
                     context.adapter_envelope,

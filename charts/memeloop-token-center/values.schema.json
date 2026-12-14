@@ -280,6 +280,13 @@
           "properties": { "enabled": { "type": "boolean" } },
           "description": "New text object zstd writes; enable only after all archive readers have upgraded. Does not rewrite historical objects."
         },
+        "rawBodyBackup": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": { "enabled": { "type": "boolean" } },
+          "description": "Persist new raw proxy and conversation bodies. Does not change existing history, request metadata or billing."
+        },
         "archiveSpoolCompression": {
           "type": "object",
           "additionalProperties": false,

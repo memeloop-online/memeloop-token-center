@@ -2,7 +2,7 @@ use super::super::archive_spool::BudgetHold;
 use super::super::archive_staging::bind_archive_staging_attempt_in_transaction;
 use super::super::*;
 use super::conversations::{
-    ConversationProjectionEnqueueInput, enqueue_conversation_projection_in_transaction,
+    ConversationArchiveEnqueueInput, enqueue_conversation_archive_in_transaction,
 };
 use super::settlement::{
     reserve_metered_usage_with_id_in_transaction, resize_usage_reservation_in_transaction,
@@ -396,8 +396,8 @@ fn session_dialogue_unavailable(error: &AppError) -> bool {
             "semantic_payload_encode_1"
                 | "semantic_payload_encode_2"
                 | "memory_flush_1"
-                | "conversations_enqueue_conversation_projection_in_transaction_1"
-                | "conversations_enqueue_conversation_projection_in_transaction_2"
+                | "conversations_enqueue_conversation_archive_in_transaction_1"
+                | "conversations_enqueue_conversation_archive_in_transaction_2"
         ),
         _ => false,
     }
@@ -409,9 +409,9 @@ async fn enqueue_conversation_task(
     conversation: &ProxyConversationInput<'_>,
     observed_at: i64,
 ) -> Result<(), AppError> {
-    match enqueue_conversation_projection_in_transaction(
+    match enqueue_conversation_archive_in_transaction(
         transaction,
-        ConversationProjectionEnqueueInput {
+        ConversationArchiveEnqueueInput {
             request_id,
             key: conversation.key,
             hints: conversation.hints,
@@ -510,8 +510,8 @@ pub struct FinishProxyRequest<'a> {
     pub error_code: Option<&'a str>,
     pub response_object: &'a str,
     /// Explicit downstream session identity captured independently from
-    /// semantic conversation projection. Terminal routing evidence must be
-    /// durable even when projection is deferred or skipped.
+    /// semantic conversation archive. Terminal routing evidence must be
+    /// durable even when the statistics write is deferred or skipped.
     pub routing_session_id: Option<&'a str>,
     /// Stable time at which the terminal became observable. Streaming callers
     /// capture this before closing the response body so delayed settlement
@@ -615,7 +615,7 @@ impl Database {
         .map(|started| started.reservation)
     }
 
-    pub(in crate::db) async fn start_proxy_forwarding_admission(
+    pub(crate) async fn start_proxy_forwarding_admission(
         &self,
         input: StartProxyRequest<'_>,
         upstream_model: Option<&str>,
@@ -1629,7 +1629,7 @@ impl Database {
             None,
             ProxyRequestUpstreamAttribution::KeepSelected,
             Some(&input),
-            self.terminal_projection_enabled,
+            self.terminal_stats_write_enabled,
             false,
             None,
         )
@@ -1650,7 +1650,7 @@ impl Database {
             None,
             ProxyRequestUpstreamAttribution::KeepSelected,
             None,
-            self.terminal_projection_enabled,
+            self.terminal_stats_write_enabled,
             false,
             None,
         )
@@ -1669,7 +1669,7 @@ impl Database {
             None,
             upstream_attribution,
             None,
-            self.terminal_projection_enabled,
+            self.terminal_stats_write_enabled,
             false,
             None,
         )
@@ -1689,7 +1689,7 @@ impl Database {
             Some(archive),
             upstream_attribution,
             None,
-            self.terminal_projection_enabled,
+            self.terminal_stats_write_enabled,
             false,
             None,
         )
@@ -1702,7 +1702,7 @@ impl Database {
         input: FinishProxyRequest<'_>,
     ) -> Result<FinishProxyRequestResult, AppError> {
         self.clone()
-            .with_terminal_projection_enabled(true)
+            .with_terminal_stats_write_enabled(true)
             .finish_proxy_request(input)
             .await
     }
@@ -1717,7 +1717,7 @@ impl Database {
             None,
             ProxyRequestUpstreamAttribution::KeepSelected,
             None,
-            self.terminal_projection_enabled,
+            self.terminal_stats_write_enabled,
             true,
             None,
         )
@@ -1751,7 +1751,7 @@ impl Database {
         buffered_archive: Option<&crate::response_archive_spool::BufferedArchive<'_>>,
         upstream_attribution: ProxyRequestUpstreamAttribution,
         metered: Option<&FinishMeteredSynchronousRequest<'_>>,
-        defer_projection: bool,
+        defer_archive: bool,
         reap_orphan: bool,
         pending_receipt: Option<&super::pending_settlement::Receipt<'_>>,
     ) -> Result<FinishProxyRequestResult, AppError> {
@@ -1809,8 +1809,8 @@ impl Database {
             } else {
                 (self.begin_write_transaction().await?, None)
             };
-            if !defer_projection {
-                lock_request_stats_projection_writer_in_transaction(&mut transaction).await?;
+            if !defer_archive {
+                lock_request_stats_writer_in_transaction(&mut transaction).await?;
             }
             BudgetHold::set_phase(&mut hold, "terminal_owner");
             // SQLite's BEGIN IMMEDIATE can wait for an earlier terminal writer.
@@ -1869,7 +1869,7 @@ impl Database {
                 .bind(&request_id).bind(&key_id).fetch_optional(&mut *transaction).await?.is_some() {
                 return Err(AppError::Conflict("submitted image requires authoritative image settlement or quarantine".into()));
             }
-            if claimed == 0 && defer_projection
+            if claimed == 0 && defer_archive
                 && let Some(existing) = sqlx::query("SELECT status_code, cost_micros, NULLIF(error_code, '') AS error_code, response_object FROM terminal_projection_outbox WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4")
                     .bind(&request_id).bind(&tenant_id).bind(&key_id).bind(&reservation_id)
                     .fetch_optional(&mut *transaction).await?
@@ -2278,7 +2278,7 @@ impl Database {
         let reservation_status: String = reservation_row.try_get("status")?;
         let cost_micros = match reservation_status.as_str() {
             "reserved" => {
-                if defer_projection {
+                if defer_archive {
                     super::settlement::settle_terminal_usage_in_transaction(
                         &mut transaction,
                         &trusted_reservation,
@@ -2348,7 +2348,7 @@ impl Database {
                 response_object,
             },
             now,
-            (!defer_projection).then_some(
+            (!defer_archive).then_some(
                 trusted_reservation
                     .enforcement_mode
                     .enforces_prepaid_limits(),
@@ -2363,7 +2363,7 @@ impl Database {
             TerminalMetadata {
                 // The non-deferred transaction joined the writer cohort before
                 // taking its private request and financial locks above.
-                stats_gate: if defer_projection {
+                stats_gate: if defer_archive {
                     TerminalStatsGate::Acquire
                 } else {
                     TerminalStatsGate::AlreadyHeld
@@ -2951,7 +2951,7 @@ pub(crate) async fn record_request_finished_in_transaction(
     completed_at: i64,
     project_aggregates: bool,
 ) -> Result<bool, AppError> {
-    record_request_finished_with_projection_in_transaction(
+    record_request_finished_with_stats_in_transaction(
         tx,
         request,
         completed_at,
@@ -2960,7 +2960,7 @@ pub(crate) async fn record_request_finished_in_transaction(
     .await
 }
 
-pub(crate) async fn record_request_finished_with_projection_in_transaction(
+pub(crate) async fn record_request_finished_with_stats_in_transaction(
     tx: &mut Transaction<'_, Any>,
     request: &FinishRequest,
     completed_at: i64,
@@ -3023,7 +3023,7 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
             cache_coverage,
         } = metadata;
         if project_aggregates.is_some() && matches!(stats_gate, TerminalStatsGate::Acquire) {
-            lock_request_stats_projection_writer_in_transaction(tx).await?;
+            lock_request_stats_writer_in_transaction(tx).await?;
         }
         let request_id = request.request_id.to_string();
         let locator = sqlx::query(
@@ -3103,7 +3103,7 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
             0
         };
         let Some(project_aggregates) = project_aggregates.filter(|_| bridged == 0) else {
-            super::terminal_projection::enqueue_terminal_projection_in_transaction(
+            super::terminal_stats_write::enqueue_terminal_stats_write_in_transaction(
                 tx,
                 &request_id,
                 created_at,
@@ -3140,7 +3140,7 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
         .bind(&request_id)
         .execute(&mut **tx)
         .await?;
-            super::super::session_projection::add_request_fact_to_session_projection_with_stats_gate_held(
+            super::super::session_rollup::add_request_fact_to_session_rollup_with_stats_gate_held(
                 tx,
                 &request_id,
                 1,

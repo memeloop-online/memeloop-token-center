@@ -38,7 +38,7 @@ pub mod network_proxy_strategy;
 pub mod provider_forward;
 pub mod routing;
 pub(crate) mod service_data;
-mod ui_projection;
+mod ui_data;
 pub(crate) mod upstream_read;
 pub use configuration::{
     ConfigurationSource, ResolvedConfigurationRevision, ResolvedTrafficSnapshot,
@@ -173,7 +173,7 @@ pub struct PluginContributions {
     pub managed_oauth_refresh: Vec<crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_forward: Option<provider_forward::ProviderForwardContribution>,
-    /// Operator tabs and cards. `typed_data_v1` uses a core projection;
+    /// Operator tabs and cards. `typed_data_v1` uses a core fields;
     /// `component_v1` loads a digest-addressed module captured from the active
     /// installed plugin package through the versioned UI SDK.
     #[serde(default)]
@@ -246,7 +246,8 @@ pub enum PluginOperatorUiSlot {
 #[serde(rename_all = "snake_case")]
 pub enum PluginOperatorUiPresentation {
     HealthIntelligenceV1,
-    ProjectionV1,
+    #[serde(rename = "projection_v1")]
+    DataPanelV1,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -272,7 +273,7 @@ pub struct PluginOperatorUiContribution {
     pub target_route: Option<String>,
     pub label: String,
     pub icon: String,
-    /// `typed_data_v1` selects a core projection. `component_v1` selects a
+    /// `typed_data_v1` selects a core fields. `component_v1` selects a
     /// component exported by the signed package's runtime UI module.
     pub renderer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -240,7 +240,7 @@ impl TransportProxyGroups {
             return Err(unavailable());
         }
         // Managed policy is authoritative, including accounts left with an
-        // old credential projection by the retired URL-only editor. Legacy
+        // old credential fields by the retired URL-only editor. Legacy
         // environment groups still use their credential's configured base.
         let base = if let Some(current) = managed.get(&account_id) {
             current

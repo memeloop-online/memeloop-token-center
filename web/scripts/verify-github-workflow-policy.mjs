@@ -159,12 +159,17 @@ function verifyWorkflow(workflow) {
   );
   assertExactPermissions(
     workflow.jobs['publish-github-release']?.permissions,
-    { contents: 'write' },
+    { contents: 'write', 'pull-requests': 'read' },
     'publish-github-release',
+  );
+  assertExactPermissions(
+    workflow.jobs.packaging?.permissions,
+    { contents: 'read', 'pull-requests': 'read' },
+    'packaging',
   );
 
   for (const [name, job] of Object.entries(workflow.jobs)) {
-    if (name === 'publish-ghcr' || name === 'verify-ghcr-release' || name === 'publish-github-release') continue;
+    if (['publish-ghcr', 'verify-ghcr-release', 'publish-github-release', 'packaging'].includes(name)) continue;
     if (!isRecord(job)) {
       fail(`${name} job must be a mapping`);
     }

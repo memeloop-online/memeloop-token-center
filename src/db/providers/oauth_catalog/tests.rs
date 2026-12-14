@@ -469,30 +469,33 @@ async fn verify_transport_edits(database: &Database, account_id: Uuid, tenant: &
         let current = candidates.pop().unwrap();
         assert_eq!(current.account_id, account_id);
         assert_eq!(current.credential_generation, after.credential_generation);
-        let materialized = database
-            .materialize_authorized_upstream_candidate(&current, PEPPER)
+        let loaded_candidate = database
+            .load_authorized_upstream_candidate(&current, PEPPER)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(materialized.upstream_model, "known-model");
+        assert_eq!(loaded_candidate.upstream_model, "known-model");
         let (diagnostic_ready, reason) = database
-            .materialize_authorized_upstream_candidate_diagnostic(&current, PEPPER)
+            .load_authorized_upstream_candidate_diagnostic(&current, PEPPER)
             .await
             .unwrap();
         assert_eq!(reason, None);
         let diagnostic_ready = diagnostic_ready.unwrap();
-        assert_eq!(diagnostic_ready.route_id, materialized.route_id);
-        assert_eq!(diagnostic_ready.account_id, materialized.account_id);
+        assert_eq!(diagnostic_ready.route_id, loaded_candidate.route_id);
+        assert_eq!(diagnostic_ready.account_id, loaded_candidate.account_id);
         assert_eq!(
             diagnostic_ready.transport_revision,
-            materialized.transport_revision
+            loaded_candidate.transport_revision
         );
         assert_eq!(
             diagnostic_ready.credential_generation,
-            materialized.credential_generation
+            loaded_candidate.credential_generation
         );
-        assert_eq!(diagnostic_ready.config, materialized.config);
-        assert_eq!(diagnostic_ready.upstream_model, materialized.upstream_model);
+        assert_eq!(diagnostic_ready.config, loaded_candidate.config);
+        assert_eq!(
+            diagnostic_ready.upstream_model,
+            loaded_candidate.upstream_model
+        );
         for (revision, generation, expected) in [
             (
                 current.transport_revision - 1,
@@ -511,7 +514,7 @@ async fn verify_transport_edits(database: &Database, account_id: Uuid, tenant: &
                 ..current.clone()
             };
             let (resolved, reason) = database
-                .materialize_authorized_upstream_candidate_diagnostic(&changed, PEPPER)
+                .load_authorized_upstream_candidate_diagnostic(&changed, PEPPER)
                 .await
                 .unwrap();
             assert!(resolved.is_none());
@@ -520,7 +523,7 @@ async fn verify_transport_edits(database: &Database, account_id: Uuid, tenant: &
         // A decryption failure must stay Err, never become unavailability.
         assert!(
             database
-                .materialize_authorized_upstream_candidate_diagnostic(
+                .load_authorized_upstream_candidate_diagnostic(
                     &current,
                     b"different synthetic pepper"
                 )
@@ -534,7 +537,7 @@ async fn verify_transport_edits(database: &Database, account_id: Uuid, tenant: &
         };
         assert!(
             database
-                .materialize_authorized_upstream_candidate(&stale, PEPPER)
+                .load_authorized_upstream_candidate(&stale, PEPPER)
                 .await
                 .unwrap()
                 .is_none()

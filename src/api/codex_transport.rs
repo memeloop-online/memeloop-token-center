@@ -1958,7 +1958,7 @@ pub(super) async fn buffer_response_with_details(
             if !self.keep {
                 self.memory.release_buffered_response();
                 if let Some(conversation) = self.conversation {
-                    conversation.reject_projection();
+                    conversation.reject_decode();
                 }
             }
         }

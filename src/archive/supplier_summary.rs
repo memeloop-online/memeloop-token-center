@@ -10,7 +10,7 @@ fn root(tenant: Uuid, request: Uuid) -> String {
 }
 
 impl ArchiveStore {
-    /// This is a fixed-vocabulary projection of the delivered rejection. The
+    /// This is a fixed-vocabulary summary of the delivered rejection. The
     /// original upstream bytes remain exclusively in the raw capture CAS.
     pub(crate) async fn publish_supplier_summary(
         &self,

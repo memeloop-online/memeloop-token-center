@@ -61,10 +61,11 @@ enum Command {
         #[arg(long, default_value_t = false)]
         legacy163: bool,
     },
-    /// Inspect or recover one exact terminal projection with the normal writer.
-    TerminalProjection {
+    /// Inspect or recover one exact terminal statistics write with the normal writer.
+    #[command(name = "terminal-projection")]
+    TerminalStatsWrite {
         #[command(subcommand)]
-        command: TerminalProjectionCommand,
+        command: TerminalStatsWriteCommand,
     },
     Migrate {
         /// Compatibility flag; forward started duties require no parent-column DDL.
@@ -119,7 +120,7 @@ enum Command {
         command: memeloop_token_center::request_history::migration::HistoryCommand,
     },
     #[command(
-        about = "Preview an exact USD contract-ceiling failure manifest; --apply only changes statistical projections"
+        about = "Preview an exact USD contract-ceiling failure manifest; --apply only changes statistics"
     )]
     BackfillExactFailedRequestCosts {
         /// Each row binds expected_status_code (499/502/504) and expected_error_code together.
@@ -131,7 +132,7 @@ enum Command {
         #[arg(long)]
         cost_only: bool,
     },
-    /// Audit or correct one bounded batch of historical failed-request cost projections.
+    /// Audit or correct one bounded batch of historical failed-request cost records.
     /// Without --apply this is a read-only dry run; resume from the returned JSON cursor.
     BackfillFailedRequestCosts {
         /// Persist fact corrections and rebuild affected aggregate dimensions.
@@ -183,7 +184,7 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
-enum TerminalProjectionCommand {
+enum TerminalStatsWriteCommand {
     RecoverOne {
         #[arg(long)]
         request_id: uuid::Uuid,
@@ -524,9 +525,9 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             println!("{{\"active\":true}}");
         }
         Command::ArchiveCache { .. } => unreachable!("handled before database configuration"),
-        Command::TerminalProjection {
+        Command::TerminalStatsWrite {
             command:
-                TerminalProjectionCommand::RecoverOne {
+                TerminalStatsWriteCommand::RecoverOne {
                     request_id,
                     tenant_id,
                     key_id,
@@ -538,7 +539,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
         } => {
             let mut maintenance_config = config;
             maintenance_config.run_migrations_on_start = false;
-            if apply && !maintenance_config.terminal_projection_enabled {
+            if apply && !maintenance_config.terminal_stats_write_enabled {
                 return Err("terminal_projection_disabled");
             }
             let state = AppState::initialize_for_maintenance(maintenance_config)
@@ -546,7 +547,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 .map_err(|_| "terminal_recovery_initialization_failed")?;
             let report = state
                 .db
-                .recover_one_terminal_projection(
+                .recover_one_terminal_stats_write(
                     memeloop_token_center::db::TerminalRecoveryIdentity {
                         request_id,
                         tenant_id,
@@ -1027,7 +1028,7 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn exact_projection_backfill_requires_manifest_and_defaults_to_preview() {
+    fn exact_stats_backfill_requires_manifest_and_defaults_to_preview() {
         assert!(
             Cli::try_parse_from([
                 "memeloop-token-center",
@@ -1202,8 +1203,8 @@ mod terminal_recovery_cli_tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Command::TerminalProjection {
-                command: TerminalProjectionCommand::RecoverOne { apply: false, .. }
+            Command::TerminalStatsWrite {
+                command: TerminalStatsWriteCommand::RecoverOne { apply: false, .. }
             }
         ));
     }

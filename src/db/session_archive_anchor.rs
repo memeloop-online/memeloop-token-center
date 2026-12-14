@@ -1,6 +1,6 @@
 //! In-place activation: the old observation remains the authorization boundary.
 use super::*;
-use crate::archive::{SemanticProjectionState, SemanticPublication};
+use crate::archive::{SemanticCoverageState, SemanticPublication};
 
 macro_rules! verified_rows {
     ($prefix:literal, $suffix:literal) => { concat!($prefix, " FROM existing_session_archive_anchors a
@@ -85,7 +85,7 @@ impl Database {
             .semantic_manifest_at_verified_reference(&a.publication)
             .await?;
         if m.semantic_head.as_ref().is_none_or(|h| h.node_hash != leaf)
-            || m.coverage.projection_state != SemanticProjectionState::Complete
+            || m.coverage.coverage_state != SemanticCoverageState::Complete
             || !m.coverage.observed_terminal
             || !m.coverage.gaps.is_empty()
             || !m.coverage.omissions.is_empty()

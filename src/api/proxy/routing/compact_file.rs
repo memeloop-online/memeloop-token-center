@@ -64,7 +64,7 @@ fn recognized_key(capture: Capture, key: &str) -> bool {
     }
 }
 
-impl crate::json_source::Projection for Capture {
+impl crate::json_source::CapturePolicy for Capture {
     fn field(self, key: &str) -> Self {
         match (self, key) {
             (Self::Root, "output") => Self::Output,
@@ -586,7 +586,7 @@ fn response_identity(scanner: &mut Scanner, node: &Node) -> Result<Option<String
 
 /// Project only billing fields; unknown metadata remains in the output spans.
 /// Invalid types remain invalid rather than being turned into absent counters.
-fn usage_projection(scanner: &mut Scanner, node: &Node) -> Result<serde_json::Value> {
+fn usage_section(scanner: &mut Scanner, node: &Node) -> Result<serde_json::Value> {
     use serde_json::{Map, Value};
     Ok(match &node.kind {
         Kind::Null => Value::Null,
@@ -638,7 +638,7 @@ fn usage_projection(scanner: &mut Scanner, node: &Node) -> Result<serde_json::Va
                         | "cache_read_observed"
                         | "cache_usage_complete"
                 ) {
-                    values.insert(key.clone(), usage_projection(scanner, value)?);
+                    values.insert(key.clone(), usage_section(scanner, value)?);
                 }
             }
             Value::Object(values)
@@ -750,7 +750,7 @@ fn prepare_scanner<W: Write + Seek>(
             }
         }
     }
-    let projected = usage_projection(&mut scanner, &root)?;
+    let projected = usage_section(&mut scanner, &root)?;
     let (usage, usage_invalid) =
         match crate::api::proxy::response_metadata::usage_from_value_checked(&projected) {
             Ok(usage) => (usage, false),
@@ -906,7 +906,7 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         std::io::copy(&mut input, &mut file).unwrap();
         let translated = translate(file, tempfile::tempfile().unwrap(), false).unwrap();
-        let mut body = materialize(translated);
+        let mut body = write_translated_file(translated);
         body.rewind().unwrap();
         let actual: Value = serde_json::from_reader(body).unwrap();
         assert_eq!(actual[&long_key], value[&long_key]);
@@ -936,7 +936,9 @@ mod tests {
             let translated = translate(input, tempfile::tempfile().unwrap(), sse).unwrap();
             let boundary = translated.evidence.first_billable_byte_end() as usize;
             let mut bytes = Vec::new();
-            materialize(translated).read_to_end(&mut bytes).unwrap();
+            write_translated_file(translated)
+                .read_to_end(&mut bytes)
+                .unwrap();
             if sse {
                 let prefix = std::str::from_utf8(&bytes[..boundary]).unwrap();
                 assert!(prefix.ends_with("}\n\n"));
@@ -997,7 +999,7 @@ mod tests {
         assert!(scanner.position < (CHUNK * 3) as u64);
     }
 
-    fn materialize(mut translated: TranslatedCompact<File>) -> File {
+    fn write_translated_file(mut translated: TranslatedCompact<File>) -> File {
         let mut output = tempfile::tempfile().unwrap();
         while let Some(piece) = read_piece(&mut translated.pieces).unwrap() {
             match piece {
@@ -1024,7 +1026,8 @@ mod tests {
     fn run(bytes: &[u8], sse: bool) -> Result<Vec<u8>> {
         let mut input = tempfile::tempfile().unwrap();
         input.write_all(bytes).unwrap();
-        let mut output = materialize(translate(input, tempfile::tempfile().unwrap(), sse)?);
+        let mut output =
+            write_translated_file(translate(input, tempfile::tempfile().unwrap(), sse)?);
         let mut bytes = Vec::new();
         output.read_to_end(&mut bytes).unwrap();
         Ok(bytes)
@@ -1207,14 +1210,14 @@ mod tests {
             }
             let expected_bytes = translated.evidence.expected_body_bytes();
             assert_eq!(
-                materialize(translated).metadata().unwrap().len(),
+                write_translated_file(translated).metadata().unwrap().len(),
                 expected_bytes
             );
         }
     }
 
     #[test]
-    fn native_body_over_64_mib_retains_all_checkpoint_events_without_materializing_strings() {
+    fn native_body_over_64_mib_retains_all_checkpoint_events_without_decoding_strings() {
         let mut input = tempfile::tempfile().unwrap();
         input.write_all(br#"{"usage":{"input_tokens":9},"output":[{"id":"first","type":"compaction","encrypted_content":""#).unwrap();
         let block = [b'x'; CHUNK];
@@ -1227,7 +1230,7 @@ mod tests {
         assert!(input.metadata().unwrap().len() > 64 * 1024 * 1024);
         let translated = translate(input, tempfile::tempfile().unwrap(), true).unwrap();
         assert!(translated.file.metadata().unwrap().len() < 66 * 1024 * 1024);
-        let output = materialize(translated);
+        let output = write_translated_file(translated);
         // Inspect each event via the same bounded scanner; never collect a 64 MiB line.
         let mut scanner = Scanner::new(output);
         let mut event_names = Vec::new();

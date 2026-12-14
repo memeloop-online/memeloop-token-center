@@ -367,7 +367,7 @@ async fn header_application_expiry_skips_to_standby_without_breaker_failure() {
 }
 
 #[tokio::test]
-async fn unavailable_snapshot_reasons_preserve_fail_closed_materialization() {
+async fn unavailable_snapshot_reasons_preserve_fail_closed_credential_loading() {
     let fixture = codex_route_fixture("snapshot-reasons").await;
     let key = fixture
         .state
@@ -397,7 +397,7 @@ async fn unavailable_snapshot_reasons_preserve_fail_closed_materialization() {
     let (ready, reason) = fixture
         .state
         .db
-        .materialize_authorized_upstream_candidate_diagnostic(&candidate, pepper)
+        .load_authorized_upstream_candidate_diagnostic(&candidate, pepper)
         .await
         .unwrap();
     assert!(ready.is_some());
@@ -422,7 +422,7 @@ async fn unavailable_snapshot_reasons_preserve_fail_closed_materialization() {
         let (route, reason) = fixture
             .state
             .db
-            .materialize_authorized_upstream_candidate_diagnostic(&stale, pepper)
+            .load_authorized_upstream_candidate_diagnostic(&stale, pepper)
             .await
             .unwrap();
         assert!(route.is_none());
@@ -435,7 +435,7 @@ async fn unavailable_snapshot_reasons_preserve_fail_closed_materialization() {
     let (route, reason) = fixture
         .state
         .db
-        .materialize_authorized_upstream_candidate_diagnostic(&candidate, pepper)
+        .load_authorized_upstream_candidate_diagnostic(&candidate, pepper)
         .await
         .unwrap();
     assert!(route.is_none());
@@ -448,7 +448,7 @@ async fn unavailable_snapshot_reasons_preserve_fail_closed_materialization() {
     let (route, reason) = fixture
         .state
         .db
-        .materialize_authorized_upstream_candidate_diagnostic(&candidate, pepper)
+        .load_authorized_upstream_candidate_diagnostic(&candidate, pepper)
         .await
         .unwrap();
     assert!(route.is_none());

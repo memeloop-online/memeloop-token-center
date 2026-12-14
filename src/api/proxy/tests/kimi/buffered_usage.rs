@@ -135,7 +135,7 @@ async fn native_kimi_buffered_usage_with_route(output_tokens: i64, route: Option
             request_body: ConversationBody::InMemory(request_body),
             hints: crate::conversation::ConversationHints::default(),
             client_name: None,
-            projection_admission: std::sync::Mutex::new(ConversationProjectionAdmission::Deferred),
+            decode_admission: std::sync::Mutex::new(ConversationDecodeAdmission::Deferred),
         }),
         protocol: Protocol::OpenAiChat,
         tenant_id: key.tenant_id,

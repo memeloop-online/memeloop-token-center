@@ -1,4 +1,6 @@
-use crate::{db::Database, error::AppError, http_settings::MAX_SAFE_INTEGER};
+use crate::{
+    config::OperatorOidcTiming, db::Database, error::AppError, http_settings::MAX_SAFE_INTEGER,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -108,9 +110,30 @@ pub(crate) fn decode(bytes: Option<&[u8]>) -> Result<Document, AppError> {
 
 // key, minimum, application default, dedicated projector default.
 const POLICIES: &[(&str, u64, u64, Option<u64>)] = &[
-    ("operator_oidc_session_seconds", 1, 93 * 24 * 60 * 60, None),
-    ("operator_oidc_membership_seconds", 1, 900, None),
-    ("operator_oidc_flow_seconds", 1, 300, None),
+    (
+        RuntimeSettings::RAW_BODY_BACKUP_ENABLED,
+        0,
+        RuntimeSettings::DEFAULT_RAW_BODY_BACKUP_ENABLED as u64,
+        None,
+    ),
+    (
+        "operator_oidc_session_seconds",
+        1,
+        OperatorOidcTiming::SESSION_SECONDS as u64,
+        None,
+    ),
+    (
+        "operator_oidc_membership_seconds",
+        1,
+        OperatorOidcTiming::MEMBERSHIP_SECONDS as u64,
+        None,
+    ),
+    (
+        "operator_oidc_flow_seconds",
+        1,
+        OperatorOidcTiming::FLOW_SECONDS as u64,
+        None,
+    ),
     ("group_routing_preparation_timeout_millis", 0, 250, None),
     ("database_max_connections", 1, 4, None),
     ("database_aux_pool_max_connections", 1, 2, None),
@@ -119,6 +142,17 @@ const POLICIES: &[(&str, u64, u64, Option<u64>)] = &[
 ];
 
 impl RuntimeSettings {
+    pub const RAW_BODY_BACKUP_ENABLED: &'static str = "raw_body_backup_enabled";
+    pub const DEFAULT_RAW_BODY_BACKUP_ENABLED: bool = true;
+
+    fn maximum(key: &str) -> u64 {
+        if key == Self::RAW_BODY_BACKUP_ENABLED {
+            1
+        } else {
+            u64::from(u32::MAX)
+        }
+    }
+
     pub(crate) fn view(&self) -> serde_json::Value {
         self.view_with(|name| std::env::var(name).ok()?.trim().parse().ok())
     }
@@ -136,7 +170,11 @@ impl RuntimeSettings {
             } else {
                 "application_default"
             };
-            let mut item = serde_json::json!({"min":min,"max":u32::MAX,"value":selected.or(helm).unwrap_or(default),"source":source});
+            let inherited = helm.unwrap_or(default);
+            let mut item = serde_json::json!({
+                "min": min, "max": Self::maximum(key), "value": selected.unwrap_or(inherited),
+                "inherited_value": inherited, "source": source
+            });
             if let Some(default) = projector {
                 item["projector_value"] = selected.or(helm).unwrap_or(default).into();
             }
@@ -151,7 +189,7 @@ pub(crate) fn validate(settings: &Overrides) -> Result<(), AppError> {
         let Some(&(_, min, _, _)) = POLICIES.iter().find(|p| p.0 == key) else {
             return Err(AppError::BadRequest("unknown runtime setting".into()));
         };
-        if !(min..=u64::from(u32::MAX)).contains(value) {
+        if !(min..=RuntimeSettings::maximum(key)).contains(value) {
             return Err(AppError::BadRequest(format!("invalid value for {key}")));
         }
     }
@@ -161,6 +199,49 @@ pub(crate) fn validate(settings: &Overrides) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oidc_inheritance_preview_matches_login_configuration() {
+        let settings = RuntimeSettings::default();
+        let defaults = OperatorOidcTiming::load(|_, default| Ok(default)).unwrap();
+        let view = settings.view_with(|_| None);
+        for (key, seconds) in [
+            ("operator_oidc_session_seconds", defaults.session),
+            ("operator_oidc_membership_seconds", defaults.membership),
+            ("operator_oidc_flow_seconds", defaults.flow),
+        ] {
+            let item = &view["effective"][key];
+            assert_eq!(item["source"], "application_default");
+            assert_eq!(item["value"], seconds);
+            assert_eq!(item["inherited_value"], seconds);
+        }
+    }
+
+    #[test]
+    fn raw_backup_switch_preserves_zero_and_previews_clear_to_helm_or_default() {
+        let key = RuntimeSettings::RAW_BODY_BACKUP_ENABLED;
+        let settings = RuntimeSettings::default();
+        let helm = |name: &str| (name == "MTC_RAW_BODY_BACKUP_ENABLED").then_some(0);
+        let view = settings.view_with(|_| None);
+        assert_eq!(view["effective"][key]["value"], 1);
+        assert_eq!(view["effective"][key]["source"], "application_default");
+        settings.publish(Document {
+            revision: 1,
+            settings: [(key.into(), 1)].into(),
+        });
+        let view = settings.view_with(helm);
+        assert_eq!(view["effective"][key]["max"], 1);
+        assert_eq!(view["effective"][key]["source"], "operator");
+        assert_eq!(view["effective"][key]["value"], 1);
+        assert_eq!(view["effective"][key]["inherited_value"], 0);
+        settings.publish(Document {
+            revision: 2,
+            settings: Overrides::new(),
+        });
+        let view = settings.view_with(helm);
+        assert_eq!(view["effective"][key]["source"], "helm");
+        assert_eq!(view["effective"][key]["value"], 0);
+    }
 
     #[test]
     fn clear_reverts_to_deployment_then_role_defaults_and_old_refresh_cannot_roll_back() {

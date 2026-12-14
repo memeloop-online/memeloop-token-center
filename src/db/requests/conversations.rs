@@ -1,4 +1,4 @@
-// Explicit ancestry stays stable as asynchronous projection fills atoms.
+// Explicit ancestry stays stable as asynchronous archive write fills atoms.
 fn compaction_or_branch_relation(
     explicit_compaction: bool,
     explicit_branch: bool,
@@ -20,10 +20,10 @@ use std::fmt::Write as _;
 
 use super::super::*;
 
-mod identity_projection;
+mod archive_retry;
+mod identity_update;
 mod independent_body;
 pub(crate) mod prefix_storage;
-mod projection_retry;
 mod retention;
 mod semantic_payload;
 
@@ -33,9 +33,9 @@ mod semantic_order_tests;
 #[cfg(test)]
 mod archive_readiness_tests;
 
-use projection_retry::ConversationContentError;
+use archive_retry::ConversationContentError;
 
-/// The reviewed current row and source bytes for one pending session projection.
+/// The reviewed current row and source bytes for one pending session archive write.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExactSecondaryBodyClaim {
@@ -87,7 +87,7 @@ struct ExactRebuildClaim<'a> {
 
 // Candidate selection reads at most 50 observations. Persisting the complete
 // atom list for a near-limit request would otherwise let one ordinary request
-// make the next request materialize hundreds of MiB of JSON. The full Merkle
+// make the next request decode hundreds of MiB of JSON. The full Merkle
 // leaf remains in `leaf_node_hash`, so retries and true prefix continuations do
 // not lose precision when the diagnostic fingerprint is capped.
 const MAX_CONVERSATION_FINGERPRINT_ATOMS: usize = 1_024;
@@ -144,17 +144,17 @@ pub(crate) struct ConversationObservationInput<'a> {
     pub(crate) attach_request_record: bool,
     /// Content-addressed atoms and prefixes were committed before this
     /// transaction, so the session lock never nests shared unique-row waits.
-    pub(crate) content_materialized: bool,
+    pub(crate) content_stored: bool,
 }
 
-/// A lease-owned terminal observation awaiting semantic materialization.
+/// A lease-owned terminal observation awaiting semantic content storage.
 ///
 /// The payload intentionally remains private to the database layer: workers
 /// only need the stable request identity to project it, which prevents an
 /// untrusted caller from altering a persisted observation between claim and
-/// projection.
+/// archive write.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConversationProjectionTask {
+pub struct ConversationArchiveTask {
     pub request_id: Uuid,
     pub observed_at: i64,
 }
@@ -168,7 +168,7 @@ pub(crate) struct SessionBodyLocators {
     pub(crate) source_recorded: bool,
 }
 
-pub(crate) struct ConversationProjectionEnqueueInput<'a> {
+pub(crate) struct ConversationArchiveEnqueueInput<'a> {
     pub(crate) request_id: Uuid,
     pub(crate) key: &'a AuthenticatedKey,
     pub(crate) hints: &'a ConversationHints,
@@ -185,7 +185,7 @@ struct ConversationSemanticSnapshot {
     payload_digest: Option<String>,
 }
 
-struct ExactSecondaryProjection<'a> {
+struct ExactSecondaryWrite<'a> {
     claim: &'a ExactSecondaryBodyClaim,
     stored_prefix: prefix_storage::PrefixPaths,
     objects: &'a [crate::archive::CasArchiveObject; 2],
@@ -198,12 +198,12 @@ fn empty_semantic_snapshot(item: &ConversationSemanticSnapshot) -> bool {
     item.leaf.is_none() && item.atom_hashes.is_empty() && item.payload_digest.is_none()
 }
 
-// 已投影行保留 7 天便于排查，超期即回收。每行携带请求/语义快照（可达数 MB），
+// 已归档行保留 7 天便于排查，超期即回收。每行携带请求/语义快照（可达数 MB），
 // 没有回收路径时该表会无限增长并把存储 IO 打满。
-const CONVERSATION_PROJECTION_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
-const CONVERSATION_PROJECTION_LEASE_MILLIS: i64 = 5 * 60 * 1_000;
+const CONVERSATION_ARCHIVE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+const CONVERSATION_ARCHIVE_LEASE_MILLIS: i64 = 5 * 60 * 1_000;
 
-pub(super) enum ProjectionOutcome {
+pub(super) enum ArchiveWriteOutcome {
     Projected,
     Deferred(&'static str),
     CursorBusy,
@@ -216,11 +216,11 @@ const SESSION_BODY_RETRY_DELAY_SQL: &str = "CASE WHEN attempts <= 1 THEN 5000 WH
 /// 网关结算只把请求身份放进队列。
 /// 不在这里解析原始请求 JSON 或原始返回 JSON。
 /// 会话正文由 worker 读取 locator 后存入对象归档。
-pub(crate) async fn enqueue_conversation_projection_in_transaction(
+pub(crate) async fn enqueue_conversation_archive_in_transaction(
     transaction: &mut Transaction<'_, Any>,
-    input: ConversationProjectionEnqueueInput<'_>,
+    input: ConversationArchiveEnqueueInput<'_>,
 ) -> Result<(), AppError> {
-    let ConversationProjectionEnqueueInput {
+    let ConversationArchiveEnqueueInput {
         request_id,
         key,
         hints,
@@ -237,11 +237,11 @@ pub(crate) async fn enqueue_conversation_projection_in_transaction(
             payload_digest: None,
         };
         Some(serde_json::to_string(&snapshot).map_err(|_| {
-            AppError::internal("conversations_enqueue_conversation_projection_in_transaction_1")
+            AppError::internal("conversations_enqueue_conversation_archive_in_transaction_1")
         })?)
     };
     let hints_json = serde_json::to_string(hints).map_err(|_| {
-        AppError::internal("conversations_enqueue_conversation_projection_in_transaction_2")
+        AppError::internal("conversations_enqueue_conversation_archive_in_transaction_2")
     })?;
     let key_snapshot = serde_json::json!({
         "account_id": key.account_id,
@@ -350,7 +350,7 @@ pub(crate) async fn enqueue_conversation_projection_in_transaction(
             tracing::warn!(
                 %request_id,
                 fields = %mismatched.join(","),
-                "conversation projection enqueue disagrees with the stored row"
+                "conversation archive enqueue disagrees with the stored row"
             );
             return Err(AppError::Conflict(
                 "会话正文归档的入队记录和已有记录不一致".into(),
@@ -360,7 +360,7 @@ pub(crate) async fn enqueue_conversation_projection_in_transaction(
             // Expected when concurrent owners settle their own terminals.
             tracing::debug!(
                 %request_id,
-                "conversation projection replay carries a different observation time"
+                "conversation archive replay carries a different observation time"
             );
         }
         if completed {
@@ -493,7 +493,7 @@ fn projection_lane_budgets(limit: i64, turn: usize) -> Vec<(usize, i64)> {
 impl Database {
     /// Retain conversation evidence without acknowledging financial settlement.
     /// The operational receipt supplies a stable timestamp for exact replay.
-    pub(crate) async fn enqueue_operational_conversation_projection(
+    pub(crate) async fn enqueue_operational_conversation_archive(
         &self,
         claim: &PendingProxySettlementClaim,
         receipt_id: Uuid,
@@ -530,9 +530,9 @@ impl Database {
         // Runtime publication can race this background attempt. Absence is
         // retryable; it is not a conflicting financial receipt.
         let observed_at = observed_at.ok_or(AppError::NotFound)?;
-        enqueue_conversation_projection_in_transaction(
+        enqueue_conversation_archive_in_transaction(
             &mut transaction,
-            ConversationProjectionEnqueueInput {
+            ConversationArchiveEnqueueInput {
                 request_id: claim.request_id,
                 key: conversation.key,
                 hints: conversation.hints,
@@ -633,7 +633,7 @@ impl Database {
             WHERE request_id=$3",
         )
         .bind(owner.to_string())
-        .bind(now.saturating_add(CONVERSATION_PROJECTION_LEASE_MILLIS))
+        .bind(now.saturating_add(CONVERSATION_ARCHIVE_LEASE_MILLIS))
         .bind(request)
         .execute(&mut *tx)
         .await?;
@@ -664,10 +664,10 @@ impl Database {
         &self,
         tx: &mut Transaction<'_, Any>,
         owner: Uuid,
-        projection: &ExactSecondaryProjection<'_>,
+        archive_write: &ExactSecondaryWrite<'_>,
     ) -> Result<bool, AppError> {
         use sha2::{Digest, Sha256};
-        let exact = projection.claim;
+        let exact = archive_write.claim;
         let id = exact.request_id.to_string();
         let tenant = exact.tenant_id.to_string();
         let key = exact.key_id.to_string();
@@ -696,7 +696,7 @@ impl Database {
         }
         // The reaper may only claim this predecessor once the normal
         // history/coverage readback has confirmed the persisted hold.
-        for proof in projection.staging {
+        for proof in archive_write.staging {
             if !Self::hold_verified_legacy_staging(tx, exact.request_id, proof).await? {
                 return Ok(false);
             }
@@ -706,7 +706,7 @@ impl Database {
             AND request_object=$7 AND response_object=$8
             AND completed_at IS NOT NULL AND status_code BETWEEN 200 AND 299 AND error_code IS NULL
             AND EXISTS (SELECT 1 FROM request_record_locators WHERE id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6)")
-            .bind(&projection.objects[0].object_locator).bind(&projection.objects[1].object_locator)
+            .bind(&archive_write.objects[0].object_locator).bind(&archive_write.objects[1].object_locator)
             .bind(&id).bind(&tenant).bind(&key).bind(exact.created_at)
             .bind(&exact.request.object_locator).bind(&exact.response.object_locator)
             .execute(&mut **tx).await?.rows_affected() != 1 {
@@ -717,7 +717,7 @@ impl Database {
             semantic_snapshot_json=$1,semantic_payload_snapshot_json=NULL WHERE request_id=$2
             AND terminal_lease_owner=$3 AND projected_at IS NULL",
         )
-        .bind(projection.encoded)
+        .bind(archive_write.encoded)
         .bind(&id)
         .bind(&owner)
         .execute(&mut **tx)
@@ -844,7 +844,7 @@ impl Database {
                    AND r.request_object = $8 AND r.response_object = $9)",
         )
         .bind(lease_owner.to_string())
-        .bind(now.saturating_add(CONVERSATION_PROJECTION_LEASE_MILLIS))
+        .bind(now.saturating_add(CONVERSATION_ARCHIVE_LEASE_MILLIS))
         .bind(request_id.to_string())
         .bind(tenant_id.to_string())
         .bind(key_id.to_string())
@@ -969,16 +969,16 @@ impl Database {
         Ok(updated)
     }
 
-    /// 回收已经投影完成且超过保留期的会话投影 outbox 行。
+    /// 回收已归档且超过保留期的会话 outbox 行。
     ///
     /// `conversation_projection_outbox` 的每一行都携带请求与语义快照，单行可达数 MB。
-    /// 缺少回收路径时该表会无限增长（实测累积到数十 GB、数十万行），并让投影、
+    /// 缺少回收路径时该表会无限增长（实测累积到数十 GB、数十万行），并让归档、
     /// 归档和结算的普遍查询退化成全表扫描，最终把磁盘 IO 打满。
     ///
-    /// 只删除 `projected_at` 已落地且早于保留期的行；未投影任务一律保留。
+    /// 只删除 `projected_at` 已落地且早于保留期的行；未归档任务一律保留。
     /// 用 `request_id` 子查询 + `LIMIT` 分批，避免一次性大事务放大 WAL 与 IO。
     pub async fn delete_projected_conversation_outbox(&self, limit: i64) -> Result<u64, AppError> {
-        let cutoff = unix_millis().saturating_sub(CONVERSATION_PROJECTION_RETENTION_MS);
+        let cutoff = unix_millis().saturating_sub(CONVERSATION_ARCHIVE_RETENTION_MS);
         self.delete_durably_retired_conversation_outbox(limit, cutoff)
             .await
     }
@@ -986,23 +986,23 @@ impl Database {
     /// Claims a bounded batch of terminal conversation observations for one
     /// projector. A crashed worker's lease expires and another worker can
     /// safely retry the same durable payload.
-    pub async fn claim_conversation_projection_tasks(
+    pub async fn claim_conversation_archive_tasks(
         &self,
         lease_owner: Uuid,
         limit: i64,
-    ) -> Result<Vec<ConversationProjectionTask>, AppError> {
-        self.claim_conversation_projection_tasks_from_turn(lease_owner, limit, 0)
+    ) -> Result<Vec<ConversationArchiveTask>, AppError> {
+        self.claim_conversation_archive_tasks_from_turn(lease_owner, limit, 0)
             .await
     }
 
-    pub(crate) async fn claim_conversation_projection_tasks_from_turn(
+    pub(crate) async fn claim_conversation_archive_tasks_from_turn(
         &self,
         lease_owner: Uuid,
         limit: i64,
         turn: usize,
-    ) -> Result<Vec<ConversationProjectionTask>, AppError> {
+    ) -> Result<Vec<ConversationArchiveTask>, AppError> {
         let now = unix_millis();
-        let expires_at = now.saturating_add(CONVERSATION_PROJECTION_LEASE_MILLIS);
+        let expires_at = now.saturating_add(CONVERSATION_ARCHIVE_LEASE_MILLIS);
         let mut transaction = self.begin_write_transaction().await?;
         let lock = match self.backend {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
@@ -1064,7 +1064,7 @@ impl Database {
         transaction.commit().await?;
         rows.into_iter()
             .map(|row| {
-                Ok(ConversationProjectionTask {
+                Ok(ConversationArchiveTask {
                     request_id: parse_uuid(row.try_get("request_id")?)?,
                     observed_at: row.try_get("observed_at")?,
                 })
@@ -1169,7 +1169,7 @@ impl Database {
             .await
     }
 
-    async fn defer_busy_projection(
+    async fn defer_busy_session_body_archive(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
@@ -1202,7 +1202,7 @@ impl Database {
     }
 
     /// Long object streams retain their claim while an independent worker
-    /// continues to own the unfinished relational projection.
+    /// continues to own the unfinished relational archive write.
     pub(crate) async fn renew_session_body_archive(
         &self,
         lease_owner: Uuid,
@@ -1212,7 +1212,7 @@ impl Database {
         let updated = sqlx::query(
             "UPDATE conversation_projection_outbox SET terminal_lease_expires_at = CASE WHEN terminal_lease_owner IS NOT NULL THEN $1 ELSE terminal_lease_expires_at END, lease_expires_at = CASE WHEN terminal_lease_owner IS NULL THEN $1 ELSE lease_expires_at END WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3 AND COALESCE(terminal_lease_expires_at, lease_expires_at) > $4",
         )
-        .bind(now.saturating_add(CONVERSATION_PROJECTION_LEASE_MILLIS))
+        .bind(now.saturating_add(CONVERSATION_ARCHIVE_LEASE_MILLIS))
         .bind(request_id.to_string())
         .bind(lease_owner.to_string())
         .bind(now)
@@ -1221,7 +1221,7 @@ impl Database {
         Ok(updated.rows_affected() == 1)
     }
 
-    /// 先持久化对象，再把正文引用及媒体 locator 写入投影元数据。
+    /// 先持久化对象，再把正文引用及媒体 locator 写入归档元数据。
     pub async fn prepare_session_body_archive(
         &self,
         lease_owner: Uuid,
@@ -1304,7 +1304,7 @@ impl Database {
         let tenant_id: String = row.try_get("tenant_id")?;
         let observed_at: i64 = row.try_get("observed_at")?;
         let snapshot = archived_session_snapshot(&atoms, nodes);
-        Self::materialize_archived_session_body_in_transaction(
+        Self::store_archived_session_body_in_transaction(
             transaction,
             &tenant_id,
             observed_at,
@@ -1330,7 +1330,7 @@ impl Database {
         Ok(true)
     }
 
-    async fn materialize_archived_session_body_in_transaction(
+    async fn store_archived_session_body_in_transaction(
         transaction: &mut Transaction<'_, Any>,
         tenant_id: &str,
         observed_at: i64,
@@ -1339,7 +1339,7 @@ impl Database {
         media: &[crate::conversation::SessionMediaLocator],
         stored_prefix: Option<&mut prefix_storage::PrefixPaths>,
     ) -> Result<(), AppError> {
-        materialize_conversation_content_with_statement_error(
+        store_conversation_content_with_statement_error(
             transaction,
             tenant_id,
             atoms,
@@ -1377,7 +1377,7 @@ impl Database {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn project_exact_secondary_session_body(
+    pub(crate) async fn store_exact_secondary_session_body(
         &self,
         owner: Uuid,
         exact: &ExactSecondaryBodyClaim,
@@ -1419,7 +1419,7 @@ impl Database {
             return Ok(false);
         };
         let mut stored_prefix = prefix_storage::PrefixPaths::default();
-        Self::materialize_archived_session_body_in_transaction(
+        Self::store_archived_session_body_in_transaction(
             &mut tx,
             &exact.tenant_id.to_string(),
             observed_at,
@@ -1431,10 +1431,10 @@ impl Database {
         .await?;
         tx.commit().await?;
         let encoded = encoded.to_string();
-        self.project_claimed_conversation_projection(
+        self.archive_claimed_conversation(
             owner,
             exact.request_id,
-            Some(ExactSecondaryProjection {
+            Some(ExactSecondaryWrite {
                 claim: exact,
                 stored_prefix,
                 objects,
@@ -1524,25 +1524,25 @@ impl Database {
         Ok(crate::conversation::training_dialogue(&turns))
     }
 
-    /// Materializes one task claimed by `lease_owner`. The observation writes,
+    /// Processes one task claimed by `lease_owner`. The observation writes,
     /// request membership update, usage reclassification, and `projected_at`
     /// acknowledgement commit atomically, making a retry exactly-once.
-    pub async fn project_claimed_conversation_projection_task(
+    pub async fn archive_claimed_conversation_task(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<bool, AppError> {
-        self.project_claimed_conversation_projection(lease_owner, request_id, None)
+        self.archive_claimed_conversation(lease_owner, request_id, None)
             .await
     }
 
-    async fn project_claimed_conversation_projection(
+    async fn archive_claimed_conversation(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
-        mut exact: Option<ExactSecondaryProjection<'_>>,
+        mut exact: Option<ExactSecondaryWrite<'_>>,
     ) -> Result<bool, AppError> {
-        // Materialize immutable, tenant-scoped content in its own transaction
+        // Store immutable, tenant-scoped content in its own transaction
         // before taking the explicit-session lock below. A stale lease is
         // rechecked in the final transaction; its durable outbox row makes a
         // committed content-only prefix retryable rather than user-visible.
@@ -1568,9 +1568,7 @@ impl Database {
                     .try_get::<Option<String>, _>("semantic_snapshot_json")?
                     .map(|encoded| {
                         serde_json::from_str(&encoded).map_err(|_| {
-                            AppError::internal(
-                                "conversations_project_claimed_conversation_projection_task_1",
-                            )
+                            AppError::internal("conversations_archive_claimed_conversation_task_1")
                         })
                     })
                     .transpose()?
@@ -1584,7 +1582,7 @@ impl Database {
                     .as_deref()
                     == Some("terminal-v118");
                 if !pinned {
-                    self.release_conversation_projection_lease(request_id, lease_owner)
+                    self.release_conversation_archive_lease(request_id, lease_owner)
                         .await?;
                     return Ok(false);
                 }
@@ -1596,10 +1594,10 @@ impl Database {
                 .await?;
                 if terminal_open.is_some_and(|projected_at| projected_at.is_none()) {
                     if let Err(error) = self
-                        .release_conversation_projection_lease(request_id, lease_owner)
+                        .release_conversation_archive_lease(request_id, lease_owner)
                         .await
                     {
-                        tracing::warn!(%request_id, %error, "conversation projection lease release failed");
+                        tracing::warn!(%request_id, %error, "conversation archive lease release failed");
                     }
                     return Ok(false);
                 }
@@ -1623,15 +1621,13 @@ impl Database {
                     .unwrap_or_default()
                 };
                 if body.is_empty() {
-                    self.release_conversation_projection_lease(request_id, lease_owner)
+                    self.release_conversation_archive_lease(request_id, lease_owner)
                         .await?;
                     return Ok(false);
                 }
                 let (leaf, atom_hashes) = conversation_prefix_from_request_json(body.as_bytes())
                     .map_err(|_| {
-                        AppError::internal(
-                            "conversations_project_claimed_conversation_projection_task_2",
-                        )
+                        AppError::internal("conversations_archive_claimed_conversation_task_2")
                     })?;
                 let rebuilt = ConversationSemanticSnapshot {
                     leaf,
@@ -1639,11 +1635,11 @@ impl Database {
                     payload_digest: None,
                 };
                 if empty_semantic_snapshot(&rebuilt) {
-                    self.release_conversation_projection_lease(request_id, lease_owner)
+                    self.release_conversation_archive_lease(request_id, lease_owner)
                         .await?;
                     return Ok(false);
                 }
-                self.materialize_streamed_conversation_content(
+                self.store_streamed_conversation_content(
                     request_id,
                     lease_owner,
                     &prepare.try_get::<String, _>("tenant_id")?,
@@ -1693,7 +1689,7 @@ impl Database {
                 };
                 // Drop the raw session before the observation transaction. The
                 // streamed insert below already released each message.
-                self.materialize_streamed_conversation_content(
+                self.store_streamed_conversation_content(
                     request_id,
                     lease_owner,
                     &prepare_tenant_id,
@@ -1719,7 +1715,7 @@ impl Database {
                     .last()
                     .map(|node| node.node_hash.clone())
             };
-            // No request/session/projection gate is held while this potentially
+            // No request/session/archive write gate is held while this potentially
             // large immutable graph is received from PostgreSQL.
             let mut read = self.pool.begin().await?;
             let candidates = fetch_conversation_candidates(
@@ -1766,7 +1762,7 @@ impl Database {
         // Exact replay has already streamed both objects. Keep the prepared
         // content across contention, releasing the connection between tries.
         let deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_millis(CONVERSATION_PROJECTION_LEASE_MILLIS as u64);
+            + std::time::Duration::from_millis(CONVERSATION_ARCHIVE_LEASE_MILLIS as u64);
         let mut retries = 0_u64;
         let (transaction, result) = loop {
             let mut transaction = self.begin_write_transaction().await?;
@@ -1783,9 +1779,9 @@ impl Database {
                     Err(error) => break (transaction, Err(error)),
                 }
             }
-            let result: Result<ProjectionOutcome, ConversationContentError> = async {
-        if !independent && !super::super::projection_lock::try_lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await? {
-            return Err(ConversationContentError::ProjectionBusy);
+            let result: Result<ArchiveWriteOutcome, ConversationContentError> = async {
+        if !independent && !super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(&mut transaction).await? {
+            return Err(ConversationContentError::StatsWriterBusy);
         }
         let now = unix_millis();
         let terminal = sqlx::query(
@@ -1800,18 +1796,18 @@ impl Database {
                 .is_none()
         {
             // Release ownership after rollback so the next worker can retry
-            // as soon as the terminal projection commits.
-            return Ok(ProjectionOutcome::Deferred("terminal_pending"));
+            // as soon as the terminal statistics write commits.
+            return Ok(ArchiveWriteOutcome::Deferred("terminal_pending"));
         }
         if let Some(terminal) = terminal.as_ref()
-            && super::terminal_projection::statistics_pruned_in_transaction(
+            && super::terminal_stats_write::statistics_pruned_in_transaction(
                 &mut transaction,
                 terminal.try_get("created_at")?,
             )
             .await?
         {
             if exact.is_some() {
-                return Ok(ProjectionOutcome::Deferred("statistics_pruned"));
+                return Ok(ArchiveWriteOutcome::Deferred("statistics_pruned"));
             }
             rewrite_reopened_session_body_if_present(&mut transaction, request_id, &prepared_paths).await?;
             let skipped = sqlx::query("UPDATE conversation_projection_outbox SET projected_at = $1, statistics_outcome = CASE WHEN statistics_outcome = 'session_body' THEN 'session_body' ELSE 'pruned' END, lease_owner = NULL, lease_expires_at = NULL, terminal_lease_owner = NULL, terminal_lease_expires_at = NULL WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3 AND COALESCE(terminal_lease_expires_at, lease_expires_at) > $1")
@@ -1823,9 +1819,9 @@ impl Database {
                     .await?;
             }
             return Ok(if skipped.rows_affected() == 1 {
-                ProjectionOutcome::Projected
+                ArchiveWriteOutcome::Projected
             } else {
-                ProjectionOutcome::Deferred("lease_changed")
+                ArchiveWriteOutcome::Deferred("lease_changed")
             });
         }
         if let Some(exact) = &exact
@@ -1833,7 +1829,7 @@ impl Database {
                 &mut transaction, lease_owner, exact,
             ).await?
         {
-            return Ok(ProjectionOutcome::Deferred("exact_binding_changed"));
+            return Ok(ArchiveWriteOutcome::Deferred("exact_binding_changed"));
         }
         let select = match self.backend {
             DatabaseBackend::PostgreSql => {
@@ -1850,13 +1846,13 @@ impl Database {
             .fetch_optional(&mut *transaction)
             .await?;
         let Some(task) = task else {
-            return Ok(ProjectionOutcome::Deferred("lease_changed"));
+            return Ok(ArchiveWriteOutcome::Deferred("lease_changed"));
         };
 
         let tenant_id = parse_uuid(task.try_get("tenant_id")?)?;
         let key_id = parse_uuid(task.try_get("key_id")?)?;
         let principal_id = parse_uuid(task.try_get("principal_id")?)?;
-        let projection_key = if let Some(snapshot) =
+        let archive_key = if let Some(snapshot) =
             task.try_get::<Option<String>, _>("key_snapshot_json")?
         {
             let snapshot: serde_json::Value =
@@ -1924,12 +1920,12 @@ impl Database {
         }
         if snapshot != prepared_snapshot {
             return Err(AppError::Conflict(
-                "conversation semantic snapshot changed during projection".into(),
+                "conversation semantic snapshot changed during archive write".into(),
             ).into());
         }
         if let Some(verified) = prepared_payload.as_ref() {
             semantic_payload::verify_in_transaction(
-                &mut transaction, self.backend, request_id, &projection_key, verified,
+                &mut transaction, self.backend, request_id, &archive_key, verified,
             ).await?;
         }
         let snapshot = rebuilt_snapshot.clone().or(snapshot);
@@ -1963,7 +1959,7 @@ impl Database {
             self.record_conversation_observation_with_prepared_paths_in_transaction(
                 &mut transaction,
                 ConversationObservationInput {
-                    key: &projection_key,
+                    key: &archive_key,
                     request_id,
                     request_json: &request_json,
                     hints: &hints,
@@ -1971,7 +1967,7 @@ impl Database {
                     upstream_response_id: upstream_response_id.as_deref(),
                     observed_at,
                     attach_request_record: true,
-                    content_materialized: true,
+                    content_stored: true,
                 },
                 snapshot.as_ref(),
                 Some(&prepared_paths),
@@ -2011,7 +2007,7 @@ impl Database {
         .await?;
         if acknowledged.rows_affected() != 1 {
             return Err(AppError::Conflict(
-                "conversation projection lease ownership changed".into(),
+                "conversation archive lease ownership changed".into(),
             ).into());
         }
         sqlx::query("DELETE FROM conversation_semantic_payloads WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3")
@@ -2038,8 +2034,8 @@ impl Database {
         .await?)
         }.await;
             let contention = match &result {
-                Err(ConversationContentError::ProjectionBusy) => "projection_busy",
-                Ok(ProjectionOutcome::CursorBusy) => "event_cursor_busy",
+                Err(ConversationContentError::StatsWriterBusy) => "stats_writer_busy",
+                Ok(ArchiveWriteOutcome::CursorBusy) => "event_cursor_busy",
                 _ => break (transaction, result),
             };
             if exact.is_none() || tokio::time::Instant::now() >= deadline {
@@ -2049,12 +2045,12 @@ impl Database {
             // Rebind and revalidate the lease and source on every fresh attempt.
             transaction.rollback().await?;
             retries += 1;
-            tracing::info!(%request_id, stage = "semantic_projection_retry", contention, retries,
-                "retrying prepared exact conversation projection");
-            tokio::time::sleep(crate::worker::PROJECTION_INTERVAL).await;
+            tracing::info!(%request_id, stage = "semantic_archive_retry", contention, retries,
+                "retrying prepared exact conversation archive");
+            tokio::time::sleep(crate::worker::WRITE_INTERVAL).await;
         };
         match result {
-            Ok(ProjectionOutcome::Projected) => {
+            Ok(ArchiveWriteOutcome::Projected) => {
                 transaction.commit().await?;
                 Ok(true)
             }
@@ -2062,19 +2058,19 @@ impl Database {
                 transaction.rollback().await?;
                 if exact.is_some() {
                     let reason = match outcome {
-                        ProjectionOutcome::Deferred(reason) => reason,
-                        ProjectionOutcome::CursorBusy => "event_cursor_busy",
-                        ProjectionOutcome::Projected => unreachable!(),
+                        ArchiveWriteOutcome::Deferred(reason) => reason,
+                        ArchiveWriteOutcome::CursorBusy => "event_cursor_busy",
+                        ArchiveWriteOutcome::Projected => unreachable!(),
                     };
-                    tracing::warn!(%request_id, stage = "semantic_projection_deferred", reason, retries,
-                        "exact conversation projection rolled back");
+                    tracing::warn!(%request_id, stage = "semantic_archive_deferred", reason, retries,
+                        "exact conversation archive rolled back");
                 }
                 if exact.is_none()
                     && let Err(error) = self
-                        .release_conversation_projection_lease(request_id, lease_owner)
+                        .release_conversation_archive_lease(request_id, lease_owner)
                         .await
                 {
-                    tracing::warn!(%request_id, %error, "conversation projection lease release failed");
+                    tracing::warn!(%request_id, %error, "conversation archive lease release failed");
                 }
                 Ok(false)
             }
@@ -2083,24 +2079,25 @@ impl Database {
                 let rollback_confirmed = transaction.rollback().await.is_ok();
                 let failure_kind = match &error {
                     ConversationContentError::CandidatesChanged => "candidates_changed",
-                    ConversationContentError::ProjectionBusy => "projection_busy",
+                    ConversationContentError::StatsWriterBusy => "stats_writer_busy",
                     ConversationContentError::Database(_) => "database",
                     ConversationContentError::Application(_) => "application",
                 };
                 tracing::debug!(
-                    %request_id, %lease_owner, stage = "semantic_projection_rollback",
+                    %request_id, %lease_owner, stage = "semantic_archive_rollback",
                     failure_kind, rollback_confirmed,
                     sqlstate = retryable_sqlstate.unwrap_or("unclassified"),
-                    "conversation projection stage"
+                    "conversation archive stage"
                 );
                 tracing::warn!(
                     %request_id,
                     rollback_confirmed,
                     sqlstate = retryable_sqlstate.unwrap_or("unclassified"),
-                    "conversation projection transaction failed"
+                    "conversation archive transaction failed"
                 );
-                if exact.is_none() && rollback_confirmed && error.is_projection_busy() {
-                    self.defer_busy_projection(lease_owner, request_id).await?;
+                if exact.is_none() && rollback_confirmed && error.is_stats_writer_busy() {
+                    self.defer_busy_session_body_archive(lease_owner, request_id)
+                        .await?;
                 } else if exact.is_none()
                     && rollback_confirmed
                     && error.retry_after_confirmed_rollback()
@@ -2132,8 +2129,8 @@ impl Database {
         let observed_at = unix_millis();
         let mut transaction = self.begin_write_transaction().await?;
         // Identity publication can replace session aggregates. Fence before any source lock.
-        lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await?;
-        materialize_conversation_content_in_transaction(
+        lock_request_stats_rebuild_in_transaction(&mut transaction).await?;
+        store_conversation_content_in_transaction(
             &mut transaction,
             &key.tenant_id.to_string(),
             &archived_atoms,
@@ -2153,7 +2150,7 @@ impl Database {
                     upstream_response_id: None,
                     observed_at,
                     attach_request_record: true,
-                    content_materialized: true,
+                    content_stored: true,
                 },
             )
             .await?;
@@ -2208,12 +2205,12 @@ impl Database {
             upstream_response_id,
             observed_at,
             attach_request_record,
-            content_materialized,
+            content_stored,
         } = input;
-        // The owning transaction takes the exclusive projection gate before source locks:
+        // The owning transaction takes the exclusive archive write gate before source locks:
         // identity publication can reclassify or merge sessions and replace their aggregates.
         // Re-entering shared mode here never upgrades a writer that already holds source locks.
-        lock_request_stats_projection_writer_in_transaction(transaction).await?;
+        lock_request_stats_writer_in_transaction(transaction).await?;
         let atoms = extract_atoms(request_json);
         let nodes = build_prefix(&atoms);
         let atom_hashes = snapshot
@@ -2259,7 +2256,7 @@ impl Database {
             None
         };
         let request_fact_exists = if let Some(request_created_at) = request_created_at {
-            lock_request_records_projection_source_in_transaction(transaction).await?;
+            lock_request_records_stats_source_in_transaction(transaction).await?;
             if matches!(self.backend, DatabaseBackend::PostgreSql) {
                 let source = sqlx::query(
                     "SELECT id FROM request_records WHERE id = $1 AND created_at = $2 FOR UPDATE",
@@ -2302,9 +2299,9 @@ impl Database {
         }
 
         let tenant_id = key.tenant_id.to_string();
-        if !content_materialized {
+        if !content_stored {
             let archived_atoms = self.archive_atom_bodies(key.tenant_id, &atoms).await?;
-            materialize_conversation_content_in_transaction(
+            store_conversation_content_in_transaction(
                 transaction,
                 &tenant_id,
                 &archived_atoms,
@@ -2356,7 +2353,7 @@ impl Database {
         };
         {
             // A reference must never publish before its complete content-addressed
-            // path exists, including when an importer claims content_materialized.
+            // path exists, including when an importer claims content_stored.
             let full = graph.hashes(leaf.as_deref(), None)?;
             if full
                 .iter()
@@ -2739,7 +2736,7 @@ impl Database {
     ) -> Result<(), AppError> {
         let mut transaction = self.begin_write_transaction().await?;
         // Resolving response references may merge and replace session aggregates.
-        lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await?;
+        lock_request_stats_rebuild_in_transaction(&mut transaction).await?;
         attach_conversation_upstream_response_in_transaction(
             &mut transaction,
             self.backend,
@@ -3039,7 +3036,7 @@ async fn fetch_structured_conversation_candidate(
             return Ok(causal);
         }
 
-        // Archive projection can commit a later source-time observation first.
+        // Archive archive write can commit a later source-time observation first.
         let future = sqlx::query(
             "SELECT o.id, o.cluster_id, o.atom_hashes_json, o.leaf_node_hash, o.explicit_session_id, o.turn_id, o.parent_turn_id, o.compaction, o.upstream_response_id, o.branch_id, o.client_name, o.created_at FROM conversation_observations o JOIN conversation_clusters c ON c.id = o.cluster_id WHERE c.tenant_id = $1 AND c.principal_id = $2 AND o.key_id = $3 AND o.explicit_session_id = $4 AND o.created_at > $5 AND o.request_id <> $6 ORDER BY o.created_at DESC LIMIT 1",
         )
@@ -3084,11 +3081,11 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     key_id: Uuid,
     started_marker: bool,
     deferred_events: (bool, bool),
-) -> Result<ProjectionOutcome, AppError> {
-    // Take the cursor timestamp only after semantic materialization and the
+) -> Result<ArchiveWriteOutcome, AppError> {
+    // Take the cursor timestamp only after semantic content storage and the
     // outbox acknowledgement have succeeded. Reusing the projector's lease
     // timestamp would let a live cursor advance past this still-uncommitted
-    // event while the more expensive projection writes are running.
+    // event while the more expensive archive write writes are running.
     let request_id = request_id.to_string();
     let tenant_id = tenant_id.to_string();
     let key_id = key_id.to_string();
@@ -3138,16 +3135,16 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     };
     if deferred_events.0 {
         if !super::lifecycle::try_request_event_cursor(transaction).await? {
-            return Ok(ProjectionOutcome::CursorBusy);
+            return Ok(ArchiveWriteOutcome::CursorBusy);
         }
-        if !super::terminal_projection::terminal_events_are_delivered_in_transaction(
+        if !super::terminal_stats_write::terminal_events_are_delivered_in_transaction(
             transaction,
             &request_id,
             deferred_events.1,
         )
         .await?
         {
-            return Ok(ProjectionOutcome::Deferred("terminal_events_pending"));
+            return Ok(ArchiveWriteOutcome::Deferred("terminal_events_pending"));
         }
     }
     let (_, inserted) = crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
@@ -3164,7 +3161,7 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         ));
     }
 
-    Ok(ProjectionOutcome::Projected)
+    Ok(ArchiveWriteOutcome::Projected)
 }
 
 async fn lock_conversation_references_in_transaction(
@@ -3274,7 +3271,7 @@ async fn merge_conversation_clusters_in_transaction(
         return Ok(target_cluster_id);
     }
 
-    let source_projection = sqlx::query(
+    let source_fields = sqlx::query(
         "SELECT explicit_session_id, updated_at, request_count, candidate_edge_count FROM conversation_key_clusters WHERE key_id = $1 AND cluster_id = $2",
     )
     .bind(key_id)
@@ -3282,11 +3279,11 @@ async fn merge_conversation_clusters_in_transaction(
     .fetch_one(&mut **transaction)
     .await?;
     let source_explicit_session_id: Option<String> =
-        source_projection.try_get("explicit_session_id")?;
-    let source_updated_at: i64 = source_projection.try_get("updated_at")?;
-    let source_request_count: i64 = source_projection.try_get("request_count")?;
-    let source_candidate_edge_count: i64 = source_projection.try_get("candidate_edge_count")?;
-    let target_projection = sqlx::query(
+        source_fields.try_get("explicit_session_id")?;
+    let source_updated_at: i64 = source_fields.try_get("updated_at")?;
+    let source_request_count: i64 = source_fields.try_get("request_count")?;
+    let source_candidate_edge_count: i64 = source_fields.try_get("candidate_edge_count")?;
+    let target_fields = sqlx::query(
         "UPDATE conversation_key_clusters SET explicit_session_id = COALESCE(explicit_session_id, $1), updated_at = CASE WHEN updated_at < $2 THEN $2 ELSE updated_at END, request_count = request_count + $3, candidate_edge_count = candidate_edge_count + $4 WHERE key_id = $5 AND cluster_id = $6",
     )
     .bind(source_explicit_session_id.as_deref())
@@ -3297,7 +3294,7 @@ async fn merge_conversation_clusters_in_transaction(
     .bind(&target_cluster_id)
     .execute(&mut **transaction)
     .await?;
-    if target_projection.rows_affected() != 1 {
+    if target_fields.rows_affected() != 1 {
         return Err(AppError::internal(
             "conversations_merge_conversation_clusters_in_transaction_1",
         ));
@@ -3367,7 +3364,7 @@ async fn merge_conversation_clusters_in_transaction(
         .execute(&mut **transaction)
         .await?;
     }
-    merge_request_session_projection_in_transaction(
+    merge_request_session_rollup_in_transaction(
         transaction,
         tenant_id,
         key_id,
@@ -3535,8 +3532,8 @@ pub(crate) async fn attach_conversation_upstream_response_in_transaction(
     upstream_response_id: &str,
 ) -> Result<(), AppError> {
     // The owning transaction already holds the exclusive statistics gate before source locks.
-    // This helper can reconcile and replace session projections; it must never upgrade shared mode.
-    lock_request_stats_projection_writer_in_transaction(transaction).await?;
+    // This helper can reconcile and replace session archives; it must never upgrade shared mode.
+    lock_request_stats_writer_in_transaction(transaction).await?;
     let upstream_response_id = validated_response_id(upstream_response_id)?;
     let parent = sqlx::query(
         "SELECT o.id, o.key_id, c.tenant_id, c.principal_id FROM conversation_observations o JOIN conversation_clusters c ON c.id = o.cluster_id WHERE o.request_id = $1",
@@ -3614,7 +3611,7 @@ pub(crate) fn conversation_request_views(
             );
             let completed_at = row.try_get("completed_at")?;
             let protocol: String = row.try_get("protocol")?;
-            let (mut usage, billing, currency) = super::request_detail_accounting_projection(
+            let (mut usage, billing, currency) = super::request_detail_accounting_fields(
                 billable,
                 completed_at,
                 [
@@ -3893,7 +3890,7 @@ impl Database {
     /// value, then cloning every message into atoms, exceeds that while the raw
     /// body is still live. Atoms and prefix nodes written here match
     /// `extract_atoms` and `build_prefix`.
-    async fn materialize_streamed_conversation_content(
+    async fn store_streamed_conversation_content(
         &self,
         request_id: Uuid,
         lease_owner: Uuid,
@@ -3904,7 +3901,7 @@ impl Database {
     ) -> Result<(), AppError> {
         let (leaf, fingerprint) = conversation_prefix_from_request_json(request_json.as_bytes())
             .map_err(|_| {
-                AppError::internal("conversations_materialize_streamed_conversation_content_1")
+                AppError::internal("conversations_store_streamed_conversation_content_1")
             })?;
         if let Some(snapshot) = snapshot
             && (snapshot.leaf != leaf || snapshot.atom_hashes != fingerprint)
@@ -4086,7 +4083,7 @@ async fn flush_conversation_batches(
     Ok(())
 }
 
-pub(crate) async fn materialize_conversation_content_in_transaction<
+pub(crate) async fn store_conversation_content_in_transaction<
     Atom: std::borrow::Borrow<SemanticAtom>,
 >(
     transaction: &mut Transaction<'_, Any>,
@@ -4095,7 +4092,7 @@ pub(crate) async fn materialize_conversation_content_in_transaction<
     nodes: &[PrefixNode],
     observed_at: i64,
 ) -> Result<(), AppError> {
-    materialize_conversation_content_with_statement_error(
+    store_conversation_content_with_statement_error(
         transaction,
         tenant_id,
         atoms,
@@ -4107,7 +4104,7 @@ pub(crate) async fn materialize_conversation_content_in_transaction<
     .map_err(Into::into)
 }
 
-async fn materialize_conversation_content_with_statement_error<
+async fn store_conversation_content_with_statement_error<
     Atom: std::borrow::Borrow<SemanticAtom>,
 >(
     transaction: &mut Transaction<'_, Any>,
@@ -4138,9 +4135,7 @@ async fn materialize_conversation_content_with_statement_error<
             let encoded_length = crate::gateway_body::memory::json_encoded_length(&atom.content)?;
             let mut encoded = Vec::with_capacity(encoded_length);
             serde_json::to_writer(&mut encoded, &atom.content).map_err(|_| {
-                AppError::internal(
-                    "conversations_materialize_conversation_content_with_statement_er",
-                )
+                AppError::internal("conversations_store_conversation_content_with_statement_er")
             })?;
             let encoded =
                 String::from_utf8(encoded).expect("serialized conversation JSON is UTF-8");
@@ -4311,7 +4306,7 @@ mod tests {
         let tenant = Uuid::now_v7().to_string();
         let (leaf, fingerprint) = conversation_prefix_from_request_json(text.as_bytes()).unwrap();
         let mismatch = db
-            .materialize_streamed_conversation_content(
+            .store_streamed_conversation_content(
                 Uuid::now_v7(),
                 Uuid::now_v7(),
                 &tenant,
@@ -4332,7 +4327,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(untouched, 0);
-        db.materialize_streamed_conversation_content(
+        db.store_streamed_conversation_content(
             Uuid::now_v7(),
             Uuid::now_v7(),
             &tenant,
@@ -4399,7 +4394,7 @@ mod tests {
         );
         let owned_tenant = Uuid::now_v7().to_string();
         let mut transaction = db.begin_write_transaction().await.unwrap();
-        materialize_conversation_content_in_transaction(
+        store_conversation_content_in_transaction(
             &mut transaction,
             &owned_tenant,
             extract_atoms(&body),
@@ -4444,7 +4439,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_branch_is_stable_across_empty_and_materialized_atoms() {
+    fn explicit_branch_is_stable_across_empty_and_stored_atoms() {
         let previous_atoms = ["one", "two", "three", "four"];
         for current_atoms in [vec![], vec!["summary"], previous_atoms.to_vec()] {
             let inferred = current_atoms.len() * 2 < previous_atoms.len();

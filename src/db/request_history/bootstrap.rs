@@ -102,7 +102,7 @@ impl Database {
         }
         Self::history_require_unprepared(&mut transaction).await?;
         let previous_definitions =
-            self.history_capture_definitions_with_projection_guards(false, false)?;
+            self.history_capture_definitions_with_change_guards(false, false)?;
         for definition in self.history_capture_definitions()? {
             if definition.matches(&mut transaction).await? {
                 continue;
@@ -170,7 +170,7 @@ impl Database {
             .ok_or(HistoryError::Mismatch)?;
         if !next.matches(&mut tx).await? {
             let old = self
-                .history_capture_definitions_with_upstream_projection(false)?
+                .history_capture_definitions_with_upstream_changes(false)?
                 .into_iter()
                 .find(|d| d.name == next.name)
                 .ok_or(HistoryError::Mismatch)?;
@@ -208,7 +208,7 @@ impl Database {
         )
         .fetch_one(&mut *tx)
         .await?;
-        let previous = self.history_capture_definitions_with_projection_guards(true, false)?;
+        let previous = self.history_capture_definitions_with_change_guards(true, false)?;
         let current = self.history_capture_definitions()?;
         for table in [
             "terminal_projection_outbox",
@@ -628,9 +628,9 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "upstream_projection_tests.rs"]
-mod upstream_projection_tests;
+#[path = "upstream_change_tests.rs"]
+mod upstream_change_tests;
 
 #[cfg(test)]
-#[path = "terminal_projection_guard_tests.rs"]
-mod terminal_projection_guard_tests;
+#[path = "terminal_stats_write_guard_tests.rs"]
+mod terminal_stats_write_guard_tests;

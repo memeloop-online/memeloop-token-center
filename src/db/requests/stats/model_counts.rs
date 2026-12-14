@@ -328,7 +328,7 @@ mod tests {
                 {}
             }
             // Backfill only enqueues mutable heads. Run the ordinary bounded
-            // capture/materialize/append/exact-ACK path before the baseline;
+            // capture/store/append/exact-ACK path before the baseline;
             // source rows then have the immutable or acknowledged authority
             // required by the baseline reader.
             crate::request_history::migration::drain(database, client, 64)

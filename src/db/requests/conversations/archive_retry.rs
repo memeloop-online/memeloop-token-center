@@ -1,0 +1,155 @@
+use super::*;
+
+#[derive(Debug)]
+pub(crate) enum ConversationContentError {
+    Application(Box<AppError>),
+    Database(sqlx::Error),
+    CandidatesChanged,
+    StatsWriterBusy,
+}
+
+impl ConversationContentError {
+    pub(super) fn retry_after_confirmed_rollback(&self) -> bool {
+        matches!(self, Self::CandidatesChanged | Self::StatsWriterBusy)
+            || self.retryable_sqlstate().is_some()
+    }
+
+    pub(super) fn is_stats_writer_busy(&self) -> bool {
+        matches!(self, Self::StatsWriterBusy)
+    }
+
+    pub(super) fn retryable_sqlstate(&self) -> Option<&'static str> {
+        let Self::Database(sqlx::Error::Database(error)) = self else {
+            return None;
+        };
+        match error.code().as_deref() {
+            Some("55P03") => Some("55P03"),
+            Some("57014") => Some("57014"),
+            Some("40001") => Some("40001"),
+            Some("40P01") => Some("40P01"),
+            _ => None,
+        }
+    }
+}
+
+impl From<AppError> for ConversationContentError {
+    fn from(error: AppError) -> Self {
+        Self::Application(Box::new(error))
+    }
+}
+
+impl From<sqlx::Error> for ConversationContentError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<ConversationContentError> for AppError {
+    fn from(error: ConversationContentError) -> Self {
+        match error {
+            ConversationContentError::Application(error) => *error,
+            ConversationContentError::Database(error) => error.into(),
+            ConversationContentError::StatsWriterBusy => {
+                AppError::Conflict("conversation archive writer busy".into())
+            }
+            ConversationContentError::CandidatesChanged => AppError::Conflict(
+                "conversation candidates changed during prefix preparation".into(),
+            ),
+        }
+    }
+}
+
+impl Database {
+    pub(super) async fn release_conversation_archive_lease(
+        &self,
+        request_id: Uuid,
+        lease_owner: Uuid,
+    ) -> Result<(), AppError> {
+        // Keep the primary sentinel: older workers must not claim a deferred
+        // body through the legacy queue. Only release the current worker's lease.
+        sqlx::query(
+            "UPDATE conversation_projection_outbox SET lease_owner = CASE WHEN lease_owner = 'terminal-v118' THEN lease_owner ELSE NULL END, lease_expires_at = CASE WHEN lease_owner = 'terminal-v118' THEN lease_expires_at ELSE NULL END, terminal_lease_owner = NULL, terminal_lease_expires_at = NULL WHERE request_id = $1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $2",
+        )
+        .bind(request_id.to_string())
+        .bind(lease_owner.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn try_schedule_rolled_back_conversation_retry(
+        &self,
+        request_id: Uuid,
+        lease_owner: Uuid,
+        cause: &ConversationContentError,
+    ) {
+        if let Err(error) = self
+            .schedule_rolled_back_conversation_retry_for_cause(request_id, lease_owner, Some(cause))
+            .await
+        {
+            tracing::warn!(
+                %request_id,
+                error_category = error.diagnostic_category(),
+                "conversation rollback retry scheduling failed"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn schedule_rolled_back_conversation_retry(
+        &self,
+        request_id: Uuid,
+        lease_owner: Uuid,
+    ) -> Result<bool, AppError> {
+        self.schedule_rolled_back_conversation_retry_for_cause(request_id, lease_owner, None)
+            .await
+    }
+
+    pub(super) async fn schedule_rolled_back_conversation_retry_for_cause(
+        &self,
+        request_id: Uuid,
+        lease_owner: Uuid,
+        cause: Option<&ConversationContentError>,
+    ) -> Result<bool, AppError> {
+        let now = unix_millis();
+        let updated = sqlx::query(
+            "UPDATE conversation_projection_outbox SET terminal_lease_expires_at = $1 + CASE CASE WHEN $4 THEN 1 ELSE attempts END WHEN 1 THEN 1000 WHEN 2 THEN 2000 WHEN 3 THEN 4000 WHEN 4 THEN 8000 WHEN 5 THEN 16000 WHEN 6 THEN 32000 ELSE 60000 END WHERE request_id = $2 AND projected_at IS NULL AND terminal_lease_owner = $3 AND terminal_lease_expires_at > $1 AND lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)",
+        )
+        .bind(now)
+        .bind(request_id.to_string())
+        .bind(lease_owner.to_string())
+        // Claim attempts include waiting for raw captures. Candidate churn only
+        // invalidates the prepared graph, so reuse the existing first retry tier.
+        .bind(matches!(cause, Some(ConversationContentError::CandidatesChanged)))
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_tenant_candidate_churn_is_a_typed_rollback_retry() {
+        assert!(ConversationContentError::CandidatesChanged.retry_after_confirmed_rollback());
+    }
+
+    #[test]
+    fn transport_and_application_errors_do_not_authorize_statement_retry() {
+        for error in [
+            ConversationContentError::Database(sqlx::Error::Io(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset,
+            ))),
+            ConversationContentError::Database(sqlx::Error::PoolTimedOut),
+            ConversationContentError::from(AppError::internal(
+                "archive_retry_transport_and_application_errors_do_not_authori",
+            )),
+            ConversationContentError::from(AppError::Conflict("invalid snapshot".into())),
+        ] {
+            assert_eq!(error.retryable_sqlstate(), None);
+            assert!(!error.retry_after_confirmed_rollback());
+        }
+    }
+}

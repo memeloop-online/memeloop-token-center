@@ -425,7 +425,7 @@ impl Database {
                 return Ok(Vec::new());
             };
             return serde_json::from_value(snapshot.read_model["transport_diagnostics"].clone())
-                .map_err(|_| AppError::internal("history_transport_projection_missing"));
+                .map_err(|_| AppError::internal("history_transport_fields_missing"));
         }
         self.source_request_upstream_transport_diagnostics(request_id)
             .await

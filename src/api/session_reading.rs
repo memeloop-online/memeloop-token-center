@@ -752,7 +752,7 @@ mod tests {
                     upstream_response_id: None,
                     observed_at: crate::db::unix_millis(),
                     attach_request_record: false,
-                    content_materialized: false,
+                    content_stored: false,
                 },
             )
             .await

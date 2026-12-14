@@ -42,7 +42,7 @@ pub struct ResolveImageGenerationQuarantine<'a> {
     pub evidence_digest: &'a str,
 }
 
-const PROJECTION: &str = "SELECT q.id, q.tenant_id, q.key_id, q.reservation_id, q.created_at, q.model, q.completed_at, q.submission_started_at, q.submission_uncertain_at, q.error_code, t.external_id AS tenant_external_id, r.account_id, r.key_id AS reservation_key_id, r.enforcement_mode, r.reserved_micros, r.reserved_tokens, r.rate_window_start, r.status AS reservation_status, a.currency, receipt.result_json AS resolution_json FROM request_records q JOIN tenants t ON t.id = q.tenant_id JOIN usage_reservations r ON r.id = q.reservation_id AND r.key_id = q.key_id JOIN credit_accounts a ON a.id = r.account_id AND a.tenant_id = q.tenant_id LEFT JOIN image_generation_quarantine_resolutions receipt ON receipt.request_id = q.id AND receipt.tenant_id = q.tenant_id";
+const QUARANTINE_SELECT: &str = "SELECT q.id, q.tenant_id, q.key_id, q.reservation_id, q.created_at, q.model, q.completed_at, q.submission_started_at, q.submission_uncertain_at, q.error_code, t.external_id AS tenant_external_id, r.account_id, r.key_id AS reservation_key_id, r.enforcement_mode, r.reserved_micros, r.reserved_tokens, r.rate_window_start, r.status AS reservation_status, a.currency, receipt.result_json AS resolution_json FROM request_records q JOIN tenants t ON t.id = q.tenant_id JOIN usage_reservations r ON r.id = q.reservation_id AND r.key_id = q.key_id JOIN credit_accounts a ON a.id = r.account_id AND a.tenant_id = q.tenant_id LEFT JOIN image_generation_quarantine_resolutions receipt ON receipt.request_id = q.id AND receipt.tenant_id = q.tenant_id";
 
 impl Database {
     pub async fn list_image_generation_quarantine(
@@ -57,7 +57,7 @@ impl Database {
             ));
         }
         let sql = format!(
-            "{PROJECTION} WHERE t.external_id = $1 AND q.completed_at IS NULL AND q.submission_started_at IS NOT NULL AND q.submission_uncertain_at IS NOT NULL AND q.id > $2 ORDER BY q.id LIMIT $3"
+            "{QUARANTINE_SELECT} WHERE t.external_id = $1 AND q.completed_at IS NULL AND q.submission_started_at IS NOT NULL AND q.submission_uncertain_at IS NOT NULL AND q.id > $2 ORDER BY q.id LIMIT $3"
         );
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(tenant)
@@ -76,7 +76,7 @@ impl Database {
         request_id: Uuid,
     ) -> Result<ImageGenerationQuarantineView, AppError> {
         let sql = format!(
-            "{PROJECTION} WHERE t.external_id = $1 AND q.id = $2 AND q.submission_started_at IS NOT NULL AND q.submission_uncertain_at IS NOT NULL"
+            "{QUARANTINE_SELECT} WHERE t.external_id = $1 AND q.id = $2 AND q.submission_started_at IS NOT NULL AND q.submission_uncertain_at IS NOT NULL"
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(tenant)
@@ -108,7 +108,7 @@ impl Database {
         .to_hex()
         .to_string();
         let mut tx = self.begin_write_transaction().await?;
-        lock_request_stats_projection_writer_in_transaction(&mut tx).await?;
+        lock_request_stats_writer_in_transaction(&mut tx).await?;
         // Tenant lifecycle writers lock this row before touching scoped actor
         // credentials. Preserve that order and retain the lock through replay
         // or settlement, not merely through an earlier API authorization read.
@@ -151,7 +151,7 @@ impl Database {
         if locked.rows_affected() != 1 {
             return Err(AppError::NotFound);
         }
-        let sql = format!("{PROJECTION} WHERE q.id = $1 AND t.external_id = $2");
+        let sql = format!("{QUARANTINE_SELECT} WHERE q.id = $1 AND t.external_id = $2");
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(input.request_id.to_string())
             .bind(input.tenant_external_id)

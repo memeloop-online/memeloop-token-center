@@ -1378,7 +1378,7 @@ pub(crate) fn public_error_sentences(code: &str) -> Option<(&'static str, &'stat
         ),
         "plugin_ui_projection_is_invalid" => (
             "请求失败。失败阶段 plugin_ui_projection_is_invalid",
-            "plugin UI projection is invalid",
+            "plugin UI write is invalid",
         ),
         "antigravity_request_failed" => (
             "请求失败。失败阶段 antigravity_request_failed",

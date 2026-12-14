@@ -64,13 +64,13 @@ pub(super) async fn subtract_costs(
             tracing::error!(
                 stage = "aggregate_cost_delta",
                 dimension_category = TABLES[table_index],
-                "cost-only projection aggregate update failed"
+                "cost-only stats write aggregate update failed"
             );
             AppError::from(error)
         })?;
         if updated.rows_affected() != 1 {
             return Err(AppError::Conflict(format!(
-                "cost-only projection stage=aggregate_cost_delta dimension={}: missing aggregate or insufficient cost",
+                "cost-only stats write stage=aggregate_cost_delta dimension={}: missing aggregate or insufficient cost",
                 TABLES[table_index]
             )));
         }

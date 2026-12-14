@@ -1886,7 +1886,7 @@ async fn publish_captured_response(
         // worker retries relational binding from that root; a metadata outage
         // must not relabel this complete original as a failed capture.
         tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(),
-            "raw response root awaits relational projection");
+            "raw response root awaits relational archive");
     }
     Ok(WriterOutcome::Sealed)
 }

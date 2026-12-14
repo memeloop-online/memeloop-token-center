@@ -92,9 +92,12 @@ impl ArchiveStore {
         &self,
         after: Option<&str>,
     ) -> Result<Vec<String>, AppError> {
-        let identity = self.quota_reset_backend_identity();
-        let store = self.quota_reset_store(&identity)?;
-        let prefix = object_store::path::Path::from(format!("{PREFIX}{identity}/"));
+        // Only a configured object backend can contain a reset inbox.
+        let Some(backend) = &self.bound_objects else {
+            return Ok(Vec::new());
+        };
+        let store = &backend.store;
+        let prefix = object_store::path::Path::from(format!("{PREFIX}{}/", backend.identity));
         let offset = after.map(object_store::path::Path::from);
         let mut objects = match offset.as_ref() {
             Some(offset) => store.list_with_offset(Some(&prefix), offset),

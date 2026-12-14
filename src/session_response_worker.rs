@@ -110,12 +110,12 @@ impl Read for ArchiveReader {
             return Ok(0);
         }
         if self.cancelled.try_recv() != Err(tokio::sync::oneshot::error::TryRecvError::Empty) {
-            return Err(io::Error::other("session response projection cancelled"));
+            return Err(io::Error::other("session response extraction cancelled"));
         }
         while self.pending.is_empty() {
             let next = self.runtime.block_on(async {
                 tokio::select! {
-                    _ = &mut self.cancelled => Err(io::Error::other("session response projection cancelled")),
+                    _ = &mut self.cancelled => Err(io::Error::other("session response extraction cancelled")),
                     next = self.stream.next() => Ok(next),
                 }
             })?;
@@ -162,7 +162,7 @@ mod stream_reader_contracts {
     }
 
     #[tokio::test]
-    async fn cancelling_projection_releases_the_waiting_object_reader() {
+    async fn cancelling_extraction_releases_the_waiting_object_reader() {
         let (dropped, receiver) = tokio::sync::oneshot::channel();
         let source = stream::unfold(Some(dropped), |owner| async move {
             let _owner = owner;
@@ -171,12 +171,12 @@ mod stream_reader_contracts {
             >()
             .await
         });
-        let mut projection = Box::pin(extract_stream(Box::pin(source)));
+        let mut extraction = Box::pin(extract_stream(Box::pin(source)));
         assert!(matches!(
-            futures_util::poll!(&mut projection),
+            futures_util::poll!(&mut extraction),
             std::task::Poll::Pending
         ));
-        drop(projection);
+        drop(extraction);
         assert!(receiver.await.is_err());
     }
 }

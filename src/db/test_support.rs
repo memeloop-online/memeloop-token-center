@@ -2,7 +2,7 @@ use super::Database;
 
 /// A second runtime over an already migrated fixture must verify its own track.
 /// Do not share the migrating runtime's in-memory capability receipt.
-pub(crate) async fn connect_verified_projection_worker(
+pub(crate) async fn connect_verified_archive_worker(
     database_url: &str,
     maximum_connections: u32,
 ) -> Database {
@@ -13,7 +13,7 @@ pub(crate) async fn connect_verified_projection_worker(
         .verify_startup_capabilities(super::capability::CapabilityRole::Worker)
         .await
         .unwrap()
-        .expect("projection worker fixture requires an existing migrated PostgreSQL schema");
+        .expect("fields worker fixture requires an existing migrated PostgreSQL schema");
     database
 }
 
@@ -57,10 +57,9 @@ impl PostgresTestDatabase {
 }
 
 #[tokio::test]
-async fn postgres_fixture_databases_isolate_projection_advisory_locks() {
-    use super::projection_lock::{
-        lock_request_stats_projection_rebuild_in_transaction,
-        lock_request_stats_projection_writer_in_transaction,
+async fn postgres_fixture_databases_isolate_stats_advisory_locks() {
+    use super::stats_lock::{
+        lock_request_stats_rebuild_in_transaction, lock_request_stats_writer_in_transaction,
     };
 
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
@@ -71,7 +70,7 @@ async fn postgres_fixture_databases_isolate_projection_advisory_locks() {
     let first = Database::connect(first_fixture.url()).await.unwrap();
     let second = Database::connect(second_fixture.url()).await.unwrap();
     let mut rebuild = first.begin_write_transaction().await.unwrap();
-    lock_request_stats_projection_rebuild_in_transaction(&mut rebuild)
+    lock_request_stats_rebuild_in_transaction(&mut rebuild)
         .await
         .unwrap();
     let mut same_database = first.begin_write_transaction().await.unwrap();
@@ -89,7 +88,7 @@ async fn postgres_fixture_databases_isolate_projection_advisory_locks() {
     let mut writer = second.begin_write_transaction().await.unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        lock_request_stats_projection_writer_in_transaction(&mut writer),
+        lock_request_stats_writer_in_transaction(&mut writer),
     )
     .await
     .expect("another fixture's rebuild must not block this fixture's writer")

@@ -179,7 +179,8 @@ pub(super) async fn authenticate_gateway_before_body(
     let diagnostic_context = proxy_diagnostics::CONTEXT.try_with(|context| *context).ok();
     let authentication = diagnostic_context
         .map(|context| proxy_diagnostics::Phase::new(context, "gateway_authentication"));
-    let key = authenticate_downstream(request.headers(), &state).await?;
+    // Release the database future before allocating the upload reader.
+    let key = Box::pin(authenticate_downstream(request.headers(), &state)).await?;
     if let Some(phase) = authentication {
         phase.finish("completed", None, None);
     }
@@ -190,12 +191,16 @@ pub(super) async fn authenticate_gateway_before_body(
             "messages" | "count_tokens" => "anthropic",
             _ => "openai",
         });
-    let operation = Box::pin(async {
-        match admit_authenticated_gateway_body(&state, request, next, diagnostic_context).await {
-            Ok(response) => response,
-            Err(error) => error.into_response(),
-        }
-    });
+    let operation = Box::pin(crate::REQUEST_BODY_BACKUP.scope(
+        state.body_backup_enabled(),
+        async {
+            match admit_authenticated_gateway_body(&state, request, next, diagnostic_context).await
+            {
+                Ok(response) => response,
+                Err(error) => error.into_response(),
+            }
+        },
+    ));
     Ok(match protocol {
         Some(protocol) => super::early_request::observe(&state, &key, protocol, operation).await,
         None => operation.await,
@@ -242,7 +247,9 @@ async fn admit_authenticated_gateway_body(
             .map(|context| proxy_diagnostics::Phase::new(context, "gateway_request_body"));
         let _body_read_activity =
             crate::gateway_body::GatewayBodyReadActivity::start(state.gateway_body_reads.clone());
-        request = match crate::gateway_body::admit_gateway_request_body_with_memory(
+        // The capture state includes scanners, hashers and spill handling.
+        // Drop that workspace at EOF rather than carrying it through next.run().
+        let upload = crate::gateway_body::admit_gateway_request_body_with_memory(
             request,
             state.gateway_body_read_permits.clone(),
             state.responses_body_read_permits.clone(),
@@ -250,9 +257,8 @@ async fn admit_authenticated_gateway_body(
             state.config.audio_body_max_bytes as usize,
             Some(&state.proxy_memory_budget),
             &state.responses_request_spool,
-        )
-        .await
-        {
+        );
+        request = match Box::pin(upload).await {
             Ok(request) => request,
             Err(error) => {
                 let response = gateway_body_admission_rejection(state, &request_id, error);

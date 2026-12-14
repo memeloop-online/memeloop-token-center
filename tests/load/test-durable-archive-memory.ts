@@ -79,8 +79,8 @@ test("unknown requires owned semantics exactly once while retaining its receipt,
     principal_id: "principal", request_cluster_id: "cluster",
     observation_id: "observation", observation_request_id: "request", observation_key_id: "key",
     observation_cluster_id: "cluster", cluster_tenant_id: "tenant", cluster_principal_id: "principal",
-    projection_tenant_id: "tenant", projection_key_id: "key", projection_principal_id: "principal",
-    projection_completed: 1235, projection_observed_at: 1234, stats_projected_at: 1236, stats_outcome: "applied", projection_outcome: "session_body",
+    archive_tenant_id: "tenant", archive_key_id: "key", archive_principal_id: "principal",
+    archive_completed: 1235, archive_observed_at: 1234, stats_projected_at: 1236, stats_outcome: "applied", archive_outcome: "session_body",
     operational_status: 502, operational_error: "upstream_invalid_response",
     operational_stage: "buffered_response_ready", operational_completed: 1234,
     operational_receipt_id: "receipt", operational_response_object: responseObject,
@@ -106,20 +106,20 @@ test("unknown requires owned semantics exactly once while retaining its receipt,
     }
   }
   assert.throws(() => assertUnknownSemanticEvidence({ ...row, projected_event_ids: "event-a,event-c" }, semantics), /replay must preserve event IDs/u);
-  for (const field of ["stats_outcome", "projection_outcome"]) {
-    assert.throws(() => assertUnknownSemanticEvidence({ ...row, [field]: null }), /separate statistics and semantic projection receipts/u);
+  for (const field of ["stats_outcome", "archive_outcome"]) {
+    assert.throws(() => assertUnknownSemanticEvidence({ ...row, [field]: null }), /separate statistics and semantic archive receipts/u);
   }
-  assert.throws(() => assertUnknownSemanticEvidence({ ...row, stats_projected_at: null }), /projection must commit/u);
+  assert.throws(() => assertUnknownSemanticEvidence({ ...row, stats_projected_at: null }), /archive must commit/u);
   for (const field of [
     "observation_request_id", "observation_key_id", "cluster_tenant_id", "cluster_principal_id",
-    "observation_cluster_id", "projection_tenant_id", "projection_key_id", "projection_principal_id",
+    "observation_cluster_id", "archive_tenant_id", "archive_key_id", "archive_principal_id",
   ]) {
     assert.throws(() => assertUnknownSemanticEvidence({ ...row, [field]: "other-owner" }), /exact ownership/u);
   }
-  assert.throws(() => assertUnknownSemanticEvidence({ ...row, projection_completed: null }), /projection must commit/u);
-  assert.throws(() => assertUnknownSemanticEvidence({ ...row, projection_observed_at: 999 }, semantics), /operational receipt timestamp/u);
-  assert.throws(() => assertUnknownSemanticEvidence({ ...row, projection_completed: 1236 }, semantics), /replay must preserve timestamp/u);
-  assert.throws(() => assertUnknownSemanticEvidence({ ...row, operational_completed: 1235, projection_observed_at: 1235 }, semantics), /replay must preserve timestamp/u);
+  assert.throws(() => assertUnknownSemanticEvidence({ ...row, archive_completed: null }), /archive must commit/u);
+  assert.throws(() => assertUnknownSemanticEvidence({ ...row, archive_observed_at: 999 }, semantics), /operational receipt timestamp/u);
+  assert.throws(() => assertUnknownSemanticEvidence({ ...row, archive_completed: 1236 }, semantics), /replay must preserve timestamp/u);
+  assert.throws(() => assertUnknownSemanticEvidence({ ...row, operational_completed: 1235, archive_observed_at: 1235 }, semantics), /replay must preserve timestamp/u);
   for (const field of ["observation_id", "operational_receipt_id"]) {
     assert.throws(() => assertUnknownSemanticEvidence({ ...row, [field]: "" }), /semantic evidence missing/u);
     assert.throws(() => assertUnknownSemanticEvidence({ ...row, [field]: "replacement" }, semantics), /replay must preserve identity/u);

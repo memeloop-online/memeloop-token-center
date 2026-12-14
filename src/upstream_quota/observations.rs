@@ -421,14 +421,14 @@ async fn refresh_batch(state: &AppState, tick_at: i64) -> Result<(), AppError> {
                             )
                             .await
                     };
-                    let projection = project(&account, &snapshot, crate::db::unix_millis());
-                    if projection.is_none() {
+                    let quota_window = project(&account, &snapshot, crate::db::unix_millis());
+                    if quota_window.is_none() {
                         tracing::warn!(operation = "quota_observation_refresh", upstream_account_id = %account.id,
                             snapshot_status = snapshot.status, freshness = snapshot.freshness,
-                            error_code = snapshot.error_code.unwrap_or("projection_unavailable"),
+                            error_code = snapshot.error_code.unwrap_or("quota_window_unavailable"),
                             "quota observation refresh produced unavailable evidence");
                     }
-                    projection
+                    quota_window
                 })
                 .await;
             let observation = match observation {
@@ -590,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn projection_preserves_unknowns_and_rejects_stale_failed_or_reset_windows() {
+    fn quota_window_preserves_unknowns_and_rejects_stale_failed_or_reset_windows() {
         let account: crate::provider::UpstreamAccountView = serde_json::from_value(json!({
             "id":Uuid::from_u128(1),"tenant_id":Uuid::from_u128(2),"name":"fixture","driver":"kimi-oauth",
             "auth_kind":"oauth","connection_method":"native_oauth","credential_generation":2,"status":"active",
@@ -767,7 +767,7 @@ mod tests {
         for tick_at in (0..=120_000).step_by(10_000) {
             assert!(
                 tick_at == 0 || valid_until > tick_at,
-                "projection expired before a scheduling tick"
+                "quota_window expired before a scheduling tick"
             );
             if tick_at < next_due {
                 continue;
@@ -783,7 +783,7 @@ mod tests {
             if !cached {
                 assert!(
                     tick_at == 0 || valid_until > finished_at,
-                    "projection expired while its successor was read"
+                    "quota_window expired while its successor was read"
                 );
                 supplier_ticks.push(tick_at);
                 snapshot.status = "ready";

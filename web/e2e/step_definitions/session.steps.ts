@@ -337,7 +337,7 @@ When('连续新请求进入活跃状态并分别完成为成功和错误', async
   } finally {
     recordSessionRefresh(observation, 'release');
     const released = await releaseSessionFixture();
-    if (activeSessionConfirmed) assert.equal(released, 4, 'the four gated live session requests must be released after the active projection is visible');
+    if (activeSessionConfirmed) assert.equal(released, 4, 'the four gated live session requests must be released after the active session is visible');
   }
 });
 
@@ -398,7 +398,7 @@ Then('连续事件期间会话计数有界前进且活跃筛选移除已完成�
   assert.equal(
     ready.requestIds.size,
     4,
-    'all four live requests must be durable before the active projection disappears',
+    'all four live requests must be durable before the active session disappears',
   );
   await eventually(
     async () => assert.equal(await page.locator('.session-card').count(), 0),
@@ -407,11 +407,11 @@ Then('连续事件期间会话计数有界前进且活跃筛选移除已完成�
   );
   const listRefreshes = observation.sessionListRequests.length - observation.baselineSessionListRequests;
   const summaryRefreshes = observation.sessionSummaryRequests.length - observation.baselineSessionSummaryRequests;
-  // Archive and projection events arrive independently on this real service.
+  // Archive and update events arrive independently on this real service.
   // A fixed batch budget is checked with SessionEventChannel's injected clock;
   // this journey proves that all four real terminal requests converge in the UI.
   assert.ok(listRefreshes + summaryRefreshes >= 1,
-    `live events did not refresh the session projection: lists=${listRefreshes}, summaries=${summaryRefreshes}, trace=${JSON.stringify(observation.refreshTrace)}`);
+    `live events did not refresh the session list: lists=${listRefreshes}, summaries=${summaryRefreshes}, trace=${JSON.stringify(observation.refreshTrace)}`);
   assert.match(await page.locator('.session-result-count').textContent() ?? '', /0/);
 });
 
@@ -481,7 +481,7 @@ Then('其他凭据事件和无事件重连不会污染已打开的会话', async
       observation.sessionListRequests.length > listCount || observation.sessionSummaryRequests.length > summaryCount,
     ),
     defaultRequestRefreshInterval + 3_000,
-    'another credential event did not refresh the bounded session projection',
+    'another credential event did not refresh the bounded session list',
   );
   await page.locator('.session-live-state.reconnecting').waitFor();
   await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));

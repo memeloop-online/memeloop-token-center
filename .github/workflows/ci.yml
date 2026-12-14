@@ -63,6 +63,18 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /Cargo.toml
+            /Cargo.lock
+            /package.json
+            /package-lock.json
+            /web/package.json
+            /web/package-lock.json
+            /web/operator-ui-sdk/package.json
+            /charts/memeloop-token-center/Chart.yaml
+            /charts/memeloop-token-center/values.yaml
+            /openapi/openapi.json
+            /openapi/openapi.yaml
+            /docs/releases/
+            /scripts/ci/github-release-notes.ts
             /scripts/ci/detect-expensive-ci-scopes.ts
             /scripts/ci/resolve-release-metadata.ts
       - name: Fetch the exact pre-push commit if missing
@@ -98,6 +110,10 @@ jobs:
       - name: Resolve and validate release version metadata
         id: release
         run: node scripts/ci/resolve-release-metadata.ts "$GITHUB_REF" "$GITHUB_OUTPUT"
+      - name: Require a completed bilingual summary before building release inputs
+        env:
+          VERSION_TAG: v${{ steps.release.outputs.version }}
+        run: node scripts/ci/github-release-notes.ts "$VERSION_TAG" --check-summary
 
   repository-security:
     needs: changes
@@ -442,7 +458,7 @@ jobs:
         run: cargo test --locked --no-default-features --lib api::proxy::routing::codex::send_diagnostics::tests::typed_h2_before_headers_and_body_share_immutable_attempt_without_replay_or_secrets -- --exact --nocapture
       - name: Run documentation tests
         run: cargo test --locked --all-features --doc
-      - name: Buffered delivery must precede PostgreSQL semantic materialization
+      - name: Buffered delivery must precede PostgreSQL semantic content storage
         env:
           MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
         run: cargo test --locked --all-features --lib -- --ignored --exact api::proxy::tests::persistence_isolation::buffered_semantic_isolation::postgres_buffered_delivery_does_not_wait_for_semantic_content_locks
@@ -450,8 +466,8 @@ jobs:
         env:
           MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
         run: |
-          cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_projection::semantic_isolation::postgres_semantic_payload_recovers_without_source_or_duplicate_finance
-          cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_projection::semantic_retry::postgres_semantic_projection_retries_only_confirmed_statement_rollback
+          cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_stats_write::semantic_isolation::postgres_semantic_payload_recovers_without_source_or_duplicate_finance
+          cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_stats_write::semantic_retry::postgres_semantic_archive_retries_only_confirmed_statement_rollback
 
   signed-release-http:
     needs: changes
@@ -1405,9 +1421,11 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      pull-requests: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -1459,6 +1477,9 @@ jobs:
             echo "Release $VERSION_TAG already exists; refusing to overwrite immutable assets" >&2
             exit 1
           fi
+          test "$(git rev-parse "refs/tags/$VERSION_TAG^{commit}")" = "$GITHUB_SHA"
+          node scripts/ci/resolve-rollback-images.ts "$RUNNER_TEMP/github-release-assets" "$VERSION_TAG" "$GITHUB_SHA"
+          node scripts/ci/github-release-notes.ts "$VERSION_TAG" "$GITHUB_SHA" "$RUNNER_TEMP/github-release-assets"
           mapfile -d '' assets < <(find "$RUNNER_TEMP/github-release-assets" -maxdepth 1 -type f ! -name RELEASE.md -print0 | sort -z)
           gh release create "$VERSION_TAG" "${assets[@]}" \
             --verify-tag \
@@ -1468,9 +1489,13 @@ jobs:
   packaging:
     needs: changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -1479,6 +1504,30 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             web/package-lock.json
+      - name: Preview bilingual release notes when the version summary changes
+        if: github.event_name == 'pull_request'
+        id: preview
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          VERSION_TAG: v${{ needs.changes.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet "$BASE_SHA" HEAD -- "docs/releases/$VERSION_TAG.md" scripts/ci/github-release-notes.ts &&
+             git diff --quiet -G '^version\s*=' "$BASE_SHA" HEAD -- Cargo.toml; then
+            exit 0
+          fi
+          preview="$RUNNER_TEMP/release-preview"
+          mkdir "$preview"
+          touch "$preview/RELEASE.md" "$preview/SHA256SUMS"
+          node scripts/ci/github-release-notes.ts "$VERSION_TAG" "$GITHUB_SHA" "$preview" --preview
+          echo "generated=true" >> "$GITHUB_OUTPUT"
+      - name: Upload the release notes preview and pull request index
+        if: steps.preview.outputs.generated == 'true'
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: release-preview-${{ github.sha }}
+          path: ${{ runner.temp }}/release-preview/
+          if-no-files-found: error
       - name: Validate plaintext review and isolated file-task protocols
         run: node --test tests/ops/kimi-plaintext-review.test.ts tests/ops/plaintext-file-task.test.ts tests/ops/plaintext-host-bridge.test.ts
       - name: Install pinned workflow-policy parser dependencies

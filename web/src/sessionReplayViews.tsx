@@ -4,14 +4,14 @@ import { ArchiveContentReader } from './ArchiveContentReader.js';
 import type { ArchiveRangeLoader } from './archiveRange.js';
 import {
   projectSessionDialogue,
-  projectSessionReplay,
+  buildSessionReplayPage,
   finalReplayResponse,
   SESSION_REPLAY_MAX_REQUESTS,
   SESSION_REPLAY_MAX_ITEMS,
   type ReplayUnknownReason,
   type SessionDialogueTurn,
   type SessionReplayItem,
-} from './sessionReplayProjection.js';
+} from './sessionReplayPage.js';
 import { useI18n } from './i18n.js';
 import type { LogicalSessionDetail, RequestDetail, RequestView } from './types.js';
 import './sessionReplay.css';
@@ -283,7 +283,7 @@ export function SessionReplayPanel({ detail, scopeKey = detail.session_id, loadA
     publish(scope);
   }, [detail.session_id, scopeKey, loadArchiveDetail, requestKey, sourceRequests, retryRevision]);
 
-  const projection = useMemo(() => projectSessionReplay(detail.session_id, archiveDetails, itemOffset), [detail.session_id, archivePage, scopeKey, loadArchiveDetail, requestKey, itemOffset]);
+  const page = useMemo(() => buildSessionReplayPage(detail.session_id, archiveDetails, itemOffset), [detail.session_id, archivePage, scopeKey, loadArchiveDetail, requestKey, itemOffset]);
   const loadedIds = new Set(archiveDetails.map((request) => request.request_id));
   const missingEntries: SessionReplayItem[] = archiveLoading ? [] : sourceRequests
     .filter((request) => !loadedIds.has(request.request_id))
@@ -298,7 +298,7 @@ export function SessionReplayPanel({ detail, scopeKey = detail.session_id, loadA
     });
   const requestPositions = new Map(sourceRequests.map((request, index) => [request.request_id, index]));
   const sourceOrdinals = new Map<string, number>();
-  const orderedEntries = [...projection.items, ...missingEntries]
+  const orderedEntries = [...page.items, ...missingEntries]
     .map((item, index) => {
       const source = JSON.stringify([item.requestId, item.body]);
       const ordinal = sourceOrdinals.get(source) ?? 0;
@@ -358,17 +358,17 @@ export function SessionReplayPanel({ detail, scopeKey = detail.session_id, loadA
         {archiveLoading && <span>{t('sessionReplay.loadingProgress', { loaded: archiveDetails.length, total: sourceRequests.length })}</span>}
         {!archiveLoading && unreadCount > 0 && <button type="button" className="secondary" onClick={retryUnread}>{t('sessionReplay.retryArchives')}</button>}
         {incompleteCount > 0 && <span>{t('sessionReplay.incomplete', { count: incompleteCount })}</span>}
-        {projection.truncated && <span>{t('sessionReplay.truncated')}</span>}
+        {page.truncated && <span>{t('sessionReplay.truncated')}</span>}
         <span>{t('sessionReplay.archiveRange', { start: Math.max(1, detail.requests.length - archiveOffset - sourceRequests.length + 1), end: detail.requests.length - archiveOffset, total: detail.requests.length })}</span>
         {archiveOffset > 0 && <button type="button" className="secondary" onClick={() => setArchiveWindow({ scopeKey, sessionId: detail.session_id, offset: Math.max(0, archiveOffset - SESSION_REPLAY_MAX_REQUESTS), limit: SESSION_REPLAY_MAX_REQUESTS })}>{t('sessionReplay.newerArchives')}</button>}
         {detail.requests.length > archiveOffset + sourceRequests.length && <button type="button" className="secondary" onClick={() => setArchiveWindow({ scopeKey, sessionId: detail.session_id, offset: archiveLimit >= SESSION_REPLAY_MAX_REQUESTS ? archiveOffset + archiveLimit : archiveOffset, limit: archiveLimit >= SESSION_REPLAY_MAX_REQUESTS ? REPLAY_ARCHIVE_PAGE_SIZE : Math.min(archiveLimit + REPLAY_ARCHIVE_PAGE_SIZE, SESSION_REPLAY_MAX_REQUESTS) })}>{t('sessionReplay.loadEarlierArchives')}</button>}
         {detail.requests.length <= archiveOffset + sourceRequests.length && detail.has_more && onLoadEarlierRequests && <button type="button" className="secondary" disabled={loadingEarlier} onClick={() => { pendingEarlier.current = { sessionId: detail.session_id, scopeKey, count: detail.requests.length, offset: archiveOffset + sourceRequests.length }; onLoadEarlierRequests(); }}>{loadingEarlier ? t('common.loading') : t('sessionReplay.loadEarlierArchives')}</button>}
       </div>
     </header>
-    {(itemOffset > 0 || projection.nextItemOffset !== null) && <nav className="session-refresh-controls" aria-label={t('sessionReplay.content')}>
+    {(itemOffset > 0 || page.nextItemOffset !== null) && <nav className="session-refresh-controls" aria-label={t('sessionReplay.content')}>
       <button type="button" className="secondary" disabled={archiveLoading || itemOffset === 0} onClick={() => setItemWindow({ requestKey, scopeKey, offset: Math.max(0, itemOffset - SESSION_REPLAY_MAX_ITEMS) })}>{t('sessionReplay.previousContent')}</button>
-      <span>{t('sessionReplay.itemRange', { start: itemOffset + 1, end: itemOffset + projection.items.length, total: projection.totalItems })}</span>
-      <button type="button" className="secondary" disabled={archiveLoading || projection.nextItemOffset === null} onClick={() => setItemWindow({ requestKey, scopeKey, offset: projection.nextItemOffset ?? itemOffset })}>{t('sessionReplay.nextContent')}</button>
+      <span>{t('sessionReplay.itemRange', { start: itemOffset + 1, end: itemOffset + page.items.length, total: page.totalItems })}</span>
+      <button type="button" className="secondary" disabled={archiveLoading || page.nextItemOffset === null} onClick={() => setItemWindow({ requestKey, scopeKey, offset: page.nextItemOffset ?? itemOffset })}>{t('sessionReplay.nextContent')}</button>
     </nav>}
     <div className="session-replay-layout">
       <aside className="session-replay-turns" aria-label={t('sessionReplay.userTurns')}>

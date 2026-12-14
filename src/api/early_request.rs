@@ -123,7 +123,8 @@ pub(super) async fn observe(
                     error_code: error_code.to_owned(),
                 };
                 observe_failure(context.request_id, response.status().as_u16(), error_code);
-                if !state.early_requests.append(terminal).await {
+                // Successful requests never need the failure writer's future.
+                if !Box::pin(state.early_requests.append(terminal)).await {
                     response.headers_mut().insert(
                         "x-mtc-request-recording",
                         HeaderValue::from_static("unavailable"),

@@ -173,7 +173,7 @@ async fn sqlite_operator_sessions_keep_a_stable_retired_credential_identity() {
     .bind(cluster_id.to_string())
     .execute(&database.pool)
     .await
-    .expect("insert retained conversation projection");
+    .expect("insert retained conversation archive");
     sqlx::query(
         "INSERT INTO session_usage_totals (tenant_id, key_id, session_id, currency, last_activity_at, requests, errors, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, generation_units, duration_count, duration_sum_ms, cost_micros) VALUES ($1, $2, $3, 'USD', 20, 1, 0, 3, 4, 0, 0, 0, 1, 5, 7)",
     )
@@ -384,7 +384,7 @@ async fn postgres_candidate_first_sessions_match_reference_and_ignore_old_histor
     .bind(historical_base + 10_001)
     .execute(&pool)
     .await
-    .expect("PostgreSQL historical projection");
+    .expect("PostgreSQL historical stats_write");
 
     let completed_session = Uuid::now_v7();
     let active_session = Uuid::now_v7();
@@ -475,7 +475,7 @@ async fn postgres_candidate_first_sessions_match_reference_and_ignore_old_histor
     .bind(base)
     .execute(&pool)
     .await
-    .expect("same-time same-session cross-key projections");
+    .expect("same-time same-session cross-key buckets");
     analyze_session_sources(&pool).await;
 
     let before_plan = explain_candidate_first(&plan_pool, key.tenant_id, "", 6).await;
@@ -713,7 +713,7 @@ async fn postgres_candidate_first_sessions_match_reference_and_ignore_old_histor
     ));
 
     // A terminal 2xx response can still carry client-side failure evidence. The
-    // session detail projection must apply the same displayed-cost rule as the
+    // session detail stats write must apply the same displayed-cost rule as the
     // request list instead of exposing the stored not-observed amount.
     let cancelled_session = Uuid::now_v7();
     let cancelled_request = Uuid::now_v7();
@@ -725,7 +725,7 @@ async fn postgres_candidate_first_sessions_match_reference_and_ignore_old_histor
     .bind(base + 400)
     .execute(&pool)
     .await
-    .expect("2xx error-code session projection");
+    .expect("2xx error-code session stats_write");
     sqlx::query(
         "INSERT INTO request_records (id, tenant_id, key_id, created_at, completed_at, protocol, model, status_code, duration_ms, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, cost_micros, currency, usage_basis, error_code, request_object, response_object, reservation_id, conversation_cluster_id) VALUES ($1, $2, $3, $4, $5, 'openai-responses', 'gpt-cancelled', 200, 12, 7, 0, 0, 3, 35000000, 'USD', 'not_observed', 'client_cancelled', 'memory://request', 'memory://response', $6, $7)",
     )
@@ -827,7 +827,7 @@ async fn postgres_public_session_and_conversation_lists_preserve_page_boundaries
     .bind(&seed)
     .execute(&pool)
     .await
-    .expect("PostgreSQL capped-list projections");
+    .expect("PostgreSQL capped-list buckets");
 
     async fn read_page(state: &AppState, credential: &str, uri: &str) -> Value {
         let response = api::router(state.clone())

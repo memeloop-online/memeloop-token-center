@@ -14,9 +14,10 @@ pub(super) async fn read(
         Some(Position::Parts { start }) => start,
         _ => return Err(invalid()),
     };
-    let projection = reader::project(state, scope, position, Selection::Parts { start }).await?;
+    let selection_result =
+        reader::project(state, scope, position, Selection::Parts { start }).await?;
     let mut parts = Vec::new();
-    for part in &projection.parts {
+    for part in &selection_result.parts {
         let mut value =
             serde_json::to_value(part).map_err(|_| AppError::internal("semantic_parts_encode"))?;
         let mut fields = Vec::new();
@@ -51,13 +52,13 @@ pub(super) async fn read(
         }
         parts.push(value);
     }
-    let next = if projection.more {
+    let next = if selection_result.more {
         Some(reader::token(
             state,
             position,
             Position::Parts {
                 start: start
-                    .checked_add(projection.parts.len())
+                    .checked_add(selection_result.parts.len())
                     .ok_or_else(invalid)?,
             },
         )?)
@@ -65,6 +66,6 @@ pub(super) async fn read(
         None
     };
     Ok(reader::response(
-        serde_json::json!({"manifest_revision":position.revision.to_string(),"instance_id":position.instance_id,"role":projection.role,"parts":parts,"next_cursor":next}),
+        serde_json::json!({"manifest_revision":position.revision.to_string(),"instance_id":position.instance_id,"role":selection_result.role,"parts":parts,"next_cursor":next}),
     ))
 }

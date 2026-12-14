@@ -243,7 +243,7 @@ async fn settlement_feed_insert_failure_rolls_back_and_replay_is_idempotent() {
         }
     ));
     assert_eq!(account_sequence(&fixture).await, 1);
-    // The terminal record, list/event projection and immutable ledger feed
+    // The terminal record, list/event stats write and immutable ledger feed
     // agree on provenance after the same transaction; replay cannot duplicate it.
     let requests = fixture
         .database
@@ -293,7 +293,7 @@ async fn settlement_feed_insert_failure_rolls_back_and_replay_is_idempotent() {
 }
 
 #[tokio::test]
-async fn two_xx_error_code_uses_zero_in_request_and_event_projections() {
+async fn two_xx_error_code_uses_zero_in_request_and_event_records() {
     let fixture = fixture(EnforcementMode::Prepaid).await;
     let request_id = Uuid::now_v7();
     let reservation = start(&fixture, request_id).await;
@@ -313,7 +313,7 @@ async fn two_xx_error_code_uses_zero_in_request_and_event_projections() {
         .database
         .list_requests(fixture.key.key_id, 10)
         .await
-        .expect("request projection");
+        .expect("request stats_write");
     let request = requests
         .iter()
         .find(|request| request.request_id == request_id)
@@ -327,7 +327,7 @@ async fn two_xx_error_code_uses_zero_in_request_and_event_projections() {
         .database
         .request_events_after("settlement-feed", 0, None, 10)
         .await
-        .expect("event projection");
+        .expect("event stats_write");
     let event = events
         .iter()
         .find(|event| event.request_id == request_id)

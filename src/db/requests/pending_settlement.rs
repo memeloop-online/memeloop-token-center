@@ -251,9 +251,9 @@ impl Database {
             return Err(conflict());
         }
         // The financial fact survives retirement of the source. Only an
-        // existing, locked source can contribute a projection.
+        // existing, locked source can contribute statistics.
         if matched == 1 {
-            super::terminal_projection::enqueue_unknown_terminal_projection_in_transaction(
+            super::terminal_stats_write::enqueue_unknown_terminal_stats_write_in_transaction(
                 &mut transaction,
                 &claim.request_id.to_string(),
                 created_at,

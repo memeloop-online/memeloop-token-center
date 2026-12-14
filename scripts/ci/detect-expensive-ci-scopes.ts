@@ -108,11 +108,15 @@ const browserIndependentLeaves = new Set([
   'src/db/requests/lifecycle/admission_lock_tests.rs',
   'src/db/requests/pending_settlement.rs',
 ]);
+// The standalone installer never handles inference requests. These modules
+// still run the service build, Rust suites and real-service Web E2E.
+const requestOnlyPr = eventName === 'pull_request' && merge !== undefined && paths.length > 0
+  && paths.every(path => /^src\/(?:gateway_body|api\/proxy)(?:\.rs|\/.+\.rs)$/.test(path));
 const browserIndependentPr = eventName === 'pull_request' && merge !== undefined && changes.length > 0
   && changes.every(({ paths }) => paths.every((path) => browserIndependentLeaves.has(path)));
-const browserContracts = web && !browserIndependentPr;
+const browserContracts = web && !browserIndependentPr && !requestOnlyPr;
 const migration = fullCoverage || !(presentationOnly || staticContractsOnly);
-const pluginInstaller = fullCoverage || paths.some((path) => /^(?:\.cargo\/|\.dockerignore$|\.github\/workflows\/ci\.yml$|Cargo\.(?:toml|lock)$|Dockerfile\.plugin-installer(?:\.release)?$|packaging\/cosign\/|src\/|migrations\/|schemas\/|wit\/|vendor\/|tests\/ops\/plugin-installer-image-contract\.test\.ts$)/.test(path));
+const pluginInstaller = fullCoverage || (!requestOnlyPr && paths.some((path) => /^(?:\.cargo\/|\.dockerignore$|\.github\/workflows\/ci\.yml$|Cargo\.(?:toml|lock)$|Dockerfile\.plugin-installer(?:\.release)?$|packaging\/cosign\/|src\/|migrations\/|schemas\/|wit\/|vendor\/|tests\/ops\/plugin-installer-image-contract\.test\.ts$)/.test(path)));
 
 appendFileSync(
   outputValue,

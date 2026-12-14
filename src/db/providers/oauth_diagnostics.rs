@@ -224,7 +224,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn started_unknown_is_not_backfilled_and_projection_is_page_tenant_bound() {
+    async fn started_unknown_is_not_backfilled_and_diagnostics_are_page_tenant_bound() {
         let (database, _directory, account) = setup().await;
         claim(&database, &account, "legacy-attempt").await;
         database

@@ -495,7 +495,7 @@ pub(in crate::api) async fn get_plugin_service_data(
         .await?;
     state
         .plugins
-        .validate_ui_projection(&plugin_id, &endpoint_id, &data.data)?;
+        .validate_ui_data(&plugin_id, &endpoint_id, &data.data)?;
     Ok((
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
         Json(data),

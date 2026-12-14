@@ -45,7 +45,7 @@ async fn start_postgres_service(world: &mut TokenCenterWorld) {
 #[given("a logical session token center backed by SQLite")]
 async fn logical_sessions_on_sqlite(world: &mut TokenCenterWorld) {
     start_test_service(world).await;
-    // Logical-session contracts write deterministic request and projection fixtures
+    // Logical-session contracts write deterministic request and archive fixtures
     // directly through the database. They do not exercise generation processing, so
     // let the worker finish cancellation before any fixture write can contend with it.
     stop_test_worker(world).await;
@@ -399,7 +399,7 @@ async fn force_same_activity(
         .bind(session_id)
         .execute(&pool)
         .await
-        .expect("move cursor conversation projection");
+        .expect("move cursor conversation archive");
     }
     pool.close().await;
 }
@@ -520,7 +520,7 @@ async fn archive_only_contract(world: &TokenCenterWorld) {
     .bind(now)
     .execute(&pool)
     .await
-    .expect("insert archive-only projection");
+    .expect("insert archive-only session");
     pool.close().await;
 
     let (status, sessions) = get_json(world, "/self/v1/sessions", &issued.key).await;

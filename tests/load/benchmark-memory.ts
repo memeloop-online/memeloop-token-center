@@ -448,7 +448,7 @@ export async function waitForPriorArchivePhase(databasePath: string, gateway: st
         if (!Number.isFinite(value) || value < 0) throw new HarnessFailure(`invalid prior archive phase gauge: ${name}`);
         return [name, value];
       }));
-      last = { pending_projections: pending, gauges, wait_ms: round(performance.now() - started) };
+      last = { pending_writes: pending, gauges, wait_ms: round(performance.now() - started) };
       if (pending === 0 && Object.values(gauges).every((value) => value === 0)) return last;
       await delay(100);
     }
@@ -463,7 +463,7 @@ function archiveInventory(root: string): Record<string, number> {
     const locator = relative(root, path).replaceAll("\\", "/");
     const metadata = statSync(path, { throwIfNoEntry: false });
     if (!metadata) {
-      // Projection spills are intentionally deleted after immutable CAS
+      // Archive spills are intentionally deleted after immutable CAS
       // publication, and may disappear between readdir and stat. Missing
       // durable archive objects remain a harness failure.
       if (locator.startsWith("conversation-staging/v1/")) continue;

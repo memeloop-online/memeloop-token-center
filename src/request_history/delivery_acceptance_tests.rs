@@ -135,7 +135,7 @@ async fn incremental_delivery_real_services_session_takeover_and_recovery() {
     assert_eq!(pg, 1);
 
     // An unavailable target must leave durable work intact while unrelated
-    // PostgreSQL HTTP-facing projection queries remain available.
+    // PostgreSQL HTTP-facing write queries remain available.
     let available = Arc::new(AtomicBool::new(false));
     let gate = available.clone();
     let forwarded = endpoint.clone();

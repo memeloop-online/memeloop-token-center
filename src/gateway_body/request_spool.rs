@@ -289,6 +289,55 @@ impl BodyResidency {
 #[cfg(test)]
 mod ownership_tests;
 
+#[tokio::test]
+async fn disabled_body_backup_preserves_replay_and_cleans_temporary_spills() {
+    let archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
+    let admission = RequestSpoolAdmission::new(std::env::temp_dir()).with_archive(archive.clone());
+    let memory = super::memory::ProxyMemoryBudget::new(8 * 1024 * 1024).reservation();
+    let body = Bytes::from(vec![b'a'; 128 * 1024]);
+    let id = uuid::Uuid::now_v7().to_string();
+    let spool = crate::REQUEST_BODY_BACKUP
+        .scope(
+            false,
+            admission.capture_with_memory(
+                Body::from(body.clone()),
+                body.len(),
+                Some(body.len()),
+                Some(&memory),
+                0,
+                Some(&id),
+            ),
+        )
+        .await
+        .unwrap();
+    admission.drain_uploads().await;
+    assert!(
+        !archive
+            .source_object_exists(spool.object_locator().unwrap())
+            .await
+            .unwrap()
+    );
+    let carrier = spool.carrier().unwrap();
+    carrier.seal_to_objects().await.unwrap();
+    let objects = carrier.object_segments_for_test();
+    assert!(!objects.is_empty());
+    assert_eq!(spool.read_all().await.unwrap(), body);
+    drop(spool);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for object in objects {
+            while archive
+                .source_object_exists(&object.object_locator)
+                .await
+                .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+        }
+    })
+    .await
+    .expect("last replay owner releases temporary objects");
+}
+
 #[derive(Clone)]
 pub(crate) struct RequestSpoolAdmission {
     usage: Arc<RequestSpoolUsage>,
@@ -379,6 +428,9 @@ impl RequestSpoolAdmission {
         request_metadata_bytes: usize,
         body_key: Option<&str>,
     ) -> Result<RequestSpool, RequestSpoolCaptureError> {
+        // Backup publication is optional. The carrier must still be able to
+        // release its own paid allocations into typed, disposable scratch for
+        // parsing and replay; that is not an original-body publication.
         let durable = self.usage.durable.clone();
         let object_key = {
             request_body_object_key(body_key.unwrap_or(""))
@@ -428,7 +480,6 @@ impl RequestSpoolAdmission {
             .map_err(|_| RequestSpoolCaptureError::Unavailable)?
             .opened();
         let mut length = 0usize;
-        let mut hasher = blake3::Hasher::new();
         let mut scanner = super::memory::JsonMemoryScanner::default();
         let mut rejected = None;
         let capture_summary = capture_timing::CaptureSummary::new(body_key);
@@ -449,14 +500,13 @@ impl RequestSpoolAdmission {
                 .record_written(chunk.len());
             length += chunk.len();
             let scan_started = std::time::Instant::now();
-            hasher.update(&chunk);
             scanner.observe(&chunk);
             let scan_elapsed = scan_started.elapsed();
             timing.scan(scan_elapsed, chunk.len());
             Ok(chunk)
         });
         let mut parsed_json = None;
-        let (body, carrier) = if let Some(memory) = memory {
+        let (body, carrier, digest) = if let Some(memory) = memory {
             let archive = match &durable {
                 Some(DurableRequestBodies::Archive(archive)) => Some(archive.clone()),
                 _ => None,
@@ -488,6 +538,7 @@ impl RequestSpoolAdmission {
             let result = BodyCarrier::capture(
                 input,
                 CarrierCapture::new(memory.shared_budget(), archive, staging)
+                    .with_request_limit(maximum)
                     .with_background_spill(self.usage.upload_memory.clone())
                     .with_capture_json(observer),
             )
@@ -502,7 +553,10 @@ impl RequestSpoolAdmission {
             if let Some(parsed) = parsed {
                 parsed_json = parsed.await.ok();
             }
-            (None, Some(carrier))
+            // The carrier has already hashed every frame in input order.
+            let digest = blake3::Hash::from_hex(carrier.digest())
+                .map_err(|_| RequestSpoolCaptureError::Unavailable)?;
+            (None, Some(carrier), digest)
         } else {
             // Only callers without a production admission budget use this path.
             // Production bodies always retain allocation leases in BodyCarrier.
@@ -511,9 +565,10 @@ impl RequestSpoolAdmission {
             while let Some(chunk) = input.next().await {
                 bytes.extend_from_slice(&chunk?);
             }
-            (Some(Bytes::from(bytes)), None)
+            let digest = blake3::hash(&bytes);
+            (Some(Bytes::from(bytes)), None, digest)
         };
-        let digest = *hasher.finalize().as_bytes();
+        let durable = durable.filter(|_| crate::request_body_backup_allowed());
         let publish = durable.is_some() && object_key.is_some();
         Ok(self
             .finished_spool(CapturedBody {
@@ -522,7 +577,7 @@ impl RequestSpoolAdmission {
                 carrier,
                 length,
                 json_nodes: scanner.observe(&[]),
-                digest,
+                digest: *digest.as_bytes(),
                 metadata,
                 frames: Vec::new(),
                 lease,
@@ -947,9 +1002,9 @@ impl RequestSpool {
         }
     }
 
-    pub(crate) async fn read_prepaid_projection(
+    pub(crate) async fn read_with_decode_permit(
         &self,
-        permit: &super::memory::ConversationProjectionPermit,
+        permit: &super::memory::ConversationDecodePermit,
     ) -> Result<Bytes, RequestSpoolReadError> {
         if !permit.covers(self.len()) {
             return Err(RequestSpoolReadError);
@@ -965,7 +1020,7 @@ impl RequestSpool {
         self.read_legacy_body().await
     }
 
-    /// Test-only materialization: production callers use the prepaid projection
+    /// Test-only decoding: production callers use the prepaid decode budget
     /// reader or stream. The collection belongs to the test's expected-value
     /// workspace, not an unaccounted production body allocation.
     #[cfg(test)]
@@ -1711,6 +1766,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(spool.digest(), *blake3::hash(&body).as_bytes());
         assert_eq!(spool.read_all().await.unwrap(), body);
         assert!(spool.object_locator().is_some());
         assert!(
@@ -1771,7 +1827,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepaid_projection_reads_without_acquiring_a_second_body_lease() {
+    async fn prepaid_decode_reads_without_acquiring_a_second_body_lease() {
         let directory = tempfile::tempdir().unwrap();
         let admission = RequestSpoolAdmission::new(directory.path().to_owned());
         let budget = super::super::memory::ProxyMemoryBudget::new(192 * 1024);
@@ -1788,14 +1844,14 @@ mod tests {
             )
             .await
             .unwrap();
-        let projection = memory
-            .reserve_conversation_projection(bytes.len(), 1, tokio::time::Instant::now())
+        let decode_budget = memory
+            .reserve_conversation_decode(bytes.len(), 1, tokio::time::Instant::now())
             .unwrap();
         let before = budget.snapshot().0;
         assert_eq!(before, 192 * 1024);
         let actual = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            source.read_prepaid_projection(&projection),
+            source.read_with_decode_permit(&decode_budget),
         )
         .await
         .unwrap()
@@ -1803,7 +1859,7 @@ mod tests {
         assert_eq!(actual, bytes);
         assert_eq!(budget.snapshot().0, before);
         drop(actual);
-        drop(projection);
+        drop(decode_budget);
         drop(source);
         assert_eq!(budget.snapshot().0, 0);
         assert_eq!(file_count(directory.path()), 0);

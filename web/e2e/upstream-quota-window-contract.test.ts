@@ -27,7 +27,7 @@ test('quota batch URL carries no caller-selected tenant', () => {
   assert.equal(UPSTREAM_QUOTA_BATCH_TIMEOUT_MILLIS, 5 * 60_000, 'the list action has a bounded total wait');
 });
 
-test('unknown windows stay unknown and exact usage is not rounded or capped by the projection', () => {
+test('unknown windows stay unknown and exact usage is not rounded or capped by the summary', () => {
   const window: UpstreamQuotaSnapshot['windows'][number] = { id: 'primary', label: 'Primary', used_percent: null, used: null, remaining: null, limit: null, unit: null, reset_at: null, period_seconds: null, source: 'provider', reset_is_estimated: false, allowed: null, limit_reached: null };
   assert.equal(quotaUsedPercent(window), null);
   assert.equal(quotaUsedPercent({ ...window, remaining: 25, limit: 100 }), 75);

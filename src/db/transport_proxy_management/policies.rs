@@ -179,7 +179,7 @@ impl Database {
     }
 
     /// The sole policy transition. Compatibility APIs translate their intent
-    /// before entering this transaction; credentials are a projection, never
+    /// before entering this transaction; credentials are derived fields, never
     /// an independent choice of a managed account's network path.
     pub(crate) async fn apply_network_proxy_selection(
         &self,
