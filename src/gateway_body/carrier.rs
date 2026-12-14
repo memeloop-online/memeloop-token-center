@@ -770,7 +770,13 @@ impl BodyCarrier {
                     .push(Arc::new(Mutex::new(Segment::Ram(bytes))));
             }
         }
+        let digest = hash.finalize();
         if let Some(page) = page.take() {
+            if page.bytes.len() as u64 == source.length
+                && let Some(mut observer) = capture_json.take()
+            {
+                observer.finish_resident(&page.bytes, *digest.as_bytes());
+            }
             source.finish_capture_page(page, &mut capture_json).await;
         }
         // A reader may start at EOF without waiting for PUT. A later ACK must
@@ -785,7 +791,7 @@ impl BodyCarrier {
             |slot| !matches!(&*slot.lock().unwrap(), Segment::Ram(bytes) if bytes.is_empty()),
         );
         spill_observation.completed = true;
-        source.digest = hash.finalize().to_hex().to_string();
+        source.digest = digest.to_hex().to_string();
         if let Some(observer) = capture_json {
             spill_observation.position = spill_observation::CapturePosition::Observer;
             observer.finish(source.length, &source.digest).await;
