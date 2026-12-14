@@ -88,13 +88,13 @@ impl<'de> Visitor<'de> for UniqueJsonVisitor {
 }
 
 pub(crate) fn parse_unique_json(data: &[u8]) -> Result<Value, &'static str> {
+    parse_unique_json_slice(data).map_err(|_| "upstream_invalid_response")
+}
+
+pub(crate) fn parse_unique_json_slice(data: &[u8]) -> Result<Value, serde_json::Error> {
     let mut deserializer = serde_json::Deserializer::from_slice(data);
-    let value = UniqueJsonSeed
-        .deserialize(&mut deserializer)
-        .map_err(|_| "upstream_invalid_response")?;
-    deserializer
-        .end()
-        .map_err(|_| "upstream_invalid_response")?;
+    let value = UniqueJsonSeed.deserialize(&mut deserializer)?;
+    deserializer.end()?;
     Ok(value)
 }
 
