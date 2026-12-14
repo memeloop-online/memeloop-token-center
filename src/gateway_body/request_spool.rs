@@ -480,7 +480,6 @@ impl RequestSpoolAdmission {
             .map_err(|_| RequestSpoolCaptureError::Unavailable)?
             .opened();
         let mut length = 0usize;
-        let mut hasher = blake3::Hasher::new();
         let mut scanner = super::memory::JsonMemoryScanner::default();
         let mut rejected = None;
         let capture_summary = capture_timing::CaptureSummary::new(body_key);
@@ -501,14 +500,13 @@ impl RequestSpoolAdmission {
                 .record_written(chunk.len());
             length += chunk.len();
             let scan_started = std::time::Instant::now();
-            hasher.update(&chunk);
             scanner.observe(&chunk);
             let scan_elapsed = scan_started.elapsed();
             timing.scan(scan_elapsed, chunk.len());
             Ok(chunk)
         });
         let mut parsed_json = None;
-        let (body, carrier) = if let Some(memory) = memory {
+        let (body, carrier, digest) = if let Some(memory) = memory {
             let archive = match &durable {
                 Some(DurableRequestBodies::Archive(archive)) => Some(archive.clone()),
                 _ => None,
@@ -555,7 +553,10 @@ impl RequestSpoolAdmission {
             if let Some(parsed) = parsed {
                 parsed_json = parsed.await.ok();
             }
-            (None, Some(carrier))
+            // The carrier has already hashed every frame in input order.
+            let digest = blake3::Hash::from_hex(carrier.digest())
+                .map_err(|_| RequestSpoolCaptureError::Unavailable)?;
+            (None, Some(carrier), digest)
         } else {
             // Only callers without a production admission budget use this path.
             // Production bodies always retain allocation leases in BodyCarrier.
@@ -564,9 +565,9 @@ impl RequestSpoolAdmission {
             while let Some(chunk) = input.next().await {
                 bytes.extend_from_slice(&chunk?);
             }
-            (Some(Bytes::from(bytes)), None)
+            let digest = blake3::hash(&bytes);
+            (Some(Bytes::from(bytes)), None, digest)
         };
-        let digest = *hasher.finalize().as_bytes();
         let durable = durable.filter(|_| crate::request_body_backup_allowed());
         let publish = durable.is_some() && object_key.is_some();
         Ok(self
@@ -576,7 +577,7 @@ impl RequestSpoolAdmission {
                 carrier,
                 length,
                 json_nodes: scanner.observe(&[]),
-                digest,
+                digest: *digest.as_bytes(),
                 metadata,
                 frames: Vec::new(),
                 lease,
@@ -1765,6 +1766,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(spool.digest(), *blake3::hash(&body).as_bytes());
         assert_eq!(spool.read_all().await.unwrap(), body);
         assert!(spool.object_locator().is_some());
         assert!(
