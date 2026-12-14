@@ -249,13 +249,14 @@ pub(crate) async fn admit_request_body(
     request: Request,
     deadline: Duration,
     maximum: usize,
+    reservation: Option<Arc<memory::ProxyMemoryReservation>>,
 ) -> Result<Request, GatewayBodyAdmissionError> {
     admit_request_body_for_route(
         request,
         Some(deadline),
         maximum,
         GatewayBodyRouteClass::Other,
-        None,
+        reservation,
         None,
     )
     .await
@@ -397,10 +398,10 @@ async fn admit_request_body_for_route(
             .and_then(|length| usize::try_from(length).ok())
             .unwrap_or(maximum)
             .min(maximum);
-        // A transport can yield a frame larger than a dishonest Content-Length
-        // before reporting its framing error. Always cover the route maximum
-        // before the first poll; the declared length only tightens validation.
-        if !reservation.try_grow(maximum, memory::REQUEST_MEMORY_WEIGHT) {
+        // Control requests pay for each accepted chunk before copying it.
+        // Gateway routes keep their existing up-front reservation.
+        let incremental = deadline.is_some() && route_class == GatewayBodyRouteClass::Other;
+        if !incremental && !reservation.try_grow(maximum, memory::REQUEST_MEMORY_WEIGHT) {
             return Err(GatewayBodyAdmissionError::CapacityExhausted);
         }
         let read = async {
@@ -423,15 +424,21 @@ async fn admit_request_body_for_route(
                         GatewayBodyRejectionReason::BodyLimitExceeded,
                     ));
                 }
+                if incremental && !reservation.try_grow(chunk.len(), memory::REQUEST_MEMORY_WEIGHT)
+                {
+                    return Err(GatewayBodyAdmissionError::CapacityExhausted);
+                }
                 retained.extend_from_slice(&chunk);
             }
             Ok(retained.freeze())
         };
         let bytes = read_with_deadline(deadline, read).await??;
-        reservation.release(
-            maximum.saturating_sub(bytes.len()),
-            memory::REQUEST_MEMORY_WEIGHT,
-        );
+        if !incremental {
+            reservation.release(
+                maximum.saturating_sub(bytes.len()),
+                memory::REQUEST_MEMORY_WEIGHT,
+            );
+        }
         parts.extensions.insert(reservation);
         if parts.uri.path() == "/v1/audio/transcriptions" {
             parts.extensions.insert(RawAudioRequestBody(bytes.clone()));
@@ -750,19 +757,68 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_control_plane_limit_uses_the_same_bounded_reader() {
+        let budget = memory::ProxyMemoryBudget::new(1024 * 1024);
+        let mut owners = Vec::new();
+        for _ in 0..16 {
+            let memory = budget.reservation();
+            admit_request_body(
+                Request::post("/internal/v1/routes")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+                Duration::from_secs(1),
+                MAX_DEFAULT_BODY,
+                Some(memory.clone()),
+            )
+            .await
+            .unwrap();
+            owners.push(memory);
+        }
+        assert!(budget.snapshot().0 > 0);
+        drop(owners);
+        assert_eq!(budget.snapshot().0, 0);
+        let audio = Request::post("/v1/audio/transcriptions")
+            .body(Body::from_stream(stream::poll_fn(
+                |_| -> std::task::Poll<Option<Result<Bytes, Infallible>>> {
+                    panic!("audio must reserve its maximum before reading")
+                },
+            )))
+            .unwrap();
+        assert!(matches!(
+            admit_request_body_for_route(
+                audio,
+                None,
+                MAX_DEFAULT_BODY,
+                GatewayBodyRouteClass::Other,
+                Some(budget.reservation()),
+                None,
+            )
+            .await,
+            Err(GatewayBodyAdmissionError::CapacityExhausted)
+        ));
         let exact = Request::post("/internal/v1/imports/example")
             .body(Body::from(vec![b'x'; 257]))
             .unwrap();
         assert!(
-            admit_request_body(exact, Duration::from_secs(1), 257)
-                .await
-                .is_ok()
+            admit_request_body(
+                exact,
+                Duration::from_secs(1),
+                257,
+                Some(budget.reservation())
+            )
+            .await
+            .is_ok()
         );
         let over = Request::post("/internal/v1/imports/example")
             .body(Body::from(vec![b'x'; 258]))
             .unwrap();
         assert!(matches!(
-            admit_request_body(over, Duration::from_secs(1), 257).await,
+            admit_request_body(
+                over,
+                Duration::from_secs(1),
+                257,
+                Some(budget.reservation())
+            )
+            .await,
             Err(GatewayBodyAdmissionError::Rejected(_))
         ));
 
@@ -771,7 +827,13 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert!(matches!(
-            admit_request_body(declared_over, Duration::from_secs(1), 257).await,
+            admit_request_body(
+                declared_over,
+                Duration::from_secs(1),
+                257,
+                Some(budget.reservation())
+            )
+            .await,
             Err(GatewayBodyAdmissionError::Rejected(_))
         ));
     }
