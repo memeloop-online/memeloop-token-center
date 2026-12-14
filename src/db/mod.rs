@@ -329,6 +329,7 @@ pub struct Database {
     terminal_stats_write_enabled: bool,
     deferred_request_events: crate::config::DeferredRequestEvents,
     schema_track: std::sync::Arc<std::sync::OnceLock<capability::SchemaTrack>>,
+    price_reads: std::sync::Arc<billing::PriceReads>,
     gateway_persistence: std::sync::Arc<gateway_persistence::GatewayPersistence>,
     #[cfg(test)]
     deferred_operational_events_test: (bool, bool),
@@ -858,6 +859,7 @@ impl Database {
             terminal_stats_write_enabled: false,
             deferred_request_events: crate::config::DeferredRequestEvents::Off,
             schema_track: std::sync::Arc::new(std::sync::OnceLock::new()),
+            price_reads: Default::default(),
             auxiliary_pool_max_connections: auxiliary_maximum_connections,
             connection_profile: profile,
             #[cfg(test)]
@@ -1062,6 +1064,7 @@ impl Database {
             terminal_stats_write_enabled: self.terminal_stats_write_enabled,
             deferred_request_events: self.deferred_request_events,
             schema_track: self.schema_track.clone(),
+            price_reads: Default::default(),
             auxiliary_pool_max_connections: self.auxiliary_pool_max_connections,
             connection_profile: self.connection_profile,
             #[cfg(test)]

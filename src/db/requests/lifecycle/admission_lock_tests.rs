@@ -533,6 +533,56 @@ async fn postgres_admission_model_insert_matches_previous_final_record() {
 }
 
 #[tokio::test]
+async fn postgres_queued_price_reads_share_only_the_pending_checkout() {
+    let Some(fixture) = Fixture::postgres().await else {
+        return;
+    };
+    let db = &fixture.database;
+    let mut held = Vec::new();
+    for _ in 0..db.pool.options().get_max_connections() {
+        held.push(db.pool.acquire().await.unwrap());
+    }
+    let read = |currency| Box::pin(db.model_price_for_admission("admission-model", currency, true));
+    let mut first = read("USD");
+    let mut next = read("usd");
+    let mut other = read("EUR");
+    let mut missing = read("eur");
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut next).is_pending());
+    assert!(futures_util::poll!(&mut other).is_pending());
+    assert!(futures_util::poll!(&mut missing).is_pending());
+    assert_eq!(db.price_reads.lock().unwrap().len(), 2);
+    drop(first);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    let mut shared = read("USD");
+    assert!(futures_util::poll!(&mut shared).is_pending());
+    for connection in held {
+        connection.finish();
+    }
+    let (price, owner) = next.await.unwrap();
+    assert!(matches!(other.await, Err(AppError::UnpricedModel)));
+    assert!(matches!(
+        futures_util::poll!(&mut missing),
+        std::task::Poll::Ready(Err(AppError::UnpricedModel))
+    ));
+    drop(missing);
+    let (copy, follower) = shared.await.unwrap();
+    assert_eq!(price.id, copy.id);
+    assert!(owner.is_some() && follower.is_none());
+    drop(owner);
+    assert!(db.price_reads.lock().unwrap().is_empty());
+    db.upsert_model_price("admission-model", "USD", Decimal::TWO, Decimal::ONE)
+        .await
+        .unwrap();
+    let updated = db.model_price("admission-model", "USD").await.unwrap();
+    assert_ne!(
+        price.input_micros_per_million,
+        updated.input_micros_per_million
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reservation() {
     use std::sync::atomic::Ordering;
 

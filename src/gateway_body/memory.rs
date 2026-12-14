@@ -209,6 +209,13 @@ impl ProxyMemoryBudget {
             .ok()
     }
 
+    pub(super) fn trim_carrier_page(&self, lease: &mut OwnedSemaphorePermit, capacity: usize) {
+        let needed = capacity.div_ceil(self.unit_bytes);
+        if lease.num_permits() > needed {
+            drop(lease.split(lease.num_permits() - needed));
+        }
+    }
+
     pub(crate) fn try_reserve_carrier_ingress(
         &self,
         bytes: usize,
@@ -335,6 +342,12 @@ pub(crate) struct BufferedResponsePermit(OwnedSemaphorePermit);
 pub(crate) struct ArchiveOutputMemory {
     reservation: Arc<ProxyMemoryReservation>,
     bytes: usize,
+}
+
+impl ArchiveOutputMemory {
+    pub(crate) fn capacity(&self) -> usize {
+        self.bytes
+    }
 }
 
 pub(crate) struct SseStreamingMemory {
@@ -1213,6 +1226,11 @@ impl ProxyMemoryReservation {
         self.try_reserve_json_shape(body.len(), nodes)
     }
 
+    fn source_json_charge(bytes: usize, nodes: usize) -> Option<(usize, usize)> {
+        let json = bytes.checked_mul(3)?.checked_add(nodes.checked_mul(256)?)?;
+        Some((json, bytes.clamp(1, 64 * 1024)))
+    }
+
     /// Wait without joining the semaphore FIFO: a large JSON waiter must not
     /// prevent active requests from acquiring small response buffers and releasing
     /// their JSON owners. The caller retains only its locally replayable source.
@@ -1222,17 +1240,26 @@ impl ProxyMemoryReservation {
         nodes: usize,
         mut reclaim: impl FnMut(),
     ) -> Option<ArchiveOutputMemory> {
-        let json = bytes.checked_mul(3)?.checked_add(nodes.checked_mul(256)?)?;
-        let working = 64 * 1024;
+        let (json, working) = Self::source_json_charge(bytes, nodes)?;
         let total = json.checked_add(working)?;
         if total.div_ceil(self.unit_bytes) > self.capacity / self.unit_bytes {
             return None;
         }
+        if let Some(working) = self.try_reserve_source_json(bytes, nodes) {
+            return Some(working);
+        }
+        // Keep speculative parsers paused across retries. Otherwise a new
+        // capture may build a tree only to have the next timer revoke it.
+        let _pressure = self.permits.pressure();
         loop {
-            if let Some(working) = self.try_reserve_source_json(bytes, nodes) {
+            reclaim();
+            // An existing partial unit can cover the remainder. Avoid a lock
+            // and a fresh revocation pass when even the whole units cannot fit.
+            if self.permits.available_permits() >= total / self.unit_bytes
+                && let Some(working) = self.try_reserve_source_json(bytes, nodes)
+            {
                 return Some(working);
             }
-            reclaim();
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
@@ -1242,8 +1269,7 @@ impl ProxyMemoryReservation {
         bytes: usize,
         nodes: usize,
     ) -> Option<ArchiveOutputMemory> {
-        let json = bytes.checked_mul(3)?.checked_add(nodes.checked_mul(256)?)?;
-        let working = 64 * 1024;
+        let (json, working) = Self::source_json_charge(bytes, nodes)?;
         if !self.try_grow(json.checked_add(working)?, 1) {
             return None;
         }
@@ -1531,10 +1557,12 @@ mod tests {
         let waiting = budget.reservation();
         let mut admission = Box::pin(waiting.reserve_source_json(128 * 1024, 1, || {}));
         assert!(futures_util::poll!(&mut admission).is_pending());
+        assert!(budget.idle_snapshot_epoch().is_none());
         assert_eq!(budget.snapshot().0, 768 * 1024);
         // The waiter must not enter the semaphore FIFO ahead of this owner.
         let response = active.try_reserve_archive_output(64 * 1024).unwrap();
         drop(admission);
+        assert!(budget.idle_snapshot_epoch().is_some());
         assert_eq!(budget.snapshot().0, 832 * 1024);
         drop(response);
         active.release(768 * 1024, 1);

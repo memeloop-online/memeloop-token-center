@@ -771,7 +771,14 @@ impl BodyCarrier {
             }
         }
         let digest = hash.finalize();
-        if let Some(page) = page.take() {
+        if let Some(mut page) = page.take() {
+            // EOF freezes the tail. Return unused units before admitting the
+            // tree, keeping the entire Vec capacity paid through all clones.
+            let capacity = page.bytes.capacity();
+            source.memory.trim_carrier_page(&mut page.lease, capacity);
+            if let Some(retained) = &mut page.retained {
+                source.memory.trim_carrier_page(retained, capacity);
+            }
             if page.bytes.len() as u64 == source.length
                 && let Some(mut observer) = capture_json.take()
             {
@@ -1614,6 +1621,23 @@ impl BodyCarrier {
         Ok(self.leased_bytes(Bytes::from(output), lease, None))
     }
 
+    /// Read the entire body into prepaid scratch and reject even same-size
+    /// object substitutions before a slice parser can inspect the bytes.
+    pub(crate) async fn read_verified_page(
+        self: &Arc<Self>,
+        output: &mut [u8],
+        digest: &[u8; 32],
+    ) -> Result<(), AppError> {
+        if output.len() as u64 != self.len() {
+            return Err(AppError::storage("carrier_replay_identity_mismatch"));
+        }
+        self.read_into(0, output).await?;
+        if blake3::hash(output).as_bytes() != digest {
+            return Err(AppError::storage("carrier_replay_identity_mismatch"));
+        }
+        Ok(())
+    }
+
     /// The caller supplies and owns this workspace. RAM slices copy directly;
     /// no second allocation or semaphore acquisition can depend on this source.
     pub(crate) async fn read_into(
@@ -1757,6 +1781,26 @@ mod tests {
         page.append(b"efghi", 9);
         assert_eq!(page.bytes.capacity(), 9);
         assert_eq!(page.bytes, b"abcdefghi");
+    }
+
+    #[tokio::test]
+    async fn frozen_request_tail_keeps_only_its_allocated_capacity_until_last_clone() {
+        let memory = Arc::new(ProxyMemoryBudget::gateway(512 * 1024));
+        let chunks = [Bytes::from(vec![b'x'; 16384]), Bytes::from_static(b"yz")];
+        let source = BodyCarrier::capture(
+            stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>)),
+            CarrierCapture::new(memory.clone(), None, key()),
+        )
+        .await
+        .unwrap();
+        let tail = source.resident_page().unwrap();
+        drop(source);
+        assert_eq!(&tail[16384..], b"yz");
+        assert_eq!(memory.snapshot().0, 32768);
+        assert_eq!(memory.snapshot().2, 32768);
+        drop(tail);
+        assert_eq!(memory.snapshot().0, 0);
+        assert_eq!(memory.snapshot().2, 0);
     }
 
     #[tokio::test]
