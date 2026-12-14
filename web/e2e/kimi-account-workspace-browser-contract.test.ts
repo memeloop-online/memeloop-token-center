@@ -58,7 +58,7 @@ test('account recovery uses the production shell and workspace with contained Fl
       }
       if (request.method() !== 'GET') { unexpected.push(`${request.method()} ${url.pathname}`); return route.abort(); }
       if (url.pathname === '/internal/v1/upstreams') return route.fulfill({ json: accounts });
-      if (url.pathname === '/internal/v1/provider-types') return route.fulfill({ json: providers });
+      if (url.pathname === '/internal/v1/provider-types') return route.fulfill({ json: providers.map(p => ({ ...p, quota_capabilities: { read: true, reset_credit_expiry: p.id === 'openai-codex' } })) });
       if (/^\/internal\/v1\/upstreams\/[^/]+\/quota$/.test(url.pathname)) return route.fulfill({ json: snapshot(quotaReadFixtureResponse(url, eligible)) });
       if (url.pathname.endsWith('/quota-reset/current')) return route.fulfill({ json: operation });
       if (url.pathname.endsWith('/models')) return route.fulfill({ json: { account_id: url.pathname.split('/')[4], credential_generation: 3, status: 'ready', models: [], disabled_models: [], last_attempt_at: now, last_success_at: now, expires_at: now + 3600_000, error_code: null } });

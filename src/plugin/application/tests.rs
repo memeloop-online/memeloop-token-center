@@ -786,10 +786,14 @@ async fn assert_control_revision(state: &AppState, version: &str, revision: i64)
     assert_eq!(manifests[0]["version"], version);
     let providers = control_get(state, "/internal/v1/provider-types").await;
     let pinned = state.clone().pin_application_plugins().await.unwrap();
-    assert_eq!(
-        providers,
-        serde_json::to_value(pinned.providers.list()).unwrap()
-    );
+    let mut expected = serde_json::to_value(pinned.providers.list()).unwrap();
+    for provider in expected.as_array_mut().unwrap() {
+        let capabilities = crate::upstream_quota::QuotaCapabilities::for_provider(
+            provider["id"].as_str().unwrap(),
+        );
+        provider["quota_capabilities"] = serde_json::to_value(capabilities).unwrap();
+    }
+    assert_eq!(providers, expected);
     let status = control_get(state, "/internal/v1/plugin-runtime/candidates").await;
     assert_eq!(status["current"]["revision"], revision);
     assert!(

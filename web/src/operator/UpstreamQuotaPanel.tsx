@@ -8,7 +8,7 @@ import { useQuotaClock } from './useQuotaClock';
 import type { QuotaReadState } from './useUpstreamQuotaReads';
 import './upstreamQuota.css';
 import { UpstreamQuotaReset } from './UpstreamQuotaReset';
-import { Button, DataSurface, FormSection, DetailTooltip, LoadingProgress, LoadingState } from '../design-system';
+import { Button, FormSection, DetailTooltip, LoadingProgress, LoadingState } from '../design-system';
 
 export function UpstreamQuotaDetails({ snapshot, refreshError, diagnostic }: { snapshot: UpstreamQuotaSnapshot; refreshError?: 'quota.readFailed' | 'quota.errorPermission'; diagnostic?: UpstreamQuotaDiagnostic }) {
   const { locale, t } = useI18n();
@@ -69,30 +69,22 @@ export function QuotaResetCreditExpiry({ snapshot, now }: { snapshot: UpstreamQu
  * Rendering without a snapshot performs no request. An actionable snapshot may
  * recover durable local reset state, but never reads supplier quota or mutates it.
  */
-export function UpstreamQuotaResetSection({ accountId, accountName, tenant, token, snapshot, readFailed = false, canRecover = false, onQuotaChanged, resetSettings }: {
+export function UpstreamQuotaResetSection({ accountId, accountName, tenant, token, snapshot, canRecover = false, onQuotaChanged, resetSettings }: {
   accountId: string; accountName: string; tenant: string; token: string;
   snapshot?: UpstreamQuotaSnapshot; readFailed?: boolean; canRecover?: boolean; onQuotaChanged?: () => void; resetSettings?: ReactNode;
 }) {
   const { t, locale } = useI18n();
   const capability = snapshot?.reset_capability;
-  if (capability?.provider_supported === false
-    || (snapshot?.status === 'unsupported' && !capability?.implementation_available)) return null;
-  const resetMessage = capability?.provider_supported == null ? 'quota.resetUnknown'
-    : !capability.implementation_available ? 'quota.resetNotIntegrated' : 'quota.resetAvailable';
-  const actionable = capability?.provider_supported === true && capability.implementation_available;
+  if (!snapshot || snapshot.status === 'unsupported' || !capability?.provider_supported || !capability.implementation_available) {
+    return resetSettings ? <div className="upstream-quota-reset">{resetSettings}</div> : null;
+  }
   return <section className="upstream-quota-reset" aria-label={t('quota.resetCapability')}><FormSection title={t('quota.resetCapability')}>
     <div className="upstream-quota-reset-heading">
       {capability?.available_credits !== null && capability?.available_credits !== undefined && <span>{t('quota.resetCredits', { available: formatNumber(capability.available_credits, locale), applicable: capability.applicable_credits === null ? '—' : formatNumber(capability.applicable_credits, locale) })}</span>}
     </div>
-    {snapshot ? <>
-      {!actionable && <p>{t(resetMessage)}</p>}
       {snapshot.provider === 'openai-codex' && <QuotaResetCreditExpiry snapshot={snapshot} />}
       {capability?.credit_error_code && <p>{t('quota.resetCreditsUnavailable')} {t(quotaReadErrorMessage(capability.credit_error_code))}</p>}
-      {actionable && <UpstreamQuotaReset accountId={accountId} accountName={accountName} tenant={tenant} token={token} snapshot={snapshot} canRecover={canRecover} onQuotaChanged={onQuotaChanged} />}
-    </> : <>
-      <p role="status">{t(readFailed ? 'quota.resetDiscoveryFailed' : 'quota.resetDiscoveryPending')}</p>
-      <Button type="button" appearance="secondary" disabled>{t('quota.resetAction')}</Button>
-    </>}
+    <UpstreamQuotaReset accountId={accountId} accountName={accountName} tenant={tenant} token={token} snapshot={snapshot} canRecover={canRecover} onQuotaChanged={onQuotaChanged} />
     {resetSettings}
   </FormSection></section>;
 }
@@ -149,7 +141,7 @@ export function UpstreamQuota({ accountId, accountName = accountId, credentialGe
       if (scopeRef.current === scope && !controller.signal.aborted) setBusy(false);
     }
   }
-  return <DataSurface className="upstream-quota" aria-label={t('quota.title')} aria-busy={busy}>
+  return <section className="upstream-quota" aria-label={t('quota.title')} aria-busy={busy}>
     <div className="upstream-quota-heading"><h3>{t('quota.title')}</h3><Button type="button" appearance="secondary" disabled={busy || !tenant || refreshDisabled} onClick={() => void load()}>{t(busy ? 'common.loading' : snapshot ? 'quota.refresh' : 'quota.view')}</Button></div>
     {(error || diagnostic?.error_code) && !snapshot && <div className="notice error" role="alert" data-quota-error-code={diagnostic?.error_code ?? undefined} data-quota-cache-hit={String(diagnostic?.cache_hit ?? false)} data-quota-attempt-count={diagnostic?.attempts.length ?? 0}><p>{t(diagnostic?.error_code && diagnostic.error_code !== 'quota_not_authorized' ? quotaReadErrorMessage(diagnostic.error_code) : error ?? quotaReadErrorMessage(diagnostic?.error_code))}</p></div>}
     <LoadingProgress active={busy && Boolean(snapshot)} label={t('common.loading')} />
@@ -157,5 +149,5 @@ export function UpstreamQuota({ accountId, accountName = accountId, credentialGe
     {!snapshot && !busy && !error && <p>{t(tenant ? 'quota.notLoaded' : 'quota.selectTenant')}</p>}
     {snapshot && <UpstreamQuotaDetails snapshot={snapshot} refreshError={error} diagnostic={diagnostic} />}
     <UpstreamQuotaResetSection key={scope} accountId={accountId} accountName={accountName} tenant={tenant} token={token} snapshot={snapshot} readFailed={Boolean(error || diagnostic?.error_code)} canRecover={canRecover} onQuotaChanged={() => setRefreshAfterReset(scope)} resetSettings={resetSettings?.(snapshot)} />
-  </DataSurface>;
+  </section>;
 }

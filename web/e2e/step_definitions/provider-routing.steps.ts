@@ -265,52 +265,18 @@ Then('租户边界和未认证请求在解析正文前生效', async function ()
 When('管理员维护统一上游和模型路由', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const seed = runtime.requireSeed();
-  const bulkQuotaReads = new Set<Promise<void>>();
-  const accountIds = [seed.upstreamId, seed.otherUpstreamId];
-  if (runtime.oidcOAuthAccount) accountIds.push(runtime.oidcOAuthAccount.id);
-  const quotaPaths = accountIds.map(id => `/internal/v1/upstreams/${id}/quota`);
-  const startedQuotaReads = new Map(quotaPaths.map(path => [path, 0]));
+  // The seeded http-json driver has no quota adapter, including when used for OAuth.
+  const quotaReads: string[] = [];
   const trackBulkQuotaRead = (request: Request) => {
     const url = new URL(request.url());
-    if (request.method() !== 'GET' || url.origin !== (runtime.oidc?.origin ?? baseURL.origin) || !startedQuotaReads.has(url.pathname)
-      || url.searchParams.get('tenant_external_id') !== tenant
-      || url.searchParams.get('fresh') !== 'true' || url.searchParams.get('trigger') !== 'bulk') return;
-    startedQuotaReads.set(url.pathname, startedQuotaReads.get(url.pathname)! + 1);
-    const completed = (async () => {
-      const response = await request.response();
-      assert.ok(response, 'an initiated bulk quota read must return before leaving the account page');
-      assert.equal(response.status(), 200);
-      assert.equal(await response.finished(), null, 'bulk quota response must complete before navigation');
-    })();
-    void completed.catch(() => undefined);
-    bulkQuotaReads.add(completed);
+    if (url.pathname.endsWith('/quota')) quotaReads.push(url.pathname);
   };
   page.on('request', trackBulkQuotaRead);
-  const expectQuotaBatch = (expectedPaths: readonly string[]) => {
-    const before = new Map(startedQuotaReads);
-    return async () => {
-      await eventually(() => {
-        for (const path of expectedPaths) assert.ok(startedQuotaReads.get(path)! > before.get(path)!,
-          'each expected seeded account must start its own quota read');
-      });
-      while (bulkQuotaReads.size) {
-        const batch = [...bulkQuotaReads];
-        for (const completed of batch) bulkQuotaReads.delete(completed);
-        await Promise.all(batch);
-      }
-      const count = [...startedQuotaReads.values()].reduce((sum, value) => sum + value, 0);
-      const toolbar = page.locator('.quota-read-toolbar');
-      await assertExactText(toolbar.getByRole('status'), `已完成 ${expectedPaths.length} / ${expectedPaths.length}，结果见各账号`);
-      assert.equal(await toolbar.getByRole('button', { name: '刷新全部上游额度', exact: true }).isEnabled(), true);
-      assert.equal([...startedQuotaReads.values()].reduce((sum, value) => sum + value, 0), count,
-        'the completed UI batch must not start another read while sealing navigation');
-      return count;
-    };
+  const assertProviderList = async () => {
+    await assertVisible(page.locator(`[data-upstream-id="${seed.upstreamId}"]`));
+    await assertNoCount(page.locator('.quota-read-toolbar'));
+    assert.deepEqual(quotaReads, []);
   };
-  const assertQuotaBatchClosed = (count: number) => assert.equal(
-    [...startedQuotaReads.values()].reduce((sum, value) => sum + value, 0), count,
-    'navigation must not leave an unobserved new quota batch behind');
-  const firstQuotaBatch = expectQuotaBatch(quotaPaths);
   const groupListRequests: string[] = [];
   const trackGroupList = (request: Request) => {
     const url = new URL(request.url());
@@ -330,7 +296,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
     if (await menu.getAttribute('aria-expanded') !== 'true') await menu.click();
   }
   const proxyGroupsLink = page.locator('.app-navigation a[href="/proxy-groups"]');
-  const firstQuotaCount = await firstQuotaBatch();
+  await assertProviderList();
   await assertNoCount(proxyGroupsLink);
   // A tenant operator cannot navigate to global proxy groups. A saved URL
   // must resolve to the first permitted page without mounting the workspace.
@@ -338,7 +304,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   assert.equal(bookmarked?.status(), 200);
   await page.waitForURL(url => url.pathname === '/');
   await page.locator('.overview-trends .overview-trend-grid').waitFor();
-  assertQuotaBatchClosed(firstQuotaCount);
+  assert.deepEqual(quotaReads, []);
   const proxyGroups = page.locator('.proxy-groups-page');
   await assertNoCount(proxyGroupsLink);
   await assertNoCount(proxyGroups);
@@ -346,11 +312,10 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await assertNoCount(proxyGroups.getByRole('button', { name: '新建代理组', exact: true }));
   await assertNoCount(proxyGroups.locator('form'));
   assert.deepEqual(groupListRequests, []);
-  const returnedQuotaBatch = expectQuotaBatch(quotaPaths);
   await openAppRoute(page, 'operator', 'providers');
   await assertVisible(page.locator('.provider-list'));
   assert.equal(new URL(page.url()).pathname, '/providers');
-  await returnedQuotaBatch();
+  await assertProviderList();
   const onboarding = page.locator('.create-journey');
   await onboarding.locator('[data-workspace-toggle]').click();
   await assertVisible(onboarding.getByRole('button', { name: 'API 凭据', exact: true }));
@@ -396,7 +361,6 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
       && url.pathname === `/internal/v1/upstreams/${seed.upstreamId}`;
   });
   await providerWorkspace.getByRole('button', { name: '危险操作', exact: true }).click();
-  const disabledQuotaBatch = expectQuotaBatch(quotaPaths.filter(path => path !== quotaPaths[0]));
   await providerWorkspace.getByRole('button', { name: '停用', exact: true }).click();
   assert.equal((await disabledProvider).status(), 200);
   await assertContains(providerWorkspace, '已停用');
@@ -406,10 +370,9 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await page.locator('[data-resource-list-status-filter]').getByRole('button', { name: /显示非正常状态/ }).click();
   await assertContains(providerAccount, '已停用');
   await assertNotContains(providerAccount, '上游限流中');
-  await disabledQuotaBatch();
+  await assertProviderList();
   await providerAccount.getByRole('button', { name: '管理账号', exact: true }).click();
   await providerWorkspace.getByRole('button', { name: '危险操作', exact: true }).click();
-  const enabledQuotaBatch = expectQuotaBatch(quotaPaths);
   await providerWorkspace.getByRole('button', { name: '启用', exact: true }).click();
   await assertContains(providerWorkspace, '正常');
   await providerWorkspace.getByRole('button', { name: '返回账号列表', exact: true }).click();
@@ -417,13 +380,13 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   const enabledAccountStatus = providerAccount.locator('.provider-directory-summary > .status');
   await assertVisible(enabledAccountStatus);
   await assertExactText(enabledAccountStatus, '已启用');
-  const finalQuotaCount = await enabledQuotaBatch();
+  await assertProviderList();
   await onboarding.locator('[data-workspace-toggle]').click();
   await onboarding.getByRole('button', { name: '账户授权', exact: true }).click();
   await assertContains(onboarding.getByLabel('服务提供商'), 'OpenAI Codex');
 
   const leaveAuthorization = page.getByRole('dialog', { name: '请确认操作', exact: true });
-  assertQuotaBatchClosed(finalQuotaCount);
+  assert.deepEqual(quotaReads, []);
   await Promise.all([
     openAppRoute(page, 'operator', 'routes'),
     (async () => {
@@ -434,7 +397,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
     })(),
   ]);
   await assertNoCount(leaveAuthorization);
-  assertQuotaBatchClosed(finalQuotaCount);
+  assert.deepEqual(quotaReads, []);
   page.off('request', trackBulkQuotaRead);
   page.off('request', trackGroupList);
   assert.deepEqual(groupListRequests, [], 'tenant operator must never probe the global-only group list');

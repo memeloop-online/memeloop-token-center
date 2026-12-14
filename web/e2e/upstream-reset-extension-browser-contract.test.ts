@@ -35,7 +35,7 @@ test('reset extensions receive only the current account and render before quota 
     assert.equal(await settings.getAttribute('data-account'), 'account-one');
     assert.equal(await settings.getAttribute('data-provider'), 'openai-codex');
     assert.equal(await page.getByTestId('navigation-count').innerText(), '0');
-    assert.equal(await page.getByRole('button', { name: 'Reset upstream quota', exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole('button', { name: 'Reset upstream quota', exact: true }).count(), 0);
     await page.getByRole('button', { name: 'Change account' }).click();
     await page.waitForFunction(() => document.querySelector('[data-testid="account-settings"]')?.getAttribute('data-account') === 'account-two');
     await page.getByRole('button', { name: 'Change tenant' }).click();
@@ -46,7 +46,7 @@ test('reset extensions receive only the current account and render before quota 
     }
     await page.getByRole('button', { name: 'Remove extension' }).click();
     await settings.waitFor({ state: 'detached' });
-    assert.equal(await page.getByRole('button', { name: 'Reset upstream quota', exact: true }).count(), 1);
+    assert.equal(await page.getByRole('button', { name: 'Reset upstream quota', exact: true }).count(), 0);
     assert.deepEqual(unexpected, []);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await server.close(); }
