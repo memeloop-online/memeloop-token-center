@@ -458,6 +458,11 @@ pub(crate) struct OperatorOidcTiming {
 }
 
 impl OperatorOidcTiming {
+    // Cover three calendar months including a daylight-saving change.
+    pub(crate) const SESSION_SECONDS: u32 = 93 * 24 * 60 * 60;
+    pub(crate) const MEMBERSHIP_SECONDS: u32 = 900;
+    pub(crate) const FLOW_SECONDS: u32 = 300;
+
     pub(crate) fn from_env() -> Result<Self, ConfigError> {
         Self::load(env_u32)
     }
@@ -473,10 +478,13 @@ impl OperatorOidcTiming {
             Ok(seconds)
         };
         Ok(Self {
-            // Cover three calendar months including a daylight-saving change.
-            session: positive("MTC_OPERATOR_OIDC_SESSION_SECONDS", 93 * 24 * 60 * 60)?.into(),
-            membership: positive("MTC_OPERATOR_OIDC_MEMBERSHIP_SECONDS", 900)?.into(),
-            flow: positive("MTC_OPERATOR_OIDC_FLOW_SECONDS", 300)?.into(),
+            session: positive("MTC_OPERATOR_OIDC_SESSION_SECONDS", Self::SESSION_SECONDS)?.into(),
+            membership: positive(
+                "MTC_OPERATOR_OIDC_MEMBERSHIP_SECONDS",
+                Self::MEMBERSHIP_SECONDS,
+            )?
+            .into(),
+            flow: positive("MTC_OPERATOR_OIDC_FLOW_SECONDS", Self::FLOW_SECONDS)?.into(),
         })
     }
 }

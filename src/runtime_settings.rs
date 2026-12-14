@@ -1,4 +1,6 @@
-use crate::{db::Database, error::AppError, http_settings::MAX_SAFE_INTEGER};
+use crate::{
+    config::OperatorOidcTiming, db::Database, error::AppError, http_settings::MAX_SAFE_INTEGER,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -114,9 +116,24 @@ const POLICIES: &[(&str, u64, u64, Option<u64>)] = &[
         RuntimeSettings::DEFAULT_RAW_BODY_BACKUP_ENABLED as u64,
         None,
     ),
-    ("operator_oidc_session_seconds", 1, 93 * 24 * 60 * 60, None),
-    ("operator_oidc_membership_seconds", 1, 900, None),
-    ("operator_oidc_flow_seconds", 1, 300, None),
+    (
+        "operator_oidc_session_seconds",
+        1,
+        OperatorOidcTiming::SESSION_SECONDS as u64,
+        None,
+    ),
+    (
+        "operator_oidc_membership_seconds",
+        1,
+        OperatorOidcTiming::MEMBERSHIP_SECONDS as u64,
+        None,
+    ),
+    (
+        "operator_oidc_flow_seconds",
+        1,
+        OperatorOidcTiming::FLOW_SECONDS as u64,
+        None,
+    ),
     ("group_routing_preparation_timeout_millis", 0, 250, None),
     ("database_max_connections", 1, 4, None),
     ("database_aux_pool_max_connections", 1, 2, None),
@@ -182,6 +199,23 @@ pub(crate) fn validate(settings: &Overrides) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oidc_inheritance_preview_matches_login_configuration() {
+        let settings = RuntimeSettings::default();
+        let defaults = OperatorOidcTiming::load(|_, default| Ok(default)).unwrap();
+        let view = settings.view_with(|_| None);
+        for (key, seconds) in [
+            ("operator_oidc_session_seconds", defaults.session),
+            ("operator_oidc_membership_seconds", defaults.membership),
+            ("operator_oidc_flow_seconds", defaults.flow),
+        ] {
+            let item = &view["effective"][key];
+            assert_eq!(item["source"], "application_default");
+            assert_eq!(item["value"], seconds);
+            assert_eq!(item["inherited_value"], seconds);
+        }
+    }
 
     #[test]
     fn raw_backup_switch_preserves_zero_and_previews_clear_to_helm_or_default() {
