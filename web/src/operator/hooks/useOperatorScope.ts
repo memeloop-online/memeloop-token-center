@@ -202,7 +202,12 @@ export function useOperatorScope() {
     void refreshTenants();
     // Focus may arrive between pointerdown and click. Keep the sign-in link
     // mounted while checking for a login in another tab.
-    const revalidate = () => { void refreshTenants(true, true); };
+    const revalidate = () => {
+      if (scopeRead.current || signOutRead.current) return;
+      const verified = stateRef.current.validated;
+      const pending = refreshTenants(true, true);
+      if (verified) setOperatorSessionWrites(writeOwner.current, undefined, pending);
+    };
     window.addEventListener('focus', revalidate);
     return () => {
       directoryAttempt.discard();
