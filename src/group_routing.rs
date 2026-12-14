@@ -339,7 +339,15 @@ pub(crate) async fn prepare(
     session_identity: Option<crate::db::allocation::AllocationSession<'_>>,
 ) -> Result<(), AppError> {
     state.group_routing = None;
-    let stage_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+    let now = tokio::time::Instant::now();
+    let timeout = Duration::from_millis(state.runtime_settings.resolve(
+        "group_routing_preparation_timeout_millis",
+        state.config.group_routing_preparation_timeout_millis.into(),
+    ));
+    let stage_deadline = deadline.min(now + timeout);
+    if stage_deadline <= now {
+        return Ok(());
+    }
     match tokio::time::timeout_at(
         stage_deadline,
         prepare_inner(
@@ -347,7 +355,7 @@ pub(crate) async fn prepare(
             tenant_id,
             selection_seed,
             request_id,
-            deadline,
+            (deadline, stage_deadline),
             candidates,
             session_identity,
         ),
@@ -371,14 +379,13 @@ async fn prepare_inner(
     tenant_id: Uuid,
     selection_seed: Uuid,
     request_id: Uuid,
-    deadline: tokio::time::Instant,
+    (deadline, hook_deadline): (tokio::time::Instant, tokio::time::Instant),
     candidates: &mut [AuthorizedUpstreamCandidate],
     session_identity: Option<crate::db::allocation::AllocationSession<'_>>,
 ) -> Result<(), AppError> {
     let started = tokio::time::Instant::now();
-    // Many overlapping groups must not multiply per-component execution into
-    // an unbounded request stall. Only one blocking hook is ever outstanding.
-    let hook_deadline = deadline.min(started + Duration::from_millis(250));
+    // All groups share the preparation deadline. Recovery directives still
+    // use the native request deadline, which preparation cannot extend.
     let remaining_deadline_ms = deadline.saturating_duration_since(started).as_millis() as u64;
     let seed = u64::from_le_bytes(selection_seed.as_bytes()[..8].try_into().unwrap());
     let mut buckets = StrategyBuckets::new();
@@ -398,7 +405,7 @@ async fn prepare_inner(
         .collect::<Vec<_>>();
     // The authorized candidate batch already returns no bindings for native
     // groups. A tenant-wide existence preflight would add a serial DB round
-    // trip inside the same 250ms preparation budget, without authorizing data.
+    // trip inside the same preparation budget, without authorizing data.
     let binding_snapshot = SnapshotPhase::new(request_id, "group_routing_candidate_snapshot");
     let bindings = state
         .db

@@ -59,7 +59,7 @@ spec:
                   name: {{ .Values.config.databaseUrlSecret.name }}
                   key: {{ .Values.config.databaseUrlSecret.key }}
             - name: MTC_DATABASE_MAX_CONNECTIONS
-              value: {{ .Values.config.databaseMaxConnections | quote }}
+              value: {{ printf "%d" (int64 .Values.config.databaseMaxConnections) | quote }}
             # Config parsing currently requires credentials even though the
             # migrate command never authenticates them. The token below is a
             # non-authenticating 32-byte sentinel that satisfies config parsing.

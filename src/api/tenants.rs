@@ -17,9 +17,14 @@ pub(in crate::api) async fn list_tenant_management(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
-    let service = require_service(&headers, &state, "tenants:read").await?;
+    let (service, epoch) =
+        super::control_requests::require_directory_service(&headers, &state, "tenants:read")
+            .await?;
     require_global_service(&service)?;
-    Ok(Json(state.db.list_tenant_management().await?))
+    super::control_requests::directory_response(
+        Json(state.db.list_tenant_management().await?),
+        epoch,
+    )
 }
 
 pub(in crate::api) async fn create_tenant(

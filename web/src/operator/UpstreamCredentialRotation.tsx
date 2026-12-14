@@ -9,6 +9,8 @@ import { SecureSchemaField } from '../SecureSchemaField';
 import { prepareSecretForm } from '../secretSchema';
 import { safeValidator } from '../safeValidator';
 import type { ProviderType, UpstreamAccount } from '../types';
+import { isPendingApiKey } from './providerAccountState';
+import { apiKeyCredentialSchema } from './providerConnectionMethods';
 import { upstreamRotationCopy } from './upstreamRotationCopy';
 import { upstreamRotationSchema, upstreamRotationUiSchema } from './upstreamRotationSchema';
 import './upstreamCredentialRotation.css';
@@ -59,7 +61,11 @@ export function UpstreamCredentialRotation({ account, provider, token, allowed, 
   const controller = useRef<AbortController | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<keyof Pick<typeof copy, 'failed' | 'invalid' | 'forbidden' | 'conflict' | 'required'> | ''>('');
-  const prepared = useMemo(() => prepareSecretForm(upstreamRotationSchema(provider.credential_schema as RJSFSchema, locale), safeValidator), [provider.credential_schema, locale]);
+  const firstKey = isPendingApiKey(account);
+  const prepared = useMemo(() => {
+    const schema = firstKey ? apiKeyCredentialSchema(provider.credential_schema) : provider.credential_schema;
+    return schema && prepareSecretForm(upstreamRotationSchema(schema as RJSFSchema, locale), safeValidator);
+  }, [provider.credential_schema, firstKey, locale]);
   useLayoutEffect(() => { title.current?.focus(); }, []);
   useLayoutEffect(() => { if (error && !busy) feedback.current?.focus(); }, [error, busy]);
   useEffect(() => () => { controller.current?.abort(); }, []);
@@ -89,14 +95,14 @@ export function UpstreamCredentialRotation({ account, provider, token, allowed, 
 
   return <article className="create-resource create-journey upstream-credential-rotation" data-open="true" aria-labelledby={`${id}-title`} aria-busy={busy}>
     <header className="journey-heading">
-      <h2 id={`${id}-title`} ref={title} tabIndex={-1}>{t('providers.rotateFor', { name: account.name })}</h2>
+      <h2 id={`${id}-title`} ref={title} tabIndex={-1}>{t(firstKey ? 'providers.fillApiKeyFor' : 'providers.rotateFor', { name: account.name })}</h2>
       <Button appearance="subtle" type="button" disabled={busy} onClick={onBack}>{copy.close}</Button>
     </header>
     <div className="create-resource-body form-panel">
-      <p>{copy.oldCredential}</p>
+      <p>{firstKey ? copy.firstKey : copy.oldCredential}</p>
       {!canSubmit && <p role="note">{copy.denied}</p>}
       <div ref={feedback} tabIndex={-1} role={error ? 'alert' : undefined}>{error && copy[error]}</div>
-      <FormSection title={copy.fields}>
+      {prepared ? <FormSection title={firstKey ? copy.types.api_key : copy.fields}>
         <RjsfForm key={locale} idPrefix={`${id}-credential`} schema={prepared.schema} validator={safeValidator}
           formContext={{ fluentSecrets: true }}
           uiSchema={upstreamRotationUiSchema(locale)} fields={{ SchemaField: SecureSchemaField }}
@@ -110,7 +116,7 @@ export function UpstreamCredentialRotation({ account, provider, token, allowed, 
             <Button appearance="primary" type="submit" disabled={!canSubmit || busy}>{busy ? copy.saving : copy.submit}</Button>
           </div>
         </RjsfForm>
-      </FormSection>
+      </FormSection> : <p role="alert">{t('providers.schemaMissing')}</p>}
     </div>
   </article>;
 }

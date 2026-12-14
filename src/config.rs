@@ -51,6 +51,10 @@ const fn default_terminal_projection_enabled() -> bool {
 /// opt into enforcement explicitly after the mixed-version window closes.
 const DEFAULT_FAILURE_DOMAIN_ENFORCEMENT_ENABLED: bool = false;
 
+const fn default_group_routing_preparation_timeout_millis() -> u32 {
+    250
+}
+
 /// Global circuit-breaker safety defaults. Provider/account transport policy
 /// may narrow or tune supported recovery controls at runtime; these values
 /// remain the bounded fallback and lease timing authority.
@@ -191,6 +195,10 @@ pub struct Config {
     pub database_max_connections: u32,
     #[serde(default = "default_database_aux_pool_max_connections")]
     pub database_aux_pool_max_connections: u32,
+    #[serde(default)]
+    pub projection_batch_limit: Option<std::num::NonZeroU32>,
+    #[serde(default)]
+    pub conversation_projection_concurrency: Option<std::num::NonZeroU32>,
     #[serde(default = "default_terminal_projection_enabled")]
     pub terminal_projection_enabled: bool,
     #[serde(default)]
@@ -214,6 +222,8 @@ pub struct Config {
     pub responses_body_read_concurrency: u32,
     /// Shared per-upstream-account circuit-breaker and half-open probe timings.
     pub upstream_health: UpstreamHealthConfig,
+    #[serde(default = "default_group_routing_preparation_timeout_millis")]
+    pub group_routing_preparation_timeout_millis: u32,
     pub quota_observation_interval_millis: u32,
     pub quota_observation_batch_limit: u32,
     pub quota_observation_timeout_millis: u32,
@@ -310,6 +320,10 @@ impl std::fmt::Debug for Config {
                 &self.responses_body_read_concurrency,
             )
             .field("upstream_health", &self.upstream_health)
+            .field(
+                "group_routing_preparation_timeout_millis",
+                &self.group_routing_preparation_timeout_millis,
+            )
             .field("run_migrations_on_start", &self.run_migrations_on_start)
             .field("key_pepper", &"[redacted]")
             .field("service_token", &"[redacted]")
@@ -434,8 +448,40 @@ impl S3Timeouts {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OperatorOidcTiming {
+    pub session: i64,
+    pub membership: i64,
+    pub flow: i64,
+}
+
+impl OperatorOidcTiming {
+    pub(crate) fn from_env() -> Result<Self, ConfigError> {
+        Self::load(env_u32)
+    }
+
+    pub(crate) fn load(
+        read: impl Fn(&'static str, u32) -> Result<u32, ConfigError>,
+    ) -> Result<Self, ConfigError> {
+        let positive = |name, default| {
+            let seconds = read(name, default)?;
+            if seconds == 0 {
+                return Err(ConfigError::InvalidInteger(name, seconds.to_string()));
+            }
+            Ok(seconds)
+        };
+        Ok(Self {
+            // Cover three calendar months including a daylight-saving change.
+            session: positive("MTC_OPERATOR_OIDC_SESSION_SECONDS", 93 * 24 * 60 * 60)?.into(),
+            membership: positive("MTC_OPERATOR_OIDC_MEMBERSHIP_SECONDS", 900)?.into(),
+            flow: positive("MTC_OPERATOR_OIDC_FLOW_SECONDS", 300)?.into(),
+        })
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
+        OperatorOidcTiming::from_env()?;
         let archive_backend = production_archive_backend(&env_string("MTC_ARCHIVE_BACKEND", "s3"))?;
 
         let key_pepper = required("MTC_KEY_PEPPER")?;
@@ -476,8 +522,16 @@ impl Config {
             ),
             // 不再对连接数做上限夹取：容量应由部署规模决定，而不是代码常量。
             // 只保留下限 1，因为 0 会让 sqlx 连接池无法工作。
-            database_max_connections: env_u32("MTC_DATABASE_MAX_CONNECTIONS", 4)?,
-            database_aux_pool_max_connections: env_u32("MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS", 2)?,
+            database_max_connections: optional_positive_u32("MTC_DATABASE_MAX_CONNECTIONS")?
+                .map_or(4, |n| n.get()),
+            database_aux_pool_max_connections: optional_positive_u32(
+                "MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS",
+            )?
+            .map_or_else(default_database_aux_pool_max_connections, |n| n.get()),
+            projection_batch_limit: optional_positive_u32("MTC_PROJECTION_BATCH_LIMIT")?,
+            conversation_projection_concurrency: optional_positive_u32(
+                "MTC_CONVERSATION_PROJECTION_CONCURRENCY",
+            )?,
             terminal_projection_enabled: env_bool(
                 "MTC_TERMINAL_PROJECTION_ENABLED",
                 DEFAULT_TERMINAL_PROJECTION_ENABLED,
@@ -511,6 +565,10 @@ impl Config {
                 DEFAULT_RESPONSES_BODY_READ_CONCURRENCY,
             )?),
             upstream_health,
+            group_routing_preparation_timeout_millis: env_u32(
+                "MTC_GROUP_ROUTING_PREPARATION_TIMEOUT_MILLIS",
+                default_group_routing_preparation_timeout_millis(),
+            )?,
             quota_observation_interval_millis: env_u32(
                 "MTC_QUOTA_OBSERVATION_INTERVAL_MILLIS",
                 10_000,
@@ -622,6 +680,8 @@ impl Config {
             database_url,
             database_max_connections: 8,
             database_aux_pool_max_connections: 2,
+            projection_batch_limit: None,
+            conversation_projection_concurrency: None,
             terminal_projection_enabled: false,
             deferred_request_events: DeferredRequestEvents::Off,
             proxy_memory_budget_bytes: DEFAULT_PROXY_MEMORY_BUDGET_BYTES,
@@ -634,6 +694,8 @@ impl Config {
             audio_body_max_bytes: DEFAULT_AUDIO_BODY_MAX_BYTES,
             responses_body_read_concurrency: DEFAULT_RESPONSES_BODY_READ_CONCURRENCY,
             upstream_health: UpstreamHealthConfig::DEFAULT,
+            group_routing_preparation_timeout_millis:
+                default_group_routing_preparation_timeout_millis(),
             quota_observation_interval_millis: 10_000,
             quota_observation_batch_limit: 4,
             quota_observation_timeout_millis: 10_000,
@@ -763,6 +825,17 @@ fn env_bool(name: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+fn optional_positive_u32(name: &'static str) -> Result<Option<std::num::NonZeroU32>, ConfigError> {
+    match env::var(name) {
+        Ok(value) => value
+            .parse()
+            .map(Some)
+            .map_err(|_| ConfigError::InvalidPositiveInteger(name)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidPositiveInteger(name)),
+    }
+}
+
 fn env_u32(name: &'static str, default: u32) -> Result<u32, ConfigError> {
     match env::var(name) {
         Ok(value) => value
@@ -846,6 +919,8 @@ pub enum ConfigError {
     InvalidArchiveBackend(String),
     #[error("{0} must be an unsigned integer, received {1}")]
     InvalidInteger(&'static str, String),
+    #[error("{0} must be a positive 32-bit integer")]
+    InvalidPositiveInteger(&'static str),
     #[error("invalid upstream health configuration: {0}")]
     InvalidUpstreamHealthConfig(&'static str),
     #[error("{0} must be a credential-free public HTTPS URL")]
