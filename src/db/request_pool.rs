@@ -567,7 +567,6 @@ mod tests {
         sqlx::any::install_default_drivers();
         let inner = AnyPoolOptions::new()
             .max_connections(1)
-            .acquire_timeout(Duration::from_millis(20))
             .connect("sqlite::memory:")
             .await
             .unwrap();
@@ -585,6 +584,15 @@ mod tests {
         pool.backend = DatabaseBackend::PostgreSql;
         let held = pool.acquire().await.unwrap();
         (pool, held)
+    }
+
+    // Advance only the held-slot wait. SQLite setup and queries use real time.
+    async fn assert_still_queued<T>(pool: &RequestPool, pending: &mut tokio::task::JoinHandle<T>) {
+        tokio::time::pause();
+        let outcome = tokio::time::timeout(pool.options().get_acquire_timeout() * 3, pending).await;
+        tokio::time::resume();
+        assert!(outcome.is_err());
+        assert_eq!(pool.diagnostics.snapshot().0, 1);
     }
 
     #[tokio::test]
@@ -612,10 +620,12 @@ mod tests {
         assert!(futures_util::poll!(&mut second).is_pending());
         // Poll only the older waiter after its timeout. A cancelled and
         // re-created SQLx acquisition would now be behind the younger waiter.
+        tokio::time::pause();
         for _ in 0..2 {
-            tokio::time::sleep(pool.options().get_acquire_timeout() * 2).await;
+            tokio::time::advance(pool.options().get_acquire_timeout() * 2).await;
             assert!(futures_util::poll!(&mut first).is_pending());
         }
+        tokio::time::resume();
         assert_eq!(pool.diagnostics.snapshot().0, 2);
         held.return_to_pool().await;
         let mut acquired = tokio::time::timeout(Duration::from_secs(2), &mut first)
@@ -659,11 +669,7 @@ mod tests {
                     }
                 }
             });
-            assert!(
-                tokio::time::timeout(Duration::from_millis(70), &mut pending)
-                    .await
-                    .is_err()
-            );
+            assert_still_queued(&pool, &mut pending).await;
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT n FROM executions")
                     .fetch_one(&mut *held)
@@ -694,16 +700,7 @@ mod tests {
                 .execute(&client)
                 .await
         });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(70), &mut pending)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            pool.diagnostics.snapshot().0,
-            1,
-            "the held-slot wait is observable"
-        );
+        assert_still_queued(&pool, &mut pending).await;
         pending.abort();
         assert!(pending.await.unwrap_err().is_cancelled());
         assert_eq!(
