@@ -6,7 +6,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 const COOKIE: &str = "__Host-mtc-operator";
-const FLOW_COOKIE: &str = "__Host-mtc-operator-flow";
+fn flow_cookie(state: &str) -> String {
+    format!("__Host-mtc-operator-flow-{}", digest(state))
+}
 
 fn session_seconds(
     timing: OperatorOidcTiming,
@@ -137,9 +139,11 @@ fn digest(s: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(s.as_bytes()))
 }
 fn cookie(headers: &HeaderMap, name: &str) -> Result<String, AppError> {
-    let raw = only_header(headers, "cookie").ok_or(AppError::Unauthorized)?;
-    let mut found = raw
-        .split(';')
+    let mut found = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
         .filter(|(key, _)| *key == name)
         .map(|(_, v)| v);
@@ -278,7 +282,13 @@ pub(in crate::api) async fn login(
         ("code_challenge_method", "S256"),
     ]);
     let mut response = Redirect::to(url.as_str()).into_response();
-    set_cookie(&mut response, FLOW_COOKIE, &binding, timing.flow, "Lax")?;
+    set_cookie(
+        &mut response,
+        &flow_cookie(&flow.state),
+        &binding,
+        timing.flow,
+        "Lax",
+    )?;
     Ok(response)
 }
 #[derive(Deserialize)]
@@ -358,20 +368,42 @@ pub(in crate::api) async fn callback(
     headers: HeaderMap,
     Query(input): Query<Callback>,
 ) -> Result<Response, AppError> {
+    let mut stage = "configuration";
+    let result = finish_login(state, headers, input, &mut stage).await;
+    if result.is_err() {
+        tracing::warn!(stage, "operator OIDC callback failed");
+    } else {
+        tracing::info!("operator OIDC session issued");
+    }
+    result
+}
+
+async fn finish_login(
+    state: AppState,
+    headers: HeaderMap,
+    input: Callback,
+    stage: &mut &'static str,
+) -> Result<Response, AppError> {
     let config = OidcConfig::configured().ok_or(AppError::NotFound)?;
-    let binding = cookie(&headers, FLOW_COOKIE)?;
+    *stage = "flow_cookie";
+    let name = flow_cookie(&input.state);
+    let binding = cookie(&headers, &name)?;
+    *stage = "flow_lookup";
     let now = crate::db::unix_millis() / 1000;
     let raw = state
         .db
         .read_operator_session(&format!("flow:{}", digest(&binding)), now, true)
         .await?;
+    *stage = "flow_state";
     let flow: Flow = serde_json::from_str(&raw).map_err(|_| AppError::Unauthorized)?;
     use subtle::ConstantTimeEq;
     if !bool::from(flow.state.as_bytes().ct_eq(input.state.as_bytes())) {
         return Err(AppError::Unauthorized);
     }
+    *stage = "discovery";
     let http = client()?;
     let d = discover(&config, &http).await?;
+    *stage = "token_exchange";
     let form = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs([
             ("grant_type", "authorization_code"),
@@ -396,12 +428,14 @@ pub(in crate::api) async fn callback(
         .json()
         .await
         .map_err(|_| AppError::Unauthorized)?;
+    *stage = "token_header";
     let header =
         jsonwebtoken::decode_header(&tokens.id_token).map_err(|_| AppError::Unauthorized)?;
     if header.alg != jsonwebtoken::Algorithm::RS256 {
         return Err(AppError::Unauthorized);
     }
     let kid = header.kid.ok_or(AppError::Unauthorized)?;
+    *stage = "signing_keys";
     let keys: jsonwebtoken::jwk::JwkSet = http
         .get(&d.jwks_uri)
         .send()
@@ -414,6 +448,7 @@ pub(in crate::api) async fn callback(
         .map_err(|_| AppError::Unauthorized)?;
     let jwk = keys.find(&kid).ok_or(AppError::Unauthorized)?;
     let key = jsonwebtoken::DecodingKey::from_jwk(jwk).map_err(|_| AppError::Unauthorized)?;
+    *stage = "token_claims";
     let claims = verify_id_token(
         &tokens.id_token,
         &key,
@@ -425,6 +460,7 @@ pub(in crate::api) async fn callback(
     verify_access_token_hash(claims.at_hash.as_deref(), tokens.access_token.as_deref())?;
     let groups = signed_membership(&claims, "MTC_OPERATOR_OIDC_GROUP_IDS_CLAIM")?;
     let roles = signed_membership(&claims, "MTC_OPERATOR_OIDC_ROLE_IDS_CLAIM")?;
+    *stage = "account_access";
     let (human_grant_id, identity, _) = matching_grant(
         &state.db,
         config.issuer.as_str(),
@@ -444,6 +480,7 @@ pub(in crate::api) async fn callback(
     };
     let return_to = flow.return_to.as_deref().and_then(operator_return_to);
     let mut response = Redirect::to(return_to.as_deref().unwrap_or("/")).into_response();
+    *stage = "session_issue";
     issue_session(
         &state.db,
         &session,
@@ -452,7 +489,7 @@ pub(in crate::api) async fn callback(
         state.runtime_settings.oidc_timing(config.timing),
     )
     .await?;
-    set_cookie(&mut response, FLOW_COOKIE, "", 0, "Lax")?;
+    set_cookie(&mut response, &name, "", 0, "Lax")?;
     Ok(response)
 }
 
@@ -1494,6 +1531,17 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn tabs_keep_independent_login_cookies_across_split_headers() {
+        let mut headers = HeaderMap::new();
+        for tab in ["first", "second"] {
+            let pair = format!("{}={}", flow_cookie(tab), digest(tab));
+            headers.append(header::COOKIE, HeaderValue::from_str(&pair).unwrap());
+        }
+        for tab in ["second", "first"] {
+            assert_eq!(cookie(&headers, &flow_cookie(tab)).unwrap(), digest(tab));
+        }
     }
     #[test]
     fn cookie_rejects_duplicates_and_non_opaque_values() {
