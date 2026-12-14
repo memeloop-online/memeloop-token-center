@@ -85,8 +85,7 @@ async fn body_activity_counts_metered_and_gated_reads_and_releases_on_cancel() {
                     | "/v1/messages/count_tokens"
             ) {
                 assert!(
-                    (crate::gateway_body::request_spool::REQUEST_SPOOL_CHUNK_BYTES
-                        ..12 * 1024 * 1024)
+                    (1..crate::gateway_body::request_spool::REQUEST_SPOOL_CHUNK_BYTES)
                         .contains(&retained)
                 );
             } else {

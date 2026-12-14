@@ -99,7 +99,10 @@ async fn dense_small_response_is_delivered_once_and_client_body_retains_its_leas
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
-    assert!(fixture.state.proxy_memory_budget.snapshot().0 >= 64 * 1024);
+    assert!(
+        fixture.state.proxy_memory_budget.snapshot().0
+            >= original.len() * crate::gateway_body::memory::CAPTURE_MEMORY_WEIGHT
+    );
     let delivered = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(delivered.as_ref(), original);
     let rendered = fixture
