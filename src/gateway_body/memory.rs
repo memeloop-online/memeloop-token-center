@@ -71,6 +71,17 @@ impl ProxyMemoryBudget {
 
     pub(crate) const ARCHIVE_SOURCE_QUANTUM: usize = 256;
 
+    /// A transport page is not a minimum allocation. Small request bodies,
+    /// JSON trees and replay tails share the same fine-grained accounting.
+    pub(crate) fn gateway(bytes: u64) -> Self {
+        assert!(Self::supports(bytes));
+        let max_units = Semaphore::MAX_PERMITS.min(u32::MAX as usize);
+        let unit = (bytes as usize / max_units.saturating_add(1) + 1)
+            .next_power_of_two()
+            .max(Self::ARCHIVE_SOURCE_QUANTUM);
+        Self::with_unit(bytes, unit)
+    }
+
     /// Archive ingress includes many small wire fragments. A 256-byte quantum
     /// bounds metadata without charging each fragment as a 64-KiB allocation.
     pub(crate) fn new_archive_source(bytes: u64) -> Self {
@@ -309,11 +320,12 @@ impl Drop for RequestRouteWorkspace {
 
 pub(crate) struct ConversationDecodePermit {
     _permit: OwnedSemaphorePermit,
+    unit_bytes: usize,
 }
 
 impl ConversationDecodePermit {
     pub(crate) fn covers(&self, bytes: usize) -> bool {
-        bytes.div_ceil(UNIT_BYTES) <= self._permit.num_permits()
+        bytes.div_ceil(self.unit_bytes) <= self._permit.num_permits()
     }
 }
 
@@ -788,6 +800,7 @@ impl ProxyMemoryReservation {
             .store(response_units as usize * self.unit_bytes, Ordering::Release);
         Some(ConversationDecodePermit {
             _permit: decode_budget,
+            unit_bytes: self.unit_bytes,
         })
     }
 
@@ -866,6 +879,7 @@ impl ProxyMemoryReservation {
         self.response_reserved.store(true, Ordering::Release);
         Some(ConversationDecodePermit {
             _permit: decode_budget,
+            unit_bytes: self.unit_bytes,
         })
     }
 
@@ -1182,7 +1196,10 @@ impl ProxyMemoryReservation {
             .clone()
             .try_acquire_many_owned(units)
             .ok()
-            .map(|permit| ConversationDecodePermit { _permit: permit })
+            .map(|permit| ConversationDecodePermit {
+                _permit: permit,
+                unit_bytes: self.unit_bytes,
+            })
     }
 
     pub(crate) fn try_reserve_json(&self, body: &[u8]) -> bool {
@@ -1463,6 +1480,24 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn gateway_charges_small_requests_by_allocation_not_transport_page() {
+        let budget = ProxyMemoryBudget::gateway(256 * 1024 * 1024);
+        let active = (0..4096)
+            .map(|_| budget.try_reserve_carrier_ingress(512).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(budget.snapshot().0, 4096 * 512);
+        let request = budget.reservation();
+        let decode = request
+            .reserve_conversation_decode(512, 1, tokio::time::Instant::now())
+            .unwrap();
+        assert!(decode.covers(512));
+        assert!(!decode.covers(513));
+        drop((active, decode));
+        assert_eq!(budget.snapshot().0, 0);
+        assert_eq!(budget.snapshot().2, 0);
     }
 
     #[test]
