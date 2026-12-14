@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { I18nProvider, useI18n } from '../../src/i18n';
 import { QuotaResetCreditExpiry, UpstreamQuota } from '../../src/operator/UpstreamQuotaPanel';
@@ -35,7 +35,8 @@ window.fetch = async (input, init) => {
     const response = status === 200 ? { contract_version: 'upstream_quota_batch_v1', results: body.account_ids.map(id => id === 'account-2' ? { status: 'error', upstream_account_id: id, error: { code: 'quota_account_unavailable' }, diagnostic: { error_code: 'quota_account_unavailable', attempts: [{ endpoint_kind: 'https://user:password@proxy.invalid', attempt: 1, limit: 1, failure_stage: 'client', outcome: 'error', error_code: 'raw supplier body', elapsed_ms: 1, retry_delay_ms: null, trigger: 'bulk', cache_hit: false }], cache_hit: false } } : { status: 'success', upstream_account_id: id, snapshot: id === 'account-3' && window.quotaBatchBodies.length > 1 ? unobservedFailure(id, 'default') : snapshot(id, 'default') }) } : { error: { code: 'test_unavailable', message: 'fixture failure' } };
     return new Response(JSON.stringify(response), { status });
   }
-  if (method !== 'GET' || !/^\/internal\/v1\/upstreams\/account-\d\/quota$/.test(url.pathname) || url.searchParams.get('fresh') !== 'true' || !['manual', 'bulk'].includes(url.searchParams.get('trigger') ?? '')) { window.quotaUnexpectedWrites++; throw new Error('Only explicit fresh mock quota GETs and batch POSTs are allowed'); }
+  const cached = location.search === '?overview' && url.searchParams.get('trigger') === 'bulk';
+  if (method !== 'GET' || !/^\/internal\/v1\/upstreams\/account-\d\/quota$/.test(url.pathname) || url.searchParams.get('fresh') !== (cached ? null : 'true') || !['manual', 'bulk'].includes(url.searchParams.get('trigger') ?? '')) { window.quotaUnexpectedWrites++; throw new Error('Unexpected quota request'); }
   const id = url.pathname.split('/')[4];
   window.quotaReadCalls.push(id); window.quotaReadTriggers.push(url.searchParams.get('trigger')!); window.quotaActive++; window.quotaPeak = Math.max(window.quotaPeak, window.quotaActive);
   const status = await new Promise<number>(resolve => pending.push(resolve)); window.quotaActive--;
@@ -48,6 +49,9 @@ function Fixture() {
   const [disabled, setDisabled] = useState<string[]>([]);
   const accounts = Array.from({ length: 5 }, (_, index) => ({ id: `account-${index}`, credential_generation: generation, tenant_external_id: tenant, status: disabled.includes(`account-${index}`) ? 'disabled' : 'active' }));
   const quota = useUpstreamQuotaReads('fixture-only', tenant, accounts);
+  useEffect(() => {
+    if (location.search === '?overview') void quota.readAll({ fresh: false });
+  }, [generation, tenant, disabled]);
   return <main><button onClick={() => void quota.readAll()} disabled={quota.progress?.busy}>{t('quota.refreshAll')}</button><button onClick={() => { void quota.read(accounts[0]); void quota.read(accounts[0]); }}>Duplicate read</button><button onClick={() => setGeneration(value => value + 1)}>Change generation</button><button onClick={() => setTenant('other')}>Change tenant</button><button onClick={() => setDisabled(['account-0'])}>Disable first</button><button onClick={() => setDisabled(['account-1'])}>Disable second</button><output>{quota.progress ? `${quota.progress.done}/${quota.progress.total}` : 'idle'}</output>
     {accounts.map(account => {
       const entry = quota.entries[account.id]?.generation === generation ? quota.entries[account.id] : undefined;
