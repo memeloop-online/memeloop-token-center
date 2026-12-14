@@ -37,9 +37,8 @@ async function beforeLeaving(world: DogfoodWorld, action: string) {
   assert.fail(`Pending control reads before ${action}: ${[...record.pendingReads.keys()].map(request => new URL(request.url()).pathname).join(', ')}`);
 }
 
-function accountListQuotaSettled(page: Page) {
-  return page.locator('.provider-list:not([hidden]) .quota-read-toolbar')
-    .getByRole('status').filter({ hasText: /^Finished .*; see each account for results$/ });
+function accountListReady(page: Page) {
+  return page.locator(`.provider-list:not([hidden]) [data-upstream-id="${runtime.requireSeed().upstreamId}"]`);
 }
 
 Given('the real HTTPS operator root is anonymous', async function (this: DogfoodWorld) {
@@ -119,7 +118,7 @@ Then('the canonical operator links survive legacy migration, reload, and browser
   await providersLink.click();
   await selected('/providers').waitFor();
   await page.waitForURL(`${origin}/providers`);
-  await accountListQuotaSettled(page).waitFor();
+  await accountListReady(page).waitFor();
   await beforeLeaving(this, 'back to overview');
   await page.goBack();
   await selected('/').waitFor();
@@ -128,25 +127,25 @@ Then('the canonical operator links survive legacy migration, reload, and browser
   await beforeLeaving(this, 'forward to providers');
   await page.goForward();
   await selected('/providers').waitFor();
-  await accountListQuotaSettled(page).waitFor();
+  await accountListReady(page).waitFor();
 
   await beforeLeaving(this, 'open legacy providers bookmark');
   const legacy = await page.goto('/operator?view=providers&discard=fixture');
   assert.equal(legacy?.status(), 200);
   await page.waitForURL(`${origin}/providers`);
   await selected('/providers').waitFor();
-  await accountListQuotaSettled(page).waitFor();
+  await accountListReady(page).waitFor();
   await beforeLeaving(this, 'reload canonical providers');
   assert.equal((await page.reload())?.status(), 200, 'direct GET serves the canonical document');
   await selected('/providers').waitFor();
-  await accountListQuotaSettled(page).waitFor();
+  await accountListReady(page).waitFor();
   await page.locator('.operator-session-display').getByText(sessionDisplayName, { exact: true }).waitFor();
   assert.equal(await page.getByRole('region', { name: 'Current session', exact: true }).count(), 0);
   await beforeLeaving(this, 'back to previous provider entry');
   await page.goBack();
   await page.waitForURL(`${origin}/providers`);
   await selected('/providers').waitFor();
-  await accountListQuotaSettled(page).waitFor();
+  await accountListReady(page).waitFor();
   await beforeLeaving(this, 'back to initial overview');
   await page.goBack();
   await page.waitForURL(`${origin}/`);
@@ -194,7 +193,7 @@ Then('the existing scoped accounts remain authorized after reloading', async fun
     assert.equal(directory.epoch === record.epoch, true);
     assert.deepEqual(directory.tenants.map(value => value.external_id), [tenant]);
     await page.locator(`[data-upstream-id="${runtime.requireSeed().upstreamId}"]`).waitFor();
-    await accountListQuotaSettled(page).waitFor();
+    await accountListReady(page).waitFor();
     assert.equal(new URL(page.url()).pathname, '/providers');
   }
   assert.equal(record.authorizationSent, false, 'human control requests use cookies without Authorization');
@@ -218,8 +217,6 @@ Then('the operator refreshes the synthetic managed account through its existing 
   const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === path && response.request().method() === 'POST');
   // The completed initial batch prevents this observer from matching a stale
   // read. The credential-generation change starts a fresh directory batch.
-  const quotaReload = page.waitForResponse(response => new URL(response.url()).pathname === `/internal/v1/upstreams/${account.id}/quota`
-    && response.request().method() === 'GET');
   await workspace.getByRole('button', { name: 'Refresh authorization', exact: true }).click();
   assert.equal((await refreshed).ok(), true, 'the actual refresh handler accepted the browser session');
   const accounts = await page.evaluate(async () => {
@@ -234,16 +231,10 @@ Then('the operator refreshes the synthetic managed account through its existing 
   assert.equal(accounts.values.some(value => value.id === runtime.oidcOtherAccount!.id), false);
   assert.deepEqual(requests, [{ idempotencyPresent: true, authorizationPresent: false }]);
   assert.equal(await oidcOAuthExchangeCount(), 1);
-  const quotaResponse = await quotaReload;
-  assert.equal(quotaResponse.status(), 200, 'the refreshed account quota endpoint returns a snapshot');
-  assert.equal(await quotaResponse.finished(), null, 'the refreshed account quota response completes');
-  const quota = await quotaResponse.json() as { upstream_account_id: string; tenant_external_id: string; contract_version: string };
-  assert.equal(quota.upstream_account_id, account.id);
-  assert.equal(quota.tenant_external_id, tenant);
-  assert.equal(quota.contract_version, 'upstream_quota_v1');
+  assert.equal(await workspace.locator('.upstream-quota').count(), 0, 'http-json supplies no quota adapter');
   await beforeLeaving(this, 'return to account directory');
   await workspace.getByRole('button', { name: 'Back to account list', exact: true }).click();
-  await accountListQuotaSettled(page).waitFor();
+  await accountListReady(page).waitFor();
   await this.attach(JSON.stringify({ refreshPath: path, applicationPosts: requests.length, supplierExchanges: 1, idempotencyPresent: true, authorizationSent: false, generationAdvanced: true, otherTenantHidden: true }), 'application/json');
 });
 

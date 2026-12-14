@@ -165,7 +165,8 @@ test('a service-only account opens the permitted identity tab without reading un
     await page.goto(`http://127.0.0.1:${address.port}/providers`);
     await list;
     await page.waitForURL('**/service-credentials');
-    const links = page.locator('.app-sidebar nav a');
+    const links = page.locator('.app-sidebar nav a[href^="/"]');
+    assert.equal(await page.locator('.app-sidebar nav a[target="_blank"][href^="https://"]').count(), 1);
     assert.deepEqual(await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/service-credentials']);
     assert.equal(await page.locator('.identity-workspace [role=tab]').count(), 1);
     assert.deepEqual([...new Set(calls)], ['/internal/v1/service-tokens']);

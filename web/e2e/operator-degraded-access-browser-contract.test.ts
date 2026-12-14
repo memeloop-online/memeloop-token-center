@@ -353,16 +353,21 @@ test('session revalidation blocks old-draft writes and an unknown identity canno
   if (!executablePath) return;
   const { server, browser, page, port } = await openFixture(executablePath);
   try {
-    for (const outcome of ['replacement', 'unknown'] as const) {
+    for (const outcome of ['same', 'replacement', 'unknown'] as const) {
       await openTenantManager(page, port);
       await page.getByLabel('Tenant ID', { exact: true }).fill('old-session-draft');
       const before = await page.evaluate(() => window.degradedOidc.sessionRequests);
       await page.evaluate(() => { window.degradedOidc.deferSession = true; window.dispatchEvent(new Event('focus')); });
       await page.waitForFunction(count => window.degradedOidc.sessionRequests === count, before + 1);
       await page.getByRole('button', { name: 'Add tenant', exact: true }).click();
-      await page.locator('.tenant-manager').getByRole('alert').filter({ hasText: 'Changes cannot be submitted yet' }).waitFor();
       assert.equal((await fixtureCalls(page)).filter(call => call === 'POST /internal/v1/tenant-management [-]').length, 0);
       assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), 'old-session-draft');
+      if (outcome === 'same') {
+        await page.evaluate(() => window.degradedOidc.releaseSession(200));
+        await tenantRow(page, 'old-session-draft').waitFor();
+        assert.equal((await fixtureCalls(page)).filter(call => call === 'POST /internal/v1/tenant-management [-]').length, 1);
+        continue;
+      }
       if (outcome === 'replacement') {
         await page.evaluate(() => { window.degradedOidc.switchSession(); window.degradedOidc.releaseSession(200); });
         await tenantRow(page, 'replacement').waitFor();

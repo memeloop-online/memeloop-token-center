@@ -36,7 +36,24 @@ pub(super) async fn provider_types(
 ) -> Result<impl IntoResponse, AppError> {
     require_service(&headers, &state, "providers:read").await?;
     let state = state.pin_application_plugins().await?;
-    Ok(Json(state.providers.list().to_vec()))
+    #[derive(Serialize)]
+    struct DirectoryProvider<'a> {
+        #[serde(flatten)]
+        provider: &'a crate::provider::ProviderType,
+        quota_capabilities: crate::upstream_quota::QuotaCapabilities,
+    }
+    let directory: Vec<_> = state
+        .providers
+        .list()
+        .iter()
+        .map(|provider| DirectoryProvider {
+            provider,
+            quota_capabilities: crate::upstream_quota::QuotaCapabilities::for_provider(
+                &provider.id,
+            ),
+        })
+        .collect();
+    Ok(Json(directory).into_response())
 }
 
 // Preserve explicit bearer precedence and each endpoint's existing scope.

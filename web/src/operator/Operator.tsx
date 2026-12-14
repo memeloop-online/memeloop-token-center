@@ -407,7 +407,7 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
       return <button id={`operator-tab-${item.domId}`} role="tab" aria-selected={selected} aria-controls={`operator-panel-${item.domId}`} tabIndex={selected ? 0 : -1} key={item.route} className={selected ? 'active' : ''} onClick={() => navigate(item.route)} onKeyDown={(event) => changeRouteByKeyboard(event, item.route)}>{item.domId === 'tenants' ? identityCopy(locale).title : item.route === 'proxy-groups' ? transportProxyGroupCopy(locale).pageTitle : t(item.label)}</button>;
     })}</nav>}
     {!renderWorkspace && account}
-    {scope.revalidating && scope.validated && <div className="notice" role="status">{t('operator.sessionRevalidating')}</div>}
+    {scope.revalidating && scope.validated && <div className="visually-hidden" role="status">{t('operator.sessionRevalidating')}</div>}
     {notices}
     <section id={`operator-panel-${pageId(activeRoute)}`} role="tabpanel" aria-labelledby={showNavigation ? `operator-tab-${pageId(activeRoute)}` : undefined} tabIndex={0}>
       <Fragment key={pageScopeKey}><Suspense fallback={<LoadingState label={t('common.loading')} level="page" />}>{page}</Suspense></Fragment>

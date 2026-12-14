@@ -122,7 +122,7 @@ export function useOperatorScope() {
     return response.data;
   }
 
-  async function refreshTenants(allowSessionRefresh = true) {
+  async function refreshTenants(allowSessionRefresh = true, background = false) {
     if (signOutRead.current) return;
     if (allowSessionRefresh) directoryRecovery.current = false;
     setOperatorSessionWrites(writeOwner.current);
@@ -135,7 +135,7 @@ export function useOperatorScope() {
     const initialIdentity = !stateRef.current.validated;
     if (initialIdentity) directoryAttempt.discard();
     setSignOutError('');
-    if (!stateRef.current.validated) update({ ...stateRef.current, status: { kind: 'authenticating' } });
+    if (!stateRef.current.validated && !(background && stateRef.current.status.kind === 'disconnected')) update({ ...stateRef.current, status: { kind: 'authenticating' } });
     const owns = () => request === sequence.current && !controller.signal.aborted;
     try {
       const { sessionEpoch, sessionDisplay, sessionAccess, boundTenant } = await readSession(controller.signal);
@@ -200,7 +200,14 @@ export function useOperatorScope() {
     registerOperatorSessionWrites(writeOwner.current, t('operator.sessionRevalidating'));
     clearLegacyOperatorCredential();
     void refreshTenants();
-    const revalidate = () => { void refreshTenants(); };
+    // Focus may arrive between pointerdown and click. Keep the sign-in link
+    // mounted while checking for a login in another tab.
+    const revalidate = () => {
+      if (scopeRead.current || signOutRead.current) return;
+      const verified = stateRef.current.validated;
+      const pending = refreshTenants(true, true);
+      if (verified) setOperatorSessionWrites(writeOwner.current, undefined, pending);
+    };
     window.addEventListener('focus', revalidate);
     return () => {
       directoryAttempt.discard();

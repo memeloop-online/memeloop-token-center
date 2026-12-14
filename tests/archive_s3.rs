@@ -46,8 +46,10 @@ async fn minio_put_get_list_missing_and_read_limit() {
         .await
         .expect("construct MinIO archive store");
 
-    // readiness_check exercises a signed ListObjectsV2 call, including bucket access.
-    store.readiness_check().await.expect("list MinIO bucket");
+    store
+        .readiness_check()
+        .await
+        .expect("verify MinIO object I/O");
     store
         .delete_prefix("tenants/test-tenant/objects")
         .await

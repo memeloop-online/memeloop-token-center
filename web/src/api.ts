@@ -26,13 +26,18 @@ export function apiDiagnosticMessage(reason: unknown, fallback: string, labels: 
 }
 
 // This UI fence never authorizes a request; the server still validates its cookie.
-let operatorWrites: { owner: object; sessionKey?: string; message: string } | undefined;
+let operatorWrites: { owner: object; sessionKey?: string; message: string; pending?: Promise<void> } | undefined;
 export function registerOperatorSessionWrites(owner: object, message: string): void {
   operatorWrites = { owner, message };
 }
-export function setOperatorSessionWrites(owner: object, sessionKey?: string): void {
-  if (operatorWrites?.owner === owner) operatorWrites.sessionKey = sessionKey;
+export function setOperatorSessionWrites(owner: object, sessionKey?: string, pending?: Promise<void>): void {
+  if (operatorWrites?.owner === owner) {
+    operatorWrites.sessionKey = sessionKey;
+    operatorWrites.pending = pending;
+  }
 }
+
+const isWrite = (init: RequestInit) => !['GET', 'HEAD', 'OPTIONS'].includes((init.method ?? 'GET').toUpperCase());
 
 /** Keep human operator sessions in same-origin cookies; portal credentials stay owner-scoped. */
 export function apiRequestInit(path: string, credential: string, init: RequestInit = {}): RequestInit {
@@ -44,7 +49,7 @@ export function apiRequestInit(path: string, credential: string, init: RequestIn
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   if (prefix === '/internal/v1') {
-    if (!['GET', 'HEAD', 'OPTIONS'].includes((init.method ?? 'GET').toUpperCase())
+    if (isWrite(init)
       && (!operatorWrites?.sessionKey || operatorWrites.sessionKey !== credential)) throw new Error(operatorWrites?.message ?? 'Operator session is not confirmed');
     headers.delete('Authorization');
     return { ...init, headers, credentials: 'same-origin', redirect: 'error' };
@@ -58,6 +63,10 @@ export async function apiResponse<T>(
   credential: string,
   init: RequestInit = {},
 ): Promise<{ data: T; headers: Headers }> {
+  if (path.startsWith('/internal/v1/') && isWrite(init) && operatorWrites?.pending) {
+    await operatorWrites.pending;
+    init.signal?.throwIfAborted();
+  }
   const response = await fetch(path, apiRequestInit(path, credential, init));
   const requestId = responseRequestId(response);
   const text = await response.text();

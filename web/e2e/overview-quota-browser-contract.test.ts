@@ -24,6 +24,7 @@ test('production overview reads each leading account once and preserves unknown 
       { upstream_account_id: 'known', upstream_name: 'Research subscription', model: 'model-a', metrics, health, terminal_outcomes: [] },
       { upstream_account_id: 'known', upstream_name: 'Research subscription', model: 'model-b', metrics, health, terminal_outcomes: [] },
       { upstream_account_id: 'unknown', upstream_name: 'No observation yet', model: 'model-a', metrics, health, terminal_outcomes: [] },
+      { upstream_account_id: 'unsupported', upstream_name: 'Plain HTTP', model: 'model-c', metrics, health, terminal_outcomes: [] },
     ],
   };
   const quotaWindow = { id: 'code:primary_window', label: 'code:primary_window', used_percent: 51, used: null, remaining: null, limit: null, unit: null, reset_at: null, period_seconds: 18_000, source: 'codex_usage', reset_is_estimated: false, allowed: true, limit_reached: false };
@@ -62,7 +63,14 @@ test('production overview reads each leading account once and preserves unknown 
       if (url.pathname === '/internal/v1/requests') return json([]);
       if (url.pathname === '/internal/v1/monitoring-snapshot') return json(snapshot);
       if (url.pathname === '/internal/v1/usage-analysis/trends') return json({ from_created_at: now - 86_400_000, to_created_at: now, granularity: 'hour', time_zone: 'UTC', p95_is_approximate: true, p95_method: 'fixed_histogram_upper_bound_capped_60000ms', summary: { ...metrics, success: 28, failed: 4, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, cache_write_tokens: 0, generation_units: 0 }, time_series: [] });
-      if (url.pathname === '/internal/v1/upstreams') return json(['known', 'unknown', 'not-in-overview'].map(id => ({ id, name: id, tenant_external_id: 'default', credential_generation: 1, status: 'active' })));
+      if (url.pathname === '/internal/v1/provider-types') return json([
+        { id: quota.provider, quota_capabilities: quota.capabilities },
+        { id: 'http-json' },
+      ]);
+      if (url.pathname === '/internal/v1/upstreams') return json(['known', 'unknown', 'not-in-overview', 'unsupported'].map(id => ({
+        id, name: id, driver: id === 'unsupported' ? 'http-json' : quota.provider,
+        tenant_external_id: 'default', credential_generation: 1, status: 'active',
+      })));
       unexpected.push(url.pathname); return route.abort();
     });
     await page.addInitScript(() => { localStorage.setItem('mtc-locale', 'en'); });

@@ -20,7 +20,7 @@ test('management surfaces stay flat across themes without removing controls, foc
         await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
         const frame = await page.getByTestId('outer-surface').evaluate(el => { const style = getComputedStyle(el); return { shadow: style.boxShadow, border: style.borderLeftWidth }; });
         assert.deepEqual(frame, { shadow: 'none', border: '0px' }, `${view}/${theme}/${width} has no redundant outer frame`);
-        assert.equal(await page.getByTestId('excluded-quota').evaluate(el => getComputedStyle(el).borderTopWidth), '1px');
+        assert.equal(await page.getByTestId('excluded-quota').evaluate(el => getComputedStyle(el).borderTopWidth), '0px');
         assert.equal(await page.getByTestId('excluded-overview').evaluate(el => getComputedStyle(el).borderTopWidth), '1px');
         const input = page.getByLabel('连接名称', { exact: true }); await input.focus();
         assert.equal(await input.evaluate(el => document.activeElement === el), true);

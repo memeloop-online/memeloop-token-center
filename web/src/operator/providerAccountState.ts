@@ -1,4 +1,8 @@
-import type { UpstreamAccount } from '../types.js';
+import type { ProviderType, UpstreamAccount } from '../types.js';
+
+export function readableQuotaProviders(providers: ProviderType[]) {
+  return new Map(providers.filter(p => p.quota_capabilities?.read).map(p => [p.id, p.quota_capabilities]));
+}
 
 export interface OAuthRefreshStatus {
   credential_generation: number;
