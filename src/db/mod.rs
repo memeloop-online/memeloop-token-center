@@ -320,7 +320,7 @@ fn postgres_application_name(role: &str) -> String {
 pub struct Database {
     pub(crate) http_clients: std::sync::Arc<crate::http_settings::HttpClientFactory>,
     pool: AnyPool,
-    archive: Option<crate::archive::ArchiveStore>,
+    archive: Option<std::sync::Arc<crate::archive::ArchiveStore>>,
     pool_role: &'static str,
     auxiliary_pool_max_connections: u32,
     connection_profile: ConnectionProfile,
@@ -838,7 +838,7 @@ impl Database {
         }
         let database = Self {
             #[cfg(test)]
-            archive: Some(crate::archive::ArchiveStore::memory_for_test()),
+            archive: Some(crate::archive::ArchiveStore::memory_for_test().into()),
             #[cfg(not(test))]
             archive: None,
             http_clients: std::sync::Arc::default(),

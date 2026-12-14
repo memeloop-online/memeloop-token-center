@@ -853,7 +853,7 @@ impl PgFixture {
             .await
             .unwrap();
         let db = Database {
-            archive: Some(crate::archive::ArchiveStore::memory_for_test()),
+            archive: Some(crate::archive::ArchiveStore::memory_for_test().into()),
             http_clients: std::sync::Arc::default(),
             pool: schema_pool(&url, &schema).await.into(),
             pool_role: "serve",
