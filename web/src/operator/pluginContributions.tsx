@@ -1,3 +1,4 @@
+import { Notice } from '../design-system/primitives.js';
 import type { UpstreamQuotaSnapshot } from './upstreamQuota.js';
 import { useEffect, useState } from 'react';
 import { ApiError, api } from '../api.js';
@@ -397,7 +398,7 @@ function LegacyTypedPluginData({ registered, token: credential, tenant, compact 
     return () => { active = false; };
   }, [credential, endpoint, registered.pluginId, tenant]);
 
-  if (error) return <div className="notice error" role="alert">{error}</div>;
+  if (error) return <Notice>{error}</Notice>;
   if (!response) return <div className="empty">Loading plugin data…</div>;
   const snapshot = registered.contribution.presentation === 'health_intelligence_v1'
     ? healthIntelligenceSnapshot(response.data)

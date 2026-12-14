@@ -1,7 +1,7 @@
 export { MtcFluentProvider } from './MtcFluentProvider';
 export { LoadingProgress, LoadingState, PageLoadingRegion } from './loading';
 export type { LoadingLevel, LoadingVariant } from './loading';
-export { ActionButton, DataSurface, DetailTooltip, Disclosure, FormSection } from './primitives';
+export { ActionButton, DataSurface, DetailTooltip, Disclosure, FormSection, Notice } from './primitives';
 // Keep ESM named imports: do not pull in Fluent v8, icon bundles, or runtime CDN assets.
 export {
   Button, Checkbox, Combobox, Dialog, DialogActions, DialogBody, DialogContent,

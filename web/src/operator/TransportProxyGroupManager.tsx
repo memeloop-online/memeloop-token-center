@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { Button, DetailTooltip, Field, FormSection, Input, Label, LoadingProgress, LoadingState, Select } from '../design-system';
+import { Notice, Button, DetailTooltip, Field, FormSection, Input, Label, LoadingProgress, LoadingState, Select } from '../design-system';
 import { DrawerFrame } from '../components';
 import { useI18n } from '../i18n';
 import type { UpstreamAccount } from '../types';
@@ -255,7 +255,7 @@ export function ProxyGroupWorkspace({ token, tenant, onChanged, closeRequest }: 
     </div>
     {editing === undefined && <div ref={feedback} tabIndex={-1} aria-label={copy.operationStatus}>
       <LoadingProgress active={busy} label={t('common.loading')} level={ready ? 'section' : 'page'} />
-      {error && <p className="notice error" role="alert">{error}</p>}
+      {error && <Notice>{error}</Notice>}
       {message && <p className="notice success" role="status">{message}</p>}
     </div>}
     <fieldset disabled={!ready || busy} style={{ border: 0, padding: 0, minWidth: 0 }}>
@@ -287,7 +287,7 @@ export function ProxyGroupWorkspace({ token, tenant, onChanged, closeRequest }: 
         <form onSubmit={event => { event.preventDefault(); void saveGroup(); }}>
         <div ref={feedback} tabIndex={-1} aria-label={copy.operationStatus}>
         <LoadingProgress active={busy} label={t('common.loading')} level="section" />
-        {error && <p className="notice error" role="alert">{error}</p>}
+        {error && <Notice>{error}</Notice>}
         {message && <p className="notice success" role="status">{message}</p>}
         </div>
         {!ready && <Button type="button" disabled={busy} onClick={async () => {

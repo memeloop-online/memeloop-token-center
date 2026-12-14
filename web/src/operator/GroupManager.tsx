@@ -1,3 +1,4 @@
+import { Notice } from '../design-system';
 import { useConfirmDialog } from '../useConfirmDialog';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
@@ -138,7 +139,7 @@ export function GroupManager({ kind, token, tenant, groups, resources, accounts 
 
   return <article className="panel group-manager" data-group-kind={kind}>{confirmationDialog}
     <div className="panel-title"><div><h2>{t(`groups.${kind}.title`)}</h2><p className="muted">{t(`groups.${kind}.description`)}</p></div><span>{formatNumber(groups.length, locale)}</span></div>
-    {error && <div className="notice error" role="alert">{error}</div>}
+    {error && <Notice>{error}</Notice>}
     {message && <div className="notice success" role="status">{message}</div>}
     <form className="group-create" onSubmit={(event) => {
       event.preventDefault();

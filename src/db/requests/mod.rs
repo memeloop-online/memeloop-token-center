@@ -14,7 +14,10 @@ mod started_duty;
 mod stats;
 mod terminal_recovery;
 mod terminal_stats_write;
-pub use terminal_recovery::{TerminalRecoveryIdentity, TerminalRecoveryReport};
+pub use terminal_recovery::{
+    TerminalRecoveryBatch, TerminalRecoveryBatchReport, TerminalRecoveryIdentity,
+    TerminalRecoveryReport,
+};
 pub(crate) mod terminal_timings;
 
 pub use conversations::ConversationArchiveTask;

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
-import { Button, Textarea } from '../design-system';
+import { Notice, Button, Textarea } from '../design-system';
 import { useI18n } from '../i18n';
 import { SafeMarkdown } from '../safeMarkdown';
 import type { UpstreamAccount, UpstreamAccountNotes } from '../types';
@@ -140,8 +140,8 @@ export function UpstreamNotes({ account, token, tenant, disabled, onDirtyChange,
         <Textarea ref={textarea} value={draft} rows={7} resize="vertical" disabled={disabled || saving} placeholder={copy.placeholder} aria-label={copy.title} onChange={(_, data) => changeDraft(data.value)} />
         <small className="field-hint">{copy.formatHint}</small>
       </>}
-      {issue && <div className="notice error" role="alert">{issue === 'tooLong' ? copy.tooLong : copy.controlChars}</div>}
-      {error && <div className="notice error" role="alert">{error}</div>}
+      {issue && <Notice>{issue === 'tooLong' ? copy.tooLong : copy.controlChars}</Notice>}
+      {error && <Notice>{error}</Notice>}
       {savedNotice && !dirty && <div className="notice success" role="status">{copy.saved}</div>}
       <div className="row-actions">
         <Button appearance="primary" type="button" disabled={disabled || saving || !dirty || Boolean(issue)} onClick={() => void save()}>{saving ? copy.saving : copy.save}</Button>

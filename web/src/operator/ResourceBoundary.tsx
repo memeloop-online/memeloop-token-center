@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Button, LoadingProgress, LoadingState, type LoadingLevel, type LoadingVariant } from '../design-system';
+import { Notice, Button, LoadingProgress, LoadingState, type LoadingLevel, type LoadingVariant } from '../design-system';
 import { useI18n } from '../i18n';
 import type { ResourceState } from './hooks/useOperatorResource';
 
@@ -21,9 +21,9 @@ export function ResourceBoundary<T>({ resource, scopeKey, children, level = 'pag
   return <div className={`mtc-resource-boundary mtc-resource-${variant}`} aria-busy={pending || refreshing}>
     <LoadingProgress active={pending || refreshing} label={t('common.loading')} level={level} />
     {ready
-      ? <>{resource.refreshError && <div className="notice error" role="alert">{resource.refreshError}{onRetry && <Button appearance="secondary" onClick={onRetry}>{t('common.retry')}</Button>}</div>}{children(resource.value)}</>
+      ? <>{resource.refreshError && <Notice action={onRetry && <Button appearance="secondary" onClick={onRetry}>{t('common.retry')}</Button>}>{resource.refreshError}</Notice>}{children(resource.value)}</>
       : failed
-        ? <div className="notice error" role="alert">{resource.message}{onRetry && <Button appearance="secondary" onClick={onRetry}>{t('common.retry')}</Button>}</div>
+        ? <Notice action={onRetry && <Button appearance="secondary" onClick={onRetry}>{t('common.retry')}</Button>}>{resource.message}</Notice>
         : inactive ? null : <LoadingState label={t('common.loading')} variant={variant} />}
   </div>;
 }

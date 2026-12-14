@@ -264,7 +264,8 @@ pub use requests::{
     ConversationListFilter, FinishMeteredSynchronousRequest, FinishProxyRequest,
     FinishProxyRequestResult, FinishRequest, MeteredUsageWriteTask, NewRequest,
     ProxyConversationInput, RequestListFilter, StartMeteredSynchronousRequest, StartProxyRequest,
-    StatsFilter, TerminalRecoveryIdentity, TerminalRecoveryReport, normalize_proxy_usage,
+    StatsFilter, TerminalRecoveryBatch, TerminalRecoveryBatchReport, TerminalRecoveryIdentity,
+    TerminalRecoveryReport, normalize_proxy_usage,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use requests::{

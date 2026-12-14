@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Checkbox, Input } from '@fluentui/react-components';
 import { ApiError } from '../api';
-import { DetailTooltip, Disclosure, LoadingState } from '../design-system';
+import { Notice, DetailTooltip, Disclosure, LoadingState } from '../design-system';
 import { useI18n } from '../i18n';
 import {
   formatConfigValue, parseConfigInput, requestConfigFields, requestConfigPurposes,
@@ -215,7 +215,7 @@ export function RequestConfigSettings({ token }: { token: string }) {
       <p className="muted">{t('settings.requestConfigLoadHint')}</p>
       <div className="button-row"><Button appearance="secondary" onClick={() => setActivated(true)}>{t('settings.requestConfigLoadAction')}</Button></div>
     </div> : <>
-    {error && <div className="notice error" role="alert">{error}</div>}
+    {error && <Notice>{error}</Notice>}
     {conflict && <Button onClick={() => void load()}>{t('settings.requestConfigReload')}</Button>}
     {message && <div className="notice success" role="status">{message}</div>}
     {loading ? <LoadingState label={t('common.loading')} level="page" />

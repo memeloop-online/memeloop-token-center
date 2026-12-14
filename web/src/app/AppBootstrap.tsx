@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { configureAppRouting } from './routes';
 import { useI18n } from '../i18n';
-import { Button, LoadingState } from '../design-system';
+import { Notice, Button, LoadingState } from '../design-system';
 
 export function AppBootstrap({ children }: { children: ReactNode }) {
   const { t } = useI18n();
@@ -28,6 +28,6 @@ export function AppBootstrap({ children }: { children: ReactNode }) {
     return () => controller.abort();
   }, []);
   if (status === 'loading') return <LoadingState label={t('common.loading')} level="page" />;
-  if (status === 'unavailable') return <div className="notice error" role="alert">{t('operator.signInUnavailable')}<Button onClick={() => location.reload()}>{t('operator.retrySignIn')}</Button></div>;
+  if (status === 'unavailable') return <Notice action={<Button onClick={() => location.reload()}>{t('operator.retrySignIn')}</Button>}>{t('operator.signInUnavailable')}</Notice>;
   return <>{children}</>;
 }

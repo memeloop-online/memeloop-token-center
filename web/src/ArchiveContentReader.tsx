@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArchiveChangedError, ArchiveUnavailableError, type ArchiveRangeLoader } from './archiveRange.js';
 import { ArchiveItemStream, type ArchiveStreamItem } from './archiveItemStream.js';
-import { Button, LoadingProgress, LoadingState } from './design-system';
+import { Button, LoadingProgress, LoadingState, Notice } from './design-system';
 import { useI18n } from './i18n.js';
 import { buildSessionReplayPage, type SessionReplayItem } from './sessionReplayPage.js';
 import type { RequestDetail, RequestView } from './types.js';
@@ -143,7 +143,7 @@ export function ArchiveContentReader({ request, sessionId, side, loadRange, rend
     </header>
     <LoadingProgress active={loading} label={t('sessionReplay.loading')} />
     {loading && !visible?.items.length && <LoadingState label={t('sessionReplay.loading')} variant="compact" />}
-    {error && <div className="archive-content-reader-notice error" role="alert"><span>{error}</span><Button appearance="secondary" disabled={loading} onClick={() => void readPage(visible?.offset ?? 0)}>{t('sessionReplay.retryArchive')}</Button></div>}
+    {error && <Notice action={<Button appearance="secondary" disabled={loading} onClick={() => void readPage(visible?.offset ?? 0)}>{t('sessionReplay.retryArchive')}</Button>}>{error}</Notice>}
     <ol className="session-replay-feed">{visible?.items.map((item, index) => <li key={`${visible.offset + index}:${item.kind}`}>{renderItem(item, index)}</li>)}</ol>
     {visible?.done && !visible.items.length && !loading && <p className="archive-content-reader-end">{t('sessionReplay.archiveEnd')}</p>}
     <nav className="archive-content-reader-nav" aria-label={t('sessionReplay.content')}>

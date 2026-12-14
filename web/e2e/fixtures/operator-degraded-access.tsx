@@ -63,6 +63,7 @@ function managementTenant(pathname: string) {
 
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
+  if (url.pathname === '/ui-assets/service-status') return Response.json({ status: 'ready', checks: { database: 'ok', archive: 'ok' } });
   if (url.pathname === '/ui-assets/operator-login-mode') return modeUnavailable
     ? Response.json({ unified: false, operator_origin: location.origin }, { status: 503 }) : Response.json({ unified: true, operator_origin: location.origin });
   const method = init?.method ?? 'GET';
@@ -131,6 +132,9 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 function Fixture() {
   const { route, context, navigate } = useAppLocation();
   if (!isOperatorRouteKey(route) && !isPluginRouteKey(route)) return null;
+  if (parameters.has('sidebar')) return <Operator route={route} navigationContext={context} onRouteChange={navigate} showNavigation={false}
+    renderWorkspace={(content, pluginNavigation, allowedRoutes, account) => <AppShell surface="operator" route={route} onNavigate={navigate}
+      pluginNavigation={pluginNavigation} allowedRoutes={allowedRoutes} account={account}>{content}</AppShell>} />;
   return <AppShell surface="operator" route={route} onNavigate={navigate}>
     <Operator route={route} navigationContext={context} onRouteChange={navigate} embedded showNavigation={false} />
   </AppShell>;

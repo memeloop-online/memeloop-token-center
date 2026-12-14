@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ToggleButton } from '@fluentui/react-components';
 import { api } from '../api.js';
-import { Button, Checkbox, Combobox, LoadingProgress, LoadingState, Option } from '../design-system';
+import { Notice, Button, Checkbox, Combobox, LoadingProgress, LoadingState, Option } from '../design-system';
 import { formatCurrencyDisplay, formatMetricDisplay } from '../format.js';
 import { useI18n } from '../i18n.js';
 import { credentialDisplayName } from '../identityPresentation.js';
@@ -319,8 +319,7 @@ export function SessionTaskPanel({ token, tenant }: { token: string; tenant: str
       </>}
       {(relationError || cancelled) && <p role="status">{t(cancelled ? 'tasks.cancelled' : 'sessions.rel.failed')} <Button appearance="secondary"
         onClick={() => { clearAnalysis(); setRelatedOptions(undefined); setSelected((current) => current && { ...current }); }}>{t('sessions.retryLoad')}</Button></p>}
-      {analysis?.phase === 'failed' && <div className="notice error" role="alert"><span>{analysis.error}</span>
-        <Button appearance="secondary" onClick={() => { setSelected((current) => current && { ...current }); }}>{t('sessions.retryLoad')}</Button></div>}
+      {analysis?.phase === 'failed' && <Notice action={<Button appearance="secondary" onClick={() => { setSelected((current) => current && { ...current }); }}>{t('sessions.retryLoad')}</Button>}><span>{analysis.error}</span></Notice>}
       {analysis?.phase === 'ready' && scope !== 'separate' && <AnalysisSummary analysis={analysis.value} />}
       {scope === 'separate' && <>
         {separateProgress && separateProgress.done < separateProgress.total && <p className="muted" role="status">{t('tasks.separateProgress', { done: separateProgress.done, total: separateProgress.total })}</p>}
@@ -330,7 +329,7 @@ export function SessionTaskPanel({ token, tenant }: { token: string; tenant: str
           {entry.phase === 'ready'
             ? <AnalysisSummary analysis={entry.value} />
             : entry.phase === 'failed'
-              ? <div className="notice error" role="alert">{entry.error}</div>
+              ? <Notice>{entry.error}</Notice>
               : <LoadingState label={t('common.loading')} variant="detail" />}
         </section>)}
       </>}

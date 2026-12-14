@@ -2,7 +2,7 @@ import { useConfirmDialog } from '../useConfirmDialog';
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, api, apiRequestInit } from '../api';
 import { DrawerFrame } from '../components';
-import { Button, DetailTooltip, LoadingProgress, LoadingState } from '../design-system';
+import { Notice, Button, DetailTooltip, LoadingProgress, LoadingState } from '../design-system';
 import { formatCurrency, formatNumber } from '../format';
 import { useI18n } from '../i18n';
 import { tenantDisplayName } from '../tenantDisplayName';
@@ -113,7 +113,7 @@ export function GenerationWorkspace({ token, tenant, writeTenant = tenant }: { t
   const canManage = (job: OperatorGenerationJob) => Boolean(writeTenant) && job.tenant_external_id === writeTenant;
 
   return <>{confirmationDialog}
-    {!detail && error && <div className="notice error" role="alert">{error}</div>}
+    {!detail && error && <Notice>{error}</Notice>}
     {!detail && message && <div className="notice success" role="status">{message}</div>}
     <article className="panel operator-generations">
       <div className="panel-title"><div><h2>{t('generations.title')}</h2><p className="muted">{t('generations.description')}</p></div><div className="row-actions"><span>{formatNumber(jobs.length, locale)}</span><Button appearance="secondary" disabled={loading || !token.trim()} onClick={() => void load()}>{loading ? t('common.loading') : t('usage.refresh')}</Button></div></div>
@@ -131,7 +131,7 @@ export function GenerationWorkspace({ token, tenant, writeTenant = tenant }: { t
       </table></div>}
     </article>
     {detail && <DrawerFrame title={detail.model} eyebrow={t('generations.detailTitle')} onClose={() => setDetail(undefined)}>
-      {error && <div className="notice error" role="alert">{error}</div>}
+      {error && <Notice>{error}</Notice>}
       {message && <div className="notice success" role="status">{message}</div>}
       <p className="muted break-anywhere">{detail.job_id} · {tenantDisplayName(detail.tenant_external_id, locale)} · <DetailTooltip content={detail.key_id}><span tabIndex={0}>{credentialDisplayName(detail.key_alias, t)}</span></DetailTooltip></p>
       <h3>{t('request.status')}</h3><p><span className={'status ' + statusTone(detail.status)}>{t('generations.status.' + detail.status)}</span> <code>{detail.status}</code></p>

@@ -7,10 +7,9 @@ use std::{
     time::Duration,
 };
 
-use futures_util::StreamExt;
 use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, path::Path};
 
-use super::{ArchiveStore, path::archive_path};
+use super::ArchiveStore;
 use crate::error::AppError;
 
 // Successful canaries are refreshed between four and five minutes. A
@@ -28,7 +27,7 @@ const READINESS_FAILURE_RETRY: Duration = Duration::from_secs(10);
 // plus the configured canary deadline; stale success then expires after this
 // fixed grace (plus probe scheduling). Retrying never extends the grace.
 const READINESS_FAILURE_GRACE: Duration = Duration::from_secs(3 * 60);
-// A cross-node S3/MinIO canary performs list, multipart, get and delete operations.
+// A cross-node S3/MinIO canary performs multipart, get and delete operations.
 // Give that bounded sequence enough time to survive ordinary network jitter,
 // while still failing a genuine storage outage before the outer readiness and
 // Kubernetes probe deadlines.
@@ -459,27 +458,8 @@ impl ArchiveStore {
     }
 
     async fn run_readiness_canary(&self, progress: CanaryProgress) -> Result<(), CanaryFailure> {
-        // List alone does not prove the application can archive and retrieve a
-        // response. Exercise the exact read/write/delete permissions once at
-        // startup and then cache the result so ordinary probes do not generate
-        // continual object-store writes.
-        // Restrict listing to the tiny operational prefix. Listing the archive
-        // root turns a health check into a data-volume-dependent query.
-        let readiness_prefix =
-            archive_path("readiness").map_err(|_| CanaryFailure::operation(CanaryStage::Start))?;
-        canary_operation(
-            &progress,
-            &self.readiness_metrics,
-            CanaryStage::List,
-            async {
-                let mut objects = self.inner.list(Some(&readiness_prefix));
-                if let Some(first) = objects.next().await {
-                    first?;
-                }
-                Ok(())
-            },
-        )
-        .await?;
+        // Archives are addressed by key. Bucket enumeration can consume the
+        // entire deadline before the first write, even with a narrow prefix.
         let path = self
             .readiness_path
             .clone()
@@ -546,7 +526,8 @@ impl ArchiveStore {
 mod tests {
     use std::sync::{Arc, atomic::AtomicUsize};
 
-    use futures_util::FutureExt;
+    use crate::archive::path::archive_path;
+    use futures_util::{FutureExt, StreamExt};
     use object_store::memory::InMemory;
     use object_store::{Extensions, PutResult, UploadPart};
 
@@ -610,6 +591,7 @@ mod tests {
         store.readiness_check().await.expect("cached ready");
         assert!(store.inner.list(None).next().await.is_none());
         let metrics = store.readiness_metrics();
+        assert!(!metrics.contains("operation=\"list\",outcome=\"success\"} 1"));
         for operation in [
             "multipart_start",
             "multipart_part",

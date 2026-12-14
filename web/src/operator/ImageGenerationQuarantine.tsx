@@ -1,3 +1,4 @@
+import { Notice } from '../design-system';
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
 import { useI18n } from '../i18n';
@@ -101,7 +102,7 @@ function ScopedQuarantine({ token, tenant, writeTenant }: Props) {
     {confirmationDialog}<div className="panel-title"><div><h2>{t('quarantine.title')}</h2><p className="muted">{t('quarantine.description')}</p></div><button type="button" className="secondary" disabled={busy || !tenant || !token.trim()} onClick={() => void load()}>{t('usage.refresh')}</button></div>
     {!tenant && <p className="notice">{t('quarantine.tenantRequired')}</p>}
     {tenant && !writable && <p className="notice">{t('quarantine.readOnly')}</p>}
-    {error && <p role="alert" className="notice error">{error}</p>}{message && <p role="status" className="notice success">{message}</p>}
+    {error && <Notice>{error}</Notice>}{message && <p role="status" className="notice success">{message}</p>}
     {tenant && items.length === 0 && <p>{busy ? t('common.loading') : t('quarantine.empty')}</p>}
     {items.length > 0 && <div className="table-scroll"><table><thead><tr><th>{t('request.id')}</th><th>{t('request.model')}</th><th>{t('quarantine.reserved')}</th><th>{t('quarantine.uncertainAt')}</th><th>{t('request.actions')}</th></tr></thead><tbody>{items.map(item => <tr key={item.request_id}><td className="break-anywhere">{item.request_id}</td><td>{item.model}</td><td>{decimalMicros(item.reserved_micros) ?? t('quarantine.unsafeAmount')} {item.currency}</td><td>{time(item.submission_uncertain_at)}</td><td><button type="button" disabled={busy} onClick={() => void select(item)}>{t('generations.details')}</button></td></tr>)}</tbody></table></div>}
     {more && <button type="button" disabled={busy} onClick={() => void load(items.at(-1)?.request_id)}>{t('quarantine.more')}</button>}

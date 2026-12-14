@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import RjsfForm from '@rjsf/core/lib/components/Form.js';
 import type { RJSFSchema } from '@rjsf/utils';
 import { api } from '../api';
-import { Button, Checkbox, FormSection, Input } from '../design-system';
+import { Notice, Button, Checkbox, FormSection, Input } from '../design-system';
 import { localizeSchema, useI18n } from '../i18n';
 import { tenantDisplayName } from '../tenantDisplayName';
 import { upstreamFormTemplates } from './UpstreamFormTemplates';
@@ -152,7 +152,7 @@ export function AuthorizationCodeConnection({ token, tenant, provider, existing,
       <Button appearance="primary" type="button" disabled={busy || !(fragmentManual ? validFragmentManualCode(callback) : validAuthorizationCallback(callback))} onClick={() => void complete()}>{t('providers.completeAuthorization')}</Button>
     </>}
     {recoveryDeadline !== undefined && <div className="field-hint"><p>{copy.recoveryExpires}: {new Date(recoveryDeadline).toLocaleString(locale)}</p>{!saved.current && <p>{copy.recoveryHint}</p>}</div>}
-    {error && <p className="notice error" role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
+    {error && <Notice>{error}</Notice>}{notice && <p role="status">{notice}</p>}
     {submitted && session && <><p className="field-hint">{copy.continueHelp}</p><Button type="button" appearance="secondary" disabled={busy} onClick={() => void complete(true)}>{copy.continueSetup}</Button></>}
     {submitted && <Button type="button" appearance="secondary" disabled={busy} onClick={async () => {
       if (inFlight.current) return;
