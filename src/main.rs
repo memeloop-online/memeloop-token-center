@@ -61,7 +61,7 @@ enum Command {
         #[arg(long, default_value_t = false)]
         legacy163: bool,
     },
-    /// Inspect or recover one exact terminal statistics write with the normal writer.
+    /// Inspect or recover terminal statistics writes with the normal writer.
     #[command(name = "terminal-projection")]
     TerminalStatsWrite {
         #[command(subcommand)]
@@ -185,6 +185,26 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum TerminalStatsWriteCommand {
+    /// Inspect successful historical requests; apply statistics or drain their pending events.
+    RecoverBatch {
+        /// Inclusive creation timestamp in milliseconds.
+        #[arg(long)]
+        from_created_at: i64,
+        /// Exclusive creation timestamp in milliseconds.
+        #[arg(long)]
+        to_created_at: i64,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        limit: i64,
+        #[arg(long, requires = "after_request_id")]
+        after_created_at: Option<i64>,
+        #[arg(long, requires = "after_created_at")]
+        after_request_id: Option<uuid::Uuid>,
+        /// Only publish deferred events, without applying statistics again.
+        #[arg(long)]
+        events_only: bool,
+        #[arg(long)]
+        apply: bool,
+    },
     RecoverOne {
         #[arg(long)]
         request_id: uuid::Uuid,
@@ -525,18 +545,11 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             println!("{{\"active\":true}}");
         }
         Command::ArchiveCache { .. } => unreachable!("handled before database configuration"),
-        Command::TerminalStatsWrite {
-            command:
-                TerminalStatsWriteCommand::RecoverOne {
-                    request_id,
-                    tenant_id,
-                    key_id,
-                    account_id,
-                    reservation_id,
-                    created_at,
-                    apply,
-                },
-        } => {
+        Command::TerminalStatsWrite { command } => {
+            let apply = match &command {
+                TerminalStatsWriteCommand::RecoverOne { apply, .. }
+                | TerminalStatsWriteCommand::RecoverBatch { apply, .. } => *apply,
+            };
             let mut maintenance_config = config;
             maintenance_config.run_migrations_on_start = false;
             if apply && !maintenance_config.terminal_stats_write_enabled {
@@ -545,31 +558,62 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             let state = AppState::initialize_for_maintenance(maintenance_config)
                 .await
                 .map_err(|_| "terminal_recovery_initialization_failed")?;
-            let report = state
-                .db
-                .recover_one_terminal_stats_write(
-                    memeloop_token_center::db::TerminalRecoveryIdentity {
-                        request_id,
-                        tenant_id,
-                        key_id,
-                        account_id,
-                        reservation_id,
-                        created_at,
-                    },
-                    apply,
-                )
-                .await
-                .map_err(|_| {
-                    tracing::error!(
-                        code = "terminal_recovery_failed",
-                        "terminal recovery failed"
-                    );
-                    "terminal_recovery_failed"
-                })?;
-            println!(
-                "{}",
-                serde_json::to_string(&report).map_err(|_| "terminal_recovery_report_failed")?
-            );
+            let report = match command {
+                TerminalStatsWriteCommand::RecoverOne {
+                    request_id,
+                    tenant_id,
+                    key_id,
+                    account_id,
+                    reservation_id,
+                    created_at,
+                    ..
+                } => state
+                    .db
+                    .recover_one_terminal_stats_write(
+                        memeloop_token_center::db::TerminalRecoveryIdentity {
+                            request_id,
+                            tenant_id,
+                            key_id,
+                            account_id,
+                            reservation_id,
+                            created_at,
+                        },
+                        apply,
+                    )
+                    .await
+                    .map(|report| serde_json::to_string(&report)),
+                TerminalStatsWriteCommand::RecoverBatch {
+                    from_created_at,
+                    to_created_at,
+                    limit,
+                    after_created_at,
+                    after_request_id,
+                    events_only,
+                    ..
+                } => state
+                    .db
+                    .recover_terminal_stats_batch(
+                        memeloop_token_center::db::TerminalRecoveryBatch {
+                            from_created_at,
+                            to_created_at,
+                            limit,
+                            after: after_created_at.zip(after_request_id),
+                            events_only,
+                            apply,
+                        },
+                    )
+                    .await
+                    .map(|report| serde_json::to_string(&report)),
+            }
+            .map_err(|_| {
+                tracing::error!(
+                    code = "terminal_recovery_failed",
+                    "terminal recovery failed"
+                );
+                "terminal_recovery_failed"
+            })?
+            .map_err(|_| "terminal_recovery_report_failed")?;
+            println!("{report}");
         }
         Command::RequestHistory { command } => {
             let result =
@@ -1177,6 +1221,33 @@ mod lifecycle_tests {
 #[cfg(test)]
 mod terminal_recovery_cli_tests {
     use super::*;
+    #[test]
+    fn batch_recovery_requires_a_bounded_window_and_defaults_to_inspection() {
+        let args = [
+            "mtc",
+            "terminal-projection",
+            "recover-batch",
+            "--from-created-at",
+            "1",
+            "--to-created-at",
+            "2",
+            "--limit",
+            "10",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::TerminalStatsWrite {
+                command: TerminalStatsWriteCommand::RecoverBatch {
+                    events_only: false,
+                    apply: false,
+                    ..
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(&args[..7]).is_err());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--after-created-at", "1"])).is_err());
+    }
+
     #[test]
     fn exact_recovery_requires_identity_and_defaults_to_inspection() {
         assert!(

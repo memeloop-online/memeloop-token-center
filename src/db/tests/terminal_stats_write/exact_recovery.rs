@@ -1,6 +1,63 @@
 use super::*;
 use crate::db::{TerminalRecoveryIdentity, test_support::PostgresTestDatabase};
 
+async fn deferred_success(db: &Database) -> (AuthenticatedKey, UsageReservation, Uuid) {
+    let (key, reservation, request_id) = admitted(db, true).await;
+    let owner = ProxyRequestOwner {
+        request_id,
+        tenant_id: key.tenant_id,
+        key_id: key.key_id,
+        reservation_id: reservation.id,
+        token: Uuid::now_v7(),
+    };
+    assert!(db.acquire_proxy_request_owner(&owner).await.unwrap());
+    let claim = db
+        .claim_pending_proxy_settlement(&owner, 10, 10, None)
+        .await
+        .unwrap();
+    let receipt = Uuid::now_v7();
+    let input = finish(&key, &reservation, request_id);
+    db.record_pending_proxy_operational_terminal(
+        &claim,
+        receipt,
+        &PendingProxyOperationalTerminal {
+            status_code: 200,
+            error_code: None,
+            terminal_cause: None,
+            stage: Some("response_delivery".into()),
+            completed_at: unix_millis(),
+            duration_ms: input.duration_ms,
+            first_output_ms: input.first_output_ms,
+            generation_duration_ms: input.generation_duration_ms,
+            response_object: input.response_object.into(),
+        },
+        ProxyRequestUpstreamAttribution::KeepSelected,
+    )
+    .await
+    .unwrap();
+    db.finish_pending_proxy_settlement(
+        &claim,
+        receipt,
+        PendingProxySettlementEvidence::ProviderReported,
+        input,
+        ProxyRequestUpstreamAttribution::KeepSelected,
+    )
+    .await
+    .unwrap();
+    (key, reservation, request_id)
+}
+
+async fn assert_allocation_once(db: &Database, key: &AuthenticatedKey, now: i64) {
+    db.refresh_allocation_usage(key.tenant_id, key.account_id, now)
+        .await
+        .unwrap();
+    let (_, usage) = db
+        .allocation_revision_and_usage(key.tenant_id, &[String::new()], now)
+        .await
+        .unwrap();
+    assert_eq!(usage.iter().map(|row| row.requests).sum::<u64>(), 1);
+}
+
 async fn exact_contract(db: &Database) {
     let (key, reservation, id) = admitted(db, true).await;
     db.finish_proxy_request_deferred(finish(&key, &reservation, id))
@@ -111,10 +168,12 @@ async fn exact_contract(db: &Database) {
                 .is_err()
         );
     }
-    let (neighbor_key, neighbor_reservation, neighbor) = admitted(db, true).await;
-    db.finish_proxy_request_deferred(finish(&neighbor_key, &neighbor_reservation, neighbor))
-        .await
+    let historical = db
+        .clone()
+        .with_terminal_stats_write_enabled(true)
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Terminal)
         .unwrap();
+    let (neighbor_key, neighbor_reservation, neighbor) = deferred_success(&historical).await;
     let busy_owner = Uuid::now_v7().to_string();
     sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=$2,lease_expires_at=$3 WHERE request_id=$1").bind(id.to_string()).bind(&busy_owner).bind(unix_millis()+60_000).execute(&db.pool).await.unwrap();
     assert_eq!(
@@ -260,6 +319,200 @@ async fn exact_contract(db: &Database) {
     assert_eq!(row.get::<i64, _>("facts"), 1);
     assert_eq!(row.get::<i64, _>("neighbor_attempts"), 0);
     assert_eq!(row.get::<i64, _>("requests"), totals_before);
+
+    let db = &historical;
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT finished_event_pending FROM proxy_operational_terminals WHERE request_id=$1",
+    )
+    .bind(neighbor.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 1);
+    let mut batch = TerminalRecoveryBatch {
+        from_created_at: created_at - 1,
+        to_created_at: unix_millis() + 1,
+        after: None,
+        limit: 1,
+        events_only: false,
+        apply: false,
+    };
+    let leaves = if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        let mode: String = sqlx::query_scalar("SHOW plan_cache_mode")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(mode, "force_generic_plan");
+        sqlx::raw_sql("CREATE TABLE request_records_old_a PARTITION OF request_records FOR VALUES FROM (86400000) TO (172800000);
+                       CREATE TABLE request_records_old_b PARTITION OF request_records FOR VALUES FROM (172800000) TO (259200000);")
+            .execute(&db.pool).await.unwrap();
+        let mut blocker = db.pool.begin().await.unwrap();
+        sqlx::query(
+            "LOCK TABLE request_records_old_a,request_records_old_b IN ACCESS EXCLUSIVE MODE",
+        )
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+        Some(blocker)
+    } else {
+        None
+    };
+    let preview = tokio::time::timeout(
+        Duration::from_secs(5),
+        db.recover_terminal_stats_batch(batch),
+    )
+    .await
+    .expect("page and exact inspection must prune unrelated leaves at plan time")
+    .unwrap();
+    if let Some(leaves) = leaves {
+        leaves.rollback().await.unwrap();
+    }
+    assert_eq!((preview.eligible, preview.applied), (1, 0));
+    let (time, cursor) = preview.next.unwrap();
+    assert_eq!(cursor, neighbor);
+    assert_eq!(
+        db.recover_terminal_stats_batch(TerminalRecoveryBatch {
+            to_created_at: time,
+            ..batch
+        })
+        .await
+        .unwrap()
+        .examined,
+        0
+    );
+    assert_eq!(
+        db.recover_terminal_stats_batch(TerminalRecoveryBatch {
+            after: preview.next,
+            ..batch
+        })
+        .await
+        .unwrap()
+        .examined,
+        0
+    );
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT attempts FROM terminal_projection_outbox WHERE request_id=$1")
+            .bind(neighbor.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 0);
+    sqlx::query("INSERT INTO group_allocation_reservations(tenant_id,request_id,account_id,session_key,generation,created_at) SELECT tenant_id,request_id,upstream_account_id,'',1,created_at FROM terminal_projection_outbox WHERE request_id=$1")
+        .bind(neighbor.to_string()).execute(&db.pool).await.unwrap();
+
+    let gate = if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        let mut gate = db.pool.begin().await.unwrap();
+        crate::db::requests::lock_request_event_cursor(&mut gate)
+            .await
+            .unwrap();
+        Some(gate)
+    } else {
+        None
+    };
+    batch.apply = true;
+    let saved = tokio::time::timeout(
+        Duration::from_secs(5),
+        db.recover_terminal_stats_batch(batch),
+    )
+    .await
+    .expect("historical stats must not wait for the event cursor")
+    .unwrap();
+    assert_eq!((saved.applied, saved.events_pending), (1, 1));
+    assert_eq!(
+        db.recover_terminal_stats_batch(batch)
+            .await
+            .unwrap()
+            .examined,
+        0
+    );
+    assert!(projected_event_ids(db, neighbor).await.is_empty());
+    let identity = TerminalRecoveryIdentity {
+        request_id: neighbor,
+        tenant_id: neighbor_key.tenant_id,
+        key_id: neighbor_key.key_id,
+        account_id: neighbor_key.account_id,
+        reservation_id: neighbor_reservation.id,
+        created_at: time,
+    };
+    let receipt = db.inspect_terminal_recovery(identity).await.unwrap();
+    assert_eq!(receipt.state, "event_pending");
+    assert!(receipt.account_acknowledged && receipt.statistics_acknowledged && receipt.fact_exists);
+    batch.events_only = true;
+    let busy = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!((busy.applied, busy.events_pending), (0, 1));
+    assert!(
+        db.claim_terminal_stats_write_tasks(Uuid::now_v7(), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(projected_event_ids(db, neighbor).await.is_empty());
+    if let Some(gate) = gate {
+        gate.rollback().await.unwrap();
+    }
+    db.publish_pending_proxy_started_events().await.unwrap();
+    assert_counts_for_event(db, neighbor, neighbor_reservation.id, 1, "finished").await;
+    assert_allocation_once(db, &neighbor_key, time).await;
+    let coverage: Option<i64> = sqlx::query_scalar(
+        "SELECT cache_known_input_tokens FROM request_stats_facts WHERE request_id=$1",
+    )
+    .bind(neighbor.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE request_stats_facts SET cache_known_input_tokens=COALESCE(cache_known_input_tokens,0)+1 WHERE request_id=$1")
+        .bind(neighbor.to_string()).execute(&db.pool).await.unwrap();
+    let rejected = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!((rejected.applied, rejected.conflicts), (0, 1));
+    let owner = Uuid::now_v7();
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        assert_eq!(
+            db.claim_terminal_stats_write_tasks(owner, 1).await.unwrap(),
+            vec![neighbor]
+        );
+        assert!(matches!(
+            db.write_claimed_terminal_stats_task(owner, neighbor).await,
+            Err(AppError::Conflict(_))
+        ));
+    }
+    assert!(projected_event_ids(db, neighbor).await.is_empty());
+    sqlx::query("UPDATE request_stats_facts SET cache_known_input_tokens=$1 WHERE request_id=$2")
+        .bind(coverage)
+        .bind(neighbor.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        assert!(
+            db.write_claimed_terminal_stats_task(owner, neighbor)
+                .await
+                .unwrap()
+        );
+    } else {
+        assert_eq!(
+            db.recover_terminal_stats_batch(batch)
+                .await
+                .unwrap()
+                .applied,
+            1
+        );
+    }
+    assert_eq!(
+        db.recover_terminal_stats_batch(batch)
+            .await
+            .unwrap()
+            .examined,
+        0
+    );
+    assert_counts(db, neighbor, neighbor_reservation.id, 1).await;
+    assert_allocation_once(db, &neighbor_key, time + 5001).await;
+    let totals: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id=$1),
+                (SELECT requests FROM usage_analysis_hourly WHERE key_id=$2 AND source_kind='request'),
+                (SELECT requests FROM usage_analysis_daily WHERE key_id=$2 AND source_kind='request')"
+    ).bind(neighbor_key.account_id.to_string()).bind(neighbor_key.key_id.to_string())
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(totals, (10, 1, 1));
 }
 
 #[tokio::test]
@@ -281,7 +534,10 @@ async fn postgres_exact_terminal_recovery_preserves_identity_lease_and_once() {
         return;
     };
     let isolated = PostgresTestDatabase::create(&url).await;
-    let db = Database::connect(isolated.url()).await.unwrap();
+    let mut url = url::Url::parse(isolated.url()).unwrap();
+    url.query_pairs_mut()
+        .append_pair("options", "-c plan_cache_mode=force_generic_plan");
+    let db = Database::connect(url.as_str()).await.unwrap();
     db.migrate().await.unwrap();
     // Test databases default both capabilities to false. Use the verified
     // drain gate while keeping the producer synchronous, as in recover-one.
