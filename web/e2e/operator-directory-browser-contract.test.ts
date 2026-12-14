@@ -115,7 +115,7 @@ test('session directory handoff reaches actual shell, module and tenant-scoped b
         const state = await httpFixture(session);
         const gate = deferred();
         if (scenario === 'tenant-gate') state.holdTenants = gate;
-        if (['directory-gate', 'logout-late', 'two-tabs'].includes(scenario)) state.holdDirectory = gate;
+        if (['directory-gate', 'logout-late', 'two-tabs', 'epoch-mismatch'].includes(scenario)) state.holdDirectory = gate;
         if (scenario === 'epoch-mismatch') state.directoryMismatch = true;
         if (scenario === 'directory-denied') state.directoryStatus = 403;
         if (scenario === 'directory-empty') state.emptyDirectory = true;
@@ -203,9 +203,15 @@ test('session directory handoff reaches actual shell, module and tenant-scoped b
               assert.equal(catalogCalls(state), 2, 'explicit retry performs one new checked read');
             }
           } else {
+            // Deliver the stale response to an established shell, independently
+            // of the relative arrival order of the tenant and directory reads.
+            await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
+            await observed(() => catalogCalls(state) === 1);
+            gate.release();
             await observed(() => catalogCalls(state) === 2);
             await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor({ state: 'hidden' });
             await painted(page);
+            assert.equal(catalogCalls(state), 2);
             assert.equal(state.modules, 0);
             assert.equal(await page.getByRole('link', { name: 'Directory workspace 1', exact: true }).count(), 0);
             assert.ok(state.calls.filter(call => call.path === '/operator/auth/session').length <= 2, 'mismatch recovery remains bounded');
