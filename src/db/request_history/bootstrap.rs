@@ -226,7 +226,16 @@ impl Database {
                 .iter()
                 .find(|d| d.name == next.name)
                 .ok_or(HistoryError::Mismatch)?;
-            if !old.matches(&mut tx).await? {
+            if !old.matches(&mut tx).await?
+                && !(table == "terminal_projection_outbox"
+                    && self
+                        .history_capture_definitions_with_guards(true, true, true, false)?
+                        .into_iter()
+                        .find(|d| d.name == next.name)
+                        .ok_or(HistoryError::Mismatch)?
+                        .matches(&mut tx)
+                        .await?)
+            {
                 return Err(HistoryError::Verification(
                     "unknown terminal update capture function",
                 ));

@@ -215,6 +215,7 @@ impl Database {
             projected_updates_only,
             terminal_lease_guard,
             self.can_drain_deferred_terminal_events(),
+            terminal_lease_guard,
         )
     }
 
@@ -223,6 +224,7 @@ impl Database {
         projected_updates_only: bool,
         terminal_lease_guard: bool,
         generation_receipt_guard: bool,
+        distinct_terminal_ids: bool,
     ) -> Result<Vec<CaptureDefinition>, HistoryError> {
         let sources = [
             ("request_events", Some(("event", "event_id", "event_at"))),
@@ -315,7 +317,15 @@ impl Database {
                     // A correction may move a metadata row between requests.
                     // Both dependencies must get fresh canonical snapshots.
                     let old = enqueue.replace("NEW.", "OLD.");
-                    if projected_updates_only && table == "upstream_accounts" {
+                    if distinct_terminal_ids
+                        && table == "terminal_projection_outbox"
+                        && matches!(self.backend, DatabaseBackend::PostgreSql)
+                    {
+                        // Both dependency queries are keyed solely by request_id.
+                        enqueue.push_str(&format!(
+                            "IF OLD.request_id IS DISTINCT FROM NEW.request_id THEN {old} END IF;"
+                        ));
+                    } else if projected_updates_only && table == "upstream_accounts" {
                         // A rename affects one account. Only an identity move
                         // needs both the old and new dependency sets.
                         match self.backend {
@@ -439,7 +449,7 @@ impl Database {
         &self,
         guarded: bool,
     ) -> Result<CaptureDefinition, HistoryError> {
-        self.history_capture_definitions_with_guards(true, true, guarded)?
+        self.history_capture_definitions_with_guards(true, true, guarded, true)?
             .into_iter()
             .find(|definition| {
                 definition.table == "generation_jobs" && definition.event == "UPDATE"

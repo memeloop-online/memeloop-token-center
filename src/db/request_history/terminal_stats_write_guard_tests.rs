@@ -67,6 +67,14 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
     .unwrap();
     let oid: i64 = sqlx::query_scalar("SELECT oid::BIGINT FROM pg_trigger WHERE tgrelid='terminal_projection_outbox'::regclass AND tgname='history_terminal_projection_outbox_update'").fetch_one(&database.pool).await.unwrap();
     database.history_upgrade_terminal_capture().await.unwrap();
+    let prior = database
+        .history_capture_definitions_with_guards(true, true, true, false)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.name == "history_terminal_projection_outbox_update")
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $history${}$history$; COMMENT ON FUNCTION {}() IS '{}';",prior.name,prior.body,prior.name,prior.manifest))).execute(&database.pool).await.unwrap();
+    database.history_upgrade_terminal_capture().await.unwrap();
     database.history_upgrade_terminal_capture().await.unwrap();
     let after: i64 = sqlx::query_scalar("SELECT oid::BIGINT FROM pg_trigger WHERE tgrelid='terminal_projection_outbox'::regclass AND tgname='history_terminal_projection_outbox_update'").fetch_one(&database.pool).await.unwrap();
     assert_eq!(oid, after);
@@ -148,6 +156,16 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
         "business updates retain capture"
     );
     let before_ack = database.history_revision().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE capture_writes (source TEXT);
+         CREATE FUNCTION track_write() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO capture_writes VALUES (NEW.source); RETURN NULL; END $$;
+         CREATE TRIGGER track_write AFTER UPDATE ON request_history_export
+         FOR EACH ROW EXECUTE FUNCTION track_write();",
+    )
+    .execute(&database.pool)
+    .await
+    .unwrap();
     sqlx::query("UPDATE terminal_projection_outbox SET projected_at=3 WHERE request_id=$1")
         .bind(&id)
         .execute(&database.pool)
@@ -157,6 +175,12 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
         database.history_revision().await.unwrap() > before_ack,
         "financial acknowledgment retains capture"
     );
+    let writes: Vec<String> =
+        sqlx::query_scalar("SELECT source FROM capture_writes ORDER BY source")
+            .fetch_all(&database.pool)
+            .await
+            .unwrap();
+    assert_eq!(writes, ["event", "native"]);
     database.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
