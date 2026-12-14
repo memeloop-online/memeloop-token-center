@@ -403,7 +403,7 @@ impl CaptureJson {
     ) {
         let slot = Arc::new(super::memory::pressure::RevocableSlot::new(parsed));
         let erased: Arc<dyn super::memory::pressure::Revocable> = slot.clone();
-        let registration = match previous.as_ref() {
+        let registration = match previous {
             Some(epoch) => self.budget.register_snapshot_at_epoch(&erased, epoch),
             None => self.budget.register_snapshot(&erased),
         };
