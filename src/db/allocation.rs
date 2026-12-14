@@ -264,7 +264,9 @@ impl Database {
             .map_err(|error| allocation_refresh_error("usage_clear", error))?;
         sqlx::query("INSERT INTO group_allocation_usage(tenant_id,account_id,hour_bucket,requests,tokens) SELECT tenant_id,upstream_account_id,hour_bucket,CAST(SUM(requests) AS BIGINT),CAST(SUM(input_tokens+output_tokens) AS BIGINT) FROM usage_analysis_hourly WHERE tenant_id=$1 AND hour_bucket>=$2 GROUP BY tenant_id,upstream_account_id,hour_bucket")
             .bind(tenant.to_string()).bind(now/HOUR_MS-23).execute(&mut *tx).await.map_err(|error| allocation_refresh_error("usage_snapshot", error))?;
-        sqlx::query("DELETE FROM group_allocation_reservations WHERE tenant_id=$1 AND (created_at<$2 OR EXISTS (SELECT 1 FROM request_stats_facts f JOIN request_records r ON r.id=f.request_id WHERE f.request_id=group_allocation_reservations.request_id AND f.tenant_id=$1 AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id=f.request_id AND t.projected_at IS NULL) AND NOT EXISTS (SELECT 1 FROM metered_usage_projection_outbox m WHERE m.reservation_id=r.reservation_id AND m.projected_at IS NULL)))")
+        // A deferred notification does not make an already aggregated request
+        // pending again. The independent metered receipt must still be complete.
+        sqlx::query("DELETE FROM group_allocation_reservations WHERE tenant_id=$1 AND (created_at<$2 OR EXISTS (SELECT 1 FROM request_stats_facts f JOIN request_records r ON r.id=f.request_id AND r.created_at=f.created_at WHERE f.request_id=group_allocation_reservations.request_id AND f.tenant_id=$1 AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id=f.request_id AND t.projected_at IS NULL AND t.statistics_outcome IS DISTINCT FROM 'applied') AND NOT EXISTS (SELECT 1 FROM metered_usage_projection_outbox m WHERE m.reservation_id=r.reservation_id AND m.projected_at IS NULL)))")
             .bind(tenant.to_string()).bind(now-DAY_MS).execute(&mut *tx).await.map_err(|error| allocation_refresh_error("reservation_reconcile", error))?;
         sqlx::query("DELETE FROM group_allocation_pending WHERE tenant_id=$1")
             .bind(tenant.to_string())
