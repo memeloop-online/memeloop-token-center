@@ -206,8 +206,8 @@ impl DurableRequestBodies {
                     .multipart_workspace(crate::api::proxy::persistence::WorkspaceRole::RequestRaw)
                     .await
                     .map_err(|_| ())?;
-                let result = source
-                    .pump_to_staged(archive, key, workspace)
+                // Only admitted uploads need a reader and multipart writer.
+                let result = Box::pin(source.pump_to_staged(archive, key, workspace))
                     .await
                     .map_err(|_| ())?;
                 if result.size_bytes != source.len() || result.blake3_digest != source.digest() {
@@ -222,7 +222,7 @@ impl DurableRequestBodies {
                 while let Some(chunk) = stream.next().await {
                     bytes.extend_from_slice(&chunk.map_err(|_| ())?);
                 }
-                self.put(key, Bytes::from(bytes)).await
+                Box::pin(self.put(key, Bytes::from(bytes))).await
             }
         }
     }
@@ -1292,9 +1292,21 @@ async fn recover_fenced_source(
 }
 
 fn publish_durable(shared: &Arc<SharedBody>) {
-    let Some(key) = shared.object_key.clone() else {
+    let Some(writer) = durable_writer(shared.clone()) else {
         return;
     };
+    let handle = tokio::spawn(writer);
+    *shared
+        .durable_write
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(handle);
+}
+
+// Every backup-enabled original has a writer, including while it waits for an
+// upload workspace or request owner. Keep recovery, publication and metadata
+// futures out of that shared waiting state until their respective branches run.
+fn durable_writer(shared: Arc<SharedBody>) -> Option<impl Future<Output = ()>> {
+    let key = shared.object_key.clone()?;
     let bytes = shared
         .body
         .lock()
@@ -1304,13 +1316,12 @@ fn publish_durable(shared: &Arc<SharedBody>) {
         .cloned();
     let carrier = shared.carrier.clone();
     if bytes.is_none() && carrier.is_none() {
-        return;
+        return None;
     }
     let ok = Arc::clone(&shared.durable_ok);
     let phase = Arc::clone(&shared.durable_phase);
     let residency = shared.residency.clone();
     let outcome = shared.outcome.clone();
-    let source = shared.clone();
     let upload_memory = shared
         .lease
         .lock()
@@ -1325,7 +1336,8 @@ fn publish_durable(shared: &Arc<SharedBody>) {
         .usage
         .uploads
         .start();
-    let handle = tokio::spawn(async move {
+    let source = shared;
+    Some(async move {
         let _activity = activity;
         let (cancel, cancelled) = tokio::sync::oneshot::channel::<(
             crate::db::Database,
@@ -1337,7 +1349,9 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                 let mut failures = 0;
                 loop {
                     let result = match (&bytes, &carrier, source.durable.get()) {
-                        (Some(bytes), _, Some(store)) => store.put(&key, bytes.clone()).await,
+                        (Some(bytes), _, Some(store)) => {
+                            Box::pin(store.put(&key, bytes.clone())).await
+                        }
                         (_, Some(carrier), Some(store)) => {
                             store.put_carrier(&key, carrier, &upload_memory).await
                         }
@@ -1368,7 +1382,7 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                 biased;
                 fence = cancelled => {
                     if let Ok((database, identity)) = fence {
-                        recover_fenced_source(&database, identity, &source, &key, bytes.as_ref(), carrier.as_ref(), &upload_memory).await;
+                        Box::pin(recover_fenced_source(&database, identity, &source, &key, bytes.as_ref(), carrier.as_ref(), &upload_memory)).await;
                     }
                     false
                 },
@@ -1387,7 +1401,7 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                     }
                     Err(DURABLE_DROPPED) => {
                         if let Some(store) = source.durable.get() {
-                            store.delete(&key).await;
+                            Box::pin(store.delete(&key)).await;
                         }
                     }
                     Err(_) => {}
@@ -1413,15 +1427,14 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                     .take();
                 if let Some((database, identity)) = owner {
                     let lease = async {
-                        let wrote = database
-                            .wait_request_source_upload(
-                                identity,
-                                &key,
-                                source.length,
-                                source.digest,
-                                outcome.subscribe(),
-                            )
-                            .await;
+                        let wrote = Box::pin(database.wait_request_source_upload(
+                            identity,
+                            &key,
+                            source.length,
+                            source.digest,
+                            outcome.subscribe(),
+                        ))
+                        .await;
                         if wrote.is_none() {
                             let _ = cancel.send((database.clone(), identity));
                         }
@@ -1440,14 +1453,14 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                         let settlement = if success {
                             let (object, settlement) = tokio::select! {
                                 biased;
-                                publication = database.publish_request_source(
+                                publication = Box::pin(database.publish_request_source(
                                     identity,
                                     &key,
                                     source.length,
                                     source.digest,
-                                ) => publication,
+                                )) => publication,
                                 _ = database.source_shutdown_requested() => {
-                                    let object = database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, None).await;
+                                    let object = Box::pin(database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, None)).await;
                                     (object, None)
                                 }
                             };
@@ -1496,7 +1509,7 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                                 biased;
                                 permit = acquire_permit => permit,
                                 _ = database.source_shutdown_requested() => {
-                                    database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, Some(object)).await;
+                                    Box::pin(database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, Some(object))).await;
                                     return (None, None);
                                 }
                             }
@@ -1509,20 +1522,20 @@ fn publish_durable(shared: &Arc<SharedBody>) {
                     if let (Some(permit), Some(wrote)) = (permit, wrote) {
                         debug_assert_eq!(wrote, settlement.is_some());
                         let (settlement, object) = settlement.unzip();
-                        let finish = database.finish_request_source_metadata(
+                        let finish = Box::pin(database.finish_request_source_metadata(
                             identity,
                             &key,
                             source.length,
                             source.digest,
                             settlement,
                             permit,
-                        );
+                        ));
                         if let Some(object) = object {
                             tokio::select! {
                                 biased;
                                 _ = finish => {},
                                 _ = database.source_shutdown_requested() => {
-                                    database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, Some(&object)).await;
+                                    Box::pin(database.hand_off_source_on_shutdown(identity, &key, source.length, source.digest, Some(&object))).await;
                                 }
                             }
                         } else {
@@ -1552,11 +1565,7 @@ fn publish_durable(shared: &Arc<SharedBody>) {
         drop(source);
         drop(residency);
         drop(_activity);
-    });
-    *shared
-        .durable_write
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(handle);
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1615,6 +1624,33 @@ mod tests {
 
     fn file_count(directory: &Path) -> usize {
         std::fs::read_dir(directory).map_or(0, |entries| entries.count())
+    }
+
+    #[tokio::test]
+    async fn waiting_durable_writer_keeps_storage_workspaces_out_of_its_inline_state() {
+        let admission = RequestSpoolAdmission::new(std::env::temp_dir());
+        let budget = crate::gateway_body::memory::ProxyMemoryBudget::new(1024 * 1024);
+        let source = admission
+            .capture_with_memory(
+                Body::from("{}"),
+                2,
+                Some(2),
+                Some(&budget.reservation()),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(source.carrier().is_some());
+        let writer = durable_writer(source.shared.clone()).unwrap();
+        // At 4,096 simultaneous originals, 8 KiB of inline state per writer
+        // alone would consume 32 MiB before a single byte of body storage.
+        let bytes = std::mem::size_of_val(&writer);
+        assert!(bytes <= 8 * 1024, "waiting durable writer: {bytes} bytes");
+        drop(writer);
+        admission.drain_uploads().await;
+        drop(source);
+        assert_eq!(budget.snapshot().0, 0);
     }
 
     #[tokio::test]
