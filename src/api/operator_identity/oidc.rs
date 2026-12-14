@@ -293,7 +293,8 @@ pub(in crate::api) async fn login(
 }
 #[derive(Deserialize)]
 pub(in crate::api) struct Callback {
-    code: String,
+    code: Option<String>,
+    error: Option<String>,
     state: String,
 }
 #[derive(Deserialize)]
@@ -366,8 +367,12 @@ async fn matching_grant(
 pub(in crate::api) async fn callback(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(input): Query<Callback>,
+    query: Result<Query<Callback>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, AppError> {
+    let Ok(Query(input)) = query else {
+        tracing::warn!(stage = "callback_query", "operator OIDC callback failed");
+        return Ok(axum::http::StatusCode::BAD_REQUEST.into_response());
+    };
     let mut stage = "configuration";
     let result = finish_login(state, headers, input, &mut stage).await;
     if result.is_err() {
@@ -385,6 +390,15 @@ async fn finish_login(
     stage: &mut &'static str,
 ) -> Result<Response, AppError> {
     let config = OidcConfig::configured().ok_or(AppError::NotFound)?;
+    *stage = "authorization";
+    if input.error.is_some() {
+        return Err(AppError::Unauthorized);
+    }
+    *stage = "callback_query";
+    let code = input
+        .code
+        .filter(|v| !v.is_empty())
+        .ok_or(AppError::Unauthorized)?;
     *stage = "flow_cookie";
     let name = flow_cookie(&input.state);
     let binding = cookie(&headers, &name)?;
@@ -407,7 +421,7 @@ async fn finish_login(
     let form = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs([
             ("grant_type", "authorization_code"),
-            ("code", input.code.as_str()),
+            ("code", code.as_str()),
             ("redirect_uri", config.callback().as_str()),
             ("code_verifier", flow.verifier.as_str()),
         ])
@@ -973,6 +987,18 @@ mod tests {
                 .body(Body::from(body.to_owned()))
                 .unwrap()
         };
+        for (query, expected) in [
+            ("error=access_denied&state=test", StatusCode::UNAUTHORIZED),
+            ("state=test&state=duplicate", StatusCode::BAD_REQUEST),
+        ] {
+            let path = format!("/operator/auth/callback?{query}");
+            let response = app
+                .clone()
+                .oneshot(browser("GET", &path, ""))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
         for path in ["/internal/v1/tenants", "/version"] {
             assert_eq!(
                 app.clone()
