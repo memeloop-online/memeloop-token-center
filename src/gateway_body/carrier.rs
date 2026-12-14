@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -20,9 +20,21 @@ use crate::{
 const CAPTURE_PAGE_BYTES: usize = 64 * 1024;
 
 struct CapturePage {
-    bytes: BytesMut,
+    bytes: Vec<u8>,
     lease: OwnedSemaphorePermit,
     retained: Option<OwnedSemaphorePermit>,
+}
+
+impl CapturePage {
+    fn append(&mut self, fragment: &[u8], limit: usize) {
+        // Grow fragmented requests geometrically within the leased page.
+        let required = self.bytes.len() + fragment.len();
+        if required > self.bytes.capacity() {
+            let target = required.max(self.bytes.capacity() * 2).min(limit);
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(fragment);
+    }
 }
 
 pub(crate) type CarrierStream = Pin<Box<dyn Stream<Item = Result<Bytes, AppError>> + Send>>;
@@ -638,7 +650,7 @@ impl BodyCarrier {
             while !remaining.is_empty() {
                 if let Some(tail) = page.as_mut() {
                     let count = remaining.len().min(page_bytes - tail.bytes.len());
-                    tail.bytes.extend_from_slice(&remaining.split_to(count));
+                    tail.append(&remaining.split_to(count), page_bytes);
                     if tail.bytes.len() == page_bytes {
                         source
                             .finish_capture_page(page.take().unwrap(), &mut capture_json)
@@ -734,17 +746,16 @@ impl BodyCarrier {
                     }
                 };
                 if request_pages {
-                    let mut bytes = BytesMut::with_capacity(page_bytes);
-                    bytes.extend_from_slice(&part);
-                    page = Some(CapturePage {
-                        bytes,
+                    let mut next = CapturePage {
+                        bytes: Vec::new(),
                         lease,
                         retained,
-                    });
+                    };
+                    next.append(&part, page_bytes);
                     if part.len() == page_bytes {
-                        source
-                            .finish_capture_page(page.take().unwrap(), &mut capture_json)
-                            .await;
+                        source.finish_capture_page(next, &mut capture_json).await;
+                    } else {
+                        page = Some(next);
                     }
                     continue;
                 }
@@ -807,7 +818,7 @@ impl BodyCarrier {
         page: CapturePage,
         observer: &mut Option<Box<super::capture_json::CaptureJson>>,
     ) {
-        let bytes = self.leased_bytes(page.bytes.freeze(), page.lease, page.retained);
+        let bytes = self.leased_bytes(Bytes::from(page.bytes), page.lease, page.retained);
         if let Some(observer) = observer.as_mut() {
             observer.observe(LeasedCaptureSegment(bytes.clone())).await;
         }
@@ -1722,6 +1733,24 @@ mod tests {
             uuid::Uuid::now_v7(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn capture_page_grows_with_frames_and_stops_at_the_lease_boundary() {
+        let mut page = CapturePage {
+            bytes: Vec::new(),
+            lease: Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+            retained: None,
+        };
+        page.append(b"abc", 9);
+        assert_eq!(page.bytes.capacity(), 3);
+        page.append(b"d", 9);
+        assert_eq!(page.bytes.capacity(), 6);
+        page.append(b"efghi", 9);
+        assert_eq!(page.bytes.capacity(), 9);
+        assert_eq!(page.bytes, b"abcdefghi");
     }
 
     #[tokio::test]
