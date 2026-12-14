@@ -1,5 +1,7 @@
 use super::super::*;
-use super::terminal_stats_write::{TERMINAL_CLAIM_TTL_MILLIS, terminal_claim_eligibility};
+use super::terminal_stats_write::{
+    TERMINAL_CLAIM_TTL_MILLIS, TerminalWriteMode, terminal_claim_eligibility,
+};
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct TerminalRecoveryIdentity {
@@ -21,13 +23,33 @@ pub struct TerminalRecoveryReport {
     pub replay_applied: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalRecoveryBatch {
+    pub from_created_at: i64,
+    pub to_created_at: i64,
+    pub after: Option<(i64, Uuid)>,
+    pub limit: i64,
+    pub events_only: bool,
+    pub apply: bool,
+}
+
+#[derive(Default, Debug, serde::Serialize)]
+pub struct TerminalRecoveryBatchReport {
+    pub examined: usize,
+    pub eligible: usize,
+    pub applied: usize,
+    pub events_pending: usize,
+    pub conflicts: usize,
+    pub next: Option<(i64, Uuid)>,
+}
+
 impl Database {
     /// One atomic, read-only inspection. A missing identity is never widened.
     pub async fn inspect_terminal_recovery(
         &self,
         identity: TerminalRecoveryIdentity,
     ) -> Result<TerminalRecoveryReport, AppError> {
-        let row = sqlx::query("SELECT t.account_projected_at,t.projected_at,t.lease_owner,t.lease_expires_at,t.cost_micros,
+        let row = sqlx::query("SELECT t.account_projected_at,t.projected_at,t.statistics_outcome,t.lease_owner,t.lease_expires_at,t.cost_micros,
             CAST(CASE WHEN t.usage_basis='provider_reported' AND t.status_code BETWEEN 200 AND 399
               AND t.error_code='' AND r.status_code=t.status_code AND r.input_tokens=t.input_tokens
               AND r.output_tokens=t.output_tokens AND r.cost_micros=t.cost_micros AND r.usage_basis=t.usage_basis
@@ -71,7 +93,12 @@ impl Database {
         let account_acknowledged = row
             .try_get::<Option<i64>, _>("account_projected_at")?
             .is_some();
-        let statistics_acknowledged = row.try_get::<Option<i64>, _>("projected_at")?.is_some();
+        let published = row.try_get::<Option<i64>, _>("projected_at")?.is_some();
+        let statistics_acknowledged = published
+            || row
+                .try_get::<Option<String>, _>("statistics_outcome")?
+                .as_deref()
+                == Some("applied");
         let fact_count = row.try_get::<i64, _>("facts")?;
         if fact_count != row.try_get::<i64, _>("matching_facts")?
             || fact_count > 1
@@ -87,12 +114,14 @@ impl Database {
             && row
                 .try_get::<Option<i64>, _>("lease_expires_at")?
                 .is_some_and(|until| until > unix_millis());
-        let state = if statistics_acknowledged {
+        let state = if published {
             "already_done"
         } else if pruned {
             "pruned"
         } else if busy {
             "busy"
+        } else if statistics_acknowledged {
+            "event_pending"
         } else {
             "eligible"
         };
@@ -126,8 +155,108 @@ impl Database {
         identity: TerminalRecoveryIdentity,
         apply: bool,
     ) -> Result<TerminalRecoveryReport, AppError> {
+        self.recover_terminal_task(identity, apply, TerminalWriteMode::Exact(identity))
+            .await
+    }
+
+    /// Walk successful, settled request candidates in a half-open creation window.
+    /// Only the current item is leased. A failed page can restart at the same
+    /// cursor; committed rows are no longer candidates for that stage.
+    pub async fn recover_terminal_stats_batch(
+        &self,
+        batch: TerminalRecoveryBatch,
+    ) -> Result<TerminalRecoveryBatchReport, AppError> {
+        let window = batch.from_created_at..batch.to_created_at;
+        if window.is_empty()
+            || batch.limit <= 0
+            || batch.after.is_some_and(|(time, _)| !window.contains(&time))
+        {
+            return Err(AppError::BadRequest(
+                "invalid terminal recovery window".into(),
+            ));
+        }
+        let stage = if batch.events_only {
+            "t.statistics_outcome='applied'"
+        } else {
+            "t.statistics_outcome IS NULL"
+        };
+        let statement = format!(
+            "SELECT t.request_id,t.tenant_id,t.key_id,t.account_id,t.reservation_id,t.created_at
+             FROM request_records r JOIN terminal_projection_outbox t
+               ON t.request_id=r.id AND t.created_at=r.created_at AND t.tenant_id=r.tenant_id
+              AND t.key_id=r.key_id AND t.reservation_id=r.reservation_id
+             WHERE r.created_at >= $1 AND r.created_at < $2
+               AND (r.created_at > $3 OR (r.created_at=$3 AND r.id > $4))
+               AND r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 399
+               AND COALESCE(r.error_code,'')='' AND r.usage_basis='provider_reported'
+               AND t.projected_at IS NULL AND {stage}
+             ORDER BY r.created_at,r.id LIMIT $5"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(statement))
+            .bind(batch.from_created_at)
+            .bind(batch.to_created_at)
+            .bind(batch.after.map_or(batch.from_created_at, |(time, _)| time))
+            .bind(
+                batch
+                    .after
+                    .map_or_else(String::new, |(_, id)| id.to_string()),
+            )
+            .bind(batch.limit)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut report = TerminalRecoveryBatchReport::default();
+        for row in rows {
+            let identity = TerminalRecoveryIdentity {
+                request_id: parse_uuid(row.try_get("request_id")?)?,
+                tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
+                key_id: parse_uuid(row.try_get("key_id")?)?,
+                account_id: parse_uuid(row.try_get("account_id")?)?,
+                reservation_id: parse_uuid(row.try_get("reservation_id")?)?,
+                created_at: row.try_get("created_at")?,
+            };
+            report.next = Some((identity.created_at, identity.request_id));
+            report.examined += 1;
+            let mode = if batch.events_only {
+                TerminalWriteMode::Worker
+            } else {
+                TerminalWriteMode::HistoricalStats
+            };
+            let result = match self
+                .recover_terminal_task(identity, batch.apply, mode)
+                .await
+            {
+                Ok(result) => result,
+                Err(AppError::Conflict(_)) => {
+                    report.conflicts += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let target = if batch.events_only {
+                "event_pending"
+            } else {
+                "eligible"
+            };
+            report.eligible += usize::from(result.applied || result.state == target);
+            report.applied += usize::from(result.applied);
+            report.events_pending += usize::from(result.state == "event_pending");
+        }
+        Ok(report)
+    }
+
+    async fn recover_terminal_task(
+        &self,
+        identity: TerminalRecoveryIdentity,
+        apply: bool,
+        mode: TerminalWriteMode,
+    ) -> Result<TerminalRecoveryReport, AppError> {
         let before = self.inspect_terminal_recovery(identity).await?;
-        if !apply || before.state != "eligible" {
+        let eligible = match mode {
+            TerminalWriteMode::Exact(_) => matches!(before.state, "eligible" | "event_pending"),
+            TerminalWriteMode::HistoricalStats => before.state == "eligible",
+            TerminalWriteMode::Worker => before.state == "event_pending",
+        };
+        if !apply || !eligible {
             return Ok(before);
         }
         let owner = Uuid::now_v7();
@@ -139,8 +268,13 @@ impl Database {
         };
         let eligibility =
             terminal_claim_eligibility(7, 9, self.can_drain_deferred_terminal_events());
+        let stage = if before.statistics_acknowledged {
+            "statistics_outcome='applied'"
+        } else {
+            "statistics_outcome IS NULL"
+        };
         let statement = format!(
-            "UPDATE terminal_projection_outbox SET lease_owner=$7,lease_expires_at=$8,attempts=attempts+1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND account_id=$4 AND reservation_id=$5 AND created_at=$6 AND {eligibility}{suffix}) RETURNING request_id"
+            "UPDATE terminal_projection_outbox SET lease_owner=$7,lease_expires_at=$8,attempts=attempts+1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND account_id=$4 AND reservation_id=$5 AND created_at=$6 AND {stage} AND {eligibility}{suffix}) RETURNING request_id"
         );
         let claimed = sqlx::query(sqlx::AssertSqlSafe(statement))
             .bind(identity.request_id.to_string())
@@ -177,12 +311,13 @@ impl Database {
             return Ok(current);
         }
         let applied = self
-            .write_terminal_stats_with_recovery(owner, identity.request_id, Some(identity))
+            .write_terminal_stats_with_recovery(owner, identity.request_id, mode)
             .await
             .0?;
         // A deferred or changed source is not authorization to try the writer
         // again. Verify idempotency only after a confirmed publication.
         let replay_applied = applied
+            && matches!(mode, TerminalWriteMode::Exact(_))
             && self
                 .write_claimed_terminal_stats_task(owner, identity.request_id)
                 .await?;

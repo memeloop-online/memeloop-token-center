@@ -1,13 +1,17 @@
 use super::*;
 use crate::db::{TerminalRecoveryIdentity, test_support::PostgresTestDatabase};
 
+async fn record_terminal_source(db: &Database, id: Uuid) {
+    sqlx::query("INSERT INTO proxy_operational_terminals (request_id,request_created_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,receipt_id,operational_digest,status_code,error_code,completed_at,duration_ms,response_object,recorded_at) SELECT request_id,created_at,tenant_id,key_id,account_id,reservation_id,'fixture-owner','fixture-fence','fixture-contract','fixture-receipt','fixture-operational',status_code,error_code,completed_at,duration_ms,response_object,completed_at FROM terminal_projection_outbox WHERE request_id=$1")
+        .bind(id.to_string()).execute(&db.pool).await.unwrap();
+}
+
 async fn exact_contract(db: &Database) {
     let (key, reservation, id) = admitted(db, true).await;
     db.finish_proxy_request_deferred(finish(&key, &reservation, id))
         .await
         .unwrap();
-    sqlx::query("INSERT INTO proxy_operational_terminals (request_id,request_created_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,receipt_id,operational_digest,status_code,error_code,completed_at,duration_ms,response_object,recorded_at) SELECT request_id,created_at,tenant_id,key_id,account_id,reservation_id,'fixture-owner','fixture-fence','fixture-contract','fixture-receipt','fixture-operational',status_code,error_code,completed_at,duration_ms,response_object,completed_at FROM terminal_projection_outbox WHERE request_id=$1")
-        .bind(id.to_string()).execute(&db.pool).await.unwrap();
+    record_terminal_source(db, id).await;
     let created_at: i64 =
         sqlx::query_scalar("SELECT created_at FROM terminal_projection_outbox WHERE request_id=$1")
             .bind(id.to_string())
@@ -260,6 +264,132 @@ async fn exact_contract(db: &Database) {
     assert_eq!(row.get::<i64, _>("facts"), 1);
     assert_eq!(row.get::<i64, _>("neighbor_attempts"), 0);
     assert_eq!(row.get::<i64, _>("requests"), totals_before);
+
+    // The untouched neighbor is the history page. Missing operational evidence
+    // must not be treated as authorization to apply its account receipt.
+    let mut batch = TerminalRecoveryBatch {
+        from_created_at: 0,
+        to_created_at: unix_millis() + 1,
+        after: None,
+        limit: 1,
+        events_only: false,
+        apply: true,
+    };
+    let missing = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!(
+        (missing.examined, missing.conflicts, missing.applied),
+        (1, 1, 0)
+    );
+    record_terminal_source(db, neighbor).await;
+    batch.apply = false;
+    let preview = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!((preview.eligible, preview.applied), (1, 0));
+    let (time, cursor) = preview.next.unwrap();
+    assert_eq!(cursor, neighbor);
+    assert_eq!(
+        db.recover_terminal_stats_batch(TerminalRecoveryBatch {
+            to_created_at: time,
+            ..batch
+        })
+        .await
+        .unwrap()
+        .examined,
+        0
+    );
+    assert_eq!(
+        db.recover_terminal_stats_batch(TerminalRecoveryBatch {
+            after: preview.next,
+            ..batch
+        })
+        .await
+        .unwrap()
+        .examined,
+        0
+    );
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT attempts FROM terminal_projection_outbox WHERE request_id=$1")
+            .bind(neighbor.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 0);
+
+    let gate = if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        let mut gate = db.pool.begin().await.unwrap();
+        crate::db::requests::lock_request_event_cursor(&mut gate)
+            .await
+            .unwrap();
+        Some(gate)
+    } else {
+        None
+    };
+    batch.apply = true;
+    let saved = tokio::time::timeout(
+        Duration::from_secs(5),
+        db.recover_terminal_stats_batch(batch),
+    )
+    .await
+    .expect("historical stats must not wait for the event cursor")
+    .unwrap();
+    assert_eq!((saved.applied, saved.events_pending), (1, 1));
+    assert_eq!(
+        db.recover_terminal_stats_batch(batch)
+            .await
+            .unwrap()
+            .examined,
+        0
+    );
+    assert!(projected_event_ids(db, neighbor).await.is_empty());
+    let identity = TerminalRecoveryIdentity {
+        request_id: neighbor,
+        tenant_id: neighbor_key.tenant_id,
+        key_id: neighbor_key.key_id,
+        account_id: neighbor_key.account_id,
+        reservation_id: neighbor_reservation.id,
+        created_at: time,
+    };
+    let receipt = db.inspect_terminal_recovery(identity).await.unwrap();
+    assert_eq!(receipt.state, "event_pending");
+    assert!(receipt.account_acknowledged && receipt.statistics_acknowledged && receipt.fact_exists);
+    batch.events_only = true;
+    if let Some(gate) = gate {
+        let busy = db.recover_terminal_stats_batch(batch).await.unwrap();
+        assert_eq!((busy.applied, busy.events_pending), (0, 1));
+        gate.rollback().await.unwrap();
+        let owner = Uuid::now_v7();
+        assert_eq!(
+            db.claim_terminal_stats_write_tasks(owner, 1).await.unwrap(),
+            vec![neighbor]
+        );
+        assert!(
+            db.write_claimed_terminal_stats_task(owner, neighbor)
+                .await
+                .unwrap()
+        );
+    } else {
+        assert_eq!(
+            db.recover_terminal_stats_batch(batch)
+                .await
+                .unwrap()
+                .applied,
+            1
+        );
+    }
+    assert_eq!(
+        db.recover_terminal_stats_batch(batch)
+            .await
+            .unwrap()
+            .examined,
+        0
+    );
+    assert_counts(db, neighbor, neighbor_reservation.id, 1).await;
+    let totals: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id=$1),
+                (SELECT requests FROM usage_analysis_hourly WHERE key_id=$2 AND source_kind='request'),
+                (SELECT requests FROM usage_analysis_daily WHERE key_id=$2 AND source_kind='request')"
+    ).bind(neighbor_key.account_id.to_string()).bind(neighbor_key.key_id.to_string())
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(totals, (10, 1, 1));
 }
 
 #[tokio::test]

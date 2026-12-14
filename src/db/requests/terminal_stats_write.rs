@@ -3,6 +3,13 @@ use super::terminal_timings::{StatsWriteStage, TerminalStatsWriteTimings};
 
 pub(super) const TERMINAL_CLAIM_TTL_MILLIS: i64 = 300_000;
 
+#[derive(Clone, Copy)]
+pub(super) enum TerminalWriteMode {
+    Worker,
+    Exact(super::TerminalRecoveryIdentity),
+    HistoricalStats,
+}
+
 // Bind positions are selected by the two in-process callers, never input SQL.
 pub(super) fn terminal_claim_eligibility(
     owner_parameter: usize,
@@ -681,7 +688,7 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> (Result<bool, AppError>, TerminalStatsWriteTimings) {
-        self.write_terminal_stats_with_recovery(lease_owner, request_id, None)
+        self.write_terminal_stats_with_recovery(lease_owner, request_id, TerminalWriteMode::Worker)
             .await
     }
 
@@ -689,7 +696,7 @@ impl Database {
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
-        recovery: Option<super::TerminalRecoveryIdentity>,
+        mode: TerminalWriteMode,
     ) -> (Result<bool, AppError>, TerminalStatsWriteTimings) {
         let mut timings = TerminalStatsWriteTimings::new();
         let result: Result<bool, AppError> = async {
@@ -714,7 +721,7 @@ impl Database {
         timings.enter(StatsWriteStage::OutboxClaim);
         let now = unix_millis();
         let claimed = sqlx::query(
-            "UPDATE terminal_projection_outbox SET lease_owner = lease_owner WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 RETURNING tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at",
+            "UPDATE terminal_projection_outbox SET lease_owner = lease_owner WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 RETURNING tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at, statistics_outcome",
         )
         .bind(&request_id)
         .bind(&owner)
@@ -729,6 +736,28 @@ impl Database {
         timings.enter(StatsWriteStage::FactWrite);
         let created_at: i64 = task.try_get("created_at")?;
         let pruned = statistics_pruned_in_transaction(&mut transaction, created_at).await?;
+        // Historical recovery commits statistics before notification. Only the
+        // durable receipt plus its matching fact authorizes a publication-only retry.
+        let notification_only = task.try_get::<Option<String>, _>("statistics_outcome")?.as_deref() == Some("applied");
+        if notification_only {
+            if matches!(mode, TerminalWriteMode::HistoricalStats) {
+                return Ok(false);
+            }
+            if !pruned {
+                let matched = sqlx::query(
+                    "SELECT f.request_id FROM request_stats_facts f JOIN terminal_projection_outbox t ON t.request_id=f.request_id
+                     WHERE t.request_id=$1 AND t.tenant_id=f.tenant_id AND t.key_id=f.key_id AND t.created_at=f.created_at
+                     AND t.usage_basis='provider_reported' AND t.status_code BETWEEN 200 AND 399 AND t.error_code=''
+                     AND f.status_class='success' AND f.error_code='' AND t.model=f.model AND t.protocol=f.protocol
+                     AND t.currency=f.currency AND t.cost_micros=f.cost_micros AND t.input_tokens=f.input_tokens
+                     AND t.cached_input_tokens=f.cached_input_tokens AND t.cache_write_tokens=f.cache_write_tokens
+                     AND t.output_tokens=f.output_tokens",
+                ).bind(&request_id).fetch_optional(&mut *transaction).await?;
+                if matched.is_none() {
+                    return Err(AppError::Conflict("terminal notification lacks matching statistics".into()));
+                }
+            }
+        } else {
         // Lock the existing contribution once without issuing a no-op UPDATE
         // (which would also run history capture triggers). Preserve the exact
         // unknown-placeholder replacement predicate while checking existence.
@@ -784,15 +813,17 @@ impl Database {
             )
             .await?;
         }
+        }
         timings.enter(StatsWriteStage::AckUpdate);
         let _tenant_id: String = task.try_get("tenant_id")?;
         let _key_id: String = task.try_get("key_id")?;
         // The claimed outbox row and its acknowledgement are the financial
         // publication fence; semantic archive also use this event kind.
+        let defer_notification = matches!(mode, TerminalWriteMode::HistoricalStats) && !pruned;
         let acknowledged = sqlx::query(
             "UPDATE terminal_projection_outbox SET projected_at = $1, statistics_outcome = $2, lease_owner = NULL, lease_expires_at = NULL WHERE request_id = $3 AND projected_at IS NULL AND lease_owner = $4 AND account_projected_at IS NOT NULL",
         )
-        .bind(now)
+        .bind((!defer_notification).then_some(now))
         .bind(if pruned { "pruned" } else { "applied" })
         .bind(&request_id)
         .bind(&owner)
@@ -803,12 +834,21 @@ impl Database {
                 "terminal statistics write owner changed".into(),
             ));
         }
-        timings.enter(StatsWriteStage::NativeCapture);
-        super::super::history_immutable_outbox::capture_native_in_transaction(
-            &mut transaction,
-            &request_id,
-        )
-        .await?;
+        if !notification_only {
+            timings.enter(StatsWriteStage::NativeCapture);
+            super::super::history_immutable_outbox::capture_native_in_transaction(
+                &mut transaction,
+                &request_id,
+            )
+            .await?;
+        }
+        if defer_notification {
+            // Keep projected_at NULL: the normal skip-locked queue now owns
+            // publication. Never acquire the event cursor with these rows held.
+            timings.enter(StatsWriteStage::Commit);
+            transaction.commit().await?;
+            return Ok(true);
+        }
         let pending_started = super::lifecycle::prepare_pending_started_in_transaction(&mut transaction, &request_id, !self.legacy163_mode()?).await?;
         timings.enter(StatsWriteStage::EventPrepare);
         let draft_cursor = crate::db::RequestEventCursor {
@@ -835,7 +875,7 @@ impl Database {
             let cursor_busy = !super::lifecycle::try_request_event_cursor(&mut transaction).await?;
             if cursor_busy || !terminal_events_are_delivered_in_transaction(&mut transaction, &request_id, self.can_drain_archive_events()).await? {
                 transaction.rollback().await?;
-                if cursor_busy && let Some(identity) = recovery && tokio::time::Instant::now() < deadline {
+                if cursor_busy && let TerminalWriteMode::Exact(identity) = mode && tokio::time::Instant::now() < deadline {
                     retries += 1;
                     tracing::info!(%request_id, retries, reason = "event_cursor_busy", "retrying exact terminal statistics write");
                     tokio::time::sleep(crate::worker::WRITE_INTERVAL).await;
@@ -846,7 +886,7 @@ impl Database {
                     }
                     return Ok(false);
                 }
-                if recovery.is_some() {
+                if matches!(mode, TerminalWriteMode::Exact(_)) {
                     let reason = if cursor_busy { "event_cursor_busy" } else { "terminal_events_pending" };
                     tracing::warn!(%request_id, reason, retries, "exact terminal statistics write deferred");
                 }
@@ -887,7 +927,7 @@ impl Database {
     ) -> Result<bool, AppError> {
         let mut transaction = self.begin_write_transaction().await?;
         let now = unix_millis();
-        let task = sqlx::query("UPDATE terminal_projection_outbox SET lease_owner = lease_owner WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 RETURNING reservation_id, account_id, key_id, cost_micros, account_projected_at")
+        let task = sqlx::query("UPDATE terminal_projection_outbox SET lease_owner = lease_owner WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 RETURNING reservation_id, account_id, key_id, cost_micros, account_projected_at, statistics_outcome")
             .bind(request_id.to_string()).bind(lease_owner.to_string()).bind(now).fetch_optional(&mut *transaction).await?;
         let Some(task) = task else {
             return Ok(false);
@@ -896,6 +936,14 @@ impl Database {
             .try_get::<Option<i64>, _>("account_projected_at")?
             .is_none()
         {
+            if task
+                .try_get::<Option<String>, _>("statistics_outcome")?
+                .is_some()
+            {
+                return Err(AppError::Conflict(
+                    "terminal statistics receipt lacks account acknowledgement".into(),
+                ));
+            }
             let reservation_id: String = task.try_get("reservation_id")?;
             let account_id: String = task.try_get("account_id")?;
             let key_id: String = task.try_get("key_id")?;
