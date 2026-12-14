@@ -143,6 +143,7 @@ impl Drop for CancellationGuard {
         let Some(owner) = self.owner.take() else {
             return;
         };
+        let owner = *owner;
         let request_id = owner.context.request_id;
         let permit = match owner.pending.attach_activity(request_id, owner.permit) {
             Ok(()) => return,
