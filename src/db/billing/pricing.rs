@@ -1,4 +1,20 @@
 use super::super::*;
+use std::{collections::HashMap, sync::Mutex};
+use tokio::sync::watch;
+
+type PriceKey = (String, String);
+type PriceSender = watch::Sender<Option<ModelPrice>>;
+pub(in crate::db) type PriceReads = Mutex<HashMap<PriceKey, PriceSender>>;
+
+// Close the group before issuing SQL. A later request must see any intervening
+// price changes. Cancellation releases the readers to elect another owner.
+struct QueuedPrice<'a>(&'a PriceReads, PriceKey);
+
+impl Drop for QueuedPrice<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
 
 impl Database {
     const MAX_LISTED_MODEL_PRICES: i64 = 1_000;
@@ -407,13 +423,35 @@ impl Database {
         currency: &str,
         retain_checkout: bool,
     ) -> Result<(ModelPrice, Option<crate::db::AdmissionConnection>), AppError> {
+        let currency = currency.to_uppercase();
+        let key = (model.to_owned(), currency.clone());
+        let sender = loop {
+            let mut receiver = {
+                let mut queue = self.price_reads.lock().unwrap();
+                match queue.get(&key) {
+                    Some(sender) => sender.subscribe(),
+                    None => {
+                        let (tx, _) = watch::channel(None);
+                        queue.insert(key.clone(), tx.clone());
+                        break tx;
+                    }
+                }
+            };
+            if receiver.changed().await.is_ok()
+                && let Some(price) = receiver.borrow().as_ref()
+            {
+                return Ok((price.clone(), None));
+            }
+        };
+        let owner = QueuedPrice(&self.price_reads, key);
         let mut connection = Box::pin(self.acquire_request_connection("executor_acquire")).await?;
+        drop(owner);
         connection.query_phase(true);
         let rows = sqlx::query(
             "SELECT p.id, p.input_micros_per_million, p.output_micros_per_million, t.service_tier, t.input_micros_per_million AS tier_input_micros_per_million, t.cached_input_micros_per_million, t.cache_write_micros_per_million, t.output_micros_per_million AS tier_output_micros_per_million, t.source FROM model_prices p LEFT JOIN model_price_tiers t ON t.model = p.model AND t.currency = p.currency WHERE p.model = $1 AND p.currency = $2 ORDER BY CASE WHEN t.service_tier = 'default' THEN 0 ELSE 1 END, t.service_tier",
         )
         .bind(model)
-        .bind(currency.to_uppercase())
+        .bind(currency)
         .fetch_all(&mut *connection)
         .await?;
         let checkout = if retain_checkout {
@@ -441,6 +479,9 @@ impl Database {
                 output_micros_per_million: row.try_get("tier_output_micros_per_million")?,
                 source: row.try_get("source")?,
             });
+        }
+        if sender.receiver_count() > 0 {
+            let _ = sender.send(Some(price.clone()));
         }
         Ok((price, checkout))
     }

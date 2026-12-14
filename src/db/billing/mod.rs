@@ -5,6 +5,8 @@ mod pricing;
 mod settlement_adjustments;
 mod settlements;
 
+pub(super) use pricing::PriceReads;
+
 pub use cloud::{CloudSubscriptionEventInput, CloudSubscriptionEventView};
 pub(crate) use entitlements::validate_entitlement_operation;
 pub use entitlements::{
