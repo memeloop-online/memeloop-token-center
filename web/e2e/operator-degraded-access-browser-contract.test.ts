@@ -266,10 +266,13 @@ test('failed sign-out keeps the validated page and draft and allows retry', { ti
   const { server, browser, page, port } = await openFixture(executablePath);
   try {
     for (const failure of ['http', 'network'] as const) {
-      await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1`);
+      const mobile = failure === 'network';
+      if (mobile) await page.setViewportSize({ width: 375, height: 780 });
+      await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1${mobile ? '&sidebar=1' : ''}`);
       await page.locator('.tenant-list').waitFor();
       await page.getByLabel('Tenant ID', { exact: true }).fill('retained-draft');
       await page.evaluate(mode => { window.degradedOidc.failLogout = mode === 'http'; window.degradedOidc.networkLogout = mode === 'network'; }, failure);
+      if (mobile) await page.locator('.app-mobile-menu').click();
       const signOut = page.getByRole('button', { name: 'Sign out', exact: true });
       await signOut.click();
       await page.getByRole('alert').filter({ hasText: 'Could not sign out. Try again.' }).waitFor();

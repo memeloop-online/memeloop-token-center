@@ -131,6 +131,9 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 function Fixture() {
   const { route, context, navigate } = useAppLocation();
   if (!isOperatorRouteKey(route) && !isPluginRouteKey(route)) return null;
+  if (parameters.has('sidebar')) return <Operator route={route} navigationContext={context} onRouteChange={navigate} showNavigation={false}
+    renderWorkspace={(content, pluginNavigation, allowedRoutes, account) => <AppShell surface="operator" route={route} onNavigate={navigate}
+      pluginNavigation={pluginNavigation} allowedRoutes={allowedRoutes} account={account}>{content}</AppShell>} />;
   return <AppShell surface="operator" route={route} onNavigate={navigate}>
     <Operator route={route} navigationContext={context} onRouteChange={navigate} embedded showNavigation={false} />
   </AppShell>;
