@@ -304,6 +304,27 @@ impl CaptureJson {
         released
     }
 
+    /// EOF arrived before the first page filled. Borrow the carrier's paid
+    /// slice synchronously; only the parsed tree survives this call.
+    pub(super) fn finish_resident(&mut self, bytes: &[u8], digest: [u8; 32]) {
+        let Some(result) = self.result.take() else {
+            return;
+        };
+        let credit = self.budget.speculative_reservation();
+        let nodes = self.scanner.observe(bytes);
+        if !credit.try_extend_capture_json(bytes.len(), nodes) {
+            return;
+        }
+        let parsed = ParsedJson {
+            value: super::unique_json::parse_unique_json_slice(bytes),
+            credit,
+            length: bytes.len(),
+            nodes,
+            digest,
+        };
+        self.publish(result, parsed, None);
+    }
+
     pub(crate) async fn finish(self: Box<Self>, length: u64, digest: &str) {
         self.finish_with(length, digest, || {}).await;
     }
@@ -367,22 +388,31 @@ impl CaptureJson {
             ))
         });
         if let Ok(Some((parsed, previous))) = task.await {
-            let slot = Arc::new(super::memory::pressure::RevocableSlot::new(parsed));
-            let erased: Arc<dyn super::memory::pressure::Revocable> = slot.clone();
-            let registration = match previous.as_ref() {
-                Some(previous) => self
-                    .budget
-                    .register_snapshot_at_epoch(&erased, previous.epoch),
-                None => self.budget.register_snapshot(&erased),
-            };
-            if let Some(registration) = registration
-                && self.budget.snapshot_epoch_live(&registration)
-            {
-                let _ = result.send(CapturedJson {
-                    slot,
-                    _registration: registration,
-                });
-            }
+            self.publish(result, parsed, previous);
+        }
+    }
+
+    fn publish(
+        &self,
+        result: oneshot::Sender<CapturedJson>,
+        parsed: ParsedJson,
+        previous: Option<super::memory::pressure::Registration>,
+    ) {
+        let slot = Arc::new(super::memory::pressure::RevocableSlot::new(parsed));
+        let erased: Arc<dyn super::memory::pressure::Revocable> = slot.clone();
+        let registration = match previous.as_ref() {
+            Some(previous) => self
+                .budget
+                .register_snapshot_at_epoch(&erased, previous.epoch),
+            None => self.budget.register_snapshot(&erased),
+        };
+        if let Some(registration) = registration
+            && self.budget.snapshot_epoch_live(&registration)
+        {
+            let _ = result.send(CapturedJson {
+                slot,
+                _registration: registration,
+            });
         }
     }
 }
@@ -480,6 +510,27 @@ mod tests {
             drop(required);
             assert_eq!(budget.snapshot().0, 0);
         });
+    }
+
+    #[tokio::test]
+    async fn resident_tail_parses_with_no_snapshot_page_and_releases_credit() {
+        for wire in [br#"{"a":1}"#.as_slice(), br#"{"a":1,"a":2}"#] {
+            let budget = Arc::new(ProxyMemoryBudget::new(1024 * 1024));
+            let (mut parser, mut result) = CaptureJson::for_request(budget.clone());
+            let digest = *blake3::hash(wire).as_bytes();
+            parser.finish_resident(wire, digest);
+            assert!(parser.active.is_none());
+            let memory = budget.reservation();
+            let parsed = result
+                .try_recv()
+                .unwrap()
+                .into_value(&memory, wire.len(), digest, wire.len(), 0)
+                .unwrap();
+            assert_eq!(parsed.is_ok(), wire == br#"{"a":1}"#);
+            drop(parsed);
+            drop(memory);
+            assert_eq!(budget.snapshot().0, 0);
+        }
     }
 
     #[tokio::test]
