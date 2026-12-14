@@ -103,7 +103,29 @@ fn is_bare_legacy_request(request_id: Uuid, side: &str, old: &str) -> bool {
 }
 
 impl VerifiedLegacyStaging {
-    fn validates_owner(&self, request_id: Uuid) -> Result<bool, AppError> {
+    pub(super) fn marker(&self) -> Result<String, AppError> {
+        serde_json::to_string(&self.hold)
+            .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))
+    }
+
+    pub(super) fn published_request(request: Uuid, old: &str, digest: &str) -> Option<Self> {
+        is_bare_legacy_request(request, "request", old).then(|| Self {
+            hold: HistoricalStagingHold {
+                old_locator: old.to_owned(),
+                attempt_id: request.to_string(),
+                backend_identity: None,
+                purpose: "request".to_owned(),
+                bare: true,
+                request_copy_v1: None,
+                session_v1: None,
+            },
+            origin: StagingOrigin::PublishedBareRequest {
+                digest: digest.to_owned(),
+            },
+        })
+    }
+
+    pub(super) fn validates_owner(&self, request_id: Uuid) -> Result<bool, AppError> {
         let hold = &self.hold;
         let key = crate::archive_staging::ArchiveStagingKey::from_database(
             "proxy_request",
@@ -482,21 +504,15 @@ impl Database {
                         Some(staging) => staging,
                         // Publication may beat the gateway's SQL registration.
                         // Recover an exact hold, not a writer lease or a spool.
-                        None if published && is_bare_legacy_request(request_id, side, &old) => {
-                            VerifiedLegacyStaging {
-                                hold: HistoricalStagingHold {
-                                    old_locator: old.clone(),
-                                    attempt_id: request_id.to_string(),
-                                    backend_identity: None,
-                                    purpose: side.to_owned(),
-                                    bare: true,
-                                    request_copy_v1: None,
-                                    session_v1: None,
-                                },
-                                origin: StagingOrigin::PublishedBareRequest {
-                                    digest: effective.blake3_digest.clone(),
-                                },
-                            }
+                        None if published && side == "request" => {
+                            let Some(proof) = VerifiedLegacyStaging::published_request(
+                                request_id,
+                                &old,
+                                &effective.blake3_digest,
+                            ) else {
+                                return Ok(false);
+                            };
+                            proof
                         }
                         None => return Ok(false),
                     };
@@ -657,14 +673,16 @@ impl Database {
         else {
             return Ok(false);
         };
-        if !staging.validates_owner(exact.request_id)?
-            || !archive
-                .verified_legacy_source(&exact.old_locator, &exact.request)
-                .await?
-        {
+        if !staging.validates_owner(exact.request_id)? {
             return Ok(false);
         }
-        if !self.exact_request_archive_root_is_readable(exact).await? {
+        // Both streams verify against the reviewed copy. Finish both in this
+        // task and preserve the legacy source's mismatch/error precedence.
+        let (source_verified, root_readable) = tokio::join!(
+            archive.verified_legacy_source(&exact.old_locator, &exact.request),
+            self.exact_request_archive_root_is_readable(exact),
+        );
+        if !source_verified? || !root_readable? {
             return Ok(false);
         }
 
@@ -1050,8 +1068,7 @@ impl Database {
         proof: &VerifiedLegacyStaging,
     ) -> Result<bool, AppError> {
         let hold = &proof.hold;
-        let marker = serde_json::to_string(hold)
-            .map_err(|_| AppError::storage("historical_retirement_receipt_invalid"))?;
+        let marker = proof.marker()?;
         let updated_at = match &proof.origin {
             StagingOrigin::Recorded { updated_at } => *updated_at,
             StagingOrigin::PublishedBareRequest { digest } => {

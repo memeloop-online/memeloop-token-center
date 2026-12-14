@@ -183,6 +183,15 @@
         }
       ]
     },
+    "site": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "iconPngBase64": { "type": "string", "pattern": "^(iVBORw0KGgo[A-Za-z0-9+/]*={0,2})?$" },
+        "landingHtml": { "type": "string" }
+      }
+    },
     "config": {
       "type": "object",
       "additionalProperties": false,

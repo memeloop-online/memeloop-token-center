@@ -263,11 +263,26 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
     ) -> Result<Option<RequestEventView>, AppError> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(enriched_request_events_sql(
-            "SELECT e.* FROM request_events e WHERE e.event_id = $1 AND e.tenant_id=$2 AND e.key_id=$3 AND e.event_at=$4",
+        let event = format!(
+            "SELECT e.* FROM request_events e WHERE e.event_id = $1 AND e.tenant_id=$2 AND e.key_id=$3 AND e.event_at={}",
+            identity.created_at
+        );
+        let locator: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT l.created_at FROM ({event}) e JOIN request_record_locators l ON l.id=e.request_id AND l.tenant_id=e.tenant_id AND l.key_id=e.key_id"
         )))
+        .persistent(false)
         .bind(identity.request_id.to_string())
-        .bind(identity.tenant_id.to_string()).bind(identity.key_id.to_string()).bind(identity.created_at)
+        .bind(identity.tenant_id.to_string()).bind(identity.key_id.to_string())
+        .fetch_optional(&mut **transaction).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(point_request_event_sql(
+            &event,
+            locator,
+            transaction.as_mut().backend_name() == "PostgreSQL",
+        )))
+        .persistent(false)
+        .bind(identity.request_id.to_string())
+        .bind(identity.tenant_id.to_string())
+        .bind(identity.key_id.to_string())
         .fetch_all(&mut **transaction)
         .await?;
         Self::enrich_history_event_in_transaction(transaction, rows, identity.tenant_id).await
@@ -277,11 +292,20 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         draft: &super::super::history_immutable_outbox::EventDraft,
     ) -> Result<Option<RequestEventView>, AppError> {
-        let sql = enriched_request_events_sql(
+        // A join on locator.created_at alone can only prune at execution time.
+        // PostgreSQL already locks all candidate partitions when planning a
+        // generic statement. Resolve the exact scoped locator before planning.
+        let created_at: Option<i64> = sqlx::query_scalar(
+            "SELECT created_at FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3"
+        ).bind(&draft.request_id).bind(&draft.tenant_id).bind(&draft.key_id)
+            .fetch_optional(&mut **transaction).await?;
+        let sql = point_request_event_sql(
             super::super::history_immutable_outbox::EventDraft::VALUES_SQL,
+            created_at,
+            transaction.as_mut().backend_name() == "PostgreSQL",
         );
         let rows = draft
-            .bind(sqlx::query(sqlx::AssertSqlSafe(sql)))
+            .bind(sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false))
             .fetch_all(&mut **transaction)
             .await?;
         Self::enrich_history_event_in_transaction(
@@ -297,26 +321,33 @@ impl Database {
         rows: Vec<AnyRow>,
         tenant_id: Uuid,
     ) -> Result<Option<RequestEventView>, AppError> {
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let native = row.try_get::<i64, _>("native_terminal")? == 1;
         let Some(mut event) = request_event_views(rows)?.into_iter().next() else {
             return Ok(None);
         };
-        if event.created_at.is_some() {
-            event.egress = egress::request_list_egress_in_transaction(
-                transaction,
-                &[event.request_id.to_string()],
+        let created_at = match event.created_at {
+            // Older generation events can carry the original wire protocol.
+            // Never probe the UNION view: it expands both partitioned parents.
+            None if event.protocol != "generation" => sqlx::query_scalar(
+                "SELECT created_at FROM generation_jobs WHERE id=$1 AND tenant_id=$2 AND key_id=$3",
             )
-            .await?
-            .remove(&event.request_id);
-        }
-        let row = sqlx::query("SELECT source, request_id, tenant_id, key_id, created_at FROM request_history_source_ids WHERE source IN ('native', 'generation') AND request_id = $1 AND key_id = $2 AND tenant_id = $3")
-            .bind(event.request_id.to_string()).bind(event.key_id.to_string()).bind(tenant_id.to_string()).fetch_optional(&mut **transaction).await?;
-        if let Some(row) = row {
+            .bind(event.request_id.to_string())
+            .bind(tenant_id.to_string())
+            .bind(event.key_id.to_string())
+            .fetch_optional(&mut **transaction)
+            .await?,
+            other => other,
+        };
+        if let Some(created_at) = created_at {
             let identity = crate::request_history::HistoryIdentity {
-                source: row.try_get("source")?,
+                source: if native { "native" } else { "generation" }.into(),
                 request_id: event.request_id,
-                tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
+                tenant_id,
                 key_id: event.key_id,
-                created_at: row.try_get("created_at")?,
+                created_at,
             };
             if let Some(view) =
                 Self::history_original_view_in_transaction(transaction, &identity).await?
@@ -350,6 +381,13 @@ impl Database {
                 event.operational_terminal = view.operational_terminal;
                 event.egress = view.egress;
                 event.credential_identity = view.credential_identity;
+            } else if event.created_at.is_some() {
+                event.egress = egress::request_list_egress_in_transaction(
+                    transaction,
+                    &[event.request_id.to_string()],
+                )
+                .await?
+                .remove(&event.request_id);
             }
         }
         Ok(Some(event))
@@ -505,15 +543,16 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
     ) -> Result<Option<RequestView>, AppError> {
-        let query = build_request_list_query_for_history(
+        let query = build_request_list_query_with_partition(
             RequestListScope::Global,
             &RequestListFilter {
                 limit: 1,
                 ..RequestListFilter::default()
             },
             Some(identity),
+            transaction.as_mut().backend_name() == "PostgreSQL",
         );
-        let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.statement));
+        let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.statement)).persistent(false);
         for value in query.binds {
             statement = match value {
                 RequestListBind::I64(value) => statement.bind(value),
@@ -544,15 +583,24 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
     ) -> Result<RequestArchiveRefs, AppError> {
-        let row = sqlx::query(sqlx::AssertSqlSafe(expand_request_read_model_sql(
-                "SELECT r.id, r.created_at, r.completed_at, op.completed_at AS operational_completed_at, op.stage AS operational_stage, CASE WHEN financial.state = 'applied' THEN 'applied' WHEN financial.unknown_reason IS NOT NULL THEN 'unknown' WHEN financial.state = 'pending' THEN 'pending' ELSE NULL END AS financial_state, CAST(NULL AS BIGINT) AS source_completed_at, r.protocol, r.model, r.upstream_model, (CASE WHEN op.request_id IS NOT NULL THEN op.upstream_account_id ELSE r.upstream_account_id END) AS upstream_account_id, (CASE WHEN op.request_id IS NOT NULL THEN op.model_route_id ELSE r.model_route_id END) AS route_id, (CASE WHEN op.request_id IS NOT NULL THEN op.status_code ELSE r.status_code END) AS status_code, CAST(NULL AS TEXT) AS generation_status, (CASE WHEN op.request_id IS NOT NULL THEN op.duration_ms ELSE r.duration_ms END) AS duration_ms, (CASE WHEN op.request_id IS NOT NULL THEN op.first_output_ms ELSE r.first_output_ms END) AS first_output_ms, (CASE WHEN op.request_id IS NOT NULL THEN op.generation_duration_ms ELSE r.generation_duration_ms END) AS generation_duration_ms, r.usage_basis, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.input_tokens END AS input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cached_input_tokens END AS cached_input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cache_write_tokens END AS cache_write_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.output_tokens END AS output_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.billed_units END AS billed_units, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.billing_unit, '') END AS billing_unit, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cost_micros END AS cost_micros, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.currency, '') END AS currency, 1 AS billable, (CASE WHEN op.request_id IS NOT NULL THEN op.error_code ELSE r.error_code END) AS error_code, (CASE WHEN op.request_id IS NOT NULL THEN op.terminal_cause_code ELSE r.terminal_cause_code END) AS terminal_cause_code, r.in_flight_stage, CASE WHEN (r.completed_at IS NOT NULL OR op.request_id IS NOT NULL) AND (CASE WHEN op.request_id IS NOT NULL THEN op.status_code ELSE r.status_code END) >= 400 AND (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'inline-json:%' AND LENGTH((CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END)) <= 2048 THEN (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) ELSE NULL END AS supplier_error_inline_json, CAST(1 AS BIGINT) AS native_terminal, CASE WHEN request_spool.state = 'uploading' OR spool.state = 'uploading' THEN 'uploading' WHEN request_spool.state = 'pending' OR spool.state = 'pending' THEN 'pending' WHEN request_spool.state = 'capturing' OR spool.state = 'capturing' OR (r.completed_at IS NULL AND op.request_id IS NULL) THEN 'capturing' WHEN request_spool.state IS NULL AND spool.state IS NULL AND r.request_object LIKE 'metadata-only-json:%' AND ((CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'metadata-only-json:%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'provider-reference-json:%') THEN 'metadata_only' WHEN request_spool.state = 'gap' OR spool.state = 'gap' OR r.request_object LIKE 'gap://%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) IS NULL OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'gap://%' THEN 'gap' ELSE 'bound' END AS archive_state, CASE WHEN request_spool.state IN ('capturing', 'pending', 'uploading') OR spool.state IN ('capturing', 'pending', 'uploading') OR (r.completed_at IS NULL AND op.request_id IS NULL) THEN NULL WHEN request_spool.state = 'gap' THEN COALESCE(request_spool.gap_reason, request_spool.last_error_code, 'archive_object_unavailable') WHEN spool.state = 'gap' THEN COALESCE(spool.last_error_code, 'archive_object_unavailable') WHEN r.request_object LIKE 'gap://%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) IS NULL OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'gap://%' THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, request_spool.state AS request_spool_state, COALESCE(request_spool.gap_reason, request_spool.last_error_code) AS request_spool_reason, spool.state AS response_spool_state, spool.last_error_code AS response_spool_reason, r.request_object, (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) AS response_object, r.conversation_cluster_id AS session_id, CASE WHEN r.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, __REQUEST_CAPTURED_HINTS_JSON__ AS captured_hints_json, CAST(NULL AS TEXT) AS tenant_external_id, CAST(NULL AS TEXT) AS credential_key_id, CAST(NULL AS TEXT) AS key_alias, CAST(NULL AS TEXT) AS principal_external_id FROM request_records r LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id LEFT JOIN pending_proxy_settlements financial ON financial.request_id = r.id AND financial.tenant_id = r.tenant_id AND financial.key_id = r.key_id AND financial.reservation_id = r.reservation_id LEFT JOIN conversation_observations observation ON observation.request_id = r.id AND observation.key_id = r.key_id AND observation.cluster_id = r.conversation_cluster_id LEFT JOIN request_archive_spools request_spool ON request_spool.request_id = r.id AND request_spool.tenant_id = r.tenant_id AND request_spool.reservation_id = r.reservation_id LEFT JOIN response_archive_spools spool ON spool.request_id = r.id AND spool.tenant_id = r.tenant_id AND spool.reservation_id = r.reservation_id WHERE r.id = $1 AND r.created_at = $2 AND r.key_id = $3",
-        )))
-        .bind(identity.request_id.to_string())
-        .bind(identity.created_at)
-        .bind(identity.key_id.to_string())
-        .fetch_optional(&mut **transaction)
-        .await?
-        .ok_or(AppError::NotFound)?;
+        let mut sql = expand_request_read_model_sql(
+            "SELECT r.id, r.created_at, r.completed_at, op.completed_at AS operational_completed_at, op.stage AS operational_stage, CASE WHEN financial.state = 'applied' THEN 'applied' WHEN financial.unknown_reason IS NOT NULL THEN 'unknown' WHEN financial.state = 'pending' THEN 'pending' ELSE NULL END AS financial_state, CAST(NULL AS BIGINT) AS source_completed_at, r.protocol, r.model, r.upstream_model, (CASE WHEN op.request_id IS NOT NULL THEN op.upstream_account_id ELSE r.upstream_account_id END) AS upstream_account_id, (CASE WHEN op.request_id IS NOT NULL THEN op.model_route_id ELSE r.model_route_id END) AS route_id, (CASE WHEN op.request_id IS NOT NULL THEN op.status_code ELSE r.status_code END) AS status_code, CAST(NULL AS TEXT) AS generation_status, (CASE WHEN op.request_id IS NOT NULL THEN op.duration_ms ELSE r.duration_ms END) AS duration_ms, (CASE WHEN op.request_id IS NOT NULL THEN op.first_output_ms ELSE r.first_output_ms END) AS first_output_ms, (CASE WHEN op.request_id IS NOT NULL THEN op.generation_duration_ms ELSE r.generation_duration_ms END) AS generation_duration_ms, r.usage_basis, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.input_tokens END AS input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cached_input_tokens END AS cached_input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cache_write_tokens END AS cache_write_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.output_tokens END AS output_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.billed_units END AS billed_units, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.billing_unit, '') END AS billing_unit, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cost_micros END AS cost_micros, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.currency, '') END AS currency, 1 AS billable, (CASE WHEN op.request_id IS NOT NULL THEN op.error_code ELSE r.error_code END) AS error_code, (CASE WHEN op.request_id IS NOT NULL THEN op.terminal_cause_code ELSE r.terminal_cause_code END) AS terminal_cause_code, r.in_flight_stage, CASE WHEN (r.completed_at IS NOT NULL OR op.request_id IS NOT NULL) AND (CASE WHEN op.request_id IS NOT NULL THEN op.status_code ELSE r.status_code END) >= 400 AND (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'inline-json:%' AND LENGTH((CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END)) <= 2048 THEN (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) ELSE NULL END AS supplier_error_inline_json, CAST(1 AS BIGINT) AS native_terminal, CASE WHEN request_spool.state = 'uploading' OR spool.state = 'uploading' THEN 'uploading' WHEN request_spool.state = 'pending' OR spool.state = 'pending' THEN 'pending' WHEN request_spool.state = 'capturing' OR spool.state = 'capturing' OR (r.completed_at IS NULL AND op.request_id IS NULL) THEN 'capturing' WHEN request_spool.state IS NULL AND spool.state IS NULL AND r.request_object LIKE 'metadata-only-json:%' AND ((CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'metadata-only-json:%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'provider-reference-json:%') THEN 'metadata_only' WHEN request_spool.state = 'gap' OR spool.state = 'gap' OR r.request_object LIKE 'gap://%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) IS NULL OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'gap://%' THEN 'gap' ELSE 'bound' END AS archive_state, CASE WHEN request_spool.state IN ('capturing', 'pending', 'uploading') OR spool.state IN ('capturing', 'pending', 'uploading') OR (r.completed_at IS NULL AND op.request_id IS NULL) THEN NULL WHEN request_spool.state = 'gap' THEN COALESCE(request_spool.gap_reason, request_spool.last_error_code, 'archive_object_unavailable') WHEN spool.state = 'gap' THEN COALESCE(spool.last_error_code, 'archive_object_unavailable') WHEN r.request_object LIKE 'gap://%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) IS NULL OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'gap://%' THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, request_spool.state AS request_spool_state, COALESCE(request_spool.gap_reason, request_spool.last_error_code) AS request_spool_reason, spool.state AS response_spool_state, spool.last_error_code AS response_spool_reason, r.request_object, (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) AS response_object, r.conversation_cluster_id AS session_id, CASE WHEN r.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, __REQUEST_CAPTURED_HINTS_JSON__ AS captured_hints_json, CAST(NULL AS TEXT) AS tenant_external_id, CAST(NULL AS TEXT) AS credential_key_id, CAST(NULL AS TEXT) AS key_alias, CAST(NULL AS TEXT) AS principal_external_id FROM request_records r LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id LEFT JOIN pending_proxy_settlements financial ON financial.request_id = r.id AND financial.tenant_id = r.tenant_id AND financial.key_id = r.key_id AND financial.reservation_id = r.reservation_id LEFT JOIN conversation_observations observation ON observation.request_id = r.id AND observation.key_id = r.key_id AND observation.cluster_id = r.conversation_cluster_id LEFT JOIN request_archive_spools request_spool ON request_spool.request_id = r.id AND request_spool.tenant_id = r.tenant_id AND request_spool.reservation_id = r.reservation_id LEFT JOIN response_archive_spools spool ON spool.request_id = r.id AND spool.tenant_id = r.tenant_id AND spool.reservation_id = r.reservation_id WHERE r.id = $1 AND r.created_at = $2 AND r.key_id = $3",
+        );
+        // As in the immutable list projection, retain the bound identity and
+        // provide a plan-time partition key from the same authoritative i64.
+        sql.push_str(&format!(
+            " AND r.tenant_id = $4 AND r.created_at = {}",
+            identity.created_at
+        ));
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .persistent(false)
+            .bind(identity.request_id.to_string())
+            .bind(identity.created_at)
+            .bind(identity.key_id.to_string())
+            .bind(identity.tenant_id.to_string())
+            .fetch_optional(&mut **transaction)
+            .await?
+            .ok_or(AppError::NotFound)?;
         request_archive_refs_from_row(row)
     }
 
@@ -1033,16 +1081,36 @@ fn build_request_list_query_for_history(
     filter: &RequestListFilter,
     identity: Option<&crate::request_history::HistoryIdentity>,
 ) -> PortableRequestListQuery {
+    build_request_list_query_with_partition(scope, filter, identity, false)
+}
+
+fn build_request_list_query_with_partition(
+    scope: RequestListScope<'_>,
+    filter: &RequestListFilter,
+    identity: Option<&crate::request_history::HistoryIdentity>,
+    prune_postgres: bool,
+) -> PortableRequestListQuery {
     let page_limit = filter.limit + i64::from(filter.lookahead);
     let mut query = PortableRequestListQuery::new(
         "SELECT id, created_at, completed_at, operational_completed_at, operational_stage, financial_state, source_completed_at, protocol, model, upstream_model, upstream_account_id, route_id, status_code, generation_status, duration_ms, first_output_ms, generation_duration_ms, usage_basis, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, billed_units, billing_unit, cost_micros, currency, billable, error_code, terminal_cause_code, in_flight_stage, supplier_error_inline_json, native_terminal, archive_state, archive_reason, session_id, session_association, compaction, session_name, task_kind, agent_id, semantics_source, captured_hints_json, tenant_external_id, credential_key_id, key_alias, principal_external_id FROM (SELECT * FROM (SELECT r.id, r.created_at, r.completed_at, op.completed_at AS operational_completed_at, op.stage AS operational_stage, CASE WHEN financial.state = 'applied' THEN 'applied' WHEN financial.unknown_reason IS NOT NULL THEN 'unknown' WHEN financial.state = 'pending' THEN 'pending' ELSE NULL END AS financial_state, CAST(NULL AS BIGINT) AS source_completed_at, r.protocol, r.model, r.upstream_model, __REQUEST_UPSTREAM_ACCOUNT_ID__ AS upstream_account_id, (CASE WHEN op.request_id IS NOT NULL THEN op.model_route_id ELSE r.model_route_id END) AS route_id, __REQUEST_STATUS_CODE__ AS status_code, CAST(NULL AS TEXT) AS generation_status, __REQUEST_DURATION_MS__ AS duration_ms, __REQUEST_FIRST_OUTPUT_MS__ AS first_output_ms, __REQUEST_GENERATION_DURATION_MS__ AS generation_duration_ms, r.usage_basis, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.input_tokens END AS input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cached_input_tokens END AS cached_input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cache_write_tokens END AS cache_write_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.output_tokens END AS output_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.billed_units END AS billed_units, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.billing_unit, '') END AS billing_unit, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cost_micros END AS cost_micros, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.currency, '') END AS currency, CAST(1 AS BIGINT) AS billable, __REQUEST_ERROR_CODE__ AS error_code, __REQUEST_TERMINAL_CAUSE_CODE__ AS terminal_cause_code, r.in_flight_stage, __REQUEST_SUPPLIER_ERROR_INLINE_JSON__ AS supplier_error_inline_json, CAST(1 AS BIGINT) AS native_terminal, __REQUEST_ARCHIVE_STATE__ AS archive_state, CASE WHEN request_spool.state IN ('capturing', 'pending', 'uploading') OR spool.state IN ('capturing', 'pending', 'uploading') OR (r.completed_at IS NULL AND op.request_id IS NULL) THEN NULL WHEN request_spool.state = 'gap' THEN COALESCE(request_spool.gap_reason, request_spool.last_error_code, 'archive_object_unavailable') WHEN spool.state = 'gap' THEN COALESCE(spool.last_error_code, 'archive_object_unavailable') WHEN r.request_object LIKE 'gap://%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) IS NULL OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'gap://%' THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, r.conversation_cluster_id AS session_id, CASE WHEN r.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, __REQUEST_CAPTURED_HINTS_JSON__ AS captured_hints_json",
     );
     push_identity_projection(&mut query, scope, "r");
-    query.push(" FROM (SELECT r.* FROM request_records r LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id");
+    query.push(" FROM (SELECT r.* FROM ");
+    if prune_postgres && identity.is_some_and(|identity| identity.source != "native") {
+        query.push("ONLY ");
+    }
+    query.push("request_records r LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id");
     push_identity_filter_joins(&mut query, "r", filter);
     query.push(" WHERE 1 = 1");
     push_request_record_filters(&mut query, scope, filter);
     push_history_identity(&mut query, identity, "native", "r.id");
+    if prune_postgres
+        && let Some(identity) = identity.filter(|identity| identity.source == "native")
+    {
+        // Keep the full bound identity check, including time. This additional
+        // typed constant permits plan-time pruning even under force_generic_plan.
+        query.push(&format!(" AND r.created_at = {}", identity.created_at));
+    }
     query.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
     query.bind_i64(page_limit);
     query.push(" OFFSET 0) r LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id LEFT JOIN pending_proxy_settlements financial ON financial.request_id = r.id AND financial.tenant_id = r.tenant_id AND financial.key_id = r.key_id AND financial.reservation_id = r.reservation_id");
@@ -2080,7 +2148,21 @@ fn request_session_context_from_row(
 /// Enrich one already-bounded event batch, never one lookup per event. Locator
 /// ownership and receipt time constrain the partitioned history join.
 fn enriched_request_events_sql(events: &str) -> String {
-    // Both callers supply closed SQL literals with tenant/key ownership.
+    request_events_projection_sql(events, "", "")
+}
+
+fn point_request_event_sql(events: &str, created_at: Option<i64>, postgres: bool) -> String {
+    // Only an i64 from the scoped locator is interpolated; identifiers and
+    // event contents remain parameters. Never cache per-timestamp statements.
+    match created_at {
+        Some(at) => request_events_projection_sql(events, "", &format!("AND r.created_at = {at}")),
+        None => {
+            request_events_projection_sql(events, if postgres { "ONLY " } else { "" }, "AND 1 = 0")
+        }
+    }
+}
+
+fn request_events_projection_sql(events: &str, only: &str, native_partition: &str) -> String {
     expand_request_read_model_sql(&format!(
         r#"WITH events AS MATERIALIZED ({events})
 SELECT e.*, COALESCE(r.created_at, g.created_at) AS created_at,
@@ -2130,9 +2212,10 @@ SELECT e.*, COALESCE(r.created_at, g.created_at) AS created_at,
   FROM events e
   LEFT JOIN request_record_locators locator
     ON locator.id = e.request_id AND locator.tenant_id = e.tenant_id AND locator.key_id = e.key_id
-  LEFT JOIN request_records r
+  LEFT JOIN {only}request_records r
     ON r.id = locator.id AND r.created_at = locator.created_at
    AND r.tenant_id = e.tenant_id AND r.key_id = e.key_id
+   {native_partition}
   LEFT JOIN proxy_operational_terminals op
     ON op.request_id = r.id AND op.request_created_at = r.created_at
    AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id

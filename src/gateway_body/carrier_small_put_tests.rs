@@ -362,7 +362,7 @@ async fn real_s3_workspace_range_round_trip_comparison() {
     assert_eq!(memory.snapshot().0, 0);
     let reference = match &*carrier.segments[0].lock().unwrap() {
         Segment::Object(reference) => (*reference.object).clone(),
-        Segment::Ram(_) => panic!("fixture was not offloaded"),
+        Segment::Ram(_) | Segment::Packed(_) => panic!("fixture was not offloaded"),
     };
     for window in [64 * 1024, 256 * 1024, 256 * 1024, 64 * 1024] {
         let before = proxy.counts();

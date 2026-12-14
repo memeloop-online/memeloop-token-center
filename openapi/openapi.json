@@ -22970,7 +22970,28 @@
             }
           },
           "credential": {
-            "$ref": "#/components/schemas/UpstreamCredential"
+            "description": "Only http-json accepts a pending API key. It creates a disabled account without a credential. Set the first key through the credential endpoint, then enable the account separately.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UpstreamCredential"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "pending"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "api_key"
+                  },
+                  "pending": {
+                    "const": true
+                  }
+                }
+              }
+            ]
           }
         }
       },
@@ -23317,7 +23338,8 @@
           "credential_generation": {
             "type": "integer",
             "format": "int64",
-            "minimum": 1
+            "minimum": 0,
+            "description": "Zero only for a disabled account awaiting its first API key."
           },
           "status": {
             "type": "string",

@@ -421,6 +421,7 @@ impl PreparedEventCapture {
         }
         crate::db::requests::lock_request_event_cursor(tx).await?;
         let mut inserted = [0, 0];
+        let mut previous = None;
         for (position, (prepared, now)) in [(first, first_now), (second, second_now)]
             .into_iter()
             .enumerate()
@@ -432,11 +433,13 @@ impl PreparedEventCapture {
                 &prepared.draft.tenant_id,
                 &prepared.draft.key_id,
                 &prepared.draft.request_id,
+                previous.take(),
             )
             .await?;
             prepared
                 .insert(tx, &cursor, require_capture_revision)
                 .await?;
+            previous = Some(cursor);
             inserted[position] = 1;
         }
         Ok((inserted[0], inserted[1]))
@@ -482,9 +485,16 @@ impl PreparedEventCapture {
             key_id: parse_uuid(self.draft.key_id.clone())?,
             created_at: self.draft.event_at,
         };
-        let original = serde_json::to_value(&self.draft)
-            .map_err(|_| AppError::storage("history_envelope_serialization"))?;
-        let envelope = serde_json::json!({"originals":{"event":original},"version":1,"source":"event","revision":revision,"request_id":identity.request_id,"tenant_id":identity.tenant_id,"key_id":identity.key_id,"created_at":identity.created_at,"payload":payload,"read_model":null,"statistics":null,"filter_cost_micros":null,"archive_identity":archive_identity});
+        // json! serializes interpolated Values recursively. Move the frozen
+        // trees into their original positions instead of copying them here.
+        let mut envelope = serde_json::json!({
+            "originals":{"event":self.draft},"version":1,"source":"event","revision":revision,
+            "request_id":identity.request_id,"tenant_id":identity.tenant_id,"key_id":identity.key_id,
+            "created_at":identity.created_at,"payload":null,"read_model":null,"statistics":null,
+            "filter_cost_micros":null,"archive_identity":null
+        });
+        envelope["payload"] = payload;
+        envelope["archive_identity"] = archive_identity;
         insert_envelope_in_transaction(tx, &identity, revision, &envelope).await
     }
 }

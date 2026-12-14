@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
-import { operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
+import { operatorFixtureSession, operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
 
 // Exercise the real Operator and lazy pages; only the HTTP boundary is mocked.
 // Real empty-database acceptance remains a separate deployment check.
@@ -121,7 +121,7 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
       const discoveryStarted = Promise.all(discovery.map(path => page.waitForRequest(request => new URL(request.url()).pathname === path)));
       await page.goto(`http://127.0.0.1:${address.port}/?view=${view}`);
       await discoveryStarted;
-      await page.locator('[id^="operator-panel-"]').waitFor({ state: 'attached' });
+      assert.equal(await page.locator('[id^="operator-panel-"], .app-sidebar').count(), 0);
       assertDiscoveryOnly();
       assert.equal(await page.getByText('No tenants are available to this credential.', { exact: true }).count(), 0, 'loading is not an empty scope');
       release();
@@ -131,9 +131,9 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
       unavailable = false;
       await page.getByRole('alert').getByRole('button', { name: 'Retry', exact: true }).click();
       await page.locator('.console-context').getByText('No tenants are available to this credential.', { exact: true }).waitFor();
-      if (view === 'tenants') await page.getByLabel('Tenant ID', { exact: true }).waitFor();
+      if (view === 'tenants' || view === 'providers' || view === 'system-settings') await page.getByLabel('Tenant ID', { exact: true }).waitFor();
       if (view === 'plugins') await page.getByText('Create a tenant to configure plugins.', { exact: true }).waitFor();
-      const allowed = new Set(['/internal/v1/tenants', '/internal/v1/plugins', ...(view === 'tenants' ? ['/internal/v1/tenant-management'] : view === 'plugins' ? ['/internal/v1/plugins/runtime-access'] : [])]);
+      const allowed = new Set(['/internal/v1/tenants', '/internal/v1/plugins', view === 'service-credentials' ? '/internal/v1/service-tokens' : view === 'plugins' ? '/internal/v1/plugins/runtime-access' : '/internal/v1/tenant-management']);
       assert.deepEqual(calls.filter(path => !allowed.has(path)), [], 'confirmed empty discovery must not enable tenant-scoped resources');
     } finally {
       release();
@@ -142,3 +142,35 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
     }
   });
 }
+
+test('a service-only account opens the permitted identity tab without reading unrelated directories', { timeout: 45_000 }, async context => {
+  if (!existsSync(chromium.executablePath())) {
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
+    context.skip('Chromium not installed'); return;
+  }
+  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer!.address();
+  assert.ok(address && typeof address === 'object');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const calls: string[] = [];
+    await page.route('**/operator/auth/session', route => route.fulfill({ json: { ...operatorFixtureSession, scopes: ['service_tokens:read'] } }));
+    await page.route('**/internal/v1/**', route => {
+      calls.push(new URL(route.request().url()).pathname);
+      return route.fulfill({ json: [] });
+    });
+    const list = page.waitForRequest(request => new URL(request.url()).pathname === '/internal/v1/service-tokens');
+    await page.goto(`http://127.0.0.1:${address.port}/providers`);
+    await list;
+    await page.waitForURL('**/service-credentials');
+    const links = page.locator('.app-sidebar nav a');
+    assert.deepEqual(await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/service-credentials']);
+    assert.equal(await page.locator('.identity-workspace [role=tab]').count(), 1);
+    assert.deepEqual([...new Set(calls)], ['/internal/v1/service-tokens']);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});

@@ -5,6 +5,53 @@ import test from 'node:test';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
 
+test('Public entry isolates deployment HTML and keeps the requested workspace behind sign-in', { timeout: 60000 }, async () => {
+  const server = await createIsolatedFixtureServer({
+    root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent',
+    server: { host: '127.0.0.1', port: 0 },
+    plugins: [{
+      name: 'public-landing-fixture',
+      transformIndexHtml: html => html.replace('<head>', `<head>
+        <meta name="application-name" content="Fixture &amp; Co">
+        <link rel="icon" href="/fixture-icon.svg">
+        <meta name="mtc-landing-html" content="&lt;p&gt;Custom introduction&lt;/p&gt;&lt;script&gt;parent.document.title=123&lt;/script&gt;">`),
+    }],
+  });
+  await server.listen();
+  const address = server.httpServer!.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 360, height: 800 } });
+    const workspace = page.locator('.app-sidebar, .app-main-content, .app-mobile-menu, [role="tabpanel"]');
+    await page.route('**/operator/auth/session', route => route.fulfill({ status: 401, json: {} }));
+    await page.goto(`${origin}/requests`);
+    const link = page.locator('a[href^="/operator/auth/login"]');
+    await link.waitFor();
+    assert.equal(await page.locator('.public-landing-header strong').textContent(), 'Fixture & Co');
+    assert.equal(await page.locator('.public-landing-header img').getAttribute('src'), '/fixture-icon.svg');
+    assert.equal(new URL((await link.getAttribute('href'))!, origin).searchParams.get('return_to'), '/requests');
+    assert.equal(await workspace.count(), 0);
+    await page.goto(`${origin}/portal?view=generate`);
+    const frame = page.locator('.public-landing iframe');
+    await page.frameLocator('.public-landing iframe').getByText('Custom introduction').waitFor();
+    assert.equal(await frame.getAttribute('sandbox'), '');
+    assert.notEqual(await page.title(), '123');
+    assert.equal(await workspace.count(), 0);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.route('**/self/v1/key', route => route.fulfill({ json: { key_id: 'fixture', alias: 'Fixture', credential_generation: 1, currency: 'USD' } }));
+    await page.locator('.self-sign-in input').fill('fixture-client-token');
+    await page.locator('.self-sign-in button[type="submit"]').click();
+    await page.locator('.app-main-content[data-route="generate"]').waitFor();
+    assert.equal(await page.locator('.public-landing').count(), 0);
+    await page.locator('.clear-credential').click();
+    await page.locator('.self-sign-in').waitFor();
+    assert.equal(await workspace.count(), 0);
+    assert.equal(page.url(), `${origin}/portal?view=generate`);
+  } finally { await browser.close(); await server.close(); }
+});
+
 test('Portal shares Fluent controls, surfaces and metric styling across themes', { timeout: 60000 }, async () => {
   const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
   await server.listen(); const address = server.httpServer!.address(); assert.ok(address && typeof address !== 'string');

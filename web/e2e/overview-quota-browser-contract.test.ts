@@ -46,7 +46,8 @@ test('production overview reads each leading account once and preserves unknown 
       const json = (value: unknown) => route.fulfill({ contentType: 'application/json', body: JSON.stringify(value) });
       if (/^\/internal\/v1\/upstreams\/[^/]+\/quota$/.test(url.pathname)) {
         assert.equal(request.method(), 'GET');
-        assert.equal(url.searchParams.get('fresh'), 'true');
+        assert.equal(url.searchParams.get('fresh'), failRefresh ? 'true' : null,
+          'overview reuses existing observations on mount and explicitly refreshes on click');
         assert.equal(url.searchParams.get('trigger'), 'bulk');
         assert.equal(url.searchParams.get('tenant_external_id'), 'default');
         const id = url.pathname.split('/')[4];

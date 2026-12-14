@@ -126,6 +126,11 @@ pub(super) fn plan_proxy_route(
         .get(&route.driver)
         .ok_or_else(|| AppError::upstream("provider_driver_is_not_loaded"))?;
     let compatibility = &provider.request_compatibility;
+    let rules = state
+        .providers
+        .bound_forward_plan(&route.driver, &route.config)
+        .map_err(|_| AppError::upstream("provider_forward_binding_unavailable"))?
+        .and_then(|plan| plan.request_rules.as_ref());
     route.credential.validate(preparation_now)?;
     let is_codex = codex_transport::is_driver(&route.driver);
     if is_codex {
@@ -178,19 +183,20 @@ pub(super) fn plan_proxy_route(
                 route.account_id,
                 route.credential_generation,
                 || {
-                    kimi::prepare_forwarded_request(
+                    kimi::prepare_with_rules(
                         &route,
                         protocol,
                         request_json,
                         bridge_multi_agent && responses_via_chat_dialect.is_some(),
                         responses_via_chat_dialect,
+                        rules,
                     )
                 },
             )?;
         (forwarded, context, None)
     } else if is_kimi {
         let (forwarded, _) =
-            kimi::prepare_forwarded_request(&route, protocol, request_json, false, None)?;
+            kimi::prepare_with_rules(&route, protocol, request_json, false, None, rules)?;
         (forwarded, None, None)
     } else {
         (forward_native_request(&route, request_json), None, None)
@@ -208,12 +214,13 @@ pub(super) fn plan_proxy_route(
         upstream_path_for(protocol, compact_v2_bridge, responses_chat.is_some())
     };
     let codex_plan = if is_codex {
-        Some(codex_transport::prepare_request_with_id(
+        Some(codex_transport::prepare_with_rules(
             &mut forwarded_json,
             &route.upstream_model,
             &route.config,
             request_id,
             protocol,
+            rules,
         )?)
     } else {
         None

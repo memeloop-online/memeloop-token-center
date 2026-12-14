@@ -321,6 +321,44 @@ impl CaptureDefinition {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "existing CI supplies PostgreSQL and ClickHouse"]
+    async fn request_history_real_services_acceptance_fresh_cli_capture_supports_control() {
+        use crate::config::{Config, DeferredRequestEvents};
+        use crate::db::capability::CapabilityRole;
+        use crate::request_history::migration::{HistoryCommand, command};
+
+        let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+        let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+        let migration = Database::connect_for_migration(fixture.url(), 1)
+            .await
+            .unwrap();
+        migration.migrate().await.unwrap();
+        migration.close().await;
+        // Bootstrap and activate must each reconstruct the track on a new
+        // connection. No second migrate may repair the installed definition.
+        let config = Config::for_test(fixture.url().to_owned());
+        let installed = command(&config, HistoryCommand::Bootstrap).await.unwrap();
+        assert_eq!(installed["pending"], serde_json::json!([]));
+        let activated = command(&config, HistoryCommand::Activate).await.unwrap();
+        assert_eq!(activated["mode"], "shadow");
+        let control = Database::connect_with_max(fixture.url(), 1).await.unwrap();
+        control
+            .verify_capabilities(CapabilityRole::Control)
+            .await
+            .unwrap();
+        let control = control
+            .with_deferred_request_events(DeferredRequestEvents::Off)
+            .unwrap();
+        assert!(control.can_drain_deferred_terminal_events());
+        control
+            .verify_startup_capabilities(CapabilityRole::Control)
+            .await
+            .unwrap();
+        control.close().await;
+        fixture.cleanup().await;
+    }
+
     async fn insert_event(
         transaction: &mut Transaction<'_, Any>,
         event: Uuid,

@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client';
 import { useEffect, useState } from 'react';
+import { operatorFixtureSession } from '../support/operator-session-fixture';
 
 import { I18nProvider } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system';
@@ -108,7 +109,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(source, location.origin);
   if (new Headers(init?.headers).has('Authorization')) throw new Error('Operator fixture received an authorization header');
   if (url.pathname === '/ui-assets/operator-login-mode') return Response.json({ unified: true, operator_origin: location.origin });
-  if (url.pathname === '/operator/auth/session') return Response.json({ session_epoch: currentSessionEpoch() });
+  if (url.pathname === '/operator/auth/session') return Response.json({ ...operatorFixtureSession, session_epoch: currentSessionEpoch() });
   if (url.pathname === '/operator/auth/logout' && init?.method === 'POST') return new Response(null, { status: 204 });
   const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
   window.overviewDrilldownFixture.calls.push(`${method} ${url.pathname}${url.search}`);

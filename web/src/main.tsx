@@ -1,6 +1,7 @@
-import { lazy, StrictMode, Suspense, useCallback, useState } from 'react';
+import { lazy, StrictMode, Suspense, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AppShell } from './app/AppShell';
+import { NavigationGuardProvider } from './app/NavigationGuard';
 import { useAppLocation } from './app/useAppLocation';
 import { AppBootstrap } from './app/AppBootstrap';
 import { SelfPortal, type SelfPortalRoute } from './self/SelfPortal';
@@ -25,13 +26,14 @@ function Loading() {
 
 function Application() {
   const { surface, route, context, navigate } = useAppLocation();
-  const [pluginNavigation, setPluginNavigation] = useState<PluginNavigationSection[]>([]);
-  const updatePluginNavigation = useCallback((next: PluginNavigationSection[]) => setPluginNavigation(next), []);
-  return <AppShell surface={surface} route={route} onNavigate={navigate} pluginNavigation={surface === 'operator' ? pluginNavigation : []}>
+  function renderWorkspace(content: ReactNode, pluginNavigation?: PluginNavigationSection[], allowedRoutes?: ReadonlySet<string>) {
+    return <AppShell surface={surface} route={route} onNavigate={navigate} pluginNavigation={pluginNavigation} allowedRoutes={allowedRoutes}>{content}</AppShell>;
+  }
+  return <NavigationGuardProvider controller={navigate.navigationGuard}>
     {surface === 'operator'
-      ? <Suspense fallback={<Loading />}><Operator route={route as OperatorRouteKey} navigationContext={context} onRouteChange={navigate} onPluginNavigation={updatePluginNavigation} embedded showNavigation={false} /></Suspense>
-      : <SelfPortal route={route as SelfPortalRoute} onRouteChange={navigate} embedded showNavigation={false} />}
-  </AppShell>;
+      ? <Suspense fallback={<Loading />}><Operator route={route as OperatorRouteKey} navigationContext={context} onRouteChange={navigate} onReplaceRoute={next => navigate(next, true)} renderWorkspace={renderWorkspace} showNavigation={false} /></Suspense>
+      : <SelfPortal route={route as SelfPortalRoute} onRouteChange={navigate} renderWorkspace={renderWorkspace} showNavigation={false} />}
+  </NavigationGuardProvider>;
 }
 
 createRoot(document.getElementById('root')!).render(

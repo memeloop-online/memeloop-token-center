@@ -395,13 +395,33 @@ impl Database {
     }
 
     pub async fn model_price(&self, model: &str, currency: &str) -> Result<ModelPrice, AppError> {
+        Ok(self
+            .model_price_for_admission(model, currency, false)
+            .await?
+            .0)
+    }
+
+    pub(crate) async fn model_price_for_admission(
+        &self,
+        model: &str,
+        currency: &str,
+        retain_checkout: bool,
+    ) -> Result<(ModelPrice, Option<crate::db::AdmissionConnection>), AppError> {
+        let mut connection = Box::pin(self.acquire_request_connection("executor_acquire")).await?;
+        connection.query_phase(true);
         let rows = sqlx::query(
             "SELECT p.id, p.input_micros_per_million, p.output_micros_per_million, t.service_tier, t.input_micros_per_million AS tier_input_micros_per_million, t.cached_input_micros_per_million, t.cache_write_micros_per_million, t.output_micros_per_million AS tier_output_micros_per_million, t.source FROM model_prices p LEFT JOIN model_price_tiers t ON t.model = p.model AND t.currency = p.currency WHERE p.model = $1 AND p.currency = $2 ORDER BY CASE WHEN t.service_tier = 'default' THEN 0 ELSE 1 END, t.service_tier",
         )
         .bind(model)
         .bind(currency.to_uppercase())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *connection)
         .await?;
+        let checkout = if retain_checkout {
+            Some(self.completed_read(connection))
+        } else {
+            connection.finish();
+            None
+        };
         let row = rows.first().ok_or(AppError::UnpricedModel)?;
         let mut price = ModelPrice {
             id: parse_uuid(row.try_get("id")?)?,
@@ -422,7 +442,7 @@ impl Database {
                 source: row.try_get("source")?,
             });
         }
-        Ok(price)
+        Ok((price, checkout))
     }
 
     async fn model_price_view_from_base_row(

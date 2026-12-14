@@ -30,9 +30,13 @@ async fn request_with_token(
     body: Value,
     token: &str,
 ) -> (StatusCode, Value) {
+    let mut builder = Request::builder();
+    if method == "PUT" && path.ends_with("/credential") {
+        builder = builder.header("Idempotency-Key", Uuid::now_v7().to_string());
+    }
     let response = api::router_for_role(state.clone(), RuntimeRole::Control)
         .oneshot(
-            Request::builder()
+            builder
                 .method(method)
                 .uri(path)
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -49,6 +53,111 @@ async fn request_with_token(
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn pending_api_key_has_no_credential_or_traffic_until_separate_activation() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = AppState::initialize(Config::for_test(format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("pending-api-key.db").display()
+    )))
+    .await
+    .unwrap();
+    let mock = wiremock::MockServer::start().await;
+    let create = json!({
+        "tenant_external_id":"pending-tenant", "name":"pending fixture", "driver":"http-json",
+        "config":{"base_url":mock.uri()}, "credential":{"type":"api_key","pending":true}
+    });
+    let mut malformed = create.clone();
+    malformed["credential"]["value"] = json!("unexpected");
+    assert_eq!(
+        request(&state, "POST", "/internal/v1/upstreams", malformed)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, created) = request(&state, "POST", "/internal/v1/upstreams", create).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["status"], "disabled");
+    assert_eq!(created["auth_kind"], "api_key");
+    assert_eq!(created["credential_generation"], 0);
+    assert_eq!(created["can_rotate"], true);
+    assert_eq!(created["can_update_transport_proxy"], false);
+    let id = created["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let path = format!("/internal/v1/upstreams/{id}");
+    let rotate = format!("{path}/credential");
+    let key = state.config.key_pepper.as_bytes();
+    assert!(
+        state
+            .db
+            .upstream_account_with_current_credential(id, key)
+            .await
+            .is_err()
+    );
+    let listed = state.db.list_all_upstream_accounts().await.unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|a| a.id == id && a.can_rotate && a.credential_generation == 0)
+    );
+    let activate = json!({"tenant_external_id":"pending-tenant","status":"active","expected_updated_at":created["updated_at"]});
+    let mut disable = activate.clone();
+    disable["status"] = json!("disabled");
+    assert_eq!(
+        request(&state, "PATCH", &path, disable).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&state, "PATCH", &path, activate).await.0,
+        StatusCode::CONFLICT
+    );
+    for invalid in [json!({"type":"none"}), json!({"type":"api_key","value":""})] {
+        assert_eq!(
+            request(&state, "PUT", &rotate, json!({"credential":invalid}))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, saved) = request(
+        &state,
+        "PUT",
+        &rotate,
+        json!({
+            "credential":{"type":"api_key","value":"synthetic-first-key"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["id"], created["id"]);
+    assert_eq!(saved["config"], created["config"]);
+    assert_eq!(saved["credential_generation"], 1);
+    assert_eq!(saved["status"], "disabled");
+    assert!(!saved.to_string().contains("synthetic-first-key"));
+    let (status, saved) = request(
+        &state,
+        "PUT",
+        &rotate,
+        json!({
+            "credential":{"type":"api_key","value":"synthetic-second-key"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["credential_generation"], 2);
+    assert_eq!(saved["status"], "disabled");
+    assert_eq!(
+        request(&state, "POST", &format!("{path}/models/sync"), json!({}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert!(mock.received_requests().await.unwrap().is_empty());
+    let activate = json!({"tenant_external_id":"pending-tenant","status":"active","expected_updated_at":saved["updated_at"]});
+    let (status, active) = request(&state, "PATCH", &path, activate).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(active["status"], "active");
 }
 
 #[tokio::test]

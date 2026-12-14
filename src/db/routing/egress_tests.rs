@@ -13,6 +13,12 @@ fn selected_address_excludes_credentials_paths_queries_and_fragments() {
     assert_eq!(selected.host.as_deref(), Some("[2001:db8::1]"));
     assert_eq!(selected.port, Some(1081));
     assert_eq!(SelectedEgress::capture(None).unwrap().kind, "unknown");
+    for value in [selected, SelectedEgress::capture(None).unwrap()] {
+        let sparse = value.stored_snapshot().unwrap();
+        assert!(!sparse.contains(":null"));
+        assert_eq!(decode_selected(&sparse).unwrap(), value);
+        assert!(sparse.len() < serde_json::to_string(&value).unwrap().len());
+    }
     assert!(SelectedEgress::capture(Some("file:///secret")).is_err());
 }
 
@@ -47,10 +53,32 @@ fn attempt() -> RequestEgressAttempt {
 
 async fn projection_contract(database: &Database) {
     let mut first = attempt();
+    first.selected.member_name = None;
     database
         .record_request_egress_attempt(&first)
         .await
         .unwrap();
+    // A first observation from an older writer must accept a terminal retry
+    // from a sparse writer, and group with newer attempts on the same route.
+    let legacy = serde_json::to_string(&first.selected).unwrap();
+    let stored: String = sqlx::query_scalar(
+        "SELECT snapshot_json FROM request_egress_attempts WHERE request_id=$1 AND attempt_id=$2",
+    )
+    .bind(first.request_id.to_string())
+    .bind(first.attempt_id.to_string())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert!(stored.len() < legacy.len());
+    sqlx::query(
+        "UPDATE request_egress_attempts SET snapshot_json=$1 WHERE request_id=$2 AND attempt_id=$3",
+    )
+    .bind(legacy)
+    .bind(first.request_id.to_string())
+    .bind(first.attempt_id.to_string())
+    .execute(&database.pool)
+    .await
+    .unwrap();
     first.request_payload_bytes = Some(10);
     first.response_payload_bytes = Some(5);
     first.completed = true;

@@ -71,12 +71,15 @@ pub(super) async fn source_native_envelope_in_transaction(
         .bind(request_id)
         .fetch_optional(&mut **transaction)
         .await?;
+    // The revision owns this typed timestamp. Prune before generic plans take
+    // locks on unrelated leaves, without caching a statement per timestamp.
+    let created_at: i64 = identity.try_get("created_at")?;
     let request =
-        sqlx::query("SELECT * FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4")
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at={created_at}")))
+            .persistent(false)
             .bind(request_id)
             .bind(identity.try_get::<String, _>("tenant_id")?)
             .bind(identity.try_get::<String, _>("key_id")?)
-            .bind(identity.try_get::<i64, _>("created_at")?)
             .fetch_one(&mut **transaction)
             .await?;
     let mut originals = serde_json::Map::new();
@@ -134,7 +137,7 @@ pub(super) async fn source_native_envelope_in_transaction(
         request_id: parse_uuid(request_id.to_owned())?,
         tenant_id: parse_uuid(tenant.clone())?,
         key_id: parse_uuid(key.clone())?,
-        created_at: identity.try_get("created_at")?,
+        created_at,
     };
     let payload =
         Database::history_original_view_in_transaction(transaction, &history_identity).await?;
@@ -923,7 +926,7 @@ impl Database {
         // Materialize only the indexed page before probing the legacy journal.
         // The join preserves the original legacy lookup identity and avoids one
         // connection checkout / SQL round trip per unfrozen delivery.
-        let rows = sqlx::query("WITH page AS MATERIALIZED (SELECT revision,source,request_id,tenant_id,key_id,created_at,snapshot,delivery_snapshot FROM request_history_immutable_outbox WHERE revision <= COALESCE($2,9223372036854775807) AND ($3 IS NULL OR (revision=$3 AND source=$8 AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7)) ORDER BY revision LIMIT $1) SELECT p.*,e.snapshot AS legacy_snapshot FROM page p LEFT JOIN request_history_export e ON p.delivery_snapshot IS NULL AND e.revision=p.revision AND e.source=p.source AND e.request_id=p.request_id ORDER BY p.revision")
+        let rows = sqlx::query("WITH page AS MATERIALIZED (SELECT revision,source,request_id,tenant_id,key_id,created_at,CASE WHEN delivery_snapshot IS NULL THEN snapshot END AS snapshot,delivery_snapshot FROM request_history_immutable_outbox WHERE revision <= COALESCE($2,9223372036854775807) AND ($3 IS NULL OR (revision=$3 AND source=$8 AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7)) ORDER BY revision LIMIT $1) SELECT p.*,e.snapshot AS legacy_snapshot FROM page p LEFT JOIN request_history_export e ON p.delivery_snapshot IS NULL AND e.revision=p.revision AND e.source=p.source AND e.request_id=p.request_id ORDER BY p.revision")
             .bind(page_size).bind(ceiling).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).bind(scope.map(|s|s.identity.source.as_str())).fetch_all(&self.pool).await?;
         let mut snapshots = Vec::with_capacity(rows.len());
         let summaries = SummaryBatch::default();
@@ -969,8 +972,21 @@ impl Database {
         while let Some(result) = prepared.next().await {
             let (identity, revision, original, frozen) = result?;
             let stored = if let Some(original) = original {
-                sqlx::query_scalar::<_, String>("UPDATE request_history_immutable_outbox SET delivery_snapshot=COALESCE(delivery_snapshot,$1) WHERE revision=$2 AND snapshot=$3 AND source=$4 AND request_id=$5 AND tenant_id=$6 AND key_id=$7 AND created_at=$8 RETURNING delivery_snapshot")
-                    .bind(frozen).bind(revision).bind(original).bind(&identity.source).bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(identity.key_id.to_string()).bind(identity.created_at).fetch_optional(&self.pool).await?
+                // No row means the captured envelope changed/disappeared.
+                // A returned NULL means our bytes won or exactly match the
+                // concurrent winner. Otherwise use the winner's stored bytes.
+                sqlx::query_scalar::<_, Option<String>>(FREEZE_DELIVERY)
+                    .bind(&frozen)
+                    .bind(revision)
+                    .bind(original)
+                    .bind(&identity.source)
+                    .bind(identity.request_id.to_string())
+                    .bind(identity.tenant_id.to_string())
+                    .bind(identity.key_id.to_string())
+                    .bind(identity.created_at)
+                    .fetch_optional(&self.pool)
+                    .await?
+                    .map(|other| other.unwrap_or(frozen))
             } else {
                 Some(frozen)
             };
@@ -985,6 +1001,12 @@ impl Database {
         Ok(snapshots)
     }
 }
+
+pub(super) const FREEZE_DELIVERY: &str = "UPDATE request_history_immutable_outbox
+    SET delivery_snapshot=COALESCE(delivery_snapshot,$1)
+    WHERE revision=$2 AND snapshot=$3 AND source=$4 AND request_id=$5
+      AND tenant_id=$6 AND key_id=$7 AND created_at=$8
+    RETURNING NULLIF(delivery_snapshot,$1)";
 
 #[cfg(test)]
 mod tests {

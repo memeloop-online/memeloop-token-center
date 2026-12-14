@@ -212,7 +212,8 @@ impl Fixture {
             &HeaderMap::new(),
             target,
             &self.route,
-            "synthetic-session",
+            codex_transport::websocket::WireSession::resolve("synthetic-session", None, false)
+                .unwrap(),
             (
                 &self.client,
                 &self.route.route.credential,

@@ -21,6 +21,7 @@ use std::fmt::Write as _;
 use super::super::*;
 
 mod identity_projection;
+mod independent_body;
 pub(crate) mod prefix_storage;
 mod projection_retry;
 mod retention;
@@ -38,6 +39,12 @@ use projection_retry::ConversationContentError;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExactSecondaryBodyClaim {
+    /// Only populated by the worker after reading the acknowledged manifest.
+    #[serde(skip)]
+    pub(crate) bound_sources: Option<(
+        crate::db::semantic_archive_binding::ReviewedHistoryBinding,
+        crate::archive::CasArchiveObject,
+    )>,
     pub(crate) expected_history_target: Option<crate::request_history::HistoryTargetIdentity>,
     pub tenant_id: Uuid,
     pub key_id: Uuid,
@@ -1158,12 +1165,37 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<(), AppError> {
+        self.defer_session_body_retry(lease_owner, request_id, None)
+            .await
+    }
+
+    async fn defer_busy_projection(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+    ) -> Result<(), AppError> {
+        // A rolled-back writer conflict says nothing about archive health.
+        // Spread retries across the first two rollback tiers, even after a
+        // long wait for captures. Never sleep with a connection or lock held.
+        let delay_ms = 1000 + (request_id.as_u128() % 1001) as i64;
+        self.defer_session_body_retry(lease_owner, request_id, Some(delay_ms))
+            .await
+    }
+
+    async fn defer_session_body_retry(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+        delay_ms: Option<i64>,
+    ) -> Result<(), AppError> {
+        let delay = format!("COALESCE(CAST($4 AS BIGINT), {SESSION_BODY_RETRY_DELAY_SQL})");
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE conversation_projection_outbox SET lease_owner = CASE WHEN lease_owner = 'terminal-v118' THEN lease_owner ELSE NULL END, lease_expires_at = CASE WHEN lease_owner = 'terminal-v118' THEN lease_expires_at ELSE $1 + {SESSION_BODY_RETRY_DELAY_SQL} END, terminal_lease_owner = NULL, terminal_lease_expires_at = $1 + {SESSION_BODY_RETRY_DELAY_SQL} WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3",
+            "UPDATE conversation_projection_outbox SET lease_owner = CASE WHEN lease_owner = 'terminal-v118' THEN lease_owner ELSE NULL END, lease_expires_at = CASE WHEN lease_owner = 'terminal-v118' THEN lease_expires_at ELSE $1 + {delay} END, terminal_lease_owner = NULL, terminal_lease_expires_at = $1 + {delay} WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3",
         )))
         .bind(unix_millis())
         .bind(request_id.to_string())
         .bind(lease_owner.to_string())
+        .bind(delay_ms)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1516,7 +1548,7 @@ impl Database {
         // committed content-only prefix retryable rather than user-visible.
         let mut prepared_payload = None;
         let mut rebuilt_snapshot = None;
-        let (prepared_snapshot, prepared_paths) = {
+        let (prepared_snapshot, prepared_paths, mut independent) = {
             let prepare_now = unix_millis();
             let prepare = sqlx::query(
                 "SELECT tenant_id, key_id, principal_id, request_json, hints_json, observed_at, lease_owner, COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json, CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required, statistics_outcome FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $2 AND COALESCE(terminal_lease_expires_at, lease_expires_at) >= $3",
@@ -1719,7 +1751,16 @@ impl Database {
             )
             .await?;
             read.commit().await?;
-            (snapshot, paths)
+            let independent = exact.is_none()
+                && matches!(self.backend, DatabaseBackend::PostgreSql)
+                && snapshot.as_ref().is_some_and(|s| s.leaf.is_some())
+                && hints
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+                && hints.turn_id.is_none()
+                && hints.parent_turn_id.is_none();
+            (snapshot, paths, independent)
         };
 
         // Exact replay has already streamed both objects. Keep the prepared
@@ -1729,8 +1770,21 @@ impl Database {
         let mut retries = 0_u64;
         let (transaction, result) = loop {
             let mut transaction = self.begin_write_transaction().await?;
+            if independent {
+                match independent_body::try_lock(&mut transaction, request_id, lease_owner).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // A merge or membership change needs the original exclusive
+                        // transaction. Never upgrade a shared gate in place.
+                        transaction.rollback().await?;
+                        independent = false;
+                        continue;
+                    }
+                    Err(error) => break (transaction, Err(error)),
+                }
+            }
             let result: Result<ProjectionOutcome, ConversationContentError> = async {
-        if !super::super::projection_lock::try_lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await? {
+        if !independent && !super::super::projection_lock::try_lock_request_stats_projection_rebuild_in_transaction(&mut transaction).await? {
             return Err(ConversationContentError::ProjectionBusy);
         }
         let now = unix_millis();
@@ -1888,7 +1942,7 @@ impl Database {
         .bind(request_id.to_string())
         .fetch_one(&mut *transaction)
         .await? != 0;
-        let rewrote_existing = if !identity_pending && let Some(snapshot) = snapshot.as_ref() {
+        let rewrote_existing = if (independent || !identity_pending) && let Some(snapshot) = snapshot.as_ref() {
             let tenant = tenant_id.to_string();
             let request = request_id.to_string();
             rewrite_session_body_observation_in_transaction(
@@ -1903,6 +1957,9 @@ impl Database {
             false
         };
         if !rewrote_existing {
+            if independent {
+                return Err(ConversationContentError::CandidatesChanged);
+            }
             self.record_conversation_observation_with_prepared_paths_in_transaction(
                 &mut transaction,
                 ConversationObservationInput {
@@ -1921,7 +1978,13 @@ impl Database {
             )
             .await?;
         }
-        if let Some(upstream_response_id) = upstream_response_id.as_deref() {
+        if independent {
+            // No unresolved child can appear while we hold the shared stats
+            // gate: inserting parent references requires the exclusive gate.
+            if let Some(response) = upstream_response_id.as_deref() {
+                set_observation_response(&mut transaction, request_id, response.trim()).await?;
+            }
+        } else if let Some(upstream_response_id) = upstream_response_id.as_deref() {
             attach_conversation_upstream_response_in_transaction(
                 &mut transaction,
                 self.backend,
@@ -2037,8 +2100,7 @@ impl Database {
                     "conversation projection transaction failed"
                 );
                 if exact.is_none() && rollback_confirmed && error.is_projection_busy() {
-                    self.defer_session_body_archive(lease_owner, request_id)
-                        .await?;
+                    self.defer_busy_projection(lease_owner, request_id).await?;
                 } else if exact.is_none()
                     && rollback_confirmed
                     && error.retry_after_confirmed_rollback()
@@ -3456,6 +3518,16 @@ async fn reconcile_unresolved_explicit_parents_in_transaction(
     Ok(())
 }
 
+fn validated_response_id(value: &str) -> Result<&str, AppError> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return Err(AppError::BadRequest(
+            "upstream response id must contain at most 256 non-control characters".into(),
+        ));
+    }
+    Ok(value)
+}
+
 pub(crate) async fn attach_conversation_upstream_response_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     backend: DatabaseBackend,
@@ -3465,15 +3537,7 @@ pub(crate) async fn attach_conversation_upstream_response_in_transaction(
     // The owning transaction already holds the exclusive statistics gate before source locks.
     // This helper can reconcile and replace session projections; it must never upgrade shared mode.
     lock_request_stats_projection_writer_in_transaction(transaction).await?;
-    let upstream_response_id = upstream_response_id.trim();
-    if upstream_response_id.is_empty()
-        || upstream_response_id.len() > 256
-        || upstream_response_id.chars().any(char::is_control)
-    {
-        return Err(AppError::BadRequest(
-            "upstream response id must contain at most 256 non-control characters".into(),
-        ));
-    }
+    let upstream_response_id = validated_response_id(upstream_response_id)?;
     let parent = sqlx::query(
         "SELECT o.id, o.key_id, c.tenant_id, c.principal_id FROM conversation_observations o JOIN conversation_clusters c ON c.id = o.cluster_id WHERE o.request_id = $1",
     )
@@ -3494,6 +3558,22 @@ pub(crate) async fn attach_conversation_upstream_response_in_transaction(
         &[Some(upstream_response_id)],
     )
     .await?;
+    set_observation_response(transaction, request_id, upstream_response_id).await?;
+    reconcile_unresolved_explicit_parents_in_transaction(
+        transaction,
+        backend,
+        &parent_observation_id,
+        upstream_response_id,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn set_observation_response(
+    transaction: &mut Transaction<'_, Any>,
+    request_id: Uuid,
+    upstream_response_id: &str,
+) -> Result<(), AppError> {
     let updated = sqlx::query(
         "UPDATE conversation_observations SET upstream_response_id = $1 WHERE request_id = $2",
     )
@@ -3506,13 +3586,6 @@ pub(crate) async fn attach_conversation_upstream_response_in_transaction(
             "conversations_attach_conversation_upstream_response_in_transacti",
         ));
     }
-    reconcile_unresolved_explicit_parents_in_transaction(
-        transaction,
-        backend,
-        &parent_observation_id,
-        upstream_response_id,
-    )
-    .await?;
     Ok(())
 }
 

@@ -17,29 +17,22 @@ pub(super) fn supports(protocol: Protocol) -> bool {
     )
 }
 
-pub(super) fn normalize_model(model: &str) -> String {
-    let model = model.trim();
-    let (base, suffix) = match model.rfind('(') {
-        Some(index) if model.ends_with(')') => (&model[..index], &model[index..]),
-        _ => (model, ""),
-    };
-    let base = base.trim().to_ascii_lowercase();
-    let base = base.strip_suffix("[1m]").unwrap_or(&base);
-    let normalized = match base {
-        "kimi-k2.7-code" | "k2.7-code" | "kimi-for-coding" | "for-coding" => "kimi-for-coding",
-        "kimi-k2.7-code-highspeed"
-        | "k2.7-code-highspeed"
-        | "kimi-for-coding-highspeed"
-        | "for-coding-highspeed" => "kimi-for-coding-highspeed",
-        _ => base.strip_prefix("kimi-").unwrap_or(base),
-    };
-    format!("{normalized}{suffix}")
-}
+pub(super) use crate::plugin::provider_forward::model::wire_model;
 
+#[cfg(test)]
 pub(super) fn prepare(
     protocol: Protocol,
     model: &str,
     request: &mut Value,
+) -> Result<(), AppError> {
+    prepare_with_rules(protocol, model, request, None)
+}
+
+pub(super) fn prepare_with_rules(
+    protocol: Protocol,
+    model: &str,
+    request: &mut Value,
+    rules: Option<&crate::plugin::provider_forward::RequestRules>,
 ) -> Result<(), AppError> {
     if !supports(protocol) {
         return Err(AppError::BadRequest(
@@ -47,13 +40,13 @@ pub(super) fn prepare(
         ));
     }
     if matches!(protocol, Protocol::OpenAiResponses) {
-        let _ = prepare_kimi_responses(model, request)?;
+        let _ = prepare_kimi_responses(model, request, rules)?;
         return Ok(());
     }
     let object = request
         .as_object_mut()
         .ok_or_else(|| AppError::BadRequest("request body must be an object".into()))?;
-    object.insert("model".into(), Value::String(normalize_model(model)));
+    object.insert("model".into(), Value::String(wire_model(model, rules)?));
     if matches!(protocol, Protocol::OpenAiChat | Protocol::OpenAiResponses)
         && object.get("stream").and_then(Value::as_bool) == Some(true)
     {
@@ -66,7 +59,7 @@ pub(super) fn prepare(
         options.insert("include_usage".into(), Value::Bool(true));
     }
     if matches!(protocol, Protocol::OpenAiChat | Protocol::OpenAiResponses) {
-        messages::repair(request);
+        messages::repair_with_rules(request, rules);
     }
     Ok(())
 }
@@ -74,26 +67,30 @@ pub(super) fn prepare(
 pub(super) fn prepare_kimi_responses(
     model: &str,
     request: &mut Value,
+    rules: Option<&crate::plugin::provider_forward::RequestRules>,
 ) -> Result<super::responses_via_chat::Context, AppError> {
-    let context = super::responses_via_chat::prepare_with_dialect(
-        &normalize_model(model),
-        request,
+    let (converted, context) = super::responses_via_chat::prepare_owned_with_dialect(
+        model,
+        request.take(),
         super::responses_via_chat::ResponsesViaChatDialect::KimiV1,
         // The native managed-Kimi path has no per-account opt-in surface;
         // compaction translation is configured on the routed upstream
         // account and applied by the routing bridge instead.
         false,
+        rules,
     )?;
-    messages::repair(request);
+    *request = converted;
+    messages::repair_with_rules(request, rules);
     Ok(context)
 }
 
 pub(super) fn repair_responses_messages(
     dialect: crate::provider::ResponsesViaChatDialect,
     request: &mut Value,
+    rules: Option<&crate::plugin::provider_forward::RequestRules>,
 ) {
     if dialect == crate::provider::ResponsesViaChatDialect::KimiV1 {
-        messages::repair(request);
+        messages::repair_with_rules(request, rules);
     }
 }
 
@@ -134,7 +131,7 @@ mod tests {
             ("kimi-k3.1-pro", "k3.1-pro"),
             ("kimi-k3.1-pro-highspeed", "k3.1-pro-highspeed"),
         ] {
-            assert_eq!(normalize_model(input), expected);
+            assert_eq!(wire_model(input, None).unwrap(), expected);
         }
     }
 

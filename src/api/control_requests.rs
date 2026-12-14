@@ -40,7 +40,7 @@ pub(super) async fn provider_types(
 }
 
 // Preserve explicit bearer precedence and each endpoint's existing scope.
-async fn require_directory_service(
+pub(super) async fn require_directory_service(
     headers: &HeaderMap,
     state: &AppState,
     scope: &str,
@@ -57,7 +57,10 @@ async fn require_directory_service(
     }
 }
 
-fn directory_response(value: impl IntoResponse, epoch: Option<Uuid>) -> Result<Response, AppError> {
+pub(super) fn directory_response(
+    value: impl IntoResponse,
+    epoch: Option<Uuid>,
+) -> Result<Response, AppError> {
     let mut response = value.into_response();
     if let Some(epoch) = epoch {
         response.headers_mut().insert(

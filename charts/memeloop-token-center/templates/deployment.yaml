@@ -183,6 +183,12 @@ spec:
           env:
             {{- include "memeloop-token-center.env" (dict "root" $ "role" $role) | nindent 12 }}
             {{- if $spoolRole }}
+            {{- range $key, $value := dict "MTC_SITE_NAME" $.Values.site.name "MTC_SITE_ICON_PNG_BASE64" $.Values.site.iconPngBase64 "MTC_SITE_LANDING_HTML" $.Values.site.landingHtml }}
+            {{- if $value }}
+            - name: {{ $key }}
+              value: {{ $value | replace "$" "$$" | quote }}
+            {{- end }}
+            {{- end }}
             - name: MTC_RESPONSES_REQUEST_SPOOL_PATH
               value: /var/lib/memeloop-token-center/request-spool
             {{- end }}

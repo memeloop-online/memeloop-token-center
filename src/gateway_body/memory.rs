@@ -69,10 +69,12 @@ impl ProxyMemoryBudget {
         Self::with_unit(bytes, UNIT_BYTES)
     }
 
+    pub(crate) const ARCHIVE_SOURCE_QUANTUM: usize = 256;
+
     /// Archive ingress includes many small wire fragments. A 256-byte quantum
     /// bounds metadata without charging each fragment as a 64-KiB allocation.
     pub(crate) fn new_archive_source(bytes: u64) -> Self {
-        Self::with_unit(bytes, 256)
+        Self::with_unit(bytes, Self::ARCHIVE_SOURCE_QUANTUM)
     }
 
     fn with_unit(bytes: u64, unit_bytes: usize) -> Self {

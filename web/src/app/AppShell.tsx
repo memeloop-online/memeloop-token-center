@@ -6,6 +6,7 @@ import type { PluginNavigationSection } from '../operator/pluginContributions';
 import { NavigationGuardProvider, useGuardedNavigation, type NavigationGuard } from './NavigationGuard';
 import { PageLoadingRegion } from '../design-system';
 import { ServiceAvailabilityFooter } from './ServiceAvailabilityFooter';
+import { siteName, siteIconUrl } from '../siteBrand';
 import { identityCopy } from '../operator/identityCopy';
 import { transportProxyGroupCopy } from '../operator/transportProxyGroupCopy';
 
@@ -51,7 +52,11 @@ function label(locale: Locale, key: keyof typeof labels.en) {
   return labels[locale][key];
 }
 
-function navigation(surface: AppSurface, locale: Locale, pluginNavigation: PluginNavigationSection[]): NavigationSection[] {
+function identityEntry(allowedRoutes?: ReadonlySet<string>): 'tenants' | 'service-credentials' {
+  return allowedRoutes && !allowedRoutes.has('tenants') ? 'service-credentials' : 'tenants';
+}
+
+function navigation(surface: AppSurface, locale: Locale, pluginNavigation: PluginNavigationSection[], allowedRoutes?: ReadonlySet<string>): NavigationSection[] {
   const item = (route: AppRouteKey, icon: IconName = route as IconName, primary = false): NavigationItem => ({
     route,
     icon,
@@ -62,10 +67,11 @@ function navigation(surface: AppSurface, locale: Locale, pluginNavigation: Plugi
     { id: 'workspace', label: label(locale, 'workspace'), items: [item('overview'), item('requests'), item('sessions'), item('usage')] },
     { id: 'creation', label: label(locale, 'creation'), items: [item('generations'), item('generate', 'generate', true)] },
   ];
+  const identity: NavigationItem = { ...item('tenants'), route: identityEntry(allowedRoutes) };
   const sections: NavigationSection[] = [
     { id: 'monitoring', label: label(locale, 'monitoring'), items: [item('overview'), item('requests'), item('sessions'), item('usage')] },
     { id: 'traffic', label: label(locale, 'traffic'), items: [item('providers'), item('proxy-groups', 'plug'), item('routes'), item('pricing')] },
-    { id: 'identity', label: label(locale, 'identity'), items: [item('tenants'), item('credentials')] },
+    { id: 'identity', label: label(locale, 'identity'), items: [identity, item('credentials')] },
     { id: 'system', label: label(locale, 'system'), items: [item('plugins'), item('system-settings', 'settings')] },
   ];
   for (const pluginSection of pluginNavigation) {
@@ -74,7 +80,10 @@ function navigation(surface: AppSurface, locale: Locale, pluginNavigation: Plugi
     if (existing) existing.items.push(...pluginItems);
     else sections.push({ id: pluginSection.id, label: pluginSection.label, items: pluginItems });
   }
-  return sections;
+  if (!allowedRoutes) return sections;
+  return sections
+    .map(section => ({ ...section, items: section.items.filter(entry => allowedRoutes.has(entry.route)) }))
+    .filter(section => section.items.length > 0);
 }
 
 function NavIcon({ name }: { name: IconName }) {
@@ -109,19 +118,20 @@ interface AppShellProps {
   onNavigate: ((route: AppRouteKey) => void) & { navigationGuard?: NavigationGuard };
   children: ReactNode;
   pluginNavigation?: PluginNavigationSection[];
+  allowedRoutes?: ReadonlySet<string>;
 }
 
 export function AppShell(props: AppShellProps) {
   return <NavigationGuardProvider controller={props.onNavigate.navigationGuard}><AppShellContent {...props} /></NavigationGuardProvider>;
 }
 
-function AppShellContent({ surface, route, onNavigate, children, pluginNavigation = [] }: AppShellProps) {
+function AppShellContent({ surface, route, onNavigate, children, pluginNavigation = [], allowedRoutes }: AppShellProps) {
   const { locale, setLocale, t } = useI18n();
   const guardedNavigation = useGuardedNavigation();
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('mtc-sidebar-collapsed') === 'true');
   const [mobileOpen, setMobileOpen] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
-  const navigationSections = navigation(surface, locale, pluginNavigation);
+  const navigationSections = navigation(surface, locale, pluginNavigation, allowedRoutes);
   const navigationItems = navigationSections.flatMap((section) => section.items);
   const navRefs = useRef<Array<HTMLAnchorElement | null>>([]);
   const sidebarRef = useRef<HTMLElement>(null);
@@ -129,8 +139,9 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
   const mobileCloseRef = useRef<HTMLButtonElement>(null);
   const restoreMobileFocus = useRef(true);
   const previousRoute = useRef(route);
-  const navigationRoute = surface === 'operator' && route === 'service-credentials' ? 'tenants' : surface === 'operator' && route === 'generations' ? 'requests' : route;
-  const activeItem = navigationItems.find((item) => item.route === navigationRoute) ?? navigationItems[0];
+  const navigationRoute = surface === 'operator' && route === 'service-credentials'
+    ? identityEntry(allowedRoutes) : surface === 'operator' && route === 'generations' ? 'requests' : route;
+  const activeLabel = navigationItems.find((item) => item.route === navigationRoute)?.label ?? label(locale, surface);
   const routeErrorCopy: RouteErrorCopy = {
     eyebrow: label(locale, 'errorEyebrow'),
     title: label(locale, 'errorTitle'),
@@ -199,11 +210,11 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
     };
   }, [mobileOpen]);
   useEffect(() => {
-    document.title = `${activeItem.label} · Token Center`;
+    document.title = `${activeLabel} · ${siteName}`;
     if (previousRoute.current === route) return;
     previousRoute.current = route;
     setMobileOpen(false);
-  }, [activeItem.label, route]);
+  }, [activeLabel, route]);
 
   const changeCollapsed = () => setCollapsed((current) => {
     localStorage.setItem('mtc-sidebar-collapsed', String(!current));
@@ -240,8 +251,8 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
     {mobileOpen && <div className="app-nav-backdrop" aria-hidden="true" onMouseDown={() => setMobileOpen(false)} />}
     <aside className="app-sidebar" id="app-sidebar" aria-label={label(locale, surface)} aria-modal={mobileOpen ? true : undefined} role={mobileOpen ? 'dialog' : undefined} ref={sidebarRef} tabIndex={mobileOpen ? -1 : undefined}>
       <div className="app-brand">
-        <img src="/ui-assets/token-center-icon-32.png" alt="" />
-        <span><b>Token Center</b><small>{label(locale, surface)}</small></span>
+        <img src={siteIconUrl} alt="" />
+        <span><b title={siteName}>{siteName}</b><small>{label(locale, surface)}</small></span>
         <button className="app-mobile-close" ref={mobileCloseRef} type="button" aria-label={label(locale, 'close')} onClick={() => setMobileOpen(false)}>×</button>
       </div>
       <nav className="app-navigation" aria-label={label(locale, surface)}>
@@ -277,13 +288,13 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
     <div className="app-stage">
       <header className="app-context-bar">
         <button className="app-mobile-menu" ref={mobileMenuRef} type="button" aria-controls="app-sidebar" aria-expanded={mobileOpen} aria-label={mobileOpen ? label(locale, 'close') : label(locale, 'menu')} onClick={() => setMobileOpen((current) => !current)}><span aria-hidden="true">{mobileOpen ? '×' : '☰'}</span></button>
-        <div className="app-breadcrumb"><small>{label(locale, surface)}</small><strong>{activeItem.label}</strong></div>
+        <div className="app-breadcrumb"><small>{label(locale, surface)}</small><strong>{activeLabel}</strong></div>
         <div className="app-mobile-preferences">
           <button type="button" onClick={changeTheme} aria-label={theme === 'dark' ? t('theme.light') : t('theme.dark')}>{theme === 'dark' ? '☀' : '☾'}</button>
           <button type="button" onClick={changeLocale} aria-label={locale === 'zh-CN' ? t('language.en') : t('language.zh')}>{locale === 'zh-CN' ? 'EN' : '中'}</button>
         </div>
       </header>
-      <p className="app-route-announcement" aria-live="polite" aria-atomic="true">{activeItem.label}</p>
+      <p className="app-route-announcement" aria-live="polite" aria-atomic="true">{activeLabel}</p>
       <main className="app-main-content" id="app-main-content" tabIndex={-1} data-surface={surface} data-route={route}>
         <RouteErrorBoundary copy={routeErrorCopy} resetKey={`${surface}:${route}`}><PageLoadingRegion scopeKey={surface} label={t('common.loading')}>{children}</PageLoadingRegion></RouteErrorBoundary>
       </main>

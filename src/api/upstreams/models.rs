@@ -563,6 +563,11 @@ async fn sync_account_models_selected(
     if account.tenant_external_id.as_deref() != Some(tenant_external_id) {
         return Err(AppError::NotFound);
     }
+    if account.driver == "http-json" && account.status != "active" {
+        return Err(AppError::Conflict(
+            "enable this upstream before synchronizing models".into(),
+        ));
+    }
     if let Some(model) = selected_model {
         validate_model_id(model)
             .map_err(|_| AppError::BadRequest("invalid exact model slug".into()))?;

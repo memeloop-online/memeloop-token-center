@@ -169,17 +169,22 @@ pub(super) async fn send_proxy_route(
     .map_err(|_| ProxySendError::CandidateUnavailable)?;
     // Resolve once for the logical Responses POST, before retries and the
     // HTTP / WebSocket split. The plan never receives payload or identity.
-    let path = state
+    let approved = state
         .providers
         .prepare_bound_post(
             &route.route.driver,
             &route.route.config,
             codex_transport::RESPONSES_PATH,
         )
-        .map_err(|_| ProxySendError::CandidateUnavailable)?
-        .map_or(codex_transport::RESPONSES_PATH, |approved| approved.path);
+        .map_err(|_| ProxySendError::CandidateUnavailable)?;
+    let session = codex_transport::websocket::WireSession::resolve(
+        &plan.session_id,
+        approved.as_ref(),
+        crate::api::responses_ws::current().is_some(),
+    )
+    .ok_or(ProxySendError::CandidateUnavailable)?;
+    let path = approved.map_or(codex_transport::RESPONSES_PATH, |approved| approved.path);
     let target_url = network::upstream_api_url(&outbound_base_url, path);
-    let session_id = plan.session_id.as_str();
     // `prepare_request_with_id` has forced the exact outbound document to be
     // non-persistent. An HTTP 400 is still replayable only after a complete,
     // bounded, domain-level classification identifies known transient
@@ -215,7 +220,7 @@ pub(super) async fn send_proxy_route(
             headers,
             &target_url,
             route,
-            session_id,
+            session,
             CodexAttemptContext {
                 request_id,
                 candidate_rank,
@@ -380,7 +385,7 @@ async fn send_codex_attempt(
     headers: &HeaderMap,
     target_url: &str,
     route: &PreparedProxyRoute,
-    session_id: &str,
+    session: codex_transport::websocket::WireSession<'_>,
     context: CodexAttemptContext,
 ) -> Result<
     (
@@ -457,7 +462,7 @@ async fn send_codex_attempt(
         headers,
         target_url,
         route,
-        session_id,
+        session,
         (
             &client_snapshot.client,
             &selection.credential,
@@ -501,7 +506,7 @@ async fn send_codex_attempt_once(
     headers: &HeaderMap,
     target_url: &str,
     route: &PreparedProxyRoute,
-    session_id: &str,
+    session: codex_transport::websocket::WireSession<'_>,
     transport: (
         &reqwest::Client,
         &UpstreamCredential,
@@ -559,7 +564,7 @@ async fn send_codex_attempt_once(
         request,
         headers,
         &route.route.credential,
-        session_id,
+        session.id,
         credential_now,
     )
     .map_err(|_| credential_application_error(&route.route.credential, credential_now))?;
@@ -597,7 +602,7 @@ async fn send_codex_attempt_once(
             let account_bearer = super::oauth_rejection::uses_account_bearer(request.headers(), &route.route.credential);
             let send_observation = proxy_diagnostics::UpstreamSend::start(proxy_diagnostics::Context::for_request(context.request_id), context.outbound_attempt, transport_identity.connect_attempt);
             let response = if let Some(turn) = websocket {
-                turn.execute(&client, request, &route.route, transport_identity.client_instance_id, session_id, &route.forwarded_body)
+                turn.execute(&client, request, &route.route, transport_identity.client_instance_id, session, &route.forwarded_body)
                     .await.map_err(|code| if turn.send_failure(code) {
                         ProxySendError::AmbiguousResponse(code)
                     } else {

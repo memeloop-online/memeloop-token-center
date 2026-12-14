@@ -4,14 +4,13 @@ import { loadAllControlPages } from '../../controlListPages';
 import { clearLegacyOperatorCredential, readRememberedOperatorTenant, rememberOperatorTenant, tenantForCredential } from '../../credentialStorage';
 import { useI18n } from '../../i18n';
 import { DirectoryAttemptBridge } from './directoryAttemptBridge';
-import type { PluginManifest, TenantView } from '../../types';
+import { needsOperatorTenant, type OperatorAccess } from '../scope/operatorAccess';
+import type { PluginManifest, TenantManagementView, TenantView } from '../../types';
 
 type ScopeStatus = { kind: 'authenticating' | 'ready' | 'disconnected' }
   | { kind: 'failed' | 'unavailable'; message: string };
-type SessionDisplay = {
+type SessionDisplay = OperatorAccess & {
   displayName: string;
-  authorizationScope: 'global' | 'tenant';
-  scopes: readonly string[] | null;
   groups: readonly string[] | null;
   roles: readonly string[] | null;
 };
@@ -26,6 +25,9 @@ interface ScopeState {
   /** Server login epoch, also used by same-tab reload snapshots. */
   sessionEpoch: string;
   sessionDisplay?: SessionDisplay;
+  sessionAccess?: OperatorAccess;
+  boundTenant?: string;
+  tenantDirectoryKnown: boolean;
   validated: boolean;
   tenant: string;
   tenants: TenantView[];
@@ -34,9 +36,24 @@ interface ScopeState {
 
 class OperatorSessionChangedError extends Error {}
 
-const emptyScope = (): ScopeState => ({ sessionKey: '', sessionEpoch: '', validated: false, tenant: '', tenants: [], status: { kind: 'disconnected' } });
+function sameAccess(previous: OperatorAccess | undefined, next: OperatorAccess | undefined) {
+  if (previous?.authorizationScope !== next?.authorizationScope) return false;
+  if (!previous?.scopes || !next?.scopes) return previous?.scopes === next?.scopes;
+  const before = new Set(previous.scopes);
+  const after = new Set(next.scopes);
+  return before.size === after.size && next.scopes.every(scope => before.has(scope));
+}
 
-async function readSession(signal: AbortSignal): Promise<{ sessionEpoch: string; sessionDisplay?: SessionDisplay }> {
+function canSelectKnownTenant(scope: ScopeState) {
+  const access = scope.sessionAccess;
+  return scope.validated && !scope.tenantDirectoryKnown && access?.authorizationScope === 'global'
+    && Boolean(access.scopes && !access.scopes.includes('requests:read') && !access.scopes.includes('tenants:read'))
+    && needsOperatorTenant(access);
+}
+
+const emptyScope = (): ScopeState => ({ sessionKey: '', sessionEpoch: '', validated: false, tenantDirectoryKnown: false, tenant: '', tenants: [], status: { kind: 'disconnected' } });
+
+async function readSession(signal: AbortSignal) {
   const response = await fetch('/operator/auth/session', { signal, cache: 'no-store', credentials: 'same-origin', redirect: 'error' });
   if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status);
   const value: unknown = await response.json();
@@ -48,10 +65,13 @@ async function readSession(signal: AbortSignal): Promise<{ sessionEpoch: string;
   const scopes = sessionList('scopes' in value ? value.scopes : null);
   const groups = sessionList('groups' in value ? value.groups : null);
   const roles = sessionList('roles' in value ? value.roles : null);
-  const sessionDisplay = typeof displayName === 'string' && displayName.trim()
-    && (authorizationScope === 'global' || authorizationScope === 'tenant')
-    ? { displayName, authorizationScope, scopes, groups, roles } satisfies SessionDisplay : undefined;
-  return { sessionEpoch, sessionDisplay };
+  const sessionAccess: OperatorAccess | undefined = authorizationScope === 'global' || authorizationScope === 'tenant'
+    ? { authorizationScope, scopes } : undefined;
+  const sessionDisplay = sessionAccess && typeof displayName === 'string' && displayName.trim()
+    ? { ...sessionAccess, displayName, groups, roles } : undefined;
+  const boundTenant = authorizationScope === 'tenant' && 'tenant_external_id' in value
+    && typeof value.tenant_external_id === 'string' && value.tenant_external_id.trim() ? value.tenant_external_id : undefined;
+  return { sessionEpoch, sessionDisplay, sessionAccess, boundTenant };
 }
 
 export function useOperatorScope() {
@@ -118,28 +138,47 @@ export function useOperatorScope() {
     if (!stateRef.current.validated) update({ ...stateRef.current, status: { kind: 'authenticating' } });
     const owns = () => request === sequence.current && !controller.signal.aborted;
     try {
-      const { sessionEpoch, sessionDisplay } = await readSession(controller.signal);
+      const { sessionEpoch, sessionDisplay, sessionAccess, boundTenant } = await readSession(controller.signal);
       if (!owns()) return;
-      if (stateRef.current.sessionEpoch !== sessionEpoch) {
+      const previous = stateRef.current;
+      // Grants can change without replacing the login cookie. Invalidate the
+      // old page and plugin identity before any fallible directory request.
+      if (previous.sessionEpoch !== sessionEpoch || (previous.validated
+        && (previous.boundTenant !== boundTenant || !sameAccess(previous.sessionAccess, sessionAccess)))) {
         directoryAttempt.discard();
         identityEpoch.current += 1;
-        update({ ...emptyScope(), sessionKey: crypto.randomUUID(), sessionEpoch, tenant: readRememberedOperatorTenant(), status: { kind: 'authenticating' } });
+        update({ ...emptyScope(), sessionKey: crypto.randomUUID(), sessionEpoch, status: { kind: 'authenticating' } });
       }
       const sessionKey = stateRef.current.sessionKey;
       // Session discovery establishes the cookie identity. Tenant authorization
       // remains the publication gate for this parallel, read-only directory.
-      if (initialIdentity && allowSessionRefresh) directoryAttempt.start(sessionKey, signal => readDirectory(sessionKey, sessionEpoch, signal));
-      const tenants = await loadAllControlPages<TenantView>('/internal/v1/tenants', controller.signal, async (path, signal) => {
-        const response = await apiResponse<TenantView[]>(path, '', { signal });
+      const canReadPlugins = sessionAccess?.scopes?.includes('plugins:read');
+      if (!canReadPlugins) directoryAttempt.discard();
+      else if (initialIdentity && allowSessionRefresh) directoryAttempt.start(sessionKey, signal => readDirectory(sessionKey, sessionEpoch, signal));
+      async function directoryPage<T extends TenantView>(path: string, signal: AbortSignal) {
+        const response = await apiResponse<T[]>(path, '', { signal });
         if (response.headers.get('x-mtc-operator-session-epoch') !== sessionEpoch) throw new OperatorSessionChangedError('Operator session changed');
         return response.data;
-      }, t('common.connectionFailed'));
+      }
+      let directory: TenantView[] | undefined;
+      if (boundTenant) directory = [{ external_id: boundTenant }];
+      else if (sessionAccess && needsOperatorTenant(sessionAccess)) {
+        if (sessionAccess.scopes?.includes('requests:read')) {
+          directory = await loadAllControlPages<TenantView>('/internal/v1/tenants', controller.signal, directoryPage<TenantView>, t('common.connectionFailed'));
+        } else if (sessionAccess.authorizationScope === 'global' && sessionAccess.scopes?.includes('tenants:read')) {
+          const managed = await directoryPage<TenantManagementView>('/internal/v1/tenant-management', controller.signal);
+          directory = managed.filter(item => item.status === 'active').map(({ external_id }) => ({ external_id }));
+        }
+      }
       if (!owns()) return;
-      const tenant = tenantForCredential(tenants, stateRef.current.tenant);
-      rememberOperatorTenant(tenant);
+      const tenants = directory ?? [];
+      const tenant = !directory && canSelectKnownTenant(stateRef.current)
+        ? stateRef.current.tenant
+        : tenantForCredential(tenants, stateRef.current.tenant || readRememberedOperatorTenant());
+      if (directory) rememberOperatorTenant(tenant);
       if (initialIdentity) directoryAttempt.authorize(sessionKey);
       setOperatorSessionWrites(writeOwner.current, sessionKey);
-      update({ sessionKey, sessionEpoch, sessionDisplay, validated: true, tenants, tenant, status: { kind: 'ready' } });
+      update({ sessionKey, sessionEpoch, sessionDisplay, sessionAccess, boundTenant, tenantDirectoryKnown: Boolean(directory), validated: true, tenants, tenant, status: { kind: 'ready' } });
     } catch (reason) {
       if (!owns()) return;
       if (initialIdentity) directoryAttempt.discard();
@@ -152,7 +191,7 @@ export function useOperatorScope() {
         clearLocal();
       } else if (reason instanceof ApiError && reason.status === 403) {
         identityEpoch.current += 1;
-        update({ ...stateRef.current, sessionDisplay: undefined, validated: false, tenants: [], tenant: '', status: { kind: 'failed', message: t('operator.sessionNotLinked') } });
+        update({ ...stateRef.current, sessionDisplay: undefined, sessionAccess: undefined, boundTenant: undefined, tenantDirectoryKnown: false, validated: false, tenants: [], tenant: '', status: { kind: 'failed', message: t('operator.sessionNotLinked') } });
       } else update({ ...stateRef.current, status: { kind: 'unavailable', message: outageMessage(reason) } });
     } finally { if (scopeRead.current === controller) { scopeRead.current = null; setRevalidating(false); } }
   }
@@ -213,10 +252,19 @@ export function useOperatorScope() {
     revalidating,
     loginCycle: state.validated && state.status.kind === 'ready' && state.tenants.some(tenant => tenant.external_id === state.tenant) ? state.sessionEpoch : undefined,
     activeSessionKey: state.validated ? state.sessionKey : '',
+    pluginSessionKey: state.validated && state.sessionAccess?.scopes?.includes('plugins:read') ? state.sessionKey : '',
     writeTenant: state.tenant,
     authenticating: state.status.kind === 'authenticating',
     error: signOutError || (state.status.kind === 'failed' ? state.status.message : ''),
     serviceFault: state.status.kind === 'unavailable' ? state.status.message : '',
+    canSelectKnownTenant: canSelectKnownTenant(state),
+    selectKnownTenant: (id: string) => {
+      const current = stateRef.current;
+      const tenant = id.trim();
+      if (!tenant || current.sessionKey !== state.sessionKey || !canSelectKnownTenant(current)) return;
+      // Explicit local input never asserts directory membership or survives a new identity.
+      update({ ...current, tenant });
+    },
     setTenant: (tenant: string) => {
       if (!stateRef.current.tenants.some(item => item.external_id === tenant)) return;
       rememberOperatorTenant(tenant);
