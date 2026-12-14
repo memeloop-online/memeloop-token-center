@@ -2,6 +2,7 @@ import { emptyTypedFilterAst } from './traffic/requestTraffic';
 import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Shell } from '../components';
 import { PublicLanding } from '../app/PublicLanding';
+import { operatorRoutesFor, pricingAccessFor } from './scope/operatorAccess';
 import { useI18n } from '../i18n';
 import { tenantDisplayName } from '../tenantDisplayName';
 import type { TypedFilterAst, UsageAnalysisSessionBucket } from '../types';
@@ -24,7 +25,7 @@ import { identityCopy } from './identityCopy';
 import { transportProxyGroupCopy } from './transportProxyGroupCopy';
 import { operatorLoginHref } from '../app/routes';
 import type { ProxyGroupNavigationContext } from '../app/proxyGroupNavigation';
-import { Button, LoadingState, PageLoadingRegion } from '../design-system';
+import { Button, Input, LoadingState, PageLoadingRegion } from '../design-system';
 import {
   PluginContributionPage,
   PluginModelRouteActions,
@@ -57,7 +58,8 @@ export interface OperatorProps {
   route?: OperatorApplicationRoute;
   onRouteChange?: (route: OperatorApplicationRoute, context?: ProxyGroupNavigationContext) => void;
   onPluginNavigation?: (navigation: PluginNavigationSection[]) => void;
-  renderWorkspace?: (content: ReactNode, navigation: PluginNavigationSection[]) => ReactNode;
+  renderWorkspace?: (content: ReactNode, navigation: PluginNavigationSection[], allowedRoutes: ReadonlySet<string>) => ReactNode;
+  onReplaceRoute?: (route: OperatorApplicationRoute) => void;
   navigationContext?: ProxyGroupNavigationContext;
   embedded?: boolean;
   showNavigation?: boolean;
@@ -84,7 +86,7 @@ function pageId(route: OperatorApplicationRoute) {
   return navigation.find((item) => item.route === route)?.domId ?? route;
 }
 
-export function Operator({ route, onRouteChange, onPluginNavigation, renderWorkspace, navigationContext, embedded = false, showNavigation = true }: OperatorProps = {}) {
+export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigation, renderWorkspace, navigationContext, embedded = false, showNavigation = true }: OperatorProps = {}) {
   const { t, locale } = useI18n();
   const scope = useOperatorScope();
   const guardedNavigation = useGuardedNavigation();
@@ -96,7 +98,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, renderWorks
   const [requestDrilldown, setRequestDrilldown] = useState<(RequestDrilldown & { token: string; tenant: string })>();
   const requestDrilldownRevision = useRef(0);
   const pluginCatalog = useOperatorDirectory(
-    scope.activeSessionKey, scope.directoryAttempt,
+    scope.pluginSessionKey, scope.directoryAttempt,
     scope.readDirectory,
     t('common.requestFailed'),
   );
@@ -143,7 +145,23 @@ export function Operator({ route, onRouteChange, onPluginNavigation, renderWorks
       rememberRequestFilterReload({ cycle: scope.loginCycle, tenant: scope.tenant, ast: requestFilters.ast });
     }
   }, [scope.loginCycle, scope.validated, scope.status.kind, scope.tenant, scope.tenants, requestFilters, filterScope]);
-  const activeRoute = route ?? internalRoute;
+  const requestedRoute = route ?? internalRoute;
+  const mountableRoutes = operatorRoutesFor(scope.sessionAccess, Boolean(scope.tenant));
+  const routes = scope.canSelectKnownTenant ? operatorRoutesFor(scope.sessionAccess, true) : mountableRoutes;
+  const allowedRoutes = new Set<string>(routes);
+  if (scope.tenant && allowedRoutes.has('plugins')) {
+    for (const key of pluginRegistry.pages.keys()) allowedRoutes.add(key);
+  }
+  const visibleNavigation = navigation.map(item => item.route === 'tenants' && !allowedRoutes.has('tenants')
+    ? { ...item, route: 'service-credentials' as const } : item).filter(item => allowedRoutes.has(item.route));
+  const pluginRoute = isPluginRouteKey(requestedRoute) && Boolean(scope.tenant) && allowedRoutes.has('plugins');
+  const fallback = scope.validated && !allowedRoutes.has(requestedRoute) && !pluginRoute ? mountableRoutes[0] ?? routes[0] : undefined;
+  const activeRoute = fallback ?? requestedRoute;
+  useEffect(() => {
+    if (!fallback) return;
+    if (route === undefined) setInternalRoute(fallback);
+    (onReplaceRoute ?? onRouteChange)?.(fallback);
+  }, [fallback, route, onReplaceRoute, onRouteChange]);
   const [pluginNavigationContext, setPluginNavigationContext] = useState<PluginNavigationContext>();
   const pluginContext = resolvePluginNavigationContext(pluginNavigationContext, activeRoute, sessionScope.current.generation, scope.tenant);
   useEffect(() => { setPluginNavigationContext(undefined); }, [scope.activeSessionKey, scope.tenant]);
@@ -158,7 +176,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, renderWorks
     // A credential is not a resolved resource scope. Do not open an
     // all-tenant stream while tenant discovery or a scope replacement is in
     // flight; the explicit tenant is part of the stream authorization.
-    enabled: Boolean(scope.activeSessionKey && scope.validated && scope.tenant)
+    enabled: Boolean(scope.activeSessionKey && scope.validated && scope.tenant && allowedRoutes.has(activeRoute))
       && (activeRoute === 'requests' || activeRoute === 'sessions'),
     disconnectedMessage: t('traffic.streamDisconnected'),
     intervalMs: requestRefresh.intervalMs,
@@ -182,7 +200,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, renderWorks
   }, [activeRoute, proxyContext, scope.activeSessionKey, scope.validated, scope.tenants, scope.tenant, scope.setTenant]);
 
   async function navigate(next: OperatorApplicationRoute, context?: ProxyGroupNavigationContext, pluginContext?: Record<string, unknown>) {
-    if (next === activeRoute) return false;
+    if (next === activeRoute || !allowedRoutes.has(next)) return false;
     return guardedNavigation(() => {
       setPluginNavigationContext(pluginContext ? { route: next, credentialGeneration: sessionScope.current.generation, tenant: scope.tenant, value: pluginContext } : undefined);
       if (route === undefined) setInternalRoute(next);
@@ -207,7 +225,7 @@ export function Operator({ route, onRouteChange, onPluginNavigation, renderWorks
   }
 
   function changeRouteByKeyboard(event: KeyboardEvent<HTMLButtonElement>, current: OperatorRouteKey) {
-    const visibleRoutes = navigation.map(item => item.route);
+    const visibleRoutes = visibleNavigation.map(item => item.route);
     const currentIndex = visibleRoutes.indexOf(current);
     let nextIndex = currentIndex;
     if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % visibleRoutes.length;
@@ -305,15 +323,12 @@ export function Operator({ route, onRouteChange, onPluginNavigation, renderWorks
   }
   const sessionDisplay = scope.status.kind === 'ready' && !scope.revalidating ? scope.sessionDisplay : undefined;
 
-  const emptyTenantScope = Boolean(scope.activeSessionKey && scope.validated
+  const emptyTenantScope = Boolean(scope.activeSessionKey && scope.validated && scope.tenantDirectoryKnown
     && scope.status.kind === 'ready' && !scope.tenant && scope.tenants.length === 0);
-  const globalBootstrapPage = activeRoute === 'plugins' || activeRoute === 'tenants';
   let page: ReactNode = null;
-  // Pages mount only after authentication and tenant discovery have produced
-  // an exact scope. Only global bootstrap pages accept a confirmed empty list.
-  // This prevents a transient empty tenant from turning a
-  // tenant-scoped resource request into an accidental all-tenant read.
-  if (scope.activeSessionKey && scope.validated && (scope.tenant || (emptyTenantScope && globalBootstrapPage))) {
+  // A known-tenant entry can be visible before the user supplies an exact ID.
+  // Never turn that empty selection into an all-tenant resource request.
+  if (scope.activeSessionKey && scope.validated && (isOperatorRouteKey(activeRoute) ? mountableRoutes.includes(activeRoute) : pluginRoute)) {
     const pageProps = { token: scope.activeSessionKey, tenant: scope.tenant, writeTenant: scope.writeTenant, tenants: scope.tenants };
     if (isOperatorRouteKey(activeRoute)) {
       switch (activeRoute) {
@@ -323,16 +338,19 @@ export function Operator({ route, onRouteChange, onPluginNavigation, renderWorks
         case 'sessions': page = <SessionsPage {...pageProps} focus={sessionFocus} sessionEvents={stream.sessionEvents} streamState={stream.state} streamError={stream.error} requestRefresh={requestRefresh} onOpenRequests={() => navigate('requests')} onOpenUnlinkedRequests={openUnlinkedRequests} onReturnOrigin={returnFromSession} />; break;
         case 'usage': page = <UsagePage {...pageProps} onOpenSession={openSession} />; break;
         case 'providers': page = <ProvidersPage {...pageProps} renderResetSettings={(account, snapshot) => <PluginUpstreamAccountResetSettings contributions={pluginRegistry.upstreamAccountResetSettings} quotaSnapshot={snapshot} token={scope.activeSessionKey} accountId={account.id} accountName={account.name} provider={account.driver} tenant={account.tenant_external_id ?? scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />} onOpenProxyGroups={openProxyGroups} onOpenRequest={openRequestById} onOpenPricing={(tenant) => {
-          if (!scope.tenants.some(value => value.external_id === tenant)) return;
-          scope.setTenant(tenant);
+          if (!allowedRoutes.has('pricing')) return;
+          if (tenant !== scope.tenant) {
+            if (!scope.tenants.some(value => value.external_id === tenant)) return;
+            scope.setTenant(tenant);
+          }
           navigate('pricing');
         }} />; break;
         case 'proxy-groups': page = <ProxyGroupsPage token={scope.activeSessionKey} tenant={scope.tenant} initialAccountId={!proxyContext.tenant || proxyContext.tenant === scope.tenant ? proxyContext.accountId : undefined} onBack={() => navigate('providers')} />; break;
         case 'routes': page = <RoutesPage {...pageProps} renderModelRouteActions={(modelRoute) => <PluginModelRouteActions actions={pluginRegistry.modelRouteActions} modelRoute={modelRoute} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />} />; break;
-        case 'pricing': page = <PricingPage {...pageProps} />; break;
-        case 'tenants': page = <IdentityPage session={sessionDisplay} tab="tenants" onNavigate={navigateIdentityTab}><TenantManager token={scope.activeSessionKey} onChanged={scope.refreshTenants} /></IdentityPage>; break;
+        case 'pricing': page = <PricingPage {...pageProps} pricingAccess={pricingAccessFor(scope.sessionAccess)} />; break;
+        case 'tenants': page = <IdentityPage allowedRoutes={allowedRoutes} session={sessionDisplay} tab="tenants" onNavigate={navigateIdentityTab}><TenantManager token={scope.activeSessionKey} onChanged={scope.refreshTenants} /></IdentityPage>; break;
         case 'credentials': page = <CredentialsPage {...pageProps} />; break;
-        case 'service-credentials': page = <IdentityPage session={sessionDisplay} tab="service-credentials" onNavigate={navigateIdentityTab}><ServiceCredentialsPage {...pageProps} /></IdentityPage>; break;
+        case 'service-credentials': page = <IdentityPage allowedRoutes={allowedRoutes} session={sessionDisplay} tab="service-credentials" onNavigate={navigateIdentityTab}><ServiceCredentialsPage {...pageProps} /></IdentityPage>; break;
         case 'plugins': page = <PluginsPage {...pageProps} catalog={pluginCatalog.state} reloadCatalog={pluginCatalog.reload} />; break;
         case 'system-settings': page = <SystemSettingsPage {...pageProps} />; break;
       }
@@ -357,14 +375,26 @@ export function Operator({ route, onRouteChange, onPluginNavigation, renderWorks
   }
 
   const content = <>
-    {emptyTenantScope && <div className="console-context"><div><b>{t('operator.noTenants')}</b></div>{activeRoute !== 'tenants' && <Button appearance="secondary" onClick={() => void navigate('tenants')}>{t('tenants.create')}</Button>}</div>}
-    {scope.activeSessionKey && (scope.tenants.length > 1 || activeRoute === 'credentials') && <div className="tenant-scope-switcher"><label className="tenant-picker"><span>{t('operator.tenant')}</span><select value={scope.tenant} onChange={(event) => {
+    {emptyTenantScope && <div className="console-context"><div><b>{t('operator.noTenants')}</b></div>{activeRoute !== 'tenants' && allowedRoutes.has('tenants') && scope.sessionAccess?.scopes?.includes('tenants:write') && <Button appearance="secondary" onClick={() => void navigate('tenants')}>{t('tenants.create')}</Button>}</div>}
+    {!emptyTenantScope && routes.length === 0 && <div className="notice" role="status">{scope.sessionAccess?.scopes
+      ? (locale.startsWith('zh') ? '当前账号暂无可访问页面。' : 'No pages are available for this account.')
+      : (locale.startsWith('zh') ? '暂时无法获取账号权限。' : 'Account permissions are unavailable.')}</div>}
+    {scope.canSelectKnownTenant && <form key={`${scope.activeSessionKey}:${scope.tenant}`} className="tenant-scope-switcher" onSubmit={event => {
+      event.preventDefault();
+      const tenant = String(new FormData(event.currentTarget).get('tenant') ?? '').trim();
+      if (!tenant || tenant === scope.tenant) return;
+      void guardedNavigation(() => { clearRequestFilterReload(); reloadPending.current = false; setProxyContext({}); scope.selectKnownTenant(tenant); });
+    }}>
+      <label className="tenant-picker"><span>{t('tenants.name')}</span><Input name="tenant" required defaultValue={scope.tenant} /></label>
+      <Button type="submit" appearance="primary">{locale.startsWith('zh') ? '使用此租户' : 'Use tenant'}</Button>
+    </form>}
+    {!scope.canSelectKnownTenant && scope.activeSessionKey && (scope.tenants.length > 1 || activeRoute === 'credentials') && <div className="tenant-scope-switcher"><label className="tenant-picker"><span>{t('operator.tenant')}</span><select value={scope.tenant} onChange={(event) => {
       const tenant = event.target.value;
       void guardedNavigation(() => { clearRequestFilterReload(); reloadPending.current = false; setProxyContext({}); scope.setTenant(tenant); });
     }}>{scope.tenants.map((value) => <option key={value.external_id} value={value.external_id}>{tenantDisplayName(value.external_id, locale)}</option>)}</select></label></div>}
-    {showNavigation && <nav className="tabs" role="tablist" aria-label={t('operator.sections')}>{navigation.map((item) => {
+    {showNavigation && visibleNavigation.length > 0 && <nav className="tabs" role="tablist" aria-label={t('operator.sections')}>{visibleNavigation.map((item) => {
       const selected = activeRoute === item.route || activeRoute === 'service-credentials' && item.route === 'tenants' || activeRoute === 'generations' && item.route === 'requests';
-      return <button id={`operator-tab-${item.domId}`} role="tab" aria-selected={selected} aria-controls={`operator-panel-${item.domId}`} tabIndex={selected ? 0 : -1} key={item.route} className={selected ? 'active' : ''} onClick={() => navigate(item.route)} onKeyDown={(event) => changeRouteByKeyboard(event, item.route)}>{item.route === 'tenants' ? identityCopy(locale).title : item.route === 'proxy-groups' ? transportProxyGroupCopy(locale).pageTitle : t(item.label)}</button>;
+      return <button id={`operator-tab-${item.domId}`} role="tab" aria-selected={selected} aria-controls={`operator-panel-${item.domId}`} tabIndex={selected ? 0 : -1} key={item.route} className={selected ? 'active' : ''} onClick={() => navigate(item.route)} onKeyDown={(event) => changeRouteByKeyboard(event, item.route)}>{item.domId === 'tenants' ? identityCopy(locale).title : item.route === 'proxy-groups' ? transportProxyGroupCopy(locale).pageTitle : t(item.label)}</button>;
     })}</nav>}
     {scope.sessionKey && <div className="console-context">
       {sessionDisplay && <div className="operator-session-display">
@@ -381,6 +411,6 @@ export function Operator({ route, onRouteChange, onPluginNavigation, renderWorks
   </>;
 
   const workspace = <PageLoadingRegion scopeKey={pageScopeKey} label={t('common.loading')} busy={scope.authenticating}>{content}</PageLoadingRegion>;
-  if (renderWorkspace) return renderWorkspace(workspace, pluginRegistry.navigation);
+  if (renderWorkspace) return renderWorkspace(workspace, pluginRegistry.navigation, allowedRoutes);
   return embedded ? workspace : <Shell operator>{workspace}</Shell>;
 }

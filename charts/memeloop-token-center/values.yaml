@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/memeloop-online/memeloop-token-center
-  tag: "v0.1.6"
+  tag: "v1.0.0"
   # When non-empty, digest takes precedence over tag and all workloads render
   # repository@digest. Keep tag populated as the explicit fallback for local
   # development and registries that do not provide a reviewed digest.
@@ -161,15 +161,26 @@ site:
   landingHtml: ""
 
 config:
+  # Optional positive seconds for new operator sessions, signed membership
+  # snapshots and one-time login flows. Omit to use application defaults.
+  # Example: {session: 8640000, membership: 600, flow: 240}
+  operatorOidcSeconds: {}
   terminalProjectionEnabled: false
   deferredRequestEvents: "off"
   # Keep the sum across replicas below the PostgreSQL/PgBouncer connection budget.
   databaseMaxConnections: 4
   databaseAuxPoolMaxConnections: 2
+  # Optional per-process projection settings. Omit to use role defaults
+  # (worker: 32/32, dedicated conversation projector: 4/2).
+  # projectionBatchLimit: 32
+  # conversationProjectionConcurrency: 32
   # Optional per-process transport limits; omission uses the server defaults.
   # maxTcpConnections: 2048
   # maxTcpConnectionsPerIp: 512
   # maxHttp2ConcurrentStreams: 256
+  # Shared across all group snapshots and plans, capped by the native request
+  # deadline. Omit for the runtime default (250 ms); zero keeps native order.
+  # groupRoutingPreparationTimeoutMillis: 500
   # Weighted text-body/JSON/ciphertext admission. Keep pod memory at least
   # this budget + 256Mi. The budget is not a multiple of the maximum body.
   proxyMemoryBudgetBytes: 2147483648
@@ -203,6 +214,10 @@ config:
     enabled: false
   # Keep compressed spool writes disabled until every gateway/control/worker
   # replica runs a reader that accepts both the legacy and compressed formats.
+  # New proxy request/response and conversation bodies only. Existing history,
+  # request metadata and financial settlement are independent of this setting.
+  rawBodyBackup:
+    enabled: true
   archiveSpoolCompression:
     enabled: false
   # Enable only after all readers understand versioned lossless text objects.

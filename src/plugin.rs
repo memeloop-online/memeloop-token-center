@@ -76,6 +76,7 @@ const CORE_PLUGIN_KV_NAMESPACES: &[&str] = &[
     "filter-assistant-audit",
     "system-settings",
     "http-settings-audit",
+    "runtime-settings-audit",
 ];
 const CORE_OPERATOR_ROUTES: &[&str] = &[
     "overview",

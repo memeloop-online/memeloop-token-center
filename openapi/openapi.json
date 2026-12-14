@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Memeloop Token Center API",
-    "version": "0.1.6",
+    "version": "1.0.0",
     "summary": "Multi-protocol AI gateway, credential, quota, and archive API",
     "description": "Contract for the API surface implemented under `src/api/`.\n\nThe production Helm deployment separates the **control** and **gateway** roles.\n`/internal/v1/*` is served only by the control role. `/self/v1/*` and `/v1/*`\nare served only by the gateway role. `/healthz` is present on every HTTP-serving\nrole. `/livez` is process liveness and `/readyz` runs bounded PostgreSQL and\narchive probes. PostgreSQL determines the readiness HTTP status; archive\nfailure is reported as degraded without withdrawing gateway endpoints.\n`/healthz` is a deprecated compatibility alias for `/livez`.\n\nAll monetary amounts are decimal strings with at most six fractional digits.\nAll timestamps named `*_at` are Unix epoch milliseconds unless stated otherwise.\nSuccessful and error responses under `/internal`, `/self`, and `/v1` include\n`X-MTC-API-Version: v1`.\nIssued client and service credential secrets are returned only by create/rotate\noperations and must be stored by the caller immediately.\n\nNative Codex account `transport_policy` supports runtime dispatch controls:\n`dispatch_max_in_flight` (1..64, default 4), `dispatch_max_queued`\n(0..1024, default 32), and `dispatch_queue_timeout_millis`\n(1..300000, default 30000). Each gateway process queues fairly per account\nand credential-free proxy endpoint identity. Queue capacity/timeout rejects\nreturn HTTP 503, `Retry-After: 1`, and error.code\n`codex_dispatch_queue_capacity` / `codex_dispatch_queue_timeout`.\nPrimary queue rejection occurs before durable request, reservation, RPM,\narchive and billing admission. Same-account transport retries and response\nstreams retain their dispatch permit; candidate failover acquires the new\nlane without holding the previous lane. Runtime reductions drain existing\nrequests rather than cancelling them; new queue waits use the current policy.\n",
     "license": {
@@ -16887,6 +16887,103 @@
         }
       }
     },
+    "/internal/v1/system-settings/runtime": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "getRuntimeSettings",
+        "summary": "Read global overrides, resolved values and their sources",
+        "security": [
+          {
+            "serviceBearer": []
+          }
+        ],
+        "x-required-scope": "providers:read",
+        "x-global-operator-only": true,
+        "responses": {
+          "200": {
+            "description": "Current policy revision. Connection limits apply when pools are rebuilt.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeSettingsView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "System"
+        ],
+        "operationId": "putRuntimeSettings",
+        "summary": "Replace global runtime overrides and record an audit receipt",
+        "description": "Omit a key to inherit its Helm value or, when absent, the role-specific application default. Zero disables raw body backup or skips routing preparation, depending on the key.",
+        "security": [
+          {
+            "serviceBearer": []
+          }
+        ],
+        "x-required-scope": "providers:write",
+        "x-global-operator-only": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "expected_revision",
+                  "settings"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "expected_revision": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "settings": {
+                    "$ref": "#/components/schemas/RuntimeOverrides"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Installed revision after durable commit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeSettingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
     "/internal/v1/system-settings/http": {
       "get": {
         "tags": [
@@ -22873,7 +22970,28 @@
             }
           },
           "credential": {
-            "$ref": "#/components/schemas/UpstreamCredential"
+            "description": "Only http-json accepts a pending API key. It creates a disabled account without a credential. Set the first key through the credential endpoint, then enable the account separately.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UpstreamCredential"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "pending"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "api_key"
+                  },
+                  "pending": {
+                    "const": true
+                  }
+                }
+              }
+            ]
           }
         }
       },
@@ -23220,7 +23338,8 @@
           "credential_generation": {
             "type": "integer",
             "format": "int64",
-            "minimum": 1
+            "minimum": 0,
+            "description": "Zero only for a disabled account awaiting its first API key."
           },
           "status": {
             "type": "string",
@@ -33440,6 +33559,116 @@
           },
           "pool_max_idle_per_host": {
             "$ref": "#/components/schemas/EffectiveHttpPoolSize"
+          }
+        }
+      },
+      "RuntimeOverrides": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "raw_body_backup_enabled": {
+            "type": "integer",
+            "enum": [
+              0,
+              1
+            ],
+            "description": "Set to 0 to stop storing raw request and response bodies and conversation content for new requests. Statistics, billing and existing data are retained. Default is enabled."
+          },
+          "operator_oidc_session_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "operator_oidc_membership_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "operator_oidc_flow_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "group_routing_preparation_timeout_millis": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "database_max_connections": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "database_aux_pool_max_connections": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "projection_batch_limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "conversation_projection_concurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          }
+        }
+      },
+      "RuntimeSettingsView": {
+        "type": "object",
+        "required": [
+          "revision",
+          "settings",
+          "effective"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "settings": {
+            "$ref": "#/components/schemas/RuntimeOverrides"
+          },
+          "effective": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": [
+                "value",
+                "inherited_value",
+                "source",
+                "min",
+                "max"
+              ],
+              "properties": {
+                "value": {
+                  "type": "integer"
+                },
+                "inherited_value": {
+                  "type": "integer",
+                  "description": "Value used when the operator override is cleared."
+                },
+                "projector_value": {
+                  "type": "integer"
+                },
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "operator",
+                    "helm",
+                    "application_default"
+                  ]
+                },
+                "min": {
+                  "type": "integer"
+                },
+                "max": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         }
       },

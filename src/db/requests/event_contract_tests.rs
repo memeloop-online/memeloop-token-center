@@ -9,7 +9,7 @@ async fn sqlite_event_enrichment_preserves_recorded_fields_and_tenant_ownership(
     );
     let database = Database::connect(&url).await.unwrap();
     database.migrate().await.unwrap();
-    assert_event_enrichment(&database).await;
+    assert_event_enrichment(&database, false).await;
 }
 
 #[tokio::test]
@@ -19,10 +19,33 @@ async fn postgres_event_enrichment_preserves_recorded_fields_and_tenant_ownershi
     };
     let database = Database::connect(&url).await.unwrap();
     database.migrate().await.unwrap();
-    assert_event_enrichment(&database).await;
+    assert_event_enrichment(&database, false).await;
 }
 
-async fn assert_event_enrichment(database: &Database) {
+#[tokio::test]
+async fn postgres_event_partition_locks_prune_draft_and_source_under_generic_plans() {
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "PostgreSQL required in CI"
+        );
+        return;
+    };
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let database = Database::connect(isolated.url()).await.unwrap();
+    database.migrate().await.unwrap();
+    for ddl in [
+        "CREATE TABLE event_unrelated_record PARTITION OF request_records FOR VALUES FROM (-1000) TO (0)",
+        "CREATE TABLE event_unrelated_event PARTITION OF request_events FOR VALUES FROM (-1000) TO (0)",
+    ] {
+        sqlx::query(ddl).execute(&database.pool).await.unwrap();
+    }
+    assert_event_enrichment(&database, true).await;
+    database.close().await;
+    isolated.cleanup().await;
+}
+
+async fn assert_event_enrichment(database: &Database, check_locks: bool) {
     let list_sql = build_request_list_query(
         RequestListScope::Global,
         &RequestListFilter {
@@ -87,6 +110,46 @@ async fn assert_event_enrichment(database: &Database) {
         sqlx::query("INSERT INTO request_events (event_id, tenant_id, key_id, request_id, event_at, event_kind, protocol, model, status_code, duration_ms, input_tokens, output_tokens, cost_micros) VALUES ($1, $2, $3, $4, $5, 'finished', 'openai', 'event-model', 200, 25, 100, 20, 1000000)")
             .bind(Uuid::now_v7().to_string()).bind(event_tenant).bind(&key).bind(&request).bind(now + 50)
             .execute(&database.pool).await.unwrap();
+        let row = sqlx::query(
+            "SELECT * FROM request_events WHERE request_id=$1 AND tenant_id=$2 AND event_at=$3",
+        )
+        .bind(&request)
+        .bind(event_tenant)
+        .bind(now + 50)
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        let draft = crate::db::history_immutable_outbox::EventDraft::from_row(&row).unwrap();
+        let mut tx = database.pool.begin().await.unwrap();
+        if check_locks {
+            sqlx::query("SET LOCAL plan_cache_mode=force_generic_plan")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        let captured = Database::history_draft_event_in_transaction(&mut tx, &draft)
+            .await
+            .unwrap()
+            .unwrap();
+        if event_tenant == &tenant {
+            assert_eq!(captured.created_at, Some(now));
+            assert_eq!(captured.first_output_ms, Some(5));
+            assert!(captured.egress.is_some());
+        } else {
+            assert_eq!(captured.created_at, None);
+            assert!(captured.first_output_ms.is_none());
+            assert!(captured.egress.is_none());
+        }
+        if check_locks {
+            let locks: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks WHERE pid=pg_backend_pid() AND granted AND relation IN ('event_unrelated_record'::regclass, 'event_unrelated_event'::regclass)"
+            ).fetch_one(&mut *tx).await.unwrap();
+            assert_eq!(locks, 0, "draft enrichment must not lock unrelated leaves");
+        }
+        tx.rollback().await.unwrap();
+    }
+    if check_locks {
+        return;
     }
     let hints = serde_json::json!({
         "session_id": "captured-thread",

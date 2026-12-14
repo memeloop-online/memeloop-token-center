@@ -615,7 +615,7 @@ impl Database {
         .map(|started| started.reservation)
     }
 
-    pub(in crate::db) async fn start_proxy_forwarding_admission(
+    pub(crate) async fn start_proxy_forwarding_admission(
         &self,
         input: StartProxyRequest<'_>,
         upstream_model: Option<&str>,
@@ -1830,8 +1830,13 @@ impl Database {
                     (None, super::owner::TerminalLockScope::Pending),
                 )
                 .await?;
-            if let Some(result) =
-                super::pending_settlement::guard(&mut transaction, &input, pending_receipt).await?
+            if let Some(result) = super::pending_settlement::guard(
+                &mut transaction,
+                &input,
+                pending_receipt,
+                locked_created_at,
+            )
+            .await?
             {
                 BudgetHold::commit_optional(transaction, hold).await?;
                 if let Some(reservation) = budget_reservation.as_ref() {
@@ -1895,9 +1900,10 @@ impl Database {
                 return Err(AppError::NotFound);
             }
             if claimed == 0 {
-                let existing = sqlx::query(
-                "SELECT reservation_id, completed_at, status_code, cost_micros, error_code, response_object FROM request_records WHERE id = $1 AND created_at = $2 AND tenant_id = $3 AND key_id = $4",
-            )
+                let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT reservation_id, completed_at, status_code, cost_micros, error_code, response_object FROM request_records WHERE id = $1 AND created_at = $2 AND tenant_id = $3 AND key_id = $4{owner_partition}",
+            )))
+            .persistent(owner_partition.is_empty())
             .bind(&request_id)
             .bind(created_at)
             .bind(&tenant_id)
@@ -1930,6 +1936,7 @@ impl Database {
                 super::super::billing::publish_text_settlement_in_transaction(
                     &mut transaction,
                     input.request_id,
+                    created_at,
                 )
                 .await?;
                 // A finished request can still be missing its conversation task.
@@ -2034,9 +2041,13 @@ impl Database {
                 {
                     return Err(AppError::NotFound);
                 }
-                let owner = sqlx::query(
-                    "SELECT q.error_code, q.input_tokens, q.output_tokens, q.service_tier, account.principal_id, account.id AS account_id FROM request_records q JOIN usage_reservations reservation ON reservation.id = q.reservation_id AND reservation.key_id = q.key_id JOIN credit_accounts account ON account.id = reservation.account_id WHERE q.id = $1 AND q.created_at = $2 AND q.tenant_id = $3 AND q.key_id = $4",
-                )
+                let partition = locked_created_at
+                    .map(|value| format!(" AND q.created_at={value}"))
+                    .unwrap_or_default();
+                let owner = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT q.error_code, q.input_tokens, q.output_tokens, q.service_tier, account.principal_id, account.id AS account_id FROM request_records q JOIN usage_reservations reservation ON reservation.id = q.reservation_id AND reservation.key_id = q.key_id JOIN credit_accounts account ON account.id = reservation.account_id WHERE q.id = $1 AND q.created_at = $2 AND q.tenant_id = $3 AND q.key_id = $4{partition}",
+                )))
+                .persistent(partition.is_empty())
                 .bind(&request_id)
                 .bind(created_at)
                 .bind(&tenant_id)
@@ -2132,9 +2143,14 @@ impl Database {
         if let ProxyRequestUpstreamAttribution::LastDispatched(assignment) = upstream_attribution {
             let upstream_account_id = assignment.map(|(account_id, _)| account_id.to_string());
             let model_route_id = assignment.map(|(_, route_id)| route_id.to_string());
-            let attributed = sqlx::query(
-                "UPDATE request_records SET upstream_account_id = $1, model_route_id = $2 WHERE id = $3 AND created_at = $4 AND tenant_id = $5 AND key_id = $6 AND reservation_id = $7 AND completed_at IS NULL",
-            )
+            let owner_partition = match self.backend {
+                DatabaseBackend::PostgreSql => format!(" AND created_at={created_at}"),
+                DatabaseBackend::Sqlite => String::new(),
+            };
+            let attributed = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE request_records SET upstream_account_id = $1, model_route_id = $2 WHERE id = $3 AND created_at = $4 AND tenant_id = $5 AND key_id = $6 AND reservation_id = $7 AND completed_at IS NULL{owner_partition}",
+            )))
+            .persistent(owner_partition.is_empty())
             .bind(upstream_account_id)
             .bind(model_route_id)
             .bind(&request_id)
@@ -2561,7 +2577,8 @@ pub(crate) async fn allocate_request_event_cursor(
     request_id: &str,
 ) -> Result<RequestEventCursor, AppError> {
     lock_request_event_cursor(transaction).await?;
-    allocate_request_event_cursor_after_lock(transaction, now, tenant_id, key_id, request_id).await
+    allocate_request_event_cursor_after_lock(transaction, now, tenant_id, key_id, request_id, None)
+        .await
 }
 
 pub(crate) async fn lock_request_event_cursor(
@@ -2580,47 +2597,48 @@ pub(crate) async fn lock_request_event_cursor(
     Ok(())
 }
 
-/// The caller must retain the ordering lock in this same transaction.
+/// The caller must retain the ordering lock in this same transaction. Only
+/// pass the immediately preceding successful insert under that lock.
 pub(crate) async fn allocate_request_event_cursor_after_lock(
     transaction: &mut Transaction<'_, Any>,
     now: i64,
     tenant_id: &str,
     key_id: &str,
     request_id: &str,
+    previous: Option<RequestEventCursor>,
 ) -> Result<RequestEventCursor, AppError> {
-    let last = sqlx::query(
-        "SELECT event_at, event_id FROM request_events ORDER BY event_at DESC, event_id DESC LIMIT 1",
-    )
-    .fetch_optional(&mut **transaction)
-    .await?;
+    let last = if previous.is_some() {
+        previous
+    } else {
+        // Older events cannot affect a fresh cursor. A literal i64 floor lets
+        // PostgreSQL prune their partitions even with forced generic plans.
+        // Keep the future range: the clock may have moved backwards.
+        let row: Option<(i64, String)> = if transaction.as_mut().backend_name() == "PostgreSQL" {
+            let sql = format!(
+                "SELECT event_at, event_id FROM request_events WHERE event_at >= {now} ORDER BY event_at DESC, event_id DESC LIMIT 1"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .persistent(false)
+                .fetch_optional(&mut **transaction)
+                .await?
+        } else {
+            sqlx::query_as(
+                "SELECT event_at, event_id FROM request_events ORDER BY event_at DESC, event_id DESC LIMIT 1",
+            )
+            .fetch_optional(&mut **transaction)
+            .await?
+        };
+        row.map(|(event_at, event_id)| RequestEventCursor { event_at, event_id })
+    };
     let mut cursor = match last {
-        None => RequestEventCursor {
+        Some(mut last) if last.event_at >= now => {
+            last.advance()?;
+            last
+        }
+        _ => RequestEventCursor {
             event_id: fresh_v7_at(now)?,
             event_at: now,
         },
-        Some(last) => {
-            let last_at: i64 = last.try_get("event_at")?;
-            let last_id: String = last.try_get("event_id")?;
-            if now > last_at {
-                RequestEventCursor {
-                    event_id: fresh_v7_at(now)?,
-                    event_at: now,
-                }
-            } else if let Some(event_id) = increment_v7_random_b(&last_id, last_at) {
-                RequestEventCursor {
-                    event_id,
-                    event_at: last_at,
-                }
-            } else {
-                let event_at = last_at.checked_add(1).ok_or(AppError::internal(
-                    "lifecycle_allocate_request_event_cursor_1",
-                ))?;
-                RequestEventCursor {
-                    event_id: fresh_v7_at(event_at)?,
-                    event_at,
-                }
-            }
-        }
     };
 
     loop {
@@ -2637,14 +2655,21 @@ pub(crate) async fn allocate_request_event_cursor_after_lock(
         if claimed.rows_affected() == 1 {
             return Ok(cursor);
         }
-        if let Some(event_id) = increment_v7_random_b(&cursor.event_id, cursor.event_at) {
-            cursor.event_id = event_id;
+        cursor.advance()?;
+    }
+}
+
+impl RequestEventCursor {
+    fn advance(&mut self) -> Result<(), AppError> {
+        if let Some(event_id) = increment_v7_random_b(&self.event_id, self.event_at) {
+            self.event_id = event_id;
         } else {
-            cursor.event_at = cursor.event_at.checked_add(1).ok_or(AppError::internal(
-                "lifecycle_allocate_request_event_cursor_2",
+            self.event_at = self.event_at.checked_add(1).ok_or(AppError::internal(
+                "lifecycle_allocate_request_event_cursor_1",
             ))?;
-            cursor.event_id = fresh_v7_at(cursor.event_at)?;
+            self.event_id = fresh_v7_at(self.event_at)?;
         }
+        Ok(())
     }
 }
 
@@ -3021,11 +3046,20 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
             .as_ref()
             .map(|usage| usage.billing_unit)
             .unwrap_or("");
+        // Keep the original binds and CAS. The locator's trusted i64 also
+        // prunes unrelated leaves before PostgreSQL takes generic-plan locks.
+        let postgres = tx.as_mut().backend_name() == "PostgreSQL";
+        let partition = if postgres {
+            format!(" AND created_at={created_at}")
+        } else {
+            String::new()
+        };
         // Preserve the response locator bound by this request's archive owner
         // when the terminal receipt still carries its pending/gap marker.
-        let updated = sqlx::query(
-        "UPDATE request_records SET status_code = $1, duration_ms = $2, input_tokens = $3, cached_input_tokens = $4, cache_write_tokens = $5, output_tokens = $6, service_tier = $7, cost_micros = $8, error_code = $9, response_object = CASE WHEN $10 LIKE 'gap://%' AND (response_object LIKE 'tenants/' || tenant_id || '/cas/v1/blake3/%' OR EXISTS (SELECT 1 FROM response_archive_spools archive_spool WHERE archive_spool.request_id = request_records.id AND archive_spool.tenant_id = request_records.tenant_id AND archive_spool.reservation_id = request_records.reservation_id AND archive_spool.state = 'bound' AND archive_spool.bound_locator = request_records.response_object)) THEN response_object ELSE $10 END, completed_at = $11, first_output_ms = $14, generation_duration_ms = $15, usage_basis = $16, billed_units = $17, billing_unit = $18, terminal_cause_code = $19, cache_known_read_tokens = $20, cache_known_input_tokens = $21 WHERE id = $12 AND created_at = $13 AND completed_at IS NULL",
-    )
+        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE request_records SET status_code = $1, duration_ms = $2, input_tokens = $3, cached_input_tokens = $4, cache_write_tokens = $5, output_tokens = $6, service_tier = $7, cost_micros = $8, error_code = $9, response_object = CASE WHEN $10 LIKE 'gap://%' AND (response_object LIKE 'tenants/' || tenant_id || '/cas/v1/blake3/%' OR EXISTS (SELECT 1 FROM response_archive_spools archive_spool WHERE archive_spool.request_id = request_records.id AND archive_spool.tenant_id = request_records.tenant_id AND archive_spool.reservation_id = request_records.reservation_id AND archive_spool.state = 'bound' AND archive_spool.bound_locator = request_records.response_object)) THEN response_object ELSE $10 END, completed_at = $11, first_output_ms = $14, generation_duration_ms = $15, usage_basis = $16, billed_units = $17, billing_unit = $18, terminal_cause_code = $19, cache_known_read_tokens = $20, cache_known_input_tokens = $21 WHERE id = $12 AND created_at = $13 AND completed_at IS NULL{partition}",
+    )))
+    .persistent(!postgres)
     .bind(request.status_code)
     .bind(request.duration_ms)
     .bind(request.input_tokens)
@@ -3052,8 +3086,12 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
         if updated.rows_affected() == 0 {
             return Ok(false);
         }
-        super::super::billing::publish_text_settlement_in_transaction(tx, request.request_id)
-            .await?;
+        super::super::billing::publish_text_settlement_in_transaction(
+            tx,
+            request.request_id,
+            created_at,
+        )
+        .await?;
         let bridged: i64 = if project_aggregates.is_some() {
             sqlx::query_scalar(
                 "SELECT COUNT(*) FROM terminal_projection_outbox WHERE request_id = $1",
@@ -3068,6 +3106,7 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
             super::terminal_stats_write::enqueue_terminal_stats_write_in_transaction(
                 tx,
                 &request_id,
+                created_at,
             )
             .await?;
             super::super::history_immutable_outbox::capture_native_in_transaction(tx, &request_id)
@@ -3075,17 +3114,19 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
             return Ok(true);
         };
         if project_aggregates {
-            sqlx::query(
-            "INSERT INTO usage_daily_aggregates (key_id, day_bucket, model, status_class, error_code, requests, input_tokens, output_tokens, cost_micros) SELECT key_id, created_at / 86400000, model, CASE WHEN status_code >= 200 AND status_code < 400 AND COALESCE(error_code, '') = '' THEN 'success' ELSE 'failure' END, COALESCE(error_code, ''), 1, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE input_tokens END, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE output_tokens END, CASE WHEN ((status_code < 200 OR status_code >= 400) OR COALESCE(error_code, '') <> '') AND COALESCE(usage_basis, '') <> 'provider_reported' THEN 0 ELSE cost_micros END FROM request_records WHERE id = $1 AND created_at = $2 ON CONFLICT(key_id, day_bucket, model, status_class, error_code) DO UPDATE SET requests = usage_daily_aggregates.requests + 1, input_tokens = usage_daily_aggregates.input_tokens + excluded.input_tokens, output_tokens = usage_daily_aggregates.output_tokens + excluded.output_tokens, cost_micros = usage_daily_aggregates.cost_micros + excluded.cost_micros",
-        )
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO usage_daily_aggregates (key_id, day_bucket, model, status_class, error_code, requests, input_tokens, output_tokens, cost_micros) SELECT key_id, created_at / 86400000, model, CASE WHEN status_code >= 200 AND status_code < 400 AND COALESCE(error_code, '') = '' THEN 'success' ELSE 'failure' END, COALESCE(error_code, ''), 1, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE input_tokens END, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE output_tokens END, CASE WHEN ((status_code < 200 OR status_code >= 400) OR COALESCE(error_code, '') <> '') AND COALESCE(usage_basis, '') <> 'provider_reported' THEN 0 ELSE cost_micros END FROM request_records WHERE id = $1 AND created_at = $2{partition} ON CONFLICT(key_id, day_bucket, model, status_class, error_code) DO UPDATE SET requests = usage_daily_aggregates.requests + 1, input_tokens = usage_daily_aggregates.input_tokens + excluded.input_tokens, output_tokens = usage_daily_aggregates.output_tokens + excluded.output_tokens, cost_micros = usage_daily_aggregates.cost_micros + excluded.cost_micros",
+        )))
+        .persistent(!postgres)
         .bind(&request_id)
         .bind(created_at)
         .execute(&mut **tx)
         .await?;
         }
-        let fact_inserted = sqlx::query(
-        "INSERT INTO request_stats_facts (request_id, tenant_id, key_id, created_at, model, protocol, status_class, error_code, upstream_account_id, model_route_id, duration_ms, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, generation_units, billing_unit, service_tier, currency, cost_micros, session_id) SELECT id, tenant_id, key_id, created_at, model, protocol, CASE WHEN status_code BETWEEN 200 AND 399 AND COALESCE(error_code, '') = '' THEN 'success' ELSE 'failure' END, COALESCE(error_code, ''), COALESCE(upstream_account_id, ''), COALESCE(model_route_id, ''), COALESCE(duration_ms, 0), input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, billed_units, billing_unit, service_tier, currency, CASE WHEN ((status_code < 200 OR status_code >= 400) OR COALESCE(error_code, '') <> '') AND COALESCE(usage_basis, '') <> 'provider_reported' THEN 0 ELSE cost_micros END, COALESCE(conversation_cluster_id, 'unlinked:' || key_id) FROM request_records WHERE id = $1 AND created_at = $2 AND completed_at IS NOT NULL AND status_code IS NOT NULL ON CONFLICT(request_id) DO NOTHING",
-    )
+        let fact_inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO request_stats_facts (request_id, tenant_id, key_id, created_at, model, protocol, status_class, error_code, upstream_account_id, model_route_id, duration_ms, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, generation_units, billing_unit, service_tier, currency, cost_micros, session_id) SELECT id, tenant_id, key_id, created_at, model, protocol, CASE WHEN status_code BETWEEN 200 AND 399 AND COALESCE(error_code, '') = '' THEN 'success' ELSE 'failure' END, COALESCE(error_code, ''), COALESCE(upstream_account_id, ''), COALESCE(model_route_id, ''), COALESCE(duration_ms, 0), input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, billed_units, billing_unit, service_tier, currency, CASE WHEN ((status_code < 200 OR status_code >= 400) OR COALESCE(error_code, '') <> '') AND COALESCE(usage_basis, '') <> 'provider_reported' THEN 0 ELSE cost_micros END, COALESCE(conversation_cluster_id, 'unlinked:' || key_id) FROM request_records WHERE id = $1 AND created_at = $2{partition} AND completed_at IS NOT NULL AND status_code IS NOT NULL ON CONFLICT(request_id) DO NOTHING",
+    )))
+    .persistent(!postgres)
     .bind(&request_id)
     .bind(created_at)
     .execute(&mut **tx)
@@ -3148,9 +3189,10 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
             event_id: Uuid::nil().to_string(),
             event_at: completed_at,
         };
-        let draft_row = sqlx::query(
-        r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('finished' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(status_code AS BIGINT) AS status_code, CAST(duration_ms AS BIGINT) AS duration_ms, CAST(input_tokens AS BIGINT) AS input_tokens, CAST(output_tokens AS BIGINT) AS output_tokens, CAST(cost_micros AS BIGINT) AS cost_micros, CAST(error_code AS TEXT) AS error_code FROM request_records WHERE id = $3 AND created_at = $4"#,
-    )
+        let draft_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('finished' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(status_code AS BIGINT) AS status_code, CAST(duration_ms AS BIGINT) AS duration_ms, CAST(input_tokens AS BIGINT) AS input_tokens, CAST(output_tokens AS BIGINT) AS output_tokens, CAST(cost_micros AS BIGINT) AS cost_micros, CAST(error_code AS TEXT) AS error_code FROM request_records WHERE id = $3 AND created_at = $4{partition}"#,
+    )))
+    .persistent(!postgres)
     .bind(&draft_cursor.event_id)
     .bind(draft_cursor.event_at)
     .bind(&request_id)

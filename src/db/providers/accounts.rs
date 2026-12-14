@@ -3,12 +3,12 @@ use super::*;
 use crate::provider::{UpstreamAccountNotes, UpstreamDeletionReadiness};
 use sqlx::{Any, Executor};
 
-pub struct CreateUpstreamAccountInput {
+pub struct CreateUpstreamAccountInput<C = UpstreamCredential> {
     pub tenant_external_id: String,
     pub name: String,
     pub driver: String,
     pub config: serde_json::Value,
-    pub credential: UpstreamCredential,
+    pub credential: C,
     pub oauth_session_id: Option<Uuid>,
     /// Core-owned OAuth lifecycle metadata; never embedded in provider config.
     pub oauth_driver: Option<String>,
@@ -58,10 +58,45 @@ impl Database {
 
     pub(crate) async fn create_upstream_account_with_transport(
         &self,
-        mut input: CreateUpstreamAccountInput,
+        input: CreateUpstreamAccountInput,
         transport_group: Option<&crate::db::transport_proxy_management::OAuthGroupSnapshot>,
         key_material: &[u8],
     ) -> Result<UpstreamAccountView, AppError> {
+        self.insert_upstream_account(input, transport_group, key_material)
+            .await
+    }
+
+    pub(crate) async fn create_pending_http_api_key(
+        &self,
+        tenant_external_id: String,
+        name: String,
+        config: serde_json::Value,
+        key_material: &[u8],
+    ) -> Result<UpstreamAccountView, AppError> {
+        self.insert_upstream_account(
+            CreateUpstreamAccountInput {
+                tenant_external_id,
+                name,
+                driver: "http-json".into(),
+                config,
+                credential: None::<UpstreamCredential>,
+                oauth_session_id: None,
+                oauth_driver: None,
+                oauth_refresh_url: None,
+            },
+            None,
+            key_material,
+        )
+        .await
+    }
+
+    async fn insert_upstream_account(
+        &self,
+        mut input: CreateUpstreamAccountInput<impl Into<Option<UpstreamCredential>>>,
+        transport_group: Option<&crate::db::transport_proxy_management::OAuthGroupSnapshot>,
+        key_material: &[u8],
+    ) -> Result<UpstreamAccountView, AppError> {
+        let credential = input.credential.into();
         validate_upstream_account_name(&input.name)?;
         if input
             .config
@@ -74,7 +109,8 @@ impl Database {
         }
         let _ = validate_config(&input.config)?;
         if input.driver == crate::oauth::codex_device::PROVIDER_DRIVER
-            && let Some((proxy_url, proxy_scope)) = input.credential.proxy()
+            && let Some((proxy_url, proxy_scope)) =
+                credential.as_ref().and_then(UpstreamCredential::proxy)
         {
             if proxy_scope != crate::network::OutboundScope::Private {
                 return Err(AppError::BadRequest(
@@ -88,9 +124,17 @@ impl Database {
         let tenant_candidate = Uuid::now_v7();
         let mut config_json = serde_json::to_string(&input.config)
             .map_err(|_| AppError::internal("accounts_create_upstream_account_with_transport_1"))?;
-        let credential_ciphertext = seal_credential(&input.credential, key_material)?;
-        let auth_kind = input.credential.auth_kind();
-        let credential_expires_at = input.credential.expires_at();
+        let credential_ciphertext = credential
+            .as_ref()
+            .map(|c| seal_credential(c, key_material))
+            .transpose()?;
+        // Generation zero has no credential row. Credential-dependent readers
+        // cannot select it, even before the first successful rotation.
+        let (status, generation, auth_kind) = match &credential {
+            Some(c) => ("active", 1_i64, c.auth_kind()),
+            None => ("disabled", 0, "api_key"),
+        };
+        let credential_expires_at = credential.as_ref().and_then(UpstreamCredential::expires_at);
         let can_reauthorize = upstream_can_reauthorize(
             &input.driver,
             auth_kind,
@@ -99,10 +143,11 @@ impl Database {
         );
         let mut tx = self.begin_write_transaction().await?;
         if let Some(snapshot) = transport_group {
+            let current = credential.as_ref().ok_or(AppError::Forbidden)?;
             if snapshot.tenant_external_id != input.tenant_external_id
                 || input.oauth_driver.as_deref() != Some(crate::oauth::authorization_code::FLOW)
-                || !crate::oauth::authorization_code::supports_managed_transport(&input.credential)
-                || input.credential.proxy()
+                || !crate::oauth::authorization_code::supports_managed_transport(current)
+                || current.proxy()
                     != Some((
                         snapshot.proxy_url.as_str(),
                         crate::network::OutboundScope::Private,
@@ -162,7 +207,7 @@ impl Database {
             ));
         }
         sqlx::query(
-            "INSERT INTO upstream_accounts (id, tenant_id, name, driver, auth_kind, config_json, status, credential_generation, oauth_session_id, oauth_driver, oauth_refresh_url, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'active', 1, $7, $8, $9, $10, $11)",
+            "INSERT INTO upstream_accounts (id, tenant_id, name, driver, auth_kind, config_json, status, credential_generation, oauth_session_id, oauth_driver, oauth_refresh_url, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(account_id.to_string())
         .bind(&tenant_id)
@@ -170,6 +215,8 @@ impl Database {
         .bind(&input.driver)
         .bind(auth_kind)
         .bind(config_json)
+        .bind(status)
+        .bind(generation)
         .bind(input.oauth_session_id.map(|id| id.to_string()))
         .bind(&input.oauth_driver)
         .bind(&input.oauth_refresh_url)
@@ -177,7 +224,8 @@ impl Database {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
+        if let Some(credential_ciphertext) = credential_ciphertext {
+            sqlx::query(
             "INSERT INTO upstream_credentials (id, upstream_account_id, generation, credential_ciphertext, expires_at, created_at) VALUES ($1, $2, 1, $3, $4, $5)",
         )
         .bind(Uuid::now_v7().to_string())
@@ -187,6 +235,7 @@ impl Database {
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        }
         if let Some(snapshot) = transport_group {
             let stamp = self
                 .install_oauth_transport_group_tx(&mut tx, account_id, snapshot, key_material)
@@ -218,8 +267,8 @@ impl Database {
             auth_kind: auth_kind.to_owned(),
             connection_method: upstream_connection_method(&input.driver, auth_kind),
             notes: None,
-            credential_generation: 1,
-            status: "active".to_owned(),
+            credential_generation: generation,
+            status: status.to_owned(),
             config: input.config,
             credential_expires_at,
             has_proxy: false,
@@ -227,7 +276,9 @@ impl Database {
             proxy_remote_dns: false,
             proxy_label: None,
             proxy_fingerprint: None,
-            can_update_transport_proxy: input.credential.supports_transport_proxy(),
+            can_update_transport_proxy: credential
+                .as_ref()
+                .is_some_and(UpstreamCredential::supports_transport_proxy),
             import_source_identity_hash: None,
             import_source_document_sha256: None,
             can_refresh: auth_kind == "oauth"
@@ -239,7 +290,9 @@ impl Database {
             created_at: now,
             updated_at: now,
         };
-        view.attach_proxy_metadata(&input.credential, key_material)?;
+        if let Some(credential) = credential {
+            view.attach_proxy_metadata(&credential, key_material)?;
+        }
         Ok(view)
     }
     pub async fn upstream_account_with_credential(
@@ -727,6 +780,11 @@ impl Database {
             tx.commit().await?;
             return Ok(view);
         }
+        if status == "active" && view.credential_generation == 0 {
+            return Err(AppError::Conflict(
+                "set an API key before enabling this upstream".into(),
+            ));
+        }
         if view.updated_at != expected_updated_at {
             return Err(AppError::Conflict(
                 "reload the upstream provider before changing its status".into(),
@@ -1097,6 +1155,25 @@ impl Database {
         .ok_or(AppError::Forbidden)?;
         upstream_account_view(row)
     }
+    pub(crate) async fn upstream_rotation_target(
+        &self,
+        account_id: Uuid,
+    ) -> Result<(String, Option<serde_json::Value>), AppError> {
+        let row = sqlx::query(
+            "SELECT driver, CASE WHEN driver = 'http-json' AND auth_kind = 'api_key' AND status = 'disabled' AND credential_generation = 0 THEN config_json END AS pending_config FROM upstream_accounts WHERE id = $1",
+        )
+        .bind(account_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(AppError::NotFound)?;
+        let pending = row
+            .try_get::<Option<String>, _>("pending_config")?
+            .map(|config| serde_json::from_str(&config))
+            .transpose()
+            .map_err(|_| AppError::internal("invalid_pending_upstream_config"))?;
+        Ok((row.try_get("driver")?, pending))
+    }
+
     pub async fn upstream_driver(&self, account_id: Uuid) -> Result<String, AppError> {
         sqlx::query("SELECT driver FROM upstream_accounts WHERE id = $1")
             .bind(account_id.to_string())

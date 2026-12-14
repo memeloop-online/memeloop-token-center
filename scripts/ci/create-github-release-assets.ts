@@ -152,6 +152,9 @@ try {
   rmSync(staging, { recursive: true, force: true });
 }
 
+writeFileSync(join(output, 'release-identity.json'), JSON.stringify({
+  schema_version: 1, version, tag: `v${version}`, revision, images: releaseManifest,
+}, null, 2) + '\n', { flag: 'wx', mode: 0o644 });
 const assets = readdirSync(output).sort((left, right) => left.localeCompare(right, 'en'));
 const sums = assets.map((name) => {
   const digest = createHash('sha256').update(readFileSync(join(output, name))).digest('hex');
@@ -159,9 +162,15 @@ const sums = assets.map((name) => {
 });
 writeFileSync(join(output, 'SHA256SUMS'), `${sums.join('\n')}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o644 });
 writeFileSync(join(output, 'RELEASE.md'), [
-  `Automated immutable release for MemeLoop Token Center ${version}.`,
+  `## 下载与校验 / Downloads & verification · ${version}`,
   '',
-  `Source revision: \`${revision}\``,
+  `源码提交 / Source revision: \`${revision}\``,
+  '',
+  'Linux amd64 用户请下载完整的 `.tar.gz` 包，使用 `SHA256SUMS` 核对文件后运行 `bin/` 中的启动器。服务包包含网页资源、插件安装器、Cosign 和所需的 GCC/C++ 运行库。单独的 ELF 文件供打包和检查使用，需要自行配置依赖和运行路径。',
+  '',
+  '本软件采用 Apache License 2.0。完整包包含第三方声明与许可证，附件提供 SPDX 软件物料清单和 SLSA 构建来源证明。',
+  '',
+  'For Linux amd64, verify the complete `.tar.gz` archive against `SHA256SUMS`, then use the launcher under `bin/`.',
   '',
   'The raw Linux ELF executables are exact build outputs intended for packaging and inspection; they still require their normal dynamic libraries and runtime paths. The complete runtime archives include launchers that configure those paths, and were produced from the same sealed CI build input used to assemble the GHCR images. The service archive includes the web bundle, plugin installer, pinned Cosign companion, and required GCC/C++ runtime libraries; the plugin-installer archive includes Cosign and its runtime library.',
   '',

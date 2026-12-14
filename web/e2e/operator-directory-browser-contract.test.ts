@@ -6,6 +6,7 @@ import { chromium, type BrowserContext, type Page } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
 import { operatorFixturePlugin } from './support/navigation-fixture-server.js';
 import { localChromiumExecutable } from './support/browser-executable.js';
+import { operatorFixtureSession } from './support/operator-session-fixture.js';
 
 // Synthetic HTTP identities and modules exercise real React consumers. This is
 // intentionally separate from official installer / signed-package acceptance.
@@ -47,7 +48,7 @@ async function httpFixture(context: BrowserContext) {
     const path = new URL(route.request().url()).pathname;
     state.calls.push({ path, generation: state.generation, tenant: null, authorization: Boolean(route.request().headers().authorization) });
     if (path.endsWith('/logout')) { state.signedIn = false; return route.fulfill({ status: 204 }); }
-    return route.fulfill(state.signedIn ? { json: { session_epoch: epoch(state.generation) } } : { status: 401 });
+    return route.fulfill(state.signedIn ? { json: { ...operatorFixtureSession, session_epoch: epoch(state.generation) } } : { status: 401 });
   });
   await context.route('**/ui-assets/plugins/**', async route => {
     state.modules++;

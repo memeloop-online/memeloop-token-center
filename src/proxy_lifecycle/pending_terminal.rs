@@ -490,6 +490,7 @@ pub(crate) struct Journal {
 
 struct ClaimState {
     claim: crate::db::PendingProxySettlementClaim,
+    body_backup: bool,
     transport_not_delivered: bool,
     unknown: bool,
     running: bool,
@@ -941,6 +942,7 @@ impl Journal {
                 claim.request_id,
                 ClaimState {
                     claim,
+                    body_backup: crate::request_body_backup_allowed(),
                     transport_not_delivered: false,
                     unknown: false,
                     running: false,
@@ -1002,11 +1004,15 @@ impl Journal {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(&request_id)
-            .map(|entry| entry.claim.clone());
-        let Some(claim) = claim else {
+            .map(|entry| (entry.claim.clone(), entry.body_backup));
+        let Some((claim, body_backup)) = claim else {
             return;
         };
-        let response_object = format!("gap://{request_id}/response");
+        let response_object = if body_backup {
+            format!("gap://{request_id}/response")
+        } else {
+            crate::BODY_BACKUP_DISABLED.to_owned()
+        };
         let snapshot = Snapshot::capture(
             FinishProxyRequest {
                 terminal_cause: cause,

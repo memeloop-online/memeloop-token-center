@@ -215,6 +215,10 @@ spec:
               value: "false"
             {{- include "memeloop-token-center.proxyEnv" $ | nindent 12 }}
             {{- if or (eq $role "control") (eq $role "all") }}
+            {{- range $key, $seconds := $.Values.config.operatorOidcSeconds }}
+            - name: MTC_OPERATOR_OIDC_{{ $key | upper }}_SECONDS
+              value: {{ $seconds | int64 | quote }}
+            {{- end }}
             - name: MTC_RUNTIME_PROFILING_ENABLED
               value: {{ $.Values.config.runtimeProfiling.enabled | quote }}
             - name: MTC_SERVICE_TOKEN

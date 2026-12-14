@@ -34,7 +34,30 @@ const CODEX_MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PLUGIN_SERVICE_DATA_INTERVAL: Duration = Duration::from_secs(5);
 const OAUTH_REFRESH_AHEAD_MILLIS: i64 = 5 * 60 * 1_000;
 const CODEX_MODEL_CATALOG_RETRY_MILLIS: i64 = 60 * 60 * 1_000;
-const WRITE_BATCH_LIMIT: i64 = 32;
+
+fn projection_batch_limit(state: &AppState, dedicated: bool) -> i64 {
+    let default = if dedicated { 4 } else { 32 };
+    let fallback = state
+        .config
+        .projection_batch_limit
+        .map_or(default, |n| u64::from(n.get()));
+    state
+        .runtime_settings
+        .resolve("projection_batch_limit", fallback) as i64
+}
+
+fn conversation_projection_capacity(state: &AppState, dedicated: bool, running: usize) -> i64 {
+    let default = if dedicated { 2 } else { 32 };
+    let fallback = state
+        .config
+        .conversation_projection_concurrency
+        .map_or(default, |n| u64::from(n.get()));
+    let parallelism = state
+        .runtime_settings
+        .resolve("conversation_projection_concurrency", fallback) as i64;
+    // A smaller budget stops new claims without cancelling leases already in flight.
+    (parallelism - running as i64).max(0)
+}
 
 async fn compact_conversation_receipts(state: AppState, mut shutdown: watch::Receiver<bool>) {
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
@@ -141,7 +164,7 @@ async fn refresh_oauth_batch(
         "OAuth renewal phase"
     );
     // Reuse the auxiliary pool budget, bounded by this selection page.
-    let concurrency = (state.config.database_aux_pool_max_connections as usize).min(accounts.len());
+    let concurrency = (state.db.auxiliary_pool_max_connections() as usize).min(accounts.len());
     if concurrency == 0 {
         return Ok(());
     }
@@ -625,8 +648,12 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         "conversation_identity",
         WRITE_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
-            update_conversation_identity_page(state, &identity_update_cursor, WRITE_BATCH_LIMIT)
-                .await;
+            update_conversation_identity_page(
+                state,
+                &identity_update_cursor,
+                projection_batch_limit(state, false),
+            )
+            .await;
         }
     );
     // Recovery obligations have independent serial lanes: historical object IO
@@ -1212,10 +1239,6 @@ async fn supervise_roles_with_early_oauth_shutdown(
     assert!(!failed, "background worker role failed");
 }
 
-// Dedicated limits are deliberately fixed and separate from Worker defaults.
-const CONVERSATION_PROJECTOR_BATCH: i64 = 4;
-const CONVERSATION_PROJECTOR_PARALLELISM: i64 = 2;
-
 async fn update_conversation_identity_page(
     state: &AppState,
     cursor: &Mutex<(Option<String>, Option<String>)>,
@@ -1259,8 +1282,9 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
             // operations retain their existing individual I/O deadlines and lease
             // heartbeats; elapsed wall time alone never cancels progressing work.
             {
-                process_terminal_stats_write_batch_with_limit(&archive_state, Uuid::now_v7(), CONVERSATION_PROJECTOR_BATCH).await;
-                update_conversation_identity_page(&archive_state, &cursor, CONVERSATION_PROJECTOR_BATCH).await;
+                let limit = projection_batch_limit(&archive_state, true);
+                process_terminal_stats_write_batch_with_limit(&archive_state, Uuid::now_v7(), limit).await;
+                update_conversation_identity_page(&archive_state, &cursor, limit).await;
                 if let Err(error) = crate::session_response_worker::process_one(&archive_state).await {
                     tracing::warn!(%error, "conversation projector response reading remains pending");
                 }
@@ -1269,13 +1293,7 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
         "conversation_projector_identity"
     });
     roles.spawn(async move {
-        run_conversation_archive_with_limits(
-            &state,
-            role_shutdown,
-            CONVERSATION_PROJECTOR_PARALLELISM,
-            true,
-        )
-        .await;
+        run_conversation_archive_with_limits(&state, role_shutdown, true).await;
         "conversation_archive"
     });
     supervise_roles_with_early_oauth_shutdown(
@@ -1295,7 +1313,12 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
 }
 
 async fn process_terminal_stats_write_batch(state: &AppState, lease_owner: Uuid) {
-    process_terminal_stats_write_batch_with_limit(state, lease_owner, WRITE_BATCH_LIMIT).await;
+    process_terminal_stats_write_batch_with_limit(
+        state,
+        lease_owner,
+        projection_batch_limit(state, false),
+    )
+    .await;
 }
 
 async fn process_terminal_stats_write_batch_with_limit(
@@ -1357,7 +1380,7 @@ async fn process_terminal_stats_write_batch_with_limit(
 async fn process_metered_usage_write_batch(state: &AppState, lease_owner: Uuid) {
     let tasks = match state
         .db
-        .claim_metered_usage_write_tasks(lease_owner, WRITE_BATCH_LIMIT)
+        .claim_metered_usage_write_tasks(lease_owner, projection_batch_limit(state, false))
         .await
     {
         Ok(tasks) => tasks,
@@ -1398,7 +1421,7 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
     tracing::debug!(stage = "reopen_start", "conversation recovery stage");
     if let Err(error) = state
         .db
-        .reopen_session_body_rebuilds(WRITE_BATCH_LIMIT / 4)
+        .reopen_session_body_rebuilds((projection_batch_limit(state, false) / 4).max(1))
         .await
     {
         state
@@ -1414,14 +1437,13 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
 }
 
 async fn run_conversation_archive(state: &AppState, shutdown: watch::Receiver<bool>) {
-    run_conversation_archive_with_limits(state, shutdown, WRITE_BATCH_LIMIT, false).await;
+    run_conversation_archive_with_limits(state, shutdown, false).await;
 }
 
 async fn run_conversation_archive_with_limits(
     state: &AppState,
     mut shutdown: watch::Receiver<bool>,
-    parallelism: i64,
-    refill_on_tick_only: bool,
+    dedicated: bool,
 ) {
     let mut running = JoinSet::new();
     let mut claim_turn = 0usize;
@@ -1439,11 +1461,11 @@ async fn run_conversation_archive_with_limits(
                 if let Err(error) = result { tracing::error!(%error, "conversation archive task stopped"); }
                 // Dedicated consumers refill only on a clock tick. Broad Worker
                 // keeps its existing completion-driven throughput.
-                if refill_on_tick_only { continue; }
+                if dedicated { continue; }
             }
             _ = ticks.tick() => {}
         }
-        let available = parallelism - running.len() as i64;
+        let available = conversation_projection_capacity(state, dedicated, running.len());
         if available == 0 {
             continue;
         }
@@ -2053,6 +2075,51 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn projection_limits_use_role_defaults_and_honor_small_and_large_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::for_test(format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("limits.db").display()
+        ));
+        let state = AppState::initialize_for_maintenance(config.clone())
+            .await
+            .unwrap();
+        assert_eq!(projection_batch_limit(&state, false), 32);
+        assert_eq!(projection_batch_limit(&state, true), 4);
+        assert_eq!(conversation_projection_capacity(&state, false, 1), 31);
+        assert_eq!(conversation_projection_capacity(&state, true, 1), 1);
+        drop(state);
+        config.projection_batch_limit = std::num::NonZeroU32::new(47);
+        config.conversation_projection_concurrency = std::num::NonZeroU32::new(3);
+        let state = AppState::initialize_for_maintenance(config).await.unwrap();
+        for dedicated in [false, true] {
+            assert_eq!(projection_batch_limit(&state, dedicated), 47);
+            assert_eq!(conversation_projection_capacity(&state, dedicated, 1), 2);
+            assert_eq!(conversation_projection_capacity(&state, dedicated, 4), 0);
+        }
+        state
+            .runtime_settings
+            .publish(crate::runtime_settings::Document {
+                revision: 1,
+                settings: [
+                    ("projection_batch_limit".to_owned(), 1),
+                    ("conversation_projection_concurrency".to_owned(), 43),
+                ]
+                .into(),
+            });
+        assert_eq!(projection_batch_limit(&state, false), 1);
+        assert_eq!(conversation_projection_capacity(&state, true, 4), 39);
+        state
+            .runtime_settings
+            .publish(crate::runtime_settings::Document {
+                revision: 2,
+                settings: Default::default(),
+            });
+        assert_eq!(projection_batch_limit(&state, true), 47);
+        assert_eq!(conversation_projection_capacity(&state, true, 4), 0);
+    }
 
     #[test]
     fn reviewed_archive_requires_an_explicit_response_gap() {
@@ -2804,7 +2871,10 @@ mod tests {
         assert!(
             state
                 .db
-                .claim_metered_usage_write_tasks(Uuid::now_v7(), WRITE_BATCH_LIMIT)
+                .claim_metered_usage_write_tasks(
+                    Uuid::now_v7(),
+                    projection_batch_limit(&state, false)
+                )
                 .await
                 .unwrap()
                 .is_empty()

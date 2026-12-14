@@ -29,34 +29,54 @@ impl Database {
         settings
             .validate()
             .map_err(|message| AppError::BadRequest(message.into()))?;
+        let document = self
+            .replace_system_settings(
+                HTTP_SETTINGS_KEY,
+                "http-settings-audit",
+                actor,
+                |previous| {
+                    if decode(previous)?.revision != expected_revision {
+                        return Err(conflict());
+                    }
+                    Ok(HttpSettingsDocument {
+                        revision: expected_revision
+                            .checked_add(1)
+                            .filter(|value| *value <= MAX_SAFE_INTEGER)
+                            .ok_or_else(conflict)?,
+                        settings,
+                    })
+                },
+            )
+            .await?;
+        self.http_clients.publish(document.clone());
+        Ok(document)
+    }
+
+    pub(crate) async fn replace_system_settings<T: serde::Serialize>(
+        &self,
+        key: &'static str,
+        audit_namespace: &'static str,
+        actor: Option<Uuid>,
+        update: impl FnOnce(Option<&[u8]>) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
         let mut transaction = self.begin_write_transaction().await?;
         let row = sqlx::query("SELECT value FROM plugin_kv WHERE plugin_id = $1 AND key = $2")
             .bind(HTTP_SETTINGS_NAMESPACE)
-            .bind(HTTP_SETTINGS_KEY)
+            .bind(key)
             .fetch_optional(&mut *transaction)
             .await?;
         let previous: Option<Vec<u8>> = row.map(|row| row.try_get("value")).transpose()?;
-        let current = decode(previous.as_deref())?;
-        if current.revision != expected_revision {
-            return Err(conflict());
-        }
-        let document = HttpSettingsDocument {
-            revision: expected_revision
-                .checked_add(1)
-                .filter(|value| *value <= MAX_SAFE_INTEGER)
-                .ok_or_else(conflict)?,
-            settings,
-        };
+        let document = update(previous.as_deref())?;
         let bytes = serde_json::to_vec(&document)
-            .map_err(|_| AppError::internal("http_settings_encode"))?;
+            .map_err(|_| AppError::internal("system_settings_encode"))?;
         let now = unix_millis();
         let changed = if let Some(previous) = previous {
             sqlx::query("UPDATE plugin_kv SET value=$1, updated_at=$2 WHERE plugin_id=$3 AND key=$4 AND value=$5")
-                .bind(&bytes).bind(now).bind(HTTP_SETTINGS_NAMESPACE).bind(HTTP_SETTINGS_KEY).bind(previous)
+                .bind(&bytes).bind(now).bind(HTTP_SETTINGS_NAMESPACE).bind(key).bind(previous)
                 .execute(&mut *transaction).await?.rows_affected()
         } else {
             sqlx::query("INSERT INTO plugin_kv (plugin_id,key,value,updated_at) VALUES ($1,$2,$3,$4) ON CONFLICT(plugin_id,key) DO NOTHING")
-                .bind(HTTP_SETTINGS_NAMESPACE).bind(HTTP_SETTINGS_KEY).bind(&bytes).bind(now)
+                .bind(HTTP_SETTINGS_NAMESPACE).bind(key).bind(&bytes).bind(now)
                 .execute(&mut *transaction).await?.rows_affected()
         };
         if changed != 1 {
@@ -65,12 +85,15 @@ impl Database {
         let audit = serde_json::to_vec(&serde_json::json!({
             "actor_service_id": actor, "document": document, "created_at": now,
         }))
-        .map_err(|_| AppError::internal("http_settings_audit"))?;
-        sqlx::query("INSERT INTO plugin_kv (plugin_id,key,value,updated_at) VALUES ('http-settings-audit',$1,$2,$3)")
-            .bind(Uuid::now_v7().to_string()).bind(audit).bind(now)
-            .execute(&mut *transaction).await?;
+        .map_err(|_| AppError::internal("system_settings_audit"))?;
+        sqlx::query("INSERT INTO plugin_kv (plugin_id,key,value,updated_at) VALUES ($1,$2,$3,$4)")
+            .bind(audit_namespace)
+            .bind(Uuid::now_v7().to_string())
+            .bind(audit)
+            .bind(now)
+            .execute(&mut *transaction)
+            .await?;
         transaction.commit().await?;
-        self.http_clients.publish(document.clone());
         Ok(document)
     }
 
@@ -108,7 +131,7 @@ impl Database {
 }
 
 fn conflict() -> AppError {
-    AppError::Conflict("HTTP settings changed; reload before saving".into())
+    AppError::Conflict("System settings changed; reload before saving".into())
 }
 
 fn decode(bytes: Option<&[u8]>) -> Result<HttpSettingsDocument, AppError> {

@@ -56,8 +56,9 @@ function SessionDetails({ session, headingId, locale }: {
   </section>;
 }
 
-export function IdentityPage({ tab, onNavigate, session, children }: {
+export function IdentityPage({ tab, onNavigate, session, children, allowedRoutes }: {
   tab: IdentityTab;
+  allowedRoutes?: ReadonlySet<string>;
   onNavigate: (tab: IdentityTab) => void;
   session?: CurrentSessionDetails;
   children: ReactNode;
@@ -96,16 +97,17 @@ export function IdentityPage({ tab, onNavigate, session, children }: {
     window.addEventListener('beforeunload', beforeUnload);
     return () => window.removeEventListener('beforeunload', beforeUnload);
   }, []);
+  if (allowedRoutes && !allowedRoutes.has(tab)) return null;
   return <section ref={workspace} className="identity-workspace" aria-label={copy.title} onFocusCapture={trackDraft} onPointerDownCapture={trackDraft} onKeyDownCapture={trackDraft}>
     {confirmationDialog}
     <header className="panel-title"><div><h2>{copy.title}</h2><p className="muted">{copy.description}</p></div></header>
     {session && <SessionDetails session={session} headingId={`${prefix}-session`} locale={locale} />}
     <TabList selectedValue={tab} aria-label={copy.title} onTabSelect={(_, data) => {
       const next = data.value;
-      if (next !== tab && (next === 'tenants' || next === 'service-credentials')) void navigate(() => onNavigate(next));
+      if (next !== tab && (next === 'tenants' || next === 'service-credentials') && (!allowedRoutes || allowedRoutes.has(next))) void navigate(() => onNavigate(next));
     }}>
-      <Tab id={`${prefix}-tenants`} value="tenants" aria-controls={`${prefix}-tenants-panel`}>{copy.tenants}</Tab>
-      <Tab id={`${prefix}-service-credentials`} value="service-credentials" aria-controls={`${prefix}-service-credentials-panel`}>{copy.services}</Tab>
+      {(!allowedRoutes || allowedRoutes.has('tenants')) && <Tab id={`${prefix}-tenants`} value="tenants" aria-controls={`${prefix}-tenants-panel`}>{copy.tenants}</Tab>}
+      {(!allowedRoutes || allowedRoutes.has('service-credentials')) && <Tab id={`${prefix}-service-credentials`} value="service-credentials" aria-controls={`${prefix}-service-credentials-panel`}>{copy.services}</Tab>}
     </TabList>
     <div key={tab} id={`${prefix}-${tab}-panel`} role="tabpanel" aria-labelledby={`${prefix}-${tab}`} tabIndex={0}>{children}</div>
   </section>;

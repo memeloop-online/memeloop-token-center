@@ -273,6 +273,9 @@ pub(crate) fn record_capture_failure_target(
     identity: crate::db::ArchiveSpoolIdentity,
     target: crate::response_archive_spool::CaptureTarget,
 ) {
+    if !state.body_backup_enabled() {
+        return;
+    }
     let background = state.clone();
     state.persistence.archives.fetch_add(1, Ordering::Release);
     tokio::spawn(async move {
@@ -311,6 +314,9 @@ pub(crate) fn capture(
     body: Bytes,
     memory: Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
 ) {
+    if !state.body_backup_enabled() {
+        return;
+    }
     let background = state.clone();
     state.persistence.accepted.fetch_add(1, Ordering::Relaxed);
     let activity = state.persistence.register_archive();

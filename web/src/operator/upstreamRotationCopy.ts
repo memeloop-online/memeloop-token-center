@@ -1,6 +1,8 @@
 import type { Locale } from '../i18n';
 
 const zh = {
+  firstKey: '保存 API 密钥后，账号仍为停用状态。准备好后，请在账号详情中启用。',
+  firstSaved: 'API 密钥已保存。账号仍处于停用状态，可在“危险操作”中启用。',
   oldCredential: '旧密钥或令牌仍在提供商处有效。如已泄露，请到提供商处撤销。',
   denied: '当前没有此账号的管理权限。请切换到账号所属租户，并使用具有提供商管理权限的服务凭据。',
   fields: '新凭据',
@@ -20,6 +22,8 @@ const zh = {
 };
 
 const en: typeof zh = {
+  firstKey: 'Saving the API key leaves this account disabled. Enable it from the account details when ready.',
+  firstSaved: 'API key saved. The account is still disabled. Enable it under Danger zone when ready.',
   oldCredential: 'The old key or token stays valid at the provider. If it was exposed, revoke it there.',
   denied: 'You cannot manage this account in the current scope. Select its tenant and use a service credential with provider management permission.',
   fields: 'New credential',

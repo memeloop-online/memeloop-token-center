@@ -569,6 +569,9 @@ impl UpstreamResponse {
         identity: crate::db::ArchiveSpoolIdentity,
         scope: Option<crate::archive::TrustedArchiveWriteScope>,
     ) -> Self {
+        if !state.body_backup_enabled() {
+            return self;
+        }
         Self::DeferredOriginal(Box::new(DeferredOriginalCapture {
             response: Some(self),
             intent: Some(OriginalCaptureIntent {
@@ -618,6 +621,9 @@ impl UpstreamResponse {
         target: crate::response_archive_spool::CaptureTarget,
         scope: Option<crate::archive::TrustedArchiveWriteScope>,
     ) -> Self {
+        if !state.body_backup_enabled() {
+            return self;
+        }
         let parts = self.into_parts();
         // Register before returning headers. The waiting capture must remain
         // owned during shutdown even before it needs an upload envelope.

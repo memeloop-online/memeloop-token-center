@@ -24,6 +24,8 @@ function withEffective(revision: number, settings: HttpSettings): RequestConfigS
 }
 
 const control = {
+  runtimeRevision: 8,
+  runtimeSettings: { operator_oidc_session_seconds: 7201, future_policy: 123 } as Record<string, number>,
   failLoad: false, unavailable: false, forbidden: false, delaySave: false, failSave: false, conflict: false, reads: 0, writes: 0,
   lastBody: null as { expected_revision: number; settings: HttpSettings } | null,
   releaseSave: () => {},
@@ -40,6 +42,27 @@ Object.assign(window, { requestConfigFixture: control });
 
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url, location.origin);
+  if (url.pathname === '/internal/v1/system-settings/runtime') {
+    if (url.search) throw new Error('Runtime policies must be global');
+    if (control.forbidden) return Response.json({}, { status: 403 });
+    if (init?.method === 'PUT') {
+      const body = JSON.parse(String(init.body)) as { expected_revision: number; settings: Record<string, number> };
+      if (control.conflict || body.expected_revision !== control.runtimeRevision) return Response.json({}, { status: 409 });
+      if (body.settings.future_policy !== 123) throw new Error('Unrecognized policies must survive edits');
+      control.runtimeSettings = body.settings;
+      control.runtimeRevision++;
+    }
+    const settings = control.runtimeSettings;
+    const policy = (key: string, value: number, source: string, min = 1) => ({
+      value: settings[key] ?? value, inherited_value: value, source: key in settings ? 'operator' : source, min, max: 4294967295,
+    });
+    return Response.json({ revision: control.runtimeRevision, settings, effective: {
+      raw_body_backup_enabled: { ...policy('raw_body_backup_enabled', 0, 'helm', 0), max: 1 },
+      operator_oidc_session_seconds: policy('operator_oidc_session_seconds', 3601, 'helm'),
+      group_routing_preparation_timeout_millis: policy('group_routing_preparation_timeout_millis', 250, 'application_default', 0),
+      projection_batch_limit: { ...policy('projection_batch_limit', 32, 'application_default'), projector_value: settings.projection_batch_limit ?? 4 },
+    } });
+  }
   if (url.pathname === '/internal/v1/system-settings/http') {
     if (url.search) throw new Error('Global settings must not include a tenant query');
     if (control.forbidden) return Response.json({ error: { message: 'Forbidden' } }, { status: 403 });

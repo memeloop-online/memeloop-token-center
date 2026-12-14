@@ -234,10 +234,40 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
         .fetch_one(&pool).await.unwrap();
     let ledgers_before: i64 = financial_before.get("ledgers");
     let reservations_before: i64 = financial_before.get("reservations");
-    for (delay, completes) in [
-        (Duration::from_millis(50), true),
-        (Duration::from_secs(1), false),
+    let default_timeout = fixture
+        .state
+        .config
+        .group_routing_preparation_timeout_millis;
+    assert_eq!(default_timeout, 250);
+    for (timeout_ms, request_ms, delay_ms, completes) in [
+        (default_timeout, 5000_u64, 50, true),
+        (default_timeout, 5000, 1000, false),
+        (1500, 5000, 350, true),
+        (75, 5000, 1000, false),
+        (1500, 100, 1000, false),
+        (0, 5000, 1000, false),
     ] {
+        let mut state = fixture.state.clone();
+        std::sync::Arc::make_mut(&mut state.config).group_routing_preparation_timeout_millis =
+            timeout_ms;
+        if timeout_ms == 1500 || timeout_ms == 0 {
+            std::sync::Arc::make_mut(&mut state.config).group_routing_preparation_timeout_millis =
+                default_timeout;
+            state.runtime_settings =
+                std::sync::Arc::new(crate::runtime_settings::RuntimeSettings::default());
+            state
+                .runtime_settings
+                .publish(crate::runtime_settings::Document {
+                    revision: 1,
+                    settings: [(
+                        "group_routing_preparation_timeout_millis".into(),
+                        u64::from(timeout_ms),
+                    )]
+                    .into(),
+                });
+        }
+        let delay = Duration::from_millis(delay_ms);
+        let budget = Duration::from_millis(request_ms.min(u64::from(timeout_ms)));
         let request = Uuid::now_v7();
         let mut current = candidates.clone();
         current.sort_by_key(|candidate| candidate.account_id != fixture.accounts[0]);
@@ -247,11 +277,11 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
             .scope(
                 delay,
                 crate::group_routing::prepare(
-                    &mut fixture.state,
+                    &mut state,
                     group.tenant_id,
                     session,
                     request,
-                    started + Duration::from_secs(5),
+                    started + Duration::from_millis(request_ms),
                     &mut current,
                     None,
                 ),
@@ -266,11 +296,8 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
             );
             assert_eq!(current[0].account_id, fixture.accounts[1]);
         } else {
-            assert!(elapsed >= Duration::from_millis(250));
-            assert!(
-                elapsed < delay,
-                "the caller's five seconds cannot replenish the hook budget"
-            );
+            assert!(elapsed >= budget);
+            assert!(elapsed < delay, "preparation must respect both deadlines");
             assert_eq!(current, native_order);
         }
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_allocation_reservations WHERE tenant_id=$1 AND request_id=$2")

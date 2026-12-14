@@ -178,7 +178,7 @@ impl CapturedJson {
 
 struct Active {
     snapshot: Snapshot,
-    _scratch: ArchiveOutputMemory,
+    scratch: Option<ArchiveOutputMemory>,
     credit: Arc<ProxyMemoryReservation>,
 }
 
@@ -213,23 +213,19 @@ impl CaptureJson {
         )
     }
 
-    fn start_active(budget: &ProxyMemoryBudget) -> Option<Active> {
-        let credit = budget.speculative_reservation();
-        let scratch = credit.try_reserve_source_json(0, 0)?;
-        Some(Active {
+    fn start_active(budget: &ProxyMemoryBudget) -> Active {
+        Active {
             snapshot: Snapshot::default(),
-            _scratch: scratch,
-            credit,
-        })
+            scratch: None,
+            credit: budget.speculative_reservation(),
+        }
     }
 
     #[cfg(test)]
-    fn try_start(
-        budget: &ProxyMemoryBudget,
-    ) -> Option<(Box<Self>, oneshot::Receiver<CapturedJson>)> {
-        let active = Self::start_active(budget)?;
+    fn start_for_test(budget: &ProxyMemoryBudget) -> (Box<Self>, oneshot::Receiver<CapturedJson>) {
+        let active = Self::start_active(budget);
         let (result, output) = oneshot::channel();
-        Some((
+        (
             Box::new(Self {
                 active: Some(Arc::new(super::memory::pressure::RevocableSlot::new(
                     active,
@@ -243,7 +239,7 @@ impl CaptureJson {
                 hash: blake3::Hasher::new(),
             }),
             output,
-        ))
+        )
     }
 
     /// The source allocation is already charged. The snapshot is an explicit
@@ -251,8 +247,9 @@ impl CaptureJson {
     pub(super) async fn observe(&mut self, segment: super::carrier::LeasedCaptureSegment) {
         let bytes = segment.into_bytes();
         if let Some(budget) = self.pending_budget.take() {
-            self.active = Self::start_active(&budget)
-                .map(|active| Arc::new(super::memory::pressure::RevocableSlot::new(active)));
+            self.active = Some(Arc::new(super::memory::pressure::RevocableSlot::new(
+                Self::start_active(&budget),
+            )));
             if let Some(slot) = &self.active {
                 let erased: Arc<dyn super::memory::pressure::Revocable> = slot.clone();
                 self.registration = budget.register_snapshot(&erased);
@@ -285,6 +282,9 @@ impl CaptureJson {
         let accepted = (|| {
             let mut state = slot.lock()?;
             let active = state.as_mut()?;
+            if length > PAGE_BYTES && active.scratch.is_none() {
+                active.scratch = Some(active.credit.try_reserve_archive_output(PAGE_BYTES)?);
+            }
             Some(
                 active.credit.try_extend_capture_json(length, nodes)
                     && active.snapshot.append(&bytes, &active.credit),
@@ -341,17 +341,23 @@ impl CaptureJson {
             let active = active_slot.take()?;
             let Active {
                 snapshot,
-                _scratch,
+                scratch: _scratch,
                 credit,
             } = active;
             before_parse();
             if !snapshot.matches(length, nodes, actual_digest.as_bytes()) {
                 return None;
             }
-            let value = super::unique_json::parse_unique_json_reader(io::BufReader::with_capacity(
-                PAGE_BYTES,
-                snapshot.into_reader(),
-            ));
+            let value = if let [page] = snapshot.pages.as_slice() {
+                // The capture already owns contiguous bytes. Parse them in place
+                // instead of allocating a second full page for the reader.
+                super::unique_json::parse_unique_json_slice(&page.bytes)
+            } else {
+                super::unique_json::parse_unique_json_reader(io::BufReader::with_capacity(
+                    PAGE_BYTES,
+                    snapshot.into_reader(),
+                ))
+            };
             Some((
                 ParsedJson {
                     value,
@@ -408,7 +414,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_scratch_credit_disables_optional_parser_after_the_source_is_charged() {
+    async fn exhausted_source_budget_disables_optional_parser_after_ingress() {
         let budget = Arc::new(ProxyMemoryBudget::new(64 * 1024));
         let (mut parser, result) = CaptureJson::for_request(budget.clone());
         assert_eq!(
@@ -481,14 +487,33 @@ mod tests {
 
     #[tokio::test]
     async fn actual_shape_credit_moves_once_and_rejects_a_released_request() {
-        for rejected in [false, true] {
+        for (bytes, rejected) in [
+            (PAGE_BYTES, false),
+            (PAGE_BYTES + 1, false),
+            (PAGE_BYTES, true),
+        ] {
             let budget = ProxyMemoryBudget::new(1024 * 1024);
-            let value = serde_json::json!({"input":"多字节".repeat(4096)});
+            let overhead = br#"{"input":""}"#.len();
+            let value = serde_json::json!({"input":"x".repeat(bytes - overhead)});
             let wire = leased(&budget, Bytes::from(serde_json::to_vec(&value).unwrap()));
-            let (mut parser, result) = CaptureJson::try_start(&budget).unwrap();
+            assert_eq!(wire.len(), bytes);
+            let (mut parser, result) = CaptureJson::start_for_test(&budget);
             parser
                 .observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
                 .await;
+            assert_eq!(
+                parser
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .scratch
+                    .is_some(),
+                bytes > PAGE_BYTES
+            );
             parser
                 .finish(wire.len() as u64, blake3::hash(&wire).to_hex().as_str())
                 .await;
@@ -524,8 +549,8 @@ mod tests {
             &budget,
             Bytes::from(format!("{{\"input\":\"{}", "x".repeat(32 * 1024))),
         );
-        let (mut a, ra) = CaptureJson::try_start(&budget).unwrap();
-        let (mut b, rb) = CaptureJson::try_start(&budget).unwrap();
+        let (mut a, ra) = CaptureJson::start_for_test(&budget);
+        let (mut b, rb) = CaptureJson::start_for_test(&budget);
         a.observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
             .await;
         b.observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
@@ -553,7 +578,7 @@ mod tests {
     async fn cancelling_eof_cpu_task_keeps_snapshot_and_json_credit_until_it_exits() {
         let budget = Arc::new(ProxyMemoryBudget::new(1024 * 1024));
         let wire = leased(&budget, Bytes::from_static(br#"{"input":"original"}"#));
-        let (mut parser, result) = CaptureJson::try_start(&budget).unwrap();
+        let (mut parser, result) = CaptureJson::start_for_test(&budget);
         parser
             .observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
             .await;
@@ -575,8 +600,8 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         drop(result);
         assert!(
-            budget.snapshot().0 >= 2 * 64 * 1024,
-            "CPU worker still owns snapshot, scratch and JSON credit"
+            budget.snapshot().0 > 0,
+            "CPU worker still owns the snapshot and JSON credit"
         );
         release.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -593,7 +618,7 @@ mod tests {
         let budget = ProxyMemoryBudget::new(4 * 1024 * 1024);
         let value = serde_json::json!({"input":"\n\\\"多字节".repeat(4096)});
         let wire = leased(&budget, Bytes::from(serde_json::to_vec(&value).unwrap()));
-        let (mut parser, result) = CaptureJson::try_start(&budget).unwrap();
+        let (mut parser, result) = CaptureJson::start_for_test(&budget);
         let mut peak = budget.snapshot().0;
         for index in 0..wire.len() {
             parser
@@ -616,8 +641,10 @@ mod tests {
                 .map(|page| page.bytes.capacity())
                 .sum::<usize>()
                 + active.snapshot.pages.capacity() * std::mem::size_of::<Page>();
-            let minimum =
-                active.credit.request_json_reserved_bytes() + snapshot_capacity + PAGE_BYTES;
+            assert_eq!(active.scratch.is_some(), wire.len() > PAGE_BYTES);
+            let minimum = active.credit.request_json_reserved_bytes()
+                + snapshot_capacity
+                + usize::from(active.scratch.is_some()) * PAGE_BYTES;
             assert!(budget.snapshot().0 >= minimum);
             assert!(peak <= budget.snapshot().1);
         }
@@ -643,7 +670,7 @@ mod tests {
         for bytes in [br#"{"a":1,"a":2}"#.as_slice(), br#"{"a":1}{}"#, b"{", b"[]"] {
             let budget = ProxyMemoryBudget::new(1024 * 1024);
             let wire = leased(&budget, Bytes::copy_from_slice(bytes));
-            let (mut parser, result) = CaptureJson::try_start(&budget).unwrap();
+            let (mut parser, result) = CaptureJson::start_for_test(&budget);
             parser
                 .observe(LeasedCaptureSegment::from_leased_test_bytes(wire.clone()))
                 .await;

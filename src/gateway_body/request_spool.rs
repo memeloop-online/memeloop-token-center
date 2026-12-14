@@ -289,6 +289,55 @@ impl BodyResidency {
 #[cfg(test)]
 mod ownership_tests;
 
+#[tokio::test]
+async fn disabled_body_backup_preserves_replay_and_cleans_temporary_spills() {
+    let archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
+    let admission = RequestSpoolAdmission::new(std::env::temp_dir()).with_archive(archive.clone());
+    let memory = super::memory::ProxyMemoryBudget::new(8 * 1024 * 1024).reservation();
+    let body = Bytes::from(vec![b'a'; 128 * 1024]);
+    let id = uuid::Uuid::now_v7().to_string();
+    let spool = crate::REQUEST_BODY_BACKUP
+        .scope(
+            false,
+            admission.capture_with_memory(
+                Body::from(body.clone()),
+                body.len(),
+                Some(body.len()),
+                Some(&memory),
+                0,
+                Some(&id),
+            ),
+        )
+        .await
+        .unwrap();
+    admission.drain_uploads().await;
+    assert!(
+        !archive
+            .source_object_exists(spool.object_locator().unwrap())
+            .await
+            .unwrap()
+    );
+    let carrier = spool.carrier().unwrap();
+    carrier.seal_to_objects().await.unwrap();
+    let objects = carrier.object_segments_for_test();
+    assert!(!objects.is_empty());
+    assert_eq!(spool.read_all().await.unwrap(), body);
+    drop(spool);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for object in objects {
+            while archive
+                .source_object_exists(&object.object_locator)
+                .await
+                .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+        }
+    })
+    .await
+    .expect("last replay owner releases temporary objects");
+}
+
 #[derive(Clone)]
 pub(crate) struct RequestSpoolAdmission {
     usage: Arc<RequestSpoolUsage>,
@@ -379,6 +428,9 @@ impl RequestSpoolAdmission {
         request_metadata_bytes: usize,
         body_key: Option<&str>,
     ) -> Result<RequestSpool, RequestSpoolCaptureError> {
+        // Backup publication is optional. The carrier must still be able to
+        // release its own paid allocations into typed, disposable scratch for
+        // parsing and replay; that is not an original-body publication.
         let durable = self.usage.durable.clone();
         let object_key = {
             request_body_object_key(body_key.unwrap_or(""))
@@ -514,6 +566,7 @@ impl RequestSpoolAdmission {
             (Some(Bytes::from(bytes)), None)
         };
         let digest = *hasher.finalize().as_bytes();
+        let durable = durable.filter(|_| crate::request_body_backup_allowed());
         let publish = durable.is_some() && object_key.is_some();
         Ok(self
             .finished_spool(CapturedBody {

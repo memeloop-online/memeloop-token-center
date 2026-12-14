@@ -358,7 +358,7 @@ impl Drop for AdmissionConnection {
     }
 }
 
-enum AdmissionOwner {
+pub(crate) enum AdmissionOwner {
     Unowned,
     Initialize(Option<AdmissionConnection>),
 }
@@ -987,6 +987,10 @@ impl Database {
                 "database pool acquisition timed out"
             );
         }
+    }
+
+    pub(crate) fn auxiliary_pool_max_connections(&self) -> u32 {
+        self.auxiliary_pool_max_connections
     }
 
     pub(crate) fn with_auxiliary_pool_max_connections(mut self, maximum: u32) -> Self {

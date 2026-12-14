@@ -13,6 +13,10 @@ struct Fixture {
 
 impl Fixture {
     async fn postgres() -> Option<Self> {
+        Self::postgres_with_policy(KeyPolicy::default()).await
+    }
+
+    async fn postgres_with_policy(policy: KeyPolicy) -> Option<Self> {
         let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
             assert!(
                 std::env::var_os("CI").is_none(),
@@ -55,7 +59,7 @@ impl Fixture {
                     principal_external_id: "owner".into(),
                     alias: "owner".into(),
                     currency: "USD".into(),
-                    policy: KeyPolicy::default(),
+                    policy,
                     initial_balance: Decimal::ONE,
                     idempotency_key: None,
                 },
@@ -573,11 +577,13 @@ async fn postgres_reaper_rechecks_renewal_under_lock_and_races_late_finish_once(
 
 #[tokio::test]
 async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_effects() {
-    let fixture = Fixture::postgres()
-        .await
-        .expect("PostgreSQL contract requires MTC_TEST_POSTGRES_URL");
+    let fixture = Fixture::postgres_with_policy(KeyPolicy {
+        enforcement_mode: EnforcementMode::MeteredUnlimited,
+        ..KeyPolicy::default()
+    })
+    .await
+    .expect("PostgreSQL contract requires MTC_TEST_POSTGRES_URL");
     let (owner, _reservation) = fixture.request().await;
-    fixture.database.history_start().await.unwrap();
     for statement in [
         "CREATE TABLE terminal_owner_unrelated_old PARTITION OF request_records FOR VALUES FROM (-2000) TO (-1000)",
         "CREATE TABLE terminal_owner_unrelated_new PARTITION OF request_records FOR VALUES FROM (-1000) TO (0)",
@@ -590,6 +596,81 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
             .await
             .unwrap();
     }
+    // Run the actual deferred terminal UPDATE, settlement lookup and outbox
+    // insert together. Roll back before checking the history-enabled race.
+    let mut write = fixture.database.begin_write_transaction().await.unwrap();
+    sqlx::query("SET LOCAL plan_cache_mode=force_generic_plan")
+        .execute(&mut *write)
+        .await
+        .unwrap();
+    let (matched, created_at) = fixture
+        .database
+        .lock_request_terminal_owner(
+            &mut write,
+            owner.request_id,
+            owner.tenant_id,
+            owner.key_id,
+            owner.reservation_id,
+            (None, super::TerminalLockScope::Pending),
+        )
+        .await
+        .unwrap();
+    assert_eq!(matched, 1);
+    super::super::terminal_stats_write::enqueue_unknown_terminal_stats_write_in_transaction(
+        &mut write,
+        &owner.request_id.to_string(),
+        created_at,
+    )
+    .await
+    .unwrap();
+    let terminal = FinishRequest {
+        first_output_ms: None,
+        generation_duration_ms: None,
+        request_id: owner.request_id,
+        status_code: 200,
+        duration_ms: 1,
+        input_tokens: 1,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 1,
+        service_tier: None,
+        cost_micros: 0,
+        error_code: None,
+        response_object: "gap://owner/response".into(),
+    };
+    assert!(
+        super::super::lifecycle::record_request_finished_with_projection_in_transaction(
+            &mut write,
+            &terminal,
+            unix_millis(),
+            None,
+        )
+        .await
+        .unwrap()
+    );
+    let projection: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM terminal_projection_outbox WHERE request_id=$1 AND status_code=200",
+    )
+    .bind(owner.request_id.to_string())
+    .fetch_one(&mut *write)
+    .await
+    .unwrap();
+    assert_eq!(projection, 1);
+    let write_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *write)
+        .await
+        .unwrap();
+    let leaf_families = |pid: i32| {
+        sqlx::query_scalar::<_, i64>("WITH leaves AS (SELECT relid FROM pg_partition_tree($2::regclass) WHERE isleaf), families AS (SELECT relid,relid AS owner_leaf FROM leaves UNION ALL SELECT i.indexrelid,l.relid FROM leaves l JOIN pg_index i ON i.indrelid=l.relid) SELECT COUNT(DISTINCT f.owner_leaf)::BIGINT FROM families f JOIN pg_locks p ON p.relation=f.relid WHERE p.pid=$1 AND p.granted")
+        .bind(pid).bind(format!("{}.request_records",fixture.schema)).fetch_one(&fixture.admin)
+    };
+    let written_families = leaf_families(write_pid).await.unwrap();
+    assert_eq!(
+        written_families, 1,
+        "terminal write must prune unrelated leaves"
+    );
+    write.rollback().await.unwrap();
+    fixture.database.history_start().await.unwrap();
     let probe_count = || async {
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM terminal_owner_update_probe")
             .fetch_one(&fixture.database.pool)
@@ -622,8 +703,7 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
         old_revision, before_revision,
         "the old lock still writes a tuple but changes no historical fact"
     );
-    let old_leaf_families: i64 = sqlx::query_scalar("WITH leaves AS (SELECT relid FROM pg_partition_tree($2::regclass) WHERE isleaf), families AS (SELECT relid,relid AS owner_leaf FROM leaves UNION ALL SELECT i.indexrelid,l.relid FROM leaves l JOIN pg_index i ON i.indrelid=l.relid) SELECT COUNT(DISTINCT f.owner_leaf)::BIGINT FROM families f JOIN pg_locks p ON p.relation=f.relid WHERE p.pid=$1 AND p.granted")
-        .bind(old_pid).bind(format!("{}.request_records",fixture.schema)).fetch_one(&fixture.admin).await.unwrap();
+    let old_leaf_families = leaf_families(old_pid).await.unwrap();
     assert!(old_leaf_families >= 3);
     old.rollback().await.unwrap();
 
@@ -641,39 +721,32 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
         .fetch_one(&mut *first)
         .await
         .unwrap();
-    assert_eq!(
-        fixture
-            .database
-            .lock_request_terminal_owner(
-                &mut first,
-                owner.request_id,
-                owner.tenant_id,
-                owner.key_id,
-                owner.reservation_id,
-                (None, super::TerminalLockScope::Pending),
-            )
-            .await
-            .unwrap()
-            .0,
-        1
-    );
+    let (matched, _) = fixture
+        .database
+        .lock_request_terminal_owner(
+            &mut first,
+            owner.request_id,
+            owner.tenant_id,
+            owner.key_id,
+            owner.reservation_id,
+            (None, super::TerminalLockScope::Pending),
+        )
+        .await
+        .unwrap();
+    assert_eq!(matched, 1);
     assert_eq!(
         probe_count().await,
         0,
         "SELECT owner lock must not execute UPDATE triggers"
     );
     assert_eq!(revision().await, before_revision);
-    let locks = sqlx::query("WITH leaves AS (SELECT relid FROM pg_partition_tree($2::regclass) WHERE isleaf), families AS (SELECT relid, relid AS owner_leaf FROM leaves UNION ALL SELECT i.indexrelid, l.relid FROM leaves l JOIN pg_index i ON i.indrelid=l.relid), granted AS (SELECT DISTINCT f.owner_leaf FROM families f JOIN pg_locks p ON p.relation=f.relid WHERE p.pid=$1 AND p.granted) SELECT COUNT(*)::BIGINT AS leaf_families FROM granted")
-        .bind(pid).bind(format!("{}.request_records", fixture.schema))
-        .fetch_one(&fixture.admin).await.unwrap();
+    let locked_families = leaf_families(pid).await.unwrap();
     println!(
-        "TERMINAL_OWNER_LOCK_FAMILIES old={} new={}",
-        old_leaf_families,
-        locks.get::<i64, _>("leaf_families")
+        "TERMINAL_OWNER_LOCK_FAMILIES old={} new={} write={}",
+        old_leaf_families, locked_families, written_families
     );
     assert_eq!(
-        locks.get::<i64, _>("leaf_families"),
-        1,
+        locked_families, 1,
         "owner SELECT must prune unrelated leaf/index families"
     );
 

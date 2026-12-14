@@ -470,6 +470,26 @@ pub(crate) async fn wake_session_body_archive_in_transaction(
     Ok(())
 }
 
+// Count complete schedule cycles arithmetically so a large configured claim
+// budget never causes a proportional loop while holding the transaction.
+fn projection_lane_budgets(limit: i64, turn: usize) -> Vec<(usize, i64)> {
+    let schedule = [0usize, 0, 1, 2];
+    let width = schedule.len() as i64;
+    let mut budgets = [0i64; 3];
+    let mut order = Vec::new();
+    for offset in 0..limit.min(width) {
+        let lane = schedule[turn.wrapping_add(offset as usize) % schedule.len()];
+        if budgets[lane] == 0 {
+            order.push(lane);
+        }
+        budgets[lane] += limit / width + i64::from(offset < limit % width);
+    }
+    order
+        .into_iter()
+        .map(|lane| (lane, budgets[lane]))
+        .collect()
+}
+
 impl Database {
     /// Retain conversation evidence without acknowledging financial settlement.
     /// The operational receipt supplies a stable timestamp for exact replay.
@@ -1001,19 +1021,9 @@ impl Database {
             "(statistics_outcome = 'session_body' OR lease_owner = 'session-body-rebuild')"
                 .to_owned(),
         ];
-        let schedule = [0usize, 0, 1, 2];
-        let mut budgets = [0i64; 3];
-        let mut order = Vec::new();
-        for offset in 0..limit.max(0) as usize {
-            let lane = schedule[(turn.wrapping_add(offset)) % schedule.len()];
-            budgets[lane] += 1;
-            if !order.contains(&lane) {
-                order.push(lane);
-            }
-        }
-        let mut lanes: Vec<(String, i64)> = order
+        let mut lanes: Vec<(String, i64)> = projection_lane_budgets(limit, turn)
             .into_iter()
-            .map(|lane| (predicates[lane].clone(), budgets[lane]))
+            .map(|(lane, budget)| (predicates[lane].clone(), budget))
             .collect();
         lanes.push(("1 = 1".to_owned(), limit));
         let mut rows = Vec::new();
@@ -4209,6 +4219,16 @@ fn relation_name(relation: RelationKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_budgets_preserve_rotating_order_and_partial_cycles() {
+        assert_eq!(projection_lane_budgets(1, 2), [(1, 1)]);
+        assert_eq!(projection_lane_budgets(7, 3), [(2, 2), (0, 4), (1, 1)]);
+        assert_eq!(
+            projection_lane_budgets(i64::from(u32::MAX), 0),
+            [(0, 2_147_483_648), (1, 1_073_741_824), (2, 1_073_741_823)]
+        );
+    }
 
     #[test]
     fn candidate_fingerprint_has_a_fixed_serialized_memory_bound() {

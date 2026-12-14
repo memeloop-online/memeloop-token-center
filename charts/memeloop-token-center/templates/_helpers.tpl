@@ -51,9 +51,17 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
       name: {{ .Values.config.databaseUrlSecret.name }}
       key: {{ .Values.config.databaseUrlSecret.key }}
 - name: MTC_DATABASE_MAX_CONNECTIONS
-  value: {{ .Values.config.databaseMaxConnections | quote }}
+  value: {{ printf "%d" (int64 .Values.config.databaseMaxConnections) | quote }}
 - name: MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS
-  value: {{ .Values.config.databaseAuxPoolMaxConnections | quote }}
+  value: {{ printf "%d" (int64 .Values.config.databaseAuxPoolMaxConnections) | quote }}
+{{- if hasKey .Values.config "projectionBatchLimit" }}
+- name: MTC_PROJECTION_BATCH_LIMIT
+  value: {{ printf "%d" (int64 .Values.config.projectionBatchLimit) | quote }}
+{{- end }}
+{{- if hasKey .Values.config "conversationProjectionConcurrency" }}
+- name: MTC_CONVERSATION_PROJECTION_CONCURRENCY
+  value: {{ printf "%d" (int64 .Values.config.conversationProjectionConcurrency) | quote }}
+{{- end }}
 {{- if hasKey .Values.config "maxTcpConnections" }}
 - name: MTC_MAX_TCP_CONNECTIONS
   value: {{ printf "%d" (int64 .Values.config.maxTcpConnections) | quote }}
@@ -61,6 +69,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if hasKey .Values.config "maxTcpConnectionsPerIp" }}
 - name: MTC_MAX_TCP_CONNECTIONS_PER_IP
   value: {{ printf "%d" (int64 .Values.config.maxTcpConnectionsPerIp) | quote }}
+{{- end }}
+{{- if hasKey .Values.config "groupRoutingPreparationTimeoutMillis" }}
+- name: MTC_GROUP_ROUTING_PREPARATION_TIMEOUT_MILLIS
+  value: {{ printf "%d" (int64 .Values.config.groupRoutingPreparationTimeoutMillis) | quote }}
 {{- end }}
 {{- if hasKey .Values.config "maxHttp2ConcurrentStreams" }}
 - name: MTC_MAX_HTTP2_CONCURRENT_STREAMS
@@ -76,6 +88,8 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   value: {{ .Values.config.responsesBodyReadConcurrency | quote }}
 - name: MTC_AUDIO_BODY_MAX_BYTES
   value: {{ printf "%d" (int64 .Values.config.audioBodyMaxBytes) | quote }}
+- name: MTC_RAW_BODY_BACKUP_ENABLED
+  value: {{ ternary "1" "0" .Values.config.rawBodyBackup.enabled | quote }}
 - name: MTC_ARCHIVE_SPOOL_COMPRESSION_ENABLED
   value: {{ .Values.config.archiveSpoolCompression.enabled | quote }}
 - name: MTC_ARCHIVE_OBJECT_COMPRESSION_ENABLED

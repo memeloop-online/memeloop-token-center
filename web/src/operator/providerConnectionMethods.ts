@@ -29,6 +29,11 @@ function credentialKind(schema: JsonSchema): string | undefined {
   return typeof type?.const === 'string' ? type.const : undefined;
 }
 
+export function apiKeyCredentialSchema(source: JsonSchema): JsonSchema | undefined {
+  const variants = Array.isArray(source.oneOf) ? source.oneOf : [source];
+  return variants.map(objectValue).find(variant => variant && credentialKind(variant) === 'api_key');
+}
+
 /**
  * Build the direct-connection credential schema advertised by a provider.
  * Interactive OAuth is provisioned through its authorization flow, while any
@@ -47,4 +52,20 @@ export function directCredentialSchema(source: Record<string, unknown>): JsonSch
 
 export function supportsDirectConnection(provider: ProviderType): boolean {
   return directCredentialSchema(provider.credential_schema) !== undefined;
+}
+
+export function createCredentialSchema(provider: ProviderType): JsonSchema | undefined {
+  const schema = directCredentialSchema(provider.credential_schema);
+  if (!schema || provider.id !== 'http-json') return schema;
+  // Only the creation form accepts an absent key. Keep the catalog strict for replacement.
+  const key = apiKeyCredentialSchema(schema);
+  if (key && Array.isArray(key.required)) key.required = key.required.filter(name => name !== 'value');
+  if (key && Array.isArray(schema.oneOf)) schema.oneOf.sort((a, b) => Number(b === key) - Number(a === key));
+  return schema;
+}
+
+export function createCredential(driver: string, credential: unknown) {
+  const data = objectValue(credential);
+  return driver === 'http-json' && data?.type === 'api_key' && (data.value === undefined || data.value === '')
+    ? { type: 'api_key', pending: true } : credential;
 }

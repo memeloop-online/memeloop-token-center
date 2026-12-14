@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - src/db/requests/**
+      - src/db/history_immutable_outbox/event_capture.rs
+      - src/db/history_immutable_outbox/event_capture/**
       - src/db/request_history.rs
       - src/db/request_history/bootstrap.rs
       - src/db/request_history/terminal_stats_write_guard_tests.rs
@@ -41,6 +43,7 @@ jobs:
       - uses: ./.github/actions/checkout-plugin-examples
       - name: Verify admission cursor isolation and durable lifecycle publication
         run: |
+          cargo test --locked --all-features --lib postgres_event_partition_locks_ -- --include-ignored --nocapture --test-threads=1
           cargo test --locked --all-features --lib request_history_real_services_acceptance_terminal_claim_ignores_export_lock -- --ignored --nocapture
           cargo test --locked --all-features --lib postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_effects -- --nocapture
           cargo test --locked --all-features --lib db::tests::terminal_stats_write::exact_recovery:: -- --nocapture --test-threads=1

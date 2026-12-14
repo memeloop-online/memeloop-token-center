@@ -215,13 +215,16 @@
         "outboundProxy"
       ],
       "properties": {
-        "databaseMaxConnections": { "type": "integer", "minimum": 1, "maximum": 64 },
-        "databaseAuxPoolMaxConnections": { "type": "integer", "minimum": 1, "maximum": 2 },
+        "databaseMaxConnections": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "databaseAuxPoolMaxConnections": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "projectionBatchLimit": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "conversationProjectionConcurrency": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "terminalProjectionEnabled": { "type": "boolean" },
         "deferredRequestEvents": { "type": "string", "enum": ["off", "terminal", "terminal_and_archive"] },
         "maxTcpConnections": { "type": "integer", "minimum": 1 },
         "maxTcpConnectionsPerIp": { "type": "integer", "minimum": 1 },
         "maxHttp2ConcurrentStreams": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "groupRoutingPreparationTimeoutMillis": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
         "proxyMemoryBudgetBytes": { "type": "integer", "minimum": 268435456 },
         "gatewayBodyReadConcurrency": { "type": "integer", "minimum": 1, "maximum": 8192 },
         "responsesBodyMaxBytes": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
@@ -250,6 +253,17 @@
           },
           "description": "Shared upstream account circuit-breaker cooldowns and exclusive half-open probe timing in milliseconds. The application rejects a heartbeat that is not shorter than the lease."
         },
+        "operatorOidcSeconds": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^(session|membership|flow)$": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            }
+          }
+        },
         "runtimeProfiling": {
           "type": "object",
           "additionalProperties": false,
@@ -265,6 +279,13 @@
           "required": ["enabled"],
           "properties": { "enabled": { "type": "boolean" } },
           "description": "New text object zstd writes; enable only after all archive readers have upgraded. Does not rewrite historical objects."
+        },
+        "rawBodyBackup": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": { "enabled": { "type": "boolean" } },
+          "description": "Persist new raw proxy and conversation bodies. Does not change existing history, request metadata or billing."
         },
         "archiveSpoolCompression": {
           "type": "object",
