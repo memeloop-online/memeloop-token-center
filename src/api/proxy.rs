@@ -1012,6 +1012,29 @@ async fn proxy_with_identity_and_conversation_spool(
     result
 }
 
+// Normal gateway requests already have a spool. Keep the upload state machine
+// out of their routing future and allocate it only for a missing source.
+async fn capture_missing_source(
+    state: &AppState,
+    body: &Bytes,
+    memory: &std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
+    request_id: Uuid,
+) -> Result<std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>, AppError> {
+    state
+        .responses_request_spool
+        .capture_with_memory(
+            Body::from(body.clone()),
+            body.len(),
+            Some(body.len()),
+            Some(memory),
+            0,
+            Some(&request_id.to_string()),
+        )
+        .await
+        .map(std::sync::Arc::new)
+        .map_err(|_| AppError::capacity_error("request_spool_read_failed"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn proxy_with_cancellation_guard(
     state: AppState,
@@ -1183,20 +1206,8 @@ async fn proxy_with_cancellation_guard(
         // Preserve the original request for archiving independently of the
         // normalized replay. No provider-specific rewrite becomes its source.
         if conversation_spool.is_none() {
-            conversation_spool = Some(std::sync::Arc::new(
-                state
-                    .responses_request_spool
-                    .capture_with_memory(
-                        Body::from(body.clone()),
-                        body.len(),
-                        Some(body.len()),
-                        Some(&memory),
-                        0,
-                        Some(&request_id.to_string()),
-                    )
-                    .await
-                    .map_err(|_| AppError::capacity_error("request_spool_read_failed"))?,
-            ));
+            conversation_spool =
+                Some(Box::pin(capture_missing_source(&state, &body, &memory, request_id)).await?);
         }
         conversation_spool
             .as_ref()
@@ -1353,20 +1364,7 @@ async fn proxy_with_cancellation_guard(
     let source = match conversation_spool {
         Some(source) => Some(source),
         None if !backup => None,
-        None => Some(std::sync::Arc::new(
-            state
-                .responses_request_spool
-                .capture_with_memory(
-                    Body::from(body.clone()),
-                    body.len(),
-                    Some(body.len()),
-                    Some(&memory),
-                    0,
-                    Some(&request_id.to_string()),
-                )
-                .await
-                .map_err(|_| AppError::capacity_error("request_spool_read_failed"))?,
-        )),
+        None => Some(Box::pin(capture_missing_source(&state, &body, &memory, request_id)).await?),
     };
     let archival_source = source.as_ref().filter(|_| backup);
     let admitted_request_object = match archival_source {
