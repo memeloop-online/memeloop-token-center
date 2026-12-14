@@ -1754,8 +1754,12 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
                     &native.identity,
                     Some(&other),
                 )
-                .await,
-                Err(crate::request_history::HistoryError::Mismatch)
+                .await
+                .map_err(crate::error::AppError::from),
+                Err(crate::error::AppError::Storage {
+                    code: "historical_retirement_target_invalid",
+                    ..
+                })
             ));
             let delivered = crate::request_history::exact_native::deliver(
                 &database,

@@ -145,7 +145,10 @@ pub(crate) async fn deliver(
     // but the reviewed reader must see the writer's actual target.
     let (write_target, read_target) =
         tokio::try_join!(writer.target_identity(), reader.target_identity())?;
-    if write_target != read_target || expected.is_some_and(|target| target != &write_target) {
+    if expected.is_some_and(|target| target != &write_target || target != &read_target) {
+        return Err(crate::error::AppError::storage("historical_retirement_target_invalid").into());
+    }
+    if write_target != read_target {
         return Err(HistoryError::Mismatch);
     }
     let before = head(database, identity).await?;
