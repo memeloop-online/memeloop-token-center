@@ -1,4 +1,4 @@
-import { Notice } from '../design-system';
+import { Notice } from '../design-system/primitives.js';
 import {
   Component,
   Suspense,

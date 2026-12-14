@@ -96,6 +96,8 @@ export async function openScopedSettings(page: Page, navigate: () => Promise<unk
 
 export async function signOutOperator(world: DogfoodWorld): Promise<void> {
   const page = world.requirePage();
+  const menu = page.locator('.app-mobile-menu[aria-expanded="false"]');
+  if (await menu.isVisible()) await menu.click();
   const logout = page.waitForResponse(response => response.request().method() === 'POST'
     && new URL(response.url()).pathname === '/operator/auth/logout');
   world.expectSessionReadCancellation();
@@ -126,11 +128,9 @@ export async function connectOperator(
   await world.open('/system-settings', { theme, locale: 'zh-CN' });
   const signIn = page.getByRole('link', { name: /^(登录|Sign in)$/, exact: true });
   // A context may already hold this identity after an ordinary page reload.
-  await page.getByRole('link', { name: /^(登录|Sign in)$/, exact: true }).or(
-    page.getByRole('button', { name: /^(退出登录|Sign out)$/, exact: true }),
-  ).waitFor();
-  const signOut = page.getByRole('button', { name: /^(退出登录|Sign out)$/, exact: true });
-  if (await signOut.isVisible()) {
+  const account = page.locator('.app-sidebar .app-account');
+  await signIn.or(account).waitFor({ state: 'attached' });
+  if (await account.count()) {
     await signOutOperator(world);
   }
   if (await signIn.isVisible()) {
@@ -138,7 +138,7 @@ export async function connectOperator(
     await signIn.click();
     assert.equal((await callback).status(), 303);
   }
-  await page.getByRole('button', { name: /^(退出登录|Sign out)$/, exact: true }).waitFor();
+  await account.waitFor({ state: 'attached' });
   const session = await page.evaluate(async () => {
     const response = await fetch('/operator/auth/session', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
     return { status: response.status, value: await response.json() as { session_epoch: string } };

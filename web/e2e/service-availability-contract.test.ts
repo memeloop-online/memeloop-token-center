@@ -44,6 +44,7 @@ test('service notice preserves shell, distinguishes dependency failures and hist
       await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/service-availability.html`);
       const notice = page.locator('.fui-MessageBar');
       await notice.waitFor();
+      assert.equal(await notice.getAttribute('role'), 'alert');
       await page.getByRole('heading', { name: 'Existing application shell' }).waitFor();
       assert.match(await notice.innerText(), locale === 'en' ? /full storage/i : /存储空间已满/);
       assert.match(await notice.innerText(), locale === 'en' ? /do not need to re-enter/ : /无需重新填写/);

@@ -1,4 +1,4 @@
-import { Notice } from '../design-system';
+import { Notice } from '../design-system/primitives.js';
 import type { UpstreamQuotaSnapshot } from './upstreamQuota.js';
 import { useEffect, useState } from 'react';
 import { ApiError, api } from '../api.js';
