@@ -1,4 +1,6 @@
 @import './operatorFormSurfaces.css';
+.upstream-quota { grid-template-columns: minmax(0, 1fr); box-sizing: border-box; }
+.upstream-quota > * { min-width: 0; }
 .upstream-quota { display: grid; gap: 16px; min-width: 0; color: var(--picker-text); margin-block: 16px; padding: 16px; background: var(--picker-inset); border-radius: 12px; font-size: 13px; overflow-wrap: anywhere; }
 .upstream-quota-heading, .upstream-quota-window-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 .upstream-quota-heading h3 { margin: 0; font-size: 15px; }

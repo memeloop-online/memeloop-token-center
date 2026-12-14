@@ -253,12 +253,8 @@ test('independent proxy save updates concurrency metadata without dropping the p
     await quotaDetails.getByRole('button', { name: '查看额度', exact: true }).waitFor();
     assert.match(await row.innerText(), /尚未读取/);
     assert.equal(await page.locator('.upstream-quota-windows').getByText('Codex 附加用量（代次 1 额度） · 供应商窗口', { exact: true }).count(), 0);
-    assert.equal(await quotaDetails.getByRole('region', { name: '额度重置', exact: true }).count(), 1);
-    assert.equal(
-      await page.getByRole('button', { name: '重置上游额度', exact: true }).isEnabled(),
-      false,
-      'unknown capability must not allow reset preparation after a credential-generation change',
-    );
+    assert.equal(await quotaDetails.getByRole('region', { name: '额度重置', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: '重置上游额度', exact: true }).count(), 0);
     // The superseded single read settles without publishing, and the list then
     // auto-recovers the new generation with exactly one compensating read.
     await page.evaluate(() => { window.deferNextFormQuotaBulkRead = true; });
@@ -582,7 +578,7 @@ test('account workspace returns without retained details, shares list tracks and
         }
         if (url.pathname === '/internal/v1/provider-types') return route.fulfill({ json: [
           { id: 'http-json', display_name: 'Fixture provider', source: 'builtin', protocols: ['openai'], modalities: ['text'], config_schema: { type: 'object', properties: { base_url: { type: 'string' } } }, credential_schema: { type: 'object', properties: { type: { const: 'api_key' }, value: { type: 'string', writeOnly: true } } } },
-          { id: 'kimi-oauth', display_name: 'Fixture Kimi', source: 'builtin', protocols: ['openai'], modalities: ['text'], config_schema: { type: 'object', properties: {} }, credential_schema: { type: 'object', properties: { type: { const: 'oauth' } } }, oauth_adapter: { flow_kind: 'kimi_device' } },
+          { id: 'kimi-oauth', quota_capabilities: { read: true, reset_credit_expiry: false }, display_name: 'Fixture Kimi', source: 'builtin', protocols: ['openai'], modalities: ['text'], config_schema: { type: 'object', properties: {} }, credential_schema: { type: 'object', properties: { type: { const: 'oauth' } } }, oauth_adapter: { flow_kind: 'kimi_device' } },
         ] });
         if (url.pathname.endsWith('/models')) return route.fulfill({ json: { account_id: url.pathname.split('/')[4], credential_generation: 1, status: 'ready', last_attempt_at: null, last_success_at: null, expires_at: null, error_code: null, models: [], disabled_models: [] } });
         if (url.pathname.endsWith('/access')) return route.fulfill({ json: { can_manage: false } });
@@ -618,10 +614,8 @@ test('account workspace returns without retained details, shares list tracks and
           const bounds = button.getBoundingClientRect();
           return { left: bounds.left, top: bounds.top, bottom: bounds.bottom };
         })));
-        assert.deepEqual(actions.map(buttons => buttons.length), [2, 3, 2], 'an explicit reauthorization requirement adds its action beside the two common actions');
-        for (const buttons of actions.slice(1)) for (const index of [0, 1]) {
-          assert.ok(Math.abs(buttons[index].left - actions[0][index].left) <= 1, `${locale} ${width}px common action ${index} retains its slot`);
-        }
+        assert.deepEqual(actions.map(buttons => buttons.length), [1, 3, 1], 'only the quota-enabled account offers refresh and reauthorization');
+        assert.ok(Math.abs(actions[0][0].left - actions[2][0].left) <= 1, `${locale} ${width}px matching actions retain their slot`);
         assert.ok(actions[1][2].top >= Math.max(actions[1][0].bottom, actions[1][1].bottom), 'the explicit authorization action occupies its own next row');
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${locale} ${width}px long names and actions reflow`);
         await page.screenshot({ path: `${artifacts}/normal-${locale}-${width}.png`, fullPage: true });

@@ -75,7 +75,9 @@ export function UpstreamQuotaResetSection({ accountId, accountName, tenant, toke
 }) {
   const { t, locale } = useI18n();
   const capability = snapshot?.reset_capability;
-  if (!snapshot || snapshot.status === 'unsupported' || !capability?.provider_supported || !capability.implementation_available) return null;
+  if (!snapshot || snapshot.status === 'unsupported' || !capability?.provider_supported || !capability.implementation_available) {
+    return resetSettings ? <div className="upstream-quota-reset">{resetSettings}</div> : null;
+  }
   return <section className="upstream-quota-reset" aria-label={t('quota.resetCapability')}><FormSection title={t('quota.resetCapability')}>
     <div className="upstream-quota-reset-heading">
       {capability?.available_credits !== null && capability?.available_credits !== undefined && <span>{t('quota.resetCredits', { available: formatNumber(capability.available_credits, locale), applicable: capability.applicable_credits === null ? '—' : formatNumber(capability.applicable_credits, locale) })}</span>}
