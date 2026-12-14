@@ -540,6 +540,7 @@ impl RequestSpoolAdmission {
             let result = BodyCarrier::capture(
                 input,
                 CarrierCapture::new(memory.shared_budget(), archive, staging)
+                    .with_request_limit(maximum)
                     .with_background_spill(self.usage.upload_memory.clone())
                     .with_capture_json(observer),
             )
