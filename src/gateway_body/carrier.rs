@@ -119,14 +119,9 @@ impl CarrierCapture {
     /// credit. Copied or transformed bytes still acquire their own real lease.
     pub(crate) fn derived_from(source: &Arc<BodyCarrier>, staging: ArchiveStagingKey) -> Self {
         Self {
-            memory: source.memory.clone(),
             workspace: source.workspace.clone(),
-            archive: source.archive.clone(),
-            staging,
             parent: Some(source.clone()),
-            background_spill: None,
-            capture_json: None,
-            response_spill_groups: false,
+            ..Self::new(source.memory.clone(), source.archive.clone(), staging)
         }
     }
 }
