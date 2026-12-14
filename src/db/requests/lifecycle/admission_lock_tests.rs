@@ -546,12 +546,13 @@ async fn postgres_queued_price_reads_share_only_the_pending_checkout() {
     let mut first = read("USD");
     let mut next = read("usd");
     let mut other = read("EUR");
+    let mut missing = read("eur");
     assert!(futures_util::poll!(&mut first).is_pending());
     assert!(futures_util::poll!(&mut next).is_pending());
     assert!(futures_util::poll!(&mut other).is_pending());
+    assert!(futures_util::poll!(&mut missing).is_pending());
     assert_eq!(db.price_reads.lock().unwrap().len(), 2);
     drop(first);
-    drop(other);
     assert!(futures_util::poll!(&mut next).is_pending());
     let mut shared = read("USD");
     assert!(futures_util::poll!(&mut shared).is_pending());
@@ -559,6 +560,11 @@ async fn postgres_queued_price_reads_share_only_the_pending_checkout() {
         connection.finish();
     }
     let (price, owner) = next.await.unwrap();
+    assert!(matches!(other.await, Err(AppError::UnpricedModel)));
+    assert!(matches!(
+        futures_util::poll!(&mut missing),
+        std::task::Poll::Ready(Err(AppError::UnpricedModel))
+    ));
     let (copy, follower) = shared.await.unwrap();
     assert_eq!(price.id, copy.id);
     assert!(owner.is_some() && follower.is_none());

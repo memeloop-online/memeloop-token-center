@@ -437,10 +437,9 @@ impl Database {
                     }
                 }
             };
-            if receiver.changed().await.is_ok()
-                && let Some(price) = receiver.borrow().as_ref()
-            {
-                return Ok((price.clone(), None));
+            if receiver.changed().await.is_ok() {
+                let price = receiver.borrow().clone().ok_or(AppError::UnpricedModel)?;
+                return Ok((price, None));
             }
         };
         let owner = QueuedPrice(&self.price_reads, key);
@@ -460,7 +459,10 @@ impl Database {
             connection.finish();
             None
         };
-        let row = rows.first().ok_or(AppError::UnpricedModel)?;
+        let Some(row) = rows.first() else {
+            let _ = sender.send(None);
+            return Err(AppError::UnpricedModel);
+        };
         let mut price = ModelPrice {
             id: parse_uuid(row.try_get("id")?)?,
             input_micros_per_million: row.try_get("input_micros_per_million")?,
