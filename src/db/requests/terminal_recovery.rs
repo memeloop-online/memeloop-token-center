@@ -3,6 +3,12 @@ use super::terminal_stats_write::{
     TERMINAL_CLAIM_TTL_MILLIS, TerminalWriteMode, terminal_claim_eligibility,
 };
 
+// An earlier unknown placeholder can be replaced while its settlement is
+// still unresolved. Its applied outcome is not a deferred notification.
+pub(super) const NO_UNKNOWN_SETTLEMENT: &str = "NOT EXISTS (
+    SELECT 1 FROM pending_proxy_settlements p
+    WHERE p.request_id=t.request_id AND p.unknown_reason IS NOT NULL)";
+
 // Session attribution can change after settlement; the original usage
 // dimensions cannot. The inspector and notification publisher share this test.
 pub(super) const SUCCESS_FACT_MATCH: &str = "
@@ -75,13 +81,13 @@ impl Database {
               AND COALESCE(r.cache_known_input_tokens,-1)=COALESCE(t.cache_known_input_tokens,-1)
               AND r.model=t.model AND r.protocol=t.protocol AND r.currency=t.currency
               AND o.status_code=t.status_code AND COALESCE(o.error_code,'')='' AND u.status='settled' AND u.actual_micros=t.cost_micros
+              AND {NO_UNKNOWN_SETTLEMENT}
               THEN 1 ELSE 0 END AS BIGINT) AS trusted,
             (SELECT COUNT(*) FROM ledger_entries l WHERE l.account_id=t.account_id AND l.key_id=t.key_id AND l.source=t.reservation_id AND l.kind='usage') AS ledger_count,
             (SELECT CAST(COALESCE(SUM(l.amount_micros),0) AS BIGINT) FROM ledger_entries l WHERE l.account_id=t.account_id AND l.key_id=t.key_id AND l.source=t.reservation_id AND l.kind='usage') AS ledger_amount,
             (SELECT COUNT(*) FROM request_stats_facts f WHERE f.request_id=t.request_id) AS facts,
             (SELECT COUNT(*) FROM request_stats_facts f WHERE {SUCCESS_FACT_MATCH}) AS matching_facts,
             (SELECT COUNT(*) FROM metered_usage_projection_outbox m WHERE m.reservation_id=t.reservation_id AND m.account_id=t.account_id AND m.key_id=t.key_id AND m.actual_micros=t.cost_micros AND m.projected_at IS NULL AND m.lease_owner='terminal-v118') AS receipts,
-            (SELECT COUNT(*) FROM pending_proxy_settlements p WHERE p.request_id=t.request_id AND p.unknown_reason IS NOT NULL) AS unknowns,
             (SELECT COUNT(*) FROM observability_prune_boundaries b WHERE b.scope='global' AND b.before_day > t.created_at / 86400000) AS pruned
           FROM terminal_projection_outbox t
           JOIN request_records r ON r.id=t.request_id AND r.created_at={created_at} AND r.created_at=t.created_at AND r.tenant_id=t.tenant_id AND r.key_id=t.key_id AND r.reservation_id=t.reservation_id
@@ -106,7 +112,6 @@ impl Database {
         if row.try_get::<i64, _>("trusted")? != 1
             || row.try_get::<i64, _>("ledger_count")? != 1
             || cost.checked_neg() != Some(row.try_get::<i64, _>("ledger_amount")?)
-            || row.try_get::<i64, _>("unknowns")? != 0
         {
             return Err(AppError::Conflict(
                 "terminal recovery source or ledger does not match".into(),

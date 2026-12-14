@@ -1,5 +1,5 @@
 use super::super::*;
-use super::terminal_recovery::SUCCESS_FACT_MATCH;
+use super::terminal_recovery::{NO_UNKNOWN_SETTLEMENT, SUCCESS_FACT_MATCH};
 use super::terminal_timings::{StatsWriteStage, TerminalStatsWriteTimings};
 
 pub(super) const TERMINAL_CLAIM_TTL_MILLIS: i64 = 300_000;
@@ -744,18 +744,21 @@ impl Database {
             if matches!(mode, TerminalWriteMode::HistoricalStats) {
                 return Ok(false);
             }
-            if !pruned {
+            let (fact_join, lock) = if pruned {
+                (String::new(), "")
+            } else {
                 let lock = match self.backend {
                     DatabaseBackend::PostgreSql => " FOR UPDATE OF f",
                     DatabaseBackend::Sqlite => "",
                 };
-                let matched = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "SELECT f.request_id FROM request_stats_facts f JOIN terminal_projection_outbox t ON {SUCCESS_FACT_MATCH}
-                     WHERE t.request_id=$1{lock}"
-                ))).bind(&request_id).fetch_optional(&mut *transaction).await?;
-                if matched.is_none() {
-                    return Err(AppError::Conflict("terminal notification lacks matching statistics".into()));
-                }
+                (format!("JOIN request_stats_facts f ON {SUCCESS_FACT_MATCH}"), lock)
+            };
+            let matched = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT t.request_id FROM terminal_projection_outbox t {fact_join}
+                 WHERE t.request_id=$1 AND {NO_UNKNOWN_SETTLEMENT}{lock}"
+            ))).bind(&request_id).fetch_optional(&mut *transaction).await?;
+            if matched.is_none() {
+                return Err(AppError::Conflict("terminal notification lacks matching settled statistics".into()));
             }
         } else {
         // Lock the existing contribution once without issuing a no-op UPDATE
