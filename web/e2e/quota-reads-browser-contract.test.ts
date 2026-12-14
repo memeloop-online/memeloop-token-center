@@ -74,6 +74,7 @@ test('quota rows start together, settle independently and retain failed observat
     await page.evaluate(() => { for (let i = 0; i < 5; i++) window.releaseQuota(i, 504); });
     await page.waitForFunction(() => window.quotaActive === 0);
     await page.locator('[data-account="account-0"] [data-reset-credit-expiry="known"]').first().waitFor();
+    assert.equal(await page.locator('[data-quota-error-code="quota_timeout"]').count(), 0);
     assert.equal(await page.locator('output').innerText(), '4/4');
     assert.equal(await page.evaluate(() => window.quotaUnexpectedWrites), 0);
     assert.deepEqual(errors, []);
